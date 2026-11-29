@@ -8,6 +8,7 @@ import json
 import logging
 import math
 import os
+import re
 import socketserver
 import time
 import uuid
@@ -39,11 +40,13 @@ def last_user_text(messages):
 
 class Scorer:
     def __init__(self, args):
+        from home_brightness_preview import BrightnessPreview
         from home_target_score import digest
 
         self.args = args
         self.engine = None
         self.last_use = 0
+        self.brightness = BrightnessPreview(args.demo_database)
         if (
             digest(args.bundle / "records.json")
             != json.loads((args.bundle / "bundle.json").read_bytes())["records_sha256"]
@@ -76,23 +79,55 @@ class Scorer:
             torch.cuda.empty_cache()
             logging.info("Released idle checkpoint")
 
-    def __call__(self, text):
+    def choose(self, state, question, actions):
         from home_target_score import load_engine, score_options
 
         if self.engine is None:
             self.engine = load_engine(self.args.base_model, self.args.adapter)
-        state = {**self.state, "user_request": text}
         self.last_use = time.monotonic()
-        score = score_options(self.engine, state, self.question)
+        score = score_options(self.engine, state, question)
         probabilities = score["probabilities"]
         if (
-            len(probabilities) != len(self.actions)
+            len(probabilities) != len(actions)
             or not all(math.isfinite(p) and 0 <= p <= 1 for p in probabilities)
             or abs(sum(probabilities) - 1) > 1e-4
             or probabilities.count(max(probabilities)) != 1
         ):
             raise ValueError("invalid scores")
-        action = self.actions[probabilities.index(max(probabilities))]
+        return actions[probabilities.index(max(probabilities))], round(score["latency_ms"])
+
+    def brightness_choice(self, text, step, override):
+        from home_brightness_preview import CHOICES
+
+        state = {
+            "user_request": text,
+            "trigger": "user_request",
+            "devices": copy.deepcopy(self.state["devices"]),
+            "home_profile": {
+                "synthetic": True,
+                "room": self.state["home_profile"]["room"],
+                "brightness_step_pp": step,
+            },
+            "property_schema": {"p": "电源开关", "l": "亮度百分比"},
+            "preference_schema": "brightness_step_pp 是此家庭对亮度改动所说的「一点」的百分点数。this_request_step_pp 仅对本次有效。",
+        }
+        state["devices"][0]["properties"].update(p=True, l=40)
+        if override is not None:
+            state["this_request_step_pp"] = override
+        return self.choose(
+            state,
+            {
+                "question": "根据屋主原话和灯的当前状态，下一步应如何处理亮度？",
+                "options": list(CHOICES.values()),
+            },
+            list(CHOICES),
+        )
+
+    def __call__(self, text, reference):
+        brightness = self.brightness.run(text, reference, self.brightness_choice)
+        if brightness is not None:
+            return brightness
+        action, elapsed = self.choose({**self.state, "user_request": text}, self.question, self.actions)
         call = None
         if action == "turn_on":
             call = {
@@ -109,7 +144,7 @@ class Scorer:
             "model_action": action,
             "proposed_call": call,
             "executed": False,
-            "inference_ms": round(score["latency_ms"]),
+            "inference_ms": elapsed,
         }
 
 
@@ -166,12 +201,30 @@ class Handler(BaseHTTPRequestHandler):
                 or query.get("function_call") not in (None, "none", "auto")
             ):
                 raise ValueError("the scorer accepts text-only requests")
-            text = last_user_text(query.get("messages"))
+            messages = query.get("messages")
+            text = last_user_text(messages)
+            reference = None
+            if (
+                len(messages) == 2
+                and isinstance(messages[0], dict)
+                and messages[0].get("role") == "assistant"
+            ):
+                ref = json.loads(messages[0]["content"])
+                if not isinstance(ref, dict) or not re.fullmatch(
+                    "[0-9a-f]{32}", str(ref.get("preview_home", ""))
+                ):
+                    raise ValueError("invalid demo reference")
+                revision = ref.get("preference_revision")
+                if type(revision) is not int or not 0 <= revision < 2**31:
+                    raise ValueError("invalid demo revision")
+                reference = ref["preview_home"], revision
         except (ValueError, KeyError, TypeError) as exc:
             logging.info("Rejected request (%s)", type(exc).__name__)
             return self.reply(400, {"error": {"message": str(exc)[:120]}})
         try:
-            content = json.dumps(self.server.score(text), ensure_ascii=False, indent=2, allow_nan=False)
+            content = json.dumps(
+                self.server.score(text, reference), ensure_ascii=False, indent=2, allow_nan=False
+            )
         except Exception as exc:
             logging.error("Scoring failed (%s)", type(exc).__name__)
             return self.reply(503, {"error": {"message": "local checkpoint unavailable"}})
@@ -212,6 +265,7 @@ def main():
     for flag in ("base-model", "adapter", "bundle", "socket", "key-file"):
         parser.add_argument("--" + flag, required=True, type=Path)
     parser.add_argument("--row-id", required=True)
+    parser.add_argument("--demo-database", type=Path, default=Path("/cache/brightness-preview.sqlite3"))
     parser.add_argument("--idle-seconds", type=int, default=900)
     args = parser.parse_args()
     if args.idle_seconds < 1:
