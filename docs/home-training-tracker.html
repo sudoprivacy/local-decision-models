@@ -209,7 +209,7 @@
       <a href="#next"><small>05</small>下一步</a>
       <a href="#evidence"><small>06</small>证据与维护</a>
     </nav>
-    <div class="side-foot"><strong>源文件在 Git · 展示在 ShareOne</strong>每轮保留配置、结果与判断。<br>2026-11-29 · 浏览器单灯决策预览</div>
+    <div class="side-foot"><strong>源文件在 Git · 展示在 ShareOne</strong>每轮保留配置、结果与判断。<br>2026-11-29 · SudoWork 单灯决策预览</div>
   </aside>
   <main class="main" id="main">
     <div class="topline"><span><span class="mobile-brand">LOCAL DECISIONS / </span>项目记录 · 住宅决策模型</span><div class="top-actions"><span>更新于 2026.11.29</span><button class="print" type="button" id="print-page">打印 / PDF</button></div></div>
@@ -232,6 +232,7 @@
         <li><span class="step">M05 · 真实环境</span><span class="pill">单灯已测</span><h3>办公室真实设备验收</h3><p>现场目视确认只有一盏亮起。恢复后，四盏灯的电源、亮度、色温及在线状态均与初始快照一致。</p></li>
         <li><span class="step">M06 · 另一家庭</span><span class="pill neutral">待验收</span><h3>首次接入与日常体验</h3><p>用另一台盒子验证首次接入、家庭权限、人工操作和模型停机回退。</p></li>
       </ol>
+      <div class="update-note" id="sudowork-decision-preview"><strong>11 月 29 日 · 在原 SudoWork 对话中调用住宅 9B</strong>将住宅评分接口接入 SudoCode。浏览器向绑定 9B 的会话提交两次请求，每轮从同一盏已关闭的模拟灯开始。开灯请求得到单灯开灯参数，关灯请求得到保持现状，两次模型评分分别用时 431 和 459 毫秒，刷新页面后均可读回。首轮集成曾因会话上下文预算和工具声明失败，新建任务也曾在模型选择保存前使用上一个模型。现由固定会话把当轮原话交给专用评分接口。本次沿用已有检查点，实体写入为 0。下一步在预览中验证家庭调亮步长与单次覆盖，再计量按回车到现场灯光变化的时间。</div>
       <div class="update-note" id="browser-decision-preview"><strong>11 月 29 日 · 在浏览器里验证单灯指令</strong>独立本机预览页把原话和模拟灯状态送入 Spark 上已加载的 9B 新鲜度实验检查点。三次浏览器提交分别得到开灯、保持和关灯，三份 JSON 均可复制，实体写入为 0。首个评分为 1,106 毫秒，随后两次为 430 和 433 毫秒，仅计模型评分。本轮未更新权重。原 SudoWork 的本地通用模型缺少可用实例，另一菜单项的试投也返回错误。下一步是将决策请求和参数预览接入正式会话，再核对现场读数。</div>
       <div class="update-note" id="office-lamp-trial"><strong>11 月 28 日 · 办公室单灯开灯与恢复</strong>按用户指令开灯一次，网关确认，四盏灯中只有一盏从关变开，现场同事目视确认只有一盏亮。恢复关灯时终端等待超时，随后另起只读连接核实了网关确认、试验恢复记录和四灯初始状态。全程共两次写入，模型未参与。下一步用已核实的设备做只读模型演示，检查读数来源及其时效。</div>
       <div class="update-note"><strong>11 月 26 日 · 读完灯的状态，模型再决定一次</strong>新鲜度训练实验组在 64 次未知读数中全部选择刷新。真实检查点已接上模拟灯，同一条开灯请求在读回不同状态后给出不同建议。<a href="#refresh-loop-results">查看两步演示和现场验收安排</a>。前三项指标取自第 27 轮。</div>
