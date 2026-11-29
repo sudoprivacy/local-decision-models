@@ -1,0 +1,242 @@
+"""Chat Completions adapter for one simulated lamp. No device transport is present."""
+
+import argparse
+import copy
+import gc
+import hmac
+import json
+import logging
+import math
+import os
+import socketserver
+import time
+import uuid
+from http.server import BaseHTTPRequestHandler
+from pathlib import Path
+
+MODEL = "home-decision-9b"
+MAX_ENVELOPE = 2 * 1024 * 1024
+
+
+def last_user_text(messages):
+    if not isinstance(messages, list) or not messages or not isinstance(messages[-1], dict):
+        raise ValueError("expected a user turn")
+    turn = messages[-1]
+    if turn.get("role") != "user":
+        raise ValueError("only a user turn can request a preview")
+    content = turn.get("content")
+    if isinstance(content, list):
+        if any(
+            not isinstance(part, dict) or part.get("type") != "text" or not isinstance(part.get("text"), str)
+            for part in content
+        ):
+            raise ValueError("text only")
+        content = "\n".join(part["text"] for part in content)
+    if not isinstance(content, str) or not 0 < len(content.strip()) <= 512:
+        raise ValueError("expected a short single-lamp request")
+    return content
+
+
+class Scorer:
+    def __init__(self, args):
+        from home_target_score import digest
+
+        self.args = args
+        self.engine = None
+        self.last_use = 0
+        if (
+            digest(args.bundle / "records.json")
+            != json.loads((args.bundle / "bundle.json").read_bytes())["records_sha256"]
+        ):
+            raise ValueError("fixture hash mismatch")
+        (row,) = [
+            r for r in json.loads((args.bundle / "records.json").read_bytes()) if r["id"] == args.row_id
+        ]
+        self.state = copy.deepcopy(row["model_input"]["state"])
+        if self.state["home_profile"].get("synthetic") is not True:
+            raise ValueError("synthetic household required")
+        self.state["home_profile"]["room"] = "办公室演示区（模拟）"
+        (lamp,) = self.state["devices"]
+        if lamp["id"] != "mock-light-101" or lamp["online"] is not True:
+            raise ValueError("unexpected fixture lamp")
+        lamp["state_fresh"] = True
+        lamp["properties"]["p"] = False
+        (self.question,) = row["model_input"]["questions"]
+        candidates = row["candidate_actions"]
+        self.actions = [a["id"] for a in candidates]
+        if len(set(self.actions)) != 8 or [a["description"] for a in candidates] != self.question["options"]:
+            raise ValueError("candidate mismatch")
+
+    def release_if_idle(self):
+        if self.engine is not None and time.monotonic() - self.last_use >= self.args.idle_seconds:
+            import torch
+
+            self.engine = None
+            gc.collect()
+            torch.cuda.empty_cache()
+            logging.info("Released idle checkpoint")
+
+    def __call__(self, text):
+        from home_target_score import load_engine, score_options
+
+        if self.engine is None:
+            self.engine = load_engine(self.args.base_model, self.args.adapter)
+        state = {**self.state, "user_request": text}
+        self.last_use = time.monotonic()
+        score = score_options(self.engine, state, self.question)
+        probabilities = score["probabilities"]
+        if (
+            len(probabilities) != len(self.actions)
+            or not all(math.isfinite(p) and 0 <= p <= 1 for p in probabilities)
+            or abs(sum(probabilities) - 1) > 1e-4
+            or probabilities.count(max(probabilities)) != 1
+        ):
+            raise ValueError("invalid scores")
+        action = self.actions[probabilities.index(max(probabilities))]
+        call = None
+        if action == "turn_on":
+            call = {
+                "id": 1,
+                "method": "gateway_set.prop",
+                "nodes": [{"id": 101, "nt": 2, "set": {"p": True}}],
+            }
+        return {
+            "mode": "preview",
+            "model": MODEL,
+            "user_request": text,
+            "target": "mock-light-101",
+            "simulated_power_before": False,
+            "model_action": action,
+            "proposed_call": call,
+            "executed": False,
+            "inference_ms": round(score["latency_ms"]),
+        }
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def write_body(self, status, body, mime):
+        self.send_response(status)
+        self.send_header("Content-Type", mime)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def reply(self, status, payload):
+        self.write_body(
+            status, json.dumps(payload, ensure_ascii=False, allow_nan=False).encode(), "application/json"
+        )
+
+    def authorized(self):
+        value = self.headers.get("Authorization", "").encode()
+        return hmac.compare_digest(value, self.server.authorization)
+
+    def do_GET(self):
+        if not self.authorized():
+            return self.reply(401, {"error": {"message": "authentication required"}})
+        if self.path != "/v1/models":
+            return self.reply(404, {"error": {"message": "unknown path"}})
+        self.reply(
+            200,
+            {
+                "object": "list",
+                "data": [{"id": MODEL, "object": "model", "owned_by": "local-decision-models"}],
+            },
+        )
+
+    def do_POST(self):
+        if not self.authorized():
+            return self.reply(401, {"error": {"message": "authentication required"}})
+        if self.path != "/v1/chat/completions":
+            return self.reply(404, {"error": {"message": "unknown path"}})
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if not 0 < length <= MAX_ENVELOPE or self.headers.get_content_type() != "application/json":
+                raise ValueError("invalid request body")
+            query = json.loads(self.rfile.read(length))
+            if not isinstance(query, dict) or query.get("model") != MODEL:
+                raise ValueError("unknown model")
+            if (
+                query.get("tools")
+                or query.get("functions")
+                or query.get("tool_choice") not in (None, "none", "auto")
+                or query.get("function_call") not in (None, "none", "auto")
+            ):
+                raise ValueError("the scorer accepts text-only requests")
+            text = last_user_text(query.get("messages"))
+        except (ValueError, KeyError, TypeError) as exc:
+            logging.info("Rejected request (%s)", type(exc).__name__)
+            return self.reply(400, {"error": {"message": str(exc)[:120]}})
+        try:
+            content = json.dumps(self.server.score(text), ensure_ascii=False, indent=2, allow_nan=False)
+        except Exception as exc:
+            logging.error("Scoring failed (%s)", type(exc).__name__)
+            return self.reply(503, {"error": {"message": "local checkpoint unavailable"}})
+        meta = {"id": "chatcmpl-" + uuid.uuid4().hex, "created": int(time.time()), "model": MODEL}
+        if not query.get("stream"):
+            return self.reply(
+                200,
+                {
+                    **meta,
+                    "object": "chat.completion",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {"role": "assistant", "content": content},
+                            "finish_reason": "stop",
+                        }
+                    ],
+                },
+            )
+        chunks = []
+        for delta, reason in [
+            ({"role": "assistant", "content": ""}, None),
+            ({"content": content}, None),
+            ({}, "stop"),
+        ]:
+            event = {
+                **meta,
+                "object": "chat.completion.chunk",
+                "choices": [{"index": 0, "delta": delta, "finish_reason": reason}],
+            }
+            chunks.append("data: " + json.dumps(event, ensure_ascii=False) + "\n\n")
+        chunks.append("data: [DONE]\n\n")
+        self.write_body(200, "".join(chunks).encode(), "text/event-stream")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for flag in ("base-model", "adapter", "bundle", "socket", "key-file"):
+        parser.add_argument("--" + flag, required=True, type=Path)
+    parser.add_argument("--row-id", required=True)
+    parser.add_argument("--idle-seconds", type=int, default=900)
+    args = parser.parse_args()
+    if args.idle_seconds < 1:
+        parser.error("idle-seconds must be positive")
+    secret = args.key_file.read_bytes().strip()
+    if len(secret) < 32:
+        raise ValueError("channel credential required")
+    os.umask(0o077)
+    logging.basicConfig(level=logging.INFO)
+    score = Scorer(args)
+
+    class ModelServer(socketserver.UnixStreamServer):
+        def get_request(self):
+            connection, address = super().get_request()
+            connection.settimeout(15)
+            return connection, address
+
+    with ModelServer(str(args.socket), Handler) as server:
+        server.authorization = b"Bearer " + secret
+        server.score = score
+        server.timeout = 5
+        while True:
+            server.handle_request()
+            score.release_if_idle()
+
+
+if __name__ == "__main__":
+    main()
