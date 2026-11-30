@@ -14,6 +14,14 @@ msiexec /i "MossWork-Office-Gateway-0.3.1-x64.msi" PROFILEPATH="C:\OfficeDemo\si
 
 在已登记的网页主机上可从 PowerShell 执行 `ssh office-yeelight hostname` 核对远端身份。办公室电脑、网页主机分别持有各自的密钥，用户无需到办公室安装。单灯控制服务须另外完成现场登记。演示人员可远程核对，记录时注明观察来自摄像头、现场目视或易来后台。
 
+**从 SSH 重新登记查询服务。** 保留旧的到期记录，为同一账号、会话和灯准备新的有效只读配置。在已安装 0.3.1 的办公室 Windows 上，用 Windows Installer 加载这份配置。将下面的路径换成现场文件。
+
+```powershell
+msiexec.exe /i "{271260DC-2376-5A36-8D5F-71933A23BA24}" REINSTALL=ALL REINSTALLMODE=omus PROFILEPATH="C:\OfficeDemo\renewed-read.private.json" /qn /norestart
+```
+
+断开部署用的 SSH，再在原 MossWork 会话发送「查看办公室演示灯状态」，核对回复中的网关时间晚于发起查询的时间（按秒记录）。本次直接从 SSH 调用安装脚本时，脚本曾报告正在监听，连接断开后服务消失。使用上面的 MSI 修复安装后，网页收到了新的现场读数。此步骤只验查询。
+
 ## MossWork WebUI 单灯演示
 
 ### 在网页主机登记连接
