@@ -1,0 +1,103 @@
+"""Read one previously identified office lamp on demand through a loopback endpoint."""
+
+import argparse
+import hmac
+import json
+import re
+import sys
+import time
+from datetime import UTC, datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from ldm.contracts import DomainError
+from ldm.yeelight import YeelightReader
+from ldm.yeelight_discovery import discover_gateways
+
+
+def observe(config):
+    gateways = discover_gateways(interface=config.get("interface")).gateways
+    registered = [gateway for gateway in gateways if gateway.identity == config["gateway_identity"]]
+    if len(registered) != 1 or sum(g.host == registered[0].host for g in gateways) != 1:
+        raise ValueError("registered gateway unavailable or ambiguous")
+    node_id = config["node_id"]
+    nodes = YeelightReader(registered[0].host).query("gateway_get.node", node_id)
+    matches = [row for row in nodes if type(row.get("id")) is int and row["id"] == node_id]
+    if len(matches) != 1:
+        raise ValueError("bound lamp unavailable or ambiguous")
+    node = matches[0]
+    if node.get("nt") != 2 or node.get("pt") != config["product_type"] or type(node.get("o")) is not bool:
+        raise ValueError("unverified lamp")
+    online = node["o"]
+    params = node.get("params")
+    power = params.get("p") if online and isinstance(params, dict) else None
+    return {
+        "online": online,
+        "power": power if type(power) is bool else None,
+        "observed_at": datetime.now(UTC).isoformat(timespec="milliseconds"),
+    }
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        self.connection.settimeout(5)
+        if self.path != "/lamp-status":
+            return self.send_error(404)
+        if not hmac.compare_digest(self.headers.get("Authorization", "").encode(), self.server.auth):
+            return self.send_error(403)
+        try:
+            size = int(self.headers.get("Content-Length", "0"))
+            if not 0 < size <= 2048 or self.headers.get_content_type() != "application/json":
+                return self.send_error(400)
+            request = json.loads(self.rfile.read(size))
+            if not isinstance(request, dict) or set(request) != {"actor", "thread", "request_id"}:
+                return self.send_error(400)
+            config = self.server.config
+            if request["actor"] != config["actor"] or request["thread"] != config["thread"]:
+                return self.send_error(403)
+            if time.time() >= config["expires_at"]:
+                return self.send_error(403)
+            nonce = request["request_id"]
+            if not isinstance(nonce, str) or not re.fullmatch("[0-9a-f]{32}", nonce):
+                return self.send_error(400)
+        except (ValueError, OSError):
+            return self.send_error(400)
+        try:
+            body = json.dumps({"request_id": nonce, **observe(config)}, allow_nan=False).encode()
+        except (OSError, ValueError, DomainError):
+            return self.send_error(503)
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", type=Path, required=True)
+    parser.add_argument("--port", type=int, default=18774)
+    args = parser.parse_args()
+    config = json.loads(args.config.read_bytes())
+    if (
+        not all(isinstance(config.get(k), str) and config[k] for k in ("actor", "thread", "gateway_identity"))
+        or type(config.get("node_id")) is not int
+        or config["node_id"] <= 0
+        or type(config.get("product_type")) is not int
+        or config["product_type"] <= 0
+        or type(config.get("expires_at")) not in (int, float)
+        or not time.time() < config["expires_at"]
+    ):
+        parser.error("incomplete read-only lamp binding")
+    key = Path(config["status_key_file"]).read_bytes().strip()
+    if len(key) < 32:
+        parser.error("a dedicated status credential is required")
+    with ThreadingHTTPServer(("127.0.0.1", args.port), Handler) as server:
+        server.config = config
+        server.auth = b"Bearer " + key
+        server.serve_forever()

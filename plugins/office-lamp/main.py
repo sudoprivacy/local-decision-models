@@ -4,12 +4,58 @@ import asyncio
 import http.client
 import json
 import os
+import uuid
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from langchain.agents.middleware import ModelResponse
 from langchain_core.messages import AIMessage, HumanMessage
 from moss_harness.middleware.runtime import runtime_config
 from moss_harness.plugins import AgentMiddleware
+
+LOCAL_HOSTS = {"127.0.0.1", "localhost", "host.docker.internal"}
+STATUS_REQUESTS = {"查看办公室演示灯状态", "查看办公室演示灯的状态"}
+
+
+def read_status(policy):
+    binding = policy.get("status")
+    if not binding:
+        return "现场只读查询尚未接通，当前灯态未知。"
+    host = binding["host"]
+    if host not in LOCAL_HOSTS:
+        raise ValueError("status bridge must be local to this web host")
+    nonce = uuid.uuid4().hex
+    body = {"actor": policy["actor"], "thread": policy["thread"], "request_id": nonce}
+    conn = http.client.HTTPConnection(host, binding["port"], timeout=25)
+    try:
+        conn.request(
+            "POST",
+            "/lamp-status",
+            json.dumps(body).encode(),
+            {"Authorization": "Bearer " + binding["service_key"], "Content-Type": "application/json"},
+        )
+        response = conn.getresponse()
+        raw = response.read(4097)
+        if response.status != 200 or len(raw) > 4096:
+            raise ValueError("no observation")
+        receipt = json.loads(raw)
+        if receipt["request_id"] != nonce or type(receipt["online"]) is not bool:
+            raise ValueError("unmatched observation")
+        sampled = datetime.fromisoformat(receipt["observed_at"])
+        if sampled.tzinfo is None:
+            raise ValueError("ambiguous observation time")
+        when = sampled.astimezone(timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M:%S")
+        if not receipt["online"]:
+            state = "离线，当前开关状态未知"
+        elif type(receipt["power"]) is bool:
+            state = "在线，已开启" if receipt["power"] else "在线，已关闭"
+        else:
+            state = "在线，开关状态未知"
+        return f"办公室演示灯{state}。网关读取时间为北京时间 {when}。"
+    except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError, OverflowError):
+        return "本次没有取得网关的有效读数，当前灯态未知。"
+    finally:
+        conn.close()
 
 
 def route(request):
@@ -36,11 +82,15 @@ def route(request):
         and text[0].get("type") == "text"
     ):
         text = text[0].get("text")
+    if isinstance(text, str) and text.strip() in STATUS_REQUESTS:
+        return ModelResponse(result=[AIMessage(content=read_status(policy))])
     if not isinstance(text, str) or text.strip() not in {"打开办公室演示灯", "打开办公室的演示灯"}:
-        return ModelResponse(result=[AIMessage(content="这个会话只接受「打开办公室演示灯」。")])
+        return ModelResponse(
+            result=[AIMessage(content="可输入「查看办公室演示灯状态」或「打开办公室演示灯」。")]
+        )
     # Windows Docker Desktop reaches the host loopback through its internal DNS name.
     host = policy["host"]
-    if host not in ("127.0.0.1", "localhost", "host.docker.internal"):
+    if host not in LOCAL_HOSTS:
         raise ValueError("site bridge must be local to this web host")
     conn = http.client.HTTPConnection(host, policy["port"], timeout=200)
     body = {

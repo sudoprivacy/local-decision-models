@@ -1,5 +1,5 @@
 id: office-lamp
-version: 0.1.0
+version: 0.2.0
 name: Office demo lamp
 description: Handle a bound dashboard conversation through the local single-lamp bridge.
 kind: hook
