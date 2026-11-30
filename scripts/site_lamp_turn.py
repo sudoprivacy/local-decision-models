@@ -271,8 +271,9 @@ if __name__ == "__main__":
     with ExitStack() as resources:
         call_device = device
         if config["environment"] == "fixture":
-            from ldm.home_mock import MockGateway
             from office_lamp_fixture import LampFixture
+
+            from ldm.home_mock import MockGateway
 
             call_device = LampFixture(resources.enter_context(MockGateway()))
         server = resources.enter_context(ThreadingHTTPServer(("127.0.0.1", args.port), Handler))
