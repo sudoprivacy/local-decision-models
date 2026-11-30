@@ -11,6 +11,7 @@
   },
   "status_key_file": "status.key",
   "control": {
+    "grant_mode": "single",
     "grant": "replace-with-one-time-approval-id",
     "web_key_file": "write.key",
     "model_key_file": "model.key",

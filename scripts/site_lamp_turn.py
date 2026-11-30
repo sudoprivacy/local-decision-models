@@ -4,9 +4,11 @@ import argparse
 import hmac
 import http.client
 import json
+import os
 import sqlite3
 import subprocess
 import time
+import uuid
 from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -75,13 +77,76 @@ def device(config, *args):
     return json.loads(proc.stdout)
 
 
+def reserve_repeatable(db, config, message, opening, restore_for):
+    """Bind this message to exactly one open/restore cycle, including rejected requests."""
+    kind = "open" if opening else "restore"
+    enrollment = config["grant"]
+    target = config.get("target")
+    if config["environment"] == "office" and (not isinstance(target, dict) or not target):
+        raise PermissionError("missing installed target binding")
+    binding = json.dumps([config["environment"], config["actor"], config["thread"], target], sort_keys=True)
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS repeatable_grants (id TEXT PRIMARY KEY, binding TEXT NOT NULL)"
+        )
+        db.execute("INSERT OR IGNORE INTO repeatable_grants VALUES (?,?)", (enrollment, binding))
+        if (
+            db.execute("SELECT binding FROM repeatable_grants WHERE id=?", (enrollment,)).fetchone()[0]
+            != binding
+        ):
+            raise PermissionError("registered grant scope differs")
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS grant_messages (enrollment TEXT, message TEXT, kind TEXT, "
+            "restore_for TEXT, cycle TEXT, refusal TEXT, PRIMARY KEY(enrollment,message))"
+        )
+        db.execute(
+            "CREATE INDEX IF NOT EXISTS grant_opens ON grant_messages(enrollment,kind) WHERE refusal IS NULL"
+        )
+        row = db.execute(
+            "SELECT kind,restore_for,cycle,refusal FROM grant_messages WHERE enrollment=? AND message=?",
+            (enrollment, message),
+        ).fetchone()
+        if row:
+            if (kind, restore_for) != row[:2]:
+                raise PermissionError("message reused for a different operation")
+            return row[2], row[3]
+        if db.execute("SELECT 1 FROM trials WHERE grant_id=?", (enrollment,)).fetchone():
+            raise PermissionError("register a separate repeatable grant")
+        latest = db.execute(
+            "SELECT m.message,m.cycle,t.receipt,r.receipt FROM grant_messages m "
+            "LEFT JOIN trials t ON t.grant_id=m.cycle LEFT JOIN restorations r ON r.grant_id=m.cycle "
+            "WHERE m.enrollment=? AND m.kind='open' AND m.refusal IS NULL ORDER BY m.rowid DESC LIMIT 1",
+            (enrollment,),
+        ).fetchone()
+        cycle = refusal = None
+        if opening:
+            if latest:
+                state = json.loads(latest[2])["status"] if latest[2] else "pending_reconciliation"
+                restored = latest[3] and json.loads(latest[3])["status"] == "restored"
+                if state == "pending_reconciliation":
+                    refusal = "pending_reconciliation"
+                elif state == "applied" and not restored:
+                    refusal = "restore_required"
+            if not refusal:
+                cycle = "cycle-" + uuid.uuid4().hex
+        elif (
+            latest and restore_for == latest[0] and latest[2] and json.loads(latest[2])["status"] == "applied"
+        ):
+            cycle = latest[1]
+        else:
+            refusal = "restore_unmatched"
+        db.execute(
+            "INSERT INTO grant_messages VALUES (?,?,?,?,?,?)",
+            (enrollment, message, kind, restore_for, cycle, refusal),
+        )
+        return cycle, refusal
+
+
 def restore_turn(config, db, message, call_device):
     grant = config["grant"]
     with db:
         db.execute("BEGIN IMMEDIATE")
-        db.execute(
-            "CREATE TABLE IF NOT EXISTS restorations (grant_id TEXT PRIMARY KEY, message TEXT, receipt TEXT)"
-        )
         previous = db.execute("SELECT receipt FROM restorations WHERE grant_id=?", (grant,)).fetchone()
         if previous:
             return json.loads(previous[0]) if previous[0] else {"status": "pending_reconciliation"}
@@ -121,7 +186,7 @@ def restore_turn(config, db, message, call_device):
     return result
 
 
-def run_turn(config, request, call_device=device, score=model_advice):
+def run_turn(config, request, call_device=device, score=model_advice, still_enrolled=None):
     if (
         not isinstance(request, dict)
         or request.get("actor") != config["actor"]
@@ -148,7 +213,25 @@ def run_turn(config, request, call_device=device, score=model_advice):
             db.execute(
                 "CREATE TABLE IF NOT EXISTS prepared (grant_id TEXT PRIMARY KEY, trial_id TEXT NOT NULL)"
             )
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS restorations (grant_id TEXT PRIMARY KEY, message TEXT, receipt TEXT)"
+            )
+        mode = config.get("grant_mode", "single")
+        if mode not in ("single", "repeatable"):
+            raise PermissionError("unknown grant mode")
+        if mode == "repeatable":
+            if time.time() >= config["expires_at"]:
+                raise PermissionError("approval expired")
+            ref = request.get("restore_for") if text == RESTORE_REQUEST else None
+            if text == RESTORE_REQUEST and (not isinstance(ref, str) or not 0 < len(ref) <= 200):
+                raise PermissionError("restore requires the matching open message")
+            grant, refusal = reserve_repeatable(db, config, turn, text != RESTORE_REQUEST, ref)
+            if refusal:
+                return {"environment": config["environment"], "status": refusal, "executed": False}
+            config = {**config, "grant": grant}
         if text == RESTORE_REQUEST:
+            if still_enrolled is not None and not still_enrolled():
+                raise PermissionError("enrollment revoked")
             return restore_turn(config, db, turn, call_device)
         with db:
             db.execute("BEGIN IMMEDIATE")
@@ -201,7 +284,9 @@ def run_turn(config, request, call_device=device, score=model_advice):
                 result.update(status="already_on", power_after=True)
             elif power or action != "turn_on":
                 result["status"] = "action_held"
-            elif time.time() >= min(expiry, config["expires_at"]):
+            elif time.time() >= min(expiry, config["expires_at"]) or (
+                still_enrolled is not None and not still_enrolled()
+            ):
                 result["status"] = "approval_expired"
             else:
                 phase = "apply"
@@ -223,6 +308,8 @@ def run_turn(config, request, call_device=device, score=model_advice):
                     power_after=True,
                     gateway_ack=applied["last_write_acknowledged"],
                 )
+                if mode == "repeatable":
+                    result["restore_ref"] = turn
         except (
             OSError,
             ValueError,
@@ -264,7 +351,22 @@ class Handler(BaseHTTPRequestHandler):
             size = int(self.headers.get("Content-Length", "0"))
             if not 0 < size <= 4096 or self.headers.get_content_type() != "application/json":
                 raise ValueError("invalid request")
-            result = run_turn(config, json.loads(self.rfile.read(size)), self.server.call_device)
+
+            def still_enrolled():
+                stop = self.server.stop_directory
+                if stop and (stop / f"stop-{os.getpid()}").exists():
+                    return False
+                try:
+                    return json.loads(self.server.config_path.read_bytes()) == config
+                except (OSError, ValueError):
+                    return False
+
+            result = run_turn(
+                config,
+                json.loads(self.rfile.read(size)),
+                self.server.call_device,
+                still_enrolled=still_enrolled,
+            )
         except PermissionError:
             return self.send_error(403)
         except (ValueError, TypeError):
@@ -330,6 +432,7 @@ if __name__ == "__main__":
         server = resources.enter_context(ThreadingHTTPServer(("127.0.0.1", args.port), Handler))
         server.call_device = call_device
         server.config_path = args.config
+        server.stop_directory = args.stop_directory
         server.environment = config["environment"]
         server.auth = b"Bearer " + key
         from site_server import serve

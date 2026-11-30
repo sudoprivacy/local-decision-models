@@ -1,5 +1,7 @@
 import importlib.util
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -110,8 +112,10 @@ def test_restore_original_trial_once_even_if_reply_is_lost(tmp_path, lost_receip
 
         with pytest.raises(PermissionError):
             site.run_turn(cfg, restore, device)
+
         def score(*_):
             return {"model_action": "turn_on", "inference_ms": 1}
+
         assert site.run_turn(cfg, req, device, score)["status"] == "applied"
         with pytest.raises(PermissionError):
             site.run_turn(cfg, {**restore, "thread": "unbound"}, device)
@@ -122,3 +126,134 @@ def test_restore_original_trial_once_even_if_reply_is_lost(tmp_path, lost_receip
         assert site.run_turn(cfg, {**restore, "message": "three"}, device) == receipt
         assert gateway.mock_commands_sent == 2
         assert lamp.read() == before
+
+
+def test_repeatable_grant_keeps_cycles_and_duplicates_separate(tmp_path):
+    fixture_spec = importlib.util.spec_from_file_location(
+        "fixture", Path(site.__file__).with_name("office_lamp_fixture.py")
+    )
+    fixture = importlib.util.module_from_spec(fixture_spec)
+    fixture_spec.loader.exec_module(fixture)
+    cfg = dict(
+        actor="demo",
+        thread="bound",
+        environment="fixture",
+        ledger=tmp_path / "turn.sqlite",
+        grant="registered",
+        grant_mode="repeatable",
+        expires_at=time.time() + 300,
+    )
+    with MockGateway() as gateway:
+        lamp = fixture.LampFixture(gateway)
+        entered = threading.Event()
+        release = threading.Event()
+
+        def score(*_):
+            entered.set()
+            assert release.wait(5)
+            return {"model_action": "turn_on", "inference_ms": 1}
+
+        def turn(message, original=None, config=cfg):
+            body = {
+                "actor": config["actor"],
+                "thread": config["thread"],
+                "message": message,
+                "text": "打开办公室演示灯",
+            }
+            if original:
+                body.update(text=site.RESTORE_REQUEST, restore_for=original)
+            return site.run_turn(config, body, lamp, score)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            running = pool.submit(turn, "open-0")
+            assert entered.wait(5)
+            try:
+                assert turn("open-0")["status"] == "pending_reconciliation"
+                assert turn("racing")["status"] == "pending_reconciliation"
+            finally:
+                release.set()
+            assert running.result()["restore_ref"] == "open-0"
+        assert turn("another-open")["status"] == "restore_required"
+        assert turn("restore-0", "open-0")["status"] == "restored"
+        for i in range(1, 5):
+            original = f"open-{i}"
+            assert turn(original)["restore_ref"] == original
+            assert turn("restore-0", "open-0")["status"] == "restored"  # historical receipt
+            assert turn(f"stale-{i}", "open-0")["status"] == "restore_unmatched"
+            assert lamp.read()["p"] is True
+            assert turn(f"restore-{i}", original)["status"] == "restored"
+            assert turn("another-open")["status"] == "restore_required"
+        with pytest.raises(PermissionError):
+            turn("restore-0", "open-4")
+        with pytest.raises(PermissionError):
+            turn("cross-scope", config={**cfg, "thread": "other"})
+        with pytest.raises(PermissionError):
+            turn("expired", config={**cfg, "expires_at": 0})
+        assert gateway.mock_commands_sent == 10 and lamp.read()["p"] is False
+
+
+def test_repeatable_grant_holds_after_ambiguous_write(tmp_path):
+    cfg = dict(
+        actor="a",
+        thread="t",
+        environment="fixture",
+        ledger=tmp_path / "turn.sqlite",
+        grant="g",
+        grant_mode="repeatable",
+        expires_at=time.time() + 300,
+    )
+    operations = []
+
+    def device(_cfg, *args):
+        operations.append(args[0])
+        if args[0] == "apply":
+            raise TimeoutError
+        return dict(
+            trial_id="original",
+            requested_power="on",
+            restore_power="off",
+            status="prepared",
+            write_attempts_upper_bound=0,
+            confirmation_expires_at_unix=time.time() + 60,
+        )
+
+    def score(*_):
+        return dict(model_action="turn_on", inference_ms=1)
+
+    for message in ("one", "two", "one"):
+        body = dict(actor="a", thread="t", text="打开办公室演示灯", message=message)
+        assert site.run_turn(cfg, body, device, score)["status"] == "pending_reconciliation"
+    assert operations == ["prepare", "apply"]
+
+
+def test_revocation_during_inference_suppresses_dispatch(tmp_path):
+    cfg = dict(
+        actor="demo",
+        thread="bound",
+        environment="fixture",
+        grant="registered",
+        grant_mode="repeatable",
+        expires_at=time.time() + 120,
+        ledger=tmp_path / "turn.sqlite",
+    )
+    active = True
+    req = dict(actor="demo", thread="bound", message="open", text="打开办公室演示灯")
+
+    def prepare(_cfg, action, *_args):
+        assert action == "prepare"
+        return dict(
+            trial_id="t",
+            requested_power="on",
+            restore_power="off",
+            status="prepared",
+            write_attempts_upper_bound=0,
+            confirmation_expires_at_unix=time.time() + 60,
+        )
+
+    def score(*_args):
+        nonlocal active
+        active = False
+        return dict(model_action="turn_on", inference_ms=1)
+
+    receipt = site.run_turn(cfg, req, prepare, score, still_enrolled=lambda: active)
+    assert receipt["executed"] is False and receipt["status"] == "approval_expired"

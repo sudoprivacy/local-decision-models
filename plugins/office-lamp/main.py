@@ -78,6 +78,26 @@ def read_status(policy):
         conn.close()
 
 
+def last_restore_ref(messages):
+    for previous in reversed(messages):
+        if not isinstance(previous, AIMessage):
+            continue
+        ref = previous.additional_kwargs.get("office_lamp_restore_ref")
+        if not ref and isinstance(previous.content, str):
+            # Transcript reloads may retain only the rendered assistant text.
+            label, sep, payload = previous.content.partition("\n\n")
+            if sep and label in {"办公室演示灯 · 网关已读回开启", "模拟设备 · 网关已读回开启"}:
+                try:
+                    saved = json.loads(payload)
+                except ValueError:
+                    continue
+                if isinstance(saved, dict) and saved.get("status") == "applied":
+                    ref = saved.get("restore_ref")
+        if isinstance(ref, str) and 0 < len(ref) <= 200:
+            return ref
+    return None
+
+
 def route(request):
     policy_path = Path(
         os.environ.get("MOSSWORK_LAMP_BINDING", str(Path.home() / ".mosswork/office-lamp-binding.json"))
@@ -104,9 +124,17 @@ def route(request):
         text = text[0].get("text")
     if isinstance(text, str) and text.strip() in STATUS_REQUESTS:
         return ModelResponse(result=[AIMessage(content=read_status(policy))])
-    if not isinstance(text, str) or text.strip() not in {"打开办公室演示灯", "打开办公室的演示灯", "恢复办公室演示灯"}:
+    if not isinstance(text, str) or text.strip() not in {
+        "打开办公室演示灯",
+        "打开办公室的演示灯",
+        "恢复办公室演示灯",
+    }:
         return ModelResponse(
-            result=[AIMessage(content="可输入「查看办公室演示灯状态」「打开办公室演示灯」或「恢复办公室演示灯」。")]
+            result=[
+                AIMessage(
+                    content="可输入「查看办公室演示灯状态」「打开办公室演示灯」或「恢复办公室演示灯」。"
+                )
+            ]
         )
     # Windows Docker Desktop reaches the host loopback through its internal DNS name.
     host = policy["host"]
@@ -119,6 +147,11 @@ def route(request):
         "message": last.id,
         "text": text.strip(),
     }
+    if body["text"] == "恢复办公室演示灯":
+        ref = last_restore_ref(messages[:-1])
+        if ref:
+            body["restore_for"] = ref
+    metadata = {}
     reply = "尚未取得现场回执。请核对现场账本后再安排下一次试验。"
     try:
         conn.request(
@@ -143,7 +176,11 @@ def route(request):
                 "observation_failed": "未取得目标灯的有效读数",
                 "approval_expired": "本次授权已到期",
                 "pending_reconciliation": "执行结果待现场核对",
+                "restore_required": "上一轮开灯仍待恢复，请输入「恢复办公室演示灯」",
+                "restore_unmatched": "此次恢复未匹配当前开灯记录，请核对现场账本",
             }
+            if receipt.get("status") == "applied" and receipt.get("restore_ref") == last.id:
+                metadata["office_lamp_restore_ref"] = last.id
             reply = (
                 label + " · " + summary[receipt["status"]] + "\n\n" + json.dumps(receipt, ensure_ascii=False)
             )
@@ -151,7 +188,7 @@ def route(request):
         pass
     finally:
         conn.close()
-    return ModelResponse(result=[AIMessage(content=reply)])
+    return ModelResponse(result=[AIMessage(content=reply, additional_kwargs=metadata)])
 
 
 class LampTurn(AgentMiddleware):

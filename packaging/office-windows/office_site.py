@@ -106,10 +106,14 @@ def validated_configs(profile):
     if min(map(len, keys)) < 32 or len(set(keys)) != 3:
         raise ValueError("Separate status, write and model credentials are required")
     if not isinstance(control["grant"], str) or not control["grant"]:
-        raise ValueError("Missing single-use grant")
+        raise ValueError("Missing grant ID")
+    mode = control.get("grant_mode", "single")
+    if mode not in ("single", "repeatable"):
+        raise ValueError("Unsupported grant mode")
     configs["turn"] = {
         **base,
         "grant": control["grant"],
+        **({"grant_mode": mode, "target": target} if mode != "single" else {}),
         "port": ports["turn"],
         "environment": "office",
         "ledger": str(DATA / "turns.sqlite"),
