@@ -2,13 +2,21 @@
 
 ## 在办公室 Windows 安装现场服务
 
-**在与易来网关同一局域网的 Windows x64 电脑上安装。** 下载 [MossWork Office Gateway 0.3.1 离线安装包](../packaging/office-windows/releases/MossWork-Office-Gateway-0.3.1-x64.msi) 和 [SHA-256 校验文件](../packaging/office-windows/releases/MossWork-Office-Gateway-0.3.1-x64.msi.sha256)。包内已有 Python 和依赖。双击 MSI 即可安装，开始菜单中选择 **MossWork Office Gateway → Enroll site profile** 导入本场地的私有配置。管理员也可将安装和导入合为一条命令。
+**在与易来网关同一局域网的 Windows x64 电脑上安装。** 下载 [MossWork Office Gateway 0.3.2 离线安装包](../packaging/office-windows/releases/MossWork-Office-Gateway-0.3.2-x64.msi) 和 [SHA-256 校验文件](../packaging/office-windows/releases/MossWork-Office-Gateway-0.3.2-x64.msi.sha256)。包内已有 Python 和依赖。双击 MSI 即可安装，开始菜单中选择 **MossWork Office Gateway → Enroll site profile** 导入本场地的私有配置。管理员也可将安装和导入合为一条命令。
 
 ```powershell
-msiexec /i "MossWork-Office-Gateway-0.3.1-x64.msi" PROFILEPATH="C:\OfficeDemo\site.private.json" /qn /norestart
+msiexec /i "MossWork-Office-Gateway-0.3.2-x64.msi" PROFILEPATH="C:\OfficeDemo\site.private.json" /qn /norestart
 ```
 
 场地配置将已登记的网关、灯、MossWork 账号和会话绑定在一起。[配置示例](../packaging/office-windows/site-profile.example.json) 只说明字段。只读场地只填查询所需字段，省略 `control`。启用写入时引用办公室已核准的单灯策略、执行模块和凭据，并接通下文的私有转发。在开始菜单用 **Office gateway status** 查看实际监听的服务，重启电脑后用 **Start office gateway** 恢复服务。安装时没有场地配置会进入等待登记状态。
+
+**准备单灯凭据。** 从 0.3.2 起，安装目录自带 `scripts\provision_office_lamp_credentials.py`。管理员先登记只读场地，在同一 `read-profile` 目录放置匹配账号、会话、目标灯且仍有效的待启用控制配置。用包内解释器运行下面的命令，由凭据管理程序通过标准输入交付一个 UTF-8 JSON 对象。
+
+```text
+runtime\python.exe -B scripts\provision_office_lamp_credentials.py --profile <待启用配置的完整路径>
+```
+
+交付对象的 `profile_sha256` 是配置原始字节的 SHA-256 小写摘要，`web_key` 对应已绑定会话的网页服务凭据，`model_key` 对应住宅模型推理服务。工具核对当前登记、凭据目录和文件的 Windows ACL，在现场生成独立的主人凭据。首次交付返回创建数量，重复交付相同配置和凭据返回创建 0；已有凭据冲突时退出并保留原值。现场策略继续由管理员按第 6 节登记。凭据交付过程的实体指令数为 0。
 
 2026-11-30 已从网页主机经独立 SSH 身份在办公室安装 0.2.1。传输后在办公室核对 MSI 的完整 SHA-256，Windows Installer 完成安装和只读场地登记，退出码为 0。断开安装会话后，从另一连接在办公室本机请求已安装的查询服务，收到 HTTP 200，回执匹配本次请求并含有在线、电源和读取时间。此轮实体命令为零。网页主机此前也完成了离线安装、升级和重复安装测试。
 

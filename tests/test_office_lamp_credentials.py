@@ -1,0 +1,76 @@
+import hashlib
+import importlib.util
+import json
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="Windows site credential storage")
+source = Path(__file__).resolve().parents[1] / "scripts/provision_office_lamp_credentials.py"
+spec = importlib.util.spec_from_file_location("provision_office_lamp_credentials", source)
+credentials = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(credentials)
+
+
+@pytest.fixture
+def site(tmp_path):
+    data = tmp_path / "OfficeGateway"
+    data.mkdir()
+    sid = subprocess.check_output(["whoami", "/user", "/fo", "csv", "/nh"]).decode("mbcs").split('"')[-2]
+    subprocess.run(["icacls", data, "/inheritance:r", "/grant:r", f"*{sid}:(OI)(CI)F"], check=True)
+    folder = data / "read-profile"
+    folder.mkdir()
+    target = {"gateway_identity": "synthetic", "room_id": 1, "node_id": 2, "product_type": 3}
+    common = {"actor": "synthetic", "thread": "test", "expires_at": int(time.time()) + 300}
+    (folder / "status.key").write_bytes(b"s" * 40)
+    (data / "status.json").write_text(
+        json.dumps({**common, **target, "status_key_file": str(folder / "status.key")})
+    )
+    profile = folder / "pending.json"
+    control = {"web_key_file": "write.key", "model_key_file": "model.key", "owner_token_file": "owner.key"}
+    profile.write_text(
+        json.dumps(
+            {
+                **common,
+                "schema_version": 1,
+                "target": target,
+                "status_key_file": "status.key",
+                "control": control,
+            }
+        )
+    )
+    delivery = {
+        "profile_sha256": hashlib.sha256(profile.read_bytes()).hexdigest(),
+        "web_key": "w" * 40,
+        "model_key": "m" * 40,
+    }
+    return data, profile, delivery
+
+
+def test_idempotent_delivery_preserves_owner_and_conflicting_keys(site):
+    data, profile, delivery = site
+    assert credentials.provision(*site)["created"] == 3
+    owner = profile.with_name("owner.key").read_bytes()
+    assert credentials.provision(*site)["created"] == 0
+    with pytest.raises(ValueError, match="nothing replaced"):
+        credentials.provision(data, profile, {**delivery, "web_key": "x" * 40})
+    assert profile.with_name("write.key").read_bytes() == delivery["web_key"].encode()
+    assert profile.with_name("owner.key").read_bytes() == owner
+
+
+@pytest.mark.parametrize("problem", ["different enrollment", "wider ACL", "same credentials"])
+def test_reject_before_creating_keys(site, problem):
+    data, profile, delivery = site
+    if problem == "different enrollment":
+        state = json.loads((data / "status.json").read_bytes())
+        (data / "status.json").write_text(json.dumps({**state, "node_id": 7}))
+    elif problem == "wider ACL":
+        subprocess.run(["icacls", profile.parent, "/grant", "*S-1-5-32-545:(OI)(CI)R"], check=True)
+    else:
+        delivery["web_key"] = delivery["model_key"]
+    with pytest.raises(ValueError):
+        credentials.provision(data, profile, delivery)
+    assert not any(profile.with_name(name).exists() for name in ("write.key", "model.key", "owner.key"))
