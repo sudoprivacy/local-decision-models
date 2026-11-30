@@ -140,7 +140,7 @@ def route(request):
     host = policy["host"]
     if host not in LOCAL_HOSTS:
         raise ValueError("site bridge must be local to this web host")
-    conn = http.client.HTTPConnection(host, policy["port"], timeout=200)
+    conn = http.client.HTTPConnection(host, policy["port"], timeout=10)
     body = {
         "actor": policy["actor"],
         "thread": policy["thread"],
@@ -152,8 +152,15 @@ def route(request):
         if ref:
             body["restore_for"] = ref
     metadata = {}
-    reply = "尚未取得现场回执。请核对现场账本后再安排下一次试验。"
+    reply = "已尝试提交指令，执行结果待核对。请先查看现场账本，再决定是否重试。"
     try:
+        try:
+            conn.connect()
+            conn.sock.settimeout(200)  # The established bridge can wait for a slow field read or model turn.
+        except OSError:
+            return ModelResponse(
+                result=[AIMessage(content="网页未能连接现场控制通道，本条指令未发送到办公室。")]
+            )
         conn.request(
             "POST",
             "/lamp-turn",
@@ -166,7 +173,16 @@ def route(request):
             reply = "本次会话或操作没有可用的现场授权。"
         elif response.status == 200 and len(raw) <= 4096:
             receipt = json.loads(raw)
-            label = "模拟设备" if receipt.get("environment") == "fixture" else "办公室演示灯"
+            if not isinstance(receipt, dict):
+                raise ValueError("invalid site receipt")
+            if receipt.get("status") == "pending_reconciliation" and "environment" not in receipt:
+                return ModelResponse(result=[AIMessage(content=reply)])
+            label = {"fixture": "模拟设备", "office": "办公室演示灯"}[receipt["environment"]]
+            if receipt.get("status") in {"applied", "restored"} and (
+                receipt.get("executed") is not True
+                or receipt.get("power_after") is not (receipt["status"] == "applied")
+            ):
+                raise ValueError("incomplete power readback")
             summary = {
                 "applied": "网关已读回开启",
                 "restored": "网关已读回原来的关闭状态",

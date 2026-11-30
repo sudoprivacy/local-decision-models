@@ -1,0 +1,88 @@
+"""Transport regressions for the MossWork plug-in, run in its deployed runtime."""
+
+import importlib.util
+import json
+import os
+import runpy
+import socket
+import tempfile
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+
+@unittest.skipUnless(importlib.util.find_spec("moss_harness"), "requires the MossWork runtime")
+class OfficeLampMiddlewareTests(unittest.TestCase):
+    def setUp(self):
+        source = Path(__file__).resolve().parents[1] / "plugins/office-lamp/main.py"
+        self.route = runpy.run_path(str(source))["route"]
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.binding = Path(folder.name) / "binding.json"
+        self.enterContext(patch.dict(os.environ, {"MOSSWORK_LAMP_BINDING": str(self.binding)}))
+        cfg = {"configurable": {"thread_id": "test-thread", "user": "test-user"}}
+        self.enterContext(patch.dict(self.route.__globals__, {"runtime_config": lambda _: cfg}))
+
+    def turn(self, port):
+        from langchain_core.messages import HumanMessage
+
+        self.binding.write_text(
+            json.dumps(
+                dict(actor="test-user", thread="test-thread", host="127.0.0.1", port=port, service_key="test")
+            ),
+            encoding="utf-8",
+        )
+        request = SimpleNamespace(
+            state={"messages": [HumanMessage(content="打开办公室演示灯", id="test-turn")]}
+        )
+        return self.route(request).result[0].content
+
+    def test_unconnected_socket_reports_nothing_sent(self):
+        with socket.socket() as reserved:
+            reserved.bind(("127.0.0.1", 0))
+            self.assertIn("本条指令未发送到办公室", self.turn(reserved.getsockname()[1]))
+
+    def test_receipt_loss_and_invalid_readbacks_never_report_success(self):
+        requests = []
+        response = None
+
+        class Field(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                requests.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+                if response is None:
+                    return  # The request arrived, then the reply was lost.
+                raw = json.dumps(response).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        with HTTPServer(("127.0.0.1", 0), Field) as server:
+            worker = threading.Thread(target=server.serve_forever)
+            worker.start()
+            try:
+                good = dict(environment="fixture", status="applied", executed=True, power_after=True)
+                for response in (
+                    None,
+                    {},
+                    [],
+                    {**good, "environment": "unknown"},
+                    {**good, "power_after": False},
+                ):
+                    self.assertIn("执行结果待核对", self.turn(server.server_port))
+                response = good
+                self.assertIn("模拟设备 · 网关已读回开启", self.turn(server.server_port))
+                self.assertEqual(len(requests), 6)
+            finally:
+                server.shutdown()
+                worker.join()
+
+
+if __name__ == "__main__":
+    unittest.main()
