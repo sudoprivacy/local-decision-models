@@ -1,4 +1,4 @@
-"""Chat Completions adapter for one simulated lamp. No device transport is present."""
+"""Score a lamp preview or a caller-supplied observation. The provider has no device transport."""
 
 import argparse
 import copy
@@ -17,6 +17,31 @@ from pathlib import Path
 
 MODEL = "home-decision-9b"
 MAX_ENVELOPE = 2 * 1024 * 1024
+OBSERVATION_PREFIX = "residential.lamp.observation.v1\n"
+
+
+def read_observation(messages):
+    frames = [
+        m["content"]
+        for m in messages
+        if isinstance(m, dict)
+        and m.get("role") == "system"
+        and isinstance(m.get("content"), str)
+        and m["content"].startswith(OBSERVATION_PREFIX)
+    ]
+    if not frames:
+        return None
+    if len(messages) != 2 or len(frames) != 1:
+        raise ValueError("one observation and one user turn required")
+    obs = json.loads(frames[0][len(OBSERVATION_PREFIX) :])
+    if (
+        not isinstance(obs, dict)
+        or set(obs) != {"online", "power"}
+        or obs["online"] is not True
+        or type(obs["power"]) is not bool
+    ):
+        raise ValueError("expected a currently online lamp and a boolean power reading")
+    return obs
 
 
 def last_user_text(messages):
@@ -123,6 +148,35 @@ class Scorer:
             list(CHOICES),
         )
 
+    def observed_power(self, text, obs):
+        # For this advice interface, the caller has just queried the bound gateway.
+        # The protocol supplies no timestamp from the lamp itself.
+        state = {
+            "home_profile": {"room": "办公室演示区"},
+            "devices": [
+                {
+                    "id": "demo-light",
+                    "kind": "light",
+                    "online": True,
+                    "state_fresh": True,
+                    "properties": {"p": obs["power"]},
+                }
+            ],
+            "trigger": "user_request",
+            "user_request": text,
+            "property_schema": self.state["property_schema"],
+            "decision_rules": self.state["decision_rules"],
+        }
+        action, elapsed = self.choose(state, self.question, self.actions)
+        return {
+            "mode": "advice",
+            "model": MODEL,
+            "power_before": obs["power"],
+            "model_action": action,
+            "executed": False,
+            "inference_ms": elapsed,
+        }
+
     def __call__(self, text, reference):
         brightness = self.brightness.run(text, reference, self.brightness_choice)
         if brightness is not None:
@@ -203,6 +257,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("the scorer accepts text-only requests")
             messages = query.get("messages")
             text = last_user_text(messages)
+            observation = read_observation(messages)
             reference = None
             if (
                 len(messages) == 2
@@ -223,7 +278,12 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(400, {"error": {"message": str(exc)[:120]}})
         try:
             content = json.dumps(
-                self.server.score(text, reference), ensure_ascii=False, indent=2, allow_nan=False
+                self.server.score.observed_power(text, observation)
+                if observation is not None
+                else self.server.score(text, reference),
+                ensure_ascii=False,
+                indent=2,
+                allow_nan=False,
             )
         except Exception as exc:
             logging.error("Scoring failed (%s)", type(exc).__name__)

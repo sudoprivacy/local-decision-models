@@ -1,0 +1,265 @@
+"""Loopback bridge for one operator-approved MossWork turn on a bound office lamp."""
+
+import argparse
+import hmac
+import http.client
+import json
+import sqlite3
+import subprocess
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import urlsplit
+
+REQUESTS = {"打开办公室演示灯", "打开办公室的演示灯"}
+MODEL = "home-decision-9b"
+
+
+def model_advice(config, text, power):
+    dest = urlsplit(config["model_origin"])
+    local = dest.scheme == "http" and dest.hostname in ("127.0.0.1", "localhost", "::1")
+    if (
+        (not local and dest.scheme != "https")
+        or dest.path not in ("", "/")
+        or not dest.hostname
+        or dest.username
+        or dest.password
+        or dest.query
+        or dest.fragment
+    ):
+        raise ValueError("expected private HTTPS or forwarded loopback model origin")
+    conn_type = http.client.HTTPConnection if local else http.client.HTTPSConnection
+    conn = conn_type(dest.hostname, dest.port, timeout=100)
+    key = Path(config["model_key_file"]).read_text().strip()
+    observation = json.dumps({"online": True, "power": power})
+    payload = {
+        "model": MODEL,
+        "messages": [
+            {"role": "system", "content": "residential.lamp.observation.v1\n" + observation},
+            {"role": "user", "content": text},
+        ],
+    }
+    try:
+        conn.request(
+            "POST",
+            "/v1/chat/completions",
+            json.dumps(payload).encode(),
+            {"Content-Type": "application/json", "Authorization": "Bearer " + key},
+        )
+        response = conn.getresponse()
+        if response.status != 200:
+            raise ValueError("model unavailable")
+        body = response.read(65537)
+        if len(body) > 65536:
+            raise ValueError("oversized model result")
+        advice = json.loads(json.loads(body)["choices"][0]["message"]["content"])
+    finally:
+        conn.close()
+    if (
+        advice.get("mode") != "advice"
+        or advice.get("model") != MODEL
+        or advice.get("executed") is not False
+        or advice.get("power_before") is not power
+    ):
+        raise ValueError("invalid observation receipt")
+    return advice
+
+
+def device(config, *args):
+    secret = Path(config["owner_token_file"]).read_bytes().strip()
+    proc = subprocess.run([*config["lamp_cli"], *args], input=secret + b"\n", capture_output=True, timeout=45)
+    if proc.returncode or len(proc.stdout) > 65536:
+        raise ValueError("site tool failed")
+    return json.loads(proc.stdout)
+
+
+def run_turn(config, request, call_device=device, score=model_advice):
+    if (
+        not isinstance(request, dict)
+        or request.get("actor") != config["actor"]
+        or request.get("thread") != config["thread"]
+    ):
+        raise PermissionError("actor or conversation outside grant")
+    text = request.get("text")
+    turn = request.get("message")
+    if (
+        not isinstance(text, str)
+        or text not in REQUESTS
+        or not isinstance(turn, str)
+        or not 0 < len(turn) <= 200
+    ):
+        raise PermissionError("request outside grant")
+    grant = config["grant"]
+    # Commit the reservation before prepare. A crash or lost HTTP response cannot replay apply.
+    db = sqlite3.connect(config["ledger"], timeout=5)
+    try:
+        with db:
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS trials (grant_id TEXT PRIMARY KEY, message TEXT NOT NULL, receipt TEXT)"
+            )
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS prepared (grant_id TEXT PRIMARY KEY, trial_id TEXT NOT NULL)"
+            )
+            db.execute("BEGIN IMMEDIATE")
+            previous = db.execute("SELECT message,receipt FROM trials WHERE grant_id=?", (grant,)).fetchone()
+            if previous:
+                if previous[0] != turn:
+                    raise PermissionError("single-use approval already reserved")
+                return json.loads(previous[1]) if previous[1] else {"status": "pending_reconciliation"}
+            if time.time() >= config["expires_at"]:
+                raise PermissionError("approval expired")
+            db.execute("INSERT INTO trials VALUES (?,?,NULL)", (grant, turn))
+        start = time.perf_counter()
+        result = {"environment": config["environment"], "status": "observation_failed", "executed": False}
+        phase = "prepare"
+        try:
+            observation = call_device(config, "prepare", "on")
+            status = observation["status"]
+            power = observation["restore_power"] == "on"
+            trial = observation["trial_id"]
+            expiry = observation["confirmation_expires_at_unix"]
+            if (
+                not isinstance(trial, str)
+                or not trial
+                or observation["requested_power"] != "on"
+                or observation["restore_power"] not in ("on", "off")
+                or status != ("no_change" if power else "prepared")
+                or observation["write_attempts_upper_bound"] != 0
+            ):
+                raise ValueError("unverified preparation")
+            with db:
+                db.execute("INSERT INTO prepared VALUES (?,?)", (grant, trial))
+            phase = "score"
+            result.update(
+                power_before=power,
+                observation_source="gateway_query",
+                device_reported_at=None,
+                prepare_ms=round((time.perf_counter() - start) * 1000),
+            )
+            scoring = time.perf_counter()
+            advice = score(config, text, power)
+            action = advice["model_action"]
+            result.update(
+                model_action=action,
+                model_ms=advice["inference_ms"],
+                model_roundtrip_ms=round((time.perf_counter() - scoring) * 1000),
+            )
+            if power and action == "keep":
+                result.update(status="already_on", power_after=True)
+            elif power or action != "turn_on":
+                result["status"] = "action_held"
+            elif time.time() >= min(expiry, config["expires_at"]):
+                result["status"] = "approval_expired"
+            else:
+                phase = "apply"
+                applied = call_device(config, "apply", "--confirm", trial)
+                if (
+                    applied["trial_id"] != trial
+                    or applied["status"] != "applied"
+                    or applied["requested_power"] != "on"
+                    or applied["restore_power"] != "off"
+                    or applied["write_attempts_upper_bound"] != 1
+                    or type(applied["last_write_acknowledged"]) is not bool
+                ):
+                    raise ValueError("unconfirmed readback")
+                result.update(
+                    status="applied",
+                    executed=True,
+                    power_after=True,
+                    gateway_ack=applied["last_write_acknowledged"],
+                )
+        except (
+            OSError,
+            ValueError,
+            TypeError,
+            KeyError,
+            IndexError,
+            subprocess.TimeoutExpired,
+            http.client.HTTPException,
+        ):
+            result["status"] = {
+                "prepare": "observation_failed",
+                "score": "scoring_failed",
+                "apply": "pending_reconciliation",
+            }[phase]
+            if phase == "apply":
+                result["executed"] = None
+        result["site_ms"] = round((time.perf_counter() - start) * 1000)
+        with db:
+            db.execute("UPDATE trials SET receipt=? WHERE grant_id=?", (json.dumps(result), grant))
+        return result
+    finally:
+        db.close()
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        self.connection.settimeout(5)
+        config = self.server.config
+        if self.path != "/lamp-turn" or not hmac.compare_digest(
+            self.headers.get("Authorization", "").encode(), self.server.auth
+        ):
+            return self.send_error(403)
+        try:
+            size = int(self.headers.get("Content-Length", "0"))
+            if not 0 < size <= 4096 or self.headers.get_content_type() != "application/json":
+                raise ValueError("invalid request")
+            result = run_turn(config, json.loads(self.rfile.read(size)))
+        except PermissionError:
+            return self.send_error(403)
+        except (ValueError, TypeError):
+            return self.send_error(400)
+        body = json.dumps(result).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", type=Path, required=True)
+    parser.add_argument("--port", type=int, default=18770)
+    parser.add_argument(
+        "--warm-model",
+        action="store_true",
+        help="Qualify the model on two synthetic power readings before a demo",
+    )
+    args = parser.parse_args()
+    config = json.loads(args.config.read_bytes())
+    if args.warm_model:
+        for power, expected in ((False, "turn_on"), (True, "keep")):
+            started = time.perf_counter()
+            advice = model_advice(config, "打开办公室演示灯", power)
+            if advice["model_action"] != expected:
+                raise ValueError("warmup power contrast failed")
+            print(
+                json.dumps(
+                    {
+                        "synthetic": True,
+                        "action": expected,
+                        "roundtrip_ms": round(1000 * (time.perf_counter() - started)),
+                    }
+                )
+            )
+        raise SystemExit(0)
+    if (
+        config["environment"] not in ("office", "fixture")
+        or not isinstance(config["lamp_cli"], list)
+        or not config["lamp_cli"]
+        or not config["grant"]
+        or not config["actor"]
+        or not config["thread"]
+    ):
+        parser.error("incomplete site grant")
+    key = Path(config["web_key_file"]).read_bytes().strip()
+    if len(key) < 32:
+        parser.error("a site web credential is required")
+    with ThreadingHTTPServer(("127.0.0.1", args.port), Handler) as server:
+        server.config = config
+        server.auth = b"Bearer " + key
+        server.serve_forever()

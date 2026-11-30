@@ -1,5 +1,19 @@
 # 办公室 Yeelight 接入与两端 Codex 交接
 
+## MossWork WebUI 单灯演示
+
+MossWork 网页服务和单灯程序部署在办公室 AMD64 主机上。浏览器经办公室 HTTPS 入口登录。现场程序主动调用 DGX 的专用住宅模型入口，一次开灯请求只产生一次跨站模型调用。现场凭据、真实节点 ID、试验 ID 和恢复账本留在办公室。办公室的部署需要在线验收。
+
+1. 在与网关同一 LAN 的办公室终端完成下文的实物指认、普通单灯策略及手动恢复验证。确认当前执行账号能使用 `ldm-lamp`。管理员认灯的回执单独保留。
+2. 为 MossWork 登录账号创建专用演示会话，记录服务端用户 ID 与会话 ID。管理员上传并启用 `plugins/office-lamp` 目录的 ZIP。插件使用 LangGraph 服务端的用户与会话，匹配后把原话和消息 ID 发给本机桥接程序。
+3. 建立从办公室到 DGX 的持久私有连接。使用已经登记的 SSH 主机指纹与服务身份，通过 `ssh -N -o ExitOnForwardFailure=yes -o StrictHostKeyChecking=yes -L 127.0.0.1:18769:127.0.0.1:26820 <dgx>` 只转发模型入口。现场使用该入口的专用模型密钥。若走 tailnet，记录 `tailscale ping <peer>` 显示的 direct 或 relay 及 RTT。
+4. 在现场私有目录配置 `site.json`。字段为 `actor`、`thread`（字符串）、`grant`（本次唯一授权 ID）、`expires_at`（Unix 秒）、`environment`（实机为 `office`）、`ledger`（SQLite 绝对路径）、`lamp_cli`（受保护的可执行文件及固定参数数组）、`owner_token_file`、`web_key_file`、`model_key_file`（独立受保护的文件路径）、`model_origin`（本例为 `http://127.0.0.1:18769`）。运行 `python scripts/site_lamp_turn.py --config <site.json>`。终端只在回环 18770 监听。
+5. 在网页服务的受保护文件 `MOSSWORK_LAMP_BINDING`（默认 `~/.mosswork/office-lamp-binding.json`）填入相同的 `actor`、`thread`、`service_key`（对应现场 web key）、`port` 18770，以及 `host`。原生同机用 `127.0.0.1`，Windows Docker Desktop 用 `host.docker.internal`。限制服务端配置和数据目录的读取权限，将网页用户的代码执行工作区隔离。网页只需带 WebSocket 支持的 HTTPS 反向代理。
+6. 在绑定会话输入「打开办公室演示灯」。现场的 `prepare on` 先读取指定灯并保存基线；DGX 对原话与网关刚读到的电源状态评分。已开且模型选择保持时返回结果。初始关且模型选择开灯时，在本次授权有效期内执行一次 `apply` 并读回。网关报告在线与读取时间属于网关观测，设备自身上报时间未知。模型收不到真实地址和操作凭据。
+7. 页面显示网关 ACK、读回电源和耗时。现场再记录实物变化。需要恢复时，操作员从私有 `prepared` 表取出该次授权对应的试验 ID，按下文步骤恢复。结果待核对时只查账本和实物，同一授权只消费一次。
+
+演示开始前可运行 `python scripts/site_lamp_turn.py --config <site.json> --warm-model`。该命令对两种合成电源读数做真实模型评分，不调用现场灯具程序。计时分别记录网页按回车到显示回执、模型往返和网关操作。要量到灯真正发光的时刻，需要同步现场观测。
+
 更新于 2026-11-24。适用于已经安装、配置并在线的 Yeelight Pro 网关。目标是在与网关同一局域网的电脑上复用接入程序，先完成只读现场验证，再推进单灯受控操作和模型影子评估。
 
 这是一份交接说明，不代表办公室已经验收。接收端先读本文件、[AGENTS.md](../AGENTS.md)、[README.md](../README.md)、[验收边界](acceptance.md)，再读与当前步骤有关的代码。完整聊天记录不是运行依赖。
