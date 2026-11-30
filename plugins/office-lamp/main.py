@@ -4,6 +4,7 @@ import asyncio
 import http.client
 import json
 import os
+import socket
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -27,7 +28,10 @@ def read_status(policy):
     nonce = uuid.uuid4().hex
     body = {"actor": policy["actor"], "thread": policy["thread"], "request_id": nonce}
     conn = http.client.HTTPConnection(host, binding["port"], timeout=25)
+    connected = False
     try:
+        conn.connect()
+        connected = True
         conn.request(
             "POST",
             "/lamp-status",
@@ -36,8 +40,14 @@ def read_status(policy):
         )
         response = conn.getresponse()
         raw = response.read(4097)
-        if response.status != 200 or len(raw) > 4096:
-            raise ValueError("no observation")
+        if response.status == 403:
+            return "现场查询服务未接受本次会话的查询授权，当前灯态未知。"
+        if response.status == 503:
+            return "现场服务未取得绑定灯具的有效读数，当前灯态未知。"
+        if response.status != 200:
+            return f"现场查询服务返回 HTTP {response.status}，当前灯态未知。"
+        if len(raw) > 4096:
+            raise ValueError("oversized observation")
         receipt = json.loads(raw)
         if receipt["request_id"] != nonce or type(receipt["online"]) is not bool:
             raise ValueError("unmatched observation")
@@ -52,8 +62,18 @@ def read_status(policy):
         else:
             state = "在线，开关状态未知"
         return f"办公室演示灯{state}。网关读取时间为北京时间 {when}。"
-    except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError, OverflowError):
-        return "本次没有取得网关的有效读数，当前灯态未知。"
+    except socket.gaierror:
+        return "网页服务未能解析只读通道的主机名，当前灯态未知。"
+    except TimeoutError:
+        if connected:
+            return "现场查询回执超时，当前灯态未知。"
+        return "网页服务连接只读通道超时，当前灯态未知。"
+    except ConnectionRefusedError:
+        return "网页服务连接只读通道时被拒绝，当前灯态未知。"
+    except OSError:
+        return "网页与现场查询服务的网络连接中断，当前灯态未知。"
+    except (http.client.HTTPException, ValueError, KeyError, TypeError, OverflowError):
+        return "现场查询回执未通过校验，当前灯态未知。"
     finally:
         conn.close()
 
