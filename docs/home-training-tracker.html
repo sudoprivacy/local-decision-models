@@ -209,7 +209,7 @@
       <a href="#next"><small>05</small>下一步</a>
       <a href="#evidence"><small>06</small>证据与维护</a>
     </nav>
-    <div class="side-foot"><strong>源文件在 Git · 展示在 ShareOne</strong>每轮保留配置、结果与判断。<br>2026-11-29 · SudoWork 亮度与偏好</div>
+    <div class="side-foot"><strong>源文件在 Git · 展示在 ShareOne</strong>每轮保留配置、结果与判断。<br>2026-11-30 · MossWork 模型接口</div>
   </aside>
   <main class="main" id="main">
     <div class="topline"><span><span class="mobile-brand">LOCAL DECISIONS / </span>项目记录 · 住宅决策模型</span><div class="top-actions"><span>更新于 2026.11.29</span><button class="print" type="button" id="print-page">打印 / PDF</button></div></div>
@@ -232,6 +232,7 @@
         <li><span class="step">M05 · 真实环境</span><span class="pill">单灯已测</span><h3>办公室真实设备验收</h3><p>现场目视确认只有一盏亮起。恢复后，四盏灯的电源、亮度、色温及在线状态均与初始快照一致。</p></li>
         <li><span class="step">M06 · 另一家庭</span><span class="pill neutral">待验收</span><h3>首次接入与日常体验</h3><p>用另一台盒子验证首次接入、家庭权限、人工操作和模型停机回退。</p></li>
       </ol>
+      <div class="update-note" id="mosswork-decision-provider"><strong>11 月 30 日 · MossWork 0.0.11 模型客户端接通 Spark</strong>使用与线上客户端下载入口同版本的 MossWork 模型调用代码，通过临时私有连接对 DGX 上的住宅 9B 做了两次合成测试。普通请求得到开灯建议，流式请求得到相对调亮建议和 50% 的目标值，模型评分分别为 433 和 279 毫秒。首轮本地请求受到系统代理干扰，改为回环直连后两种请求均通过。此次验证覆盖模型客户端与评分服务，沿用原有权重，实体写入为 0。下一项验收从已授权的 MossWork 网页会话发起，经过现场单灯执行、读回和恢复，再记录页面回执与实体延迟。</div>
       <div class="update-note" id="sudowork-brightness-preference"><strong>11 月 29 日 · SudoWork 连续六步验证默认步长、单次覆盖和确认保存</strong>同一盏合成灯每次从 40% 开始。立即调亮、单次指定、再按默认调亮依次预览为 50%、45%、50%。提出长期修改时默认仍为 10 个百分点，刷新会话后确认保存为 5，再次调亮得到 45%。四次即时请求均由原 9B 选择相对调亮，目标值由程序计算。首次评分 816 毫秒，其余三次为 281–311 毫秒。偏好提取、确认及存储走本地程序。最初沿用开关场景上下文时模型误选澄清，随后改为提供模拟灯状态和亮度配置。另测八种表达，七种符合预期，一条间接调亮请求在进入模型前就被要求澄清。本次沿用已有权重，实体写入为 0。下一步用独立收集的说法测试入口和模型，再验收现场响应。</div>
       <div class="update-note" id="sudowork-decision-preview"><strong>11 月 29 日 · 在原 SudoWork 对话中调用住宅 9B</strong>将住宅评分接口接入 SudoCode。浏览器向绑定 9B 的会话提交两次请求，每轮从同一盏已关闭的模拟灯开始。开灯请求得到单灯开灯参数，关灯请求得到保持现状，两次模型评分分别用时 431 和 459 毫秒，刷新页面后均可读回。首轮集成曾因会话上下文预算和工具声明失败，新建任务也曾在模型选择保存前使用上一个模型。现由固定会话把当轮原话交给专用评分接口。本次沿用已有检查点，实体写入为 0。下一步在预览中验证家庭调亮步长与单次覆盖，再计量按回车到现场灯光变化的时间。</div>
       <div class="update-note" id="browser-decision-preview"><strong>11 月 29 日 · 在浏览器里验证单灯指令</strong>独立本机预览页把原话和模拟灯状态送入 Spark 上已加载的 9B 新鲜度实验检查点。三次浏览器提交分别得到开灯、保持和关灯，三份 JSON 均可复制，实体写入为 0。首个评分为 1,106 毫秒，随后两次为 430 和 433 毫秒，仅计模型评分。本轮未更新权重。原 SudoWork 的本地通用模型缺少可用实例，另一菜单项的试投也返回错误。下一步是将决策请求和参数预览接入正式会话，再核对现场读数。</div>
