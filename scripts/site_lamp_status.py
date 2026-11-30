@@ -86,6 +86,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--port", type=int, default=18774)
+    parser.add_argument("--stop-directory", type=Path)
     args = parser.parse_args()
     config = json.loads(args.config.read_bytes())
     if (
@@ -106,4 +107,6 @@ if __name__ == "__main__":
     with ThreadingHTTPServer(("127.0.0.1", args.port), Handler) as server:
         server.config = config
         server.auth = b"Bearer " + key
-        server.serve_forever()
+        from site_server import serve
+
+        serve(server, args.stop_directory)

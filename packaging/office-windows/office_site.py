@@ -1,0 +1,279 @@
+"""Per-user entry point installed with the offline Windows office gateway MSI."""
+
+import argparse
+import hashlib
+import hmac
+import json
+import msvcrt
+import os
+import subprocess
+import sys
+import tempfile
+import time
+from contextlib import contextmanager
+from pathlib import Path
+
+import psutil
+
+SCRIPTS = Path(__file__).resolve().parent
+DATA = Path(os.environ["LOCALAPPDATA"]) / "LocalDecisionModels" / "OfficeGateway"
+PORTS = {"status": 18774, "turn": 18770}
+PYTHON = str(Path(sys.executable).with_name("python.exe"))
+
+
+def store(path, data):
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as output:
+        json.dump(data, output)
+    os.replace(output.name, path)
+
+
+@contextmanager
+def installation_lock():
+    DATA.mkdir(parents=True, exist_ok=True)
+    with (DATA / "install.lock").open("a+b") as handle:
+        handle.seek(0)
+        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        try:
+            yield
+        finally:
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+
+
+def validated_configs(profile):
+    doc = json.loads(profile.read_text(encoding="utf-8-sig"))
+    if doc["schema_version"] != 1:
+        raise ValueError("Unsupported site profile version")
+    base = {k: doc[k] for k in ("actor", "thread", "expires_at")}
+    if not all(isinstance(base[k], str) and base[k] for k in ("actor", "thread")):
+        raise ValueError("Missing MossWork account or thread binding")
+    if not time.time() < base["expires_at"]:
+        raise ValueError("Site approval expired")
+    ports = {**PORTS, **doc.get("ports", {})}
+    if (
+        set(ports) != set(PORTS)
+        or len(set(ports.values())) != len(ports)
+        or not all(type(port) is int and 0 < port <= 65535 for port in ports.values())
+    ):
+        raise ValueError("The two loopback ports must be distinct TCP ports")
+    target = {k: doc["target"][k] for k in ("gateway_identity", "room_id", "node_id", "product_type")}
+    if not target["gateway_identity"] or any(
+        type(target[k]) is not int for k in ("room_id", "node_id", "product_type")
+    ):
+        raise ValueError("Invalid site target")
+
+    def local_file(name):
+        p = (profile.parent / name).resolve(strict=True)
+        if not p.is_file():
+            raise ValueError("Site profile must reference regular files")
+        return str(p)
+
+    status = {
+        **base,
+        **target,
+        "port": ports["status"],
+        "status_key_file": local_file(doc["status_key_file"]),
+    }
+    if len(Path(status["status_key_file"]).read_bytes().strip()) < 32:
+        raise ValueError("Invalid status credential")
+    if doc.get("interface"):
+        status["interface"] = doc["interface"]
+    configs = {"status": status}
+    control = doc.get("control")
+    if control is None:
+        return configs
+    policy_path = Path(os.environ["PROGRAMDATA"]) / "LocalDecisionModels/single-lamp/policy.private.json"
+    policy = json.loads(policy_path.read_bytes())
+    if (
+        any(policy.get(k) != target[k] for k in ("gateway_identity", "room_id", "node_id"))
+        or policy.get("physical_target_confirmed") is not True
+        or policy.get("manual_recovery_verified") is not True
+    ):
+        raise ValueError(
+            "The installed single-lamp policy has not approved this target and its independent recovery"
+        )
+    owner = local_file(control["owner_token_file"])
+    digest = hashlib.sha256(Path(owner).read_bytes().strip()).hexdigest()
+    if not hmac.compare_digest(digest, policy["owner_token_sha256"]):
+        raise ValueError("The single-lamp owner credential does not match the installed policy")
+    archive = local_file(control["lamp_module_zip"])
+    expected = control["lamp_module_sha256"]
+    if hashlib.sha256(Path(archive).read_bytes()).hexdigest() != expected:
+        raise ValueError("Installed field CLI archive differs from the reviewed release")
+    web = local_file(control["web_key_file"])
+    model = local_file(control["model_key_file"])
+    keys = [Path(p).read_bytes().strip() for p in (status["status_key_file"], web, model)]
+    if min(map(len, keys)) < 32 or len(set(keys)) != 3:
+        raise ValueError("Separate status, write and model credentials are required")
+    if not isinstance(control["grant"], str) or not control["grant"]:
+        raise ValueError("Missing single-use grant")
+    configs["turn"] = {
+        **base,
+        "grant": control["grant"],
+        "port": ports["turn"],
+        "environment": "office",
+        "ledger": str(DATA / "turns.sqlite"),
+        "owner_token_file": owner,
+        "model_origin": "http://127.0.0.1:18769",
+        "web_key_file": web,
+        "model_key_file": model,
+        "lamp_cli": [PYTHON, "-B", str(SCRIPTS / "field_cli.py"), archive, expected],
+    }
+    return configs
+
+
+def installed_port(kind):
+    config = DATA / (kind + ".json")
+    return json.loads(config.read_bytes()).get("port", PORTS[kind]) if config.is_file() else PORTS[kind]
+
+
+def service_args(kind):
+    return [
+        "-B",
+        str(SCRIPTS / f"site_lamp_{kind}.py"),
+        "--config",
+        str(DATA / (kind + ".json")),
+        "--port",
+        str(installed_port(kind)),
+        "--stop-directory",
+        str(DATA),
+    ]
+
+
+def owned(kind):
+    args = service_args(kind)
+    for proc in psutil.process_iter(["exe", "cmdline"]):
+        try:
+            cmd = proc.info["cmdline"] or []
+            exe = proc.info["exe"] or ""
+            if os.path.normcase(exe) == os.path.normcase(PYTHON) and cmd[1:] == args:
+                return proc
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+    return None
+
+
+def listening(proc, port):
+    try:
+        return any(
+            c.status == psutil.CONN_LISTEN and c.laddr == ("127.0.0.1", port)
+            for c in proc.net_connections(kind="inet")
+        )
+    except (psutil.NoSuchProcess, psutil.AccessDenied):
+        return False
+
+
+def stop(kinds):
+    for kind in kinds:
+        p = owned(kind)
+        if p:
+            (DATA / f"stop-{p.pid}").touch()
+            p.wait(185)
+
+
+def start(profile):
+    configs = validated_configs(profile)
+    # Keep an existing enrollment and its processes intact on an incompatible reinstall.
+    for kind in PORTS:
+        active = owned(kind)
+        config = DATA / (kind + ".json")
+        if active and (
+            kind not in configs or not config.exists() or json.loads(config.read_bytes()) != configs[kind]
+        ):
+            raise ValueError("Stop the previous enrollment before changing the active profile")
+    started = []
+    try:
+        for kind, cfg in configs.items():
+            port = cfg["port"]
+            config = DATA / (kind + ".json")
+            proc = owned(kind)
+            if not proc:
+                store(config, cfg)
+                sub = subprocess.Popen(
+                    [PYTHON, *service_args(kind)],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                    close_fds=True,
+                )
+                proc = psutil.Process(sub.pid)
+                started.append(proc)
+            until = time.monotonic() + 8
+            while not listening(proc, port):
+                if time.monotonic() >= until or not proc.is_running():
+                    raise ValueError(f"{kind} process did not bind its loopback port {port}")
+                time.sleep(0.15)
+        store(DATA / "enrolled.json", {"profile": str(profile)})
+    except BaseException:
+        for proc in started:
+            if proc.is_running():
+                (DATA / f"stop-{proc.pid}").touch()
+                proc.wait(185)
+        raise
+    return {"installation": "installed", "listening": list(configs), "device_commands_sent": 0}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "action",
+        choices=["install", "start", "status", "status-ui", "stop", "choose"],
+        default="start",
+        nargs="?",
+    )
+    parser.add_argument("--profile", type=Path)
+    opt = parser.parse_args()
+    with installation_lock():
+        if opt.action == "stop":
+            stop(PORTS)
+            return {"installation": "installed", "listening": []}
+        if opt.action in ("status", "status-ui"):
+            return {
+                "installation": "installed",
+                "listening": [
+                    k for k in PORTS if (process := owned(k)) and listening(process, installed_port(k))
+                ],
+            }
+        profile = opt.profile
+        if opt.action == "choose":
+            picker = "Add-Type -AssemblyName System.Windows.Forms; $p=New-Object Windows.Forms.OpenFileDialog; $p.Filter='Office profile (*.json)|*.json'; if($p.ShowDialog() -eq 'OK'){[Console]::OutputEncoding=[Text.Encoding]::UTF8; [Console]::Write($p.FileName)}"
+            selected = subprocess.check_output(
+                ["powershell.exe", "-NoProfile", "-STA", "-Command", picker], encoding="utf-8-sig"
+            ).strip()
+            if not selected:
+                return {"installation": "installed", "enrollment": "cancelled"}
+            profile = Path(selected)
+        if not profile:
+            pointer = DATA / "enrolled.json"
+            profile = (
+                Path(json.loads(pointer.read_bytes())["profile"])
+                if pointer.exists()
+                else DATA / "site.private.json"
+            )
+        if not profile.is_file():
+            if opt.action == "install" and not opt.profile:
+                return {
+                    "installation": "installed",
+                    "enrollment": "waiting_for_site_profile",
+                    "device_commands_sent": 0,
+                }
+            raise ValueError("Select the provisioned site profile from the Start menu")
+        return start(profile.resolve(strict=True))
+
+
+if __name__ == "__main__":
+    try:
+        result = main()
+        code = 0
+    except (OSError, ValueError, KeyError, TypeError, psutil.Error) as err:
+        result = {"installation": "setup_error", "reason": str(err)[:220]}
+        code = 1
+    print(json.dumps(result, ensure_ascii=True))
+    if sys.argv[1:2] in (["start"], ["choose"], ["status-ui"]):
+        import ctypes
+
+        ctypes.windll.user32.MessageBoxW(
+            None, json.dumps(result, ensure_ascii=False, indent=2), "MossWork Office Gateway", 0
+        )
+    sys.exit(code)

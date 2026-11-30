@@ -1,5 +1,17 @@
 # 办公室 Yeelight 接入与两端 Codex 交接
 
+## 在办公室 Windows 安装现场服务
+
+**在与易来网关同一局域网的 Windows x64 电脑上安装。** 下载 [MossWork Office Gateway 0.2.1 离线安装包](../packaging/office-windows/releases/MossWork-Office-Gateway-0.2.1-x64.msi) 和 [SHA-256 校验文件](../packaging/office-windows/releases/MossWork-Office-Gateway-0.2.1-x64.msi.sha256)。包内已有 Python 和依赖。双击 MSI 即可安装，开始菜单中选择 **MossWork Office Gateway → Enroll site profile** 导入本场地的私有配置。管理员也可将安装和导入合为一条命令。
+
+```powershell
+msiexec /i "MossWork-Office-Gateway-0.2.1-x64.msi" PROFILEPATH="C:\OfficeDemo\site.private.json" /qn /norestart
+```
+
+场地配置将已登记的网关、灯、MossWork 账号和会话绑定在一起。[配置示例](../packaging/office-windows/site-profile.example.json) 只说明字段。只读场地只填查询所需字段，省略 `control`。启用写入时引用办公室已核准的单灯策略、执行模块和凭据，并接通下文的私有转发。在开始菜单用 **Office gateway status** 查看实际监听的服务，重启电脑后用 **Start office gateway** 恢复服务。安装时没有场地配置会进入等待登记状态。
+
+2026-11-30 在网页主机上实测离线安装、跨版本升级、合成只读配置登记和重复安装成功。办公室已通过网页登录和独立的单灯读取，现场安装、从 MossWork 发起实灯操作及灯具发光仍待核验。演示人员可远程查看，记录时注明观察来自摄像头、现场目视或易来后台。
+
 ## MossWork WebUI 单灯演示
 
 MossWork 网页服务运行在 AMD64 主机；单灯程序运行在网关所在 LAN。两者可同机。办公室终端缺少容器运行时时，在现有 AMD64 网页主机部署 MossWork，在办公室 Windows 仅运行 Python 桥接程序。浏览器经 HTTPS 入口登录。现场程序主动调用 DGX 的专用住宅模型入口，一次开灯请求只产生一次跨站模型调用。现场主人凭据、真实节点 ID、试验 ID 和恢复账本留在办公室。
@@ -29,7 +41,7 @@ MossWork 网页服务运行在 AMD64 主机；单灯程序运行在网关所在 
 
 保留原连接上的主机密钥校验和 `ExitOnForwardFailure=yes`。网页主机与办公室分别访问 `http://127.0.0.1:18768/api/health/ready`，确认 HTTP 200 且 `ok` 为 `true`。两端再用普通账号从浏览器打开同一专用会话。这个 HTTP 地址只用于本机回环，跨站流量由 SSH 加密。
 
-本地初测到打开会话为止。实灯验收由办公室同事在跳板机浏览器输入一次「打开办公室的演示灯」。记录现场初态、DGX 选中的动作、网关确认及读回、同事目视结果，再按试验 ID 恢复并核对其余灯具。网页等待过久时，按同一试验查询账本和灯态，保留首次提交的时间。
+实灯验收可以从网页主机或办公室浏览器发起。操作员在同一绑定会话中输入一次「打开办公室的演示灯」。记录现场初态、DGX 选中的动作、网关确认及读回，再请同事独立核对目标灯。按试验 ID 恢复并核对其余灯具。网页等待过久时，按同一试验查询账本和灯态，保留首次提交的时间。
 
 **2026-11-30 网页入口验收通过。** 办公室电脑通过临时 SSH 转发访问 `/api/health/ready` 和 `/login` 均得到 HTTP 200。现场同事在该机 Edge 初次打开时看到白屏，随后确认登录页已显示。此回执覆盖浏览器到网页主机。本次临时转发设有到期恢复；再次演示前，在办公室重新核验就绪响应和可见登录页。网页到现场服务的灯态读取、DGX 评分和实体操作仍待联合验收。
 
