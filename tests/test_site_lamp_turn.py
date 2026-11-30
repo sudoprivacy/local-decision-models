@@ -79,3 +79,46 @@ def test_single_approved_turn(tmp_path, before, action, fail, status, writes):
     with pytest.raises(PermissionError):
         site.run_turn(cfg, {**req, "message": "m2"}, device, score)
     assert calls == ["prepare", "score"] + ["apply"] * writes
+
+
+@pytest.mark.parametrize("lost_receipt", [False, True])
+def test_restore_original_trial_once_even_if_reply_is_lost(tmp_path, lost_receipt):
+    module_spec = importlib.util.spec_from_file_location(
+        "fixture", site.__file__.replace("site_lamp_turn.py", "office_lamp_fixture.py")
+    )
+    fixture = importlib.util.module_from_spec(module_spec)
+    module_spec.loader.exec_module(fixture)
+    cfg = dict(
+        actor="operator",
+        thread="bound",
+        grant="once",
+        ledger=tmp_path / "turn.sqlite",
+        expires_at=time.time() + 100,
+        environment="fixture",
+    )
+    req = dict(actor="operator", thread="bound", message="one", text="打开办公室演示灯")
+    restore = {**req, "message": "two", "text": site.RESTORE_REQUEST}
+    with MockGateway() as gateway:
+        lamp = fixture.LampFixture(gateway)
+        before = lamp.read()
+
+        def device(config, *args):
+            result = lamp(config, *args)
+            if args[0] == "restore" and lost_receipt:
+                raise TimeoutError
+            return result
+
+        with pytest.raises(PermissionError):
+            site.run_turn(cfg, restore, device)
+        def score(*_):
+            return {"model_action": "turn_on", "inference_ms": 1}
+        assert site.run_turn(cfg, req, device, score)["status"] == "applied"
+        with pytest.raises(PermissionError):
+            site.run_turn(cfg, {**restore, "thread": "unbound"}, device)
+        with pytest.raises(PermissionError):
+            site.run_turn({**cfg, "expires_at": 0}, restore, device)
+        receipt = site.run_turn(cfg, restore, device)
+        assert receipt["status"] == ("pending_reconciliation" if lost_receipt else "restored")
+        assert site.run_turn(cfg, {**restore, "message": "three"}, device) == receipt
+        assert gateway.mock_commands_sent == 2
+        assert lamp.read() == before

@@ -13,7 +13,7 @@ import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-VERSION = "0.2.1"
+VERSION = "0.3.0"
 UPGRADE = uuid.UUID("9758f762-14a1-41b8-94f6-5ed5e1184786")
 PYTHON = (
     "https://www.python.org/ftp/python/3.13.17/python-3.13.17-embed-amd64.zip",
@@ -68,7 +68,7 @@ def prepare(cache, app):
         target.mkdir(parents=True, exist_ok=True)
         for name in files:
             shutil.copyfile(folder / name, target / name)
-    for name in ("office_site.py", "field_cli.py"):
+    for name in ("office_site.py", "field_cli.py", "office_link.py"):
         shutil.copyfile(Path(__file__).with_name(name), app / "scripts" / name)
     shutil.copyfile(Path(__file__).with_name("site-profile.example.json"), app / "site-profile.example.json")
 
@@ -102,6 +102,7 @@ def wix_source(app):
     )
     child(product, "MediaTemplate", EmbedCab="yes", CompressionLevel="mszip")
     child(product, "Property", Id="PROFILEPATH", Secure="yes")
+    child(product, "Property", Id="LINKPROFILE", Secure="yes")
     child(product, "Property", Id="MSIRESTARTMANAGERCONTROL", Value="Disable")
     feature = child(product, "Feature", Id="Gateway", Title="Office Gateway", Level="1")
     target = child(product, "Directory", Id="TARGETDIR", Name="SourceDir")
@@ -144,6 +145,15 @@ def wix_source(app):
     walk(app, ins)
     entry = r"[INSTALLDIR]scripts\office_site.py"
     comp = component(menu, "start-menu")
+    child(
+        comp,
+        "RegistryValue",
+        Root="HKCU",
+        Key=r"Software\Microsoft\Windows\CurrentVersion\Run",
+        Name="MossWork Office Gateway",
+        Type="string",
+        Value=f'"[INSTALLDIR]runtime\\pythonw.exe" -B "{entry}" resume',
+    )
     child(comp, "RemoveFolder", Id="RemoveStartMenu", On="uninstall")
     for act, label in [
         ("choose", "Enroll site profile"),
@@ -161,7 +171,8 @@ def wix_source(app):
         )
     sequence = child(product, "InstallExecuteSequence")
     for key, args, when, placement in [
-        ("StopGateway", "stop", 'REMOVE="ALL"', {"Before": "RemoveFiles"}),
+        ("StopGateway", "uninstall", 'REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE', {"Before": "RemoveFiles"}),
+        ("StopForUpgrade", "stop", 'REMOVE="ALL" AND UPGRADINGPRODUCTCODE', {"Before": "StopGateway"}),
         ("StartGateway", "install", "NOT REMOVE AND NOT PROFILEPATH", {"After": "InstallFiles"}),
         (
             "EnrollGateway",
@@ -181,6 +192,19 @@ def wix_source(app):
             Return="check",
         )
         child(sequence, "Custom", Action=key, **placement).text = when
+    child(
+        product,
+        "CustomAction",
+        Id="EnrollWebLink",
+        FileKey=ids["runtime/python.exe"],
+        ExeCommand=r'-B "[INSTALLDIR]scripts\office_link.py" enroll "[LINKPROFILE]"',
+        Execute="deferred",
+        Impersonate="yes",
+        Return="check",
+    )
+    child(
+        sequence, "Custom", Action="EnrollWebLink", After="EnrollGateway"
+    ).text = "NOT REMOVE AND LINKPROFILE"
     return doc
 
 

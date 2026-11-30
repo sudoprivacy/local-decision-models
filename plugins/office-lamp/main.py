@@ -104,9 +104,9 @@ def route(request):
         text = text[0].get("text")
     if isinstance(text, str) and text.strip() in STATUS_REQUESTS:
         return ModelResponse(result=[AIMessage(content=read_status(policy))])
-    if not isinstance(text, str) or text.strip() not in {"打开办公室演示灯", "打开办公室的演示灯"}:
+    if not isinstance(text, str) or text.strip() not in {"打开办公室演示灯", "打开办公室的演示灯", "恢复办公室演示灯"}:
         return ModelResponse(
-            result=[AIMessage(content="可输入「查看办公室演示灯状态」或「打开办公室演示灯」。")]
+            result=[AIMessage(content="可输入「查看办公室演示灯状态」「打开办公室演示灯」或「恢复办公室演示灯」。")]
         )
     # Windows Docker Desktop reaches the host loopback through its internal DNS name.
     host = policy["host"]
@@ -136,6 +136,7 @@ def route(request):
             label = "模拟设备" if receipt.get("environment") == "fixture" else "办公室演示灯"
             summary = {
                 "applied": "网关已读回开启",
+                "restored": "网关已读回原来的关闭状态",
                 "already_on": "网关报告已开启，本次无需发令",
                 "action_held": "模型建议与本次操作不一致，已停止",
                 "scoring_failed": "模型未返回有效建议",

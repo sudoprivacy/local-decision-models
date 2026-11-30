@@ -2,10 +2,10 @@
 
 ## 在办公室 Windows 安装现场服务
 
-**在与易来网关同一局域网的 Windows x64 电脑上安装。** 下载 [MossWork Office Gateway 0.2.1 离线安装包](../packaging/office-windows/releases/MossWork-Office-Gateway-0.2.1-x64.msi) 和 [SHA-256 校验文件](../packaging/office-windows/releases/MossWork-Office-Gateway-0.2.1-x64.msi.sha256)。包内已有 Python 和依赖。双击 MSI 即可安装，开始菜单中选择 **MossWork Office Gateway → Enroll site profile** 导入本场地的私有配置。管理员也可将安装和导入合为一条命令。
+**在与易来网关同一局域网的 Windows x64 电脑上安装。** 下载 [MossWork Office Gateway 0.3.0 离线安装包](../packaging/office-windows/releases/MossWork-Office-Gateway-0.3.0-x64.msi) 和 [SHA-256 校验文件](../packaging/office-windows/releases/MossWork-Office-Gateway-0.3.0-x64.msi.sha256)。包内已有 Python 和依赖。双击 MSI 即可安装，开始菜单中选择 **MossWork Office Gateway → Enroll site profile** 导入本场地的私有配置。管理员也可将安装和导入合为一条命令。
 
 ```powershell
-msiexec /i "MossWork-Office-Gateway-0.2.1-x64.msi" PROFILEPATH="C:\OfficeDemo\site.private.json" /qn /norestart
+msiexec /i "MossWork-Office-Gateway-0.3.0-x64.msi" PROFILEPATH="C:\OfficeDemo\site.private.json" /qn /norestart
 ```
 
 场地配置将已登记的网关、灯、MossWork 账号和会话绑定在一起。[配置示例](../packaging/office-windows/site-profile.example.json) 只说明字段。只读场地只填查询所需字段，省略 `control`。启用写入时引用办公室已核准的单灯策略、执行模块和凭据，并接通下文的私有转发。在开始菜单用 **Office gateway status** 查看实际监听的服务，重启电脑后用 **Start office gateway** 恢复服务。安装时没有场地配置会进入等待登记状态。
@@ -15,6 +15,26 @@ msiexec /i "MossWork-Office-Gateway-0.2.1-x64.msi" PROFILEPATH="C:\OfficeDemo\si
 在已登记的网页主机上可从 PowerShell 执行 `ssh office-yeelight hostname` 核对远端身份。办公室电脑、网页主机分别持有各自的密钥，用户无需到办公室安装。单灯控制服务须另外完成现场登记。演示人员可远程核对，记录时注明观察来自摄像头、现场目视或易来后台。
 
 ## MossWork WebUI 单灯演示
+
+### 在网页主机登记连接
+
+同一个 0.3.0 MSI 支持网页主机。预先登记办公室的 SSH 主机密钥和专用账号，将以下 JSON 存入网页主机本地的 `link.private.json`。默认查询端口为 18774，可用 `local_status_port` 指定另一个网页主机回环端口，并在 MossWork 插件的 `status.port` 填同一值。安装器只在显式登记连接的机器上创建任务。
+
+```json
+{"site_ssh":"office-yeelight","mode":"status"}
+```
+
+```powershell
+msiexec /i "MossWork-Office-Gateway-0.3.0-x64.msi" LINKPROFILE="C:\OfficeDemo\link.private.json" /qn /norestart
+```
+
+已安装时可直接从开始菜单的 **Enroll site profile** 选择这个文件。连接以当前 Windows 用户身份运行，下次登录时启动。任务计划程序每分钟检查一次，同一连接只启动一个实例。现场的已登记服务在现场 Windows 用户登录时重新加载有效配置。无人登录的冷启动仍需单独部署系统服务。
+
+审核控制连接时，在办公室只对已登记的用户、来源、监听地址放行。查询模式只需 `PermitOpen 127.0.0.1:18774`。控制模式另需允许到现场 `127.0.0.1:18770` 的本地转发，以及在现场 `127.0.0.1:18769` 监听的远端转发。保留 `GatewayPorts no`。网页主机须事先接通带认证的 DGX 推理入口（默认网页主机回环 18769）。获准后，在网页主机用安装目录下的 `runtime\python.exe scripts\office_link.py remove <旧配置>` 撤销原任务，再登记 `mode` 为 `control` 的配置。这些登记操作不修改办公室的 SSH 服务配置。
+
+### 开灯、核对和恢复
+
+在获得现场一次性写授权的会话输入「打开办公室演示灯」。观察者可在易来后台核对平台状态。观察完毕，在同一会话输入「恢复办公室演示灯」。现场程序从账本找到刚才成功开灯的试验，让相同执行器恢复原值并核对网关读回。恢复回执丢失时先查账本，重复点击不会再次写入。普通流程的两次操作均由程序执行。首次登记仍需验证独立的人工恢复途径，例如具备控制权限的 App 或墙控。把后台核对、现场目视和摄像头观察分别记录。
 
 MossWork 网页服务运行在 AMD64 主机；单灯程序运行在网关所在 LAN。两者可同机。办公室终端缺少容器运行时时，在现有 AMD64 网页主机部署 MossWork，在办公室 Windows 仅运行 Python 桥接程序。浏览器经 HTTPS 入口登录。现场程序主动调用 DGX 的专用住宅模型入口，一次开灯请求只产生一次跨站模型调用。现场主人凭据、真实节点 ID、试验 ID 和恢复账本留在办公室。
 

@@ -218,15 +218,20 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "action",
-        choices=["install", "start", "status", "status-ui", "stop", "choose"],
+        choices=["install", "resume", "uninstall", "start", "status", "status-ui", "stop", "choose"],
         default="start",
         nargs="?",
     )
     parser.add_argument("--profile", type=Path)
     opt = parser.parse_args()
     with installation_lock():
-        if opt.action == "stop":
+        if opt.action in ("stop", "uninstall"):
             stop(PORTS)
+            if opt.action == "uninstall":
+                import office_link
+
+                for receipt in office_link.DATA.glob("MossWork-Office-Link-*.json"):
+                    office_link.remove(receipt)
             return {"installation": "installed", "listening": []}
         if opt.action in ("status", "status-ui"):
             return {
@@ -244,6 +249,10 @@ def main():
             if not selected:
                 return {"installation": "installed", "enrollment": "cancelled"}
             profile = Path(selected)
+            if "site_ssh" in json.loads(profile.read_text(encoding="utf-8-sig")):
+                import office_link
+
+                return office_link.enroll(json.loads(profile.read_text(encoding="utf-8-sig")))
         if not profile:
             pointer = DATA / "enrolled.json"
             profile = (
@@ -252,13 +261,17 @@ def main():
                 else DATA / "site.private.json"
             )
         if not profile.is_file():
-            if opt.action == "install" and not opt.profile:
+            if opt.action in ("install", "resume") and not opt.profile:
                 return {
                     "installation": "installed",
                     "enrollment": "waiting_for_site_profile",
                     "device_commands_sent": 0,
                 }
             raise ValueError("Select the provisioned site profile from the Start menu")
+        if opt.action in ("install", "resume") and not opt.profile:
+            expiry = json.loads(profile.read_text(encoding="utf-8-sig"))["expires_at"]
+            if type(expiry) in (int, float) and expiry <= time.time():
+                return {"installation": "installed", "enrollment": "expired", "device_commands_sent": 0}
         return start(profile.resolve(strict=True))
 
 

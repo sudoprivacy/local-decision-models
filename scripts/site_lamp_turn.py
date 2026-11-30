@@ -13,6 +13,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 REQUESTS = {"打开办公室演示灯", "打开办公室的演示灯"}
+RESTORE_REQUEST = "恢复办公室演示灯"
 MODEL = "home-decision-9b"
 
 
@@ -74,6 +75,52 @@ def device(config, *args):
     return json.loads(proc.stdout)
 
 
+def restore_turn(config, db, message, call_device):
+    grant = config["grant"]
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS restorations (grant_id TEXT PRIMARY KEY, message TEXT, receipt TEXT)"
+        )
+        previous = db.execute("SELECT receipt FROM restorations WHERE grant_id=?", (grant,)).fetchone()
+        if previous:
+            return json.loads(previous[0]) if previous[0] else {"status": "pending_reconciliation"}
+        if time.time() >= config["expires_at"]:
+            raise PermissionError("approval expired")
+        applied = db.execute(
+            "SELECT t.receipt, p.trial_id FROM trials t JOIN prepared p USING(grant_id) WHERE t.grant_id=?",
+            (grant,),
+        ).fetchone()
+        if not applied or not applied[0] or json.loads(applied[0]).get("status") != "applied":
+            raise PermissionError("no confirmed change to restore")
+        trial = applied[1]
+        db.execute("INSERT INTO restorations VALUES (?,?,NULL)", (grant, message))
+    result = {"environment": config["environment"], "status": "pending_reconciliation", "executed": None}
+    if config["environment"] == "fixture":
+        result["physical_commands_sent"] = 0
+    try:
+        receipt = call_device(config, "restore", "--confirm", trial)
+        if (
+            receipt["trial_id"] == trial
+            and receipt["status"] == "restored"
+            and receipt["requested_power"] == "on"
+            and receipt["restore_power"] == "off"
+            and receipt["write_attempts_upper_bound"] == 2
+            and type(receipt["last_write_acknowledged"]) is bool
+        ):
+            result.update(
+                status="restored",
+                executed=True,
+                power_after=False,
+                gateway_ack=receipt["last_write_acknowledged"],
+            )
+    except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired, http.client.HTTPException):
+        pass  # Keep the durable reservation for reconciliation after any uncertain outcome.
+    with db:
+        db.execute("UPDATE restorations SET receipt=? WHERE grant_id=?", (json.dumps(result), grant))
+    return result
+
+
 def run_turn(config, request, call_device=device, score=model_advice):
     if (
         not isinstance(request, dict)
@@ -85,7 +132,7 @@ def run_turn(config, request, call_device=device, score=model_advice):
     turn = request.get("message")
     if (
         not isinstance(text, str)
-        or text not in REQUESTS
+        or (text not in REQUESTS and text != RESTORE_REQUEST)
         or not isinstance(turn, str)
         or not 0 < len(turn) <= 200
     ):
@@ -101,6 +148,9 @@ def run_turn(config, request, call_device=device, score=model_advice):
             db.execute(
                 "CREATE TABLE IF NOT EXISTS prepared (grant_id TEXT PRIMARY KEY, trial_id TEXT NOT NULL)"
             )
+        if text == RESTORE_REQUEST:
+            return restore_turn(config, db, turn, call_device)
+        with db:
             db.execute("BEGIN IMMEDIATE")
             previous = db.execute("SELECT message,receipt FROM trials WHERE grant_id=?", (grant,)).fetchone()
             if previous:
