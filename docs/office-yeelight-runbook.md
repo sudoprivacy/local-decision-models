@@ -35,7 +35,7 @@ MossWork 网页服务运行在 AMD64 主机；单灯程序运行在网关所在 
 
 ### 从同一会话查询真实灯态
 
-在此前已指认单灯的办公室机器上，用已有的只读 LAN Python 环境运行 `python scripts/site_lamp_status.py --config <私有配置>`。配置包含从既有登记和现场指认记录核对的 `gateway_identity`、`node_id`、`product_type`，以及获准的 `actor`、`thread`、`expires_at`（Unix 秒）和专用只读密钥文件 `status_key_file`。多网卡时可指定 `interface`。密钥和绑定仅在授权的机器上保存。
+在此前已指认单灯的办公室机器上，用已有的只读 LAN Python 环境运行 `python scripts/site_lamp_status.py --config <私有配置>`。配置包含从既有登记和现场指认记录核对的 `gateway_identity`、`room_id`、`node_id`、`product_type`，以及获准的 `actor`、`thread`、`expires_at`（Unix 秒）和专用只读密钥文件 `status_key_file`。服务先在最新拓扑里核对房间和节点，再读取该节点详情。多网卡时可指定 `interface`。密钥和绑定仅在授权的机器上保存。
 
 将网页主机的专用回环端口转发到现场的只读服务（默认两端均使用回环 18774）。在插件已有的会话绑定中写入独立的 `status` 对象，其中 `host`、`port` 指向该转发，`service_key` 对应只读密钥。现场服务只接收 `POST /lamp-status`，按本次请求重新发现已登记网关并读取绑定节点。写入服务始终使用独立端口和凭据。
 

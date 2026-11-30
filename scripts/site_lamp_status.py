@@ -22,12 +22,16 @@ def observe(config):
     if len(registered) != 1 or sum(g.host == registered[0].host for g in gateways) != 1:
         raise ValueError("registered gateway unavailable or ambiguous")
     node_id = config["node_id"]
-    nodes = YeelightReader(registered[0].host).query("gateway_get.node", node_id)
-    matches = [row for row in nodes if type(row.get("id")) is int and row["id"] == node_id]
-    if len(matches) != 1:
+    reader = YeelightReader(registered[0].host)
+    topology = reader.query("gateway_get.topology")
+    entries = [row for row in topology if row.get("nt") == 2 and row.get("id") == node_id]
+    if len(entries) != 1 or entries[0].get("roomid") != config["room_id"]:
+        raise ValueError("bound lamp changed room or topology is ambiguous")
+    nodes = reader.query("gateway_get.node", node_id)
+    if len(nodes) != 1 or nodes[0].get("id") != node_id:
         raise ValueError("bound lamp unavailable or ambiguous")
-    node = matches[0]
-    if node.get("nt") != 2 or node.get("pt") != config["product_type"] or type(node.get("o")) is not bool:
+    node = nodes[0]
+    if node.get("nt", 2) != 2 or node.get("pt") != config["product_type"] or type(node.get("o")) is not bool:
         raise ValueError("unverified lamp")
     online = node["o"]
     params = node.get("params")
@@ -88,6 +92,8 @@ if __name__ == "__main__":
         not all(isinstance(config.get(k), str) and config[k] for k in ("actor", "thread", "gateway_identity"))
         or type(config.get("node_id")) is not int
         or config["node_id"] <= 0
+        or type(config.get("room_id")) is not int
+        or config["room_id"] < 0
         or type(config.get("product_type")) is not int
         or config["product_type"] <= 0
         or type(config.get("expires_at")) not in (int, float)

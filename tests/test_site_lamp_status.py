@@ -21,6 +21,7 @@ def test_authorized_queries_read_the_bound_gateway_each_time(monkeypatch):
     found = [gateway]
     monkeypatch.setattr(site, "discover_gateways", lambda interface: Discovery(found, 1))
     with MockGateway() as mock, site.ThreadingHTTPServer(("127.0.0.1", 0), site.Handler) as server:
+        mock.nodes[0]["roomid"] = 201
         monkeypatch.setattr(site, "YeelightReader", lambda host: mock.reader())
         server.auth = b"Bearer test-status-key"
         server.config = dict(
@@ -29,6 +30,7 @@ def test_authorized_queries_read_the_bound_gateway_each_time(monkeypatch):
             expires_at=time.time() + 120,
             gateway_identity=gateway.identity,
             node_id=101,
+            room_id=201,
             product_type=mock.nodes[0]["pt"],
         )
         worker = threading.Thread(target=server.serve_forever, daemon=True)
@@ -67,6 +69,9 @@ def test_authorized_queries_read_the_bound_gateway_each_time(monkeypatch):
             assert query({**request, "request_id": "b" * 32})[1]["power"] is True
             mock.nodes[0]["o"] = False
             assert query(request)[1]["power"] is None
+            mock.nodes[0]["roomid"] = 202
+            assert query(request)[0] == 503
+            mock.nodes[0]["roomid"] = 201
             found.append(gateway)
             assert query(request)[0] == 503
             server.config["expires_at"] = time.time() - 1
