@@ -7,6 +7,7 @@ import json
 import sqlite3
 import subprocess
 import time
+from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -111,6 +112,8 @@ def run_turn(config, request, call_device=device, score=model_advice):
             db.execute("INSERT INTO trials VALUES (?,?,NULL)", (grant, turn))
         start = time.perf_counter()
         result = {"environment": config["environment"], "status": "observation_failed", "executed": False}
+        if config["environment"] == "fixture":
+            result["physical_commands_sent"] = 0
         phase = "prepare"
         try:
             observation = call_device(config, "prepare", "on")
@@ -152,7 +155,9 @@ def run_turn(config, request, call_device=device, score=model_advice):
                 result["status"] = "approval_expired"
             else:
                 phase = "apply"
+                apply_started = time.perf_counter()
                 applied = call_device(config, "apply", "--confirm", trial)
+                result["apply_and_readback_ms"] = round((time.perf_counter() - apply_started) * 1000)
                 if (
                     applied["trial_id"] != trial
                     or applied["status"] != "applied"
@@ -198,16 +203,18 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         self.connection.settimeout(5)
-        config = self.server.config
         if self.path != "/lamp-turn" or not hmac.compare_digest(
             self.headers.get("Authorization", "").encode(), self.server.auth
         ):
             return self.send_error(403)
         try:
+            config = json.loads(self.server.config_path.read_bytes())
+            if config["environment"] != self.server.environment:
+                return self.send_error(503)
             size = int(self.headers.get("Content-Length", "0"))
             if not 0 < size <= 4096 or self.headers.get_content_type() != "application/json":
                 raise ValueError("invalid request")
-            result = run_turn(config, json.loads(self.rfile.read(size)))
+            result = run_turn(config, json.loads(self.rfile.read(size)), self.server.call_device)
         except PermissionError:
             return self.send_error(403)
         except (ValueError, TypeError):
@@ -249,8 +256,10 @@ if __name__ == "__main__":
         raise SystemExit(0)
     if (
         config["environment"] not in ("office", "fixture")
-        or not isinstance(config["lamp_cli"], list)
-        or not config["lamp_cli"]
+        or (
+            config["environment"] == "office"
+            and (not isinstance(config["lamp_cli"], list) or not config["lamp_cli"])
+        )
         or not config["grant"]
         or not config["actor"]
         or not config["thread"]
@@ -259,7 +268,16 @@ if __name__ == "__main__":
     key = Path(config["web_key_file"]).read_bytes().strip()
     if len(key) < 32:
         parser.error("a site web credential is required")
-    with ThreadingHTTPServer(("127.0.0.1", args.port), Handler) as server:
-        server.config = config
+    with ExitStack() as resources:
+        call_device = device
+        if config["environment"] == "fixture":
+            from ldm.home_mock import MockGateway
+            from office_lamp_fixture import LampFixture
+
+            call_device = LampFixture(resources.enter_context(MockGateway()))
+        server = resources.enter_context(ThreadingHTTPServer(("127.0.0.1", args.port), Handler))
+        server.call_device = call_device
+        server.config_path = args.config
+        server.environment = config["environment"]
         server.auth = b"Bearer " + key
         server.serve_forever()

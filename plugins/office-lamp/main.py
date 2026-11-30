@@ -22,10 +22,21 @@ def route(request):
     cfg = runtime_config(request).get("configurable") or {}
     if str(cfg.get("thread_id")) != policy["thread"] or str(cfg.get("user")) != policy["actor"]:
         return None
-    last = request.messages[-1] if request.messages else None
-    if not isinstance(last, HumanMessage) or not isinstance(last.content, str) or not last.id:
+    # Other middleware can add workspace context to the model-facing copy.
+    # Use the latest original graph turn for the bound authenticated thread.
+    messages = request.state.get("messages", [])
+    last = messages[-1] if messages else None
+    if not isinstance(last, HumanMessage) or not last.id:
         return ModelResponse(result=[AIMessage(content="本次没有可核验的单灯请求。")])
-    if last.content.strip() not in {"打开办公室演示灯", "打开办公室的演示灯"}:
+    text = last.content
+    if (
+        isinstance(text, list)
+        and len(text) == 1
+        and isinstance(text[0], dict)
+        and text[0].get("type") == "text"
+    ):
+        text = text[0].get("text")
+    if not isinstance(text, str) or text.strip() not in {"打开办公室演示灯", "打开办公室的演示灯"}:
         return ModelResponse(result=[AIMessage(content="这个会话只接受「打开办公室演示灯」。")])
     # Windows Docker Desktop reaches the host loopback through its internal DNS name.
     host = policy["host"]
@@ -36,7 +47,7 @@ def route(request):
         "actor": policy["actor"],
         "thread": policy["thread"],
         "message": last.id,
-        "text": last.content.strip(),
+        "text": text.strip(),
     }
     reply = "尚未取得现场回执。请核对现场账本后再安排下一次试验。"
     try:

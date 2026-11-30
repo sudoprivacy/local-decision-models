@@ -4,11 +4,29 @@ from pathlib import Path
 
 import pytest
 
+from ldm.home_mock import MockGateway
+
 spec = importlib.util.spec_from_file_location(
     "site_lamp", Path(__file__).resolve().parents[1] / "scripts/site_lamp_turn.py"
 )
 site = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(site)
+
+
+def test_fixture_power_survives_a_second_request_and_readback():
+    fixture_spec = importlib.util.spec_from_file_location(
+        "office_lamp_fixture", Path(__file__).resolve().parents[1] / "scripts/office_lamp_fixture.py"
+    )
+    module = importlib.util.module_from_spec(fixture_spec)
+    fixture_spec.loader.exec_module(module)
+    with MockGateway() as gateway:
+        cli = module.LampFixture(gateway)
+        trial = cli({}, "prepare", "on")
+        assert trial["restore_power"] == "off" and gateway.mock_commands_sent == 0
+        assert cli({}, "apply", "--confirm", trial["trial_id"])["last_write_acknowledged"] is True
+        next_read = cli({}, "prepare", "on")
+        assert next_read["status"] == "no_change" and next_read["restore_power"] == "on"
+        assert gateway.mock_commands_sent == 1
 
 
 @pytest.mark.parametrize(
