@@ -1,5 +1,13 @@
 # 办公室 Yeelight 接入与两端 Codex 交接
 
+## 办公室 Windows 原生网页入口
+
+在办公室跳板机上打开 `http://127.0.0.1:18775/login`。这里运行的是 MossWork 0.0.11 的 Windows 原生服务。该地址仅供跳板机上的浏览器访问，远程桌面连接后也可使用。另一台电脑的同名回环地址会指向它自己。
+
+本次部署固定到 [MossWork v0.0.11](https://github.com/sudoprivacy/mosswork/tree/699481c321342a751ea9826dcebea67c66f3922a)。办公室机器按锁文件安装依赖并构建前端，与已验证的 Windows 便携包使用相同的上游启动入口。任务 `MossWork-Office-Native-Web-0011` 随部署用户登录启动。现场服务只监听回环地址，账户保存在此实例自己的数据库。网站初始账号和站点凭据均保存在部署用户私有目录。
+
+运维时从跳板机检查 `/api/health/ready`，随后在登录页用此实例的账号登录。首次建库可能超过客户端等待时间，先读 `/api/setup/status`，看到 `database_bound=true` 后继续初始账号设置。12 月 1 日现场验证了登录页、前端脚本、账号登录接口、就绪接口和登录后的助手列表。Edge 已呈现登录表单，页面使用滑块验证，浏览器交互登录尚待验证。网页、模型评分和网关写后读回分别验收。模型路径见下一节。
+
 ## 从办公室验证 Tailscale 上的 DGX 推理
 
 DGX 推理节点完成入网并以 Tailscale Serve 提供私有 HTTPS 后，从 DGX 自身的 `tailscale status --json` 取得 `Self.ID`。在办公室使用 0.3.6 安装包的 Python 运行仓库中的 [模型连通性检查](../scripts/probe_office_model.py)。此检查只使用已配发的模型凭据，两个输入均为合成灯态。
