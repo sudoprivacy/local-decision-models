@@ -22,13 +22,16 @@ runtime\python.exe -B scripts\provision_office_lamp_credentials.py --profile <�
 
 在已登记的网页主机上可从 PowerShell 执行 `ssh office-yeelight hostname` 核对远端身份。办公室电脑、网页主机分别持有各自的密钥，用户无需到办公室安装。单灯控制服务须另外完成现场登记。演示人员可远程核对，记录时注明观察来自摄像头、现场目视或易来后台。
 
-**从 SSH 重新登记查询服务。** 保留旧的到期记录，为同一账号、会话和灯准备新的有效只读配置。在已安装 0.3.1 的办公室 Windows 上，用 Windows Installer 加载这份配置。将下面的路径换成现场文件。
+**从 SSH 重新登记查询服务。** 为同一账号、会话和灯创建新文件，保留原配置和凭据路径，只更新获准的到期时间。将文件放入现场原配置目录，核对传输前后的 SHA-256。到期的查询服务仍可能监听端口并返回 403。先检查登记文件仍为只读配置，并用安装目录的 `runtime\python.exe -B scripts\office_site.py status` 查看正在运行的服务。如果只有 `status` 在运行，用同一入口执行 `stop`，收到空监听列表后加载新配置。如果有 `turn` 在运行，应保留当前控制部署。
 
 ```powershell
-msiexec.exe /i "{271260DC-2376-5A36-8D5F-71933A23BA24}" REINSTALL=ALL REINSTALLMODE=omus PROFILEPATH="C:\OfficeDemo\renewed-read.private.json" /qn /norestart
+# 现场安装的是 0.3.2 时，用该版本的产品代码。将示例路径换成已核对的现场文件。
+$repair = '/i {493E6154-4706-55D5-8F2F-675229F50501} REINSTALL=ALL REINSTALLMODE=omus PROFILEPATH="C:\OfficeDemo\renewed-read.private.json" /qn /norestart'
+$job = Start-Process msiexec.exe -ArgumentList $repair -Wait -PassThru -WindowStyle Hidden
+if ($job.ExitCode -ne 0) { throw "Windows Installer exit $($job.ExitCode)" }
 ```
 
-断开部署用的 SSH，再在原 MossWork 会话发送「查看办公室演示灯状态」，核对回复中的网关时间晚于发起查询的时间（按秒记录）。本次直接从 SSH 调用安装脚本时，脚本曾报告正在监听，连接断开后服务消失。使用上面的 MSI 修复安装后，网页收到了新的现场读数。此步骤只验查询。
+0.3.1 的产品代码为 `{271260DC-2376-5A36-8D5F-71933A23BA24}`。断开部署会话，从新连接核对生效配置的哈希，再在原 MossWork 网页会话输入「查看办公室演示灯状态」，核对回复中的网关时间达到本次发起查询的时间（按秒记录）。12 月 1 日在 0.3.2 上完成了这条查询。部署 SSH 超时时，先核对现场安装进程、登记文件和监听端口，再决定是否重新提交。
 
 ## MossWork WebUI 单灯演示
 
