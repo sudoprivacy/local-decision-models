@@ -1,5 +1,9 @@
 # 办公室 Yeelight 接入与两端 Codex 交接
 
+**办公室接入入口（2026-12-01）**　跳板机已安装现场服务 0.3.6。部署、查询示例和控制配置见[对应版本的安装与验收说明](https://github.com/sudoprivacy/local-decision-models/blob/cd42732bd1566e858360d3c3a5306d92a5ac33c3/docs/office-yeelight-runbook.md)。网页主机上的 MossWork 已完成经 DGX 到办公室网关的查询。办公室独立笔记本访问和 MossWork 实物写入仍待验收。
+
+### 11 月交接记录
+
 更新于 2026-11-24。适用于已经安装、配置并在线的 Yeelight Pro 网关。目标是在与网关同一局域网的电脑上复用接入程序，先完成只读现场验证，再推进单灯受控操作和模型影子评估。
 
 这是一份交接说明，不代表办公室已经验收。接收端先读本文件、[AGENTS.md](../AGENTS.md)、[README.md](../README.md)、[验收边界](acceptance.md)，再读与当前步骤有关的代码。完整聊天记录不是运行依赖。
