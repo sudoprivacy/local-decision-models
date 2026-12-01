@@ -18,6 +18,7 @@ from pathlib import Path
 MODEL = "home-decision-9b"
 MAX_ENVELOPE = 2 * 1024 * 1024
 OBSERVATION_PREFIX = "residential.lamp.observation.v1\n"
+CURTAIN_OBSERVATION_PREFIX = "residential.curtain.observation.v1\n"
 
 
 def read_observation(messages):
@@ -27,12 +28,23 @@ def read_observation(messages):
         if isinstance(m, dict)
         and m.get("role") == "system"
         and isinstance(m.get("content"), str)
-        and m["content"].startswith(OBSERVATION_PREFIX)
+        and m["content"].startswith((OBSERVATION_PREFIX, CURTAIN_OBSERVATION_PREFIX))
     ]
     if not frames:
         return None
     if len(messages) != 2 or len(frames) != 1:
         raise ValueError("one observation and one user turn required")
+    if frames[0].startswith(CURTAIN_OBSERVATION_PREFIX):
+        obs = json.loads(frames[0][len(CURTAIN_OBSERVATION_PREFIX) :])
+        if (
+            not isinstance(obs, dict)
+            or set(obs) != {"online", "position", "target", "calibrated"}
+            or type(obs["online"]) is not bool
+            or type(obs["calibrated"]) is not bool
+            or any(type(obs[k]) is not int or not 0 <= obs[k] <= 100 for k in ("position", "target"))
+        ):
+            raise ValueError("incomplete curtain observation")
+        return obs
     obs = json.loads(frames[0][len(OBSERVATION_PREFIX) :])
     if (
         not isinstance(obs, dict)
@@ -177,6 +189,51 @@ class Scorer:
             "inference_ms": elapsed,
         }
 
+    def observed_curtain(self, text, obs):
+        actions = {
+            "set_position": "按用户明确指定的百分比设置窗帘目标位置",
+            "keep": "保持当前状态",
+            "refresh_state": "等移动停止并重新读取位置",
+            "clarify": "请用户明确目标位置或需要的操作",
+            "manual_fallback": "转人工处理",
+        }
+        state = {
+            "user_request": text,
+            "trigger": "user_request",
+            "devices": [{"id": "office-curtain", "kind": "curtain_motor", **obs}],
+            "property_schema": {
+                "position": "当前位置百分比",
+                "target": "当前目标百分比",
+                "calibrated": "行程已校准",
+            },
+        }
+        action, elapsed = self.choose(
+            state, {"question": "接下来应如何处理窗帘？", "options": list(actions.values())}, list(actions)
+        )
+        match = re.fullmatch(
+            r"(?:请)?(?:把|将)?办公室(?:的)?窗帘(?:的)?(?:目标位置|位置)?(?:设置到|设置为|设为|设到|调到|调至|移到)([0-9]{1,3})[%％][。！]?",
+            text.strip(),
+        )
+        position = int(match[1]) if match else None
+        permitted = (
+            action == "set_position"
+            and position is not None
+            and position <= 100
+            and obs["online"]
+            and obs["calibrated"]
+            and obs["position"] == obs["target"]
+            and position != obs["position"]
+        )
+        return {
+            "mode": "advice",
+            "model": MODEL,
+            "model_action": action,
+            "position_before": obs["position"],
+            "proposed_position": position if permitted else None,
+            "executed": False,
+            "inference_ms": elapsed,
+        }
+
     def __call__(self, text, reference):
         brightness = self.brightness.run(text, reference, self.brightness_choice)
         if brightness is not None:
@@ -277,10 +334,14 @@ class Handler(BaseHTTPRequestHandler):
             logging.info("Rejected request (%s)", type(exc).__name__)
             return self.reply(400, {"error": {"message": str(exc)[:120]}})
         try:
+            if observation is None:
+                result = self.server.score(text, reference)
+            elif "position" in observation:
+                result = self.server.score.observed_curtain(text, observation)
+            else:
+                result = self.server.score.observed_power(text, observation)
             content = json.dumps(
-                self.server.score.observed_power(text, observation)
-                if observation is not None
-                else self.server.score(text, reference),
+                result,
                 ensure_ascii=False,
                 indent=2,
                 allow_nan=False,

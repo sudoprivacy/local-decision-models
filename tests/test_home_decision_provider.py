@@ -25,6 +25,35 @@ def test_decision_uses_current_text_verbatim():
 
 
 @pytest.mark.parametrize(
+    ("text", "extra", "suggested"),
+    [
+        ("把办公室窗帘调到5%", {}, 5),
+        ("把办公室窗帘调到105%", {}, None),
+        ("不要把办公室窗帘调到5%", {}, None),
+        ("把办公室窗帘调到5%", {"target": 15}, None),
+        ("把办公室窗帘调到5%", {"calibrated": False}, None),
+        ("把办公室窗帘调到5%", {"online": False}, None),
+    ],
+)
+def test_curtain_suggestion_uses_current_observation_and_valid_absolute_request(text, extra, suggested):
+    state = {"online": True, "calibrated": True, "position": 0, "target": 0, **extra}
+    messages = [
+        {"role": "system", "content": preview.CURTAIN_OBSERVATION_PREFIX + json.dumps(state)},
+        {"role": "user", "content": text},
+    ]
+    scorer = object.__new__(preview.Scorer)
+
+    def choose(observation, question, actions):
+        assert observation["user_request"] == text
+        assert observation["devices"][0]["target"] == state["target"]
+        return "set_position", 7
+
+    scorer.choose = choose
+    result = scorer.observed_curtain(text, preview.read_observation(messages))
+    assert result["proposed_position"] == suggested and result["executed"] is False
+
+
+@pytest.mark.parametrize(
     "messages",
     [
         [],
