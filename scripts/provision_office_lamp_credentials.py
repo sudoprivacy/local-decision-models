@@ -48,14 +48,27 @@ foreach ($path in (ConvertFrom-Json $env:LDM_CREDENTIAL_PATHS)) {
         raise ValueError("Could not verify owner-only, administrator and SYSTEM access")
 
 
-def credential_paths(doc, status, folder):
+def service_credential_names(doc):
     control = doc["control"]
-    filenames = [
-        doc["status_key_file"],
-        control["web_key_file"], control["model_key_file"],
-        *([control["web_score_key_file"]] if "web_score_key_file" in control else []),
-        control["owner_token_file"],
-    ]
+    names = {"web_key": control["web_key_file"], "model_key": control["model_key_file"]}
+    if "web_score_key_file" in control:
+        names["web_score_key"] = control["web_score_key_file"]
+    curtain = doc.get("curtain_control")
+    if curtain is not None:
+        if any(curtain[k] != control[k] for k in ("web_key_file", "model_key_file", "owner_token_file")):
+            raise ValueError("Curtain and lamp must share the site's transport, model and owner files")
+        if "web_score_key_file" in curtain:
+            names["curtain_web_score_key"] = curtain["web_score_key_file"]
+    channel = doc.get("channel_control")
+    if channel is not None:
+        if channel["web_key_file"] != control["web_key_file"]:
+            raise ValueError("Contacts and lamp must share the site's transport file")
+        names["channel_web_score_key"] = channel["web_score_key_file"]
+    return names
+
+
+def credential_paths(doc, status, folder):
+    filenames = [doc["status_key_file"], *service_credential_names(doc).values(), doc["control"]["owner_token_file"]]
     if not all(
         re.fullmatch(r"[A-Za-z0-9_-]+\.key", name) and not os.path.isreserved(name) for name in filenames
     ):
@@ -93,9 +106,7 @@ def provision(data, profile, delivery):
     paths = credential_paths(doc, status, folder)
     status_file, *service_files, owner = paths
     require_private_paths([path for path in paths if os.path.lexists(path)])
-    fields = ["web_key", "model_key"]
-    if "web_score_key_file" in doc["control"]:
-        fields.append("web_score_key")
+    fields = service_credential_names(doc)
     if set(delivery) != {"profile_sha256", *fields}:
         raise ValueError("Credential delivery differs from this profile")
     supplied = [delivery[k] for k in fields]

@@ -90,3 +90,28 @@ def test_reject_before_creating_keys(site, problem):
     with pytest.raises(ValueError):
         credentials.provision(data, profile, delivery)
     assert not any(profile.with_name(name).exists() for name in ("write.key", "model.key", "owner.key"))
+
+
+def test_add_curtain_and_contact_scoring_to_an_existing_lamp_site(site):
+    data, profile, delivery = site
+    credentials.provision(*site)
+    owner = profile.with_name("owner.key").read_bytes()
+    doc = json.loads(profile.read_bytes())
+    doc["curtain_control"] = {**doc["control"], "web_score_key_file": "curtain-score.key"}
+    doc["channel_control"] = {"web_key_file": "write.key", "web_score_key_file": "contact-score.key"}
+    doc["control"]["web_score_key_file"] = "lamp-score.key"
+    profile.write_text(json.dumps(doc))
+    delivery.update(profile_sha256=hashlib.sha256(profile.read_bytes()).hexdigest(),
+                    web_score_key="l" * 40, curtain_web_score_key="c" * 40)
+    with pytest.raises(ValueError, match="differs from this profile"):
+        credentials.provision(data, profile, delivery)
+    with pytest.raises(ValueError, match="distinct"):
+        credentials.provision(data, profile, {**delivery, "channel_web_score_key": delivery["curtain_web_score_key"]})
+    assert not profile.with_name("curtain-score.key").exists()
+    delivery["channel_web_score_key"] = "t" * 40
+    assert credentials.provision(data, profile, delivery)["created"] == 3
+    assert credentials.provision(data, profile, delivery)["created"] == 0
+    assert profile.with_name("curtain-score.key").read_bytes() == b"c" * 40
+    assert profile.with_name("contact-score.key").read_bytes() == b"t" * 40
+    assert profile.with_name("owner.key").read_bytes() == owner
+    assert not (data / "turn.json").exists()
