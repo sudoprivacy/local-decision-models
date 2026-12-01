@@ -12,21 +12,31 @@ def request_digest(actor, thread, message, text):
     return hashlib.sha256(json.dumps([actor, thread, message, text], separators=(",", ":")).encode()).hexdigest()
 
 
-def signature(key_file, advice):
+LAMP = b"residential.lamp.score.v1\0"
+CURTAIN = b"residential.curtain.score.v1\0"
+
+
+def curtain_context(actor, thread, message, text, policy_digest):
+    if not isinstance(policy_digest, str) or not re.fullmatch("[0-9a-f]{64}", policy_digest):
+        raise ValueError("Missing curtain target enrollment")
+    return [request_digest(actor, thread, message, text), policy_digest]
+
+
+def signature(key_file, advice, domain=LAMP):
     key = Path(key_file).read_bytes().strip()
     if len(key) < 32:
         raise ValueError("Invalid score signing key")
     signed = json.dumps(advice, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
-    return hmac.digest(key, b"residential.lamp.score.v1\0" + signed, "sha256").hex()
+    return hmac.digest(key, domain + signed, "sha256").hex()
 
 
-def sign(key_file, advice, context):
+def sign(key_file, advice, context, domain=LAMP):
     fields = {**advice, "receipt_context": context, "issued_at": int(time.time())}
-    return {**fields, "signature": signature(key_file, fields)}
+    return {**fields, "signature": signature(key_file, fields, domain)}
 
 
-def verify(key_file, advice, context, power):
-    fields = {"mode", "model", "executed", "power_before", "model_action", "inference_ms", "receipt_context", "issued_at"}
+def _verify(key_file, advice, context, device_fields, domain):
+    fields = {"mode", "model", "executed", "model_action", "inference_ms", "receipt_context", "issued_at"} | device_fields
     if not isinstance(advice, dict) or advice.keys() != fields | {"signature"}:
         raise ValueError("Missing signed DGX score")
     if (
@@ -34,11 +44,27 @@ def verify(key_file, advice, context, power):
         or advice["mode"] != "advice"
         or advice["model"] != "home-decision-9b"
         or advice["executed"] is not False
-        or advice["power_before"] is not power
         or type(advice["inference_ms"]) is not int or advice["inference_ms"] < 0
         or type(advice["issued_at"]) is not int or not -5 <= time.time() - advice["issued_at"] <= 120
         or not isinstance(advice["signature"], str) or not re.fullmatch("[0-9a-f]{64}", advice["signature"])
-        or not hmac.compare_digest(advice["signature"], signature(key_file, {k: advice[k] for k in fields}))
+        or not hmac.compare_digest(advice["signature"], signature(key_file, {k: advice[k] for k in fields}, domain))
     ):
         raise ValueError("DGX score did not match this turn and field observation")
+    return advice
+
+
+def verify(key_file, advice, context, power):
+    _verify(key_file, advice, context, {"power_before"}, LAMP)
+    if advice["power_before"] is not power:
+        raise ValueError("Score does not match the field power")
+    return advice
+
+
+def verify_curtain(key_file, advice, context):
+    _verify(key_file, advice, context, {"position_before", "proposed_position"}, CURTAIN)
+    before, proposed = advice["position_before"], advice["proposed_position"]
+    if type(before) is not int or not 0 <= before <= 100:
+        raise ValueError("Invalid observed curtain position")
+    if proposed is not None and (type(proposed) is not int or not 0 <= proposed <= 100):
+        raise ValueError("Invalid proposed curtain position")
     return advice

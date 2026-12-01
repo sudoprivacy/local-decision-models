@@ -200,6 +200,20 @@ def add_curtain_config(configs, doc, profile):
     if min(map(len, secrets)) < 32 or len(set(secrets)) != 4:
         raise ValueError("Separate status, control, model and owner credentials are required")
     turn["curtain_policy_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    if "web_score_key_file" in control:
+        name = control["web_score_key_file"]
+        if not isinstance(name, str) or Path(name).name != name or not name.endswith(".key"):
+            raise ValueError("Expected a local curtain score key filename")
+        score_key = (profile.parent / name).resolve(strict=True)
+        if score_key.parent != profile.parent.resolve() or not score_key.is_file():
+            raise ValueError("The curtain score key must be a regular file in the private profile folder")
+        require_private_paths([profile.parent, score_key])
+        raw = score_key.read_bytes().strip()
+        if len(raw) < 32 or raw in secrets:
+            raise ValueError("Expected a dedicated web scoring credential")
+        if sum(row["product_type"] == 6 for row in status.get("read_nodes", [])) != 1:
+            raise ValueError("The web observation must identify exactly one registered curtain")
+        turn["curtain_web_score_key_file"] = str(score_key)
     if "interface" in status:
         turn["interface"] = status["interface"]
     policy = curtain_policy(turn)

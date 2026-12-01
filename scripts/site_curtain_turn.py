@@ -10,9 +10,10 @@ import time
 from contextlib import closing
 from pathlib import Path
 
+from site_lamp_status import registered_reader
+
 from ldm.contracts import DomainError
 from ldm.yeelight import exchange
-from site_lamp_status import registered_reader
 
 
 def percent(value):
@@ -49,6 +50,10 @@ def curtain_policy(config):
         digest = hashlib.sha256(Path(config[key + "_file"]).read_bytes().strip()).hexdigest()
         if digest != doc.get(key + "_sha256"):
             raise PermissionError("Credential outside curtain enrollment")
+    if "curtain_web_score_key_file" in config:
+        raw = Path(config["curtain_web_score_key_file"]).read_bytes().strip()
+        if hashlib.sha256(raw).hexdigest() != doc.get("web_score_key_sha256"):
+            raise PermissionError("Web scoring identity outside curtain enrollment")
     return doc
 
 

@@ -403,7 +403,37 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send_error(403)
                 from site_curtain_turn import curtain_turn
 
-                result = curtain_turn(config, request, model_decision, still_enrolled)
+                score = model_decision
+                current_grant = still_enrolled
+                if config.get("curtain_web_score_key_file"):
+                    from lamp_score_receipt import curtain_context, verify_curtain
+
+                    if not isinstance(request, dict) or set(request) != {"actor", "thread", "message", "text", "advice"}:
+                        return self.send_error(403)
+                    advice = request.pop("advice")
+                    context = curtain_context(
+                        request["actor"], request["thread"], request["message"], request["text"], config["curtain_policy_sha256"]
+                    )
+                    key = config["curtain_web_score_key_file"]
+                    try:
+                        verify_curtain(key, advice, context)
+                    except (ValueError, TypeError):
+                        return self.send_error(403)
+
+                    def score(_cfg, _text, _schema, observation):
+                        verified = verify_curtain(key, advice, context)
+                        if verified["position_before"] != observation["position"]:
+                            raise ValueError("Curtain moved since the web score")
+                        return verified
+
+                    def current_grant():
+                        try:
+                            verify_curtain(key, advice, context)
+                        except (ValueError, OSError):
+                            return False
+                        return still_enrolled()
+
+                result = curtain_turn(config, request, score, current_grant)
             else:
                 if self.server.environment == "office" and not config.get("lamp_cli"):
                     return self.send_error(403)

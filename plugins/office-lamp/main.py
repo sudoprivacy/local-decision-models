@@ -111,6 +111,8 @@ def read_status(policy, *, all_devices=False, curtain_observation=False, lamp_ob
                     raise ValueError("invalid device observation")
                 return device_readback(rows, query, when)
             if curtain_observation:
+                if not -5 <= (datetime.now(timezone.utc) - sampled).total_seconds() <= 30:
+                    return "窗帘读数已过期，请重新查询。"
                 curtains = [row for row in rows if "position_percent" in row["state"]]
                 if len(curtains) != 1 or curtains[0]["online"] is not True:
                     return "当前读数无法确定一台在线窗帘。"
@@ -279,6 +281,30 @@ def web_lamp_score(request, policy, message, text):
         return "本次未取得可核对的 DGX 开灯决策回执。"
 
 
+def web_curtain_score(request, policy, message, text):
+    from .lamp_score_receipt import CURTAIN, curtain_context, sign, verify_curtain
+
+    if not registered_model(request, policy):
+        return "当前会话未连接登记的 DGX 住宅模型。"
+    obs = read_status(policy, all_devices=True, curtain_observation=True)
+    if not isinstance(obs, dict):
+        return obs
+    if obs["calibrated"] is not True or obs["target"] != obs["position"]:
+        return "请等待窗帘完成行程校准并停止移动。"
+    key = policy["curtain_web_score_key_file"]
+    try:
+        context = curtain_context(policy["actor"], policy["thread"], message, text, policy["curtain_policy_sha256"])
+        frame = SystemMessage(content="residential.curtain.observation.v1\n" + json.dumps(obs))
+        reply = request.model.invoke([frame, HumanMessage(content=text)])
+        advice = json.loads(reply.text)
+        if not isinstance(advice, dict) or advice.get("position_before") != obs["position"]:
+            raise ValueError("Mismatched curtain observation")
+        signed = sign(key, advice, context, CURTAIN)
+        return verify_curtain(key, signed, context)
+    except (APIError, OSError, ValueError, KeyError, TypeError):
+        return "本次未取得与现场位置匹配的 DGX 窗帘评分。"
+
+
 def route(request):
     policy_path = Path(
         os.environ.get("MOSSWORK_LAMP_BINDING", str(Path.home() / ".mosswork/office-lamp-binding.json"))
@@ -316,7 +342,12 @@ def route(request):
             text.strip(),
         )
         if policy.get("curtain_control") is True and move:
-            return request_curtain_position(policy, last.id, text, int(move[1]))
+            advice = None
+            if "curtain_web_score_key_file" in policy:
+                advice = web_curtain_score(request, policy, last.id, text)
+                if not isinstance(advice, dict):
+                    return ModelResponse(result=[AIMessage(content=advice)])
+            return request_curtain_position(policy, last.id, text, int(move[1]), advice)
         if not registered_model(request, policy):
             return ModelResponse(result=[AIMessage(content="当前会话未连接本机登记的 DGX 住宅模型。")])
         observation = read_status(policy, all_devices=True, curtain_observation=True)
@@ -423,10 +454,12 @@ def route(request):
     return ModelResponse(result=[AIMessage(content=model_summary + reply, additional_kwargs=metadata)])
 
 
-def request_curtain_position(policy, message, text, goal):
+def request_curtain_position(policy, message, text, goal, advice=None):
     if policy["host"] not in LOCAL_HOSTS:
         raise ValueError("Curtain service must use the registered local control bridge")
     body = {"actor": policy["actor"], "thread": policy["thread"], "message": message, "text": text}
+    if advice is not None:
+        body["advice"] = advice
     conn = http.client.HTTPConnection(policy["host"], policy["port"], timeout=10)
     reply = "窗帘执行结果待核对，请先查询设备状态。"
     try:

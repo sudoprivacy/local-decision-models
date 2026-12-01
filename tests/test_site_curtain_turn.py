@@ -14,6 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import site_curtain_turn as site
 import site_lamp_status
 import site_lamp_turn
+
 from ldm.home_mock import MockGateway
 
 
@@ -183,6 +184,7 @@ def test_only_bound_actor_explicit_position_and_unchanged_approval(demo, field):
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows enrollment")
 def test_installer_enrolls_curtain_independently_of_the_lamp(field, tmp_path, monkeypatch):
     from importlib.util import module_from_spec, spec_from_file_location
+
     import provision_office_lamp_credentials as credentials
 
     cfg, _ = field
@@ -217,6 +219,16 @@ def test_installer_enrolls_curtain_independently_of_the_lamp(field, tmp_path, mo
         and turn["curtain_policy_sha256"] == cfg["curtain_policy_sha256"]
     )
     assert field[1] in checked
+    site_profile["curtain_control"]["web_score_key_file"] = "curtain-score.key"
+    score_key = tmp_path / "curtain-score.key"
+    score_key.write_bytes(b"fixture-only-score-credential-for-web")
+    profile.write_text(json.dumps(site_profile))
+    with pytest.raises(PermissionError, match="Web scoring identity"):
+        installer.validated_configs(profile)
+    grant = json.loads(field[1].read_bytes())
+    grant["web_score_key_sha256"] = hashlib.sha256(score_key.read_bytes()).hexdigest()
+    field[1].write_text(json.dumps(grant))
+    assert installer.validated_configs(profile)["turn"]["curtain_web_score_key_file"] == str(score_key)
     site_profile["read_nodes"][0]["room_id"] = 200
     profile.write_text(json.dumps(site_profile))
     with pytest.raises(ValueError, match="differs"):
@@ -250,11 +262,20 @@ def test_held_moves_do_not_transmit(demo, case):
     assert not motor.sent
 
 
-def test_control_http_uses_bound_gateway_and_preserves_status_only_enrollment(field, tmp_path, monkeypatch):
+@pytest.mark.parametrize("web_scored", [False, True])
+def test_control_http_uses_bound_gateway_and_preserves_status_only_enrollment(field, tmp_path, monkeypatch, web_scored):
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-    cfg, _ = field
+    cfg, policy_file = field
     model_calls = []
+    if web_scored:
+        score_key = tmp_path / "web-score.key"
+        score_key.write_bytes(b"synthetic-key-for-curtain-score-tests")
+        cfg["curtain_web_score_key_file"] = str(score_key)
+        policy = json.loads(policy_file.read_bytes())
+        policy["web_score_key_sha256"] = hashlib.sha256(score_key.read_bytes()).hexdigest()
+        policy_file.write_text(json.dumps(policy))
+        cfg["curtain_policy_sha256"] = hashlib.sha256(policy_file.read_bytes()).hexdigest()
 
     class Model(BaseHTTPRequestHandler):
         def do_POST(self):
@@ -324,15 +345,38 @@ def test_control_http_uses_bound_gateway_and_preserves_status_only_enrollment(fi
             assert post(service.auth.decode())[0] == 403
             assert not sent and not model_calls
             policy_path.write_text(json.dumps(cfg))
+            if web_scored:
+                from lamp_score_receipt import CURTAIN, curtain_context, sign
+                assert post(service.auth.decode())[0] == 403
+                context = curtain_context(body["actor"], body["thread"], body["message"], body["text"], cfg["curtain_policy_sha256"])
+                advice = dict(mode="advice", model="home-decision-9b", position_before=0, proposed_position=5,
+                              model_action="set_position", executed=False, inference_ms=12)
+                body["advice"] = sign(score_key, advice, context)  # Wrong device domain.
+                assert post(service.auth.decode())[0] == 403
+                body["advice"] = sign(score_key, advice, context, CURTAIN)
+                body["advice"]["proposed_position"] = 25
+                assert post(service.auth.decode())[0] == 403
+                body["advice"] = sign(score_key, advice, context, CURTAIN)
+                body["message"] = "different-turn"
+                assert post(service.auth.decode())[0] == 403
+                other_turn = curtain_context(body["actor"], body["thread"], body["message"], body["text"], cfg["curtain_policy_sha256"])
+                body["advice"] = sign(score_key, {**advice, "position_before": 25}, other_turn, CURTAIN)
+                assert json.loads(post(service.auth.decode())[1])["status"] == "scoring_failed"
+                body["message"] = "http-turn"
+                body["advice"] = sign(score_key, advice, context, CURTAIN)
+                assert not sent and not model_calls
             status, raw = post(service.auth.decode())
             assert status == 200
             receipt = json.loads(raw)
             assert receipt["gateway_ack"] and receipt["position_after"] == 5
             assert json.loads(post(service.auth.decode())[1]) == receipt
-            assert len(sent) == len(model_calls) == 1
-            assert model_calls[0][1] == {"role": "user", "content": body["text"]}
-            schema, frame = model_calls[0][0]["content"].split("\n", 1)
-            assert schema == "residential.curtain.observation.v1" and json.loads(frame)["position"] == 0
+            assert len(sent) == 1
+            if web_scored:
+                assert not model_calls and receipt["model_ms"] == advice["inference_ms"]
+            else:
+                assert len(model_calls) == 1 and model_calls[0][1] == {"role": "user", "content": body["text"]}
+                schema, frame = model_calls[0][0]["content"].split("\n", 1)
+                assert schema == "residential.curtain.observation.v1" and json.loads(frame)["position"] == 0
         finally:
             for httpd in (service, model):
                 httpd.shutdown()

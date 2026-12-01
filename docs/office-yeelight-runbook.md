@@ -8,7 +8,7 @@
 
 运维时从跳板机检查 `/api/health/ready`，随后在登录页用此实例的账号登录。首次建库可能超过客户端等待时间，先读 `/api/setup/status`，看到 `database_bound=true` 后继续初始账号设置。12 月 1 日现场验证了登录页、前端脚本、账号登录接口、就绪接口和登录后的助手列表。Edge 已呈现登录表单，页面使用滑块验证，浏览器交互登录尚待验证。网页、模型评分和网关写后读回分别验收。模型路径见下一节。
 
-原生实例的管理员可在插件管理上传 [office-lamp 0.5.1](../plugins/releases/office-lamp-0.5.1.zip)。安装后在插件列表核对版本和启用状态。两台电脑上的 MossWork 各有自己的账号和会话，需要用原生实例的实际账号与会话登记现场权限。
+原生实例的管理员可在插件管理上传 [office-lamp 0.5.2](../plugins/releases/office-lamp-0.5.2.zip)。安装后在插件列表核对版本和启用状态。两台电脑上的 MossWork 各有自己的账号和会话，需要用原生实例的实际账号与会话登记现场权限。
 
 ## 从办公室验证 Tailscale 上的 DGX 推理
 
@@ -40,10 +40,10 @@ MossWork 会话直接调用 HTTPS 评分时，在网页主机的私有 `office-l
 
 ## 在办公室 Windows 安装现场服务
 
-**在与易来网关同一局域网的 Windows x64 电脑上安装。** 下载 [MossWork Office Gateway 0.3.9 离线安装包](../packaging/office-windows/releases/MossWork-Office-Gateway-0.3.9-x64.msi) 和 [SHA-256 校验文件](../packaging/office-windows/releases/MossWork-Office-Gateway-0.3.9-x64.msi.sha256)。包内已有 Python 和依赖。双击 MSI 即可安装，开始菜单中选择 **MossWork Office Gateway → Enroll site profile** 导入本场地的私有配置。管理员也可将安装和导入合为一条命令。
+**在与易来网关同一局域网的 Windows x64 电脑上安装。** 下载 [MossWork Office Gateway 0.3.10 离线安装包](../packaging/office-windows/releases/MossWork-Office-Gateway-0.3.10-x64.msi) 和 [SHA-256 校验文件](../packaging/office-windows/releases/MossWork-Office-Gateway-0.3.10-x64.msi.sha256)。包内已有 Python 和依赖。双击 MSI 即可安装，开始菜单中选择 **MossWork Office Gateway → Enroll site profile** 导入本场地的私有配置。管理员也可将安装和导入合为一条命令。
 
 ```powershell
-msiexec /i "MossWork-Office-Gateway-0.3.9-x64.msi" PROFILEPATH="C:\OfficeDemo\site.private.json" /qn /norestart
+msiexec /i "MossWork-Office-Gateway-0.3.10-x64.msi" PROFILEPATH="C:\OfficeDemo\site.private.json" /qn /norestart
 ```
 
 场地配置将已登记的网关、灯、MossWork 账号和会话绑定在一起。[配置示例](../packaging/office-windows/site-profile.example.json) 只说明字段。只读场地只填查询所需字段，省略 `control`。启用写入时引用办公室已核准的单灯策略、执行模块和凭据，并接通下文的私有转发。在开始菜单用 **Office gateway status** 查看实际监听的服务，重启电脑后用 **Start office gateway** 恢复服务。安装时没有场地配置会进入等待登记状态。
@@ -61,6 +61,10 @@ runtime\python.exe -B scripts\provision_office_lamp_credentials.py --profile <�
 **从 MossWork 控制已登记的窗帘。** 0.3.6 的执行服务支持绝对位置。场地控制策略位于 `%ProgramData%\LocalDecisionModels\curtain\policy.private.json`。设备指认和批准完成后，由场地维护者登记该设备可接受的位置百分比及实际可用的独立控制入口。字段包括 `actor`、`thread`、`expires_at`（Unix 秒）、`gateway_identity`、`room_id`、`node_id`、`product_type=6`、`property="tp"`、`positions`（整数列表）、`physical_target_confirmed`、`manual_control`（`app`、`wall` 或 `motor`）和既有现场凭据的 `web_key_sha256`、`model_key_sha256`、`owner_token_sha256`。策略和现场密钥留在受保护目录中。需要往返的测试应同时批准目标位置和真实初始位置。
 
 在已登记该窗帘的房间查询配置中添加 `curtain_control` 对象，引用已配发的 `web_key_file`、`model_key_file`、`owner_token_file`，由同一个 MSI 的 **Enroll site profile** 导入。网页服务的私有绑定启用 `"curtain_control": true` 后，将原话交给现有 18770 控制服务。服务先读取设备、向 DGX 评分、再次核实状态，再持久记录这条消息并发送一次目标位置。网页展示网关的写入确认和当前位置读回。状态待核对时，同一消息只读回，不重复写。通过授权的原始百分比请求可以把窗帘调回初态。只读场地继续使用原查询配置和建议模式。
+
+**本机 Windows 网页调用 DGX 调窗帘。** 网页插件 0.5.2 和现场服务 0.3.10 支持由网页主机评分。使用此模式时，办公室只连接已登记的网关。部署方在私有窗帘写策略中登记专用评分密钥摘要 `web_score_key_sha256`，在站点 `curtain_control.web_score_key_file` 中填写同目录的专用密钥文件名。用安装器导入站点配置。网页会话绑定填写 `curtain_control: true`、`curtain_web_score_key_file` 和已登记的窗帘策略文件摘要 `curtain_policy_sha256`。现场查询清单应只含一台窗帘，可以同时包含其他设备。
+
+网页取回在线、已校准且静止的窗帘读数，将原话和读数发给 DGX。办公室收到请求后核验评分签名、有效期、账号、会话、消息和目标策略，再读取位置、检查允许的位置并执行。先前启用现场评分的配置可以继续使用。两端使用原有查询和控制转发，在此模式下无需办公室回连模型。
 
 **首次签发常规单灯策略。** 0.3.4 包含 `scripts\enroll_office_lamp.py`。用现场包内的解释器，从已提升的管理员终端运行。每一步都使用同一个有效的私有配置文件。
 
@@ -109,7 +113,7 @@ if ($job.ExitCode -ne 0) { throw "Windows Installer exit $($job.ExitCode)" }
 ```
 
 ```powershell
-msiexec /i "MossWork-Office-Gateway-0.3.9-x64.msi" LINKPROFILE="C:\OfficeDemo\link.private.json" /qn /norestart
+msiexec /i "MossWork-Office-Gateway-0.3.10-x64.msi" LINKPROFILE="C:\OfficeDemo\link.private.json" /qn /norestart
 ```
 
 已安装时可直接从开始菜单的 **Enroll site profile** 选择这个文件。连接以当前 Windows 用户身份运行，下次登录时启动。任务计划程序每分钟检查一次，同一连接只启动一个实例。现场的已登记服务在现场 Windows 用户登录时重新加载有效配置。无人登录的冷启动仍需单独部署系统服务。
