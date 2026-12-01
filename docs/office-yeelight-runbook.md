@@ -1,6 +1,6 @@
 # 办公室 Yeelight 接入与两端 Codex 交接
 
-**办公室接入入口（2026-12-01）**　办公室 Windows 已安装现场服务 0.3.9，原生 MossWork 已启用设备插件 0.5.1。原 Windows 网页主机保留 0.3.8 连接客户端。网页主机已用真实办公室灯态在 DGX 取得动作。办公室能打开公司现行 MossWork 网页，官方检查返回 0.0.11。此前查到的模型目录来自旧 Moss 组织。现行部署的住宅 9B 评分与现场写后读回仍待验收。[对应版本的安装与验收说明](https://github.com/sudoprivacy/local-decision-models/blob/65f2f813904bdb3e9d3a6a21d676471c565f13c1/docs/office-yeelight-runbook.md)
+**办公室接入入口（2026-12-01）**　原 Windows 和办公室原生 MossWork 均已启用设备插件 0.5.2。现场已安装 0.3.10，目前只启动了查询服务。在原 Windows 的已登录网页查询，12.8 秒读回办公室 13 台设备。原 Windows 可直接向 DGX 取得灯光和窗帘动作。窗帘写入与恢复已在模拟网关验证，办公室网关写后读回仍待验收。办公室原生网页可登录，管理员及普通用户的可选模型均为零。办公室可以访问公司现行 MossWork 0.0.11，住宅 9B 的正式发布入口仍待确认。[现场服务 0.3.10 的安装与验收说明](https://github.com/sudoprivacy/local-decision-models/blob/ce8ec1dcae789db6bd2f50d2bf3c78466a5cb381/docs/office-yeelight-runbook.md)
 
 ### 11 月交接记录
 
