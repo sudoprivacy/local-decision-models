@@ -1,6 +1,6 @@
 # 办公室 Yeelight 接入与两端 Codex 交接
 
-**办公室接入入口（2026-12-01）**　原 Windows 已安装网页插件 0.6.2，办公室跳板机已安装现场包 0.3.14，并加载了逐灯执行器。四盏灯均通过配置核对，常规写策略为 0 份。升级后，普通账号从原网页经 DGX 取得了办公室传感器读数。办公室独立笔记本、逐设备写入和恢复仍待验收。[唯一接入与验收说明](https://github.com/sudoprivacy/local-decision-models/blob/f8a39a3669f0989e560b086066fac21c6087d9f1/docs/office-yeelight-runbook.md)
+**办公室接入入口（2026-12-02）**　办公室已安装 0.3.15，待启用配置包含四盏灯、窗帘和面板、继电器触点。窗帘与触点的独立评分凭据已在网页主机和现场核对。原 Windows 网页经 DGX 再次取得办公室传感器读数；现场写策略、控制转发、实物写后读回和独立笔记本验收待完成。[唯一接入与验收说明](https://github.com/sudoprivacy/local-decision-models/blob/4bb8c533e9328009c90e8e315af5ff32630eeea2/docs/office-yeelight-runbook.md)
 
 ### 11 月交接记录
 
