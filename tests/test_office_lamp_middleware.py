@@ -1,5 +1,6 @@
 """Transport regressions for the MossWork plug-in, run in its deployed runtime."""
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -45,6 +46,32 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
         with socket.socket() as reserved:
             reserved.bind(("127.0.0.1", 0))
             self.assertIn("本条指令未发送到办公室", self.turn(reserved.getsockname()[1]))
+
+    def test_https_provider_must_match_the_enrollment_receipt_and_both_sdk_clients(self):
+        from langchain_openai import ChatOpenAI
+
+        registered = self.route.__globals__["registered_model"]
+        key = "synthetic-model-key-for-enrollment-testing"
+        origin = "https://office-model.example"
+        record = {"model_key_sha256": hashlib.sha256(key.encode()).hexdigest(), "origin": origin}
+        digest = hashlib.sha256(json.dumps(record, sort_keys=True).encode("ascii")).hexdigest()
+        policy = {"model_endpoint_sha256": digest}
+
+        def check(base=origin + "/v1", token=key, binding=policy, name="home-decision-9b"):
+            model = ChatOpenAI(model=name, base_url=base, api_key=token)
+            return registered(SimpleNamespace(model=model), binding)
+
+        self.assertTrue(check())
+        self.assertFalse(check(binding={}))
+        self.assertFalse(check(binding={"model_endpoint_sha256": None}))
+        self.assertFalse(check(name="other"))
+        self.assertFalse(check(base="https://office-model.example.invalid/v1"))
+        self.assertFalse(check(base=origin + "/another/v1"))
+        self.assertFalse(check(token="another-synthetic-token-for-enrollment"))
+        self.assertFalse(check(base="http://127.0.0.1:18769/v1"))
+        model = ChatOpenAI(model="home-decision-9b", base_url=origin + "/v1", api_key=key)
+        model.root_async_client.base_url = "https://other.example/v1"
+        self.assertFalse(registered(SimpleNamespace(model=model), policy))
 
     def test_host_score_uses_raw_turn_and_current_reading_before_field_dispatch(self):
         from unittest.mock import Mock

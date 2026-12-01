@@ -1,6 +1,7 @@
 """Opt-in middleware for one authenticated dashboard conversation."""
 
 import asyncio
+import hashlib
 import http.client
 import json
 import os
@@ -185,13 +186,40 @@ def last_restore_ref(messages):
     return None
 
 
-def registered_model(request):
-    name = getattr(request.model, "model_name", "") or ""
-    origin = urlsplit(str(getattr(request.model, "openai_api_base", "") or ""))
+def registered_model(request, policy):
+    model = request.model
+    name = getattr(model, "model_name", "") or ""
+    if name.rsplit("/", 1)[-1] != "home-decision-9b":
+        return False
+    base = str(getattr(model, "openai_api_base", "") or "")
+    if "model_endpoint_sha256" in policy:
+        digest = policy["model_endpoint_sha256"]
+        if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+            return False
+        # Match the content-addressed receipt from probe_office_model.register_endpoint.
+        # Use the SDK clients that perform the sync and async network requests.
+        for client in (getattr(model, "root_client", None), getattr(model, "root_async_client", None)):
+            actual = str(getattr(client, "base_url", "")).removesuffix("/")
+            key = getattr(client, "api_key", None)
+            if actual != base.removesuffix("/") or not re.fullmatch(r"https://[a-z0-9.-]+(?::[0-9]+)?/v1", actual):
+                return False
+            if not isinstance(key, str) or not re.fullmatch(r"[!-~]{32,512}", key):
+                return False
+            record = {
+                "origin": actual.removesuffix("/v1"),
+                "model_key_sha256": hashlib.sha256(key.encode("ascii")).hexdigest(),
+            }
+            if hashlib.sha256(json.dumps(record, sort_keys=True).encode("ascii")).hexdigest() != digest:
+                return False
+        return True
+    try:
+        origin = urlsplit(base)
+        port = origin.port
+    except ValueError:
+        return False
     return (
-        name.rsplit("/", 1)[-1] == "home-decision-9b"
-        and origin.hostname in LOCAL_HOSTS
-        and origin.port == 18769
+        origin.hostname in LOCAL_HOSTS
+        and port == 18769
         and origin.scheme == "http" and origin.path.rstrip("/") == "/v1"
         and not (origin.username or origin.password or origin.query or origin.fragment)
     )
@@ -199,7 +227,7 @@ def registered_model(request):
 
 def query_with_model(request, policy, text, query):
     kind, _, _, expected_action = query
-    if not registered_model(request):
+    if not registered_model(request, policy):
         return "当前会话未连接登记的 DGX 住宅模型。"
     frame = "residential.device.query.v1\n" + json.dumps({"device_kind": kind})
     try:
@@ -227,7 +255,7 @@ def query_with_model(request, policy, text, query):
 def web_lamp_score(request, policy, message, text):
     from .lamp_score_receipt import request_digest, sign
 
-    if not registered_model(request):
+    if not registered_model(request, policy):
         return "当前会话未连接登记的 DGX 住宅模型。"
     observation = read_status(policy, lamp_observation=True)
     if not isinstance(observation, dict):
@@ -289,7 +317,7 @@ def route(request):
         )
         if policy.get("curtain_control") is True and move:
             return request_curtain_position(policy, last.id, text, int(move[1]))
-        if not registered_model(request):
+        if not registered_model(request, policy):
             return ModelResponse(result=[AIMessage(content="当前会话未连接本机登记的 DGX 住宅模型。")])
         observation = read_status(policy, all_devices=True, curtain_observation=True)
         if not isinstance(observation, dict):
