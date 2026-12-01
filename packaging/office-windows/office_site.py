@@ -140,6 +140,7 @@ def lamp_configs(profile, doc):
         "web_key_file": web,
         "model_key_file": model,
         "lamp_cli": [PYTHON, "-B", str(SCRIPTS / "field_cli.py"), archive, expected],
+        **({"interface": status["interface"]} if "interface" in status else {}),
     }
     if "web_score_key_file" in control:
         from provision_office_lamp_credentials import credential_paths, require_private_paths

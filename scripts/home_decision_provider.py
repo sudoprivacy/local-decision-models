@@ -81,9 +81,13 @@ def read_observation(messages):
     obs = json.loads(frames[0][len(OBSERVATION_PREFIX) :])
     if (
         not isinstance(obs, dict)
-        or set(obs) != {"online", "power"}
+        or set(obs) not in ({"online", "power"}, {"online", "power", "lamp_name"})
         or obs["online"] is not True
         or type(obs["power"]) is not bool
+        or ("lamp_name" in obs and (
+            not isinstance(obs["lamp_name"], str) or not 1 <= len(obs["lamp_name"]) <= 50
+            or obs["lamp_name"].strip() != obs["lamp_name"] or not obs["lamp_name"].isprintable()
+        ))
     ):
         raise ValueError("expected a currently online lamp and a boolean power reading")
     return obs
@@ -200,7 +204,7 @@ class Scorer:
             "home_profile": {"room": "办公室演示区"},
             "devices": [
                 {
-                    "id": "demo-light",
+                    "id": obs.get("lamp_name", "demo-light"),
                     "kind": "light",
                     "online": True,
                     "state_fresh": True,
@@ -217,6 +221,7 @@ class Scorer:
             "mode": "advice",
             "model": MODEL,
             "power_before": obs["power"],
+            **({"lamp_name": obs["lamp_name"]} if "lamp_name" in obs else {}),
             "model_action": action,
             "executed": False,
             "inference_ms": elapsed,

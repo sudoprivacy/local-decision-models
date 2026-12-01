@@ -62,6 +62,14 @@ def test_authorized_queries_read_the_bound_gateway_each_time(monkeypatch):
             assert code == 200 and readings["request_id"] == request["request_id"]
             assert [row["label"] for row in readings["devices"]] == ["演示"]
             assert "node_id" not in readings["devices"][0]
+            code, names = query(request, path="/named-lamps")
+            assert code == 200 and names["lamps"] == [
+                {"name": mock.nodes[0]["n"], "bound": True, "online": True, "power": mock.nodes[0]["params"]["p"]}
+            ]
+            old_name = mock.nodes[1]["n"]
+            mock.nodes[1]["n"] = mock.nodes[0]["n"]
+            assert query(request, path="/named-lamps")[1]["lamps"] == []
+            mock.nodes[1]["n"] = old_name
             server.config["read_nodes"][0]["room_id"] = 999
             assert query(request, path="/site-observations")[0] == 503
             assert query(request, auth="Bearer wrong")[0] == 403

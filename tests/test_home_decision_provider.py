@@ -125,7 +125,8 @@ def test_unusable_turn_rejected(messages):
 
 
 @pytest.mark.parametrize("power", [True, False])
-def test_observed_power_goes_into_scorer_without_fixture_state(power):
+@pytest.mark.parametrize("lamp_name", [None, "走廊灯7"])
+def test_observed_power_goes_into_scorer_without_fixture_state(power, lamp_name):
     scorer = object.__new__(preview.Scorer)
     scorer.state = {"property_schema": {}, "decision_rules": {}}
     scorer.question, scorer.actions = {}, ["turn_on", "keep"]
@@ -136,14 +137,19 @@ def test_observed_power_goes_into_scorer_without_fixture_state(power):
         return ("keep" if state["devices"][0]["properties"]["p"] else "turn_on"), 17
 
     scorer.choose = choose
-    text = "打开办公室演示灯"
+    text = "打开" + (lamp_name or "办公室演示灯")
+    reading = {"online": True, "power": power}
+    if lamp_name is not None:
+        reading["lamp_name"] = lamp_name
     observation = {
         "role": "system",
-        "content": preview.OBSERVATION_PREFIX + json.dumps({"online": True, "power": power}),
+        "content": preview.OBSERVATION_PREFIX + json.dumps(reading),
     }
     turn = {"role": "user", "content": text}
     result = scorer.observed_power(text, preview.read_observation([observation, turn]))
     assert seen[0]["user_request"] == text and result["power_before"] is power
+    assert seen[0]["devices"][0]["id"] == (lamp_name or "demo-light")
+    assert result.get("lamp_name") == lamp_name
     assert result["mode"] == "advice" and result["executed"] is False
     assert (
         "proposed_call" not in result and preview.read_observation([{**observation, "role": "user"}]) is None

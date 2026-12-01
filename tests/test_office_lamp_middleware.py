@@ -128,6 +128,19 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
                 self.assertEqual(json.loads(frame.content.split("\n", 1)[1]), {"online": True, "power": False})
                 model.invoke.return_value = AIMessage(content=json.dumps({**advice, "power_before": True}))
                 self.assertIn("未取得可核对", module.route(request).result[0].content)
+                named = "走廊灯7"
+                request.state["messages"] = [HumanMessage(content="打开" + named, id="named-turn")]
+                model.invoke.return_value = AIMessage(content=json.dumps({**advice, "lamp_name": named}))
+                read.return_value = {"name": named, "online": True, "power": False, "bound": False}
+                with patch.object(module.http.client, "HTTPConnection") as transport:
+                    reply = module.route(request).result[0].content
+                    self.assertIn("执行器未绑定这盏灯", reply)
+                    transport.return_value.connect.assert_not_called()
+                frame, original = model.invoke.call_args.args[0]
+                self.assertEqual(original.content, "打开" + named)
+                self.assertEqual(json.loads(frame.content.split("\n", 1)[1])["lamp_name"], named)
+                read.return_value["bound"] = True
+                self.assertIn("本条指令未发送到办公室", module.route(request).result[0].content)
 
     def test_curtain_cannot_show_preview_or_a_different_position_as_current_advice(self):
         from langchain_core.messages import AIMessage, SystemMessage

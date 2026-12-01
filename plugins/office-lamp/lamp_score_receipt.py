@@ -13,6 +13,7 @@ def request_digest(actor, thread, message, text):
 
 
 LAMP = b"residential.lamp.score.v1\0"
+NAMED_LAMP = b"residential.named-lamp.score.v1\0"
 CURTAIN = b"residential.curtain.score.v1\0"
 CHANNEL = b"residential.channel.score.v1\0"
 
@@ -61,6 +62,22 @@ def verify(key_file, advice, context, power):
     _verify(key_file, advice, context, {"power_before"}, LAMP)
     if advice["power_before"] is not power:
         raise ValueError("Score does not match the field power")
+    return advice
+
+
+def named_command(text):
+    if not isinstance(text, str) or len(text) > 100:
+        return None
+    match = re.fullmatch(r"(?:请)?(打开|关闭)(?:办公室(?:的)?)?([\w -]{1,50}?)[。！!]?", text.strip())
+    if match and match[2] == match[2].strip():
+        return match[2], match[1] == "打开"
+    return None
+
+
+def verify_named(key_file, advice, context, name):
+    _verify(key_file, advice, context, {"power_before", "lamp_name"}, NAMED_LAMP)
+    if advice["lamp_name"] != name or type(advice["power_before"]) is not bool:
+        raise ValueError("Score does not identify the named lamp")
     return advice
 
 

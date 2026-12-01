@@ -378,13 +378,79 @@ def scored_lamp_turn(config, request, call_device, still_enrolled):
     return run_turn(config, request, call_device, field_checked_score, still_enrolled)
 
 
+def named_lamp_turn(config, request, call_device, still_enrolled, read=None):
+    from lamp_score_receipt import named_command, request_digest, verify_named
+    from site_lamp_status import named_lamps
+
+    if (
+        not isinstance(request, dict) or not config.get("web_score_key_file")
+        or config.get("grant_mode") != "repeatable" or not config.get("target")
+        or any(request.get(k) != config[k] for k in ("actor", "thread"))
+        or not isinstance(request.get("message"), str) or not 0 < len(request["message"]) <= 200
+        or not still_enrolled() or time.time() >= config["expires_at"]
+    ):
+        raise PermissionError("Missing repeatable grant on the target")
+    command = named_command(request.get("text"))
+    if not command:
+        raise PermissionError("Expected a single named power request")
+    name, goal = command
+    context = request_digest(request["actor"], request["thread"], request["message"], request["text"])
+    key = config["web_score_key_file"]
+    try:
+        advice = verify_named(key, request.get("advice"), context, name)
+    except ValueError as exc:
+        raise PermissionError("Invalid named lamp score") from exc
+    target = config["target"]
+    read_config = {**target, "interface": config.get("interface"), "read_nodes": [target]}
+
+    def observed():
+        observations = (read or named_lamps)(read_config)["lamps"]
+        if len(observations) != 1 or observations[0]["name"] != name or observations[0]["bound"] is not True:
+            raise PermissionError("Name does not identify the field executor's bound node")
+        return observations[0]["power"] if observations[0]["online"] is True else None
+
+    power = advice["power_before"]
+    actual = observed()
+    receipt = {"lamp_name": name, "message": request["message"], "environment": config["environment"]}
+    action = "keep" if goal is power else ("turn_on" if goal else "turn_off")
+    if advice["model_action"] != action:
+        return {**receipt, "status": "action_held", "executed": False}
+    if not goal and not power:
+        if actual is False:
+            return {**receipt, "status": "already_at_state", "power_after": False, "executed": False}
+        return {**receipt, "status": "observation_failed", "executed": False}
+    if not goal and not request.get("restore_for"):
+        return {**receipt, "status": "restore_unmatched", "executed": False}
+
+    def valid():
+        verify_named(key, advice, context, name)
+        return still_enrolled()
+
+    # Reuse the installed executor and its original open/restore ledger and scope.
+    canonical = {**request, "text": "打开办公室演示灯" if goal else RESTORE_REQUEST}
+    def checked_score(_config, _text, current):
+        if current is not power:
+            raise ValueError("Lamp changed after model inference")
+        return advice
+
+    def checked_device(local, *args):
+        if args[0] in ("apply", "restore") and (
+            not valid() or observed() is not power or goal is power
+        ):
+            raise ValueError("Lamp changed before dispatch")
+        return call_device(local, *args)
+
+    result = run_turn(config, canonical, checked_device, checked_score, valid)
+    return {**result, **receipt}
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
     def do_POST(self):
         self.connection.settimeout(5)
-        if self.path not in ("/lamp-turn", "/scored-lamp-turn", "/curtain-turn", "/channel-turn") or not hmac.compare_digest(
+        if self.path not in ("/lamp-turn", "/scored-lamp-turn", "/named-lamp-turn", "/curtain-turn", "/channel-turn") or not hmac.compare_digest(
             self.headers.get("Authorization", "").encode(), self.server.auth
         ):
             return self.send_error(403)
@@ -453,7 +519,9 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 if self.server.environment == "office" and not config.get("lamp_cli"):
                     return self.send_error(403)
-                if self.path == "/scored-lamp-turn":
+                if self.path == "/named-lamp-turn":
+                    result = named_lamp_turn(config, request, self.server.call_device, still_enrolled)
+                elif self.path == "/scored-lamp-turn":
                     result = scored_lamp_turn(config, request, self.server.call_device, still_enrolled)
                 else:
                     if config.get("web_score_key_file") and request.get("text") != RESTORE_REQUEST:

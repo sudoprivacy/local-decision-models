@@ -17,6 +17,45 @@ site = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(site)
 
 
+def test_named_commands_reuse_the_bound_trial_and_never_select_a_different_lamp(tmp_path):
+    from lamp_score_receipt import NAMED_LAMP, request_digest, sign
+    from office_lamp_fixture import LampFixture
+
+    key = tmp_path / "score.key"
+    key.write_bytes(b"k" * 48)
+    cfg = dict(actor="operator", thread="room", environment="fixture", grant="named-test", grant_mode="repeatable",
+               target={"node_id": 101}, web_score_key_file=key, ledger=tmp_path / "turns.db", expires_at=time.time()+120)
+    def request(turn, text, before, action):
+        name = text[2:]
+        return dict(actor="operator", thread="room", message=turn, text=text, advice=sign(key, dict(
+            model="home-decision-9b", mode="advice", lamp_name=name, power_before=before,
+            model_action=action, inference_ms=3, executed=False
+        ), request_digest("operator", "room", turn, text), NAMED_LAMP))
+
+    with MockGateway() as gateway:
+        device = LampFixture(gateway)
+        gateway.nodes[0]["params"]["p"] = False
+        def read(cfg):
+            assert cfg["read_nodes"] == [{"node_id": 101}]
+            return {"lamps": [{"name":"走廊灯7", "bound":True, "online":True, "power":device.read()["p"]}]}
+        def call(req):
+            return site.named_lamp_turn(cfg, req, device, lambda: True, read)
+        with pytest.raises(PermissionError):
+            call(request("wrong", "打开走廊灯8", False, "turn_on"))
+        opened = request("first", "打开走廊灯7", False, "turn_on")
+        receipt = call(opened)
+        assert receipt["status"] == "applied" and receipt["gateway_ack"] is True
+        assert call(opened) == receipt and gateway.mock_commands_sent == 1
+        closing = request("second", "关闭走廊灯7", True, "turn_off")
+        with pytest.raises(PermissionError):
+            call({**closing, "message":"tampered"})
+        assert call(request("no-ref", "关闭走廊灯7", True, "turn_off"))["status"] == "restore_unmatched"
+        closing["restore_for"] = receipt["restore_ref"]
+        restored = call(closing)
+        assert restored["status"] == "restored" and restored["power_after"] is False
+        assert call(closing) == restored and gateway.mock_commands_sent == 2
+
+
 def test_fixture_power_survives_a_second_request_and_readback():
     fixture_spec = importlib.util.spec_from_file_location(
         "office_lamp_fixture", Path(__file__).resolve().parents[1] / "scripts/office_lamp_fixture.py"

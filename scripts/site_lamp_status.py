@@ -82,13 +82,48 @@ def observe_devices(config):
     return {"devices": devices, "observed_at": when}
 
 
+def named_lamps(config):
+    """Resolve user-visible names against both live collections and enrolled room/node bindings."""
+    reader = registered_gateway_reader(config)
+    topology = [r for r in reader.query("gateway_get.topology") if r.get("nt") == 2]
+    nodes = reader.query("gateway_get.node")
+    lamps = []
+    for target in config["read_nodes"]:
+        if target["product_type"] != 3:
+            continue
+        ident = target["node_id"]
+        matches = [r for r in nodes if r.get("id") == ident]
+        entries = [r for r in topology if r.get("id") == ident]
+        if len(matches) != 1 or len(entries) != 1:
+            raise ValueError("Registered lamp is missing or ambiguous")
+        node, entry = matches[0], entries[0]
+        if node.get("pt") != 3 or node.get("nt", 2) != 2 or entry.get("roomid") != target["room_id"]:
+            raise ValueError("Registered lamp has changed type or room")
+        name = entry.get("n")
+        if (
+            not isinstance(name, str) or not 1 <= len(name) <= 50 or name.strip() != name
+            or not name.isprintable() or node.get("n") != name
+            or sum(r.get("n") == name for r in nodes) != 1
+            or sum(r.get("n") == name for r in topology) != 1
+        ):
+            continue
+        online = node.get("o")
+        params = node.get("params")
+        power = params.get("p") if online is True and isinstance(params, dict) else None
+        lamps.append({
+            "name": name, "bound": ident == config["node_id"], "online": online if type(online) is bool else None,
+            "power": power if type(power) is bool else None,
+        })
+    return {"lamps": lamps, "observed_at": datetime.now(UTC).isoformat(timespec="milliseconds")}
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
     def do_POST(self):
         self.connection.settimeout(5)
-        if self.path not in ("/lamp-status", "/site-observations"):
+        if self.path not in ("/lamp-status", "/site-observations", "/named-lamps"):
             return self.send_error(404)
         if not hmac.compare_digest(self.headers.get("Authorization", "").encode(), self.server.auth):
             return self.send_error(403)
@@ -104,7 +139,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_error(403)
             if time.time() >= config["expires_at"]:
                 return self.send_error(403)
-            if self.path == "/site-observations" and not config.get("read_nodes"):
+            if self.path != "/lamp-status" and not config.get("read_nodes"):
                 return self.send_error(403)
             nonce = request["request_id"]
             if not isinstance(nonce, str) or not re.fullmatch("[0-9a-f]{32}", nonce):
@@ -112,7 +147,8 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError, OSError):
             return self.send_error(400)
         try:
-            observation = observe(config) if self.path == "/lamp-status" else observe_devices(config)
+            reader = {"/lamp-status": observe, "/site-observations": observe_devices, "/named-lamps": named_lamps}
+            observation = reader[self.path](config)
             body = json.dumps({"request_id": nonce, **observation}, allow_nan=False).encode()
         except (OSError, ValueError, DomainError):
             return self.send_error(503)

@@ -68,7 +68,8 @@ def device_readback(rows, query, when):
 
 
 def read_status(
-    policy, *, all_devices=False, curtain_observation=False, lamp_observation=False, query=None, channel=None
+    policy, *, all_devices=False, curtain_observation=False, lamp_observation=False, query=None, channel=None,
+    named_lamp=None,
 ):
     binding = policy.get("status")
     if not binding:
@@ -85,12 +86,12 @@ def read_status(
         connected = True
         conn.request(
             "POST",
-            "/site-observations" if all_devices else "/lamp-status",
+            "/named-lamps" if named_lamp is not None else ("/site-observations" if all_devices else "/lamp-status"),
             json.dumps(body).encode(),
             {"Authorization": "Bearer " + binding["service_key"], "Content-Type": "application/json"},
         )
         response = conn.getresponse()
-        limit = 65536 if all_devices else 4096
+        limit = 65536 if all_devices or named_lamp is not None else 4096
         raw = response.read(limit + 1)
         if response.status == 403:
             return "现场查询服务未接受本次会话的查询授权，当前灯态未知。"
@@ -107,6 +108,18 @@ def read_status(
         if sampled.tzinfo is None:
             raise ValueError("ambiguous observation time")
         when = sampled.astimezone(timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M:%S")
+        if named_lamp is not None:
+            rows = receipt["lamps"]
+            if not isinstance(rows, list) or len(rows) > 64:
+                raise ValueError("Invalid named lamp observation")
+            matches = [r for r in rows if r["name"] == named_lamp]
+            if len(matches) != 1:
+                return "未在现场查询清单中找到名称唯一的这盏灯。"
+            row = matches[0]
+            if (not -5 <= (datetime.now(timezone.utc) - sampled).total_seconds() <= 30
+                or row["online"] is not True or type(row["power"]) is not bool or type(row["bound"]) is not bool):
+                return "未取得这盏灯当前有效的在线开关读数。"
+            return row
         if all_devices:
             rows = receipt["devices"]
             if not isinstance(rows, list) or not 1 <= len(rows) <= 64:
@@ -407,12 +420,13 @@ def query_with_model(request, policy, text, query):
     return f"{reading}\n\nDGX 动作 {expected_action}，推理 {result['inference_ms']} 毫秒。"
 
 
-def web_lamp_score(request, policy, message, text):
-    from .lamp_score_receipt import request_digest, sign
+def web_lamp_score(request, policy, message, text, named=None):
+    from .lamp_score_receipt import LAMP, NAMED_LAMP, request_digest, sign
 
     if not registered_model(request, policy):
         return "当前会话未连接登记的 DGX 住宅模型。"
-    observation = read_status(policy, lamp_observation=True)
+    observation = ({"online": True, "power": named["power"], "lamp_name": named["name"]}
+                   if named is not None else read_status(policy, lamp_observation=True))
     if not isinstance(observation, dict):
         return observation
     frame = "residential.lamp.observation.v1\n" + json.dumps(observation)
@@ -421,7 +435,9 @@ def web_lamp_score(request, policy, message, text):
         advice = json.loads(response.text)
         if (
             not isinstance(advice, dict)
-            or set(advice) != {"mode", "model", "power_before", "model_action", "executed", "inference_ms"}
+            or set(advice) != ({"mode", "model", "power_before", "model_action", "executed", "inference_ms"}
+                               | ({"lamp_name"} if named is not None else set()))
+            or (named is not None and advice["lamp_name"] != named["name"])
             or advice["mode"] != "advice" or advice["executed"] is not False
             or advice["model"] != "home-decision-9b" or advice["power_before"] is not observation["power"]
             or type(advice["inference_ms"]) is not int or advice["inference_ms"] < 0
@@ -429,7 +445,7 @@ def web_lamp_score(request, policy, message, text):
         ):
             raise ValueError("Invalid model response")
         context = request_digest(policy["actor"], policy["thread"], message, text)
-        return sign(policy["web_score_key_file"], advice, context)
+        return sign(policy["web_score_key_file"], advice, context, NAMED_LAMP if named is not None else LAMP)
     except (APIError, OSError, ValueError, KeyError, TypeError):
         return "本次未取得可核对的 DGX 开灯决策回执。"
 
@@ -517,18 +533,23 @@ def route(request):
             tool_choice=None,
             response_format=None,
         )
+    named = None
+    named_goal = None
     if not isinstance(text, str) or text.strip() not in {
         "打开办公室演示灯",
         "打开办公室的演示灯",
         "恢复办公室演示灯",
     }:
-        return ModelResponse(
-            result=[
-                AIMessage(
-                    content="可输入「查看办公室演示灯状态」「打开办公室演示灯」或「恢复办公室演示灯」。"
-                )
-            ]
-        )
+        from .lamp_score_receipt import named_command
+        command = named_command(text)
+        if not command or not policy.get("web_score_key_file"):
+            return ModelResponse(result=[AIMessage(
+                content="可输入「查看办公室演示灯状态」「打开办公室演示灯」或「恢复办公室演示灯」。"
+            )])
+        name, named_goal = command
+        named = read_status(policy, named_lamp=name)
+        if not isinstance(named, dict):
+            return ModelResponse(result=[AIMessage(content=named)])
     # Windows Docker Desktop reaches the host loopback through its internal DNS name.
     host = policy["host"]
     if host not in LOCAL_HOSTS:
@@ -540,7 +561,7 @@ def route(request):
         "message": last.id,
         "text": text.strip(),
     }
-    if body["text"] == "恢复办公室演示灯":
+    if body["text"] == "恢复办公室演示灯" or named_goal is False:
         ref = last_restore_ref(messages[:-1])
         if ref:
             body["restore_for"] = ref
@@ -548,13 +569,18 @@ def route(request):
     path = "/lamp-turn"
     model_summary = ""
     if policy.get("web_score_key_file") and body["text"] != "恢复办公室演示灯":
-        advice = web_lamp_score(request, policy, last.id, body["text"])
+        advice = web_lamp_score(request, policy, last.id, body["text"], named=named)
         if not isinstance(advice, dict):
             return ModelResponse(result=[AIMessage(content=advice)])
         body["advice"] = advice
-        path = "/scored-lamp-turn"
+        path = "/named-lamp-turn" if named is not None else "/scored-lamp-turn"
         before = "开" if advice["power_before"] else "关"
         model_summary = f"本次网关读数为{before}。DGX 动作 {advice['model_action']}，推理 {advice['inference_ms']} 毫秒。"
+        if named is not None:
+            if named["bound"] is not True:
+                return ModelResponse(result=[AIMessage(content=f"{name} · " + model_summary + "现场单灯执行器未绑定这盏灯，未发令。")])
+            if named_goal is False and named["power"] and not body.get("restore_for"):
+                return ModelResponse(result=[AIMessage(content=f"{name} · " + model_summary + "当前授权只允许恢复本会话此前打开的灯，未找到对应的开灯回执。")])
     reply = "已尝试提交指令，执行结果待核对。请先查看现场账本，再决定是否重试。"
     try:
         try:
@@ -580,11 +606,14 @@ def route(request):
                 raise ValueError("invalid site receipt")
             if receipt.get("status") == "pending_reconciliation" and "environment" not in receipt:
                 return ModelResponse(result=[AIMessage(content=reply)])
+            if named is not None and (receipt.get("lamp_name") != name or receipt.get("message") != last.id):
+                raise ValueError("Wrong named lamp receipt")
             label = {"fixture": "模拟设备", "office": "办公室演示灯"}[receipt["environment"]]
             summary = {
                 "applied": "网关已读回开启",
                 "restored": "网关已读回原来的关闭状态",
                 "already_on": "网关报告已开启，本次无需发令",
+                "already_at_state": "网关报告灯已处于请求状态，本次无需发令",
                 "action_held": "模型建议与本次操作不一致，已停止",
                 "scoring_failed": "模型未返回有效建议",
                 "observation_failed": "未取得目标灯的有效读数",
@@ -595,7 +624,7 @@ def route(request):
             }
             status = receipt["status"]
             if status in {"applied", "restored"}:
-                opening = body["text"] != "恢复办公室演示灯"
+                opening = named_goal if named is not None else body["text"] != "恢复办公室演示灯"
                 ack = receipt.get("gateway_ack")
                 executed = receipt["executed"]
                 if (
