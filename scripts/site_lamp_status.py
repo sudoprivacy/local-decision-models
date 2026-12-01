@@ -16,7 +16,7 @@ from ldm.yeelight import YeelightReader
 from ldm.yeelight_discovery import discover_gateways
 
 
-def observe(config):
+def registered_reader(config):
     gateways = discover_gateways(interface=config.get("interface")).gateways
     registered = [gateway for gateway in gateways if gateway.identity == config["gateway_identity"]]
     if len(registered) != 1 or sum(g.host == registered[0].host for g in gateways) != 1:
@@ -27,6 +27,12 @@ def observe(config):
     entries = [row for row in topology if row.get("nt") == 2 and row.get("id") == node_id]
     if len(entries) != 1 or entries[0].get("roomid") != config["room_id"]:
         raise ValueError("bound lamp changed room or topology is ambiguous")
+    return reader
+
+
+def observe(config):
+    reader = registered_reader(config)
+    node_id = config["node_id"]
     nodes = reader.query("gateway_get.node", node_id)
     if len(nodes) != 1 or nodes[0].get("id") != node_id:
         raise ValueError("bound lamp unavailable or ambiguous")

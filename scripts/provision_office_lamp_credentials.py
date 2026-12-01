@@ -48,6 +48,24 @@ foreach ($path in (ConvertFrom-Json $env:LDM_CREDENTIAL_PATHS)) {
         raise ValueError("Could not verify owner-only, administrator and SYSTEM access")
 
 
+def credential_paths(doc, status, folder):
+    control = doc["control"]
+    filenames = [
+        doc["status_key_file"],
+        *(control[k] for k in ("web_key_file", "model_key_file", "owner_token_file")),
+    ]
+    if not all(
+        re.fullmatch(r"[A-Za-z0-9_-]+\.key", name) and not os.path.isreserved(name) for name in filenames
+    ):
+        raise ValueError("Expected simple credential filenames")
+    if len(set(name.lower() for name in filenames)) != 4:
+        raise ValueError("Each credential needs its own file")
+    paths = [folder / name for name in filenames]
+    if paths[0] != Path(status["status_key_file"]):
+        raise ValueError("Status credential differs from the registered site")
+    return paths
+
+
 def provision(data, profile, delivery):
     if profile.parent != data / "read-profile" or profile != profile.resolve(strict=True):
         raise ValueError("Use a profile from the installed site's private read-profile directory")
@@ -70,21 +88,8 @@ def provision(data, profile, delivery):
     ):
         raise ValueError("Profile does not match the current valid single-lamp enrollment")
 
-    control = doc["control"]
-    filenames = [
-        doc["status_key_file"],
-        *(control[k] for k in ("web_key_file", "model_key_file", "owner_token_file")),
-    ]
-    if not all(
-        re.fullmatch(r"[A-Za-z0-9_-]+\.key", name) and not os.path.isreserved(name) for name in filenames
-    ):
-        raise ValueError("Expected simple credential filenames")
-    if len(set(name.lower() for name in filenames)) != 4:
-        raise ValueError("Each credential needs its own file")
-    status_file, web, model, owner = (folder / name for name in filenames)
-    if status_file != Path(status["status_key_file"]):
-        raise ValueError("Status credential differs from the registered site")
-    paths = [status_file, web, model, owner]
+    paths = credential_paths(doc, status, folder)
+    status_file, web, model, owner = paths
     require_private_paths([path for path in paths if os.path.lexists(path)])
     supplied = [delivery[k] for k in ("web_key", "model_key")]
     if not all(isinstance(v, str) and re.fullmatch(r"[!-~]{32,512}", v) for v in supplied):

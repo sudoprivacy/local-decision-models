@@ -13,7 +13,7 @@ import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-VERSION = "0.3.3"
+VERSION = "0.3.4"
 UPGRADE = uuid.UUID("9758f762-14a1-41b8-94f6-5ed5e1184786")
 PYTHON = (
     "https://www.python.org/ftp/python/3.13.17/python-3.13.17-embed-amd64.zip",
@@ -59,11 +59,18 @@ def prepare(cache, app):
     sources = {
         "src/ldm": (
             ROOT / "src/ldm",
-            ["__init__.py", "contracts.py", "yeelight.py", "yeelight_discovery.py"],
+            ["__init__.py", "contracts.py", "home_profile.py", "yeelight.py", "yeelight_discovery.py"],
         ),
         "scripts": (
             ROOT / "scripts",
-            ["site_lamp_status.py", "site_lamp_turn.py", "site_server.py", "provision_office_lamp_credentials.py"],
+            [
+                "site_lamp_status.py",
+                "site_lamp_turn.py",
+                "site_server.py",
+                "provision_office_lamp_credentials.py",
+                "compare_lamp_observations.py",
+                "enroll_office_lamp.py",
+            ],
         ),
     }
     for dest, (folder, files) in sources.items():
