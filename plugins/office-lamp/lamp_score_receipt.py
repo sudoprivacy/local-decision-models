@@ -14,12 +14,16 @@ def request_digest(actor, thread, message, text):
 
 LAMP = b"residential.lamp.score.v1\0"
 CURTAIN = b"residential.curtain.score.v1\0"
+CHANNEL = b"residential.channel.score.v1\0"
 
 
-def curtain_context(actor, thread, message, text, policy_digest):
+def policy_context(actor, thread, message, text, policy_digest):
     if not isinstance(policy_digest, str) or not re.fullmatch("[0-9a-f]{64}", policy_digest):
-        raise ValueError("Missing curtain target enrollment")
+        raise ValueError("Missing target enrollment")
     return [request_digest(actor, thread, message, text), policy_digest]
+
+
+curtain_context = policy_context
 
 
 def signature(key_file, advice, domain=LAMP):
@@ -67,4 +71,25 @@ def verify_curtain(key_file, advice, context):
         raise ValueError("Invalid observed curtain position")
     if proposed is not None and (type(proposed) is not int or not 0 <= proposed <= 100):
         raise ValueError("Invalid proposed curtain position")
+    return advice
+
+
+def verify_channel(key_file, advice, context):
+    _verify(
+        key_file,
+        advice,
+        context,
+        {"device_kind", "device_index", "channel", "online", "contact_closed"},
+        CHANNEL,
+    )
+    limit = {"relay_channel": 2, "panel_channel": 6}.get(advice["device_kind"], 0)
+    if (
+        type(advice["device_index"]) is not int
+        or not 1 <= advice["device_index"] <= 99
+        or type(advice["channel"]) is not int
+        or not 1 <= advice["channel"] <= limit
+        or advice["online"] is not True
+        or type(advice["contact_closed"]) is not bool
+    ):
+        raise ValueError("Invalid channel observation")
     return advice

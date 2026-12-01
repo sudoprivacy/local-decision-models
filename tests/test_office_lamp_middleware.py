@@ -283,6 +283,101 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
         for invalid in ("不要" + text, text + "以及其他路", "闭合办公室开关面板3全部触点"):
             self.assertIsNone(functions["CHANNEL_COMMAND"].fullmatch(invalid))
 
+    def test_enrolled_channel_sends_a_bound_score_and_checks_sibling_readback(self):
+        from unittest.mock import Mock
+        from langchain_core.messages import AIMessage, HumanMessage
+
+        entry = Path(__file__).resolve().parents[1] / "plugins/office-lamp/main.py"
+        spec = importlib.util.spec_from_file_location(
+            "office_channel_test_plugin", entry, submodule_search_locations=[str(entry.parent)]
+        )
+        module = importlib.util.module_from_spec(spec)
+        self.enterContext(patch.dict(sys.modules, {spec.name: module}))
+        spec.loader.exec_module(module)
+        scores = importlib.import_module(spec.name + ".lamp_score_receipt")
+        key = self.binding.with_suffix(".key")
+        key.write_bytes(b"private-synthetic-channel-key" * 2)
+        digest = "a" * 64
+        text = "闭合办公室开关面板3第2路触点"
+        model = SimpleNamespace(
+            model_name="home-decision-9b", openai_api_base="http://127.0.0.1:18769/v1", invoke=Mock()
+        )
+        req = SimpleNamespace(
+            model=model, state={"messages": [HumanMessage(content=text, id="test-channel-message")]}
+        )
+        advice = dict(
+            mode="advice",
+            model="home-decision-9b",
+            online=True,
+            executed=False,
+            contact_closed=False,
+            model_action="close_contact",
+            device_kind="panel_channel",
+            device_index=3,
+            channel=2,
+            inference_ms=247,
+        )
+        model.invoke.return_value = AIMessage(content=json.dumps(advice))
+        requests = []
+
+        class Field(BaseHTTPRequestHandler):
+            def do_POST(self):
+                incoming = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                requests.append((self.path, self.headers["Authorization"], incoming))
+                result = dict(
+                    message=incoming["message"],
+                    label="开关面板3",
+                    channel=2,
+                    requested_closed=True,
+                    contact_after=True,
+                    contact_before=False,
+                    model_action="close_contact",
+                    executed=True,
+                    gateway_ack=True,
+                    other_contacts_unchanged=len(requests) == 1,
+                    status="contact_observed",
+                    environment="fixture",
+                )
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(json.dumps(result).encode())
+
+        with HTTPServer(("127.0.0.1", 0), Field) as server:
+            self.binding.write_text(
+                json.dumps(
+                    dict(
+                        actor="test-user",
+                        thread="test-thread",
+                        channel_control=True,
+                        channel_policy_sha256=digest,
+                        channel_web_score_key_file=str(key),
+                        host="127.0.0.1",
+                        port=server.server_port,
+                        service_key="transport",
+                    )
+                )
+            )
+            worker = threading.Thread(target=server.serve_forever)
+            worker.start()
+            try:
+                with (
+                    patch.object(module, "runtime_config", self.route.__globals__["runtime_config"]),
+                    patch.object(module, "read_status", return_value=False),
+                ):
+                    self.assertIn("网关已确认本条指令", module.route(req).result[0].content)
+                    self.assertIn("尚未取得可核对", module.route(req).result[0].content)
+            finally:
+                server.shutdown()
+                worker.join()
+        path, auth, posted = requests[0]
+        self.assertEqual((path, auth), ("/channel-turn", "Bearer transport"))
+        signed = posted.pop("advice")
+        self.assertEqual(
+            posted, dict(actor="test-user", thread="test-thread", message="test-channel-message", text=text)
+        )
+        ctx = scores.policy_context(**posted, policy_digest=digest)
+        self.assertEqual(scores.verify_channel(key, signed, ctx)["model_action"], "close_contact")
+
     def test_scored_query_reads_only_matching_device_and_requested_property(self):
         from langchain_core.messages import AIMessage
 

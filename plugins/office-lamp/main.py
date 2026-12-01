@@ -257,7 +257,7 @@ def registered_model(request, policy):
     )
 
 
-def channel_advice(request, policy, text, command):
+def channel_advice(request, policy, text, command, message):
     verb, label, device, index, number = command.groups()
     if device == "双路继电器" and int(number) > 2:
         return "双路继电器只支持第 1 或第 2 路。"
@@ -289,8 +289,95 @@ def channel_advice(request, policy, text, command):
     prefix = f"{label}第 {number} 路当前{before}。"
     if result.get("model_action") != expected:
         return prefix + "DGX 建议与原话或当前状态不一致，未发令。"
+    if policy.get("channel_control") is True:
+        return request_channel_change(policy, message, text, label, int(number), requested, result)
     decision = "保持" if expected == "keep" else verb
     return prefix + f"DGX 建议{decision}，推理 {result['inference_ms']} 毫秒。通道操作仅供预览，未向网关发令。"
+
+
+def request_channel_change(policy, message, text, label, number, goal, advice):
+    from .lamp_score_receipt import CHANNEL, policy_context, sign, verify_channel
+
+    if policy.get("host") not in LOCAL_HOSTS:
+        return "现场控制入口地址不符合登记。"
+    body = {"actor": policy["actor"], "thread": policy["thread"], "message": message, "text": text}
+    try:
+        context = policy_context(**body, policy_digest=policy["channel_policy_sha256"])
+        key = policy["channel_web_score_key_file"]
+        body["advice"] = verify_channel(key, sign(key, advice, context, CHANNEL), context)
+    except (OSError, ValueError, KeyError, TypeError):
+        return "未取得此通道的有效签名评分。"
+    conn = http.client.HTTPConnection(policy["host"], policy["port"], timeout=10)
+    try:
+        try:
+            conn.connect()
+        except OSError:
+            return "现场控制通道未连通，本条通道指令未发送。"
+        conn.sock.settimeout(90)
+        conn.request(
+            "POST",
+            "/channel-turn",
+            json.dumps(body).encode(),
+            {"Authorization": "Bearer " + policy["service_key"], "Content-Type": "application/json"},
+        )
+        response = conn.getresponse()
+        if response.status == 403:
+            return f"{label}第 {number} 路没有本次操作的有效现场授权。"
+        raw = response.read(4097)
+        if response.status != 200 or len(raw) > 4096:
+            raise ValueError("Unavailable field receipt")
+        receipt = json.loads(raw)
+        if (
+            not isinstance(receipt, dict)
+            or receipt.get("environment") not in ("office", "fixture")
+            or receipt.get("message") != message
+            or receipt.get("label") != label
+            or type(receipt.get("channel")) is not int
+            or receipt["channel"] != number
+            or receipt.get("requested_closed") is not goal
+        ):
+            raise ValueError("Contact receipt mismatch")
+        status = receipt["status"]
+        if status == "contact_observed":
+            ack = receipt.get("gateway_ack")
+            if (
+                receipt.get("other_contacts_unchanged") is not True
+                or receipt.get("contact_after") is not goal
+                or receipt.get("contact_before") is not (not goal)
+                or receipt.get("model_action") != ("close_contact" if goal else "open_contact")
+                or (ack is not None and type(ack) is not bool)
+                or receipt["executed"] is not (True if ack is True else None)
+            ):
+                raise ValueError("Incomplete contact readback")
+            state = "闭合" if goal else "断开"
+            summary = f"网关读回触点已{state}，同一设备的其他触点与操作前一致。" + (
+                "网关已确认本条指令。" if ack is True else "本条指令的网关确认尚未取得。"
+            )
+        elif status == "already_at_state":
+            if (
+                receipt.get("executed") is not False
+                or receipt.get("contact_before") is not goal
+                or receipt.get("contact_after") is not goal
+                or receipt.get("model_action") != "keep"
+            ):
+                raise ValueError("Invalid unchanged-state receipt")
+            summary = "现场读数已经符合请求，本次未发令。"
+        else:
+            summary = {
+                "action_held": "模型建议与实际通道状态不符。",
+                "state_changed": "通道状态在评分后已变化。",
+                "observation_failed": "现场未能核实该设备全部触点。",
+                "verification_failed": "发送前的现场核对未通过。",
+                "approval_expired": "此项现场授权已失效。",
+                "previous_turn_unresolved": "该设备上一次通道写入仍待核对。",
+                "pending_reconciliation": "通道写入尚待核对。请先查看现场读数和回执。",
+            }[status]
+        site = "模拟网关" if receipt["environment"] == "fixture" else "办公室"
+        return f"{site}{label}第 {number} 路 · " + summary + "\n\n" + json.dumps(receipt, ensure_ascii=False)
+    except (OSError, ValueError, TypeError, KeyError, http.client.HTTPException):
+        return "尚未取得可核对的通道回执。请先查状态及现场账本。"
+    finally:
+        conn.close()
 
 
 def query_with_model(request, policy, text, query):
@@ -401,7 +488,7 @@ def route(request):
         return ModelResponse(result=[AIMessage(content=read_status(policy, all_devices=True))])
     command = CHANNEL_COMMAND.fullmatch(text.strip()) if isinstance(text, str) and len(text) <= 256 else None
     if command:
-        return ModelResponse(result=[AIMessage(content=channel_advice(request, policy, text, command))])
+        return ModelResponse(result=[AIMessage(content=channel_advice(request, policy, text, command, last.id))])
     query = device_query(text) if isinstance(text, str) and len(text) <= 256 else None
     if query is not None:
         return ModelResponse(result=[AIMessage(content=query_with_model(request, policy, text, query))])

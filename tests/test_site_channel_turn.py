@@ -1,0 +1,265 @@
+import hashlib
+import http.client
+import importlib
+import json
+import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+
+import pytest
+
+from ldm.home_mock import MockGateway
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+site_lamp_turn = importlib.import_module("site_lamp_turn")
+site_lamp_status = importlib.import_module("site_lamp_status")
+site = importlib.import_module("site_channel_turn")
+scores = importlib.import_module("lamp_score_receipt")
+
+
+@pytest.fixture(params=[7, 13])
+def contact(request, tmp_path, monkeypatch):
+    pt = request.param
+    label = site.TYPES[pt][0] + "1"
+    row = dict(
+        label=label,
+        room_id=201,
+        node_id=31,
+        channel=2,
+        product_type=pt,
+        node_channels=[1, 2],
+        load="Synthetic bench lamp",
+        manual_control="wall",
+        physical_target_confirmed=True,
+    )
+    cfg = dict(
+        actor="owner",
+        thread="room",
+        environment="fixture",
+        expires_at=time.time() + 500,
+        ledger=str(tmp_path / "turns.sqlite"),
+    )
+    doc = dict(
+        actor="owner",
+        thread="room",
+        expires_at=cfg["expires_at"],
+        gateway_identity="synthetic",
+        contacts=[row],
+    )
+    for name, setting in (("web_key", "web_key_file"), ("web_score_key", "channel_web_score_key_file")):
+        key = tmp_path / (name + ".key")
+        key.write_bytes((name.encode() + b"-test") * 8)
+        cfg[setting] = str(key)
+        doc[name + "_sha256"] = hashlib.sha256(key.read_bytes()).hexdigest()
+    monkeypatch.setenv("PROGRAMDATA", str(tmp_path))
+    path = tmp_path / "LocalDecisionModels/channels/policy.private.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps(doc))
+    cfg["channel_policy_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    return cfg, row, path
+
+
+def body(cfg, row, message, goal, before, *, number=2):
+    text = ("闭合" if goal else "断开") + "办公室" + row["label"] + f"第{number}路触点"
+    req = dict(actor=cfg["actor"], thread=cfg["thread"], message=message, text=text)
+    ctx = scores.policy_context(**req, policy_digest=cfg["channel_policy_sha256"])
+    action = "keep" if before == goal else ("close_contact" if goal else "open_contact")
+    advice = dict(
+        mode="advice",
+        model="home-decision-9b",
+        executed=False,
+        online=True,
+        inference_ms=251,
+        contact_closed=before,
+        model_action=action,
+        device_kind="relay_channel" if row["product_type"] == 7 else "panel_channel",
+        device_index=1,
+        channel=number,
+    )
+    return {**req, "advice": scores.sign(cfg["channel_web_score_key_file"], advice, ctx, scores.CHANNEL)}
+
+
+def test_http_gateway_change_restore_and_scope(contact, tmp_path, monkeypatch):
+    cfg, row, _ = contact
+    suffix = site.TYPES[row["product_type"]][1]
+    target, sibling = "2-" + suffix, "1-" + suffix
+    baseline = {sibling: True, target: False}
+    cfg_path = tmp_path / "turn.json"
+    cfg_path.write_text(json.dumps(cfg))
+    with MockGateway() as gateway, ThreadingHTTPServer(("127.0.0.1", 0), site_lamp_turn.Handler) as service:
+        gateway.nodes = [
+            dict(id=31, roomid=201, nt=2, pt=row["product_type"], o=True, params=baseline.copy())
+        ]
+        frames = []
+        original = gateway.respond
+
+        def respond(query):
+            if query["method"] != "gateway_set.prop":
+                return original(query)
+            frames.append(query)
+            (node,) = query["nodes"]
+            assert set(node) == {"id", "nt", "set"} and (node["id"], node["nt"]) == (31, 2)
+            assert set(node["set"]) == {target}
+            gateway.nodes[0]["params"].update(node["set"])
+            return {"id": query["id"], "result": "ok"}
+
+        monkeypatch.setattr(gateway, "respond", respond)
+        monkeypatch.setattr(site_lamp_status, "registered_gateway_reader", lambda cfg: gateway.reader())
+        service.config_path, service.environment, service.stop_directory = cfg_path, "fixture", None
+        service.auth = b"Bearer " + Path(cfg["web_key_file"]).read_bytes()
+        worker = threading.Thread(target=service.serve_forever)
+        worker.start()
+
+        def post(req, auth=None):
+            conn = http.client.HTTPConnection("127.0.0.1", service.server_port, timeout=15)
+            try:
+                conn.request(
+                    "POST",
+                    "/channel-turn",
+                    json.dumps(req),
+                    {"Content-Type": "application/json", "Authorization": auth or service.auth.decode()},
+                )
+                response = conn.getresponse()
+                raw = response.read()
+                return response.status, json.loads(raw) if response.status == 200 else None
+            finally:
+                conn.close()
+
+        try:
+            close = body(cfg, row, "m1", True, False)
+            assert post(close, "Bearer wrong")[0] == 403
+            for bad in (
+                {**close, "actor": "other"},
+                {**close, "text": "闭合办公室所有触点"},
+                {**close, "message": "unsigned"},
+                body(cfg, row, "other-contact", True, False, number=1),
+            ):
+                assert post(bad)[0] == 403
+            assert not frames
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                results = list(pool.map(post, [close] * 3))
+            assert all(r[0] == 200 for r in results)
+            assert len(frames) == 1
+            applied = post(close)[1]
+            assert applied["status"] == "contact_observed" and applied["gateway_ack"] is True
+            assert (
+                applied["executed"] is True
+                and applied["contact_after"]
+                and applied["other_contacts_unchanged"]
+            )
+            assert post(body(cfg, row, "held", False, False))[1]["status"] == "state_changed"
+            assert post(body(cfg, row, "keep", True, True))[1]["status"] == "already_at_state"
+            assert post(body(cfg, row, "m1", False, True))[0] == 403
+            restored = post(body(cfg, row, "restore", False, True))[1]
+            assert (
+                restored["gateway_ack"]
+                and restored["contact_after"] is False
+                and restored["other_contacts_unchanged"]
+            )
+            assert gateway.nodes[0]["params"] == baseline and len(frames) == 2
+            cfg_path.write_text(json.dumps({k: v for k, v in cfg.items() if k != "channel_policy_sha256"}))
+            assert post(close)[0] == 403
+        finally:
+            service.shutdown()
+            worker.join()
+
+
+def test_sibling_change_ack_loss_and_read_only_reconciliation(contact):
+    cfg, row, _ = contact
+    suffix = site.TYPES[row["product_type"]][1]
+    first, second = "1-" + suffix, "2-" + suffix
+    params = {first: True, second: False}
+    sent = []
+
+    class Device:
+        def query(self, method, identifier):
+            return [dict(id=identifier, nt=2, pt=row["product_type"], o=True, params=params.copy())]
+
+    def send(endpoint, node, wire, value):
+        sent.append((node, wire, value))
+        params.update({wire: value, first: False})
+        raise TimeoutError
+
+    def run(req):
+        return site.channel_turn(cfg, req, lambda: True, connect=lambda _: Device(), send=send)
+
+    command = body(cfg, row, "one", True, False)
+    receipt = run(command)
+    assert receipt["status"] == "pending_reconciliation" and receipt["other_contacts_unchanged"] is False
+    other = body(cfg, row, "two", False, True)
+    assert run(other)["status"] == "previous_turn_unresolved"
+    params[first] = True
+    readback = run(command)
+    assert readback["status"] == "contact_observed" and readback["executed"] is None
+    assert readback["gateway_ack"] is None and readback["other_contacts_unchanged"]
+    assert run(other)["status"] == "previous_turn_unresolved"
+    assert len(sent) == 1
+
+
+def test_unknown_load_expired_policy_and_missing_sibling(contact):
+    cfg, row, path = contact
+    doc = json.loads(path.read_bytes())
+    for unresolved in ({"load": ""}, {"physical_target_confirmed": False}, {"manual_control": None}):
+        path.write_text(json.dumps({**doc, "contacts": [{**row, **unresolved}]}))
+        cfg["channel_policy_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+        with pytest.raises(PermissionError):
+            site.channel_policy(cfg)
+    path.write_text(json.dumps({**doc, "expires_at": 0}))
+    cfg["channel_policy_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    with pytest.raises(PermissionError):
+        site.channel_policy(cfg)
+
+    class Incomplete:
+        def query(self, *_):
+            prop = "2-" + site.TYPES[row["product_type"]][1]
+            return [{"id": 31, "pt": row["product_type"], "o": True, "params": {prop: True}}]
+
+    with pytest.raises(ValueError):
+        site.read_contacts(Incomplete(), row)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="office MSI profile loader is Windows-native")
+def test_installer_requires_matching_inventory_and_protected_score_key(contact, tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "packaging/office-windows"))
+    import office_site
+    import provision_office_lamp_credentials
+
+    cfg, row, _ = contact
+    # ACL behavior is covered by the native credential tests. Record every path required by this loader.
+    checked = []
+    monkeypatch.setattr(provision_office_lamp_credentials, "require_private_paths", checked.extend)
+    status = tmp_path / "status.key"
+    status.write_bytes(b"unique status key" * 4)
+    node = {k: row[k] for k in ("label", "room_id", "node_id", "product_type")}
+    doc = dict(
+        schema_version=1,
+        actor=cfg["actor"],
+        thread=cfg["thread"],
+        expires_at=cfg["expires_at"],
+        status_key_file=status.name,
+        target=dict(gateway_identity="synthetic", room_id=201, node_id=101, product_type=3),
+        read_nodes=[node],
+        channel_control=dict(
+            web_key_file=Path(cfg["web_key_file"]).name,
+            web_score_key_file=Path(cfg["channel_web_score_key_file"]).name,
+        ),
+    )
+    profile = tmp_path / "demo.json"
+    profile.write_text(json.dumps(doc))
+    turn = office_site.validated_configs(profile)["turn"]
+    assert turn["channel_policy_sha256"] == cfg["channel_policy_sha256"]
+    assert "lamp_cli" not in turn and "model_origin" not in turn
+    assert tmp_path / "LocalDecisionModels/channels/policy.private.json" in checked
+    assert Path(turn["channel_web_score_key_file"]) in checked
+    profile.write_text(json.dumps({**doc, "read_nodes": [{**node, "label": node["label"] + "2"}]}))
+    with pytest.raises(ValueError, match="inventory"):
+        office_site.validated_configs(profile)
+    profile.write_text(
+        json.dumps({**doc, "channel_control": {**doc["channel_control"], "web_score_key_file": status.name}})
+    )
+    with pytest.raises(ValueError, match="distinct"):
+        office_site.validated_configs(profile)

@@ -384,7 +384,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         self.connection.settimeout(5)
-        if self.path not in ("/lamp-turn", "/scored-lamp-turn", "/curtain-turn") or not hmac.compare_digest(
+        if self.path not in ("/lamp-turn", "/scored-lamp-turn", "/curtain-turn", "/channel-turn") or not hmac.compare_digest(
             self.headers.get("Authorization", "").encode(), self.server.auth
         ):
             return self.send_error(403)
@@ -408,7 +408,13 @@ class Handler(BaseHTTPRequestHandler):
                     return False
 
             request = json.loads(self.rfile.read(size))
-            if self.path == "/curtain-turn":
+            if self.path == "/channel-turn":
+                if not config.get("channel_policy_sha256"):
+                    return self.send_error(403)
+                from site_channel_turn import channel_turn
+
+                result = channel_turn(config, request, still_enrolled)
+            elif self.path == "/curtain-turn":
                 if not config.get("curtain_policy_sha256"):
                     return self.send_error(403)
                 from site_curtain_turn import curtain_turn
@@ -457,7 +463,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_error(403)
         except (OSError, sqlite3.Error):
             return self.send_error(503)
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, KeyError):
             return self.send_error(400)
         body = json.dumps(result).encode()
         self.send_response(200)
@@ -500,9 +506,10 @@ if __name__ == "__main__":
         or (
             config["environment"] == "office"
             and not config.get("curtain_policy_sha256")
+            and not config.get("channel_policy_sha256")
             and (not isinstance(config.get("lamp_cli"), list) or not config["lamp_cli"])
         )
-        or not (config.get("grant") or config.get("curtain_policy_sha256"))
+        or not (config.get("grant") or config.get("curtain_policy_sha256") or config.get("channel_policy_sha256"))
         or not config["actor"]
         or not config["thread"]
     ):

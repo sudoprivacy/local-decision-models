@@ -158,10 +158,12 @@ def validated_configs(profile):
     configs = lamp_configs(profile, doc)
     if "curtain_control" in doc:
         add_curtain_config(configs, doc, profile)
+    if "channel_control" in doc:
+        add_channel_config(configs, doc, profile)
     if "model_endpoint_sha256" in doc:
         from probe_office_model import registered_endpoint
 
-        if "turn" not in configs:
+        if "model_key_file" not in configs.get("turn", {}):
             raise ValueError("Only a configured control service can consume a model endpoint")
         turn = configs["turn"]
         endpoint = registered_endpoint(
@@ -223,6 +225,67 @@ def add_curtain_config(configs, doc, profile):
     ):
         raise ValueError("Curtain write policy differs from the registered site inventory")
     configs["turn"] = turn
+
+
+def add_channel_config(configs, doc, profile):
+    from provision_office_lamp_credentials import require_private_paths
+    from site_channel_turn import channel_policy
+
+    control = doc["channel_control"]
+    status = configs["status"]
+    path = Path(os.environ["PROGRAMDATA"]) / "LocalDecisionModels/channels/policy.private.json"
+    require_private_paths([path.parent, path, profile.parent, profile])
+    turn = configs.setdefault(
+        "turn",
+        {
+            **{k: status[k] for k in ("actor", "thread", "expires_at")},
+            "port": doc.get("ports", {}).get("turn", PORTS["turn"]),
+            "environment": "office",
+            "ledger": str(DATA / "turns.sqlite"),
+        },
+    )
+    for option, key in (
+        ("web_key_file", "web_key_file"),
+        ("web_score_key_file", "channel_web_score_key_file"),
+    ):
+        name = control[option]
+        if not isinstance(name, str) or Path(name).name != name or not name.endswith(".key"):
+            raise ValueError("Expected local contact credential filename")
+        file = (profile.parent / name).resolve(strict=True)
+        if file.parent != profile.parent.resolve() or not file.is_file():
+            raise ValueError("Contact credential outside the registered profile directory")
+        require_private_paths([file])
+        if key in turn and turn[key] != str(file):
+            raise ValueError("Controls must agree on the site web credential")
+        turn[key] = str(file)
+    keys = [Path(status["status_key_file"]).read_bytes().strip()]
+    keys.extend(
+        Path(turn[k]).read_bytes().strip()
+        for k in (
+            "web_key_file",
+            "owner_token_file",
+            "model_key_file",
+            "web_score_key_file",
+            "curtain_web_score_key_file",
+            "channel_web_score_key_file",
+        )
+        if k in turn
+    )
+    if min(map(len, keys)) < 32 or len(set(keys)) != len(keys):
+        raise ValueError("Contacts require distinct transport and scoring credentials")
+    turn["channel_policy_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    if "interface" in status:
+        turn["interface"] = status["interface"]
+    policy = channel_policy(turn)
+    inventory = status.get("read_nodes", [])
+    if policy["gateway_identity"] != status["gateway_identity"] or any(
+        not any(
+            all(node[k] == contact[k] for k in ("label", "room_id", "node_id", "product_type"))
+            for node in inventory
+        )
+        for contact in policy["contacts"]
+    ):
+        raise ValueError("Contact write policy differs from the registered site inventory")
 
 
 def installed_port(kind):

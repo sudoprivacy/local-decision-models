@@ -1,0 +1,265 @@
+"""Absolute writes to individually commissioned Yeelight relay and panel contacts."""
+
+import hashlib
+import json
+import math
+import os
+import re
+import sqlite3
+import time
+from contextlib import closing
+from pathlib import Path
+
+from lamp_score_receipt import policy_context, verify_channel
+from site_lamp_status import registered_reader
+
+from ldm.contracts import DomainError
+from ldm.yeelight import exchange
+
+TYPES = {7: ("双路继电器", "p", 2), 13: ("开关面板", "sp", 6)}
+READ_ERRORS = (OSError, DomainError, ValueError, TypeError, KeyError)
+
+
+def channel_policy(config):
+    path = Path(os.environ["PROGRAMDATA"]) / "LocalDecisionModels/channels/policy.private.json"
+    raw = path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != config["channel_policy_sha256"]:
+        raise PermissionError("Contact policy changed")
+    policy = json.loads(raw)
+    if (
+        any(policy[k] != config[k] for k in ("actor", "thread"))
+        or type(policy["expires_at"]) not in (int, float)
+        or not math.isfinite(policy["expires_at"])
+        or not time.time() < min(config["expires_at"], policy["expires_at"])
+        or not isinstance(policy["gateway_identity"], str)
+        or not policy["gateway_identity"]
+        or not isinstance(policy["contacts"], list)
+        or not 1 <= len(policy["contacts"]) <= 384
+    ):
+        raise PermissionError("Invalid contact policy scope")
+    for name, key in (("web_key", "web_key_file"), ("web_score_key", "channel_web_score_key_file")):
+        secret = Path(config[key]).read_bytes().strip()
+        if len(secret) < 32 or hashlib.sha256(secret).hexdigest() != policy[name + "_sha256"]:
+            raise PermissionError("Contact credential differs from enrollment")
+    aliases, physical = set(), set()
+    node_bindings = {}
+    for row in policy["contacts"]:
+        pt, number = row["product_type"], row["channel"]
+        if (
+            type(pt) is not int
+            or pt not in TYPES
+            or type(number) is not int
+            or not 1 <= number <= TYPES[pt][2]
+            or not isinstance(row.get("node_channels"), list)
+            or not all(type(ch) is int and 1 <= ch <= TYPES[pt][2] for ch in row["node_channels"])
+            or row["node_channels"] != sorted(set(row["node_channels"]))
+            or number not in row["node_channels"]
+            or (pt == 7 and row["node_channels"] != [1, 2])
+            or type(row["room_id"]) is not int
+            or row["room_id"] < 0
+            or type(row["node_id"]) is not int
+            or not 0 < row["node_id"] < 2**64
+            or not re.fullmatch(TYPES[pt][0] + r"[1-9][0-9]?", row["label"])
+            or not isinstance(row.get("load"), str)
+            or not row["load"].strip()
+            or row.get("physical_target_confirmed") is not True
+            or row.get("manual_control") not in ("wall", "app")
+        ):
+            raise PermissionError("Contact or connected load has not been commissioned")
+        alias, target = (row["label"], number), (row["node_id"], number)
+        if alias in aliases or target in physical:
+            raise PermissionError("Ambiguous contact")
+        binding = (row["room_id"], row["label"], pt, row["node_channels"])
+        if node_bindings.setdefault(row["node_id"], binding) != binding:
+            raise PermissionError("Inconsistent sibling contact registration")
+        aliases.add(alias)
+        physical.add(target)
+    return policy
+
+
+def read_contacts(reader, row):
+    nodes = reader.query("gateway_get.node", row["node_id"])
+    if len(nodes) != 1:
+        raise ValueError("Ambiguous contact node")
+    node = nodes[0]
+    if (
+        type(node.get("id")) is not int
+        or node["id"] != row["node_id"]
+        or node.get("pt") != row["product_type"]
+        or node.get("nt", 2) != 2
+        or node.get("o") is not True
+        or not isinstance(node.get("params"), dict)
+    ):
+        raise ValueError("Online contact node identity changed")
+    _, suffix, limit = TYPES[row["product_type"]]
+    params = node["params"]
+    contacts = {wire: params[wire] for i in range(1, limit + 1) if (wire := f"{i}-{suffix}") in params}
+    if set(contacts) != {f"{number}-{suffix}" for number in row["node_channels"]} or any(
+        type(v) is not bool for v in contacts.values()
+    ):
+        raise ValueError("Incomplete contact observation")
+    return contacts
+
+
+def write_contact(reader, node_id, wire, goal):
+    reply = exchange(
+        reader.host,
+        reader.port,
+        {"id": 2, "method": "gateway_set.prop", "nodes": [{"nt": 2, "id": node_id, "set": {wire: goal}}]},
+        reader.timeout,
+    )
+    return reply.get("result") == "ok"
+
+
+def channel_turn(config, request, still_enrolled, *, connect=registered_reader, send=write_contact):
+    if (
+        not isinstance(request, dict)
+        or request.keys() != {"actor", "thread", "message", "text", "advice"}
+        or any(request[k] != config[k] for k in ("actor", "thread"))
+        or not isinstance(request["message"], str)
+        or not 0 < len(request["message"]) <= 200
+        or not isinstance(request["text"], str)
+        or len(request["text"]) > 256
+        or not still_enrolled()
+    ):
+        raise PermissionError("Request outside contact grant")
+    policy = channel_policy(config)
+    digest = config["channel_policy_sha256"]
+    context = policy_context(request["actor"], request["thread"], request["message"], request["text"], digest)
+    key = config["channel_web_score_key_file"]
+    try:
+        advice = verify_channel(key, request["advice"], context)
+    except (ValueError, TypeError) as exc:
+        raise PermissionError("Untrusted contact decision") from exc
+    pt = 7 if advice["device_kind"] == "relay_channel" else 13
+    number = advice["channel"]
+    label = TYPES[pt][0] + str(advice["device_index"])
+    row = next(
+        (item for item in policy["contacts"] if (item["label"], item["channel"]) == (label, number)), None
+    )
+    match = re.fullmatch(
+        rf"(?:请)?(闭合|断开)办公室(?:的)?{re.escape(label)}(?:的)?第{number}路(?:的)?(?:触点|接点)?[。！!]?",
+        request["text"].strip(),
+    )
+    if not row or not match:
+        raise PermissionError("Request does not name a commissioned contact")
+    goal = match[1] == "闭合"
+    wire = f"{number}-{TYPES[pt][1]}"
+    node = json.dumps([policy["gateway_identity"], row["node_id"]])
+    message = json.dumps([request[k] for k in ("actor", "thread", "message")])
+    result = dict(
+        environment=config["environment"],
+        message=request["message"],
+        label=label,
+        channel=number,
+        requested_closed=goal,
+        executed=False,
+        model_action=advice["model_action"],
+        model_ms=advice["inference_ms"],
+    )
+    binding = {**row, "gateway_identity": policy["gateway_identity"], "interface": config.get("interface")}
+
+    with closing(sqlite3.connect(config["ledger"], timeout=15)) as db:
+        db.execute("""CREATE TABLE IF NOT EXISTS contact_turns (
+            message TEXT PRIMARY KEY, node TEXT, context TEXT, expected TEXT, pending INTEGER, receipt TEXT)""")
+        db.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS pending_contact_node ON contact_turns(node) WHERE pending=1"
+        )
+        scope = json.dumps(context)
+
+        def finish():
+            db.execute(
+                "UPDATE contact_turns SET pending=?,receipt=? WHERE message=?",
+                (int(result["status"] == "pending_reconciliation"), json.dumps(result), message),
+            )
+
+        def readback(endpoint, expected):
+            now = read_contacts(endpoint, row)
+            result["contact_after"] = now[wire]
+            result["other_contacts_unchanged"] = {k: v for k, v in now.items() if k != wire} == {
+                k: v for k, v in expected.items() if k != wire
+            }
+            if now == expected:
+                result.update(
+                    status="contact_observed", executed=True if result.get("gateway_ack") is True else None
+                )
+
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            stored = db.execute(
+                "SELECT context,expected,pending,receipt FROM contact_turns WHERE message=?", (message,)
+            ).fetchone()
+            if stored:
+                if stored[0] != scope:
+                    raise PermissionError("Message reused for another command or enrollment")
+                result = json.loads(stored[3])
+                if stored[2]:
+                    try:
+                        readback(connect(binding), json.loads(stored[1]))
+                        finish()
+                    except READ_ERRORS:
+                        pass
+                return result
+            if db.execute("SELECT 1 FROM contact_turns WHERE node=? AND pending=1", (node,)).fetchone():
+                result["status"] = "previous_turn_unresolved"
+                db.execute(
+                    "INSERT INTO contact_turns VALUES (?,?,?,?,?,?)",
+                    (message, node, scope, "{}", 0, json.dumps(result)),
+                )
+                return result
+            expected = {}
+            try:
+                before = read_contacts(connect(binding), row)
+                current = before[wire]
+                result["contact_before"] = current
+                required = "keep" if goal == current else ("close_contact" if goal else "open_contact")
+                if current is not advice["contact_closed"]:
+                    result["status"] = "state_changed"
+                elif advice["model_action"] != required:
+                    result["status"] = "action_held"
+                elif current == goal:
+                    result.update(status="already_at_state", contact_after=current)
+                else:
+                    expected = {**before, wire: goal}
+                    result.update(status="pending_reconciliation", executed=None, gateway_ack=None)
+            except READ_ERRORS:
+                result["status"] = "observation_failed"
+            db.execute(
+                "INSERT INTO contact_turns VALUES (?,?,?,?,?,?)",
+                (message, node, scope, json.dumps(expected), int(bool(expected)), json.dumps(result)),
+            )
+        if not expected:
+            return result
+
+        # The reservation survives a process crash. Only its creator can dispatch; replays only observe.
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            pending, cached = db.execute(
+                "SELECT pending,receipt FROM contact_turns WHERE message=?", (message,)
+            ).fetchone()
+            if not pending:
+                return json.loads(cached)
+            try:
+                endpoint = connect(binding)
+                current_contacts = read_contacts(endpoint, row)
+                current = still_enrolled() and channel_policy(config) == policy
+                verify_channel(key, advice, context)
+                if not current:
+                    result.update(status="approval_expired", executed=False)
+                elif current_contacts != before:
+                    result.update(status="state_changed", executed=False)
+            except PermissionError:
+                result.update(status="approval_expired", executed=False)
+            except READ_ERRORS:
+                result.update(status="verification_failed", executed=False)
+            if result["status"] == "pending_reconciliation":
+                try:
+                    result["gateway_ack"] = send(endpoint, row["node_id"], wire, goal)
+                except READ_ERRORS:
+                    pass
+                try:
+                    readback(endpoint, expected)
+                except READ_ERRORS:
+                    pass
+            finish()
+        return result

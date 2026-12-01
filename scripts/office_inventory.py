@@ -68,7 +68,7 @@ def stage(data, cfg, targets):
         raise ValueError("Unexpected active profile location")
     require_private_paths([previous])
     profile = json.loads(previous.read_bytes())
-    if any(k in profile for k in ("control", "curtain_control")) or any(
+    if any(k in profile for k in ("control", "curtain_control", "channel_control")) or any(
         profile[k] != cfg[k] for k in ("actor", "thread", "expires_at")
     ):
         raise ValueError("Expected the current read-only enrollment")
