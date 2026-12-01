@@ -1,6 +1,6 @@
 # 办公室 Yeelight 接入与两端 Codex 交接
 
-**办公室接入入口（2026-12-01）**　跳板机已安装现场服务 0.3.6。部署、查询示例和控制配置见[对应版本的安装与验收说明](https://github.com/sudoprivacy/local-decision-models/blob/cd42732bd1566e858360d3c3a5306d92a5ac33c3/docs/office-yeelight-runbook.md)。网页主机上的 MossWork 已完成经 DGX 到办公室网关的查询。办公室独立笔记本访问和 MossWork 实物写入仍待验收。
+**办公室接入入口（2026-12-01）**　办公室跳板机已安装现场服务 0.3.7，原 Windows 网页主机已安装连接客户端 0.3.8。MossWork 读到了真实灯态，DGX 选择了开灯。办公室控制服务尚未启用，网页未发出实体命令。办公室独立笔记本访问和写后读回仍待验收。[对应版本的安装与验收说明](https://github.com/sudoprivacy/local-decision-models/blob/198ebcf6bdaeb46a3a0dfd10276911962821037e/docs/office-yeelight-runbook.md)
 
 ### 11 月交接记录
 
