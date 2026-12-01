@@ -19,7 +19,7 @@ RESTORE_REQUEST = "恢复办公室演示灯"
 MODEL = "home-decision-9b"
 
 
-def model_advice(config, text, power):
+def model_decision(config, text, schema, observation):
     dest = urlsplit(config["model_origin"])
     local = dest.scheme == "http" and dest.hostname in ("127.0.0.1", "localhost", "::1")
     if (
@@ -35,11 +35,10 @@ def model_advice(config, text, power):
     conn_type = http.client.HTTPConnection if local else http.client.HTTPSConnection
     conn = conn_type(dest.hostname, dest.port, timeout=100)
     key = Path(config["model_key_file"]).read_text().strip()
-    observation = json.dumps({"online": True, "power": power})
     payload = {
         "model": MODEL,
         "messages": [
-            {"role": "system", "content": "residential.lamp.observation.v1\n" + observation},
+            {"role": "system", "content": schema + "\n" + json.dumps(observation)},
             {"role": "user", "content": text},
         ],
     }
@@ -59,13 +58,15 @@ def model_advice(config, text, power):
         advice = json.loads(json.loads(body)["choices"][0]["message"]["content"])
     finally:
         conn.close()
-    if (
-        advice.get("mode") != "advice"
-        or advice.get("model") != MODEL
-        or advice.get("executed") is not False
-        or advice.get("power_before") is not power
-    ):
+    if advice.get("mode") != "advice" or advice.get("model") != MODEL or advice.get("executed") is not False:
         raise ValueError("invalid observation receipt")
+    return advice
+
+
+def model_advice(config, text, power):
+    advice = model_decision(config, text, "residential.lamp.observation.v1", {"online": True, "power": power})
+    if advice.get("power_before") is not power:
+        raise ValueError("model returned a different lamp observation")
     return advice
 
 
@@ -340,7 +341,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         self.connection.settimeout(5)
-        if self.path != "/lamp-turn" or not hmac.compare_digest(
+        if self.path not in ("/lamp-turn", "/curtain-turn") or not hmac.compare_digest(
             self.headers.get("Authorization", "").encode(), self.server.auth
         ):
             return self.send_error(403)
@@ -348,6 +349,8 @@ class Handler(BaseHTTPRequestHandler):
             config = json.loads(self.server.config_path.read_bytes())
             if config["environment"] != self.server.environment:
                 return self.send_error(503)
+            if config != getattr(self.server, "enrollment", config):
+                return self.send_error(403)
             size = int(self.headers.get("Content-Length", "0"))
             if not 0 < size <= 4096 or self.headers.get_content_type() != "application/json":
                 raise ValueError("invalid request")
@@ -361,14 +364,21 @@ class Handler(BaseHTTPRequestHandler):
                 except (OSError, ValueError):
                     return False
 
-            result = run_turn(
-                config,
-                json.loads(self.rfile.read(size)),
-                self.server.call_device,
-                still_enrolled=still_enrolled,
-            )
+            request = json.loads(self.rfile.read(size))
+            if self.path == "/curtain-turn":
+                if not config.get("curtain_policy_sha256"):
+                    return self.send_error(403)
+                from site_curtain_turn import curtain_turn
+
+                result = curtain_turn(config, request, model_decision, still_enrolled)
+            else:
+                if self.server.environment == "office" and not config.get("lamp_cli"):
+                    return self.send_error(403)
+                result = run_turn(config, request, self.server.call_device, still_enrolled=still_enrolled)
         except PermissionError:
             return self.send_error(403)
+        except (OSError, sqlite3.Error):
+            return self.send_error(503)
         except (ValueError, TypeError):
             return self.send_error(400)
         body = json.dumps(result).encode()
@@ -411,9 +421,10 @@ if __name__ == "__main__":
         config["environment"] not in ("office", "fixture")
         or (
             config["environment"] == "office"
-            and (not isinstance(config["lamp_cli"], list) or not config["lamp_cli"])
+            and not config.get("curtain_policy_sha256")
+            and (not isinstance(config.get("lamp_cli"), list) or not config["lamp_cli"])
         )
-        or not config["grant"]
+        or not (config.get("grant") or config.get("curtain_policy_sha256"))
         or not config["actor"]
         or not config["thread"]
     ):
@@ -432,6 +443,7 @@ if __name__ == "__main__":
         server = resources.enter_context(ThreadingHTTPServer(("127.0.0.1", args.port), Handler))
         server.call_device = call_device
         server.config_path = args.config
+        server.enrollment = config
         server.stop_directory = args.stop_directory
         server.environment = config["environment"]
         server.auth = b"Bearer " + key

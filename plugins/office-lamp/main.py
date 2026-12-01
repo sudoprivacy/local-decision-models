@@ -4,6 +4,7 @@ import asyncio
 import http.client
 import json
 import os
+import re
 import socket
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -161,6 +162,12 @@ def route(request):
     if isinstance(text, str) and text.strip() == "查看办公室设备状态":
         return ModelResponse(result=[AIMessage(content=read_status(policy, all_devices=True))])
     if isinstance(text, str) and "窗帘" in text and len(text) <= 256:
+        move = re.fullmatch(
+            r"(?:请)?(?:把|将)?办公室(?:的)?窗帘(?:的)?(?:目标位置|位置)?(?:设置到|设置为|设为|设到|调到|调至|移到)([0-9]{1,3})[%％][。！]?",
+            text.strip(),
+        )
+        if policy.get("curtain_control") is True and move:
+            return request_curtain_position(policy, last.id, text, int(move[1]))
         model_name = getattr(request.model, "model_name", "") or ""
         base = urlsplit(str(getattr(request.model, "openai_api_base", "") or ""))
         if (
@@ -261,6 +268,78 @@ def route(request):
     finally:
         conn.close()
     return ModelResponse(result=[AIMessage(content=reply, additional_kwargs=metadata)])
+
+
+def request_curtain_position(policy, message, text, goal):
+    if policy["host"] not in LOCAL_HOSTS:
+        raise ValueError("Curtain service must use the registered local control bridge")
+    body = {"actor": policy["actor"], "thread": policy["thread"], "message": message, "text": text}
+    conn = http.client.HTTPConnection(policy["host"], policy["port"], timeout=10)
+    reply = "窗帘执行结果待核对，请先查询设备状态。"
+    try:
+        try:
+            conn.connect()
+        except OSError:
+            return ModelResponse(result=[AIMessage(content="窗帘控制通道未连通，本条指令未发送。")])
+        conn.sock.settimeout(200)
+        conn.request(
+            "POST",
+            "/curtain-turn",
+            json.dumps(body).encode(),
+            {
+                "Authorization": "Bearer " + policy["service_key"],
+                "Content-Type": "application/json",
+            },
+        )
+        response = conn.getresponse()
+        if response.status == 403:
+            reply = "本次会话或目标位置未取得窗帘控制授权。"
+        elif response.status == 200:
+            raw = response.read(4097)
+            if len(raw) > 4096:
+                raise ValueError("Oversized site receipt")
+            receipt = json.loads(raw)
+            if (
+                receipt["message"] != message
+                or receipt["environment"] not in ("fixture", "office")
+                or type(receipt["requested_position"]) is not int
+                or receipt["requested_position"] != goal
+            ):
+                raise ValueError("Mismatched curtain receipt")
+            status = receipt["status"]
+            if status == "position_observed":
+                if (
+                    not all(
+                        type(receipt.get(k)) is int and receipt[k] == goal
+                        for k in ("position_after", "target_after")
+                    )
+                    or receipt.get("model_action") != "set_position"
+                    or type(receipt.get("position_before")) is not int
+                    or receipt["position_before"] == goal
+                ):
+                    raise ValueError("Missing current-position readback")
+                summary = f"网关读回当前位置 {goal}%"
+                if receipt.get("gateway_ack") is not True:
+                    summary += "，写入确认未取得"
+            else:
+                summary = {
+                    "already_at_position": "窗帘已在指定位置",
+                    "in_motion": "窗帘正在移动",
+                    "state_changed": "评分后窗帘状态已改变",
+                    "observation_failed": "现场未取得有效位置",
+                    "action_held": "模型建议与本次操作不符",
+                    "scoring_failed": "未取得有效模型建议",
+                    "previous_turn_unresolved": "上一次移动尚待核对",
+                    "approval_expired": "现场授权已失效",
+                    "pending_reconciliation": "尚未确认窗帘到位",
+                }[status]
+            label = "办公室窗帘" if receipt["environment"] == "office" else "模拟窗帘"
+            reply = label + " · " + summary + "\n\n" + json.dumps(receipt, ensure_ascii=False)
+    except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError):
+        pass
+    finally:
+        conn.close()
+    return ModelResponse(result=[AIMessage(content=reply)])
 
 
 def curtain_reply(response, frame):

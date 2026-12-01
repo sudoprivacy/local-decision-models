@@ -1,0 +1,312 @@
+"""Field control regressions with synthetic device state and no physical gateway."""
+
+import hashlib
+import http.client
+import json
+import sys
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import site_curtain_turn as site
+import site_lamp_status
+import site_lamp_turn
+from ldm.home_mock import MockGateway
+
+
+@pytest.fixture
+def field(tmp_path, monkeypatch):
+    monkeypatch.setenv("PROGRAMDATA", str(tmp_path))
+    folder = tmp_path / "LocalDecisionModels/curtain"
+    folder.mkdir(parents=True)
+    cfg = dict(
+        actor="owner",
+        thread="demo",
+        environment="fixture",
+        ledger=str(tmp_path / "db"),
+        expires_at=time.time() + 300,
+    )
+    policy = dict(
+        actor="owner",
+        thread="demo",
+        product_type=6,
+        property="tp",
+        positions=[0, 5, 25],
+        room_id=100,
+        node_id=10,
+        gateway_identity="synthetic",
+        physical_target_confirmed=True,
+        manual_control="wall",
+        expires_at=cfg["expires_at"],
+    )
+    for key in ("web_key", "model_key", "owner_token"):
+        path = tmp_path / key
+        path.write_bytes(key.encode() * 16)
+        cfg[key + "_file"] = str(path)
+        policy[key + "_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    path = folder / "policy.private.json"
+    path.write_text(json.dumps(policy))
+    cfg["curtain_policy_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    return cfg, path
+
+
+class Curtain:
+    def __init__(self):
+        self.params = {"cp": 0, "tp": 0, "rs": 1}
+        self.online = True
+        self.sent = []
+        self.arrive = True
+        self.lose_ack = False
+        self.port, self.host, self.timeout = 65443, "127.0.0.1", 2
+
+    def query(self, method, node):
+        assert (method, node) == ("gateway_get.node", 10)
+        return [{"id": node, "nt": 2, "pt": 6, "o": self.online, "params": self.params.copy()}]
+
+    def exchange(self, host, port, request, timeout):
+        assert (host, port) == (self.host, self.port)
+        self.sent.append(request)
+        goal = request["nodes"][0]["set"]["tp"]
+        self.params["tp"] = goal
+        if self.arrive:
+            self.params["cp"] = goal
+        if self.lose_ack:
+            raise TimeoutError
+        return {"id": 2, "result": "ok"}
+
+
+@pytest.fixture
+def demo(field, monkeypatch):
+    cfg, path = field
+    motor = Curtain()
+    monkeypatch.setattr(site, "exchange", motor.exchange)
+
+    def call(message="first", goal=5, *, score=None, request=None, active=lambda: True):
+        def decide(config, text, schema, state):
+            assert schema == "residential.curtain.observation.v1"
+            assert text == f"把办公室窗帘调到{goal}%"
+            return dict(
+                model_action="keep" if state["position"] == goal else "set_position",
+                proposed_position=goal,
+                position_before=state["position"],
+                inference_ms=1,
+            )
+
+        body = dict(actor="owner", thread="demo", message=message, text=f"把办公室窗帘调到{goal}%")
+        return site.curtain_turn(
+            cfg,
+            {**body, **(request or {})},
+            score or decide,
+            active,
+            connect=lambda _: motor,
+            settle_seconds=0,
+        )
+
+    return call, motor
+
+
+def test_move_duplicate_and_explicit_return_to_baseline(demo):
+    call, motor = demo
+    moved = call()
+    assert moved["executed"] is True and moved["position_after"] == 5 and moved["gateway_ack"]
+    assert call() == moved
+    assert motor.sent == [
+        {"id": 2, "method": "gateway_set.prop", "nodes": [{"id": 10, "nt": 2, "set": {"tp": 5}}]}
+    ]
+    assert call("keep")["status"] == "already_at_position"
+    assert call("restore", 0)["position_after"] == 0
+    assert len(motor.sent) == 2
+
+
+@pytest.mark.parametrize("lose_ack", [True, False])
+def test_target_echo_is_not_arrival_and_reconciliation_never_repeats(demo, lose_ack):
+    call, motor = demo
+    motor.arrive, motor.lose_ack = False, lose_ack
+    result = call()
+    assert result["executed"] is None and result["position_after"] == 0 and result["target_after"] == 5
+    assert result["status"] == "pending_reconciliation"
+    assert call("second", 25)["status"] == "previous_turn_unresolved"
+    assert call() == result
+    motor.params["cp"] = 5
+    reconciled = call()
+    assert reconciled["status"] == "position_observed" and reconciled["executed"] is (
+        None if lose_ack else True
+    )
+    assert len(motor.sent) == 1
+
+
+def test_only_bound_actor_explicit_position_and_unchanged_approval(demo, field):
+    call, motor = demo
+    for req in ({"actor": "guest"}, {"thread": "other"}, {"node_id": 20}, {"text": "不要把办公室窗帘调到5%"}):
+        with pytest.raises(PermissionError):
+            call(request=req)
+    with pytest.raises(PermissionError):
+        call(goal=10)
+    path = field[1]
+    path.write_bytes(path.read_bytes() + b" ")
+    with pytest.raises(PermissionError):
+        call()
+    assert motor.sent == []
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows enrollment")
+def test_installer_enrolls_curtain_independently_of_the_lamp(field, tmp_path, monkeypatch):
+    from importlib.util import module_from_spec, spec_from_file_location
+    import provision_office_lamp_credentials as credentials
+
+    cfg, _ = field
+    script = Path(__file__).resolve().parents[1] / "packaging/office-windows/office_site.py"
+    spec = spec_from_file_location("curtain_installer", script)
+    installer = module_from_spec(spec)
+    spec.loader.exec_module(installer)
+    checked = []
+    monkeypatch.setattr(credentials, "require_private_paths", lambda paths: checked.extend(paths))
+    (tmp_path / "status.key").write_bytes(b"s" * 40)
+    target = dict(gateway_identity="synthetic", room_id=100, node_id=101, product_type=3)
+    site_profile = dict(
+        schema_version=1,
+        actor="owner",
+        thread="demo",
+        expires_at=cfg["expires_at"],
+        status_key_file="status.key",
+        target=target,
+        read_nodes=[dict(label="motor", room_id=100, node_id=10, product_type=6)],
+    )
+    profile = tmp_path / "site.json"
+    profile.write_text(json.dumps(site_profile))
+    assert set(installer.validated_configs(profile)) == {"status"}
+    site_profile["curtain_control"] = {
+        k: cfg[k] for k in ("owner_token_file", "model_key_file", "web_key_file")
+    }
+    profile.write_text(json.dumps(site_profile))
+    turn = installer.validated_configs(profile)["turn"]
+    assert (
+        turn["port"] == 18770
+        and "lamp_cli" not in turn
+        and turn["curtain_policy_sha256"] == cfg["curtain_policy_sha256"]
+    )
+    assert field[1] in checked
+    site_profile["read_nodes"][0]["room_id"] = 200
+    profile.write_text(json.dumps(site_profile))
+    with pytest.raises(ValueError, match="differs"):
+        installer.validated_configs(profile)
+
+
+@pytest.mark.parametrize("case", ["offline", "uncalibrated", "moving", "wrong_model", "changed", "revoked"])
+def test_held_moves_do_not_transmit(demo, case):
+    call, motor = demo
+    motor.online = case != "offline"
+    motor.params.update(rs=int(case != "uncalibrated"), tp=25 if case == "moving" else 0)
+    active = True
+
+    def score(*args):
+        nonlocal active
+        if case == "changed":
+            motor.params.update(cp=25, tp=25)
+        active = case != "revoked"
+        return dict(
+            model_action="set_position",
+            proposed_position=25 if case == "wrong_model" else 5,
+            position_before=0,
+            inference_ms=1,
+        )
+
+    if case == "revoked":
+        with pytest.raises(PermissionError):
+            call(score=score, active=lambda: active)
+    else:
+        assert call(score=score)["executed"] is False
+    assert not motor.sent
+
+
+def test_control_http_uses_bound_gateway_and_preserves_status_only_enrollment(field, tmp_path, monkeypatch):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    cfg, _ = field
+    model_calls = []
+
+    class Model(BaseHTTPRequestHandler):
+        def do_POST(self):
+            assert self.headers["Authorization"] == "Bearer " + Path(cfg["model_key_file"]).read_text()
+            payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            model_calls.append(payload["messages"])
+            advice = dict(
+                mode="advice",
+                model="home-decision-9b",
+                executed=False,
+                position_before=0,
+                proposed_position=5,
+                model_action="set_position",
+                inference_ms=1,
+            )
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(json.dumps({"choices": [{"message": {"content": json.dumps(advice)}}]}).encode())
+
+    body = dict(actor="owner", thread="demo", message="http-turn", text="把办公室窗帘调到5%")
+    with (
+        MockGateway() as gateway,
+        ThreadingHTTPServer(("127.0.0.1", 0), Model) as model,
+        ThreadingHTTPServer(("127.0.0.1", 0), site_lamp_turn.Handler) as service,
+    ):
+        cfg["model_origin"] = f"http://127.0.0.1:{model.server_port}"
+        cfg["ledger"] = str(cfg["ledger"])
+        policy_path = tmp_path / "turn.json"
+        policy_path.write_text(json.dumps(cfg))
+        service.config_path, service.stop_directory, service.environment = policy_path, None, "fixture"
+        service.auth = b"Bearer " + Path(cfg["web_key_file"]).read_bytes()
+        gateway.nodes = [dict(id=10, nt=2, pt=6, roomid=100, o=True, params=dict(cp=0, tp=0, rs=1))]
+        original = gateway.respond
+        sent = []
+
+        def respond(query):
+            if query["method"] == "gateway_set.prop":
+                sent.append(query)
+                assert query["nodes"] == [{"id": 10, "nt": 2, "set": {"tp": 5}}]
+                gateway.nodes[0]["params"].update(cp=5, tp=5)
+                return {"id": query["id"], "result": "ok"}
+            return original(query)
+
+        monkeypatch.setattr(gateway, "respond", respond)
+        monkeypatch.setattr(site_lamp_status, "registered_gateway_reader", lambda cfg: gateway.reader())
+        workers = [threading.Thread(target=httpd.serve_forever) for httpd in (service, model)]
+        for worker in workers:
+            worker.start()
+
+        def post(auth):
+            conn = http.client.HTTPConnection("127.0.0.1", service.server_port, timeout=5)
+            try:
+                conn.request(
+                    "POST",
+                    "/curtain-turn",
+                    json.dumps(body),
+                    {"Content-Type": "application/json", "Authorization": auth},
+                )
+                response = conn.getresponse()
+                return response.status, response.read()
+            finally:
+                conn.close()
+
+        try:
+            assert post("Bearer test-query-only")[0] == 403
+            policy_path.write_text(json.dumps({k: v for k, v in cfg.items() if k != "curtain_policy_sha256"}))
+            assert post(service.auth.decode())[0] == 403
+            assert not sent and not model_calls
+            policy_path.write_text(json.dumps(cfg))
+            status, raw = post(service.auth.decode())
+            assert status == 200
+            receipt = json.loads(raw)
+            assert receipt["gateway_ack"] and receipt["position_after"] == 5
+            assert json.loads(post(service.auth.decode())[1]) == receipt
+            assert len(sent) == len(model_calls) == 1
+            assert model_calls[0][1] == {"role": "user", "content": body["text"]}
+            schema, frame = model_calls[0][0]["content"].split("\n", 1)
+            assert schema == "residential.curtain.observation.v1" and json.loads(frame)["position"] == 0
+        finally:
+            for httpd in (service, model):
+                httpd.shutdown()
+            for worker in workers:
+                worker.join()

@@ -1,0 +1,277 @@
+"""Execute a bound absolute curtain position on the site's authenticated control service."""
+
+import hashlib
+import http.client
+import json
+import os
+import re
+import sqlite3
+import time
+from contextlib import closing
+from pathlib import Path
+
+from ldm.contracts import DomainError
+from ldm.yeelight import exchange
+from site_lamp_status import registered_reader
+
+
+def percent(value):
+    return type(value) is int and 0 <= value <= 100
+
+
+def curtain_policy(config):
+    path = Path(os.environ["PROGRAMDATA"]) / "LocalDecisionModels/curtain/policy.private.json"
+    raw = path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != config["curtain_policy_sha256"]:
+        raise PermissionError("Curtain enrollment changed")
+    doc = json.loads(raw)
+    if (
+        doc.get("actor") != config["actor"]
+        or doc.get("thread") != config["thread"]
+        or doc.get("product_type") != 6
+        or doc.get("property") != "tp"
+        or doc.get("physical_target_confirmed") is not True
+        or doc.get("manual_control") not in ("app", "wall", "motor")
+        or not isinstance(doc.get("gateway_identity"), str)
+        or not doc["gateway_identity"]
+        or type(doc.get("node_id")) is not int
+        or not 0 < doc["node_id"] < 2**64
+        or type(doc.get("room_id")) is not int
+        or doc["room_id"] < 0
+        or type(doc.get("expires_at")) not in (int, float)
+        or not time.time() < min(doc["expires_at"], config["expires_at"])
+        or not isinstance(doc.get("positions"), list)
+        or not 1 <= len(doc["positions"]) <= 101
+        or not all(percent(value) for value in doc["positions"])
+    ):
+        raise PermissionError("Curtain action outside site policy")
+    for key in ("owner_token", "web_key", "model_key"):
+        digest = hashlib.sha256(Path(config[key + "_file"]).read_bytes().strip()).hexdigest()
+        if digest != doc.get(key + "_sha256"):
+            raise PermissionError("Credential outside curtain enrollment")
+    return doc
+
+
+def observation(reader, node_id):
+    rows = reader.query("gateway_get.node", node_id)
+    if len(rows) != 1:
+        raise ValueError("Missing or ambiguous curtain")
+    row = rows[0]
+    values = row.get("params")
+    if (
+        row.get("id") != node_id
+        or row.get("nt", 2) != 2
+        or row.get("pt") != 6
+        or row.get("o") is not True
+        or not isinstance(values, dict)
+        or type(values.get("rs")) is not int
+        or values["rs"] != 1
+        or not all(percent(values.get(k)) for k in ("cp", "tp"))
+    ):
+        raise ValueError("Missing calibrated online curtain state")
+    return {"online": True, "calibrated": True, "position": values["cp"], "target": values["tp"]}
+
+
+def set_position(reader, node, goal):
+    response = exchange(
+        reader.host,
+        reader.port,
+        {
+            "id": 2,
+            "method": "gateway_set.prop",
+            "nodes": [{"id": node, "nt": 2, "set": {"tp": goal}}],
+        },
+        reader.timeout,
+    )
+    return response.get("result") == "ok"
+
+
+def curtain_turn(
+    config,
+    request,
+    score,
+    still_enrolled,
+    *,
+    policy=curtain_policy,
+    connect=registered_reader,
+    send=set_position,
+    settle_seconds=25,
+):
+    if (
+        not isinstance(request, dict)
+        or set(request) != {"actor", "thread", "message", "text"}
+        or any(request[k] != config[k] for k in ("actor", "thread"))
+        or not isinstance(request["message"], str)
+        or not 0 < len(request["message"]) <= 200
+        or not isinstance(request["text"], str)
+        or len(request["text"]) > 256
+    ):
+        raise PermissionError("Request outside curtain grant")
+    match = re.fullmatch(
+        r"(?:请)?(?:把|将)?办公室(?:的)?窗帘(?:的)?(?:目标位置|位置)?(?:设置到|设置为|设为|设到|调到|调至|移到)([0-9]{1,3})[%％][。！]?",
+        request["text"].strip(),
+    )
+    if not match:
+        raise PermissionError("Request must specify an absolute curtain position")
+    goal = int(match[1])
+    grant = policy(config)
+    if not still_enrolled() or goal not in grant["positions"]:
+        raise PermissionError("Position outside current grant")
+    target = json.dumps([grant["gateway_identity"], grant["room_id"], grant["node_id"]])
+    message = json.dumps([request["actor"], request["thread"], request["message"]])
+    node = grant["node_id"]
+    result = {
+        "environment": config["environment"],
+        "message": request["message"],
+        "requested_position": goal,
+        "executed": False,
+    }
+    errors = (DomainError, OSError, ValueError, TypeError, KeyError, IndexError, http.client.HTTPException)
+
+    def reader():
+        return connect({**grant, "interface": config.get("interface")})
+
+    with closing(sqlite3.connect(config["ledger"], timeout=5)) as db:
+        db.execute("""CREATE TABLE IF NOT EXISTS curtain_turns (
+            target TEXT, message TEXT, requested INTEGER, receipt TEXT NOT NULL, pending INTEGER NOT NULL,
+            PRIMARY KEY(target,message))""")
+        db.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS curtain_pending ON curtain_turns(target) WHERE pending=1"
+        )
+
+        def save():
+            db.execute(
+                """INSERT INTO curtain_turns VALUES (?,?,?,?,?)
+                ON CONFLICT(target,message) DO UPDATE SET receipt=excluded.receipt,pending=excluded.pending""",
+                (
+                    target,
+                    message,
+                    goal,
+                    json.dumps(result),
+                    int(result["status"] == "pending_reconciliation"),
+                ),
+            )
+
+        def previous():
+            row = db.execute(
+                "SELECT requested,receipt FROM curtain_turns WHERE target=? AND message=?",
+                (target, message),
+            ).fetchone()
+            if row:
+                if row[0] != goal:
+                    raise PermissionError("Message reused for another position")
+                return json.loads(row[1])
+            if db.execute("SELECT 1 FROM curtain_turns WHERE target=? AND pending=1", (target,)).fetchone():
+                return {**result, "status": "previous_turn_unresolved"}
+            return None
+
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            cached = previous()
+        if cached is not None:
+            if cached["status"] == "pending_reconciliation":
+                # Only reconcile an uncertain send. A duplicate must never transmit again.
+                try:
+                    now = observation(reader(), node)
+                except errors:
+                    return cached
+                if now["position"] == now["target"] == goal:
+                    with db:
+                        db.execute("BEGIN IMMEDIATE")
+                        result = previous()
+                        if result["status"] == "pending_reconciliation":
+                            result.update(
+                                status="position_observed",
+                                executed=True if result["gateway_ack"] else None,
+                                position_after=goal,
+                                target_after=goal,
+                            )
+                            save()
+                        return result
+            return cached
+        phase = "observation_failed"
+        try:
+            before = observation(reader(), node)
+            result["position_before"] = before["position"]
+            if before["position"] != before["target"]:
+                result["status"] = "in_motion"
+            else:
+                phase = "scoring_failed"
+                advice = score(config, request["text"], "residential.curtain.observation.v1", before)
+                if not percent(advice["position_before"]) or advice["position_before"] != before["position"]:
+                    raise ValueError("Model observation mismatch")
+                result.update(model_action=advice["model_action"], model_ms=advice["inference_ms"])
+                if goal == before["position"] and advice["model_action"] == "keep":
+                    result.update(status="already_at_position", position_after=goal)
+                elif (
+                    advice["model_action"] != "set_position"
+                    or not percent(advice["proposed_position"])
+                    or advice["proposed_position"] != goal
+                    or goal == before["position"]
+                ):
+                    result["status"] = "action_held"
+        except errors:
+            result["status"] = phase
+
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            cached = previous()
+            if cached is not None:
+                return cached
+            if "status" not in result:
+                # No intervening model or network work between the last identity/state check and reservation.
+                try:
+                    endpoint = reader()
+                    if observation(endpoint, node) != before:
+                        result["status"] = "state_changed"
+                except errors:
+                    result["status"] = "observation_failed"
+            if "status" not in result:
+                if not still_enrolled() or policy(config) != grant:
+                    raise PermissionError("Curtain enrollment revoked")
+                result.update(status="pending_reconciliation", executed=None, gateway_ack=None)
+            save()
+        if result["executed"] is not None:
+            return result
+
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            cached = previous()
+            if cached["status"] != "pending_reconciliation":
+                return cached
+            try:
+                authorized = still_enrolled() and policy(config) == grant
+            except (PermissionError, FileNotFoundError):
+                authorized = False
+            if not authorized:
+                result.update(status="approval_expired", executed=False)
+                save()
+                return result
+            try:
+                result["gateway_ack"] = send(endpoint, node, goal)
+            except errors:
+                pass  # The gateway may have accepted a write even if its response was lost.
+            save()
+        deadline = time.monotonic() + settle_seconds
+        while True:
+            try:
+                now = observation(endpoint, node)
+                result.update(position_after=now["position"], target_after=now["target"])
+                if now["position"] == now["target"] == goal:
+                    result.update(
+                        status="position_observed", executed=True if result["gateway_ack"] else None
+                    )
+                    break
+            except errors:
+                pass
+            left = deadline - time.monotonic()
+            if left <= 0:
+                break
+            time.sleep(min(0.5, left))
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            cached = previous()
+            if cached["status"] == "position_observed":
+                return cached
+            save()
+        return result

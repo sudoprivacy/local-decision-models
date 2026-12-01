@@ -40,8 +40,7 @@ def installation_lock():
             msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
 
 
-def validated_configs(profile):
-    doc = json.loads(profile.read_text(encoding="utf-8-sig"))
+def lamp_configs(profile, doc):
     if doc["schema_version"] != 1:
         raise ValueError("Unsupported site profile version")
     base = {k: doc[k] for k in ("actor", "thread", "expires_at")}
@@ -142,6 +141,51 @@ def validated_configs(profile):
         "model_key_file": model,
         "lamp_cli": [PYTHON, "-B", str(SCRIPTS / "field_cli.py"), archive, expected],
     }
+    return configs
+
+
+def validated_configs(profile):
+    doc = json.loads(profile.read_text(encoding="utf-8-sig"))
+    configs = lamp_configs(profile, doc)
+    if "curtain_control" not in doc:
+        return configs
+    from provision_office_lamp_credentials import require_private_paths
+    from site_curtain_turn import curtain_policy
+
+    control = doc["curtain_control"]
+    status = configs["status"]
+    path = Path(os.environ["PROGRAMDATA"]) / "LocalDecisionModels/curtain/policy.private.json"
+    require_private_paths([path.parent, path])
+    turn = configs.get(
+        "turn",
+        {
+            **{k: status[k] for k in ("actor", "thread", "expires_at")},
+            "port": doc.get("ports", {}).get("turn", PORTS["turn"]),
+            "environment": "office",
+            "ledger": str(DATA / "turns.sqlite"),
+            "model_origin": "http://127.0.0.1:18769",
+        },
+    )
+    secrets = [Path(status["status_key_file"]).read_bytes().strip()]
+    for key in ("web_key_file", "model_key_file", "owner_token_file"):
+        file = (profile.parent / control[key]).resolve(strict=True)
+        require_private_paths([file])
+        if key in turn and turn[key] != str(file):
+            raise ValueError("Controls served by the same process must use the same site credentials")
+        turn[key] = str(file)
+        secrets.append(file.read_bytes().strip())
+    if min(map(len, secrets)) < 32 or len(set(secrets)) != 4:
+        raise ValueError("Separate status, control, model and owner credentials are required")
+    turn["curtain_policy_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    if "interface" in status:
+        turn["interface"] = status["interface"]
+    policy = curtain_policy(turn)
+    if policy["gateway_identity"] != status["gateway_identity"] or not any(
+        all(row[k] == policy[k] for k in ("room_id", "node_id", "product_type"))
+        for row in status.get("read_nodes", [])
+    ):
+        raise ValueError("Curtain write policy differs from the registered site inventory")
+    configs["turn"] = turn
     return configs
 
 

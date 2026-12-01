@@ -99,6 +99,58 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
                 server.shutdown()
                 worker.join()
 
+    def test_curtain_control_sends_original_turn_and_requires_current_position(self):
+        from langchain_core.messages import HumanMessage
+
+        received = []
+
+        class Field(BaseHTTPRequestHandler):
+            def do_POST(self):
+                received.append((self.path, json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
+                body = dict(
+                    environment="fixture",
+                    status="position_observed",
+                    message="m1",
+                    requested_position=5,
+                    position_before=0,
+                    target_after=5,
+                    position_after=0 if len(received) == 1 else 5,
+                    model_action="set_position",
+                    gateway_ack=True,
+                    executed=True,
+                )
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(json.dumps(body).encode())
+
+        with HTTPServer(("127.0.0.1", 0), Field) as server:
+            worker = threading.Thread(target=server.serve_forever)
+            worker.start()
+            try:
+                self.binding.write_text(
+                    json.dumps(
+                        dict(
+                            actor="test-user",
+                            thread="test-thread",
+                            host="127.0.0.1",
+                            port=server.server_port,
+                            service_key="synthetic",
+                            curtain_control=True,
+                        )
+                    )
+                )
+                text = "把办公室窗帘调到5%"
+                req = SimpleNamespace(state={"messages": [HumanMessage(content=text, id="m1")]})
+                self.assertIn("待核对", self.route(req).result[0].content)
+                self.assertIn("网关读回当前位置 5%", self.route(req).result[0].content)
+                self.assertEqual(
+                    received[0],
+                    ("/curtain-turn", dict(actor="test-user", thread="test-thread", text=text, message="m1")),
+                )
+            finally:
+                server.shutdown()
+                worker.join()
+
 
 if __name__ == "__main__":
     unittest.main()
