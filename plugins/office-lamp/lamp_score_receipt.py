@@ -27,6 +27,12 @@ def policy_context(actor, thread, message, text, policy_digest):
 curtain_context = policy_context
 
 
+def lamp_context(actor, thread, message, text, handle=None):
+    if handle is None:
+        return request_digest(actor, thread, message, text)
+    return policy_context(actor, thread, message, text, handle)
+
+
 def signature(key_file, advice, domain=LAMP):
     key = Path(key_file).read_bytes().strip()
     if len(key) < 32:

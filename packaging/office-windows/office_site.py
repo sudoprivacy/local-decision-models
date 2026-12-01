@@ -151,6 +151,39 @@ def lamp_configs(profile, doc):
         if len(key) < 32 or key in keys or key == Path(owner).read_bytes().strip():
             raise ValueError("The web model receipt requires its own credential")
         configs["turn"]["web_score_key_file"] = str(key_file)
+    if control.get("additional_lamps") is not None:
+        from enroll_office_lamp import extra_lamp_targets
+        from provision_office_lamp_credentials import require_private_paths
+
+        if mode != "repeatable" or not configs["turn"].get("web_score_key_file"):
+            raise ValueError("Named lamps require repeatable grants and a registered web scorer")
+        targets = dict(extra_lamp_targets(status, control).values())
+        root = policy_path.parent
+        for handle, extra in targets.items():
+            folder = root / "targets" / handle
+            path = folder / "policy.private.json"
+            require_private_paths([root, folder.parent, folder, path])
+            expected_policy = {k: extra[k] for k in ("gateway_identity", "room_id", "node_id")}
+            expected_policy.update(physical_target_confirmed=True, manual_recovery_verified=True, owner_token_sha256=digest)
+            actual_policy = json.loads(path.read_bytes())
+            if (
+                actual_policy != expected_policy
+                or actual_policy["manual_recovery_verified"] is not True
+                or actual_policy["physical_target_confirmed"] is not True
+            ):
+                raise ValueError("Additional lamp policy differs from the registered target or owner")
+            # Exercise the shipped target selector without preparing or writing a device.
+            cmd = [*configs["turn"]["lamp_cli"], "--target", handle, "status"]
+            probe = subprocess.run(cmd, input=Path(owner).read_bytes().strip() + b"\n", capture_output=True, timeout=15)
+            receipt = json.loads(probe.stdout) if probe.returncode in (0, 2) else {}
+            if (
+                not isinstance(receipt, dict) or not isinstance(receipt.get("status"), str)
+                or type(receipt.get("write_attempts_upper_bound")) is not int
+                or receipt["write_attempts_upper_bound"] < 0
+            ):
+                raise ValueError("The field module did not accept the enrolled lamp selector")
+        configs["turn"]["additional_lamps"] = targets
+        status["additional_lamps"] = {str(v["node_id"]): k for k, v in targets.items()}
     return configs
 
 

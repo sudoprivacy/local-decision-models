@@ -110,8 +110,11 @@ def named_lamps(config):
         online = node.get("o")
         params = node.get("params")
         power = params.get("p") if online is True and isinstance(params, dict) else None
+        handle = config.get("additional_lamps", {}).get(str(ident))
         lamps.append({
-            "name": name, "bound": ident == config["node_id"], "online": online if type(online) is bool else None,
+            "name": name, "bound": ident == config["node_id"] or handle is not None,
+            **({"target_handle": handle} if handle is not None else {}),
+            "online": online if type(online) is bool else None,
             "power": power if type(power) is bool else None,
         })
     return {"lamps": lamps, "observed_at": datetime.now(UTC).isoformat(timespec="milliseconds")}

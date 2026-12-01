@@ -199,17 +199,19 @@ def read_status(
         conn.close()
 
 
-def last_restore_ref(messages):
+def last_restore_ref(messages, target_handle=None):
     for previous in reversed(messages):
         if not isinstance(previous, AIMessage):
             continue
         ref = previous.additional_kwargs.get("office_lamp_restore_ref")
+        if ref and previous.additional_kwargs.get("office_lamp_target") != target_handle:
+            continue
         if not ref and isinstance(previous.content, str):
             # Transcript reloads may retain only the rendered assistant text.
             label, sep, payload = previous.content.partition("\n\n")
             match = re.fullmatch(
                 r"(?:本次网关读数为关。DGX 动作 turn_on，推理 [0-9]+ 毫秒。)?"
-                r"(办公室演示灯|模拟设备) · 网关已读回开启(?:，开灯指令已有网关确认|，开灯指令未获网关确认)?", label
+                r"([\w -]{1,50}) · 网关已读回开启(?:，开灯指令已有网关确认|，开灯指令未获网关确认)?", label
             )
             if sep and match:
                 try:
@@ -218,7 +220,9 @@ def last_restore_ref(messages):
                     continue
                 if (
                     isinstance(saved, dict) and saved.get("status") == "applied"
-                    and saved.get("environment") == ("office" if match[1] == "办公室演示灯" else "fixture")
+                    and saved.get("target_handle") == target_handle
+                    and (match[1] == "模拟设备" and saved.get("environment") == "fixture"
+                         or saved.get("environment") == "office" and match[1] in ("办公室演示灯", saved.get("lamp_name")))
                     and saved.get("power_after") is True
                     and (saved.get("executed") is True or (
                         "executed" in saved and saved["executed"] is None
@@ -421,7 +425,7 @@ def query_with_model(request, policy, text, query):
 
 
 def web_lamp_score(request, policy, message, text, named=None):
-    from .lamp_score_receipt import LAMP, NAMED_LAMP, request_digest, sign
+    from .lamp_score_receipt import LAMP, NAMED_LAMP, lamp_context, sign
 
     if not registered_model(request, policy):
         return "当前会话未连接登记的 DGX 住宅模型。"
@@ -444,7 +448,7 @@ def web_lamp_score(request, policy, message, text, named=None):
             or not isinstance(advice["model_action"], str)
         ):
             raise ValueError("Invalid model response")
-        context = request_digest(policy["actor"], policy["thread"], message, text)
+        context = lamp_context(policy["actor"], policy["thread"], message, text, named.get("target_handle") if named else None)
         return sign(policy["web_score_key_file"], advice, context, NAMED_LAMP if named is not None else LAMP)
     except (APIError, OSError, ValueError, KeyError, TypeError):
         return "本次未取得可核对的 DGX 开灯决策回执。"
@@ -562,7 +566,7 @@ def route(request):
         "text": text.strip(),
     }
     if body["text"] == "恢复办公室演示灯" or named_goal is False:
-        ref = last_restore_ref(messages[:-1])
+        ref = last_restore_ref(messages[:-1], named.get("target_handle") if named else None)
         if ref:
             body["restore_for"] = ref
     metadata = {}
@@ -577,6 +581,8 @@ def route(request):
         before = "开" if advice["power_before"] else "关"
         model_summary = f"本次网关读数为{before}。DGX 动作 {advice['model_action']}，推理 {advice['inference_ms']} 毫秒。"
         if named is not None:
+            if "target_handle" in named:
+                body["target_handle"] = named["target_handle"]
             if named["bound"] is not True:
                 return ModelResponse(result=[AIMessage(content=f"{name} · " + model_summary + "现场单灯执行器未绑定这盏灯，未发令。")])
             if named_goal is False and named["power"] and not body.get("restore_for"):
@@ -606,9 +612,12 @@ def route(request):
                 raise ValueError("invalid site receipt")
             if receipt.get("status") == "pending_reconciliation" and "environment" not in receipt:
                 return ModelResponse(result=[AIMessage(content=reply)])
-            if named is not None and (receipt.get("lamp_name") != name or receipt.get("message") != last.id):
+            if named is not None and (receipt.get("lamp_name") != name or receipt.get("message") != last.id
+                                      or receipt.get("target_handle") != named.get("target_handle")):
                 raise ValueError("Wrong named lamp receipt")
             label = {"fixture": "模拟设备", "office": "办公室演示灯"}[receipt["environment"]]
+            if named is not None and receipt["environment"] == "office":
+                label = named["name"]
             summary = {
                 "applied": "网关已读回开启",
                 "restored": "网关已读回原来的关闭状态",
@@ -640,6 +649,8 @@ def route(request):
                 summary[status] += f"，{operation}指令" + ("已有网关确认" if ack is True else "未获网关确认")
             if receipt.get("status") == "applied" and receipt.get("restore_ref") == last.id:
                 metadata["office_lamp_restore_ref"] = last.id
+                if receipt.get("target_handle"):
+                    metadata["office_lamp_target"] = receipt["target_handle"]
             reply = (
                 label + " · " + summary[receipt["status"]] + "\n\n" + json.dumps(receipt, ensure_ascii=False)
             )

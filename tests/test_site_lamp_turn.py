@@ -56,6 +56,59 @@ def test_named_commands_reuse_the_bound_trial_and_never_select_a_different_lamp(
         assert call(closing) == restored and gateway.mock_commands_sent == 2
 
 
+def test_signed_target_controls_only_its_own_cycle(tmp_path):
+    from lamp_score_receipt import NAMED_LAMP, lamp_context, sign
+    from office_lamp_fixture import LampFixture
+
+    key = tmp_path / "score.key"
+    key.write_bytes(b"k" * 48)
+    key_a, key_b = "a" * 64, "b" * 64
+    names = {101: "主灯", 102: "灯甲", 103: "灯乙"}
+    handles = {102: key_a, 103: key_b}
+    config = dict(actor="operator", thread="room", environment="fixture", grant="cycle", grant_mode="repeatable",
+                  target={"node_id": 101}, additional_lamps={h: {"node_id": i} for i, h in handles.items()},
+                  web_score_key_file=key, lamp_cli=["local"], ledger=tmp_path / "turns.db", expires_at=time.time()+120)
+
+    with MockGateway() as first, MockGateway() as second:
+        devices = {102: LampFixture(first), 103: LampFixture(second)}
+        for mock in (first, second):
+            mock.nodes[0]["params"]["p"] = False
+
+        def read(cfg):
+            ident = cfg["node_id"]
+            return {"lamps": [dict(name=names[ident], bound=True, online=True, power=devices[ident].read()["p"])]}
+
+        def execute(local, *args):
+            ident = local["target"]["node_id"]
+            assert local["lamp_cli"] == ["local", "--target", handles[ident]]
+            return devices[ident](local, *args)
+
+        def request(ident, opening, message, restore=None):
+            text = ("打开" if opening else "关闭") + names[ident]
+            handle = handles[ident]
+            advice = dict(model="home-decision-9b", mode="advice", lamp_name=names[ident], power_before=not opening,
+                          model_action="turn_on" if opening else "turn_off", inference_ms=3, executed=False)
+            return dict(actor="operator", thread="room", message=message, text=text, target_handle=handle,
+                        restore_for=restore,
+                        advice=sign(key, advice, lamp_context("operator", "room", message, text, handle), NAMED_LAMP))
+
+        def send(body):
+            return site.named_lamp_turn(config, body, execute, lambda: True, read)
+
+        a, b = request(102, True, "a-on"), request(103, True, "b-on")
+        with pytest.raises(PermissionError):
+            send({**a, "target_handle": key_b})
+        for body in (a, b):
+            opened = send(body)
+            assert opened["status"] == "applied" and opened["target_handle"] == body["target_handle"]
+        assert send(a)["restore_ref"] == "a-on"
+        assert send(request(102, False, "wrong", "b-on"))["status"] == "restore_unmatched"
+        for ident, ref in ((102, "a-on"), (103, "b-on")):
+            assert send(request(ident, False, ref + "-restore", ref))["status"] == "restored"
+        assert first.mock_commands_sent == second.mock_commands_sent == 2
+        assert all(device.read()["p"] is False for device in devices.values())
+
+
 def test_fixture_power_survives_a_second_request_and_readback():
     fixture_spec = importlib.util.spec_from_file_location(
         "office_lamp_fixture", Path(__file__).resolve().parents[1] / "scripts/office_lamp_fixture.py"

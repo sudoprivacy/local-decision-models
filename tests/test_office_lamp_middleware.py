@@ -66,6 +66,25 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
             text = prefix + label + "\n\n" + json.dumps({**receipt, **change})
             self.assertIsNone(find_ref([AIMessage(content=text)]))
 
+    def test_restore_uses_the_requested_lamp_in_reloaded_and_live_history(self):
+        from langchain_core.messages import AIMessage
+
+        find_ref = self.route.__globals__["last_restore_ref"]
+        key_a, key_b = "1" * 64, "2" * 64
+        receipt = dict(status="applied", executed=True, power_after=True, restore_ref="opened-a",
+                       environment="office", lamp_name="书房灯", target_handle=key_a)
+        history = [
+            AIMessage(content="办公室演示灯 · 网关已读回开启", additional_kwargs={"office_lamp_restore_ref": "primary"}),
+            AIMessage(content="书房灯 · 网关已读回开启\n\n" + json.dumps(receipt)),
+            AIMessage(content="台灯 · 网关已读回开启", additional_kwargs={
+                "office_lamp_restore_ref": "opened-b", "office_lamp_target": key_b,
+            }),
+        ]
+        self.assertEqual(find_ref(history), "primary")
+        self.assertEqual(find_ref(history, key_a), "opened-a")
+        self.assertEqual(find_ref(history, key_b), "opened-b")
+        self.assertIsNone(find_ref(history, "3" * 64))
+
     def test_https_provider_must_match_the_enrollment_receipt_and_both_sdk_clients(self):
         from langchain_openai import ChatOpenAI
 

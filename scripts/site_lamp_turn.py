@@ -379,7 +379,7 @@ def scored_lamp_turn(config, request, call_device, still_enrolled):
 
 
 def named_lamp_turn(config, request, call_device, still_enrolled, read=None):
-    from lamp_score_receipt import named_command, request_digest, verify_named
+    from lamp_score_receipt import lamp_context, named_command, verify_named
     from site_lamp_status import named_lamps
 
     if (
@@ -394,12 +394,23 @@ def named_lamp_turn(config, request, call_device, still_enrolled, read=None):
     if not command:
         raise PermissionError("Expected a single named power request")
     name, goal = command
-    context = request_digest(request["actor"], request["thread"], request["message"], request["text"])
+    handle = request.get("target_handle")
     key = config["web_score_key_file"]
     try:
+        context = lamp_context(request["actor"], request["thread"], request["message"], request["text"], handle)
         advice = verify_named(key, request.get("advice"), context, name)
     except ValueError as exc:
         raise PermissionError("Invalid named lamp score") from exc
+    if handle is not None:
+        target = config.get("additional_lamps", {}).get(handle)
+        if not target:
+            raise PermissionError("Target is outside this site's lamp grants")
+        config = {
+            **config,
+            "target": target,
+            "grant": json.dumps([config["grant"], handle], separators=(",", ":")),
+            "lamp_cli": [*config["lamp_cli"], "--target", handle],
+        }
     target = config["target"]
     read_config = {**target, "interface": config.get("interface"), "read_nodes": [target]}
 
@@ -412,6 +423,8 @@ def named_lamp_turn(config, request, call_device, still_enrolled, read=None):
     power = advice["power_before"]
     actual = observed()
     receipt = {"lamp_name": name, "message": request["message"], "environment": config["environment"]}
+    if handle is not None:
+        receipt["target_handle"] = handle
     action = "keep" if goal is power else ("turn_on" if goal else "turn_off")
     if advice["model_action"] != action:
         return {**receipt, "status": "action_held", "executed": False}

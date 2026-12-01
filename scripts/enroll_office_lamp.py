@@ -37,7 +37,31 @@ def save_once(path, value):
         temporary.unlink(missing_ok=True)
 
 
-def enrollment(data, profile):
+def extra_lamp_targets(status, control):
+    labels = control.get("additional_lamps", [])
+    if not isinstance(labels, list) or not all(isinstance(label, str) and label for label in labels):
+        raise ValueError("Expected a list of registered lamp labels")
+    if len(set(labels)) != len(labels):
+        raise ValueError("Duplicate additional lamp label")
+    targets = {}
+    handles = set()
+    for label in labels:
+        rows = [r for r in status.get("read_nodes", []) if r["label"] == label]
+        if len(rows) != 1 or rows[0]["product_type"] != 3 or rows[0]["node_id"] == status["node_id"]:
+            raise ValueError("Additional lamp must match a distinct enrolled read target")
+        row = rows[0]
+        target = {k: row[k] for k in ("room_id", "node_id", "product_type")}
+        target["gateway_identity"] = status["gateway_identity"]
+        physical = json.dumps([target["gateway_identity"], target["node_id"]], separators=(",", ":"))
+        handle = hashlib.sha256(physical.encode("ascii")).hexdigest()
+        if handle in handles:
+            raise ValueError("Several labels identify the same lamp")
+        handles.add(handle)
+        targets[label] = (handle, target)
+    return targets
+
+
+def enrollment(data, profile, label=None):
     if profile.parent != data / "read-profile" or profile.resolve(strict=True) != profile:
         raise ValueError("Select a staged profile in the registered site's read-profile folder")
     status_path = data / "status.json"
@@ -69,6 +93,12 @@ def enrollment(data, profile):
     archive = profile.parent / doc["control"]["lamp_module_zip"]
     if hashlib.sha256(archive.read_bytes()).hexdigest() != doc["control"]["lamp_module_sha256"]:
         raise ValueError("Field module differs from the reviewed release")
+    if label is not None:
+        targets = extra_lamp_targets(status, doc["control"])
+        if label not in targets:
+            raise ValueError("This profile does not request the selected lamp")
+        handle, target = targets[label]
+        status = {**status, **target, "target_handle": handle}
     return status, hashlib.sha256(raw).hexdigest(), hashlib.sha256(keys[-1]).hexdigest()
 
 
@@ -78,10 +108,17 @@ def sample(status, case):
     return build_home_profile({"nodes": nodes}, case, datetime.now(UTC).isoformat())
 
 
-def commission(root, data, profile, phase, case, witness):
-    status, revision, owner = enrollment(data, profile)
+def commission(root, data, profile, phase, case, witness, label=None):
+    status, revision, owner = enrollment(data, profile, label)
     state = root / "state"
     require_private_paths([root, state])
+    if label is not None:
+        policy_root = root / "targets" / status["target_handle"]
+        for folder in (policy_root.parent, policy_root):
+            if phase == "begin":
+                folder.mkdir(exist_ok=True)
+            require_private_paths([folder])
+        root = policy_root
     target = {k: status[k] for k in ("gateway_identity", "room_id", "node_id")}
     binding = {"profile_sha256": revision, "owner_token_sha256": owner, **target}
     if phase == "begin":
@@ -152,6 +189,7 @@ def main():
     parser.add_argument("phase", choices=("begin", "toggled", "restored", "confirm"))
     parser.add_argument("--profile", type=Path, required=True)
     parser.add_argument("--case")
+    parser.add_argument("--lamp-label", help="Additional lamp label from this site's registered read inventory")
     parser.add_argument(
         "--witnessed-control",
         choices=("app", "wall"),
@@ -164,7 +202,7 @@ def main():
 
     root = Path(os.environ["PROGRAMDATA"]) / "LocalDecisionModels/single-lamp"
     with installation_lock():
-        return commission(root, DATA, args.profile.absolute(), args.phase, args.case, args.witnessed_control)
+        return commission(root, DATA, args.profile.absolute(), args.phase, args.case, args.witnessed_control, args.lamp_label)
 
 
 if __name__ == "__main__":
