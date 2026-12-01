@@ -141,6 +141,15 @@ def lamp_configs(profile, doc):
         "model_key_file": model,
         "lamp_cli": [PYTHON, "-B", str(SCRIPTS / "field_cli.py"), archive, expected],
     }
+    if "web_score_key_file" in control:
+        from provision_office_lamp_credentials import credential_paths, require_private_paths
+
+        _, _, _, key_file, _ = credential_paths(doc, status, profile.parent)
+        require_private_paths([profile.parent, key_file])
+        key = key_file.read_bytes().strip()
+        if len(key) < 32 or key in keys or key == Path(owner).read_bytes().strip():
+            raise ValueError("The web model receipt requires its own credential")
+        configs["turn"]["web_score_key_file"] = str(key_file)
     return configs
 
 

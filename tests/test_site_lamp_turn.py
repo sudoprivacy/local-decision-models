@@ -31,6 +31,49 @@ def test_fixture_power_survives_a_second_request_and_readback():
         assert gateway.mock_commands_sent == 1
 
 
+def test_web_scored_turn_checks_fresh_field_power_authority_and_replay(tmp_path, monkeypatch):
+    from lamp_score_receipt import request_digest, sign
+
+    fixture = importlib.util.spec_from_file_location("fixture", Path(site.__file__).with_name("office_lamp_fixture.py"))
+    fixture_module = importlib.util.module_from_spec(fixture)
+    fixture.loader.exec_module(fixture_module)
+    key = tmp_path / "score.key"
+    key.write_bytes(b"k" * 48)
+    cfg = dict(actor="a", thread="t", environment="fixture", grant="single", web_score_key_file=key,
+               ledger=tmp_path / "turns.db", expires_at=time.time() + 120)
+    req = dict(actor="a", thread="t", message="m1", text="打开办公室演示灯")
+    context = request_digest(*[req[k] for k in ("actor", "thread", "message", "text")])
+    decision = dict(model="home-decision-9b", mode="advice", power_before=False, model_action="turn_on",
+                    executed=False, inference_ms=3)
+    signed = sign(key, decision, context)
+    with MockGateway() as gateway:
+        device = fixture_module.LampFixture(gateway)
+        for invalid in (
+            {**req, "advice": {**signed, "inference_ms": 9}},
+            {**req, "message": "different", "advice": signed},
+            {**req, "actor": "different", "advice": signed},
+        ):
+            with pytest.raises(PermissionError):
+                site.scored_lamp_turn(cfg, invalid, device, lambda: True)
+        with monkeypatch.context() as clock:
+            clock.setattr(time, "time", lambda: signed["issued_at"] + 121)
+            with pytest.raises(PermissionError):
+                site.scored_lamp_turn(cfg, {**req, "advice": signed}, device, lambda: True)
+        changed = sign(key, {**decision, "power_before": True, "model_action": "keep"}, context)
+        held = site.scored_lamp_turn({**cfg, "grant": "changed"}, {**req, "advice": changed}, device, lambda: True)
+        assert held["executed"] is False and gateway.mock_commands_sent == 0
+        revoked = site.scored_lamp_turn({**cfg, "grant": "revoked"}, {**req, "advice": signed}, device, lambda: False)
+        assert revoked["status"] == "approval_expired" and gateway.mock_commands_sent == 0
+        turn = {**req, "advice": signed}
+        applied = site.scored_lamp_turn(cfg, turn, device, lambda: True)
+        assert applied["status"] == "applied" and applied["power_after"] is True
+        assert site.scored_lamp_turn(cfg, turn, device, lambda: True) == applied
+        assert gateway.mock_commands_sent == 1
+        restored = site.run_turn(cfg, {**req, "message": "m2", "text": site.RESTORE_REQUEST}, device)
+        assert restored["status"] == "restored" and restored["power_after"] is False
+        assert gateway.mock_commands_sent == 2
+
+
 @pytest.mark.parametrize(
     ("before", "action", "fail", "status", "writes"),
     [

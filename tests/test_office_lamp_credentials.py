@@ -61,6 +61,22 @@ def test_idempotent_delivery_preserves_owner_and_conflicting_keys(site):
     assert profile.with_name("owner.key").read_bytes() == owner
 
 
+def test_web_scoring_key_is_separate_and_bound_to_profile_revision(site):
+    data, profile, delivery = site
+    doc = json.loads(profile.read_bytes())
+    doc["control"]["web_score_key_file"] = "score.key"
+    profile.write_text(json.dumps(doc))
+    delivery.update(profile_sha256=hashlib.sha256(profile.read_bytes()).hexdigest())
+    with pytest.raises(ValueError, match="differs from this profile"):
+        credentials.provision(data, profile, delivery)
+    with pytest.raises(ValueError, match="distinct"):
+        credentials.provision(data, profile, {**delivery, "web_score_key": delivery["web_key"]})
+    delivery["web_score_key"] = "q" * 40
+    assert credentials.provision(data, profile, delivery)["created"] == 4
+    assert credentials.provision(data, profile, delivery)["created"] == 0
+    assert profile.with_name("score.key").read_bytes() == b"q" * 40
+
+
 @pytest.mark.parametrize("problem", ["different enrollment", "wider ACL", "same credentials"])
 def test_reject_before_creating_keys(site, problem):
     data, profile, delivery = site

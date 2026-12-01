@@ -7,6 +7,7 @@ import json
 import os
 import sqlite3
 import subprocess
+import sys
 import time
 import uuid
 from contextlib import ExitStack
@@ -17,6 +18,7 @@ from urllib.parse import urlsplit
 REQUESTS = {"打开办公室演示灯", "打开办公室的演示灯"}
 RESTORE_REQUEST = "恢复办公室演示灯"
 MODEL = "home-decision-9b"
+sys.path.append(str(Path(__file__).resolve().parents[1] / "plugins" / "office-lamp"))
 
 
 def model_decision(config, text, schema, observation):
@@ -335,13 +337,40 @@ def run_turn(config, request, call_device=device, score=model_advice, still_enro
         db.close()
 
 
+def scored_lamp_turn(config, request, call_device, still_enrolled):
+    from lamp_score_receipt import request_digest, verify
+
+    key = config.get("web_score_key_file")
+    if (
+        not key or not isinstance(request, dict)
+        or not isinstance(request.get("text"), str) or request["text"] not in REQUESTS
+        or request.get("actor") != config["actor"] or request.get("thread") != config["thread"]
+        or not isinstance(request.get("message"), str)
+    ):
+        raise PermissionError("Request outside the registered web scoring route")
+    context = request_digest(request["actor"], request["thread"], request["message"], request["text"])
+    advice = request.get("advice")
+    if not isinstance(advice, dict) or type(advice.get("power_before")) is not bool:
+        raise PermissionError("Missing scored observation")
+    try:
+        verify(key, advice, context, advice["power_before"])
+    except ValueError as error:
+        raise PermissionError("Score does not match the authorized turn") from error
+
+    def field_checked_score(_cfg, _text, power):
+        # prepare independently refetched this bound lamp; check state and expiry again.
+        return verify(key, advice, context, power)
+
+    return run_turn(config, request, call_device, field_checked_score, still_enrolled)
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
     def do_POST(self):
         self.connection.settimeout(5)
-        if self.path not in ("/lamp-turn", "/curtain-turn") or not hmac.compare_digest(
+        if self.path not in ("/lamp-turn", "/scored-lamp-turn", "/curtain-turn") or not hmac.compare_digest(
             self.headers.get("Authorization", "").encode(), self.server.auth
         ):
             return self.send_error(403)
@@ -374,7 +403,12 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 if self.server.environment == "office" and not config.get("lamp_cli"):
                     return self.send_error(403)
-                result = run_turn(config, request, self.server.call_device, still_enrolled=still_enrolled)
+                if self.path == "/scored-lamp-turn":
+                    result = scored_lamp_turn(config, request, self.server.call_device, still_enrolled)
+                else:
+                    if config.get("web_score_key_file") and request.get("text") != RESTORE_REQUEST:
+                        return self.send_error(403)
+                    result = run_turn(config, request, self.server.call_device, still_enrolled=still_enrolled)
         except PermissionError:
             return self.send_error(403)
         except (OSError, sqlite3.Error):

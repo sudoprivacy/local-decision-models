@@ -5,6 +5,7 @@ import json
 import os
 import runpy
 import socket
+import sys
 import tempfile
 import threading
 import unittest
@@ -44,6 +45,43 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
         with socket.socket() as reserved:
             reserved.bind(("127.0.0.1", 0))
             self.assertIn("本条指令未发送到办公室", self.turn(reserved.getsockname()[1]))
+
+    def test_host_score_uses_raw_turn_and_current_reading_before_field_dispatch(self):
+        from unittest.mock import Mock
+
+        from langchain_core.messages import AIMessage, HumanMessage
+
+        entry = Path(__file__).resolve().parents[1] / "plugins/office-lamp/main.py"
+        spec = importlib.util.spec_from_file_location("test_office_web_plugin", entry,
+                                                      submodule_search_locations=[str(entry.parent)])
+        module = importlib.util.module_from_spec(spec)
+        self.enterContext(patch.dict(sys.modules, {spec.name: module}))
+        spec.loader.exec_module(module)
+        key = self.binding.with_suffix(".key")
+        key.write_bytes(b"test-authenticated-model-client-key" * 2)
+        text = "打开办公室的演示灯"
+        model = SimpleNamespace(model_name="home-decision-9b", openai_api_base="http://127.0.0.1:18769/v1",
+                                invoke=Mock())
+        advice = dict(mode="advice", model="home-decision-9b", executed=False, model_action="turn_on",
+                      power_before=False, inference_ms=127)
+        model.invoke.return_value = AIMessage(content=json.dumps(advice))
+        request = SimpleNamespace(model=model, state={"messages": [HumanMessage(content=text, id="turn")]})
+        with socket.socket() as reserved:
+            reserved.bind(("127.0.0.1", 0))
+            self.binding.write_text(json.dumps(dict(actor="test-user", thread="test-thread", host="127.0.0.1",
+                port=reserved.getsockname()[1], service_key="test", web_score_key_file=str(key))))
+            with patch.object(module, "runtime_config", self.route.__globals__["runtime_config"]), patch.object(
+                module, "read_status", return_value={"online": True, "power": False}
+            ) as read:
+                reply = module.route(request).result[0].content
+                self.assertIn("turn_on", reply)
+                self.assertIn("本条指令未发送到办公室", reply)
+                read.assert_called_once()
+                frame, original = model.invoke.call_args.args[0]
+                self.assertEqual(original.content, text)
+                self.assertEqual(json.loads(frame.content.split("\n", 1)[1]), {"online": True, "power": False})
+                model.invoke.return_value = AIMessage(content=json.dumps({**advice, "power_before": True}))
+                self.assertIn("未取得可核对", module.route(request).result[0].content)
 
     def test_curtain_cannot_show_preview_or_a_different_position_as_current_advice(self):
         from langchain_core.messages import AIMessage, SystemMessage

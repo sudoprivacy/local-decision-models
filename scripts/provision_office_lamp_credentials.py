@@ -1,4 +1,4 @@
-"""Provision the three credential files of an already bound Windows office site."""
+"""Provision the credential files of an already bound Windows office site."""
 
 import argparse
 import hashlib
@@ -52,13 +52,15 @@ def credential_paths(doc, status, folder):
     control = doc["control"]
     filenames = [
         doc["status_key_file"],
-        *(control[k] for k in ("web_key_file", "model_key_file", "owner_token_file")),
+        control["web_key_file"], control["model_key_file"],
+        *([control["web_score_key_file"]] if "web_score_key_file" in control else []),
+        control["owner_token_file"],
     ]
     if not all(
         re.fullmatch(r"[A-Za-z0-9_-]+\.key", name) and not os.path.isreserved(name) for name in filenames
     ):
         raise ValueError("Expected simple credential filenames")
-    if len(set(name.lower() for name in filenames)) != 4:
+    if len(set(name.lower() for name in filenames)) != len(filenames):
         raise ValueError("Each credential needs its own file")
     paths = [folder / name for name in filenames]
     if paths[0] != Path(status["status_key_file"]):
@@ -89,15 +91,20 @@ def provision(data, profile, delivery):
         raise ValueError("Profile does not match the current valid single-lamp enrollment")
 
     paths = credential_paths(doc, status, folder)
-    status_file, web, model, owner = paths
+    status_file, *service_files, owner = paths
     require_private_paths([path for path in paths if os.path.lexists(path)])
-    supplied = [delivery[k] for k in ("web_key", "model_key")]
+    fields = ["web_key", "model_key"]
+    if "web_score_key_file" in doc["control"]:
+        fields.append("web_score_key")
+    if set(delivery) != {"profile_sha256", *fields}:
+        raise ValueError("Credential delivery differs from this profile")
+    supplied = [delivery[k] for k in fields]
     if not all(isinstance(v, str) and re.fullmatch(r"[!-~]{32,512}", v) for v in supplied):
-        raise ValueError("Expected two service credentials")
-    wanted = {web: supplied[0].encode(), model: supplied[1].encode()}
+        raise ValueError("Invalid service credential")
+    wanted = {path: value.encode() for path, value in zip(service_files, supplied, strict=True)}
     wanted[owner] = owner.read_bytes().strip() if owner.exists() else secrets.token_urlsafe(48).encode()
     all_keys = [status_file.read_bytes().strip(), *wanted.values()]
-    if min(map(len, all_keys)) < 32 or len(set(all_keys)) != 4:
+    if min(map(len, all_keys)) < 32 or len(set(all_keys)) != len(all_keys):
         raise ValueError("Credentials must be distinct and have at least 32 bytes")
     missing = {}
     for path, value in wanted.items():
@@ -123,7 +130,7 @@ def provision(data, profile, delivery):
             os.rename(temporary, path)  # Windows refuses to replace a file created concurrently.
     if not all(hmac.compare_digest(path.read_bytes().strip(), value) for path, value in wanted.items()):
         raise ValueError("Credential readback failed")
-    return {"credential_files_verified": 3, "created": len(missing), "device_commands_sent": 0}
+    return {"credential_files_verified": len(wanted), "created": len(missing), "device_commands_sent": 0}
 
 
 def main():
@@ -140,8 +147,6 @@ def main():
     if len(payload) > 4096:
         raise ValueError("Invalid delivery size")
     delivery = json.loads(payload)
-    if set(delivery) != {"profile_sha256", "web_key", "model_key"}:
-        raise ValueError("Invalid credential delivery")
     with installation_lock():
         return provision(DATA, opt.profile.absolute(), delivery)
 

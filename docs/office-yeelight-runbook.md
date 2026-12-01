@@ -10,6 +10,10 @@
 
 ## 从办公室验证 Tailscale 上的 DGX 推理
 
+如果使用原来的 Windows 网页主机，0.3.7 支持让 MossWork 直接使用会话已登记的 `home-decision-9b`。网页插件先从只读入口取得绑定演示灯的当前开关状态，在网页主机调用 DGX，再将模型结果交给办公室的 `/scored-lamp-turn` 控制入口。办公室须有已启用的控制服务、独立的写凭据和原有的单灯授权。此模式的开灯请求无需办公室终端回连 DGX。
+
+启用时在站点配置的 `control.web_score_key_file` 填写专用密钥文件名（例如 `score.key`），并通过同一凭据交付程序额外交付 `web_score_key`。网页主机在绑定配置的 `web_score_key_file` 指定相同密钥的私有本地文件。MossWork 服务端对本次原话、账号、会话、消息和评分结果做认证；现场重新读取绑定灯，对比电源状态、签名和两分钟有效期。此凭据只用于识别网页服务对评分结果的确认，站点另行检查写授权。未选择这个模式的现有部署继续由现场调用模型。
+
 DGX 推理节点完成入网并以 Tailscale Serve 提供私有 HTTPS 后，从 DGX 自身的 `tailscale status --json` 取得 `Self.ID`。在办公室使用 0.3.6 安装包的 Python 运行仓库中的 [模型连通性检查](../scripts/probe_office_model.py)。此检查只使用已配发的模型凭据，两个输入均为合成灯态。
 
 ```powershell
@@ -20,7 +24,7 @@ DGX 推理节点完成入网并以 Tailscale Serve 提供私有 HTTPS 后，从 
 
 ## 在办公室 Windows 安装现场服务
 
-**在与易来网关同一局域网的 Windows x64 电脑上安装。** 下载 [MossWork Office Gateway 0.3.6 离线安装包](../packaging/office-windows/releases/MossWork-Office-Gateway-0.3.6-x64.msi) 和 [SHA-256 校验文件](../packaging/office-windows/releases/MossWork-Office-Gateway-0.3.6-x64.msi.sha256)。包内已有 Python 和依赖。双击 MSI 即可安装，开始菜单中选择 **MossWork Office Gateway → Enroll site profile** 导入本场地的私有配置。管理员也可将安装和导入合为一条命令。
+**在与易来网关同一局域网的 Windows x64 电脑上安装。** 下载 [MossWork Office Gateway 0.3.7 离线安装包](../packaging/office-windows/releases/MossWork-Office-Gateway-0.3.7-x64.msi) 和 [SHA-256 校验文件](../packaging/office-windows/releases/MossWork-Office-Gateway-0.3.7-x64.msi.sha256)。包内已有 Python 和依赖。双击 MSI 即可安装，开始菜单中选择 **MossWork Office Gateway → Enroll site profile** 导入本场地的私有配置。管理员也可将安装和导入合为一条命令。
 
 ```powershell
 msiexec /i "MossWork-Office-Gateway-0.3.6-x64.msi" PROFILEPATH="C:\OfficeDemo\site.private.json" /qn /norestart

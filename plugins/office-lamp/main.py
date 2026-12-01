@@ -63,7 +63,7 @@ def device_readback(rows, query, when):
     return f"{label} · {reading}。网关读取时间为北京时间 {when}。"
 
 
-def read_status(policy, *, all_devices=False, curtain_observation=False, query=None):
+def read_status(policy, *, all_devices=False, curtain_observation=False, lamp_observation=False, query=None):
     binding = policy.get("status")
     if not binding:
         return "现场只读查询尚未接通，当前灯态未知。"
@@ -137,6 +137,11 @@ def read_status(policy, *, all_devices=False, curtain_observation=False, query=N
             return f"网关于北京时间 {when} 读取了 {len(rows)} 台设备。\n\n" + "\n\n".join(lines)
         if type(receipt["online"]) is not bool:
             raise ValueError("invalid lamp observation")
+        if lamp_observation:
+            age = (datetime.now(timezone.utc) - sampled).total_seconds()
+            if receipt["online"] is not True or type(receipt.get("power")) is not bool or not -5 <= age <= 30:
+                return "未取得绑定演示灯的当前在线开关读数。"
+            return {"online": True, "power": receipt["power"]}
         if not receipt["online"]:
             state = "离线，当前开关状态未知"
         elif type(receipt["power"]) is bool:
@@ -187,6 +192,8 @@ def registered_model(request):
         name.rsplit("/", 1)[-1] == "home-decision-9b"
         and origin.hostname in LOCAL_HOSTS
         and origin.port == 18769
+        and origin.scheme == "http" and origin.path.rstrip("/") == "/v1"
+        and not (origin.username or origin.password or origin.query or origin.fragment)
     )
 
 
@@ -215,6 +222,33 @@ def query_with_model(request, policy, text, query):
         return "DGX 未返回可核对的设备查询建议。"
     reading = read_status(policy, all_devices=True, query=query)
     return f"{reading}\n\nDGX 动作 {expected_action}，推理 {result['inference_ms']} 毫秒。"
+
+
+def web_lamp_score(request, policy, message, text):
+    from .lamp_score_receipt import request_digest, sign
+
+    if not registered_model(request):
+        return "当前会话未连接登记的 DGX 住宅模型。"
+    observation = read_status(policy, lamp_observation=True)
+    if not isinstance(observation, dict):
+        return observation
+    frame = "residential.lamp.observation.v1\n" + json.dumps(observation)
+    try:
+        response = request.model.invoke([SystemMessage(content=frame), HumanMessage(content=text)])
+        advice = json.loads(response.text)
+        if (
+            not isinstance(advice, dict)
+            or set(advice) != {"mode", "model", "power_before", "model_action", "executed", "inference_ms"}
+            or advice["mode"] != "advice" or advice["executed"] is not False
+            or advice["model"] != "home-decision-9b" or advice["power_before"] is not observation["power"]
+            or type(advice["inference_ms"]) is not int or advice["inference_ms"] < 0
+            or not isinstance(advice["model_action"], str)
+        ):
+            raise ValueError("Invalid model response")
+        context = request_digest(policy["actor"], policy["thread"], message, text)
+        return sign(policy["web_score_key_file"], advice, context)
+    except (APIError, OSError, ValueError, KeyError, TypeError):
+        return "本次未取得可核对的 DGX 开灯决策回执。"
 
 
 def route(request):
@@ -296,6 +330,16 @@ def route(request):
         if ref:
             body["restore_for"] = ref
     metadata = {}
+    path = "/lamp-turn"
+    model_summary = ""
+    if policy.get("web_score_key_file") and body["text"] != "恢复办公室演示灯":
+        advice = web_lamp_score(request, policy, last.id, body["text"])
+        if not isinstance(advice, dict):
+            return ModelResponse(result=[AIMessage(content=advice)])
+        body["advice"] = advice
+        path = "/scored-lamp-turn"
+        before = "开" if advice["power_before"] else "关"
+        model_summary = f"本次网关读数为{before}。DGX 动作 {advice['model_action']}，推理 {advice['inference_ms']} 毫秒。"
     reply = "已尝试提交指令，执行结果待核对。请先查看现场账本，再决定是否重试。"
     try:
         try:
@@ -303,11 +347,11 @@ def route(request):
             conn.sock.settimeout(200)  # The established bridge can wait for a slow field read or model turn.
         except OSError:
             return ModelResponse(
-                result=[AIMessage(content="网页未能连接现场控制通道，本条指令未发送到办公室。")]
+                result=[AIMessage(content=model_summary + "网页未能连接现场控制通道，本条指令未发送到办公室。")]
             )
         conn.request(
             "POST",
-            "/lamp-turn",
+            path,
             json.dumps(body).encode(),
             {"Authorization": "Bearer " + policy["service_key"], "Content-Type": "application/json"},
         )
@@ -348,7 +392,7 @@ def route(request):
         pass
     finally:
         conn.close()
-    return ModelResponse(result=[AIMessage(content=reply, additional_kwargs=metadata)])
+    return ModelResponse(result=[AIMessage(content=model_summary + reply, additional_kwargs=metadata)])
 
 
 def request_curtain_position(policy, message, text, goal):
