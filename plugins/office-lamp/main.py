@@ -1,0 +1,467 @@
+"""Opt-in middleware for one authenticated dashboard conversation."""
+
+import asyncio
+import http.client
+import json
+import os
+import re
+import socket
+import uuid
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from langchain.agents.middleware import ModelRequest, ModelResponse
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
+from moss_harness.middleware.runtime import runtime_config
+from moss_harness.plugins import AgentMiddleware
+from openai import APIError
+
+LOCAL_HOSTS = {"127.0.0.1", "localhost", "host.docker.internal"}
+STATUS_REQUESTS = {"查看办公室演示灯状态", "查看办公室演示灯的状态"}
+SENSOR_QUERY = re.compile(
+    r"(?:请)?(?:查看|查询)办公室(?:的)?(移动照度传感器[1-9][0-9]?)(?:的)?(照度|移动状态)[。？?]?"
+)
+CHANNEL_QUERY = re.compile(
+    r"(?:请)?(?:查看|查询)办公室(?:的)?((双路继电器|开关面板)[1-9][0-9]?)(?:的)?第([1-6])路(?:的)?开关状态[。？?]?"
+)
+
+
+def device_query(text):
+    sensor = SENSOR_QUERY.fullmatch(text.strip())
+    if sensor:
+        action = "read_illuminance" if sensor[2] == "照度" else "read_motion"
+        return "motion_lux_sensor", sensor[1], None, action
+    channel = CHANNEL_QUERY.fullmatch(text.strip())
+    if channel:
+        kind = "relay_channel" if channel[2] == "双路继电器" else "panel_channel"
+        return kind, channel[1], channel[3], "read_channel_power"
+
+
+def device_readback(rows, query, when):
+    _, label, channel, action = query
+    matches = [row for row in rows if row.get("label") == label]
+    if len(matches) != 1 or matches[0].get("online") is not True:
+        return "未取得该登记设备的唯一在线读数。"
+    state = matches[0]["state"]
+    if action == "read_illuminance":
+        value = state.get("illuminance_lux")
+        if type(value) not in (int, float) or not 0 <= value <= 65536:
+            return "该设备尚无有效的照度读数。"
+        reading = f"照度 {value:g} lx"
+    elif action == "read_motion":
+        value = state.get("motion_detected")
+        if type(value) is not bool:
+            return "该设备尚无有效的移动检测读数。"
+        reading = "检测到移动" if value else "未检测到移动"
+    else:
+        channels = state.get("channel_power")
+        value = channels.get(channel) if isinstance(channels, dict) else None
+        if type(value) is not bool:
+            return f"{label} 没有返回第 {channel} 路的有效开关状态。"
+        reading = f"第 {channel} 路的开关读数为" + ("开" if value else "关")
+    return f"{label} · {reading}。网关读取时间为北京时间 {when}。"
+
+
+def read_status(policy, *, all_devices=False, curtain_observation=False, query=None):
+    binding = policy.get("status")
+    if not binding:
+        return "现场只读查询尚未接通，当前灯态未知。"
+    host = binding["host"]
+    if host not in LOCAL_HOSTS:
+        raise ValueError("status bridge must be local to this web host")
+    nonce = uuid.uuid4().hex
+    body = {"actor": policy["actor"], "thread": policy["thread"], "request_id": nonce}
+    conn = http.client.HTTPConnection(host, binding["port"], timeout=25)
+    connected = False
+    try:
+        conn.connect()
+        connected = True
+        conn.request(
+            "POST",
+            "/site-observations" if all_devices else "/lamp-status",
+            json.dumps(body).encode(),
+            {"Authorization": "Bearer " + binding["service_key"], "Content-Type": "application/json"},
+        )
+        response = conn.getresponse()
+        limit = 65536 if all_devices else 4096
+        raw = response.read(limit + 1)
+        if response.status == 403:
+            return "现场查询服务未接受本次会话的查询授权，当前灯态未知。"
+        if response.status == 503:
+            return "现场服务未取得绑定灯具的有效读数，当前灯态未知。"
+        if response.status != 200:
+            return f"现场查询服务返回 HTTP {response.status}，当前灯态未知。"
+        if len(raw) > limit:
+            raise ValueError("oversized observation")
+        receipt = json.loads(raw)
+        if receipt["request_id"] != nonce:
+            raise ValueError("unmatched observation")
+        sampled = datetime.fromisoformat(receipt["observed_at"])
+        if sampled.tzinfo is None:
+            raise ValueError("ambiguous observation time")
+        when = sampled.astimezone(timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M:%S")
+        if all_devices:
+            rows = receipt["devices"]
+            if not isinstance(rows, list) or not 1 <= len(rows) <= 64:
+                raise ValueError("invalid inventory")
+            if query is not None:
+                if not all(isinstance(row, dict) and isinstance(row.get("state"), dict) for row in rows):
+                    raise ValueError("invalid device observation")
+                return device_readback(rows, query, when)
+            if curtain_observation:
+                curtains = [row for row in rows if "position_percent" in row["state"]]
+                if len(curtains) != 1 or curtains[0]["online"] is not True:
+                    return "当前读数无法确定一台在线窗帘。"
+                state = curtains[0]["state"]
+                cp, tp, calibrated = (
+                    state.get("position_percent"),
+                    state.get("target_position_percent"),
+                    state.get("travel_calibrated"),
+                )
+                if type(calibrated) is not bool or any(
+                    type(v) is not int or not 0 <= v <= 100 for v in (cp, tp)
+                ):
+                    return "网关未返回有效的窗帘行程和位置。"
+                return {"online": True, "position": cp, "target": tp, "calibrated": calibrated}
+            lines = []
+            for row in rows:
+                if not isinstance(row["label"], str) or not isinstance(row["state"], dict):
+                    raise ValueError("invalid device observation")
+                name = row["label"]
+                if row["online"] is True:
+                    state = json.dumps(row["state"], ensure_ascii=False, allow_nan=False)
+                else:
+                    state = "离线" if row["online"] is False else "在线状态未知"
+                lines.append(f"{name}　{state}")
+            return f"网关于北京时间 {when} 读取了 {len(rows)} 台设备。\n\n" + "\n\n".join(lines)
+        if type(receipt["online"]) is not bool:
+            raise ValueError("invalid lamp observation")
+        if not receipt["online"]:
+            state = "离线，当前开关状态未知"
+        elif type(receipt["power"]) is bool:
+            state = "在线，已开启" if receipt["power"] else "在线，已关闭"
+        else:
+            state = "在线，开关状态未知"
+        return f"办公室演示灯{state}。网关读取时间为北京时间 {when}。"
+    except socket.gaierror:
+        return "网页服务未能解析只读通道的主机名，当前灯态未知。"
+    except TimeoutError:
+        if connected:
+            return "现场查询回执超时，当前灯态未知。"
+        return "网页服务连接只读通道超时，当前灯态未知。"
+    except ConnectionRefusedError:
+        return "网页服务连接只读通道时被拒绝，当前灯态未知。"
+    except OSError:
+        return "网页与现场查询服务的网络连接中断，当前灯态未知。"
+    except (http.client.HTTPException, ValueError, KeyError, TypeError, OverflowError):
+        return "现场查询回执未通过校验，当前灯态未知。"
+    finally:
+        conn.close()
+
+
+def last_restore_ref(messages):
+    for previous in reversed(messages):
+        if not isinstance(previous, AIMessage):
+            continue
+        ref = previous.additional_kwargs.get("office_lamp_restore_ref")
+        if not ref and isinstance(previous.content, str):
+            # Transcript reloads may retain only the rendered assistant text.
+            label, sep, payload = previous.content.partition("\n\n")
+            if sep and label in {"办公室演示灯 · 网关已读回开启", "模拟设备 · 网关已读回开启"}:
+                try:
+                    saved = json.loads(payload)
+                except ValueError:
+                    continue
+                if isinstance(saved, dict) and saved.get("status") == "applied":
+                    ref = saved.get("restore_ref")
+        if isinstance(ref, str) and 0 < len(ref) <= 200:
+            return ref
+    return None
+
+
+def registered_model(request):
+    name = getattr(request.model, "model_name", "") or ""
+    origin = urlsplit(str(getattr(request.model, "openai_api_base", "") or ""))
+    return (
+        name.rsplit("/", 1)[-1] == "home-decision-9b"
+        and origin.hostname in LOCAL_HOSTS
+        and origin.port == 18769
+    )
+
+
+def query_with_model(request, policy, text, query):
+    kind, _, _, expected_action = query
+    if not registered_model(request):
+        return "当前会话未连接登记的 DGX 住宅模型。"
+    frame = "residential.device.query.v1\n" + json.dumps({"device_kind": kind})
+    try:
+        response = request.model.invoke([SystemMessage(content=frame), HumanMessage(content=text)])
+    except (APIError, OSError):
+        return "本次未取得 DGX 的读取动作。"
+    try:
+        result = json.loads(response.text)
+        if (
+            result.get("mode") != "advice"
+            or result.get("model") != "home-decision-9b"
+            or result.get("executed") is not False
+            or result.get("device_kind") != kind
+            or result.get("model_action") != expected_action
+            or type(result.get("inference_ms")) is not int
+            or result["inference_ms"] < 0
+        ):
+            return "DGX 未选中本次请求的读取动作。"
+    except (ValueError, TypeError, AttributeError):
+        return "DGX 未返回可核对的设备查询建议。"
+    reading = read_status(policy, all_devices=True, query=query)
+    return f"{reading}\n\nDGX 动作 {expected_action}，推理 {result['inference_ms']} 毫秒。"
+
+
+def route(request):
+    policy_path = Path(
+        os.environ.get("MOSSWORK_LAMP_BINDING", str(Path.home() / ".mosswork/office-lamp-binding.json"))
+    )
+    if not policy_path.is_file():
+        return None
+    policy = json.loads(policy_path.read_bytes())
+    cfg = runtime_config(request).get("configurable") or {}
+    if str(cfg.get("thread_id")) != policy["thread"] or str(cfg.get("user")) != policy["actor"]:
+        return None
+    # Other middleware can add workspace context to the model-facing copy.
+    # Use the latest original graph turn for the bound authenticated thread.
+    messages = request.state.get("messages", [])
+    last = messages[-1] if messages else None
+    if not isinstance(last, HumanMessage) or not last.id:
+        return ModelResponse(result=[AIMessage(content="本次没有可核验的单灯请求。")])
+    text = last.content
+    if (
+        isinstance(text, list)
+        and len(text) == 1
+        and isinstance(text[0], dict)
+        and text[0].get("type") == "text"
+    ):
+        text = text[0].get("text")
+    if isinstance(text, str) and text.strip() in STATUS_REQUESTS:
+        return ModelResponse(result=[AIMessage(content=read_status(policy))])
+    if isinstance(text, str) and text.strip() == "查看办公室设备状态":
+        return ModelResponse(result=[AIMessage(content=read_status(policy, all_devices=True))])
+    query = device_query(text) if isinstance(text, str) and len(text) <= 256 else None
+    if query is not None:
+        return ModelResponse(result=[AIMessage(content=query_with_model(request, policy, text, query))])
+    if isinstance(text, str) and "窗帘" in text and len(text) <= 256:
+        move = re.fullmatch(
+            r"(?:请)?(?:把|将)?办公室(?:的)?窗帘(?:的)?(?:目标位置|位置)?(?:设置到|设置为|设为|设到|调到|调至|移到)([0-9]{1,3})[%％][。！]?",
+            text.strip(),
+        )
+        if policy.get("curtain_control") is True and move:
+            return request_curtain_position(policy, last.id, text, int(move[1]))
+        if not registered_model(request):
+            return ModelResponse(result=[AIMessage(content="当前会话未连接本机登记的 DGX 住宅模型。")])
+        observation = read_status(policy, all_devices=True, curtain_observation=True)
+        if not isinstance(observation, dict):
+            return ModelResponse(result=[AIMessage(content=observation)])
+        frame = "residential.curtain.observation.v1\n" + json.dumps(observation)
+        return request.override(
+            messages=[HumanMessage(content=text)],
+            system_message=SystemMessage(content=frame),
+            tools=[],
+            tool_choice=None,
+            response_format=None,
+        )
+    if not isinstance(text, str) or text.strip() not in {
+        "打开办公室演示灯",
+        "打开办公室的演示灯",
+        "恢复办公室演示灯",
+    }:
+        return ModelResponse(
+            result=[
+                AIMessage(
+                    content="可输入「查看办公室演示灯状态」「打开办公室演示灯」或「恢复办公室演示灯」。"
+                )
+            ]
+        )
+    # Windows Docker Desktop reaches the host loopback through its internal DNS name.
+    host = policy["host"]
+    if host not in LOCAL_HOSTS:
+        raise ValueError("site bridge must be local to this web host")
+    conn = http.client.HTTPConnection(host, policy["port"], timeout=10)
+    body = {
+        "actor": policy["actor"],
+        "thread": policy["thread"],
+        "message": last.id,
+        "text": text.strip(),
+    }
+    if body["text"] == "恢复办公室演示灯":
+        ref = last_restore_ref(messages[:-1])
+        if ref:
+            body["restore_for"] = ref
+    metadata = {}
+    reply = "已尝试提交指令，执行结果待核对。请先查看现场账本，再决定是否重试。"
+    try:
+        try:
+            conn.connect()
+            conn.sock.settimeout(200)  # The established bridge can wait for a slow field read or model turn.
+        except OSError:
+            return ModelResponse(
+                result=[AIMessage(content="网页未能连接现场控制通道，本条指令未发送到办公室。")]
+            )
+        conn.request(
+            "POST",
+            "/lamp-turn",
+            json.dumps(body).encode(),
+            {"Authorization": "Bearer " + policy["service_key"], "Content-Type": "application/json"},
+        )
+        response = conn.getresponse()
+        raw = response.read(4097)
+        if response.status == 403:
+            reply = "本次会话或操作没有可用的现场授权。"
+        elif response.status == 200 and len(raw) <= 4096:
+            receipt = json.loads(raw)
+            if not isinstance(receipt, dict):
+                raise ValueError("invalid site receipt")
+            if receipt.get("status") == "pending_reconciliation" and "environment" not in receipt:
+                return ModelResponse(result=[AIMessage(content=reply)])
+            label = {"fixture": "模拟设备", "office": "办公室演示灯"}[receipt["environment"]]
+            if receipt.get("status") in {"applied", "restored"} and (
+                receipt.get("executed") is not True
+                or receipt.get("power_after") is not (receipt["status"] == "applied")
+            ):
+                raise ValueError("incomplete power readback")
+            summary = {
+                "applied": "网关已读回开启",
+                "restored": "网关已读回原来的关闭状态",
+                "already_on": "网关报告已开启，本次无需发令",
+                "action_held": "模型建议与本次操作不一致，已停止",
+                "scoring_failed": "模型未返回有效建议",
+                "observation_failed": "未取得目标灯的有效读数",
+                "approval_expired": "本次授权已到期",
+                "pending_reconciliation": "执行结果待现场核对",
+                "restore_required": "上一轮开灯仍待恢复，请输入「恢复办公室演示灯」",
+                "restore_unmatched": "此次恢复未匹配当前开灯记录，请核对现场账本",
+            }
+            if receipt.get("status") == "applied" and receipt.get("restore_ref") == last.id:
+                metadata["office_lamp_restore_ref"] = last.id
+            reply = (
+                label + " · " + summary[receipt["status"]] + "\n\n" + json.dumps(receipt, ensure_ascii=False)
+            )
+    except (OSError, http.client.HTTPException, ValueError, KeyError):
+        pass
+    finally:
+        conn.close()
+    return ModelResponse(result=[AIMessage(content=reply, additional_kwargs=metadata)])
+
+
+def request_curtain_position(policy, message, text, goal):
+    if policy["host"] not in LOCAL_HOSTS:
+        raise ValueError("Curtain service must use the registered local control bridge")
+    body = {"actor": policy["actor"], "thread": policy["thread"], "message": message, "text": text}
+    conn = http.client.HTTPConnection(policy["host"], policy["port"], timeout=10)
+    reply = "窗帘执行结果待核对，请先查询设备状态。"
+    try:
+        try:
+            conn.connect()
+        except OSError:
+            return ModelResponse(result=[AIMessage(content="窗帘控制通道未连通，本条指令未发送。")])
+        conn.sock.settimeout(200)
+        conn.request(
+            "POST",
+            "/curtain-turn",
+            json.dumps(body).encode(),
+            {
+                "Authorization": "Bearer " + policy["service_key"],
+                "Content-Type": "application/json",
+            },
+        )
+        response = conn.getresponse()
+        if response.status == 403:
+            reply = "本次会话或目标位置未取得窗帘控制授权。"
+        elif response.status == 200:
+            raw = response.read(4097)
+            if len(raw) > 4096:
+                raise ValueError("Oversized site receipt")
+            receipt = json.loads(raw)
+            if (
+                receipt["message"] != message
+                or receipt["environment"] not in ("fixture", "office")
+                or type(receipt["requested_position"]) is not int
+                or receipt["requested_position"] != goal
+            ):
+                raise ValueError("Mismatched curtain receipt")
+            status = receipt["status"]
+            if status == "position_observed":
+                if (
+                    not all(
+                        type(receipt.get(k)) is int and receipt[k] == goal
+                        for k in ("position_after", "target_after")
+                    )
+                    or receipt.get("model_action") != "set_position"
+                    or type(receipt.get("position_before")) is not int
+                    or receipt["position_before"] == goal
+                ):
+                    raise ValueError("Missing current-position readback")
+                summary = f"网关读回当前位置 {goal}%"
+                if receipt.get("gateway_ack") is not True:
+                    summary += "，写入确认未取得"
+            else:
+                summary = {
+                    "already_at_position": "窗帘已在指定位置",
+                    "in_motion": "窗帘正在移动",
+                    "state_changed": "评分后窗帘状态已改变",
+                    "observation_failed": "现场未取得有效位置",
+                    "action_held": "模型建议与本次操作不符",
+                    "scoring_failed": "未取得有效模型建议",
+                    "previous_turn_unresolved": "上一次移动尚待核对",
+                    "approval_expired": "现场授权已失效",
+                    "pending_reconciliation": "尚未确认窗帘到位",
+                }[status]
+            label = "办公室窗帘" if receipt["environment"] == "office" else "模拟窗帘"
+            reply = label + " · " + summary + "\n\n" + json.dumps(receipt, ensure_ascii=False)
+    except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError):
+        pass
+    finally:
+        conn.close()
+    return ModelResponse(result=[AIMessage(content=reply)])
+
+
+def curtain_reply(response, frame):
+    content = response.content
+    if isinstance(content, list):
+        content = "".join(
+            p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text"
+        )
+    try:
+        result = json.loads(content)
+        observation = json.loads(frame.content.split("\n", 1)[1])
+        if (
+            result["mode"] != "advice"
+            or result["model"] != "home-decision-9b"
+            or result["executed"] is not False
+            or type(result["position_before"]) is not int
+            or result["position_before"] != observation["position"]
+        ):
+            raise ValueError("Unmatched model advice")
+    except (ValueError, KeyError, TypeError):
+        return ModelResponse(result=[AIMessage(content="DGX 回复未匹配本次窗帘读数，已停止处理。")])
+    return ModelResponse(result=[AIMessage(content=json.dumps(result, ensure_ascii=False, indent=2))])
+
+
+class LampTurn(AgentMiddleware):
+    def wrap_model_call(self, request, handler):
+        result = route(request)
+        if isinstance(result, ModelRequest):
+            frame = result.system_message
+            response = result.model.invoke([frame, *result.messages])
+            return curtain_reply(response, frame)
+        return result if result is not None else handler(request)
+
+    async def awrap_model_call(self, request, handler):
+        result = await asyncio.to_thread(route, request)
+        if isinstance(result, ModelRequest):
+            frame = result.system_message
+            response = await result.model.ainvoke([frame, *result.messages])
+            return curtain_reply(response, frame)
+        return result if result is not None else await handler(request)
+
+
+def setup(ctx):
+    ctx.middleware(LampTurn(), priority=100)

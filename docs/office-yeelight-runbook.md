@@ -1,6 +1,149 @@
 # 办公室 Yeelight 接入与两端 Codex 交接
 
-更新于 2026-11-24。适用于已经安装、配置并在线的 Yeelight Pro 网关。目标是在与网关同一局域网的电脑上复用接入程序，先完成只读现场验证，再推进单灯受控操作和模型影子评估。
+## 在办公室 Windows 安装现场服务
+
+**在与易来网关同一局域网的 Windows x64 电脑上安装。** 下载 [MossWork Office Gateway 0.3.6 离线安装包](../packaging/office-windows/releases/MossWork-Office-Gateway-0.3.6-x64.msi) 和 [SHA-256 校验文件](../packaging/office-windows/releases/MossWork-Office-Gateway-0.3.6-x64.msi.sha256)。包内已有 Python 和依赖。双击 MSI 即可安装，开始菜单中选择 **MossWork Office Gateway → Enroll site profile** 导入本场地的私有配置。管理员也可将安装和导入合为一条命令。
+
+```powershell
+msiexec /i "MossWork-Office-Gateway-0.3.6-x64.msi" PROFILEPATH="C:\OfficeDemo\site.private.json" /qn /norestart
+```
+
+场地配置将已登记的网关、灯、MossWork 账号和会话绑定在一起。[配置示例](../packaging/office-windows/site-profile.example.json) 只说明字段。只读场地只填查询所需字段，省略 `control`。启用写入时引用办公室已核准的单灯策略、执行模块和凭据，并接通下文的私有转发。在开始菜单用 **Office gateway status** 查看实际监听的服务，重启电脑后用 **Start office gateway** 恢复服务。安装时没有场地配置会进入等待登记状态。
+
+**准备单灯凭据。** 从 0.3.2 起，安装目录自带 `scripts\provision_office_lamp_credentials.py`。管理员先登记只读场地，在同一 `read-profile` 目录放置匹配账号、会话、目标灯且仍有效的待启用控制配置。用包内解释器运行下面的命令，由凭据管理程序通过标准输入交付一个 UTF-8 JSON 对象。
+
+```text
+runtime\python.exe -B scripts\provision_office_lamp_credentials.py --profile <待启用配置的完整路径>
+```
+
+交付对象的 `profile_sha256` 是配置原始字节的 SHA-256 小写摘要，`web_key` 对应已绑定会话的网页服务凭据，`model_key` 对应住宅模型推理服务。工具核对当前登记、凭据目录和文件的 Windows ACL，在现场生成独立的主人凭据。首次交付返回创建数量，重复交付相同配置和凭据返回创建 0；已有凭据冲突时退出并保留原值。凭据交付过程的实体指令数为 0。
+
+**在 MossWork 查询本房间的设备。** 0.3.5 可显式登记本次盘点的节点。现场管理员用包内解释器运行 `runtime\python.exe -B scripts\office_inventory.py --stage-room-reads`，随后通过已有的场地登记入口加载输出的只读配置文件。在绑定的 MossWork 会话输入「查看办公室设备状态」。服务按登记的网关、房间、节点 ID 和产品类型核对每台设备。回执包含网关读取时间、在线状态和已识别的属性。现有只读配置须完成这一步登记才可使用该查询。
+
+**从 MossWork 控制已登记的窗帘。** 0.3.6 的执行服务支持绝对位置。场地控制策略位于 `%ProgramData%\LocalDecisionModels\curtain\policy.private.json`。设备指认和批准完成后，由场地维护者登记该设备可接受的位置百分比及实际可用的独立控制入口。字段包括 `actor`、`thread`、`expires_at`（Unix 秒）、`gateway_identity`、`room_id`、`node_id`、`product_type=6`、`property="tp"`、`positions`（整数列表）、`physical_target_confirmed`、`manual_control`（`app`、`wall` 或 `motor`）和既有现场凭据的 `web_key_sha256`、`model_key_sha256`、`owner_token_sha256`。策略和现场密钥留在受保护目录中。需要往返的测试应同时批准目标位置和真实初始位置。
+
+在已登记该窗帘的房间查询配置中添加 `curtain_control` 对象，引用已配发的 `web_key_file`、`model_key_file`、`owner_token_file`，由同一个 MSI 的 **Enroll site profile** 导入。网页服务的私有绑定启用 `"curtain_control": true` 后，将原话交给现有 18770 控制服务。服务先读取设备、向 DGX 评分、再次核实状态，再持久记录这条消息并发送一次目标位置。网页展示网关的写入确认和当前位置读回。状态待核对时，同一消息只读回，不重复写。通过授权的原始百分比请求可以把窗帘调回初态。只读场地继续使用原查询配置和建议模式。
+
+**首次签发常规单灯策略。** 0.3.4 包含 `scripts\enroll_office_lamp.py`。用现场包内的解释器，从已提升的管理员终端运行。每一步都使用同一个有效的私有配置文件。
+
+```text
+runtime\python.exe -B scripts\enroll_office_lamp.py begin --profile <完整路径>
+runtime\python.exe -B scripts\enroll_office_lamp.py toggled --profile <完整路径> --case <上一步返回的编号>
+runtime\python.exe -B scripts\enroll_office_lamp.py restored --profile <完整路径> --case <同一编号>
+runtime\python.exe -B scripts\enroll_office_lamp.py confirm --profile <完整路径> --case <同一编号> --witnessed-control <app或wall>
+```
+
+`begin` 校验当前只读登记、执行模块和凭据，再从网关保存灯的初态。`toggled` 和 `restored` 分别在独立人工控制实际切换、恢复后采集读数。三次采集都只读网关。管理员核实操控来源后才执行 `confirm`。工具检查仅目标灯改变、所有灯已恢复，并将策略写入现场受保护目录。已存在的不同策略会保留。完成后用原安装入口导入该控制配置。
+
+2026-11-30 已从网页主机经独立 SSH 身份在办公室安装 0.2.1。传输后在办公室核对 MSI 的完整 SHA-256，Windows Installer 完成安装和只读场地登记，退出码为 0。断开安装会话后，从另一连接在办公室本机请求已安装的查询服务，收到 HTTP 200，回执匹配本次请求并含有在线、电源和读取时间。此轮实体命令为零。网页主机此前也完成了离线安装、升级和重复安装测试。
+
+在已登记的网页主机上可从 PowerShell 执行 `ssh office-yeelight hostname` 核对远端身份。办公室电脑、网页主机分别持有各自的密钥，用户无需到办公室安装。单灯控制服务须另外完成现场登记。演示人员可远程核对，记录时注明观察来自摄像头、现场目视或易来后台。
+
+**从 SSH 重新登记查询服务。** 为同一账号、会话和灯创建新文件，保留原配置和凭据路径，只更新获准的到期时间。将文件放入现场原配置目录，核对传输前后的 SHA-256。到期的查询服务仍可能监听端口并返回 403。先检查登记文件仍为只读配置，并用安装目录的 `runtime\python.exe -B scripts\office_site.py status` 查看正在运行的服务。如果只有 `status` 在运行，用同一入口执行 `stop`，收到空监听列表后加载新配置。如果有 `turn` 在运行，应保留当前控制部署。
+
+```powershell
+# 现场安装的是 0.3.2 时，用该版本的产品代码。将示例路径换成已核对的现场文件。
+$repair = '/i {493E6154-4706-55D5-8F2F-675229F50501} REINSTALL=ALL REINSTALLMODE=omus PROFILEPATH="C:\OfficeDemo\renewed-read.private.json" /qn /norestart'
+$job = Start-Process msiexec.exe -ArgumentList $repair -Wait -PassThru -WindowStyle Hidden
+if ($job.ExitCode -ne 0) { throw "Windows Installer exit $($job.ExitCode)" }
+```
+
+0.3.1 的产品代码为 `{271260DC-2376-5A36-8D5F-71933A23BA24}`。断开部署会话，从新连接核对生效配置的哈希，再在原 MossWork 网页会话输入「查看办公室演示灯状态」，核对回复中的网关时间达到本次发起查询的时间（按秒记录）。12 月 1 日在 0.3.2 上完成了这条查询。部署 SSH 超时时，先核对现场安装进程、登记文件和监听端口，再决定是否重新提交。
+
+## MossWork WebUI 办公室设备演示
+
+**办公室设备查询与窗帘决策。** 在 Windows 网页主机上登录已登记的 MossWork 会话。输入「查看办公室设备状态」，核对回复中的网关读取时间和设备数量。移动/照度传感器返回观测值。开关面板和继电器返回网关报告的各通道开合状态，通道与实际负载的对应关系需由场地资料确认。
+
+查询某个设备时，可以输入「查询办公室移动照度传感器1的照度」「查询办公室移动照度传感器2的移动状态」或「查询办公室双路继电器1第1路的开关状态」。面板也可用同样格式，例如「查看办公室开关面板1第1路的开关状态」。DGX 根据原话选择读取属性，MossWork 从登记的现场查询服务取回该设备或通道的值，并显示网关读取时间。通道编号以网关本次报告为准；界面中的设备序号属于当前房间登记。移动检测结果和照度分别展示。
+
+2026-12-01，北京时间 13:43 至 13:45，从网页主机上的普通用户会话提交 14 条查询。两只传感器各读照度和移动状态，另逐一读取四块面板共六路、两台继电器共四路的开关状态。每条回复均匹配请求的属性、通道和当次网关时间。DGX 推理中位数 247 毫秒；从回车到可见回执的中位数 5.50 秒，首条用时 57.32 秒。该测试没有实体写入，也没有在办公室独立笔记本上执行。
+
+输入「把办公室窗帘调到5%」。插件从办公室读取已登记窗帘的位置、目标和校准状态，再用本会话配置的 DGX 模型评分。2026-12-01 从真实浏览器测得 `mode=advice`、`model_action=set_position`、`proposed_position=5`、`executed=false`。13:04 北京时间另行读取现场，当前位置和目标均为 0%。该版本的窗帘入口返回建议。实体动作验收需要现场执行端返回网关确认和本次写后的读数。
+
+网页主机自己的回环地址只在网页主机上有效。办公室人员通过远程桌面使用跳板机浏览器时，需确认该跳板机上的网页转发仍然有效。要从独立笔记本的本机浏览器使用，应先核对该笔记本可达的已授权网页地址，再测试登录与指令。
+
+### 在网页主机登记连接
+
+同一个 0.3.6 MSI 支持网页主机。预先登记办公室的 SSH 主机密钥和专用账号，将以下 JSON 存入网页主机本地的 `link.private.json`。默认查询端口为 18774，可用 `local_status_port` 指定另一个网页主机回环端口，并在 MossWork 插件的 `status.port` 填同一值。安装器只在显式登记连接的机器上创建任务。
+
+```json
+{"site_ssh":"office-yeelight","mode":"status"}
+```
+
+```powershell
+msiexec /i "MossWork-Office-Gateway-0.3.6-x64.msi" LINKPROFILE="C:\OfficeDemo\link.private.json" /qn /norestart
+```
+
+已安装时可直接从开始菜单的 **Enroll site profile** 选择这个文件。连接以当前 Windows 用户身份运行，下次登录时启动。任务计划程序每分钟检查一次，同一连接只启动一个实例。现场的已登记服务在现场 Windows 用户登录时重新加载有效配置。无人登录的冷启动仍需单独部署系统服务。
+
+审核控制连接时，在办公室只对已登记的用户、来源、监听地址放行。查询模式只需 `PermitOpen 127.0.0.1:18774`。控制模式另需允许到现场 `127.0.0.1:18770` 的本地转发，以及在现场 `127.0.0.1:18769` 监听的远端转发。保留 `GatewayPorts no`。网页主机须事先接通带认证的 DGX 推理入口（默认网页主机回环 18769）。获准后，在网页主机用安装目录下的 `runtime\python.exe scripts\office_link.py remove <旧配置>` 撤销原任务，再登记 `mode` 为 `control` 的配置。这些登记操作不修改办公室的 SSH 服务配置。
+
+### 开灯、核对和恢复
+
+在已登记的会话输入「打开办公室演示灯」。观察者可在易来后台核对平台状态。观察完毕，在同一会话输入「恢复办公室演示灯」。现场程序核对产生本次开灯回执的消息和试验，恢复原值后读取网关。恢复回执丢失时先查账本，重复点击不会再次写入。普通流程的两次操作均由程序执行。首次登记仍需验证独立的人工恢复途径，例如具备控制权限的 App 或墙控。把后台核对、现场目视和摄像头观察分别记录。
+
+现场管理员可在 0.3.1 的私有场地配置中设置 `control.grant_mode` 为 `repeatable`，并分配新的 `control.grant`。授权有效期内，同一个授权账号和会话可以反复对绑定的单灯执行开灯、恢复，每一轮都要收到新的明确请求。上一轮须先恢复，迟到的恢复消息只关联原来那一轮。出现不确定的写回执时暂停新一轮操作。场地的 `expires_at` 继续生效；停止现场服务即可撤销入口。省略 `grant_mode` 或使用 `single` 保留单次登记行为。
+
+MossWork 网页服务运行在 AMD64 主机；单灯程序运行在网关所在 LAN。两者可同机。办公室终端缺少容器运行时时，在现有 AMD64 网页主机部署 MossWork，在办公室 Windows 仅运行 Python 桥接程序。浏览器经 HTTPS 入口登录。现场程序主动调用 DGX 的专用住宅模型入口，一次开灯请求只产生一次跨站模型调用。现场主人凭据、真实节点 ID、试验 ID 和恢复账本留在办公室。
+
+1. 在与网关同一 LAN 的办公室终端完成下文的实物指认、普通单灯策略及手动恢复验证。确认当前执行账号能使用 `ldm-lamp`。管理员认灯的回执单独保留。
+2. 为 MossWork 登录账号创建专用演示会话，记录服务端用户 ID 与会话 ID。管理员上传并启用 `plugins/office-lamp` 目录的 ZIP。插件使用 LangGraph 服务端的用户与会话，匹配后把原话和消息 ID 发给本机桥接程序。
+3. 建立从办公室到 DGX 的持久私有连接。使用已经登记的 SSH 主机指纹与服务身份，通过 `ssh -N -o ExitOnForwardFailure=yes -o StrictHostKeyChecking=yes -L 127.0.0.1:18769:127.0.0.1:26820 <dgx>` 只转发模型入口。现场使用该入口的专用模型密钥。若走 tailnet，记录 `tailscale ping <peer>` 显示的 direct 或 relay 及 RTT。
+4. 在现场私有目录配置 `site.json`。字段为 `actor`、`thread`（字符串）、`grant`（本次唯一授权 ID）、`expires_at`（Unix 秒）、`environment`（实机为 `office`）、`ledger`（SQLite 绝对路径）、`lamp_cli`（受保护的可执行文件及固定参数数组）、`owner_token_file`、`web_key_file`、`model_key_file`（独立受保护的文件路径）、`model_origin`（本例为 `http://127.0.0.1:18769`）。运行 `python scripts/site_lamp_turn.py --config <site.json>`。终端只在回环 18770 监听。
+5. 在网页服务的受保护文件 `MOSSWORK_LAMP_BINDING`（默认 `~/.mosswork/office-lamp-binding.json`）填入相同的 `actor`、`thread`、`service_key`（对应现场 web key）、`port` 18770，以及 `host`。原生同机用 `127.0.0.1`，Windows Docker Desktop 用 `host.docker.internal`。限制服务端配置和数据目录的读取权限，将网页用户的代码执行工作区隔离。网页只需带 WebSocket 支持的 HTTPS 反向代理。
+6. 在绑定会话输入「打开办公室演示灯」。现场的 `prepare on` 先读取指定灯并保存基线；DGX 对原话与网关刚读到的电源状态评分。已开且模型选择保持时返回结果。初始关且模型选择开灯时，在本次授权有效期内执行一次 `apply` 并读回。网关报告在线与读取时间属于网关观测，设备自身上报时间未知。模型收不到真实地址和操作凭据。
+7. 页面显示网关 ACK、读回电源和耗时。现场再记录实物变化。需要恢复时，操作员从私有 `prepared` 表取出该次授权对应的试验 ID，按下文步骤恢复。结果待核对时只查账本和实物，同一授权只消费一次。
+
+演示开始前可运行 `python scripts/site_lamp_turn.py --config <site.json> --warm-model`。该命令对两种合成电源读数做真实模型评分，不调用现场灯具程序。计时分别记录网页按回车到显示回执、模型往返和网关操作。要量到灯真正发光的时刻，需要同步现场观测。
+
+分机部署时，经已有且核验主机密钥的 SSH 连接转发两个回环端口。网页主机的本地端口转到现场的 `/lamp-turn`，现场的另一回环端口转到 DGX 的单模型入口。已有中转机分别登录两侧时，在两条连接上配对使用 `-L` 与 `-R`；每个监听显式绑定 `127.0.0.1`，设置 `ExitOnForwardFailure=yes`。分段核验首页、现场方向的模型名称和冷热评分、网页方向的现场身份校验，最后按本次授权只提交一次实灯请求。部署 HTTPS 的 Caddy 模板见 [SudoStack](https://github.com/sudoprivacy/sudostack/blob/a096329/tools/deploy/MossWork.Caddyfile)。
+
+### 本地和办公室使用同一个网页
+
+办公室电脑可以只运行浏览器和现场单灯程序。MossWork 继续运行在已有 AMD64 网页主机。为普通演示账号分配住宅 9B，创建一个专用会话，把现场授权绑定到该账号与会话。通过两端受保护的渠道交付登录信息。
+
+网页主机通过已登记 SSH 直接连接办公室时，0.3.3 起可在网页主机的连接配置中显式启用网页转发。下面的配置适用于已批准查询、模型、单灯控制和网页四条通道的场地。
+
+```json
+{"site_ssh":"office-yeelight","mode":"control","forward_web_ui":true}
+```
+
+该选项要求网页主机的 MossWork 已在回环端口 18768 就绪，办公室已允许此身份监听回环端口 18768。办公室同事在该机打开 `http://127.0.0.1:18768/`。保留现有配置或将选项设为 `false` 均保持原行为。任务启动后仍要从办公室浏览器验证登录页及绑定会话。SSH 规则的审核与发布属于现场管理员的维护流程。
+
+有既有中转机的部署可以使用以下两段连接。下例假设网页主机的 MossWork 已绑定回环端口 `18768`，中转机上的 `28768` 和办公室的 `18768` 空闲。
+
+| 已核验的 SSH 连接 | 新增转发参数 |
+|---|---|
+| 中转机登录网页主机 | `-L 127.0.0.1:28768:127.0.0.1:18768` |
+| 同一中转机登录办公室电脑 | `-R 127.0.0.1:18768:127.0.0.1:28768` |
+
+保留原连接上的主机密钥校验和 `ExitOnForwardFailure=yes`。网页主机与办公室分别访问 `http://127.0.0.1:18768/api/health/ready`，确认 HTTP 200 且 `ok` 为 `true`。两端再用普通账号从浏览器打开同一专用会话。这个 HTTP 地址只用于本机回环，跨站流量由 SSH 加密。
+
+实灯验收可以从网页主机或办公室浏览器发起。操作员在同一绑定会话中输入一次「打开办公室的演示灯」。记录现场初态、DGX 选中的动作、网关确认及读回，再请同事独立核对目标灯。按试验 ID 恢复并核对其余灯具。网页等待过久时，按同一试验查询账本和灯态，保留首次提交的时间。
+
+**2026-11-30 网页入口验收通过。** 办公室电脑通过临时 SSH 转发访问 `/api/health/ready` 和 `/login` 均得到 HTTP 200。现场同事在该机 Edge 初次打开时看到白屏，随后确认登录页已显示。此回执覆盖浏览器到网页主机。本次临时转发设有到期恢复；再次演示前，在办公室重新核验就绪响应和可见登录页。网页到现场服务的灯态读取、DGX 评分和实体操作仍待联合验收。
+
+### 从同一会话查询真实灯态
+
+在此前已指认单灯的办公室机器上，用已有的只读 LAN Python 环境运行 `python scripts/site_lamp_status.py --config <私有配置>`。配置包含从既有登记和现场指认记录核对的 `gateway_identity`、`room_id`、`node_id`、`product_type`，以及获准的 `actor`、`thread`、`expires_at`（Unix 秒）和专用只读密钥文件 `status_key_file`。服务先在最新拓扑里核对房间和节点，再读取该节点详情。多网卡时可指定 `interface`。密钥和绑定仅在授权的机器上保存。
+
+将网页主机的专用回环端口转发到现场的只读服务（默认两端均使用回环 18774）。在插件已有的会话绑定中写入独立的 `status` 对象，其中 `host`、`port` 指向该转发，`service_key` 对应只读密钥。现场服务只接收 `POST /lamp-status`，按本次请求重新发现已登记网关并读取绑定节点。写入服务始终使用独立端口和凭据。
+
+在原会话输入「查看办公室演示灯状态」。页面应显示网关所报的在线状态、电源和本次现场读取时间。灯离线或电源读数缺失时，显示当前电源未知。观察时间是现场电脑读取网关的时间，设备自身上报时间未知。这项验收无需模型推理、灯光变化或现场目视。
+
+**2026-11-30，原 MossWork 会话完成跨站读取。** 网页主机用已登记的办公室 SSH 身份建立以下回环转发。在原普通用户浏览器中点击发送，约 8.0 秒后观察到新的回复，包含网关本次读到的在线、电源状态和北京时间。本次实体写入为零。
+
+```powershell
+ssh -NT -o ExitOnForwardFailure=yes -o StrictHostKeyChecking=yes -L 127.0.0.1:18774:127.0.0.1:18774 office-yeelight
+```
+
+这次排障中，Windows 直接查询成功后，Docker 容器内的连接仍然中断，网页显示「当前灯态未知」。恢复 Docker Desktop 及原 MossWork 容器后，先在容器内验证带本次请求编号的现场回执，再从原网页重测。桌面版 Docker 冷启动时，应等待 `/api/health/ready` 的 `ok` 为 `true`。端口开始监听可能早于应用就绪。
+
+**同日，网页主机用两次现场新读数分别调用 DGX。** 两次评分都返回预期的开灯建议，内部推理为 394 和 418 毫秒，模型请求往返分别约 41.5 秒和 0.54 秒。两次均未派发设备命令。办公室终端直连此评分入口仍待验收。
+
+办公室维护账号对应的 SSH 规则目前只放行查询。为增加模型和受控执行两个回环端口而暂存的 PowerShell 脚本在运行前被现场策略拒绝，显示 `SecurityError / UnauthorizedAccess`。现场核对的执行策略为 `Restricted`，SSH 配置未改动。待办公室系统维护方按认可流程审核仅对既有身份生效的端口变更。独立恢复也须另外核实：远程同事可通过易来后台观察状态，既往的关灯记录来自同一网关控制程序。请按实际来源记录后台状态、人工控制与实物观察。
+
+适用于已经安装、配置并在线的 Yeelight Pro 网关。目标是在与网关同一局域网的电脑上复用接入程序，先完成只读现场验证，再推进单灯受控操作和模型影子评估。
 
 这是一份交接说明，不代表办公室已经验收。接收端先读本文件、[AGENTS.md](../AGENTS.md)、[README.md](../README.md)、[验收边界](acceptance.md)，再读与当前步骤有关的代码。完整聊天记录不是运行依赖。
 

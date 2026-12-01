@@ -1,0 +1,154 @@
+"""Read one previously identified office lamp on demand through a loopback endpoint."""
+
+import argparse
+import hmac
+import json
+import re
+import sys
+import time
+from datetime import UTC, datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from ldm.contracts import DomainError
+from ldm.home_profile import build_home_profile
+from ldm.yeelight import YeelightReader
+from ldm.yeelight_discovery import discover_gateways
+
+
+def registered_gateway_reader(config):
+    gateways = discover_gateways(interface=config.get("interface")).gateways
+    registered = [gateway for gateway in gateways if gateway.identity == config["gateway_identity"]]
+    if len(registered) != 1 or sum(g.host == registered[0].host for g in gateways) != 1:
+        raise ValueError("registered gateway unavailable or ambiguous")
+    return YeelightReader(registered[0].host)
+
+
+def registered_reader(config):
+    node_id = config["node_id"]
+    reader = registered_gateway_reader(config)
+    topology = reader.query("gateway_get.topology")
+    entries = [row for row in topology if row.get("nt") == 2 and row.get("id") == node_id]
+    if len(entries) != 1 or entries[0].get("roomid") != config["room_id"]:
+        raise ValueError("bound lamp changed room or topology is ambiguous")
+    return reader
+
+
+def observe(config):
+    reader = registered_reader(config)
+    node_id = config["node_id"]
+    nodes = reader.query("gateway_get.node", node_id)
+    if len(nodes) != 1 or nodes[0].get("id") != node_id:
+        raise ValueError("bound lamp unavailable or ambiguous")
+    node = nodes[0]
+    if node.get("nt", 2) != 2 or node.get("pt") != config["product_type"] or type(node.get("o")) is not bool:
+        raise ValueError("unverified lamp")
+    online = node["o"]
+    params = node.get("params")
+    power = params.get("p") if online and isinstance(params, dict) else None
+    return {
+        "online": online,
+        "power": power if type(power) is bool else None,
+        "observed_at": datetime.now(UTC).isoformat(timespec="milliseconds"),
+    }
+
+
+def observe_devices(config):
+    allowed = config["read_nodes"]
+    reader = registered_gateway_reader(config)
+    topology = reader.query("gateway_get.topology")
+    nodes = reader.query("gateway_get.node")
+    when = datetime.now(UTC).isoformat(timespec="milliseconds")
+    # All references are discarded before returning the observation.
+    normalized = build_home_profile({"nodes": nodes}, "0" * 32, when)["collections"]["nodes"]
+    by_id = {node["id"]: row for node, row in zip(nodes, normalized, strict=True)}
+    devices = []
+    for binding in allowed:
+        identifier = binding["node_id"]
+        entries = [r for r in topology if r.get("nt") == 2 and r.get("id") == identifier]
+        if len(entries) != 1 or entries[0].get("roomid") != binding["room_id"] or identifier not in by_id:
+            raise ValueError("Registered device has moved or is missing")
+        row = by_id[identifier]
+        if row["product_type"] != binding["product_type"]:
+            raise ValueError("Registered device changed type")
+        devices.append(
+            {
+                "label": binding["label"],
+                "online": row["online"],
+                "state": row["state"] if row["online"] is True else {},
+            }
+        )
+    return {"devices": devices, "observed_at": when}
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        self.connection.settimeout(5)
+        if self.path not in ("/lamp-status", "/site-observations"):
+            return self.send_error(404)
+        if not hmac.compare_digest(self.headers.get("Authorization", "").encode(), self.server.auth):
+            return self.send_error(403)
+        try:
+            size = int(self.headers.get("Content-Length", "0"))
+            if not 0 < size <= 2048 or self.headers.get_content_type() != "application/json":
+                return self.send_error(400)
+            request = json.loads(self.rfile.read(size))
+            if not isinstance(request, dict) or set(request) != {"actor", "thread", "request_id"}:
+                return self.send_error(400)
+            config = self.server.config
+            if request["actor"] != config["actor"] or request["thread"] != config["thread"]:
+                return self.send_error(403)
+            if time.time() >= config["expires_at"]:
+                return self.send_error(403)
+            if self.path == "/site-observations" and not config.get("read_nodes"):
+                return self.send_error(403)
+            nonce = request["request_id"]
+            if not isinstance(nonce, str) or not re.fullmatch("[0-9a-f]{32}", nonce):
+                return self.send_error(400)
+        except (ValueError, OSError):
+            return self.send_error(400)
+        try:
+            observation = observe(config) if self.path == "/lamp-status" else observe_devices(config)
+            body = json.dumps({"request_id": nonce, **observation}, allow_nan=False).encode()
+        except (OSError, ValueError, DomainError):
+            return self.send_error(503)
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", type=Path, required=True)
+    parser.add_argument("--port", type=int, default=18774)
+    parser.add_argument("--stop-directory", type=Path)
+    args = parser.parse_args()
+    config = json.loads(args.config.read_bytes())
+    if (
+        not all(isinstance(config.get(k), str) and config[k] for k in ("actor", "thread", "gateway_identity"))
+        or type(config.get("node_id")) is not int
+        or config["node_id"] <= 0
+        or type(config.get("room_id")) is not int
+        or config["room_id"] < 0
+        or type(config.get("product_type")) is not int
+        or config["product_type"] <= 0
+        or type(config.get("expires_at")) not in (int, float)
+        or not time.time() < config["expires_at"]
+    ):
+        parser.error("incomplete read-only lamp binding")
+    key = Path(config["status_key_file"]).read_bytes().strip()
+    if len(key) < 32:
+        parser.error("a dedicated status credential is required")
+    with ThreadingHTTPServer(("127.0.0.1", args.port), Handler) as server:
+        server.config = config
+        server.auth = b"Bearer " + key
+        from site_server import serve
+
+        serve(server, args.stop_directory)

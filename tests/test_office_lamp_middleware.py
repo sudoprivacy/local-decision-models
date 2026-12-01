@@ -1,0 +1,200 @@
+"""Transport regressions for the MossWork plug-in, run in its deployed runtime."""
+
+import importlib.util
+import json
+import os
+import runpy
+import socket
+import tempfile
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+
+@unittest.skipUnless(importlib.util.find_spec("moss_harness"), "requires the MossWork runtime")
+class OfficeLampMiddlewareTests(unittest.TestCase):
+    def setUp(self):
+        source = Path(__file__).resolve().parents[1] / "plugins/office-lamp/main.py"
+        self.route = runpy.run_path(str(source))["route"]
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.binding = Path(folder.name) / "binding.json"
+        self.enterContext(patch.dict(os.environ, {"MOSSWORK_LAMP_BINDING": str(self.binding)}))
+        cfg = {"configurable": {"thread_id": "test-thread", "user": "test-user"}}
+        self.enterContext(patch.dict(self.route.__globals__, {"runtime_config": lambda _: cfg}))
+
+    def turn(self, port):
+        from langchain_core.messages import HumanMessage
+
+        self.binding.write_text(
+            json.dumps(
+                dict(actor="test-user", thread="test-thread", host="127.0.0.1", port=port, service_key="test")
+            ),
+            encoding="utf-8",
+        )
+        request = SimpleNamespace(
+            state={"messages": [HumanMessage(content="打开办公室演示灯", id="test-turn")]}
+        )
+        return self.route(request).result[0].content
+
+    def test_unconnected_socket_reports_nothing_sent(self):
+        with socket.socket() as reserved:
+            reserved.bind(("127.0.0.1", 0))
+            self.assertIn("本条指令未发送到办公室", self.turn(reserved.getsockname()[1]))
+
+    def test_curtain_cannot_show_preview_or_a_different_position_as_current_advice(self):
+        from langchain_core.messages import AIMessage, SystemMessage
+
+        frame = SystemMessage(content='residential.curtain.observation.v1\n{"position":0}')
+        reply = self.route.__globals__["curtain_reply"]
+        result = {"mode": "advice", "model": "home-decision-9b", "position_before": 0, "executed": False}
+        for bad in (
+            {**result, "mode": "preview"},
+            {**result, "position_before": 1},
+            {**result, "executed": True},
+        ):
+            self.assertIn("未匹配", reply(AIMessage(content=json.dumps(bad)), frame).result[0].content)
+        self.assertEqual(
+            json.loads(reply(AIMessage(content=json.dumps(result)), frame).result[0].content), result
+        )
+
+    def test_receipt_loss_and_invalid_readbacks_never_report_success(self):
+        requests = []
+        response = None
+
+        class Field(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                requests.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+                if response is None:
+                    return  # The request arrived, then the reply was lost.
+                raw = json.dumps(response).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        with HTTPServer(("127.0.0.1", 0), Field) as server:
+            worker = threading.Thread(target=server.serve_forever)
+            worker.start()
+            try:
+                good = dict(environment="fixture", status="applied", executed=True, power_after=True)
+                for response in (
+                    None,
+                    {},
+                    [],
+                    {**good, "environment": "unknown"},
+                    {**good, "power_after": False},
+                ):
+                    self.assertIn("执行结果待核对", self.turn(server.server_port))
+                response = good
+                self.assertIn("模拟设备 · 网关已读回开启", self.turn(server.server_port))
+                self.assertEqual(len(requests), 6)
+            finally:
+                server.shutdown()
+                worker.join()
+
+    def test_curtain_control_sends_original_turn_and_requires_current_position(self):
+        from langchain_core.messages import HumanMessage
+
+        received = []
+
+        class Field(BaseHTTPRequestHandler):
+            def do_POST(self):
+                received.append((self.path, json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
+                body = dict(
+                    environment="fixture",
+                    status="position_observed",
+                    message="m1",
+                    requested_position=5,
+                    position_before=0,
+                    target_after=5,
+                    position_after=0 if len(received) == 1 else 5,
+                    model_action="set_position",
+                    gateway_ack=True,
+                    executed=True,
+                )
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(json.dumps(body).encode())
+
+        with HTTPServer(("127.0.0.1", 0), Field) as server:
+            worker = threading.Thread(target=server.serve_forever)
+            worker.start()
+            try:
+                self.binding.write_text(
+                    json.dumps(
+                        dict(
+                            actor="test-user",
+                            thread="test-thread",
+                            host="127.0.0.1",
+                            port=server.server_port,
+                            service_key="synthetic",
+                            curtain_control=True,
+                        )
+                    )
+                )
+                text = "把办公室窗帘调到5%"
+                req = SimpleNamespace(state={"messages": [HumanMessage(content=text, id="m1")]})
+                self.assertIn("待核对", self.route(req).result[0].content)
+                self.assertIn("网关读回当前位置 5%", self.route(req).result[0].content)
+                self.assertEqual(
+                    received[0],
+                    ("/curtain-turn", dict(actor="test-user", thread="test-thread", text=text, message="m1")),
+                )
+            finally:
+                server.shutdown()
+                worker.join()
+
+    def test_scored_query_reads_only_matching_device_and_requested_property(self):
+        from langchain_core.messages import AIMessage
+
+        functions = self.route.__globals__
+        texts = ["查看办公室移动照度传感器1的照度", "查询办公室开关面板2第2路的开关状态"]
+        sensor, panel = [functions["device_query"](value) for value in texts]
+        self.assertIsNone(functions["device_query"]("打开办公室开关面板2第2路"))
+        self.assertIsNone(functions["device_query"]("不要查询办公室移动照度传感器1的照度"))
+        rows = [
+            dict(label=sensor[1], online=True, state={"illuminance_lux": 0, "motion_detected": False}),
+            dict(label=panel[1], online=True, state={"channel_power": {"1": True, "2": False}}),
+        ]
+
+        def read(policy, *, all_devices, query):
+            self.assertTrue(all_devices)
+            return functions["device_readback"](rows, query, "12:00:00")
+
+        from unittest.mock import Mock
+
+        model = SimpleNamespace(
+            model_name="home-decision-9b", openai_api_base="http://127.0.0.1:18769/v1", invoke=Mock()
+        )
+        request = SimpleNamespace(model=model)
+        with patch.dict(functions, {"read_status": Mock(side_effect=read)}):
+            for text, query, expected in zip(texts, (sensor, panel), ("照度 0 lx", "第 2 路的开关读数为关")):
+                decision = dict(
+                    mode="advice",
+                    model="home-decision-9b",
+                    executed=False,
+                    model_action=query[-1],
+                    device_kind=query[0],
+                    inference_ms=3,
+                )
+                model.invoke.return_value = AIMessage(content=json.dumps(decision))
+                reply = functions["query_with_model"](request, {}, text, query)
+                self.assertIn(expected, reply)
+                self.assertEqual(model.invoke.call_args.args[0][-1].content, text)
+            model.invoke.return_value = AIMessage(content=json.dumps({**decision, "model_action": "clarify"}))
+            self.assertIn("未选中", functions["query_with_model"](request, {}, texts[1], panel))
+            self.assertEqual(functions["read_status"].call_count, 2)
+        missing = functions["device_query"]("查看办公室开关面板2第3路的开关状态")
+        self.assertIn("没有返回", functions["device_readback"](rows, missing, "12:00:00"))
+        self.assertIn("唯一", functions["device_readback"](rows + rows, sensor, "12:00:00"))
+
+
+if __name__ == "__main__":
+    unittest.main()

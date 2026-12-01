@@ -1,0 +1,6 @@
+id: office-lamp
+version: 0.4.0
+name: Office devices
+description: Query enrolled office devices and operate approved targets from a bound conversation.
+kind: hook
+entry: main.py

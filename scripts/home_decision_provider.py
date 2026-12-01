@@ -1,0 +1,460 @@
+"""Score a lamp preview or a caller-supplied observation. The provider has no device transport."""
+
+import argparse
+import copy
+import gc
+import hmac
+import json
+import logging
+import math
+import os
+import re
+import socketserver
+import time
+import uuid
+from http.server import BaseHTTPRequestHandler
+from pathlib import Path
+
+MODEL = "home-decision-9b"
+MAX_ENVELOPE = 2 * 1024 * 1024
+OBSERVATION_PREFIX = "residential.lamp.observation.v1\n"
+CURTAIN_OBSERVATION_PREFIX = "residential.curtain.observation.v1\n"
+DEVICE_QUERY_PREFIX = "residential.device.query.v1\n"
+
+
+def read_observation(messages):
+    frames = [
+        m["content"]
+        for m in messages
+        if isinstance(m, dict)
+        and m.get("role") == "system"
+        and isinstance(m.get("content"), str)
+        and m["content"].startswith((OBSERVATION_PREFIX, CURTAIN_OBSERVATION_PREFIX, DEVICE_QUERY_PREFIX))
+    ]
+    if not frames:
+        return None
+    if len(messages) != 2 or len(frames) != 1:
+        raise ValueError("one observation and one user turn required")
+    if frames[0].startswith(DEVICE_QUERY_PREFIX):
+        query = json.loads(frames[0][len(DEVICE_QUERY_PREFIX) :])
+        if (
+            not isinstance(query, dict)
+            or set(query) != {"device_kind"}
+            or query["device_kind"]
+            not in (
+                "motion_lux_sensor",
+                "relay_channel",
+                "panel_channel",
+            )
+        ):
+            raise ValueError("unknown device query")
+        return query
+    if frames[0].startswith(CURTAIN_OBSERVATION_PREFIX):
+        obs = json.loads(frames[0][len(CURTAIN_OBSERVATION_PREFIX) :])
+        if (
+            not isinstance(obs, dict)
+            or set(obs) != {"online", "position", "target", "calibrated"}
+            or type(obs["online"]) is not bool
+            or type(obs["calibrated"]) is not bool
+            or any(type(obs[k]) is not int or not 0 <= obs[k] <= 100 for k in ("position", "target"))
+        ):
+            raise ValueError("incomplete curtain observation")
+        return obs
+    obs = json.loads(frames[0][len(OBSERVATION_PREFIX) :])
+    if (
+        not isinstance(obs, dict)
+        or set(obs) != {"online", "power"}
+        or obs["online"] is not True
+        or type(obs["power"]) is not bool
+    ):
+        raise ValueError("expected a currently online lamp and a boolean power reading")
+    return obs
+
+
+def last_user_text(messages):
+    if not isinstance(messages, list) or not messages or not isinstance(messages[-1], dict):
+        raise ValueError("expected a user turn")
+    turn = messages[-1]
+    if turn.get("role") != "user":
+        raise ValueError("only a user turn can request a preview")
+    content = turn.get("content")
+    if isinstance(content, list):
+        if any(
+            not isinstance(part, dict) or part.get("type") != "text" or not isinstance(part.get("text"), str)
+            for part in content
+        ):
+            raise ValueError("text only")
+        content = "\n".join(part["text"] for part in content)
+    if not isinstance(content, str) or not 0 < len(content.strip()) <= 512:
+        raise ValueError("expected a short single-lamp request")
+    return content
+
+
+class Scorer:
+    def __init__(self, args):
+        from home_brightness_preview import BrightnessPreview
+        from home_target_score import digest
+
+        self.args = args
+        self.engine = None
+        self.last_use = 0
+        self.brightness = BrightnessPreview(args.demo_database)
+        if (
+            digest(args.bundle / "records.json")
+            != json.loads((args.bundle / "bundle.json").read_bytes())["records_sha256"]
+        ):
+            raise ValueError("fixture hash mismatch")
+        (row,) = [
+            r for r in json.loads((args.bundle / "records.json").read_bytes()) if r["id"] == args.row_id
+        ]
+        self.state = copy.deepcopy(row["model_input"]["state"])
+        if self.state["home_profile"].get("synthetic") is not True:
+            raise ValueError("synthetic household required")
+        self.state["home_profile"]["room"] = "办公室演示区（模拟）"
+        (lamp,) = self.state["devices"]
+        if lamp["id"] != "mock-light-101" or lamp["online"] is not True:
+            raise ValueError("unexpected fixture lamp")
+        lamp["state_fresh"] = True
+        lamp["properties"]["p"] = False
+        (self.question,) = row["model_input"]["questions"]
+        candidates = row["candidate_actions"]
+        self.actions = [a["id"] for a in candidates]
+        if len(set(self.actions)) != 8 or [a["description"] for a in candidates] != self.question["options"]:
+            raise ValueError("candidate mismatch")
+
+    def release_if_idle(self):
+        if self.engine is not None and time.monotonic() - self.last_use >= self.args.idle_seconds:
+            import torch
+
+            self.engine = None
+            gc.collect()
+            torch.cuda.empty_cache()
+            logging.info("Released idle checkpoint")
+
+    def choose(self, state, question, actions):
+        from home_target_score import load_engine, score_options
+
+        if self.engine is None:
+            self.engine = load_engine(self.args.base_model, self.args.adapter)
+        self.last_use = time.monotonic()
+        score = score_options(self.engine, state, question)
+        probabilities = score["probabilities"]
+        if (
+            len(probabilities) != len(actions)
+            or not all(math.isfinite(p) and 0 <= p <= 1 for p in probabilities)
+            or abs(sum(probabilities) - 1) > 1e-4
+            or probabilities.count(max(probabilities)) != 1
+        ):
+            raise ValueError("invalid scores")
+        return actions[probabilities.index(max(probabilities))], round(score["latency_ms"])
+
+    def brightness_choice(self, text, step, override):
+        from home_brightness_preview import CHOICES
+
+        state = {
+            "user_request": text,
+            "trigger": "user_request",
+            "devices": copy.deepcopy(self.state["devices"]),
+            "home_profile": {
+                "synthetic": True,
+                "room": self.state["home_profile"]["room"],
+                "brightness_step_pp": step,
+            },
+            "property_schema": {"p": "电源开关", "l": "亮度百分比"},
+            "preference_schema": "brightness_step_pp 是此家庭对亮度改动所说的「一点」的百分点数。this_request_step_pp 仅对本次有效。",
+        }
+        state["devices"][0]["properties"].update(p=True, l=40)
+        if override is not None:
+            state["this_request_step_pp"] = override
+        return self.choose(
+            state,
+            {
+                "question": "根据屋主原话和灯的当前状态，下一步应如何处理亮度？",
+                "options": list(CHOICES.values()),
+            },
+            list(CHOICES),
+        )
+
+    def observed_power(self, text, obs):
+        # For this advice interface, the caller has just queried the bound gateway.
+        # The protocol supplies no timestamp from the lamp itself.
+        state = {
+            "home_profile": {"room": "办公室演示区"},
+            "devices": [
+                {
+                    "id": "demo-light",
+                    "kind": "light",
+                    "online": True,
+                    "state_fresh": True,
+                    "properties": {"p": obs["power"]},
+                }
+            ],
+            "trigger": "user_request",
+            "user_request": text,
+            "property_schema": self.state["property_schema"],
+            "decision_rules": self.state["decision_rules"],
+        }
+        action, elapsed = self.choose(state, self.question, self.actions)
+        return {
+            "mode": "advice",
+            "model": MODEL,
+            "power_before": obs["power"],
+            "model_action": action,
+            "executed": False,
+            "inference_ms": elapsed,
+        }
+
+    def observed_curtain(self, text, obs):
+        actions = {
+            "set_position": "按用户明确指定的百分比设置窗帘目标位置",
+            "keep": "保持当前状态",
+            "refresh_state": "等移动停止并重新读取位置",
+            "clarify": "请用户明确目标位置或需要的操作",
+            "manual_fallback": "转人工处理",
+        }
+        state = {
+            "user_request": text,
+            "trigger": "user_request",
+            "devices": [{"id": "office-curtain", "kind": "curtain_motor", **obs}],
+            "property_schema": {
+                "position": "当前位置百分比",
+                "target": "当前目标百分比",
+                "calibrated": "行程已校准",
+            },
+        }
+        action, elapsed = self.choose(
+            state, {"question": "接下来应如何处理窗帘？", "options": list(actions.values())}, list(actions)
+        )
+        match = re.fullmatch(
+            r"(?:请)?(?:把|将)?办公室(?:的)?窗帘(?:的)?(?:目标位置|位置)?(?:设置到|设置为|设为|设到|调到|调至|移到)([0-9]{1,3})[%％][。！]?",
+            text.strip(),
+        )
+        position = int(match[1]) if match else None
+        permitted = (
+            action == "set_position"
+            and position is not None
+            and position <= 100
+            and obs["online"]
+            and obs["calibrated"]
+            and obs["position"] == obs["target"]
+            and position != obs["position"]
+        )
+        return {
+            "mode": "advice",
+            "model": MODEL,
+            "model_action": action,
+            "position_before": obs["position"],
+            "proposed_position": position if permitted else None,
+            "executed": False,
+            "inference_ms": elapsed,
+        }
+
+    def device_query(self, text, target):
+        actions = (
+            {
+                "read_motion": "查询感应器最近的移动检测状态",
+                "read_illuminance": "查询感应器报告的照度（勒克斯）",
+            }
+            if target["device_kind"] == "motion_lux_sensor"
+            else {
+                "read_channel_power": "查询指定通道的开关状态",
+            }
+        )
+        actions["clarify"] = "请用户说明要读取哪一项"
+        action, elapsed = self.choose(
+            {"user_request": text, "trigger": "user_request", "device_kind": target["device_kind"]},
+            {"question": "为回答这次设备查询，应该读取什么？", "options": list(actions.values())},
+            list(actions),
+        )
+        return {
+            "mode": "advice",
+            "model": MODEL,
+            "device_kind": target["device_kind"],
+            "model_action": action,
+            "inference_ms": elapsed,
+            "executed": False,
+        }
+
+    def __call__(self, text, reference):
+        brightness = self.brightness.run(text, reference, self.brightness_choice)
+        if brightness is not None:
+            return brightness
+        action, elapsed = self.choose({**self.state, "user_request": text}, self.question, self.actions)
+        call = None
+        if action == "turn_on":
+            call = {
+                "id": 1,
+                "method": "gateway_set.prop",
+                "nodes": [{"id": 101, "nt": 2, "set": {"p": True}}],
+            }
+        return {
+            "mode": "preview",
+            "model": MODEL,
+            "user_request": text,
+            "target": "mock-light-101",
+            "simulated_power_before": False,
+            "model_action": action,
+            "proposed_call": call,
+            "executed": False,
+            "inference_ms": elapsed,
+        }
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def write_body(self, status, body, mime):
+        self.send_response(status)
+        self.send_header("Content-Type", mime)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def reply(self, status, payload):
+        self.write_body(
+            status, json.dumps(payload, ensure_ascii=False, allow_nan=False).encode(), "application/json"
+        )
+
+    def authorized(self):
+        value = self.headers.get("Authorization", "").encode()
+        return hmac.compare_digest(value, self.server.authorization)
+
+    def do_GET(self):
+        if not self.authorized():
+            return self.reply(401, {"error": {"message": "authentication required"}})
+        if self.path != "/v1/models":
+            return self.reply(404, {"error": {"message": "unknown path"}})
+        self.reply(
+            200,
+            {
+                "object": "list",
+                "data": [{"id": MODEL, "object": "model", "owned_by": "local-decision-models"}],
+            },
+        )
+
+    def do_POST(self):
+        if not self.authorized():
+            return self.reply(401, {"error": {"message": "authentication required"}})
+        if self.path != "/v1/chat/completions":
+            return self.reply(404, {"error": {"message": "unknown path"}})
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if not 0 < length <= MAX_ENVELOPE or self.headers.get_content_type() != "application/json":
+                raise ValueError("invalid request body")
+            query = json.loads(self.rfile.read(length))
+            if not isinstance(query, dict) or query.get("model") != MODEL:
+                raise ValueError("unknown model")
+            if (
+                query.get("tools")
+                or query.get("functions")
+                or query.get("tool_choice") not in (None, "none", "auto")
+                or query.get("function_call") not in (None, "none", "auto")
+            ):
+                raise ValueError("the scorer accepts text-only requests")
+            messages = query.get("messages")
+            text = last_user_text(messages)
+            observation = read_observation(messages)
+            reference = None
+            if (
+                len(messages) == 2
+                and isinstance(messages[0], dict)
+                and messages[0].get("role") == "assistant"
+            ):
+                ref = json.loads(messages[0]["content"])
+                if not isinstance(ref, dict) or not re.fullmatch(
+                    "[0-9a-f]{32}", str(ref.get("preview_home", ""))
+                ):
+                    raise ValueError("invalid demo reference")
+                revision = ref.get("preference_revision")
+                if type(revision) is not int or not 0 <= revision < 2**31:
+                    raise ValueError("invalid demo revision")
+                reference = ref["preview_home"], revision
+        except (ValueError, KeyError, TypeError) as exc:
+            logging.info("Rejected request (%s)", type(exc).__name__)
+            return self.reply(400, {"error": {"message": str(exc)[:120]}})
+        try:
+            if observation is None:
+                result = self.server.score(text, reference)
+            elif "device_kind" in observation:
+                result = self.server.score.device_query(text, observation)
+            elif "position" in observation:
+                result = self.server.score.observed_curtain(text, observation)
+            else:
+                result = self.server.score.observed_power(text, observation)
+            content = json.dumps(
+                result,
+                ensure_ascii=False,
+                indent=2,
+                allow_nan=False,
+            )
+        except Exception as exc:
+            logging.error("Scoring failed (%s)", type(exc).__name__)
+            return self.reply(503, {"error": {"message": "local checkpoint unavailable"}})
+        meta = {"id": "chatcmpl-" + uuid.uuid4().hex, "created": int(time.time()), "model": MODEL}
+        if not query.get("stream"):
+            return self.reply(
+                200,
+                {
+                    **meta,
+                    "object": "chat.completion",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {"role": "assistant", "content": content},
+                            "finish_reason": "stop",
+                        }
+                    ],
+                },
+            )
+        chunks = []
+        for delta, reason in [
+            ({"role": "assistant", "content": ""}, None),
+            ({"content": content}, None),
+            ({}, "stop"),
+        ]:
+            event = {
+                **meta,
+                "object": "chat.completion.chunk",
+                "choices": [{"index": 0, "delta": delta, "finish_reason": reason}],
+            }
+            chunks.append("data: " + json.dumps(event, ensure_ascii=False) + "\n\n")
+        chunks.append("data: [DONE]\n\n")
+        self.write_body(200, "".join(chunks).encode(), "text/event-stream")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for flag in ("base-model", "adapter", "bundle", "socket", "key-file"):
+        parser.add_argument("--" + flag, required=True, type=Path)
+    parser.add_argument("--row-id", required=True)
+    parser.add_argument("--demo-database", type=Path, default=Path("/cache/brightness-preview.sqlite3"))
+    parser.add_argument("--idle-seconds", type=int, default=900)
+    args = parser.parse_args()
+    if args.idle_seconds < 1:
+        parser.error("idle-seconds must be positive")
+    secret = args.key_file.read_bytes().strip()
+    if len(secret) < 32:
+        raise ValueError("channel credential required")
+    os.umask(0o077)
+    logging.basicConfig(level=logging.INFO)
+    score = Scorer(args)
+
+    class ModelServer(socketserver.UnixStreamServer):
+        def get_request(self):
+            connection, address = super().get_request()
+            connection.settimeout(15)
+            return connection, address
+
+    with ModelServer(str(args.socket), Handler) as server:
+        server.authorization = b"Bearer " + secret
+        server.score = score
+        server.timeout = 5
+        while True:
+            server.handle_request()
+            score.release_if_idle()
+
+
+if __name__ == "__main__":
+    main()

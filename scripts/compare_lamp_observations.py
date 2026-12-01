@@ -15,7 +15,7 @@ class IncompleteObservation(ValueError):
     pass
 
 
-def _observation(profile):
+def observation(profile):
     connection = profile["connection_id"]
     observed = datetime.fromisoformat(profile["observed_at"])
     if (
@@ -55,7 +55,7 @@ def _observation(profile):
 
 
 def compare(profiles):
-    before, toggled, restored = [_observation(profile) for profile in profiles]
+    before, toggled, restored = [observation(profile) for profile in profiles]
     if len({before[0], toggled[0], restored[0]}) != 1:
         raise IncompleteObservation("different_gateway_registrations")
     if not before[1] < toggled[1] < restored[1]:

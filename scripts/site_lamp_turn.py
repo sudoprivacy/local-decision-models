@@ -1,0 +1,452 @@
+"""Loopback bridge for one operator-approved MossWork turn on a bound office lamp."""
+
+import argparse
+import hmac
+import http.client
+import json
+import os
+import sqlite3
+import subprocess
+import time
+import uuid
+from contextlib import ExitStack
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import urlsplit
+
+REQUESTS = {"打开办公室演示灯", "打开办公室的演示灯"}
+RESTORE_REQUEST = "恢复办公室演示灯"
+MODEL = "home-decision-9b"
+
+
+def model_decision(config, text, schema, observation):
+    dest = urlsplit(config["model_origin"])
+    local = dest.scheme == "http" and dest.hostname in ("127.0.0.1", "localhost", "::1")
+    if (
+        (not local and dest.scheme != "https")
+        or dest.path not in ("", "/")
+        or not dest.hostname
+        or dest.username
+        or dest.password
+        or dest.query
+        or dest.fragment
+    ):
+        raise ValueError("expected private HTTPS or forwarded loopback model origin")
+    conn_type = http.client.HTTPConnection if local else http.client.HTTPSConnection
+    conn = conn_type(dest.hostname, dest.port, timeout=100)
+    key = Path(config["model_key_file"]).read_text().strip()
+    payload = {
+        "model": MODEL,
+        "messages": [
+            {"role": "system", "content": schema + "\n" + json.dumps(observation)},
+            {"role": "user", "content": text},
+        ],
+    }
+    try:
+        conn.request(
+            "POST",
+            "/v1/chat/completions",
+            json.dumps(payload).encode(),
+            {"Content-Type": "application/json", "Authorization": "Bearer " + key},
+        )
+        response = conn.getresponse()
+        if response.status != 200:
+            raise ValueError("model unavailable")
+        body = response.read(65537)
+        if len(body) > 65536:
+            raise ValueError("oversized model result")
+        advice = json.loads(json.loads(body)["choices"][0]["message"]["content"])
+    finally:
+        conn.close()
+    if advice.get("mode") != "advice" or advice.get("model") != MODEL or advice.get("executed") is not False:
+        raise ValueError("invalid observation receipt")
+    return advice
+
+
+def model_advice(config, text, power):
+    advice = model_decision(config, text, "residential.lamp.observation.v1", {"online": True, "power": power})
+    if advice.get("power_before") is not power:
+        raise ValueError("model returned a different lamp observation")
+    return advice
+
+
+def device(config, *args):
+    secret = Path(config["owner_token_file"]).read_bytes().strip()
+    proc = subprocess.run([*config["lamp_cli"], *args], input=secret + b"\n", capture_output=True, timeout=45)
+    if proc.returncode or len(proc.stdout) > 65536:
+        raise ValueError("site tool failed")
+    return json.loads(proc.stdout)
+
+
+def reserve_repeatable(db, config, message, opening, restore_for):
+    """Bind this message to exactly one open/restore cycle, including rejected requests."""
+    kind = "open" if opening else "restore"
+    enrollment = config["grant"]
+    target = config.get("target")
+    if config["environment"] == "office" and (not isinstance(target, dict) or not target):
+        raise PermissionError("missing installed target binding")
+    binding = json.dumps([config["environment"], config["actor"], config["thread"], target], sort_keys=True)
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS repeatable_grants (id TEXT PRIMARY KEY, binding TEXT NOT NULL)"
+        )
+        db.execute("INSERT OR IGNORE INTO repeatable_grants VALUES (?,?)", (enrollment, binding))
+        if (
+            db.execute("SELECT binding FROM repeatable_grants WHERE id=?", (enrollment,)).fetchone()[0]
+            != binding
+        ):
+            raise PermissionError("registered grant scope differs")
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS grant_messages (enrollment TEXT, message TEXT, kind TEXT, "
+            "restore_for TEXT, cycle TEXT, refusal TEXT, PRIMARY KEY(enrollment,message))"
+        )
+        db.execute(
+            "CREATE INDEX IF NOT EXISTS grant_opens ON grant_messages(enrollment,kind) WHERE refusal IS NULL"
+        )
+        row = db.execute(
+            "SELECT kind,restore_for,cycle,refusal FROM grant_messages WHERE enrollment=? AND message=?",
+            (enrollment, message),
+        ).fetchone()
+        if row:
+            if (kind, restore_for) != row[:2]:
+                raise PermissionError("message reused for a different operation")
+            return row[2], row[3]
+        if db.execute("SELECT 1 FROM trials WHERE grant_id=?", (enrollment,)).fetchone():
+            raise PermissionError("register a separate repeatable grant")
+        latest = db.execute(
+            "SELECT m.message,m.cycle,t.receipt,r.receipt FROM grant_messages m "
+            "LEFT JOIN trials t ON t.grant_id=m.cycle LEFT JOIN restorations r ON r.grant_id=m.cycle "
+            "WHERE m.enrollment=? AND m.kind='open' AND m.refusal IS NULL ORDER BY m.rowid DESC LIMIT 1",
+            (enrollment,),
+        ).fetchone()
+        cycle = refusal = None
+        if opening:
+            if latest:
+                state = json.loads(latest[2])["status"] if latest[2] else "pending_reconciliation"
+                restored = latest[3] and json.loads(latest[3])["status"] == "restored"
+                if state == "pending_reconciliation":
+                    refusal = "pending_reconciliation"
+                elif state == "applied" and not restored:
+                    refusal = "restore_required"
+            if not refusal:
+                cycle = "cycle-" + uuid.uuid4().hex
+        elif (
+            latest and restore_for == latest[0] and latest[2] and json.loads(latest[2])["status"] == "applied"
+        ):
+            cycle = latest[1]
+        else:
+            refusal = "restore_unmatched"
+        db.execute(
+            "INSERT INTO grant_messages VALUES (?,?,?,?,?,?)",
+            (enrollment, message, kind, restore_for, cycle, refusal),
+        )
+        return cycle, refusal
+
+
+def restore_turn(config, db, message, call_device):
+    grant = config["grant"]
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        previous = db.execute("SELECT receipt FROM restorations WHERE grant_id=?", (grant,)).fetchone()
+        if previous:
+            return json.loads(previous[0]) if previous[0] else {"status": "pending_reconciliation"}
+        if time.time() >= config["expires_at"]:
+            raise PermissionError("approval expired")
+        applied = db.execute(
+            "SELECT t.receipt, p.trial_id FROM trials t JOIN prepared p USING(grant_id) WHERE t.grant_id=?",
+            (grant,),
+        ).fetchone()
+        if not applied or not applied[0] or json.loads(applied[0]).get("status") != "applied":
+            raise PermissionError("no confirmed change to restore")
+        trial = applied[1]
+        db.execute("INSERT INTO restorations VALUES (?,?,NULL)", (grant, message))
+    result = {"environment": config["environment"], "status": "pending_reconciliation", "executed": None}
+    if config["environment"] == "fixture":
+        result["physical_commands_sent"] = 0
+    try:
+        receipt = call_device(config, "restore", "--confirm", trial)
+        if (
+            receipt["trial_id"] == trial
+            and receipt["status"] == "restored"
+            and receipt["requested_power"] == "on"
+            and receipt["restore_power"] == "off"
+            and receipt["write_attempts_upper_bound"] == 2
+            and type(receipt["last_write_acknowledged"]) is bool
+        ):
+            result.update(
+                status="restored",
+                executed=True,
+                power_after=False,
+                gateway_ack=receipt["last_write_acknowledged"],
+            )
+    except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired, http.client.HTTPException):
+        pass  # Keep the durable reservation for reconciliation after any uncertain outcome.
+    with db:
+        db.execute("UPDATE restorations SET receipt=? WHERE grant_id=?", (json.dumps(result), grant))
+    return result
+
+
+def run_turn(config, request, call_device=device, score=model_advice, still_enrolled=None):
+    if (
+        not isinstance(request, dict)
+        or request.get("actor") != config["actor"]
+        or request.get("thread") != config["thread"]
+    ):
+        raise PermissionError("actor or conversation outside grant")
+    text = request.get("text")
+    turn = request.get("message")
+    if (
+        not isinstance(text, str)
+        or (text not in REQUESTS and text != RESTORE_REQUEST)
+        or not isinstance(turn, str)
+        or not 0 < len(turn) <= 200
+    ):
+        raise PermissionError("request outside grant")
+    grant = config["grant"]
+    # Commit the reservation before prepare. A crash or lost HTTP response cannot replay apply.
+    db = sqlite3.connect(config["ledger"], timeout=5)
+    try:
+        with db:
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS trials (grant_id TEXT PRIMARY KEY, message TEXT NOT NULL, receipt TEXT)"
+            )
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS prepared (grant_id TEXT PRIMARY KEY, trial_id TEXT NOT NULL)"
+            )
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS restorations (grant_id TEXT PRIMARY KEY, message TEXT, receipt TEXT)"
+            )
+        mode = config.get("grant_mode", "single")
+        if mode not in ("single", "repeatable"):
+            raise PermissionError("unknown grant mode")
+        if mode == "repeatable":
+            if time.time() >= config["expires_at"]:
+                raise PermissionError("approval expired")
+            ref = request.get("restore_for") if text == RESTORE_REQUEST else None
+            if text == RESTORE_REQUEST and (not isinstance(ref, str) or not 0 < len(ref) <= 200):
+                raise PermissionError("restore requires the matching open message")
+            grant, refusal = reserve_repeatable(db, config, turn, text != RESTORE_REQUEST, ref)
+            if refusal:
+                return {"environment": config["environment"], "status": refusal, "executed": False}
+            config = {**config, "grant": grant}
+        if text == RESTORE_REQUEST:
+            if still_enrolled is not None and not still_enrolled():
+                raise PermissionError("enrollment revoked")
+            return restore_turn(config, db, turn, call_device)
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            previous = db.execute("SELECT message,receipt FROM trials WHERE grant_id=?", (grant,)).fetchone()
+            if previous:
+                if previous[0] != turn:
+                    raise PermissionError("single-use approval already reserved")
+                return json.loads(previous[1]) if previous[1] else {"status": "pending_reconciliation"}
+            if time.time() >= config["expires_at"]:
+                raise PermissionError("approval expired")
+            db.execute("INSERT INTO trials VALUES (?,?,NULL)", (grant, turn))
+        start = time.perf_counter()
+        result = {"environment": config["environment"], "status": "observation_failed", "executed": False}
+        if config["environment"] == "fixture":
+            result["physical_commands_sent"] = 0
+        phase = "prepare"
+        try:
+            observation = call_device(config, "prepare", "on")
+            status = observation["status"]
+            power = observation["restore_power"] == "on"
+            trial = observation["trial_id"]
+            expiry = observation["confirmation_expires_at_unix"]
+            if (
+                not isinstance(trial, str)
+                or not trial
+                or observation["requested_power"] != "on"
+                or observation["restore_power"] not in ("on", "off")
+                or status != ("no_change" if power else "prepared")
+                or observation["write_attempts_upper_bound"] != 0
+            ):
+                raise ValueError("unverified preparation")
+            with db:
+                db.execute("INSERT INTO prepared VALUES (?,?)", (grant, trial))
+            phase = "score"
+            result.update(
+                power_before=power,
+                observation_source="gateway_query",
+                device_reported_at=None,
+                prepare_ms=round((time.perf_counter() - start) * 1000),
+            )
+            scoring = time.perf_counter()
+            advice = score(config, text, power)
+            action = advice["model_action"]
+            result.update(
+                model_action=action,
+                model_ms=advice["inference_ms"],
+                model_roundtrip_ms=round((time.perf_counter() - scoring) * 1000),
+            )
+            if power and action == "keep":
+                result.update(status="already_on", power_after=True)
+            elif power or action != "turn_on":
+                result["status"] = "action_held"
+            elif time.time() >= min(expiry, config["expires_at"]) or (
+                still_enrolled is not None and not still_enrolled()
+            ):
+                result["status"] = "approval_expired"
+            else:
+                phase = "apply"
+                apply_started = time.perf_counter()
+                applied = call_device(config, "apply", "--confirm", trial)
+                result["apply_and_readback_ms"] = round((time.perf_counter() - apply_started) * 1000)
+                if (
+                    applied["trial_id"] != trial
+                    or applied["status"] != "applied"
+                    or applied["requested_power"] != "on"
+                    or applied["restore_power"] != "off"
+                    or applied["write_attempts_upper_bound"] != 1
+                    or type(applied["last_write_acknowledged"]) is not bool
+                ):
+                    raise ValueError("unconfirmed readback")
+                result.update(
+                    status="applied",
+                    executed=True,
+                    power_after=True,
+                    gateway_ack=applied["last_write_acknowledged"],
+                )
+                if mode == "repeatable":
+                    result["restore_ref"] = turn
+        except (
+            OSError,
+            ValueError,
+            TypeError,
+            KeyError,
+            IndexError,
+            subprocess.TimeoutExpired,
+            http.client.HTTPException,
+        ):
+            result["status"] = {
+                "prepare": "observation_failed",
+                "score": "scoring_failed",
+                "apply": "pending_reconciliation",
+            }[phase]
+            if phase == "apply":
+                result["executed"] = None
+        result["site_ms"] = round((time.perf_counter() - start) * 1000)
+        with db:
+            db.execute("UPDATE trials SET receipt=? WHERE grant_id=?", (json.dumps(result), grant))
+        return result
+    finally:
+        db.close()
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        self.connection.settimeout(5)
+        if self.path not in ("/lamp-turn", "/curtain-turn") or not hmac.compare_digest(
+            self.headers.get("Authorization", "").encode(), self.server.auth
+        ):
+            return self.send_error(403)
+        try:
+            config = json.loads(self.server.config_path.read_bytes())
+            if config["environment"] != self.server.environment:
+                return self.send_error(503)
+            if config != getattr(self.server, "enrollment", config):
+                return self.send_error(403)
+            size = int(self.headers.get("Content-Length", "0"))
+            if not 0 < size <= 4096 or self.headers.get_content_type() != "application/json":
+                raise ValueError("invalid request")
+
+            def still_enrolled():
+                stop = self.server.stop_directory
+                if stop and (stop / f"stop-{os.getpid()}").exists():
+                    return False
+                try:
+                    return json.loads(self.server.config_path.read_bytes()) == config
+                except (OSError, ValueError):
+                    return False
+
+            request = json.loads(self.rfile.read(size))
+            if self.path == "/curtain-turn":
+                if not config.get("curtain_policy_sha256"):
+                    return self.send_error(403)
+                from site_curtain_turn import curtain_turn
+
+                result = curtain_turn(config, request, model_decision, still_enrolled)
+            else:
+                if self.server.environment == "office" and not config.get("lamp_cli"):
+                    return self.send_error(403)
+                result = run_turn(config, request, self.server.call_device, still_enrolled=still_enrolled)
+        except PermissionError:
+            return self.send_error(403)
+        except (OSError, sqlite3.Error):
+            return self.send_error(503)
+        except (ValueError, TypeError):
+            return self.send_error(400)
+        body = json.dumps(result).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", type=Path, required=True)
+    parser.add_argument("--port", type=int, default=18770)
+    parser.add_argument("--stop-directory", type=Path)
+    parser.add_argument(
+        "--warm-model",
+        action="store_true",
+        help="Qualify the model on two synthetic power readings before a demo",
+    )
+    args = parser.parse_args()
+    config = json.loads(args.config.read_bytes())
+    if args.warm_model:
+        for power, expected in ((False, "turn_on"), (True, "keep")):
+            started = time.perf_counter()
+            advice = model_advice(config, "打开办公室演示灯", power)
+            if advice["model_action"] != expected:
+                raise ValueError("warmup power contrast failed")
+            print(
+                json.dumps(
+                    {
+                        "synthetic": True,
+                        "action": expected,
+                        "roundtrip_ms": round(1000 * (time.perf_counter() - started)),
+                    }
+                )
+            )
+        raise SystemExit(0)
+    if (
+        config["environment"] not in ("office", "fixture")
+        or (
+            config["environment"] == "office"
+            and not config.get("curtain_policy_sha256")
+            and (not isinstance(config.get("lamp_cli"), list) or not config["lamp_cli"])
+        )
+        or not (config.get("grant") or config.get("curtain_policy_sha256"))
+        or not config["actor"]
+        or not config["thread"]
+    ):
+        parser.error("incomplete site grant")
+    key = Path(config["web_key_file"]).read_bytes().strip()
+    if len(key) < 32:
+        parser.error("a site web credential is required")
+    with ExitStack() as resources:
+        call_device = device
+        if config["environment"] == "fixture":
+            from office_lamp_fixture import LampFixture
+
+            from ldm.home_mock import MockGateway
+
+            call_device = LampFixture(resources.enter_context(MockGateway()))
+        server = resources.enter_context(ThreadingHTTPServer(("127.0.0.1", args.port), Handler))
+        server.call_device = call_device
+        server.config_path = args.config
+        server.enrollment = config
+        server.stop_directory = args.stop_directory
+        server.environment = config["environment"]
+        server.auth = b"Bearer " + key
+        from site_server import serve
+
+        serve(server, args.stop_directory)

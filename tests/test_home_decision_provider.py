@@ -1,0 +1,123 @@
+import importlib.util
+import json
+from pathlib import Path
+
+import pytest
+
+spec = importlib.util.spec_from_file_location(
+    "preview", Path(__file__).resolve().parents[1] / "scripts/home_decision_provider.py"
+)
+preview = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(preview)
+
+
+def test_device_query_selects_between_sensor_properties_and_preserves_raw_request():
+    target = {"device_kind": "motion_lux_sensor"}
+    original = "查看办公室移动照度传感器1的照度"
+
+    def frame(target):
+        return [
+            {"role": "system", "content": preview.DEVICE_QUERY_PREFIX + json.dumps(target)},
+            {"role": "user", "content": original},
+        ]
+
+    assert preview.read_observation(frame(target)) == target
+    with pytest.raises(ValueError):
+        preview.read_observation(frame({**target, "node_id": 10}))
+    with pytest.raises(ValueError):
+        preview.read_observation(frame({"device_kind": "motor"}))
+    scorer = object.__new__(preview.Scorer)
+
+    def choose(state, question, options):
+        assert state["user_request"] == original and state["device_kind"] == target["device_kind"]
+        assert options == ["read_motion", "read_illuminance", "clarify"]
+        return "read_illuminance", 2
+
+    scorer.choose = choose
+    result = scorer.device_query(original, target)
+    assert result["executed"] is False and result["model_action"] == "read_illuminance"
+
+
+def test_decision_uses_current_text_verbatim():
+    assert (
+        preview.last_user_text(
+            [
+                {"role": "user", "content": "旧请求"},
+                {"role": "assistant", "content": "旧建议"},
+                {"role": "user", "content": [{"type": "text", "text": "这次开灯"}]},
+            ]
+        )
+        == "这次开灯"
+    )
+
+
+@pytest.mark.parametrize(
+    ("text", "extra", "suggested"),
+    [
+        ("把办公室窗帘调到5%", {}, 5),
+        ("把办公室窗帘调到105%", {}, None),
+        ("不要把办公室窗帘调到5%", {}, None),
+        ("把办公室窗帘调到5%", {"target": 15}, None),
+        ("把办公室窗帘调到5%", {"calibrated": False}, None),
+        ("把办公室窗帘调到5%", {"online": False}, None),
+    ],
+)
+def test_curtain_suggestion_uses_current_observation_and_valid_absolute_request(text, extra, suggested):
+    state = {"online": True, "calibrated": True, "position": 0, "target": 0, **extra}
+    messages = [
+        {"role": "system", "content": preview.CURTAIN_OBSERVATION_PREFIX + json.dumps(state)},
+        {"role": "user", "content": text},
+    ]
+    scorer = object.__new__(preview.Scorer)
+
+    def choose(observation, question, actions):
+        assert observation["user_request"] == text
+        assert observation["devices"][0]["target"] == state["target"]
+        return "set_position", 7
+
+    scorer.choose = choose
+    result = scorer.observed_curtain(text, preview.read_observation(messages))
+    assert result["proposed_position"] == suggested and result["executed"] is False
+
+
+@pytest.mark.parametrize(
+    "messages",
+    [
+        [],
+        [{"role": "tool", "content": "on"}],
+        [{"role": "user", "content": [{"type": "image_url"}]}],
+        [{"role": "user", "content": [{"type": "text", "text": "开灯"}, {"type": "text"}]}],
+        [{"role": "user", "content": "a" * 513}],
+    ],
+)
+def test_unusable_turn_rejected(messages):
+    with pytest.raises(ValueError):
+        preview.last_user_text(messages)
+
+
+@pytest.mark.parametrize("power", [True, False])
+def test_observed_power_goes_into_scorer_without_fixture_state(power):
+    scorer = object.__new__(preview.Scorer)
+    scorer.state = {"property_schema": {}, "decision_rules": {}}
+    scorer.question, scorer.actions = {}, ["turn_on", "keep"]
+    seen = []
+
+    def choose(state, question, actions):
+        seen.append(state)
+        return ("keep" if state["devices"][0]["properties"]["p"] else "turn_on"), 17
+
+    scorer.choose = choose
+    text = "打开办公室演示灯"
+    observation = {
+        "role": "system",
+        "content": preview.OBSERVATION_PREFIX + json.dumps({"online": True, "power": power}),
+    }
+    turn = {"role": "user", "content": text}
+    result = scorer.observed_power(text, preview.read_observation([observation, turn]))
+    assert seen[0]["user_request"] == text and result["power_before"] is power
+    assert result["mode"] == "advice" and result["executed"] is False
+    assert (
+        "proposed_call" not in result and preview.read_observation([{**observation, "role": "user"}]) is None
+    )
+    with pytest.raises(ValueError):
+        preview.read_observation([observation, observation, turn])

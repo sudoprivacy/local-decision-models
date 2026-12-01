@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "actor": "replace-with-authorized-MossWork-user-id",
+  "thread": "replace-with-authorized-MossWork-thread-id",
+  "expires_at": 0,
+  "target": {
+    "gateway_identity": "replace-with-registered-gateway",
+    "room_id": 201,
+    "node_id": 101,
+    "product_type": 3
+  },
+  "status_key_file": "status.key",
+  "control": {
+    "grant_mode": "single",
+    "grant": "replace-with-one-time-approval-id",
+    "web_key_file": "write.key",
+    "model_key_file": "model.key",
+    "owner_token_file": "owner.key",
+    "lamp_module_zip": "reviewed-field-cli.zip",
+    "lamp_module_sha256": "replace-with-reviewed-field-release-sha256"
+  }
+}
