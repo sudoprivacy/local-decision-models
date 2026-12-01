@@ -20,6 +20,7 @@ MAX_ENVELOPE = 2 * 1024 * 1024
 OBSERVATION_PREFIX = "residential.lamp.observation.v1\n"
 CURTAIN_OBSERVATION_PREFIX = "residential.curtain.observation.v1\n"
 DEVICE_QUERY_PREFIX = "residential.device.query.v1\n"
+CHANNEL_OBSERVATION_PREFIX = "residential.channel.observation.v1\n"
 
 
 def read_observation(messages):
@@ -29,12 +30,29 @@ def read_observation(messages):
         if isinstance(m, dict)
         and m.get("role") == "system"
         and isinstance(m.get("content"), str)
-        and m["content"].startswith((OBSERVATION_PREFIX, CURTAIN_OBSERVATION_PREFIX, DEVICE_QUERY_PREFIX))
+        and m["content"].startswith(
+            (OBSERVATION_PREFIX, CURTAIN_OBSERVATION_PREFIX, DEVICE_QUERY_PREFIX, CHANNEL_OBSERVATION_PREFIX)
+        )
     ]
     if not frames:
         return None
     if len(messages) != 2 or len(frames) != 1:
         raise ValueError("one observation and one user turn required")
+    if frames[0].startswith(CHANNEL_OBSERVATION_PREFIX):
+        obs = json.loads(frames[0][len(CHANNEL_OBSERVATION_PREFIX) :])
+        if (
+            not isinstance(obs, dict)
+            or set(obs) != {"device_kind", "device_index", "channel", "online", "contact_closed"}
+            or obs["device_kind"] not in ("panel_channel", "relay_channel")
+            or type(obs["device_index"]) is not int
+            or not 1 <= obs["device_index"] <= 99
+            or type(obs["channel"]) is not int
+            or not 1 <= obs["channel"] <= (2 if obs["device_kind"] == "relay_channel" else 6)
+            or obs["online"] is not True
+            or type(obs["contact_closed"]) is not bool
+        ):
+            raise ValueError("expected one online, observed panel or relay contact")
+        return obs
     if frames[0].startswith(DEVICE_QUERY_PREFIX):
         query = json.loads(frames[0][len(DEVICE_QUERY_PREFIX) :])
         if (
@@ -249,6 +267,34 @@ class Scorer:
             "inference_ms": elapsed,
         }
 
+    def observed_channel(self, text, obs):
+        actions = {
+            "close_contact": "将指定通道的触点从断开改为闭合",
+            "open_contact": "将指定通道的触点从闭合改为断开",
+            "keep": "当前触点已处于要求的状态，保持不变",
+            "clarify": "请用户明确指定设备、通道和目标状态",
+        }
+        kind = "双路继电器" if obs["device_kind"] == "relay_channel" else "开关面板"
+        state = {
+            "user_request": text,
+            "device": f"{kind}{obs['device_index']}",
+            "channel": obs["channel"],
+            "current_contact": "闭合" if obs["contact_closed"] else "断开",
+        }
+        action, elapsed = self.choose(
+            state,
+            {"question": "根据原话和当前触点状态，下一步应如何处理这一通道？", "options": list(actions.values())},
+            list(actions),
+        )
+        return {
+            "mode": "advice",
+            "model": MODEL,
+            **obs,
+            "model_action": action,
+            "inference_ms": elapsed,
+            "executed": False,
+        }
+
     def device_query(self, text, target):
         actions = (
             {
@@ -377,6 +423,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if observation is None:
                 result = self.server.score(text, reference)
+            elif "contact_closed" in observation:
+                result = self.server.score.observed_channel(text, observation)
             elif "device_kind" in observation:
                 result = self.server.score.device_query(text, observation)
             elif "position" in observation:

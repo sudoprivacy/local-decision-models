@@ -11,6 +11,35 @@ preview = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(preview)
 
 
+@pytest.mark.parametrize("kind,channel", [("panel_channel", 6), ("relay_channel", 2)])
+def test_channel_observation_binds_one_typed_contact(kind, channel):
+    obs = dict(device_kind=kind, device_index=1, channel=channel, online=True, contact_closed=False)
+    text = "闭合办公室双路继电器1第2路触点" if kind == "relay_channel" else "闭合办公室开关面板1第6路触点"
+
+    def frames(value):
+        return [
+            {"role": "system", "content": preview.CHANNEL_OBSERVATION_PREFIX + json.dumps(value)},
+            {"role": "user", "content": text},
+        ]
+
+    assert preview.read_observation(frames(obs)) == obs
+    for invalid in ({"contact_closed": 0}, {"device_kind": "light"}, {"channel": 0}, {"channel": channel + 1},
+                    {"device_index": True}, {"online": False}, {"gateway_id": 123}):
+        with pytest.raises(ValueError):
+            preview.read_observation(frames({**obs, **invalid}))
+    scorer = object.__new__(preview.Scorer)
+
+    def choose(state, question, actions):
+        assert state["user_request"] == text and state["channel"] == channel
+        assert state["current_contact"] == "断开" and len(actions) == len(question["options"])
+        return "close_contact", 4
+
+    scorer.choose = choose
+    result = scorer.observed_channel(text, obs)
+    assert result["channel"] == channel and result["model_action"] == "close_contact"
+    assert result["executed"] is False
+
+
 def test_device_query_selects_between_sensor_properties_and_preserves_raw_request():
     target = {"device_kind": "motion_lux_sensor"}
     original = "查看办公室移动照度传感器1的照度"

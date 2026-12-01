@@ -26,6 +26,9 @@ SENSOR_QUERY = re.compile(
 CHANNEL_QUERY = re.compile(
     r"(?:请)?(?:查看|查询)办公室(?:的)?((双路继电器|开关面板)[1-9][0-9]?)(?:的)?第([1-6])路(?:的)?开关状态[。？?]?"
 )
+CHANNEL_COMMAND = re.compile(
+    r"(?:请)?(闭合|断开)办公室(?:的)?((双路继电器|开关面板)([1-9][0-9]?))(?:的)?第([1-6])路(?:的)?(?:触点|接点)?[。！!]?"
+)
 
 
 def device_query(text):
@@ -64,7 +67,9 @@ def device_readback(rows, query, when):
     return f"{label} · {reading}。网关读取时间为北京时间 {when}。"
 
 
-def read_status(policy, *, all_devices=False, curtain_observation=False, lamp_observation=False, query=None):
+def read_status(
+    policy, *, all_devices=False, curtain_observation=False, lamp_observation=False, query=None, channel=None
+):
     binding = policy.get("status")
     if not binding:
         return "现场只读查询尚未接通，当前灯态未知。"
@@ -106,6 +111,19 @@ def read_status(policy, *, all_devices=False, curtain_observation=False, lamp_ob
             rows = receipt["devices"]
             if not isinstance(rows, list) or not 1 <= len(rows) <= 64:
                 raise ValueError("invalid inventory")
+            if channel is not None:
+                if not -5 <= (datetime.now(timezone.utc) - sampled).total_seconds() <= 30:
+                    return "通道读数已过期，请重新查询。"
+                label, number = channel
+                matches = [row for row in rows if row["label"] == label]
+                if len(matches) != 1 or matches[0]["online"] is not True:
+                    return "未取得该登记设备的唯一在线读数。"
+                state = matches[0]["state"]
+                powers = state.get("channel_power") if isinstance(state, dict) else None
+                value = powers.get(number) if isinstance(powers, dict) else None
+                if type(value) is not bool:
+                    return f"{label} 没有返回第 {number} 路的有效触点读数。"
+                return value
             if query is not None:
                 if not all(isinstance(row, dict) and isinstance(row.get("state"), dict) for row in rows):
                     raise ValueError("invalid device observation")
@@ -176,12 +194,20 @@ def last_restore_ref(messages):
         if not ref and isinstance(previous.content, str):
             # Transcript reloads may retain only the rendered assistant text.
             label, sep, payload = previous.content.partition("\n\n")
-            if sep and label in {"办公室演示灯 · 网关已读回开启", "模拟设备 · 网关已读回开启"}:
+            match = re.fullmatch(
+                r"(?:本次网关读数为关。DGX 动作 turn_on，推理 [0-9]+ 毫秒。)?"
+                r"(办公室演示灯|模拟设备) · 网关已读回开启", label
+            )
+            if sep and match:
                 try:
                     saved = json.loads(payload)
                 except ValueError:
                     continue
-                if isinstance(saved, dict) and saved.get("status") == "applied":
+                if (
+                    isinstance(saved, dict) and saved.get("status") == "applied"
+                    and saved.get("environment") == ("office" if match[1] == "办公室演示灯" else "fixture")
+                    and saved.get("executed") is True and saved.get("power_after") is True
+                ):
                     ref = saved.get("restore_ref")
         if isinstance(ref, str) and 0 < len(ref) <= 200:
             return ref
@@ -225,6 +251,42 @@ def registered_model(request, policy):
         and origin.scheme == "http" and origin.path.rstrip("/") == "/v1"
         and not (origin.username or origin.password or origin.query or origin.fragment)
     )
+
+
+def channel_advice(request, policy, text, command):
+    verb, label, device, index, number = command.groups()
+    if device == "双路继电器" and int(number) > 2:
+        return "双路继电器只支持第 1 或第 2 路。"
+    closed = read_status(policy, all_devices=True, channel=(label, number))
+    if type(closed) is not bool:
+        return closed
+    if not registered_model(request, policy):
+        return "当前会话未连接登记的 DGX 住宅模型。"
+    observed = {
+        "device_kind": "relay_channel" if device == "双路继电器" else "panel_channel",
+        "device_index": int(index), "channel": int(number), "online": True, "contact_closed": closed,
+    }
+    frame = "residential.channel.observation.v1\n" + json.dumps(observed)
+    try:
+        response = request.model.invoke([SystemMessage(content=frame), HumanMessage(content=text)])
+        result = json.loads(response.text)
+        if (
+            not isinstance(result, dict) or result.get("mode") != "advice"
+            or result.get("model") != "home-decision-9b" or result.get("executed") is not False
+            or any(type(result.get(k)) is not type(v) or result[k] != v for k, v in observed.items())
+            or type(result.get("inference_ms")) is not int or result["inference_ms"] < 0
+        ):
+            raise ValueError("Channel receipt mismatch")
+    except (APIError, OSError, ValueError, AttributeError, TypeError):
+        return "未取得与本次通道读数匹配的 DGX 评分。"
+    requested = verb == "闭合"
+    expected = "keep" if closed == requested else ("close_contact" if requested else "open_contact")
+    before = "闭合" if closed else "断开"
+    prefix = f"{label}第 {number} 路当前{before}。"
+    if result.get("model_action") != expected:
+        return prefix + "DGX 建议与原话或当前状态不一致，未发令。"
+    decision = "保持" if expected == "keep" else verb
+    return prefix + f"DGX 建议{decision}，推理 {result['inference_ms']} 毫秒。通道操作仅供预览，未向网关发令。"
 
 
 def query_with_model(request, policy, text, query):
@@ -333,6 +395,9 @@ def route(request):
         return ModelResponse(result=[AIMessage(content=read_status(policy))])
     if isinstance(text, str) and text.strip() == "查看办公室设备状态":
         return ModelResponse(result=[AIMessage(content=read_status(policy, all_devices=True))])
+    command = CHANNEL_COMMAND.fullmatch(text.strip()) if isinstance(text, str) and len(text) <= 256 else None
+    if command:
+        return ModelResponse(result=[AIMessage(content=channel_advice(request, policy, text, command))])
     query = device_query(text) if isinstance(text, str) and len(text) <= 256 else None
     if query is not None:
         return ModelResponse(result=[AIMessage(content=query_with_model(request, policy, text, query))])

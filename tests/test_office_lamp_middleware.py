@@ -47,6 +47,21 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
             reserved.bind(("127.0.0.1", 0))
             self.assertIn("本条指令未发送到办公室", self.turn(reserved.getsockname()[1]))
 
+    def test_reloaded_scored_and_legacy_readbacks_keep_the_open_turn_for_restore(self):
+        from langchain_core.messages import AIMessage, HumanMessage
+
+        find_ref = self.route.__globals__["last_restore_ref"]
+        receipt = dict(status="applied", executed=True, power_after=True, restore_ref="opened", environment="office")
+        label = "办公室演示灯 · 网关已读回开启"
+        prefix = "本次网关读数为关。DGX 动作 turn_on，推理 233 毫秒。"
+        for header in (label, prefix + label):
+            text = header + "\n\n" + json.dumps(receipt)
+            self.assertEqual(find_ref([AIMessage(content=text)]), "opened")
+            self.assertIsNone(find_ref([HumanMessage(content=text)]))
+        for change in (dict(status="restored"), dict(executed=False), dict(power_after=False), dict(environment="fixture")):
+            text = prefix + label + "\n\n" + json.dumps({**receipt, **change})
+            self.assertIsNone(find_ref([AIMessage(content=text)]))
+
     def test_https_provider_must_match_the_enrollment_receipt_and_both_sdk_clients(self):
         from langchain_openai import ChatOpenAI
 
@@ -215,6 +230,43 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
             finally:
                 server.shutdown()
                 worker.join()
+
+    def test_channel_command_keeps_target_and_checks_model_against_readback(self):
+        from unittest.mock import Mock
+
+        from langchain_core.messages import AIMessage, HumanMessage
+
+        text = "闭合办公室开关面板3第2路触点"
+        self.binding.write_text(json.dumps({"actor": "test-user", "thread": "test-thread"}), encoding="utf-8")
+        model = SimpleNamespace(model_name="home-decision-9b", openai_api_base="http://127.0.0.1:18769/v1",
+                                invoke=Mock())
+        req = SimpleNamespace(model=model, state={"messages": [HumanMessage(content=text, id="channel-test")]})
+        observed = dict(device_kind="panel_channel", device_index=3, channel=2, online=True, contact_closed=False)
+        valid = dict(**observed, mode="advice", model="home-decision-9b", executed=False,
+                     inference_ms=234, model_action="close_contact")
+        functions = self.route.__globals__
+        with patch.dict(functions, {"read_status": Mock(return_value=False)}):
+            model.invoke.return_value = AIMessage(content=json.dumps(valid))
+            result = self.route(req).result[0].content
+            self.assertIn("DGX 建议闭合", result)
+            self.assertIn("未向网关发令", result)
+            frame, original = model.invoke.call_args.args[0]
+            self.assertEqual(original.content, text)
+            self.assertEqual(json.loads(frame.content.split("\n", 1)[1]), observed)
+            functions["read_status"].assert_called_once_with(
+                {"actor": "test-user", "thread": "test-thread"}, all_devices=True, channel=("开关面板3", "2")
+            )
+            for mismatch in ({"channel": 1}, {"device_index": False}, {"contact_closed": True}):
+                model.invoke.return_value = AIMessage(content=json.dumps({**valid, **mismatch}))
+                self.assertIn("未取得", self.route(req).result[0].content)
+            model.invoke.return_value = AIMessage(content=json.dumps({**valid, "model_action": "open_contact"}))
+            self.assertIn("不一致", self.route(req).result[0].content)
+        with patch.dict(functions, {"read_status": Mock(return_value="没有返回本通道") }):
+            model.invoke.reset_mock()
+            self.assertEqual(self.route(req).result[0].content, "没有返回本通道")
+            model.invoke.assert_not_called()
+        for invalid in ("不要" + text, text + "以及其他路", "闭合办公室开关面板3全部触点"):
+            self.assertIsNone(functions["CHANNEL_COMMAND"].fullmatch(invalid))
 
     def test_scored_query_reads_only_matching_device_and_requested_property(self):
         from langchain_core.messages import AIMessage

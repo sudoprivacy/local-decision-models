@@ -1,5 +1,5 @@
 id: office-lamp
-version: 0.5.2
+version: 0.5.3
 name: Office devices
 description: Query enrolled office devices and operate approved targets from a bound conversation.
 kind: hook
