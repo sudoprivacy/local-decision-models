@@ -1,5 +1,15 @@
 # 办公室 Yeelight 接入与两端 Codex 交接
 
+## 从办公室验证 Tailscale 上的 DGX 推理
+
+DGX 推理节点完成入网并以 Tailscale Serve 提供私有 HTTPS 后，从 DGX 自身的 `tailscale status --json` 取得 `Self.ID`。在办公室使用 0.3.6 安装包的 Python 运行仓库中的 [模型连通性检查](../scripts/probe_office_model.py)。此检查只使用已配发的模型凭据，两个输入均为合成灯态。
+
+```powershell
+& "$env:LOCALAPPDATA\MossWork Office Gateway\runtime\python.exe" -B .\scripts\probe_office_model.py --node-id <DGX节点的稳定ID>
+```
+
+两次请求的原话均为「打开办公室演示灯」。给定关灯时预期 `turn_on`，给定开灯时预期 `keep`，两次均应返回 `executed=false`。分别记录 `inference_ms` 和 `office_request_ms`。实灯验收另需网关写入和读回回执。
+
 ## 在办公室 Windows 安装现场服务
 
 **在与易来网关同一局域网的 Windows x64 电脑上安装。** 下载 [MossWork Office Gateway 0.3.6 离线安装包](../packaging/office-windows/releases/MossWork-Office-Gateway-0.3.6-x64.msi) 和 [SHA-256 校验文件](../packaging/office-windows/releases/MossWork-Office-Gateway-0.3.6-x64.msi.sha256)。包内已有 Python 和依赖。双击 MSI 即可安装，开始菜单中选择 **MossWork Office Gateway → Enroll site profile** 导入本场地的私有配置。管理员也可将安装和导入合为一条命令。
