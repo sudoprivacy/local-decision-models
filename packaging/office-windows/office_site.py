@@ -78,6 +78,25 @@ def validated_configs(profile):
         raise ValueError("Invalid status credential")
     if doc.get("interface"):
         status["interface"] = doc["interface"]
+    if "read_nodes" in doc:
+        nodes = doc["read_nodes"]
+        if not isinstance(nodes, list) or not 1 <= len(nodes) <= 64:
+            raise ValueError("Expected between one and 64 enrolled read targets")
+        for node in nodes:
+            if (
+                not isinstance(node, dict)
+                or set(node) != {"label", "node_id", "room_id", "product_type"}
+                or not isinstance(node["label"], str)
+                or not 1 <= len(node["label"].strip()) <= 50
+                or not all(type(node[k]) is int for k in ("node_id", "room_id", "product_type"))
+                or not 0 < node["node_id"] < 2**64
+                or node["room_id"] < 0
+                or node["product_type"] <= 0
+            ):
+                raise ValueError("Invalid individual read target")
+        if any(len({n[k] for n in nodes}) != len(nodes) for k in ("label", "node_id")):
+            raise ValueError("Read target labels and IDs must be unique")
+        status["read_nodes"] = nodes
     configs = {"status": status}
     control = doc.get("control")
     if control is None:

@@ -28,6 +28,7 @@ KINDS = {
     134: "motion_and_light_level_sensor",
     135: "brightness_sensor",
     136: "temperature_humidity_sensor",
+    138: "mairui_motion_and_illuminance_sensor",  # Pro LAN v2.4, section 2.12.
 }
 COLLECTION_TYPES = {"nodes": 2, "rooms": 1, "groups": 4, "scenes": 6}
 # Bounds are reported as a band, never converted to an exact lux reading.
@@ -71,10 +72,28 @@ def _properties(product_type: int | None, params: dict) -> tuple[dict, list[str]
     elif product_type == 6:
         field("cp", "position_percent", lambda x: _integer(x, 0, 100))
         field("tp", "target_position_percent", lambda x: _integer(x, 0, 100))
+        if "rs" in params:
+            field("rs", "travel_calibrated", lambda x: None if _integer(x, 0, 1) is None else bool(x))
         # The installation's opening direction is not defined by this snapshot.
         state["fully_open_at_percent"] = None
-    elif product_type in {129, 134}:
-        field("mv", "motion_detected", lambda x: None if _integer(x, 0, 1) is None else bool(x))
+    elif product_type in {7, 13}:
+        channels = range(1, 3) if product_type == 7 else range(1, 7)
+        suffix = "p" if product_type == 7 else "sp"
+        # A panel can expose fewer channels than the protocol maximum.
+        state["channel_power"] = {}
+        for channel in channels:
+            wire = f"{channel}-{suffix}"
+            if wire in params:
+                state["channel_power"][str(channel)] = _bool(params[wire])
+                mapped.add(wire)
+    elif product_type in {129, 134, 138}:
+
+        def motion(value):
+            if product_type == 138 and type(value) is bool:
+                return value
+            return None if _integer(value, 0, 1) is None else bool(value)
+
+        field("mv", "motion_detected", motion)
         state["occupancy"] = None
         if product_type == 134:
             field("level", "light_level", lambda x: _integer(x, 1, 8))
@@ -88,6 +107,12 @@ def _properties(product_type: int | None, params: dict) -> tuple[dict, list[str]
                 }
                 if level
                 else None
+            )
+        elif product_type == 138:
+            field(
+                "luminance",
+                "illuminance_lux",
+                lambda x: x if type(x) in (float, int) and 0 <= x <= 65536 else None,
             )
     elif product_type == 130:
         field("dc", "contact_closed", lambda x: None if _integer(x, 0, 1) is None else bool(x))

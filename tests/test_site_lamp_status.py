@@ -54,6 +54,16 @@ def test_authorized_queries_read_the_bound_gateway_each_time(monkeypatch):
 
         try:
             assert query(request, path="/lamp-turn")[0] == 404
+            assert query(request, path="/site-observations")[0] == 403
+            server.config["read_nodes"] = [
+                {"label": "演示", "room_id": 201, "node_id": 101, "product_type": mock.nodes[0]["pt"]}
+            ]
+            code, readings = query(request, path="/site-observations")
+            assert code == 200 and readings["request_id"] == request["request_id"]
+            assert [row["label"] for row in readings["devices"]] == ["演示"]
+            assert "node_id" not in readings["devices"][0]
+            server.config["read_nodes"][0]["room_id"] = 999
+            assert query(request, path="/site-observations")[0] == 503
             assert query(request, auth="Bearer wrong")[0] == 403
             assert query({**request, "thread": "unbound"})[0] == 403
             assert query({**request, "node_id": 101})[0] == 400

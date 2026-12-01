@@ -18,7 +18,7 @@ LOCAL_HOSTS = {"127.0.0.1", "localhost", "host.docker.internal"}
 STATUS_REQUESTS = {"查看办公室演示灯状态", "查看办公室演示灯的状态"}
 
 
-def read_status(policy):
+def read_status(policy, *, all_devices=False):
     binding = policy.get("status")
     if not binding:
         return "现场只读查询尚未接通，当前灯态未知。"
@@ -34,27 +34,45 @@ def read_status(policy):
         connected = True
         conn.request(
             "POST",
-            "/lamp-status",
+            "/site-observations" if all_devices else "/lamp-status",
             json.dumps(body).encode(),
             {"Authorization": "Bearer " + binding["service_key"], "Content-Type": "application/json"},
         )
         response = conn.getresponse()
-        raw = response.read(4097)
+        limit = 65536 if all_devices else 4096
+        raw = response.read(limit + 1)
         if response.status == 403:
             return "现场查询服务未接受本次会话的查询授权，当前灯态未知。"
         if response.status == 503:
             return "现场服务未取得绑定灯具的有效读数，当前灯态未知。"
         if response.status != 200:
             return f"现场查询服务返回 HTTP {response.status}，当前灯态未知。"
-        if len(raw) > 4096:
+        if len(raw) > limit:
             raise ValueError("oversized observation")
         receipt = json.loads(raw)
-        if receipt["request_id"] != nonce or type(receipt["online"]) is not bool:
+        if receipt["request_id"] != nonce:
             raise ValueError("unmatched observation")
         sampled = datetime.fromisoformat(receipt["observed_at"])
         if sampled.tzinfo is None:
             raise ValueError("ambiguous observation time")
         when = sampled.astimezone(timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M:%S")
+        if all_devices:
+            rows = receipt["devices"]
+            if not isinstance(rows, list) or not 1 <= len(rows) <= 64:
+                raise ValueError("invalid inventory")
+            lines = []
+            for row in rows:
+                if not isinstance(row["label"], str) or not isinstance(row["state"], dict):
+                    raise ValueError("invalid device observation")
+                name = row["label"]
+                if row["online"] is True:
+                    state = json.dumps(row["state"], ensure_ascii=False, allow_nan=False)
+                else:
+                    state = "离线" if row["online"] is False else "在线状态未知"
+                lines.append(f"{name}　{state}")
+            return f"网关于北京时间 {when} 读取了 {len(rows)} 台设备。\n\n" + "\n\n".join(lines)
+        if type(receipt["online"]) is not bool:
+            raise ValueError("invalid lamp observation")
         if not receipt["online"]:
             state = "离线，当前开关状态未知"
         elif type(receipt["power"]) is bool:
@@ -124,6 +142,8 @@ def route(request):
         text = text[0].get("text")
     if isinstance(text, str) and text.strip() in STATUS_REQUESTS:
         return ModelResponse(result=[AIMessage(content=read_status(policy))])
+    if isinstance(text, str) and text.strip() == "查看办公室设备状态":
+        return ModelResponse(result=[AIMessage(content=read_status(policy, all_devices=True))])
     if not isinstance(text, str) or text.strip() not in {
         "打开办公室演示灯",
         "打开办公室的演示灯",

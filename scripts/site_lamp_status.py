@@ -12,17 +12,22 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from ldm.contracts import DomainError
+from ldm.home_profile import build_home_profile
 from ldm.yeelight import YeelightReader
 from ldm.yeelight_discovery import discover_gateways
 
 
-def registered_reader(config):
+def registered_gateway_reader(config):
     gateways = discover_gateways(interface=config.get("interface")).gateways
     registered = [gateway for gateway in gateways if gateway.identity == config["gateway_identity"]]
     if len(registered) != 1 or sum(g.host == registered[0].host for g in gateways) != 1:
         raise ValueError("registered gateway unavailable or ambiguous")
+    return YeelightReader(registered[0].host)
+
+
+def registered_reader(config):
     node_id = config["node_id"]
-    reader = YeelightReader(registered[0].host)
+    reader = registered_gateway_reader(config)
     topology = reader.query("gateway_get.topology")
     entries = [row for row in topology if row.get("nt") == 2 and row.get("id") == node_id]
     if len(entries) != 1 or entries[0].get("roomid") != config["room_id"]:
@@ -49,13 +54,41 @@ def observe(config):
     }
 
 
+def observe_devices(config):
+    allowed = config["read_nodes"]
+    reader = registered_gateway_reader(config)
+    topology = reader.query("gateway_get.topology")
+    nodes = reader.query("gateway_get.node")
+    when = datetime.now(UTC).isoformat(timespec="milliseconds")
+    # All references are discarded before returning the observation.
+    normalized = build_home_profile({"nodes": nodes}, "0" * 32, when)["collections"]["nodes"]
+    by_id = {node["id"]: row for node, row in zip(nodes, normalized, strict=True)}
+    devices = []
+    for binding in allowed:
+        identifier = binding["node_id"]
+        entries = [r for r in topology if r.get("nt") == 2 and r.get("id") == identifier]
+        if len(entries) != 1 or entries[0].get("roomid") != binding["room_id"] or identifier not in by_id:
+            raise ValueError("Registered device has moved or is missing")
+        row = by_id[identifier]
+        if row["product_type"] != binding["product_type"]:
+            raise ValueError("Registered device changed type")
+        devices.append(
+            {
+                "label": binding["label"],
+                "online": row["online"],
+                "state": row["state"] if row["online"] is True else {},
+            }
+        )
+    return {"devices": devices, "observed_at": when}
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
     def do_POST(self):
         self.connection.settimeout(5)
-        if self.path != "/lamp-status":
+        if self.path not in ("/lamp-status", "/site-observations"):
             return self.send_error(404)
         if not hmac.compare_digest(self.headers.get("Authorization", "").encode(), self.server.auth):
             return self.send_error(403)
@@ -71,13 +104,16 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_error(403)
             if time.time() >= config["expires_at"]:
                 return self.send_error(403)
+            if self.path == "/site-observations" and not config.get("read_nodes"):
+                return self.send_error(403)
             nonce = request["request_id"]
             if not isinstance(nonce, str) or not re.fullmatch("[0-9a-f]{32}", nonce):
                 return self.send_error(400)
         except (ValueError, OSError):
             return self.send_error(400)
         try:
-            body = json.dumps({"request_id": nonce, **observe(config)}, allow_nan=False).encode()
+            observation = observe(config) if self.path == "/lamp-status" else observe_devices(config)
+            body = json.dumps({"request_id": nonce, **observation}, allow_nan=False).encode()
         except (OSError, ValueError, DomainError):
             return self.send_error(503)
         self.send_response(200)
