@@ -20,16 +20,18 @@ def arguments(profile):
     if not isinstance(alias, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}", alias):
         raise ValueError("Supply an enrolled SSH host alias")
     mode = profile["mode"]
-    if mode not in ("status", "control"):
-        raise ValueError("Select status or control")
+    if mode not in ("status", "control", "web_scored_control"):
+        raise ValueError("Select status, control or web_scored_control")
     allowed = {"site_ssh", "mode", "local_status_port", "forward_web_ui"}
+    ports = [profile.get("local_status_port", 18774)]
+    if mode in ("control", "web_scored_control"):
+        allowed.add("local_control_port")
+        ports.append(profile.get("local_control_port", 18773))
     if mode == "control":
-        allowed.update(("local_control_port", "local_model_port"))
+        allowed.add("local_model_port")
+        ports.append(profile.get("local_model_port", 18769))
     if set(profile) - allowed:
         raise ValueError("Unexpected link profile fields")
-    ports = [profile.get("local_status_port", 18774)]
-    if mode == "control":
-        ports.extend((profile.get("local_control_port", 18773), profile.get("local_model_port", 18769)))
     forward_web_ui = profile.get("forward_web_ui", False)
     if type(forward_web_ui) is not bool:
         raise ValueError("forward_web_ui must be a boolean")
@@ -56,10 +58,10 @@ def arguments(profile):
         "-L",
         f"127.0.0.1:{ports[0]}:127.0.0.1:18774",
     ]
+    if mode in ("control", "web_scored_control"):
+        args.extend(("-L", f"127.0.0.1:{ports[1]}:127.0.0.1:18770"))
     if mode == "control":
-        args.extend(
-            ("-L", f"127.0.0.1:{ports[1]}:127.0.0.1:18770", "-R", f"127.0.0.1:18769:127.0.0.1:{ports[2]}")
-        )
+        args.extend(("-R", f"127.0.0.1:18769:127.0.0.1:{ports[2]}"))
     if forward_web_ui:
         args.extend(("-R", "127.0.0.1:18768:127.0.0.1:18768"))
     return [*args, alias]
