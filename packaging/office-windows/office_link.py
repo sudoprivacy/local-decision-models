@@ -22,7 +22,7 @@ def arguments(profile):
     mode = profile["mode"]
     if mode not in ("status", "control"):
         raise ValueError("Select status or control")
-    allowed = {"site_ssh", "mode", "local_status_port"}
+    allowed = {"site_ssh", "mode", "local_status_port", "forward_web_ui"}
     if mode == "control":
         allowed.update(("local_control_port", "local_model_port"))
     if set(profile) - allowed:
@@ -30,6 +30,11 @@ def arguments(profile):
     ports = [profile.get("local_status_port", 18774)]
     if mode == "control":
         ports.extend((profile.get("local_control_port", 18773), profile.get("local_model_port", 18769)))
+    forward_web_ui = profile.get("forward_web_ui", False)
+    if type(forward_web_ui) is not bool:
+        raise ValueError("forward_web_ui must be a boolean")
+    if forward_web_ui and 18768 in ports:
+        raise ValueError("The MossWork web port 18768 conflicts with a configured port")
     if any(type(p) is not int or not 1024 <= p <= 65535 for p in ports) or len(set(ports)) != len(ports):
         raise ValueError("Select distinct unprivileged loopback ports")
     args = [
@@ -55,6 +60,8 @@ def arguments(profile):
         args.extend(
             ("-L", f"127.0.0.1:{ports[1]}:127.0.0.1:18770", "-R", f"127.0.0.1:18769:127.0.0.1:{ports[2]}")
         )
+    if forward_web_ui:
+        args.extend(("-R", "127.0.0.1:18768:127.0.0.1:18768"))
     return [*args, alias]
 
 

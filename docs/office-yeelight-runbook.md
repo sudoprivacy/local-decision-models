@@ -2,10 +2,10 @@
 
 ## 在办公室 Windows 安装现场服务
 
-**在与易来网关同一局域网的 Windows x64 电脑上安装。** 下载 [MossWork Office Gateway 0.3.2 离线安装包](../packaging/office-windows/releases/MossWork-Office-Gateway-0.3.2-x64.msi) 和 [SHA-256 校验文件](../packaging/office-windows/releases/MossWork-Office-Gateway-0.3.2-x64.msi.sha256)。包内已有 Python 和依赖。双击 MSI 即可安装，开始菜单中选择 **MossWork Office Gateway → Enroll site profile** 导入本场地的私有配置。管理员也可将安装和导入合为一条命令。
+**在与易来网关同一局域网的 Windows x64 电脑上安装。** 下载 [MossWork Office Gateway 0.3.3 离线安装包](../packaging/office-windows/releases/MossWork-Office-Gateway-0.3.3-x64.msi) 和 [SHA-256 校验文件](../packaging/office-windows/releases/MossWork-Office-Gateway-0.3.3-x64.msi.sha256)。包内已有 Python 和依赖。双击 MSI 即可安装，开始菜单中选择 **MossWork Office Gateway → Enroll site profile** 导入本场地的私有配置。管理员也可将安装和导入合为一条命令。
 
 ```powershell
-msiexec /i "MossWork-Office-Gateway-0.3.2-x64.msi" PROFILEPATH="C:\OfficeDemo\site.private.json" /qn /norestart
+msiexec /i "MossWork-Office-Gateway-0.3.3-x64.msi" PROFILEPATH="C:\OfficeDemo\site.private.json" /qn /norestart
 ```
 
 场地配置将已登记的网关、灯、MossWork 账号和会话绑定在一起。[配置示例](../packaging/office-windows/site-profile.example.json) 只说明字段。只读场地只填查询所需字段，省略 `control`。启用写入时引用办公室已核准的单灯策略、执行模块和凭据，并接通下文的私有转发。在开始菜单用 **Office gateway status** 查看实际监听的服务，重启电脑后用 **Start office gateway** 恢复服务。安装时没有场地配置会进入等待登记状态。
@@ -34,14 +34,14 @@ msiexec.exe /i "{271260DC-2376-5A36-8D5F-71933A23BA24}" REINSTALL=ALL REINSTALLM
 
 ### 在网页主机登记连接
 
-同一个 0.3.1 MSI 支持网页主机。预先登记办公室的 SSH 主机密钥和专用账号，将以下 JSON 存入网页主机本地的 `link.private.json`。默认查询端口为 18774，可用 `local_status_port` 指定另一个网页主机回环端口，并在 MossWork 插件的 `status.port` 填同一值。安装器只在显式登记连接的机器上创建任务。
+同一个 0.3.3 MSI 支持网页主机。预先登记办公室的 SSH 主机密钥和专用账号，将以下 JSON 存入网页主机本地的 `link.private.json`。默认查询端口为 18774，可用 `local_status_port` 指定另一个网页主机回环端口，并在 MossWork 插件的 `status.port` 填同一值。安装器只在显式登记连接的机器上创建任务。
 
 ```json
 {"site_ssh":"office-yeelight","mode":"status"}
 ```
 
 ```powershell
-msiexec /i "MossWork-Office-Gateway-0.3.1-x64.msi" LINKPROFILE="C:\OfficeDemo\link.private.json" /qn /norestart
+msiexec /i "MossWork-Office-Gateway-0.3.3-x64.msi" LINKPROFILE="C:\OfficeDemo\link.private.json" /qn /norestart
 ```
 
 已安装时可直接从开始菜单的 **Enroll site profile** 选择这个文件。连接以当前 Windows 用户身份运行，下次登录时启动。任务计划程序每分钟检查一次，同一连接只启动一个实例。现场的已登记服务在现场 Windows 用户登录时重新加载有效配置。无人登录的冷启动仍需单独部署系统服务。
@@ -72,7 +72,15 @@ MossWork 网页服务运行在 AMD64 主机；单灯程序运行在网关所在 
 
 办公室电脑可以只运行浏览器和现场单灯程序。MossWork 继续运行在已有 AMD64 网页主机。为普通演示账号分配住宅 9B，创建一个专用会话，把现场授权绑定到该账号与会话。通过两端受保护的渠道交付登录信息。
 
-若浏览器与网页服务分开部署，可在上文的两条 SSH 连接上各加一项转发。下例假设网页主机的 MossWork 已绑定回环端口 `18768`，中转机上的 `28768` 和办公室的 `18768` 空闲。
+网页主机通过已登记 SSH 直接连接办公室时，0.3.3 起可在网页主机的连接配置中显式启用网页转发。下面的配置适用于已批准查询、模型、单灯控制和网页四条通道的场地。
+
+```json
+{"site_ssh":"office-yeelight","mode":"control","forward_web_ui":true}
+```
+
+该选项要求网页主机的 MossWork 已在回环端口 18768 就绪，办公室已允许此身份监听回环端口 18768。办公室同事在该机打开 `http://127.0.0.1:18768/`。保留现有配置或将选项设为 `false` 均保持原行为。任务启动后仍要从办公室浏览器验证登录页及绑定会话。SSH 规则的审核与发布属于现场管理员的维护流程。
+
+有既有中转机的部署可以使用以下两段连接。下例假设网页主机的 MossWork 已绑定回环端口 `18768`，中转机上的 `28768` 和办公室的 `18768` 空闲。
 
 | 已核验的 SSH 连接 | 新增转发参数 |
 |---|---|
