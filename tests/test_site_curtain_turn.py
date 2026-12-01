@@ -78,6 +78,34 @@ class Curtain:
         return {"id": 2, "result": "ok"}
 
 
+def test_room_read_staging_cannot_carry_a_control_enrollment(tmp_path, monkeypatch):
+    import office_inventory
+    import provision_office_lamp_credentials as credentials
+
+    folder = tmp_path / "read-profile"
+    folder.mkdir()
+    path = folder / "site.json"
+    (tmp_path / "enrolled.json").write_text(json.dumps({"profile": str(path)}))
+    monkeypatch.setattr(credentials, "require_private_paths", lambda paths: None)
+    cfg = dict(
+        actor="demo",
+        thread="bound",
+        expires_at=time.time() + 120,
+        gateway_identity="test",
+        room_id=10,
+        node_id=11,
+        product_type=3,
+    )
+    profile = {k: cfg[k] for k in ("actor", "thread", "expires_at")}
+    profile["target"] = {k: cfg[k] for k in ("gateway_identity", "room_id", "node_id", "product_type")}
+    for key in ("curtain_control", "control"):
+        path.write_text(json.dumps({**profile, key: {}}))
+        with pytest.raises(ValueError, match="read-only"):
+            office_inventory.stage(tmp_path, cfg, [])
+    path.write_text(json.dumps(profile))
+    assert office_inventory.stage(tmp_path, cfg, []).startswith("room-read-")
+
+
 @pytest.fixture
 def demo(field, monkeypatch):
     cfg, path = field
