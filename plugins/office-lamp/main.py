@@ -196,7 +196,7 @@ def last_restore_ref(messages):
             label, sep, payload = previous.content.partition("\n\n")
             match = re.fullmatch(
                 r"(?:本次网关读数为关。DGX 动作 turn_on，推理 [0-9]+ 毫秒。)?"
-                r"(办公室演示灯|模拟设备) · 网关已读回开启", label
+                r"(办公室演示灯|模拟设备) · 网关已读回开启(?:，开灯指令已有网关确认|，开灯指令未获网关确认)?", label
             )
             if sep and match:
                 try:
@@ -206,7 +206,11 @@ def last_restore_ref(messages):
                 if (
                     isinstance(saved, dict) and saved.get("status") == "applied"
                     and saved.get("environment") == ("office" if match[1] == "办公室演示灯" else "fixture")
-                    and saved.get("executed") is True and saved.get("power_after") is True
+                    and saved.get("power_after") is True
+                    and (saved.get("executed") is True or (
+                        "executed" in saved and saved["executed"] is None
+                        and saved.get("gateway_ack") is not True and label.endswith("开灯指令未获网关确认")
+                    ))
                 ):
                     ref = saved.get("restore_ref")
         if isinstance(ref, str) and 0 < len(ref) <= 200:
@@ -490,11 +494,6 @@ def route(request):
             if receipt.get("status") == "pending_reconciliation" and "environment" not in receipt:
                 return ModelResponse(result=[AIMessage(content=reply)])
             label = {"fixture": "模拟设备", "office": "办公室演示灯"}[receipt["environment"]]
-            if receipt.get("status") in {"applied", "restored"} and (
-                receipt.get("executed") is not True
-                or receipt.get("power_after") is not (receipt["status"] == "applied")
-            ):
-                raise ValueError("incomplete power readback")
             summary = {
                 "applied": "网关已读回开启",
                 "restored": "网关已读回原来的关闭状态",
@@ -507,6 +506,22 @@ def route(request):
                 "restore_required": "上一轮开灯仍待恢复，请输入「恢复办公室演示灯」",
                 "restore_unmatched": "此次恢复未匹配当前开灯记录，请核对现场账本",
             }
+            status = receipt["status"]
+            if status in {"applied", "restored"}:
+                opening = body["text"] != "恢复办公室演示灯"
+                ack = receipt.get("gateway_ack")
+                executed = receipt["executed"]
+                if (
+                    (status == "applied") != opening or receipt.get("power_after") is not opening
+                    or (ack is not None and type(ack) is not bool)
+                    or (executed is not True and executed is not None)
+                    or (ack is True and executed is not True)
+                ):
+                    raise ValueError("invalid write receipt")
+                # Support field services predating separate ACK/readback reporting.
+                receipt["executed"] = True if ack is True else None
+                operation = "开灯" if opening else "恢复"
+                summary[status] += f"，{operation}指令" + ("已有网关确认" if ack is True else "未获网关确认")
             if receipt.get("status") == "applied" and receipt.get("restore_ref") == last.id:
                 metadata["office_lamp_restore_ref"] = last.id
             reply = (

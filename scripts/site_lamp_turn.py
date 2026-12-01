@@ -150,13 +150,23 @@ def reserve_repeatable(db, config, message, opening, restore_for):
         return cycle, refusal
 
 
+def stored_receipt(raw):
+    if not raw:
+        return {"status": "pending_reconciliation"}
+    receipt = json.loads(raw)
+    # Earlier versions marked readback as execution even when the gateway ACK was lost.
+    if receipt.get("status") in ("applied", "restored") and receipt.get("gateway_ack") is not True:
+        receipt["executed"] = None
+    return receipt
+
+
 def restore_turn(config, db, message, call_device):
     grant = config["grant"]
     with db:
         db.execute("BEGIN IMMEDIATE")
         previous = db.execute("SELECT receipt FROM restorations WHERE grant_id=?", (grant,)).fetchone()
         if previous:
-            return json.loads(previous[0]) if previous[0] else {"status": "pending_reconciliation"}
+            return stored_receipt(previous[0])
         if time.time() >= config["expires_at"]:
             raise PermissionError("approval expired")
         applied = db.execute(
@@ -182,7 +192,7 @@ def restore_turn(config, db, message, call_device):
         ):
             result.update(
                 status="restored",
-                executed=True,
+                executed=True if receipt["last_write_acknowledged"] else None,
                 power_after=False,
                 gateway_ack=receipt["last_write_acknowledged"],
             )
@@ -246,7 +256,7 @@ def run_turn(config, request, call_device=device, score=model_advice, still_enro
             if previous:
                 if previous[0] != turn:
                     raise PermissionError("single-use approval already reserved")
-                return json.loads(previous[1]) if previous[1] else {"status": "pending_reconciliation"}
+                return stored_receipt(previous[1])
             if time.time() >= config["expires_at"]:
                 raise PermissionError("approval expired")
             db.execute("INSERT INTO trials VALUES (?,?,NULL)", (grant, turn))
@@ -311,7 +321,7 @@ def run_turn(config, request, call_device=device, score=model_advice, still_enro
                     raise ValueError("unconfirmed readback")
                 result.update(
                     status="applied",
-                    executed=True,
+                    executed=True if applied["last_write_acknowledged"] else None,
                     power_after=True,
                     gateway_ack=applied["last_write_acknowledged"],
                 )

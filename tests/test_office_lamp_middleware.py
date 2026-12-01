@@ -54,10 +54,14 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
         receipt = dict(status="applied", executed=True, power_after=True, restore_ref="opened", environment="office")
         label = "办公室演示灯 · 网关已读回开启"
         prefix = "本次网关读数为关。DGX 动作 turn_on，推理 233 毫秒。"
-        for header in (label, prefix + label):
+        for header in (label, prefix + label, prefix + label + "，开灯指令已有网关确认"):
             text = header + "\n\n" + json.dumps(receipt)
             self.assertEqual(find_ref([AIMessage(content=text)]), "opened")
             self.assertIsNone(find_ref([HumanMessage(content=text)]))
+        text = prefix + label + "，开灯指令未获网关确认\n\n" + json.dumps(
+            {**receipt, "gateway_ack": False, "executed": None}
+        )
+        self.assertEqual(find_ref([AIMessage(content=text)]), "opened")
         for change in (dict(status="restored"), dict(executed=False), dict(power_after=False), dict(environment="fixture")):
             text = prefix + label + "\n\n" + json.dumps({**receipt, **change})
             self.assertIsNone(find_ref([AIMessage(content=text)]))
@@ -163,18 +167,29 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
             worker = threading.Thread(target=server.serve_forever)
             worker.start()
             try:
-                good = dict(environment="fixture", status="applied", executed=True, power_after=True)
+                good = dict(environment="fixture", status="applied", executed=True, power_after=True, gateway_ack=True)
                 for response in (
                     None,
                     {},
                     [],
                     {**good, "environment": "unknown"},
                     {**good, "power_after": False},
+                    {**good, "gateway_ack": 1},
+                    {**good, "executed": None},
+                    {**good, "status": "restored", "power_after": False},
                 ):
                     self.assertIn("执行结果待核对", self.turn(server.server_port))
                 response = good
-                self.assertIn("模拟设备 · 网关已读回开启", self.turn(server.server_port))
-                self.assertEqual(len(requests), 6)
+                self.assertIn("模拟设备 · 网关已读回开启，开灯指令已有网关确认", self.turn(server.server_port))
+                for response in (
+                    {**good, "gateway_ack": False, "executed": None},
+                    {**good, "gateway_ack": False},
+                    {k: v for k, v in good.items() if k != "gateway_ack"},
+                ):
+                    text, payload = self.turn(server.server_port).split("\n\n")
+                    self.assertIn("网关已读回开启，开灯指令未获网关确认", text)
+                    self.assertIsNone(json.loads(payload)["executed"])
+                self.assertEqual(len(requests), 12)
             finally:
                 server.shutdown()
                 worker.join()

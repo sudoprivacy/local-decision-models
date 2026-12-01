@@ -1,4 +1,6 @@
 import importlib.util
+import json
+import sqlite3
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -233,6 +235,46 @@ def test_repeatable_grant_keeps_cycles_and_duplicates_separate(tmp_path):
         with pytest.raises(PermissionError):
             turn("expired", config={**cfg, "expires_at": 0})
         assert gateway.mock_commands_sent == 10 and lamp.read()["p"] is False
+
+
+def test_observed_state_without_ack_can_be_restored_and_replayed_without_resending(tmp_path):
+    fixture_spec = importlib.util.spec_from_file_location(
+        "fixture", Path(site.__file__).with_name("office_lamp_fixture.py")
+    )
+    fixture = importlib.util.module_from_spec(fixture_spec)
+    fixture_spec.loader.exec_module(fixture)
+    cfg = dict(actor="a", thread="t", environment="fixture", grant="g", grant_mode="repeatable",
+               ledger=tmp_path / "turn.sqlite", expires_at=time.time() + 300)
+    opening = dict(actor="a", thread="t", message="open", text="打开办公室演示灯")
+    restore = {**opening, "message": "restore", "text": site.RESTORE_REQUEST, "restore_for": opening["message"]}
+    with MockGateway() as gateway:
+        lamp = fixture.LampFixture(gateway)
+
+        def device(config, *args):
+            receipt = lamp(config, *args)
+            if args[0] in ("apply", "restore"):
+                receipt["last_write_acknowledged"] = False
+            return receipt
+
+        def score(*_):
+            return dict(model_action="turn_on", inference_ms=1)
+
+        for request, table, status, expected_power in (
+            (opening, "trials", "applied", True), (restore, "restorations", "restored", False)
+        ):
+            receipt = site.run_turn(cfg, request, device, score)
+            assert receipt["status"] == status and receipt["gateway_ack"] is False
+            assert receipt["power_after"] is expected_power and lamp.read()["p"] is expected_power
+            assert receipt["executed"] is None
+            if expected_power:
+                assert receipt["restore_ref"] == opening["message"]
+                another = site.run_turn(cfg, {**opening, "message": "open-again"}, device, score)
+                assert another["status"] == "restore_required"
+            # Replay a receipt generated before this reporting fix.
+            with sqlite3.connect(cfg["ledger"]) as db:
+                db.execute(f"UPDATE {table} SET receipt=?", (json.dumps({**receipt, "executed": True}),))
+            assert site.run_turn(cfg, request, device, score) == receipt
+        assert gateway.mock_commands_sent == 2
 
 
 def test_repeatable_grant_holds_after_ambiguous_write(tmp_path):
