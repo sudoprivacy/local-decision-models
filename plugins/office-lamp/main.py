@@ -15,12 +15,55 @@ from langchain.agents.middleware import ModelRequest, ModelResponse
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from moss_harness.middleware.runtime import runtime_config
 from moss_harness.plugins import AgentMiddleware
+from openai import APIError
 
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "host.docker.internal"}
 STATUS_REQUESTS = {"查看办公室演示灯状态", "查看办公室演示灯的状态"}
+SENSOR_QUERY = re.compile(
+    r"(?:请)?(?:查看|查询)办公室(?:的)?(移动照度传感器[1-9][0-9]?)(?:的)?(照度|移动状态)[。？?]?"
+)
+CHANNEL_QUERY = re.compile(
+    r"(?:请)?(?:查看|查询)办公室(?:的)?((双路继电器|开关面板)[1-9][0-9]?)(?:的)?第([1-6])路(?:的)?开关状态[。？?]?"
+)
 
 
-def read_status(policy, *, all_devices=False, curtain_observation=False):
+def device_query(text):
+    sensor = SENSOR_QUERY.fullmatch(text.strip())
+    if sensor:
+        action = "read_illuminance" if sensor[2] == "照度" else "read_motion"
+        return "motion_lux_sensor", sensor[1], None, action
+    channel = CHANNEL_QUERY.fullmatch(text.strip())
+    if channel:
+        kind = "relay_channel" if channel[2] == "双路继电器" else "panel_channel"
+        return kind, channel[1], channel[3], "read_channel_power"
+
+
+def device_readback(rows, query, when):
+    _, label, channel, action = query
+    matches = [row for row in rows if row.get("label") == label]
+    if len(matches) != 1 or matches[0].get("online") is not True:
+        return "未取得该登记设备的唯一在线读数。"
+    state = matches[0]["state"]
+    if action == "read_illuminance":
+        value = state.get("illuminance_lux")
+        if type(value) not in (int, float) or not 0 <= value <= 65536:
+            return "该设备尚无有效的照度读数。"
+        reading = f"照度 {value:g} lx"
+    elif action == "read_motion":
+        value = state.get("motion_detected")
+        if type(value) is not bool:
+            return "该设备尚无有效的移动检测读数。"
+        reading = "检测到移动" if value else "未检测到移动"
+    else:
+        channels = state.get("channel_power")
+        value = channels.get(channel) if isinstance(channels, dict) else None
+        if type(value) is not bool:
+            return f"{label} 没有返回第 {channel} 路的有效开关状态。"
+        reading = f"第 {channel} 路的开关读数为" + ("开" if value else "关")
+    return f"{label} · {reading}。网关读取时间为北京时间 {when}。"
+
+
+def read_status(policy, *, all_devices=False, curtain_observation=False, query=None):
     binding = policy.get("status")
     if not binding:
         return "现场只读查询尚未接通，当前灯态未知。"
@@ -62,6 +105,10 @@ def read_status(policy, *, all_devices=False, curtain_observation=False):
             rows = receipt["devices"]
             if not isinstance(rows, list) or not 1 <= len(rows) <= 64:
                 raise ValueError("invalid inventory")
+            if query is not None:
+                if not all(isinstance(row, dict) and isinstance(row.get("state"), dict) for row in rows):
+                    raise ValueError("invalid device observation")
+                return device_readback(rows, query, when)
             if curtain_observation:
                 curtains = [row for row in rows if "position_percent" in row["state"]]
                 if len(curtains) != 1 or curtains[0]["online"] is not True:
@@ -133,6 +180,43 @@ def last_restore_ref(messages):
     return None
 
 
+def registered_model(request):
+    name = getattr(request.model, "model_name", "") or ""
+    origin = urlsplit(str(getattr(request.model, "openai_api_base", "") or ""))
+    return (
+        name.rsplit("/", 1)[-1] == "home-decision-9b"
+        and origin.hostname in LOCAL_HOSTS
+        and origin.port == 18769
+    )
+
+
+def query_with_model(request, policy, text, query):
+    kind, _, _, expected_action = query
+    if not registered_model(request):
+        return "当前会话未连接登记的 DGX 住宅模型。"
+    frame = "residential.device.query.v1\n" + json.dumps({"device_kind": kind})
+    try:
+        response = request.model.invoke([SystemMessage(content=frame), HumanMessage(content=text)])
+    except (APIError, OSError):
+        return "本次未取得 DGX 的读取动作。"
+    try:
+        result = json.loads(response.text)
+        if (
+            result.get("mode") != "advice"
+            or result.get("model") != "home-decision-9b"
+            or result.get("executed") is not False
+            or result.get("device_kind") != kind
+            or result.get("model_action") != expected_action
+            or type(result.get("inference_ms")) is not int
+            or result["inference_ms"] < 0
+        ):
+            return "DGX 未选中本次请求的读取动作。"
+    except (ValueError, TypeError, AttributeError):
+        return "DGX 未返回可核对的设备查询建议。"
+    reading = read_status(policy, all_devices=True, query=query)
+    return f"{reading}\n\nDGX 动作 {expected_action}，推理 {result['inference_ms']} 毫秒。"
+
+
 def route(request):
     policy_path = Path(
         os.environ.get("MOSSWORK_LAMP_BINDING", str(Path.home() / ".mosswork/office-lamp-binding.json"))
@@ -161,6 +245,9 @@ def route(request):
         return ModelResponse(result=[AIMessage(content=read_status(policy))])
     if isinstance(text, str) and text.strip() == "查看办公室设备状态":
         return ModelResponse(result=[AIMessage(content=read_status(policy, all_devices=True))])
+    query = device_query(text) if isinstance(text, str) and len(text) <= 256 else None
+    if query is not None:
+        return ModelResponse(result=[AIMessage(content=query_with_model(request, policy, text, query))])
     if isinstance(text, str) and "窗帘" in text and len(text) <= 256:
         move = re.fullmatch(
             r"(?:请)?(?:把|将)?办公室(?:的)?窗帘(?:的)?(?:目标位置|位置)?(?:设置到|设置为|设为|设到|调到|调至|移到)([0-9]{1,3})[%％][。！]?",
@@ -168,13 +255,7 @@ def route(request):
         )
         if policy.get("curtain_control") is True and move:
             return request_curtain_position(policy, last.id, text, int(move[1]))
-        model_name = getattr(request.model, "model_name", "") or ""
-        base = urlsplit(str(getattr(request.model, "openai_api_base", "") or ""))
-        if (
-            model_name.rsplit("/", 1)[-1] != "home-decision-9b"
-            or base.hostname not in LOCAL_HOSTS
-            or base.port != 18769
-        ):
+        if not registered_model(request):
             return ModelResponse(result=[AIMessage(content="当前会话未连接本机登记的 DGX 住宅模型。")])
         observation = read_status(policy, all_devices=True, curtain_observation=True)
         if not isinstance(observation, dict):

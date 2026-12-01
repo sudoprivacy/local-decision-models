@@ -11,6 +11,33 @@ preview = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(preview)
 
 
+def test_device_query_selects_between_sensor_properties_and_preserves_raw_request():
+    target = {"device_kind": "motion_lux_sensor"}
+    original = "查看办公室移动照度传感器1的照度"
+
+    def frame(target):
+        return [
+            {"role": "system", "content": preview.DEVICE_QUERY_PREFIX + json.dumps(target)},
+            {"role": "user", "content": original},
+        ]
+
+    assert preview.read_observation(frame(target)) == target
+    with pytest.raises(ValueError):
+        preview.read_observation(frame({**target, "node_id": 10}))
+    with pytest.raises(ValueError):
+        preview.read_observation(frame({"device_kind": "motor"}))
+    scorer = object.__new__(preview.Scorer)
+
+    def choose(state, question, options):
+        assert state["user_request"] == original and state["device_kind"] == target["device_kind"]
+        assert options == ["read_motion", "read_illuminance", "clarify"]
+        return "read_illuminance", 2
+
+    scorer.choose = choose
+    result = scorer.device_query(original, target)
+    assert result["executed"] is False and result["model_action"] == "read_illuminance"
+
+
 def test_decision_uses_current_text_verbatim():
     assert (
         preview.last_user_text(

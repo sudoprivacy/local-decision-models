@@ -19,6 +19,7 @@ MODEL = "home-decision-9b"
 MAX_ENVELOPE = 2 * 1024 * 1024
 OBSERVATION_PREFIX = "residential.lamp.observation.v1\n"
 CURTAIN_OBSERVATION_PREFIX = "residential.curtain.observation.v1\n"
+DEVICE_QUERY_PREFIX = "residential.device.query.v1\n"
 
 
 def read_observation(messages):
@@ -28,12 +29,26 @@ def read_observation(messages):
         if isinstance(m, dict)
         and m.get("role") == "system"
         and isinstance(m.get("content"), str)
-        and m["content"].startswith((OBSERVATION_PREFIX, CURTAIN_OBSERVATION_PREFIX))
+        and m["content"].startswith((OBSERVATION_PREFIX, CURTAIN_OBSERVATION_PREFIX, DEVICE_QUERY_PREFIX))
     ]
     if not frames:
         return None
     if len(messages) != 2 or len(frames) != 1:
         raise ValueError("one observation and one user turn required")
+    if frames[0].startswith(DEVICE_QUERY_PREFIX):
+        query = json.loads(frames[0][len(DEVICE_QUERY_PREFIX) :])
+        if (
+            not isinstance(query, dict)
+            or set(query) != {"device_kind"}
+            or query["device_kind"]
+            not in (
+                "motion_lux_sensor",
+                "relay_channel",
+                "panel_channel",
+            )
+        ):
+            raise ValueError("unknown device query")
+        return query
     if frames[0].startswith(CURTAIN_OBSERVATION_PREFIX):
         obs = json.loads(frames[0][len(CURTAIN_OBSERVATION_PREFIX) :])
         if (
@@ -234,6 +249,32 @@ class Scorer:
             "inference_ms": elapsed,
         }
 
+    def device_query(self, text, target):
+        actions = (
+            {
+                "read_motion": "查询感应器最近的移动检测状态",
+                "read_illuminance": "查询感应器报告的照度（勒克斯）",
+            }
+            if target["device_kind"] == "motion_lux_sensor"
+            else {
+                "read_channel_power": "查询指定通道的开关状态",
+            }
+        )
+        actions["clarify"] = "请用户说明要读取哪一项"
+        action, elapsed = self.choose(
+            {"user_request": text, "trigger": "user_request", "device_kind": target["device_kind"]},
+            {"question": "为回答这次设备查询，应该读取什么？", "options": list(actions.values())},
+            list(actions),
+        )
+        return {
+            "mode": "advice",
+            "model": MODEL,
+            "device_kind": target["device_kind"],
+            "model_action": action,
+            "inference_ms": elapsed,
+            "executed": False,
+        }
+
     def __call__(self, text, reference):
         brightness = self.brightness.run(text, reference, self.brightness_choice)
         if brightness is not None:
@@ -336,6 +377,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if observation is None:
                 result = self.server.score(text, reference)
+            elif "device_kind" in observation:
+                result = self.server.score.device_query(text, observation)
             elif "position" in observation:
                 result = self.server.score.observed_curtain(text, observation)
             else:

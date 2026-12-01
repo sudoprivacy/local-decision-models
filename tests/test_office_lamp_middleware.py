@@ -151,6 +151,50 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
                 server.shutdown()
                 worker.join()
 
+    def test_scored_query_reads_only_matching_device_and_requested_property(self):
+        from langchain_core.messages import AIMessage
+
+        functions = self.route.__globals__
+        texts = ["查看办公室移动照度传感器1的照度", "查询办公室开关面板2第2路的开关状态"]
+        sensor, panel = [functions["device_query"](value) for value in texts]
+        self.assertIsNone(functions["device_query"]("打开办公室开关面板2第2路"))
+        self.assertIsNone(functions["device_query"]("不要查询办公室移动照度传感器1的照度"))
+        rows = [
+            dict(label=sensor[1], online=True, state={"illuminance_lux": 0, "motion_detected": False}),
+            dict(label=panel[1], online=True, state={"channel_power": {"1": True, "2": False}}),
+        ]
+
+        def read(policy, *, all_devices, query):
+            self.assertTrue(all_devices)
+            return functions["device_readback"](rows, query, "12:00:00")
+
+        from unittest.mock import Mock
+
+        model = SimpleNamespace(
+            model_name="home-decision-9b", openai_api_base="http://127.0.0.1:18769/v1", invoke=Mock()
+        )
+        request = SimpleNamespace(model=model)
+        with patch.dict(functions, {"read_status": Mock(side_effect=read)}):
+            for text, query, expected in zip(texts, (sensor, panel), ("照度 0 lx", "第 2 路的开关读数为关")):
+                decision = dict(
+                    mode="advice",
+                    model="home-decision-9b",
+                    executed=False,
+                    model_action=query[-1],
+                    device_kind=query[0],
+                    inference_ms=3,
+                )
+                model.invoke.return_value = AIMessage(content=json.dumps(decision))
+                reply = functions["query_with_model"](request, {}, text, query)
+                self.assertIn(expected, reply)
+                self.assertEqual(model.invoke.call_args.args[0][-1].content, text)
+            model.invoke.return_value = AIMessage(content=json.dumps({**decision, "model_action": "clarify"}))
+            self.assertIn("未选中", functions["query_with_model"](request, {}, texts[1], panel))
+            self.assertEqual(functions["read_status"].call_count, 2)
+        missing = functions["device_query"]("查看办公室开关面板2第3路的开关状态")
+        self.assertIn("没有返回", functions["device_readback"](rows, missing, "12:00:00"))
+        self.assertIn("唯一", functions["device_readback"](rows + rows, sensor, "12:00:00"))
+
 
 if __name__ == "__main__":
     unittest.main()
