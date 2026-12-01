@@ -1,6 +1,6 @@
 # 办公室 Yeelight 接入与两端 Codex 交接
 
-**办公室接入入口（2026-12-01）**　原 Windows 网页 0.6.1 已通过办公室现场包 0.3.13 核对四盏灯的名称和状态，DGX 收到实际选中的灯名。网页实测区分了已绑定灯的控制通道未连通和其他灯尚无执行器绑定。两次请求均未发出实体命令。原 Windows 会话也已通过第二个 MossWork 的云端协同查询现场传感器，两实例在本机测试。办公室独立笔记本、逐设备写入和恢复仍待验收。[唯一接入与验收说明](https://github.com/sudoprivacy/local-decision-models/blob/537724bf50f618bf9af5575fee6f6e8e1a802060/docs/office-yeelight-runbook.md)
+**办公室接入入口（2026-12-01）**　原 Windows 已安装网页插件 0.6.2，办公室跳板机已安装现场包 0.3.14，并加载了逐灯执行器。四盏灯均通过配置核对，常规写策略为 0 份。升级后，普通账号从原网页经 DGX 取得了办公室传感器读数。办公室独立笔记本、逐设备写入和恢复仍待验收。[唯一接入与验收说明](https://github.com/sudoprivacy/local-decision-models/blob/f8a39a3669f0989e560b086066fac21c6087d9f1/docs/office-yeelight-runbook.md)
 
 ### 11 月交接记录
 
