@@ -8,9 +8,10 @@ import socket
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from urllib.parse import urlsplit
 
-from langchain.agents.middleware import ModelResponse
-from langchain_core.messages import AIMessage, HumanMessage
+from langchain.agents.middleware import ModelRequest, ModelResponse
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from moss_harness.middleware.runtime import runtime_config
 from moss_harness.plugins import AgentMiddleware
 
@@ -18,7 +19,7 @@ LOCAL_HOSTS = {"127.0.0.1", "localhost", "host.docker.internal"}
 STATUS_REQUESTS = {"查看办公室演示灯状态", "查看办公室演示灯的状态"}
 
 
-def read_status(policy, *, all_devices=False):
+def read_status(policy, *, all_devices=False, curtain_observation=False):
     binding = policy.get("status")
     if not binding:
         return "现场只读查询尚未接通，当前灯态未知。"
@@ -60,6 +61,21 @@ def read_status(policy, *, all_devices=False):
             rows = receipt["devices"]
             if not isinstance(rows, list) or not 1 <= len(rows) <= 64:
                 raise ValueError("invalid inventory")
+            if curtain_observation:
+                curtains = [row for row in rows if "position_percent" in row["state"]]
+                if len(curtains) != 1 or curtains[0]["online"] is not True:
+                    return "当前读数无法确定一台在线窗帘。"
+                state = curtains[0]["state"]
+                cp, tp, calibrated = (
+                    state.get("position_percent"),
+                    state.get("target_position_percent"),
+                    state.get("travel_calibrated"),
+                )
+                if type(calibrated) is not bool or any(
+                    type(v) is not int or not 0 <= v <= 100 for v in (cp, tp)
+                ):
+                    return "网关未返回有效的窗帘行程和位置。"
+                return {"online": True, "position": cp, "target": tp, "calibrated": calibrated}
             lines = []
             for row in rows:
                 if not isinstance(row["label"], str) or not isinstance(row["state"], dict):
@@ -144,6 +160,26 @@ def route(request):
         return ModelResponse(result=[AIMessage(content=read_status(policy))])
     if isinstance(text, str) and text.strip() == "查看办公室设备状态":
         return ModelResponse(result=[AIMessage(content=read_status(policy, all_devices=True))])
+    if isinstance(text, str) and "窗帘" in text and len(text) <= 256:
+        model_name = getattr(request.model, "model_name", "") or ""
+        base = urlsplit(str(getattr(request.model, "openai_api_base", "") or ""))
+        if (
+            model_name.rsplit("/", 1)[-1] != "home-decision-9b"
+            or base.hostname not in LOCAL_HOSTS
+            or base.port != 18769
+        ):
+            return ModelResponse(result=[AIMessage(content="当前会话未连接本机登记的 DGX 住宅模型。")])
+        observation = read_status(policy, all_devices=True, curtain_observation=True)
+        if not isinstance(observation, dict):
+            return ModelResponse(result=[AIMessage(content=observation)])
+        frame = "residential.curtain.observation.v1\n" + json.dumps(observation)
+        return request.override(
+            messages=[HumanMessage(content=text)],
+            system_message=SystemMessage(content=frame),
+            tools=[],
+            tool_choice=None,
+            response_format=None,
+        )
     if not isinstance(text, str) or text.strip() not in {
         "打开办公室演示灯",
         "打开办公室的演示灯",
@@ -227,13 +263,43 @@ def route(request):
     return ModelResponse(result=[AIMessage(content=reply, additional_kwargs=metadata)])
 
 
+def curtain_reply(response, frame):
+    content = response.content
+    if isinstance(content, list):
+        content = "".join(
+            p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text"
+        )
+    try:
+        result = json.loads(content)
+        observation = json.loads(frame.content.split("\n", 1)[1])
+        if (
+            result["mode"] != "advice"
+            or result["model"] != "home-decision-9b"
+            or result["executed"] is not False
+            or type(result["position_before"]) is not int
+            or result["position_before"] != observation["position"]
+        ):
+            raise ValueError("Unmatched model advice")
+    except (ValueError, KeyError, TypeError):
+        return ModelResponse(result=[AIMessage(content="DGX 回复未匹配本次窗帘读数，已停止处理。")])
+    return ModelResponse(result=[AIMessage(content=json.dumps(result, ensure_ascii=False, indent=2))])
+
+
 class LampTurn(AgentMiddleware):
     def wrap_model_call(self, request, handler):
         result = route(request)
+        if isinstance(result, ModelRequest):
+            frame = result.system_message
+            response = result.model.invoke([frame, *result.messages])
+            return curtain_reply(response, frame)
         return result if result is not None else handler(request)
 
     async def awrap_model_call(self, request, handler):
         result = await asyncio.to_thread(route, request)
+        if isinstance(result, ModelRequest):
+            frame = result.system_message
+            response = await result.model.ainvoke([frame, *result.messages])
+            return curtain_reply(response, frame)
         return result if result is not None else await handler(request)
 
 

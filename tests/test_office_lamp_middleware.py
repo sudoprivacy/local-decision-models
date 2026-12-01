@@ -45,6 +45,22 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
             reserved.bind(("127.0.0.1", 0))
             self.assertIn("本条指令未发送到办公室", self.turn(reserved.getsockname()[1]))
 
+    def test_curtain_cannot_show_preview_or_a_different_position_as_current_advice(self):
+        from langchain_core.messages import AIMessage, SystemMessage
+
+        frame = SystemMessage(content='residential.curtain.observation.v1\n{"position":0}')
+        reply = self.route.__globals__["curtain_reply"]
+        result = {"mode": "advice", "model": "home-decision-9b", "position_before": 0, "executed": False}
+        for bad in (
+            {**result, "mode": "preview"},
+            {**result, "position_before": 1},
+            {**result, "executed": True},
+        ):
+            self.assertIn("未匹配", reply(AIMessage(content=json.dumps(bad)), frame).result[0].content)
+        self.assertEqual(
+            json.loads(reply(AIMessage(content=json.dumps(result)), frame).result[0].content), result
+        )
+
     def test_receipt_loss_and_invalid_readbacks_never_report_success(self):
         requests = []
         response = None
