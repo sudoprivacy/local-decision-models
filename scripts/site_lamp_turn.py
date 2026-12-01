@@ -1,6 +1,7 @@
 """Loopback bridge for one operator-approved MossWork turn on a bound office lamp."""
 
 import argparse
+import hashlib
 import hmac
 import http.client
 import json
@@ -34,9 +35,12 @@ def model_decision(config, text, schema, observation):
         or dest.fragment
     ):
         raise ValueError("expected private HTTPS or forwarded loopback model origin")
+    raw_key = Path(config["model_key_file"]).read_bytes().strip()
+    if "model_key_sha256" in config and hashlib.sha256(raw_key).hexdigest() != config["model_key_sha256"]:
+        raise ValueError("The active model credential differs from the approved endpoint registration")
+    key = raw_key.decode("ascii")
     conn_type = http.client.HTTPConnection if local else http.client.HTTPSConnection
     conn = conn_type(dest.hostname, dest.port, timeout=100)
-    key = Path(config["model_key_file"]).read_text().strip()
     payload = {
         "model": MODEL,
         "messages": [

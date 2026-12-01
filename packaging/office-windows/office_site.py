@@ -156,8 +156,22 @@ def lamp_configs(profile, doc):
 def validated_configs(profile):
     doc = json.loads(profile.read_text(encoding="utf-8-sig"))
     configs = lamp_configs(profile, doc)
-    if "curtain_control" not in doc:
-        return configs
+    if "curtain_control" in doc:
+        add_curtain_config(configs, doc, profile)
+    if "model_endpoint_sha256" in doc:
+        from probe_office_model import registered_endpoint
+
+        if "turn" not in configs:
+            raise ValueError("Only a configured control service can consume a model endpoint")
+        turn = configs["turn"]
+        endpoint = registered_endpoint(
+            DATA / "read-profile", Path(turn["model_key_file"]), doc["model_endpoint_sha256"]
+        )
+        turn.update(endpoint)
+    return configs
+
+
+def add_curtain_config(configs, doc, profile):
     from provision_office_lamp_credentials import require_private_paths
     from site_curtain_turn import curtain_policy
 
@@ -195,7 +209,6 @@ def validated_configs(profile):
     ):
         raise ValueError("Curtain write policy differs from the registered site inventory")
     configs["turn"] = turn
-    return configs
 
 
 def installed_port(kind):
