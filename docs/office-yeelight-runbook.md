@@ -8,7 +8,7 @@
 
 运维时从跳板机检查 `/api/health/ready`，随后在登录页用此实例的账号登录。首次建库可能超过客户端等待时间，先读 `/api/setup/status`，看到 `database_bound=true` 后继续初始账号设置。12 月 1 日现场验证了登录页、前端脚本、账号登录接口、就绪接口和登录后的助手列表。Edge 已呈现登录表单，页面使用滑块验证，浏览器交互登录尚待验证。网页、模型评分和网关写后读回分别验收。模型路径见下一节。
 
-管理员可在插件管理上传 [office-lamp 0.6.1](../plugins/releases/office-lamp-0.6.1.zip)。安装后在插件列表核对版本和启用状态。两台电脑上的 MossWork 各有自己的账号和会话，需要用原生实例的实际账号与会话登记现场权限。
+管理员可在插件管理上传 [office-lamp 0.6.2](../plugins/releases/office-lamp-0.6.2.zip)。安装后在插件列表核对版本和启用状态。两台电脑上的 MossWork 各有自己的账号和会话，需要用原生实例的实际账号与会话登记现场权限。
 
 网页插件 0.5.4 会同时显示写后读数和网关是否确认本条指令。灯已开且网关确认，才算开灯指令验收通过。若读到灯已开但缺少确认，回执里的 `executed` 为 `null`。可在同一会话输入「恢复办公室演示灯」，系统按原开灯记录恢复。恢复回执也分别报告关灯读数和网关确认情况。
 
@@ -32,7 +32,9 @@ MossWork 0.0.11 的「云端协同」支持两个普通账号配对。Windows �
 
 12 月 1 日在实际网页和办公室跳板机完成升级，Windows Installer 返回 0。加入礼貌用语和房间名的另一组 16 项也全部符合预期。普通账号从原 Windows 网页向两盏登记灯具分别请求开启。对执行器绑定的灯，DGX 返回开灯，推理 424 毫秒，网页在回车后 11.249 秒显示控制通道未连通。对另一盏灯，推理 400 毫秒，网页在 7.515 秒显示缺少该灯的执行器绑定。两条请求均未发送实体命令。随后从网页主机复查，四盏灯全部在线且关闭。多灯写授权、办公室笔记本访问和实体开关仍待验收。
 
-**逐灯登记的开发状态。** 现场 0.3.13 使用一个主灯写策略。私有执行器候选包通过了 35 项回环测试。开发分支的安装器现在按只读清单中的灯具逐一登记，调用执行器的状态命令核对每项授权。网页按目标灯关联评分和恢复记录。62 项 Windows 登记及现场服务测试、11 项 MossWork 运行时测试通过，其中覆盖两盏模拟灯交错开关、错误恢复引用和重新加载会话。该版本尚待部署，实体写入仍待验收。
+**逐灯登记。** 办公室网关安装包 0.3.14 会按只读清单核对每盏灯的授权，网页插件 0.6.2 按目标关联评分和恢复记录。私有执行器通过 35 项回环测试，Windows 登记和现场程序通过 62 项测试，MossWork 运行时通过 11 项测试。四灯联合回放使用了真实 DGX 评分和模拟网关。四次开灯、四次按相反顺序恢复均有确认和读回，八次重复提交产生的额外指令为零。八次模型推理的中位数为 405.5 毫秒。
+
+在原 Windows 网页安装了插件 0.6.2，办公室 Windows Installer 报告 0.3.14 已安装，升级前后现用查询配置摘要相同。现场包成功加载配套的私有执行器，待启用配置对四盏灯的核对全部通过。四盏灯均在线且关闭，四份常规写策略目前均缺失。原 Windows 普通账号重新查询办公室移动传感器，网页显示现场读数，DGX 推理 235 毫秒，从回车到确认网页显示耗时 8.494 秒。这次现场实体写入为零。控制转发和实物开关仍待验收。
 
 ## 面板与继电器的逐路控制
 
@@ -81,10 +83,10 @@ MossWork 会话直接调用 HTTPS 评分时，在网页主机的私有 `office-l
 
 ## 在办公室 Windows 安装现场服务
 
-**在与易来网关同一局域网的 Windows x64 电脑上安装。** 下载 [MossWork Office Gateway 0.3.13 离线安装包](../packaging/office-windows/releases/MossWork-Office-Gateway-0.3.13-x64.msi) 和 [SHA-256 校验文件](../packaging/office-windows/releases/MossWork-Office-Gateway-0.3.13-x64.msi.sha256)。包内已有 Python 和依赖。双击 MSI 即可安装，开始菜单中选择 **MossWork Office Gateway → Enroll site profile** 导入本场地的私有配置。管理员也可将安装和导入合为一条命令。
+**在与易来网关同一局域网的 Windows x64 电脑上安装。** 下载 [MossWork Office Gateway 0.3.14 离线安装包](../packaging/office-windows/releases/MossWork-Office-Gateway-0.3.14-x64.msi) 和 [SHA-256 校验文件](../packaging/office-windows/releases/MossWork-Office-Gateway-0.3.14-x64.msi.sha256)。包内已有 Python 和依赖。双击 MSI 即可安装，开始菜单中选择 **MossWork Office Gateway → Enroll site profile** 导入本场地的私有配置。管理员也可将安装和导入合为一条命令。
 
 ```powershell
-msiexec /i "MossWork-Office-Gateway-0.3.13-x64.msi" PROFILEPATH="C:\OfficeDemo\site.private.json" /qn /norestart
+msiexec /i "MossWork-Office-Gateway-0.3.14-x64.msi" PROFILEPATH="C:\OfficeDemo\site.private.json" /qn /norestart
 ```
 
 场地配置将已登记的网关、灯、MossWork 账号和会话绑定在一起。[配置示例](../packaging/office-windows/site-profile.example.json) 只说明字段。只读场地只填查询所需字段，省略 `control`。启用写入时引用办公室已核准的单灯策略、执行模块和凭据，并接通下文的私有转发。在开始菜单用 **Office gateway status** 查看实际监听的服务，重启电脑后用 **Start office gateway** 恢复服务。安装时没有场地配置会进入等待登记状态。
@@ -108,6 +110,8 @@ runtime\python.exe -B scripts\provision_office_lamp_credentials.py --profile <�
 网页取回在线、已校准且静止的窗帘读数，将原话和读数发给 DGX。办公室收到请求后核验评分签名、有效期、账号、会话、消息和目标策略，再读取位置、检查允许的位置并执行。先前启用现场评分的配置可以继续使用。两端使用原有查询和控制转发，在此模式下无需办公室回连模型。
 
 **首次签发常规单灯策略。** 0.3.4 包含 `scripts\enroll_office_lamp.py`。用现场包内的解释器，从已提升的管理员终端运行。每一步都使用同一个有效的私有配置文件。
+
+从 0.3.14 起，多灯场地可在 `control.additional_lamps` 填入已登记的其他灯具标签，引用支持 `--target` 的私有执行器和已核验的 ZIP 摘要。登记主灯时使用下面的命令。登记其他灯具时，在每一步加上相同的 `--lamp-label "登记标签"`。每盏灯有单独的登记编号和恢复记录，配置继续使用原有有效期。现场登记文件和执行器放在站点的私有目录。
 
 ```text
 runtime\python.exe -B scripts\enroll_office_lamp.py begin --profile <完整路径>
@@ -154,7 +158,7 @@ if ($job.ExitCode -ne 0) { throw "Windows Installer exit $($job.ExitCode)" }
 ```
 
 ```powershell
-msiexec /i "MossWork-Office-Gateway-0.3.13-x64.msi" LINKPROFILE="C:\OfficeDemo\link.private.json" /qn /norestart
+msiexec /i "MossWork-Office-Gateway-0.3.14-x64.msi" LINKPROFILE="C:\OfficeDemo\link.private.json" /qn /norestart
 ```
 
 已安装时可直接从开始菜单的 **Enroll site profile** 选择这个文件。连接以当前 Windows 用户身份运行，下次登录时启动。任务计划程序每分钟检查一次，同一连接只启动一个实例。现场的已登记服务在现场 Windows 用户登录时重新加载有效配置。无人登录的冷启动仍需单独部署系统服务。
