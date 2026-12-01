@@ -1,6 +1,6 @@
 # 办公室 Yeelight 接入与两端 Codex 交接
 
-**办公室接入入口（2026-12-01）**　已从第二个 MossWork 的普通账号浏览器，通过「云端协同」进入原 Windows 演示对话，由 DGX 评分并读回办公室传感器。成功一次从回车到显示 9.176 秒，三次现场查询中一次超时。两个网页实例在本机测试。公司网页专用账号、办公室独立笔记本和实物写入仍待验收。现场已安装 MSI 0.3.12，网页插件 0.6.0 已从办公室读回面板触点。十路改变与恢复已在模拟网关用真实 DGX 评分验过，现场控制仍待登记。[唯一接入与验收说明](https://github.com/sudoprivacy/local-decision-models/blob/8fa6a2dffdc6e705a294eed555312f868d762928/docs/office-yeelight-runbook.md)
+**办公室接入入口（2026-12-01）**　原 Windows 网页 0.6.1 已通过办公室现场包 0.3.13 核对四盏灯的名称和状态，DGX 收到实际选中的灯名。网页实测区分了已绑定灯的控制通道未连通和其他灯尚无执行器绑定。两次请求均未发出实体命令。原 Windows 会话也已通过第二个 MossWork 的云端协同查询现场传感器，两实例在本机测试。办公室独立笔记本、逐设备写入和恢复仍待验收。[唯一接入与验收说明](https://github.com/sudoprivacy/local-decision-models/blob/0e321deb1762f74a64b01e78ce9ab4eb791f1dfa/docs/office-yeelight-runbook.md)
 
 ### 11 月交接记录
 
