@@ -25,7 +25,10 @@ def curtain_policy(config):
     raw = path.read_bytes()
     if hashlib.sha256(raw).hexdigest() != config["curtain_policy_sha256"]:
         raise PermissionError("Curtain enrollment changed")
-    doc = json.loads(raw)
+    return validate_curtain_policy(config, json.loads(raw))
+
+
+def validate_curtain_policy(config, doc):
     if (
         doc.get("actor") != config["actor"]
         or doc.get("thread") != config["thread"]

@@ -25,7 +25,10 @@ def channel_policy(config):
     raw = path.read_bytes()
     if hashlib.sha256(raw).hexdigest() != config["channel_policy_sha256"]:
         raise PermissionError("Contact policy changed")
-    policy = json.loads(raw)
+    return validate_channel_policy(config, json.loads(raw))
+
+
+def validate_channel_policy(config, policy):
     if (
         any(policy[k] != config[k] for k in ("actor", "thread"))
         or type(policy["expires_at"]) not in (int, float)
@@ -81,7 +84,10 @@ def read_contacts(reader, row):
     nodes = reader.query("gateway_get.node", row["node_id"])
     if len(nodes) != 1:
         raise ValueError("Ambiguous contact node")
-    node = nodes[0]
+    return contact_values(nodes[0], row)
+
+
+def contact_values(node, row):
     if (
         type(node.get("id")) is not int
         or node["id"] != row["node_id"]

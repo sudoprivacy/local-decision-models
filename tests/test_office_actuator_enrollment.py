@@ -1,0 +1,126 @@
+"""Exercise preparation, selective issuance, and the installed site consumer without hardware writes."""
+
+import json
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="Windows deployment and ACLs")
+
+
+@pytest.fixture
+def site(tmp_path, monkeypatch):
+    root = Path(__file__).resolve().parents[1]
+    monkeypatch.syspath_prepend(str(root / "scripts"))
+    monkeypatch.syspath_prepend(str(root / "packaging/office-windows"))
+    import enroll_office_actuators as tool
+    import office_site
+
+    data = tmp_path / "site"
+    data.mkdir()
+    sid = subprocess.check_output(["whoami", "/user", "/fo", "csv", "/nh"]).decode("mbcs").split('"')[-2]
+    subprocess.run(["icacls", data, "/inheritance:r", "/grant:r", f"*{sid}:(OI)(CI)F"], check=True)
+    folder = data / "read-profile"
+    folder.mkdir()
+    policy_root = data / "LocalDecisionModels"
+    policy_root.mkdir()
+    monkeypatch.setenv("PROGRAMDATA", str(data))
+    monkeypatch.setattr(office_site, "DATA", data)
+    target = {"room_id": 1, "node_id": 71, "product_type": 13, "gateway_identity": "synthetic"}
+    inventory = [
+        {"room_id": 1, "node_id": 71, "product_type": 13, "label": "开关面板1"},
+        {"room_id": 1, "node_id": 81, "product_type": 6, "label": "窗帘1"},
+    ]
+    common = dict(actor="user", thread="thread", expires_at=int(time.time()) + 1200, read_nodes=inventory)
+    (data / "status.json").write_bytes(
+        json.dumps({**common, **target, "status_key_file": str(folder / "status.key")}).encode()
+    )
+    for name in ("status", "web", "model", "owner", "score"):
+        (folder / (name + ".key")).write_bytes(name.encode() * 48)
+    profile = folder / "candidate.json"
+    doc = dict(schema_version=1, **common, target=target, status_key_file="status.key")
+    params = {71: {"1-sp": True, "2-sp": False}, 81: {"cp": 62, "tp": 62, "rs": 1}}
+
+    class Reader:
+        def query(self, method, node=None):
+            if method == "gateway_get.topology":
+                return [{"nt": 2, "id": i, "roomid": 1} for i in params]
+            assert method == "gateway_get.node"
+            return [{"id": node, "pt": 13 if node == 71 else 6, "o": True, "params": params[node]}]
+
+    monkeypatch.setattr(tool, "registered_gateway_reader", lambda s: Reader())
+
+    def enroll(kind, issue=False):
+        if not profile.exists():
+            section = {"web_key_file": "web.key", "web_score_key_file": "score.key"}
+            if kind == "curtain":
+                section.update(owner_token_file="owner.key", model_key_file="model.key")
+            doc["curtain_control" if kind == "curtain" else "channel_control"] = section
+            profile.write_bytes(json.dumps(doc).encode())
+        return tool.commission(data, policy_root, profile, kind, issue)
+
+    return enroll, profile, policy_root, office_site, params
+
+
+@pytest.mark.parametrize("kind", ["curtain", "channels"])
+def test_review_and_installed_consumer(site, kind):
+    enroll, profile, policy_root, office_site, params = site
+    result = enroll(kind)
+    path = profile.parent / result["review"]
+    review = json.loads(path.read_bytes())
+    assert all(item["physical_target_confirmed"] is False for item in review["targets"])
+    with pytest.raises(ValueError, match="No physically confirmed"):
+        enroll(kind, True)
+    policy_file = policy_root / kind / "policy.private.json"
+    assert not policy_file.exists()
+    selected = review["targets"][0]
+    selected.update(physical_target_confirmed=True, manual_control="wall")
+    if kind == "curtain":
+        assert review["position_at_prepare"] == 62
+        selected["positions"] = [20]
+        path.write_bytes(json.dumps(review).encode())
+        with pytest.raises(ValueError, match="restoration"):
+            enroll(kind, True)
+        selected["positions"].append(62)
+    else:
+        path.write_bytes(json.dumps(review).encode())
+        with pytest.raises(PermissionError, match="load"):
+            enroll(kind, True)
+        selected["load"] = "Synthetic test lamp"
+    path.write_bytes(json.dumps(review).encode())
+    assert enroll(kind)["review"] == path.name
+    assert json.loads(path.read_bytes()) == review
+    issued = enroll(kind, True)
+    assert issued["approved"] == 1 and issued["device_commands_sent"] == 0
+    assert enroll(kind, True) == issued
+    turn = office_site.validated_configs(profile)["turn"]
+    digest_field = ("channel" if kind == "channels" else kind) + "_policy_sha256"
+    assert turn[digest_field] == issued["policy_sha256"]
+    raw = policy_file.read_bytes()
+    if kind == "channels":
+        assert len(json.loads(raw)["contacts"]) == 1
+        selected["load"] = "Different load"
+    else:
+        selected["positions"].append(100)
+    path.write_bytes(json.dumps(review).encode())
+    with pytest.raises(ValueError, match="preserved"):
+        enroll(kind, True)
+    assert policy_file.read_bytes() == raw
+
+
+def test_stale_contact_review(site):
+    enroll, profile, policy_root, _, params = site
+    review = profile.parent / enroll("channels")["review"]
+    doc = json.loads(review.read_bytes())
+    doc["targets"][0].update(physical_target_confirmed=True, manual_control="wall", load="Test")
+    doc["targets"][0]["node_id"] = 82
+    review.write_bytes(json.dumps(doc).encode())
+    with pytest.raises(ValueError, match="differ"):
+        enroll("channels", True)
+    del params[71]["2-sp"]
+    with pytest.raises(FileNotFoundError):
+        enroll("channels", True)
+    assert not (policy_root / "channels/policy.private.json").exists()

@@ -22,12 +22,13 @@ from ldm.contracts import DomainError
 from ldm.home_profile import build_home_profile
 
 
-def save_once(path, value):
+def save_once(path, value, *, pretty=False):
     """Publish a complete file; Windows rename refuses to replace an existing destination."""
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as temp:
         temporary = Path(temp.name)
     try:
-        temporary.write_text(json.dumps(value, ensure_ascii=True), encoding="utf-8")
+        text = json.dumps(value, ensure_ascii=not pretty, indent=2 if pretty else None)
+        temporary.write_text(text, encoding="utf-8")
         try:
             os.rename(temporary, path)
         except FileExistsError:

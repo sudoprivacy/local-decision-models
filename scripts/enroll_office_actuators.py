@@ -1,0 +1,211 @@
+"""Prepare and issue Windows site policies from registered devices and an administrator's field review."""
+
+import argparse
+import ctypes
+import hashlib
+import json
+import math
+import os
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+from enroll_office_lamp import save_once
+from provision_office_lamp_credentials import require_private_paths
+from site_channel_turn import TYPES, contact_values, validate_channel_policy
+from site_curtain_turn import observation, validate_curtain_policy
+from site_lamp_status import registered_gateway_reader
+
+from ldm.contracts import DomainError
+
+
+def digest(raw):
+    return hashlib.sha256(raw).hexdigest()
+
+
+def enrolled_site(data, profile, kind):
+    folder = data / "read-profile"
+    status_file = data / "status.json"
+    if profile.parent != folder or profile.resolve(strict=True) != profile:
+        raise ValueError("Select a staged profile in the enrolled site's read-profile directory")
+    require_private_paths([data, folder, profile, status_file])
+    raw = profile.read_bytes()
+    doc, status = json.loads(raw), json.loads(status_file.read_bytes())
+    if (
+        doc["schema_version"] != 1
+        or any(doc[key] != status[key] for key in ("actor", "thread", "read_nodes"))
+        or doc["target"] != {k: status[k] for k in ("gateway_identity", "room_id", "node_id", "product_type")}
+        or not all(
+            type(d["expires_at"]) in (int, float)
+            and math.isfinite(d["expires_at"])
+            and time.time() < d["expires_at"]
+            for d in (doc, status)
+        )
+    ):
+        raise ValueError("The staged profile must match the current read enrollment")
+    config = {k: status[k] for k in ("actor", "thread")}
+    config["expires_at"] = min(doc["expires_at"], status["expires_at"])
+    section = doc["channel_control" if kind == "channels" else "curtain_control"]
+    names = ["web_key", "web_score_key"] if kind == "channels" else ["web_key", "model_key", "owner_token"]
+    if kind == "curtain" and "web_score_key_file" in section:
+        names.append("web_score_key")
+    filenames = [doc["status_key_file"], *(section[k + "_file"] for k in names)]
+    if not all(
+        isinstance(n, str) and re.fullmatch(r"[a-zA-Z0-9_-]+\.key", n) and not os.path.isreserved(n)
+        for n in filenames
+    ):
+        raise ValueError("Expected local credential filenames")
+    paths = [folder / n for n in filenames]
+    if paths[0] != Path(status["status_key_file"]):
+        raise ValueError("Status credential differs from the active site")
+    require_private_paths(paths)
+    secrets = [p.read_bytes().strip() for p in paths]
+    if min(map(len, secrets)) < 32 or len(set(secrets)) != len(paths):
+        raise ValueError("Expected distinct enrolled credentials")
+    policy = {**config, "gateway_identity": status["gateway_identity"]}
+    for name, path, secret in zip(names, paths[1:], secrets[1:], strict=True):
+        setting = (
+            ("channel_" if kind == "channels" else "curtain_") + name if name == "web_score_key" else name
+        )
+        config[setting + "_file"] = str(path)
+        policy[name + "_sha256"] = digest(secret)
+    return status, config, policy, digest(raw)
+
+
+def live_catalog(status, kind, reader):
+    topology = reader.query("gateway_get.topology")
+    catalog = []
+    position = None
+    types = TYPES if kind == "channels" else {6}
+    for binding in status["read_nodes"]:
+        pt = binding["product_type"]
+        if pt not in types:
+            continue
+        node = binding["node_id"]
+        matches = [r for r in topology if r.get("nt") == 2 and r.get("id") == node]
+        if len(matches) != 1 or matches[0].get("roomid") != binding["room_id"]:
+            raise ValueError("A registered device has moved or is ambiguous")
+        if kind == "curtain":
+            state = observation(reader, node)
+            if state["position"] != state["target"]:
+                raise ValueError("Wait until the calibrated curtain has reached its target")
+            position = state["position"]
+            catalog.append(dict(binding))
+            continue
+        rows = reader.query("gateway_get.node", node)
+        if len(rows) != 1 or not isinstance(rows[0].get("params"), dict):
+            raise ValueError("Cannot identify contact channels")
+        _, wire, limit = TYPES[pt]
+        numbers = [i for i in range(1, limit + 1) if f"{i}-{wire}" in rows[0]["params"]]
+        if not numbers or (pt == 7 and numbers != [1, 2]):
+            raise ValueError("Incomplete channel inventory")
+        row = {**binding, "node_channels": numbers}
+        contact_values(rows[0], row)
+        catalog.extend({**row, "channel": i} for i in numbers)
+    if not catalog or (kind == "curtain" and len(catalog) != 1):
+        raise ValueError("Expected enrolled targets for this device family")
+    return catalog, position
+
+
+def reviewed_policy(kind, policy, config, catalog, position, review):
+    rows = []
+    for target, item in zip(catalog, review, strict=True):
+        fields = {
+            "physical_target_confirmed",
+            "manual_control",
+            "load" if kind == "channels" else "positions",
+        }
+        if set(item) != set(target) | fields or any(item[k] != v for k, v in target.items()):
+            raise ValueError("Reviewed targets differ from the live inventory")
+        if type(item["physical_target_confirmed"]) is not bool:
+            raise ValueError("The physical target review is incomplete")
+        if not item["physical_target_confirmed"]:
+            continue
+        rows.append({**target, **{key: item[key] for key in fields}})
+    if not rows:
+        raise ValueError("No physically confirmed target in the field review")
+    if kind == "channels":
+        return validate_channel_policy(config, {**policy, "contacts": rows})
+    (row,) = rows
+    if not isinstance(row["positions"], list) or position not in row["positions"]:
+        raise ValueError("Approved positions must include the current position for restoration")
+    return validate_curtain_policy(config, {**policy, **row, "property": "tp"})
+
+
+def commission(data, root, profile, kind, issue=False):
+    status, config, policy, revision = enrolled_site(data, profile, kind)
+    catalog, position = live_catalog(status, kind, registered_gateway_reader(status))
+    stamp = {
+        "kind": kind,
+        "profile_sha256": revision,
+        "inventory_sha256": digest(json.dumps(catalog, sort_keys=True).encode()),
+    }
+    review = profile.parent / f"{kind}-{revision[:12]}-{stamp['inventory_sha256'][:12]}.review.private.json"
+    if os.path.lexists(review):
+        require_private_paths([review])
+    if not issue:
+        if not review.exists():
+            items = [
+                {
+                    **row,
+                    "physical_target_confirmed": False,
+                    "manual_control": None,
+                    **({"load": None} if kind == "channels" else {"positions": []}),
+                }
+                for row in catalog
+            ]
+            info = {"position_at_prepare": position} if kind == "curtain" else {}
+            save_once(review, {**stamp, **info, "targets": items}, pretty=True)
+        require_private_paths([review])
+        return {"review": review.name, "targets": len(catalog), "device_commands_sent": 0}
+    doc = json.loads(review.read_bytes())
+    expected_fields = set(stamp) | {"targets"}
+    if kind == "curtain":
+        expected_fields.add("position_at_prepare")
+    if set(doc) != expected_fields or any(doc[k] != v for k, v in stamp.items()):
+        raise ValueError("Field review belongs to a different profile or inventory")
+    approved = reviewed_policy(kind, policy, config, catalog, position, doc["targets"])
+    require_private_paths([root])
+    folder = root / kind
+    folder.mkdir(exist_ok=True)
+    require_private_paths([folder])
+    path = folder / "policy.private.json"
+    if os.path.lexists(path):
+        require_private_paths([path])
+    save_once(path, approved)
+    require_private_paths([path])
+    return {
+        "policy_sha256": digest(path.read_bytes()),
+        "approved": len(approved.get("contacts", [approved])),
+        "device_commands_sent": 0,
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("phase", choices=["prepare", "issue"])
+    parser.add_argument("kind", choices=["curtain", "channels"])
+    parser.add_argument("--profile", type=Path, required=True)
+    args = parser.parse_args()
+    if os.name != "nt" or not ctypes.windll.shell32.IsUserAnAdmin():
+        raise PermissionError("An elevated office deployment administrator is required")
+    from office_site import DATA, installation_lock
+
+    with installation_lock():
+        return commission(
+            DATA,
+            Path(os.environ["PROGRAMDATA"]) / "LocalDecisionModels",
+            args.profile.absolute(),
+            args.kind,
+            args.phase == "issue",
+        )
+
+
+if __name__ == "__main__":
+    try:
+        print(json.dumps(main()))
+    except (ValueError, TypeError, OSError, KeyError, DomainError, subprocess.SubprocessError) as error:
+        print(json.dumps({"enrollment": "incomplete", "reason": str(error)[:180], "device_commands_sent": 0}))
+        sys.exit(1)
