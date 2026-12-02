@@ -66,6 +66,79 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
             reserved.bind(("127.0.0.1", 0))
             self.assertIn("本条指令未发送到办公室", self.turn(reserved.getsockname()[1]))
 
+    def test_room_open_requires_the_bound_lamp_to_be_online_and_off(self):
+        from unittest.mock import Mock
+        from langchain_core.messages import AIMessage, HumanMessage
+
+        namespace = self.route.__globals__
+        text = "打开办公室的演示灯"
+        lamp = dict(label="合成演示灯", product_type=3, online=True, demo_lamp=True, state={"power": False})
+        other = {**lamp, "label": "合成旁灯"}
+        other.pop("demo_lamp")
+        model = Mock(model_name="home-decision-9b", openai_api_base="http://127.0.0.1:18769/v1")
+        dispatch = Mock()
+        snapshot = {"observed_at": "2026-01-01T00:00:00+00:00", "devices": [lamp, other]}
+        policy = dict(actor="test-user", thread="test-thread", room_advice=True,
+                      room_lamp_control=True, web_score_key_file="fixture")
+
+        def check(utterance, target, action, settings):
+            self.binding.write_text(json.dumps(settings))
+            model.invoke.return_value = AIMessage(content=json.dumps(dict(
+                model="home-decision-9b", mode="advice", observed_at=snapshot["observed_at"], executed=False,
+                inference_ms=1, target=target, action=action,
+            )))
+            request = SimpleNamespace(model=model, state={"messages": [HumanMessage(content=utterance, id="open")]})
+            with patch.dict(namespace, {"read_status": Mock(return_value=snapshot), "request_lamp": dispatch}):
+                self.route(request)
+            self.assertEqual(model.invoke.call_args.args[0][-1].content, utterance)
+
+        for utterance, target, action, settings in [
+            (text, other["label"], "turn_on", policy),
+            (text, lamp["label"], "keep", policy),
+            ("明天六点打开办公室的演示灯", "future_rule", "future_rule", policy),
+            ("明天六点打开办公室的演示灯", lamp["label"], "turn_on", policy),
+            ("我有点累了", lamp["label"], "turn_on", policy),
+            (text, lamp["label"], "turn_on", {**policy, "room_lamp_control": False}),
+        ]:
+            with self.subTest(text=utterance, target=target, action=action):
+                check(utterance, target, action, settings)
+                dispatch.assert_not_called()
+        for changed in ({"online": False}, {"state": {"power": None}}, {"state": {"power": True}}):
+            with self.subTest(changed=changed), patch.dict(lamp, changed):
+                check(text, lamp["label"], "turn_on", policy)
+                dispatch.assert_not_called()
+        with patch.dict(other, demo_lamp=True):
+            check(text, lamp["label"], "turn_on", policy)
+            dispatch.assert_not_called()
+        check(text, lamp["label"], "turn_on", policy)
+        self.assertEqual(dispatch.call_args.args[2:], ("open", [], text))
+        self.assertEqual(dispatch.call_args.kwargs, {"recheck_open": True})
+
+    def test_room_recheck_holds_a_changed_lamp_and_recovery_requires_the_open_turn(self):
+        from unittest.mock import Mock
+        from langchain_core.messages import AIMessage, HumanMessage
+
+        g = self.route.__globals__
+        policy = dict(actor="test-user", thread="test-thread", room_advice=True, room_lamp_control=True,
+                      web_score_key_file="fixture", service_key="fixture", host="127.0.0.1", port=1)
+        self.binding.write_text(json.dumps(policy))
+        with patch.object(g["http"].client, "HTTPConnection") as http:
+            for power, decision in [(True, "keep"), (False, "clarify")]:
+                with patch.dict(g, {"web_lamp_score": Mock(return_value={"power_before": power, "model_action": decision})}):
+                    out = g["request_lamp"](None, policy, "open", [], "打开办公室演示灯", recheck_open=True)
+                self.assertIn("复读", out.result[0].content)
+                http.return_value.connect.assert_not_called()
+        restore = HumanMessage(content="恢复办公室演示灯", id="restore")
+        request = SimpleNamespace(state={"messages": [restore]})
+        dispatch = Mock()
+        with patch.dict(g, {"registered_model": Mock(side_effect=AssertionError), "request_lamp": dispatch}):
+            self.assertIn("没有可恢复", self.route(request).result[0].content)
+            dispatch.assert_not_called()
+            opened = AIMessage(content="模拟回执", additional_kwargs={"office_lamp_restore_ref": "open"})
+            request.state["messages"] = [opened, restore]
+            self.route(request)
+            dispatch.assert_called_once_with(request, policy, "restore", [opened], restore.content)
+
     def test_reloaded_scored_and_legacy_readbacks_keep_the_open_turn_for_restore(self):
         from langchain_core.messages import AIMessage, HumanMessage
 

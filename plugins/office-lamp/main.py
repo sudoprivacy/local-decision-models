@@ -19,6 +19,8 @@ from moss_harness.plugins import AgentMiddleware
 from openai import APIError
 
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "host.docker.internal"}
+DEMO_OPEN_REQUESTS = {"打开办公室演示灯", "打开办公室的演示灯"}
+DEMO_RESTORE = "恢复办公室演示灯"
 STATUS_REQUESTS = {"查看办公室演示灯状态", "查看办公室演示灯的状态"}
 SENSOR_QUERY = re.compile(
     r"(?:请)?(?:查看|查询)办公室(?:的)?(移动照度传感器[1-9][0-9]?)(?:的)?(照度|移动状态)[。？?]?"
@@ -514,12 +516,22 @@ def web_curtain_score(request, policy, message, text):
         return "本次未取得与现场位置匹配的 DGX 窗帘评分。"
 
 
-def room_advice(request, policy, text):
+def chat_reply(content):
+    return ModelResponse(result=[AIMessage(content=content)])
+
+
+def route_room(request, policy, text, message, history):
+    control = policy.get("room_lamp_control") is True and bool(policy.get("web_score_key_file"))
+    if control and text.strip() == DEMO_RESTORE:
+        if not last_restore_ref(history):
+            return chat_reply("当前会话没有可恢复的演示灯开灯回执。")
+        return request_lamp(request, policy, message, history, text)
+
     if not registered_model(request, policy):
-        return "此会话尚未连接登记的住宅模型。"
+        return chat_reply("此会话尚未连接登记的住宅模型。")
     snapshot = read_status(policy, room=True)
     if not isinstance(snapshot, dict):
-        return snapshot
+        return chat_reply(snapshot)
     frame = "residential.room.observation.v1\n" + json.dumps(snapshot, ensure_ascii=False)
     try:
         answer = request.model.invoke([SystemMessage(content=frame), HumanMessage(content=text)])
@@ -532,10 +544,12 @@ def room_advice(request, policy, text):
         special = {"clarify": "请说明想调整的设备或位置。", "future_rule": "这是一条未来规则，创建规则的功能尚未启用。",
                    "unsupported": "此房间尚无对应的已登记设备或能力。"}
         if target in special and action == target:
-            return special[target]
+            return chat_reply(special[target])
         row, = (r for r in snapshot["devices"] if r["label"] == target)
         if action in special:
-            return special[action]
+            return chat_reply(special[action])
+        if action == "keep":
+            return chat_reply(f"住宅模型选择保持{target}的当前状态。")
         names = {"read": "查询状态", "turn_on": "开灯", "turn_off": "关灯", "brighten": "调亮", "dim": "调暗",
                  "warmer": "调暖色温", "cooler": "调冷色温", "open": "打开窗帘", "close": "关闭窗帘",
                  "position": "设置位置", "close_contact": "闭合触点", "open_contact": "断开触点",
@@ -543,7 +557,7 @@ def room_advice(request, policy, text):
         if action in ("read", "read_lux", "read_motion"):
             values = row["state"]
             if row["online"] is not True:
-                return f"{target} 的在线状态未确认，当前读数未知。"
+                return chat_reply(f"{target} 的在线状态未确认，当前读数未知。")
             if action == "read_lux":
                 value = values.get("illuminance_lux")
                 value = f"{value} 勒克斯" if type(value) in (int, float) else "未知"
@@ -551,10 +565,19 @@ def room_advice(request, policy, text):
                 value = {True: "检测到移动", False: "未检测到移动", None: "未知"}[values.get("motion_detected")]
             else:
                 value = json.dumps(values, ensure_ascii=False)
-            return f"{target} · {value}（网关读取时间 {snapshot['observed_at']}）"
-        return f"住宅模型建议对{target}执行「{names[action]}」。本次为预览，未操作设备。"
+            return chat_reply(f"{target} · {value}（网关读取时间 {snapshot['observed_at']}）")
+        can_open = (
+            control and text.strip() in DEMO_OPEN_REQUESTS and action == "turn_on"
+            and row.get("demo_lamp") is True and row["product_type"] == 3
+            and sum(device.get("demo_lamp") is True for device in snapshot["devices"]) == 1
+            and row["online"] is True and row["state"].get("power") is False
+        )
+        if not can_open:
+            return chat_reply(f"住宅模型建议对{target}执行「{names[action]}」。本次为预览，未操作设备。")
     except (APIError, OSError, KeyError, TypeError, ValueError):
-        return "未取得与本次整房间读数匹配的模型回执。"
+        return chat_reply("未取得与本次整房间读数匹配的模型回执。")
+
+    return request_lamp(request, policy, message, history, text, recheck_open=True)
 
 
 def route(request):
@@ -584,7 +607,7 @@ def route(request):
     if policy.get("room_advice") is True:
         if not isinstance(text, str) or not 1 <= len(text.strip()) <= 512:
             return ModelResponse(result=[AIMessage(content="请用简短文字说明办公室设备请求。")])
-        return ModelResponse(result=[AIMessage(content=room_advice(request, policy, text))])
+        return route_room(request, policy, text, last.id, messages[:-1])
     if isinstance(text, str) and text.strip() in STATUS_REQUESTS:
         return ModelResponse(result=[AIMessage(content=read_status(policy))])
     if isinstance(text, str) and text.strip() == "查看办公室设备状态":
@@ -620,13 +643,13 @@ def route(request):
             tool_choice=None,
             response_format=None,
         )
+    return request_lamp(request, policy, last.id, messages[:-1], text)
+
+
+def request_lamp(request, policy, message, history, text, *, recheck_open=False):
     named = None
     named_goal = None
-    if not isinstance(text, str) or text.strip() not in {
-        "打开办公室演示灯",
-        "打开办公室的演示灯",
-        "恢复办公室演示灯",
-    }:
+    if not isinstance(text, str) or (text.strip() not in DEMO_OPEN_REQUESTS and text.strip() != DEMO_RESTORE):
         from .lamp_score_receipt import named_command
         command = named_command(text)
         if not command or not policy.get("web_score_key_file"):
@@ -645,20 +668,22 @@ def route(request):
     body = {
         "actor": policy["actor"],
         "thread": policy["thread"],
-        "message": last.id,
+        "message": message,
         "text": text.strip(),
     }
     if body["text"] == "恢复办公室演示灯" or named_goal is False:
-        ref = last_restore_ref(messages[:-1], named.get("target_handle") if named else None)
+        ref = last_restore_ref(history, named.get("target_handle") if named else None)
         if ref:
             body["restore_for"] = ref
     metadata = {}
     path = "/lamp-turn"
     model_summary = ""
     if policy.get("web_score_key_file") and body["text"] != "恢复办公室演示灯":
-        advice = web_lamp_score(request, policy, last.id, body["text"], named=named)
+        advice = web_lamp_score(request, policy, message, body["text"], named=named)
         if not isinstance(advice, dict):
             return ModelResponse(result=[AIMessage(content=advice)])
+        if recheck_open and (advice["power_before"] is not False or advice["model_action"] != "turn_on"):
+            return chat_reply("复读目标灯后，当前状态或模型建议不再符合本次开灯条件。")
         body["advice"] = advice
         path = "/named-lamp-turn" if named is not None else "/scored-lamp-turn"
         before = "开" if advice["power_before"] else "关"
@@ -695,7 +720,7 @@ def route(request):
                 raise ValueError("invalid site receipt")
             if receipt.get("status") == "pending_reconciliation" and "environment" not in receipt:
                 return ModelResponse(result=[AIMessage(content=reply)])
-            if named is not None and (receipt.get("lamp_name") != name or receipt.get("message") != last.id
+            if named is not None and (receipt.get("lamp_name") != name or receipt.get("message") != message
                                       or receipt.get("target_handle") != named.get("target_handle")):
                 raise ValueError("Wrong named lamp receipt")
             label = {"fixture": "模拟设备", "office": "办公室演示灯"}[receipt["environment"]]
@@ -730,8 +755,8 @@ def route(request):
                 receipt["executed"] = True if ack is True else None
                 operation = "开灯" if opening else "恢复"
                 summary[status] += f"，{operation}指令" + ("已有网关确认" if ack is True else "未获网关确认")
-            if receipt.get("status") == "applied" and receipt.get("restore_ref") == last.id:
-                metadata["office_lamp_restore_ref"] = last.id
+            if receipt.get("status") == "applied" and receipt.get("restore_ref") == message:
+                metadata["office_lamp_restore_ref"] = message
                 if receipt.get("target_handle"):
                     metadata["office_lamp_target"] = receipt["target_handle"]
             reply = (
