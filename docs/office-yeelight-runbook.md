@@ -1,6 +1,12 @@
 # 办公室 Yeelight 接入与两端 Codex 交接
 
-**办公室接入入口（2026-12-02）**　办公室已安装 0.3.16，现场工具已为 10 路触点和 1 台窗帘生成待确认清单。原 Windows 网页复测显示 13 台设备均在线。现场写策略、控制转发、实物写后读回和独立笔记本验收仍待完成。[唯一接入与验收说明](https://github.com/sudoprivacy/local-decision-models/blob/a024af00ff2d07c54007ae10021dda703d3f876c/docs/office-yeelight-runbook.md)
+## 当前演示架构（2026-12-02）
+
+办公室 Windows 跳板机同时运行 MossWork、SudoCode 和易来控制程序。办公室同事从浏览器进入这台机器的 MossWork；独立笔记本需要可达的办公室网页地址，跳板机本机可用 `127.0.0.1:18775`。SudoCode 读取目标设备状态，通过 Headscale 管理的私网调用 DGX 上的 SudoRouter。SudoRouter 将 `home-decision-9b` 请求交给 DGX 上的评分服务，把结构化动作交回办公室。跳板机核对用户、目标和动作，在本机调用设备程序，再把网关确认和写后状态返回原会话。
+
+单灯程序于 12 月 2 日在跳板机上完成复测。四盏灯起初全关，开灯后仅目标灯读回为开，关灯后四灯均恢复原状态。开关各获一次网关确认。关灯后的首次读回不匹配，稍后重新读取确认恢复并结清记录。此轮由管理员直接调用程序；普通用户从网页发起的整段操作仍待验收。当前部署的认灯入口仅用于安装人员操作，日常网页应接已登记目标的普通控制入口，复用现有读写与恢复逻辑。
+
+接下来先从办公室 SudoCode 用部署凭据向 DGX 的 SudoRouter 发送一次真实灯态评分，再从办公室 MossWork 提交「打开办公室演示灯」，按同一请求核对模型动作、网关确认、开灯读回、恢复读回及各段耗时。网关工具、设备清单和此前跨站网页实验见[现场部署与既有验收记录](https://github.com/sudoprivacy/local-decision-models/blob/a024af00ff2d07c54007ae10021dda703d3f876c/docs/office-yeelight-runbook.md)。
 
 ### 11 月交接记录
 
