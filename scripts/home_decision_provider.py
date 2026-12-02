@@ -31,14 +31,17 @@ def read_observation(messages):
         if isinstance(m, dict)
         and m.get("role") == "system"
         and isinstance(m.get("content"), str)
-        and m["content"].startswith(
-            (OBSERVATION_PREFIX, CURTAIN_OBSERVATION_PREFIX, DEVICE_QUERY_PREFIX, CHANNEL_OBSERVATION_PREFIX, ROOM_OBSERVATION_PREFIX)
-        )
+        and m["content"].startswith("residential.")
     ]
     if not frames:
         return None
     if len(messages) != 2 or len(frames) != 1:
         raise ValueError("one observation and one user turn required")
+    if not frames[0].startswith((
+        OBSERVATION_PREFIX, CURTAIN_OBSERVATION_PREFIX, DEVICE_QUERY_PREFIX,
+        CHANNEL_OBSERVATION_PREFIX, ROOM_OBSERVATION_PREFIX,
+    )):
+        raise ValueError("unsupported residential observation schema")
     if frames[0].startswith(ROOM_OBSERVATION_PREFIX):
         from home_room_selection import room_state
 
@@ -160,13 +163,22 @@ class Scorer:
             torch.cuda.empty_cache()
             logging.info("Released idle checkpoint")
 
-    def choose(self, state, question, actions):
+    def choose(self, state, question, actions, *, require_full_input=False):
         from home_target_score import load_engine, score_options
 
         if self.engine is None:
             self.engine = load_engine(self.args.base_model, self.args.adapter)
         self.last_use = time.monotonic()
-        score = score_options(self.engine, state, question)
+        if require_full_input:
+            template = self.engine.template
+            previous = template.truncation_strategy
+            try:
+                template.truncation_strategy = "raise"
+                score = score_options(self.engine, state, question)
+            finally:
+                template.truncation_strategy = previous
+        else:
+            score = score_options(self.engine, state, question)
         probabilities = score["probabilities"]
         if (
             len(probabilities) != len(actions)
@@ -208,7 +220,8 @@ class Scorer:
         from home_room_selection import select_room_action
 
         def choose(inputs, question, options):
-            return self.choose(inputs, {"question": question, "options": list(options.values())}, list(options))
+            return self.choose(inputs, {"question": question, "options": list(options.values())},
+                               list(options), require_full_input=True)
 
         selected = select_room_action(text, snapshot, choose)
         return {"mode": "advice", "model": MODEL, "observed_at": snapshot["observed_at"],

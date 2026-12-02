@@ -169,7 +169,8 @@ def test_room_model_keeps_all_observations_and_original_turn(monkeypatch):
                 {"role":"user", "content":text}]
     scorer = object.__new__(preview.Scorer)
     seen = []
-    def choose(state, question, actions):
+    def choose(state, question, actions, *, require_full_input):
+        assert require_full_input
         seen.append(state)
         assert state["用户原话"] == text and set(state["设备"]) == {"灯一", "传感器一"}
         assert state["设备"]["传感器一"]["illuminance_lux"] is None
@@ -182,3 +183,13 @@ def test_room_model_keeps_all_observations_and_original_turn(monkeypatch):
         preview.read_observation(frame({**obs, "devices": [{**obs["devices"][0], "node_id": 123}]}))
     with pytest.raises(ValueError):
         preview.read_observation(frame({**obs, "devices": [obs["devices"][0], obs["devices"][0]]}))
+
+
+def test_unknown_room_schema_does_not_fall_back_to_the_synthetic_preview():
+    messages = [
+        {"role": "system", "content": "residential.room.observation.v2\n{}"},
+        {"role": "user", "content": "我觉得有点暗"},
+    ]
+    with pytest.raises(ValueError, match="unsupported residential observation schema"):
+        preview.read_observation(messages)
+    assert preview.read_observation(messages[1:]) is None
