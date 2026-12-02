@@ -1,6 +1,6 @@
 # 办公室 Yeelight 接入与两端 Codex 交接
 
-**办公室接入入口（2026-12-02）**　办公室已安装 0.3.15，待启用配置包含四盏灯、窗帘和面板、继电器触点。窗帘与触点的独立评分凭据已在网页主机和现场核对。原 Windows 网页经 DGX 再次取得办公室传感器读数；现场写策略、控制转发、实物写后读回和独立笔记本验收待完成。[唯一接入与验收说明](https://github.com/sudoprivacy/local-decision-models/blob/4bb8c533e9328009c90e8e315af5ff32630eeea2/docs/office-yeelight-runbook.md)
+**办公室接入入口（2026-12-02）**　办公室已安装 0.3.16，现场工具已为 10 路触点和 1 台窗帘生成待确认清单。原 Windows 网页复测显示 13 台设备均在线。现场写策略、控制转发、实物写后读回和独立笔记本验收仍待完成。[唯一接入与验收说明](https://github.com/sudoprivacy/local-decision-models/blob/a024af00ff2d07c54007ae10021dda703d3f876c/docs/office-yeelight-runbook.md)
 
 ### 11 月交接记录
 
