@@ -58,6 +58,11 @@ def test_authorized_queries_read_the_bound_gateway_each_time(monkeypatch):
             server.config["read_nodes"] = [
                 {"label": "演示", "room_id": 201, "node_id": 101, "product_type": mock.nodes[0]["pt"]}
             ]
+            code, full = query(request, path="/room-observation")
+            assert code == 200 and full["request_id"] == request["request_id"]
+            room_lamp, = full["devices"]
+            assert room_lamp["demo_lamp"] is True and room_lamp["product_type"] == mock.nodes[0]["pt"]
+            assert not ({"node_id", "gateway_identity", "room_id"} & room_lamp.keys())
             code, readings = query(request, path="/site-observations")
             assert code == 200 and readings["request_id"] == request["request_id"]
             assert [row["label"] for row in readings["devices"]] == ["演示"]

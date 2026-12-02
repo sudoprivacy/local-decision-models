@@ -156,3 +156,29 @@ def test_observed_power_goes_into_scorer_without_fixture_state(power, lamp_name)
     )
     with pytest.raises(ValueError):
         preview.read_observation([observation, observation, turn])
+
+def test_room_model_keeps_all_observations_and_original_turn(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    obs = {"observed_at": "2026-01-01T00:00:00+00:00", "devices": [
+        {"label": "灯一", "online": True, "product_type": 3, "state": {"power": False}},
+        {"label": "传感器一", "online": None, "product_type": 138, "state": {}},
+    ]}
+    text = "这边有点暗，能把灯一点亮吗？"
+    def frame(observation):
+        return [{"role": "system", "content": preview.ROOM_OBSERVATION_PREFIX + json.dumps(observation)},
+                {"role":"user", "content":text}]
+    scorer = object.__new__(preview.Scorer)
+    seen = []
+    def choose(state, question, actions):
+        seen.append(state)
+        assert state["用户原话"] == text and set(state["设备"]) == {"灯一", "传感器一"}
+        assert state["设备"]["传感器一"]["illuminance_lux"] is None
+        return ("灯一" if len(seen) == 1 else "turn_on"), 5
+    scorer.choose = choose
+    result = scorer.observed_room(text, preview.read_observation(frame(obs)))
+    assert (result["target"], result["action"], result["inference_ms"], result["executed"]) == ("灯一","turn_on",10,False)
+    assert len(seen) == 2 and seen[1]["选中的设备"] == "灯一"
+    with pytest.raises(ValueError):
+        preview.read_observation(frame({**obs, "devices": [{**obs["devices"][0], "node_id": 123}]}))
+    with pytest.raises(ValueError):
+        preview.read_observation(frame({**obs, "devices": [obs["devices"][0], obs["devices"][0]]}))

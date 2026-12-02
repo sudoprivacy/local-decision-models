@@ -20,6 +20,7 @@ MAX_ENVELOPE = 2 * 1024 * 1024
 OBSERVATION_PREFIX = "residential.lamp.observation.v1\n"
 CURTAIN_OBSERVATION_PREFIX = "residential.curtain.observation.v1\n"
 DEVICE_QUERY_PREFIX = "residential.device.query.v1\n"
+ROOM_OBSERVATION_PREFIX = "residential.room.observation.v1\n"
 CHANNEL_OBSERVATION_PREFIX = "residential.channel.observation.v1\n"
 
 
@@ -31,13 +32,19 @@ def read_observation(messages):
         and m.get("role") == "system"
         and isinstance(m.get("content"), str)
         and m["content"].startswith(
-            (OBSERVATION_PREFIX, CURTAIN_OBSERVATION_PREFIX, DEVICE_QUERY_PREFIX, CHANNEL_OBSERVATION_PREFIX)
+            (OBSERVATION_PREFIX, CURTAIN_OBSERVATION_PREFIX, DEVICE_QUERY_PREFIX, CHANNEL_OBSERVATION_PREFIX, ROOM_OBSERVATION_PREFIX)
         )
     ]
     if not frames:
         return None
     if len(messages) != 2 or len(frames) != 1:
         raise ValueError("one observation and one user turn required")
+    if frames[0].startswith(ROOM_OBSERVATION_PREFIX):
+        from home_room_selection import room_state
+
+        obs = json.loads(frames[0][len(ROOM_OBSERVATION_PREFIX):])
+        room_state(obs)
+        return obs
     if frames[0].startswith(CHANNEL_OBSERVATION_PREFIX):
         obs = json.loads(frames[0][len(CHANNEL_OBSERVATION_PREFIX) :])
         if (
@@ -196,6 +203,16 @@ class Scorer:
             },
             list(CHOICES),
         )
+
+    def observed_room(self, text, snapshot):
+        from home_room_selection import select_room_action
+
+        def choose(inputs, question, options):
+            return self.choose(inputs, {"question": question, "options": list(options.values())}, list(options))
+
+        selected = select_room_action(text, snapshot, choose)
+        return {"mode": "advice", "model": MODEL, "observed_at": snapshot["observed_at"],
+                **selected, "executed": False}
 
     def observed_power(self, text, obs):
         # For this advice interface, the caller has just queried the bound gateway.
@@ -428,6 +445,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if observation is None:
                 result = self.server.score(text, reference)
+            elif "devices" in observation:
+                result = self.server.score.observed_room(text, observation)
             elif "contact_closed" in observation:
                 result = self.server.score.observed_channel(text, observation)
             elif "device_kind" in observation:

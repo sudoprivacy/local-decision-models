@@ -54,7 +54,7 @@ def observe(config):
     }
 
 
-def observe_devices(config):
+def observe_devices(config, *, for_model=False):
     allowed = config["read_nodes"]
     reader = registered_gateway_reader(config)
     topology = reader.query("gateway_get.topology")
@@ -63,6 +63,8 @@ def observe_devices(config):
     # All references are discarded before returning the observation.
     normalized = build_home_profile({"nodes": nodes}, "0" * 32, when)["collections"]["nodes"]
     by_id = {node["id"]: row for node, row in zip(nodes, normalized, strict=True)}
+    if len(by_id) != len(nodes):
+        raise ValueError("Duplicate node identifier")
     devices = []
     for binding in allowed:
         identifier = binding["node_id"]
@@ -72,13 +74,22 @@ def observe_devices(config):
         row = by_id[identifier]
         if row["product_type"] != binding["product_type"]:
             raise ValueError("Registered device changed type")
-        devices.append(
-            {
-                "label": binding["label"],
-                "online": row["online"],
-                "state": row["state"] if row["online"] is True else {},
-            }
-        )
+        device = {
+            "label": binding["label"],
+            "online": row["online"],
+            "state": row["state"] if row["online"] is True else {},
+        }
+        if for_model:
+            device["product_type"] = row["product_type"]
+            if row["product_type"] == 3 and identifier == config["node_id"]:
+                device["demo_lamp"] = True
+            name = entries[0].get("n")
+            if (isinstance(name, str) and 1 <= len(name) <= 50 and name.isprintable() and name.strip() == name
+                    and sum(n.get("n") == name for n in nodes) == 1
+                    and sum(t.get("n") == name and t.get("nt") == 2 for t in topology) == 1
+                    and any(n["id"] == identifier and n.get("n") == name for n in nodes)):
+                device["display_name"] = name
+        devices.append(device)
     return {"devices": devices, "observed_at": when}
 
 
@@ -126,7 +137,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         self.connection.settimeout(5)
-        if self.path not in ("/lamp-status", "/site-observations", "/named-lamps"):
+        if self.path not in ("/lamp-status", "/site-observations", "/named-lamps", "/room-observation"):
             return self.send_error(404)
         if not hmac.compare_digest(self.headers.get("Authorization", "").encode(), self.server.auth):
             return self.send_error(403)
@@ -151,7 +162,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_error(400)
         try:
             reader = {"/lamp-status": observe, "/site-observations": observe_devices, "/named-lamps": named_lamps}
-            observation = reader[self.path](config)
+            if self.path == "/room-observation":
+                observation = observe_devices(config, for_model=True)
+            else:
+                observation = reader[self.path](config)
             body = json.dumps({"request_id": nonce, **observation}, allow_nan=False).encode()
         except (OSError, ValueError, DomainError):
             return self.send_error(503)

@@ -1,0 +1,125 @@
+"""Build the registered room context and score target and action without any device transport."""
+
+from datetime import datetime
+
+# Product types and field names are from the Yeelight normalizer. A channel's
+# contact state does not identify the downstream load.
+FIELDS = {
+    3: ("power", "brightness_percent", "color_temperature_kelvin"),
+    6: ("position_percent", "target_position_percent", "travel_calibrated", "fully_open_at_percent"),
+    7: ("channel_power",),
+    13: ("channel_power",),
+    138: ("motion_detected", "illuminance_lux", "occupancy"),
+}
+KINDS = {3: "色温灯", 6: "窗帘", 7: "继电器", 13: "开关面板", 138: "移动照度传感器"}
+OPERATIONS = {
+    3: {
+        "read": "查询灯态",
+        "turn_on": "开灯",
+        "turn_off": "关灯",
+        "brighten": "调亮",
+        "dim": "调暗",
+        "warmer": "调暖色温",
+        "cooler": "调冷色温",
+    },
+    6: {"read": "查询位置", "open": "打开窗帘", "close": "关闭窗帘", "position": "设置指定位置"},
+    7: {"read": "查询触点状态", "close_contact": "闭合指定触点", "open_contact": "断开指定触点"},
+    13: {"read": "查询触点状态", "close_contact": "闭合指定触点", "open_contact": "断开指定触点"},
+    138: {"read_lux": "查询照度", "read_motion": "查询移动情况"},
+}
+SPECIAL = {
+    "clarify": "追问目标或意图",
+    "future_rule": "设置将来执行的规则",
+    "unsupported": "无合适设备或能力",
+}
+
+
+def room_state(snapshot):
+    if not isinstance(snapshot, dict) or set(snapshot) != {"devices", "observed_at"}:
+        raise ValueError("expected a registered room observation")
+    if (
+        not isinstance(snapshot["observed_at"], str)
+        or datetime.fromisoformat(snapshot["observed_at"]).tzinfo is None
+    ):
+        raise ValueError("expected a timezone-aware gateway read time")
+    if not isinstance(snapshot["devices"], list) or not 1 <= len(snapshot["devices"]) <= 13:
+        raise ValueError("expected up to 13 devices in this office")
+    devices = {}
+    kinds = {}
+    for row in snapshot["devices"]:
+        required = {"label", "product_type", "online", "state"}
+        if not isinstance(row, dict) or not required <= row.keys() <= required | {
+            "display_name",
+            "demo_lamp",
+        }:
+            raise ValueError("invalid registered device fields")
+        name = row["label"]
+        product = row["product_type"]
+        if (
+            type(product) is not int
+            or product not in FIELDS
+            or not isinstance(name, str)
+            or not 1 <= len(name) <= 50
+            or not name.isprintable()
+            or name != name.strip()
+            or name in devices
+            or name in SPECIAL
+        ):
+            raise ValueError("unknown product type or ambiguous room label")
+        online = row["online"]
+        if online is not None and type(online) is not bool:
+            raise ValueError("invalid online flag")
+        props = row["state"]
+        if not isinstance(props, dict) or set(props) - set(FIELDS[product]):
+            raise ValueError("unexpected device state fields")
+        for key, value in props.items():
+            if value is None:
+                continue
+            if key == "channel_power":
+                if not isinstance(value, dict) or not all(
+                    channel in ("1", "2", "3", "4", "5", "6") and (state is None or type(state) is bool)
+                    for channel, state in value.items()
+                ):
+                    raise ValueError("invalid channel states")
+            elif key in {"power", "travel_calibrated", "motion_detected", "occupancy"}:
+                if type(value) is not bool:
+                    raise ValueError("invalid switch or sensor value")
+            elif type(value) not in (int, float) or not 0 <= value <= 1_000_000:
+                raise ValueError("invalid numeric room reading")
+        if online is not True:
+            props = {}
+        devices[name] = {"类型": KINDS[product], "在线": online, **{k: props.get(k) for k in FIELDS[product]}}
+        if "display_name" in row:
+            alias = row["display_name"]
+            if (
+                not isinstance(alias, str)
+                or not 1 <= len(alias) <= 50
+                or not alias.isprintable()
+                or alias.strip() != alias
+            ):
+                raise ValueError("invalid display name")
+            devices[name]["网关名称"] = alias
+        if "demo_lamp" in row:
+            if row["demo_lamp"] is not True or product != 3:
+                raise ValueError("invalid demo lamp designation")
+            devices[name]["演示灯"] = True
+        kinds[name] = product
+    return {
+        "网关读取时间": snapshot["observed_at"],
+        "设备": devices,
+        "各类型能力": {KINDS[p]: list(OPERATIONS[p].values()) for p in sorted(set(kinds.values()))},
+        "说明": "null 表示未知。触点与实际负载对应关系未知。未来规则不应立即执行。",
+    }, kinds
+
+
+def select_room_action(text, snapshot, choose):
+    state, kinds = room_state(snapshot)
+    inputs = {**state, "用户原话": text}
+    targets = {**{name: "选择" + name for name in kinds}, **SPECIAL}
+    target, elapsed = choose(inputs, "根据全室状态，应该针对哪台设备，还是需要其他处理？", targets)
+    action = target
+    if target in kinds:
+        options = {**OPERATIONS[kinds[target]], "keep": "保持当前状态", **SPECIAL}
+        action, t = choose({**inputs, "选中的设备": target}, "接下来应做什么？", options)
+        elapsed += t
+    return {"target": target, "action": action, "inference_ms": elapsed}

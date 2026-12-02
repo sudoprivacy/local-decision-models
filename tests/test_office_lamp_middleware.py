@@ -42,6 +42,25 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
         )
         return self.route(request).result[0].content
 
+    def test_room_advice_routes_unmatched_language_before_lamp_command_matching(self):
+        from langchain_core.messages import AIMessage, HumanMessage
+        from unittest.mock import Mock
+
+        self.binding.write_text(json.dumps({"actor":"test-user","thread":"test-thread","room_advice":True}))
+        text = "我觉得有点暗"
+        request = SimpleNamespace(model=Mock(model_name="home-decision-9b", openai_api_base="http://127.0.0.1:18769/v1"),
+                                  state={"messages":[HumanMessage(content=text,id="test")]})
+        snap = {"observed_at":"2026-01-01T00:00:00+00:00","devices":[{"label":"合成灯","product_type":3,"online":True,"state":{"power":False}}]}
+        request.model.invoke.return_value = AIMessage(content=json.dumps({
+            "mode":"advice","model":"home-decision-9b","observed_at":snap["observed_at"],
+            "target":"clarify","action":"clarify","inference_ms":10,"executed":False}))
+        with patch.dict(self.route.__globals__, {"read_status":Mock(return_value=snap)}):
+            reply = self.route(request)
+        self.assertIn("请说明",reply.result[0].content)
+        frame, user = request.model.invoke.call_args.args[0]
+        self.assertEqual(user.content,text)
+        self.assertEqual(json.loads(frame.content.split("\n",1)[1]),snap)
+
     def test_unconnected_socket_reports_nothing_sent(self):
         with socket.socket() as reserved:
             reserved.bind(("127.0.0.1", 0))

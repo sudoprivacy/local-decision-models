@@ -69,7 +69,7 @@ def device_readback(rows, query, when):
 
 def read_status(
     policy, *, all_devices=False, curtain_observation=False, lamp_observation=False, query=None, channel=None,
-    named_lamp=None,
+    named_lamp=None, room=False,
 ):
     binding = policy.get("status")
     if not binding:
@@ -86,12 +86,12 @@ def read_status(
         connected = True
         conn.request(
             "POST",
-            "/named-lamps" if named_lamp is not None else ("/site-observations" if all_devices else "/lamp-status"),
+            "/room-observation" if room else ("/named-lamps" if named_lamp is not None else ("/site-observations" if all_devices else "/lamp-status")),
             json.dumps(body).encode(),
             {"Authorization": "Bearer " + binding["service_key"], "Content-Type": "application/json"},
         )
         response = conn.getresponse()
-        limit = 65536 if all_devices or named_lamp is not None else 4096
+        limit = 65536 if room or all_devices or named_lamp is not None else 4096
         raw = response.read(limit + 1)
         if response.status == 403:
             return "现场查询服务未接受本次会话的查询授权，当前灯态未知。"
@@ -108,6 +108,42 @@ def read_status(
         if sampled.tzinfo is None:
             raise ValueError("ambiguous observation time")
         when = sampled.astimezone(timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M:%S")
+        if room:
+            rows = receipt["devices"]
+            if not isinstance(rows, list) or not 1 <= len(rows) <= 13 or any(not isinstance(r, dict) for r in rows):
+                raise ValueError("invalid room receipt")
+            allowed = {
+                3: {"power", "brightness_percent", "color_temperature_kelvin"},
+                6: {"position_percent", "target_position_percent", "travel_calibrated", "fully_open_at_percent"},
+                7: {"channel_power"}, 13: {"channel_power"}, 138: {"motion_detected", "illuminance_lux", "occupancy"},
+            }
+            labels = set()
+            for row in rows:
+                required = {"label", "product_type", "online", "state"}
+                if (not required <= row.keys() <= required | {"display_name", "demo_lamp"}
+                        or not isinstance(row["label"], str) or not 1 <= len(row["label"]) <= 50
+                        or row["label"] in labels or type(row["product_type"]) is not int
+                        or not isinstance(row["state"], dict) or row["state"].keys() - allowed[row["product_type"]]):
+                    raise ValueError("unexpected room observation data")
+                if (row["online"] is not None and type(row["online"]) is not bool
+                        or "demo_lamp" in row and (row["demo_lamp"] is not True or row["product_type"] != 3)
+                        or any(not isinstance(row[k], str) or not 1 <= len(row[k]) <= 50
+                               or not row[k].isprintable() or row[k].strip() != row[k]
+                               for k in ("label", "display_name") if k in row)):
+                    raise ValueError("invalid room device metadata")
+                for key, value in row["state"].items():
+                    if key == "channel_power":
+                        if not isinstance(value, dict) or any(
+                            k not in {"1", "2", "3", "4", "5", "6"} or (v is not None and type(v) is not bool)
+                            for k, v in value.items()
+                        ):
+                            raise ValueError("invalid channel values")
+                    elif value is not None and type(value) not in (int, float, bool):
+                        raise ValueError("invalid property value")
+                labels.add(row["label"])
+            if not -5 <= (datetime.now(timezone.utc) - sampled).total_seconds() <= 30:
+                return "整房间读数已过期，请重新查询。"
+            return {"devices": rows, "observed_at": receipt["observed_at"]}
         if named_lamp is not None:
             rows = receipt["lamps"]
             if not isinstance(rows, list) or len(rows) > 64:
@@ -478,6 +514,49 @@ def web_curtain_score(request, policy, message, text):
         return "本次未取得与现场位置匹配的 DGX 窗帘评分。"
 
 
+def room_advice(request, policy, text):
+    if not registered_model(request, policy):
+        return "此会话尚未连接登记的住宅模型。"
+    snapshot = read_status(policy, room=True)
+    if not isinstance(snapshot, dict):
+        return snapshot
+    frame = "residential.room.observation.v1\n" + json.dumps(snapshot, ensure_ascii=False)
+    try:
+        answer = request.model.invoke([SystemMessage(content=frame), HumanMessage(content=text)])
+        result = json.loads(answer.text)
+        if (not isinstance(result, dict) or result.get("mode") != "advice" or result.get("executed") is not False
+                or result.get("model") != "home-decision-9b" or result.get("observed_at") != snapshot["observed_at"]
+                or type(result.get("inference_ms")) is not int or result["inference_ms"] < 0):
+            raise ValueError("unmatched room decision")
+        target, action = result["target"], result["action"]
+        special = {"clarify": "请说明想调整的设备或位置。", "future_rule": "这是一条未来规则，创建规则的功能尚未启用。",
+                   "unsupported": "此房间尚无对应的已登记设备或能力。"}
+        if target in special and action == target:
+            return special[target]
+        row, = (r for r in snapshot["devices"] if r["label"] == target)
+        if action in special:
+            return special[action]
+        names = {"read": "查询状态", "turn_on": "开灯", "turn_off": "关灯", "brighten": "调亮", "dim": "调暗",
+                 "warmer": "调暖色温", "cooler": "调冷色温", "open": "打开窗帘", "close": "关闭窗帘",
+                 "position": "设置位置", "close_contact": "闭合触点", "open_contact": "断开触点",
+                 "read_lux": "查询照度", "read_motion": "查询移动情况", "keep": "保持当前状态"}
+        if action in ("read", "read_lux", "read_motion"):
+            values = row["state"]
+            if row["online"] is not True:
+                return f"{target} 的在线状态未确认，当前读数未知。"
+            if action == "read_lux":
+                value = values.get("illuminance_lux")
+                value = f"{value} 勒克斯" if type(value) in (int, float) else "未知"
+            elif action == "read_motion":
+                value = {True: "检测到移动", False: "未检测到移动", None: "未知"}[values.get("motion_detected")]
+            else:
+                value = json.dumps(values, ensure_ascii=False)
+            return f"{target} · {value}（网关读取时间 {snapshot['observed_at']}）"
+        return f"住宅模型建议对{target}执行「{names[action]}」。本次为预览，未操作设备。"
+    except (APIError, OSError, KeyError, TypeError, ValueError):
+        return "未取得与本次整房间读数匹配的模型回执。"
+
+
 def route(request):
     policy_path = Path(
         os.environ.get("MOSSWORK_LAMP_BINDING", str(Path.home() / ".mosswork/office-lamp-binding.json"))
@@ -502,6 +581,10 @@ def route(request):
         and text[0].get("type") == "text"
     ):
         text = text[0].get("text")
+    if policy.get("room_advice") is True:
+        if not isinstance(text, str) or not 1 <= len(text.strip()) <= 512:
+            return ModelResponse(result=[AIMessage(content="请用简短文字说明办公室设备请求。")])
+        return ModelResponse(result=[AIMessage(content=room_advice(request, policy, text))])
     if isinstance(text, str) and text.strip() in STATUS_REQUESTS:
         return ModelResponse(result=[AIMessage(content=read_status(policy))])
     if isinstance(text, str) and text.strip() == "查看办公室设备状态":
