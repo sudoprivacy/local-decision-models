@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DGX Spark 到办公室怎么接</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#101819;color:#edf5ee;font:17px/1.65 "Source Sans 3","Microsoft YaHei",sans-serif}main{max-width:760px;margin:auto;padding:32px 22px 48px}h1,h2,h3,p,figure{margin:0}h1{font-size:clamp(28px,6vw,45px);line-height:1.25}h2{font-size:22px;margin-top:30px}header p{margin-top:12px;color:#d5e3dc}figure{padding:12px;background:#1b2929;border:1px solid #425753;border-radius:12px;margin-top:13px}svg{display:block;width:100%;height:auto}figcaption{color:#ccdcd5;font-size:15px;margin:6px 5px 1px}ol{margin:10px 0 0;padding-left:1.6em}li{padding-left:.3em;margin-bottom:13px}li::marker{color:#a5e578;font-weight:bold}li strong{color:white}.reply{border-left:4px solid #b2ea86;padding:10px 16px;background:#22352e;margin-top:14px;border-radius:0 8px 8px 0}.reply p{color:#d1e4da}a{color:#b8eaca}footer{margin-top:26px;font-size:14px;color:#c1cec8}@media(max-width:480px){main{padding:24px 14px 35px}figure{padding:6px}figcaption{font-size:14px}}
+</style>
+<main>
+<header><h1>DGX Spark 到办公室怎么接</h1><p>请带上主机、随机器配的 240 W 电源和一根普通网线。现场只需接线、开机，把结果回在易来群里。软件由我们远程检查。</p></header>
+<h2>先认主机背面</h2>
+<figure>
+<svg viewBox="0 0 620 185" role="img" aria-labelledby="rear-title"><title id="rear-title">从背面看，左侧是开机键和专用电源口，中间偏右是普通网口。最右两个高速接口留空。</title>
+<rect x="10" y="56" width="600" height="78" rx="13" fill="#344544" stroke="#8eaaa0" stroke-width="2"/>
+<g fill="#101819" stroke="#98ada6" stroke-width="3"><circle cx="46" cy="96" r="11" stroke="#b2ea86"/><rect x="78" y="88" width="41" height="16" rx="8" stroke="#b2ea86"/><rect x="142" y="89" width="35" height="14" rx="7"/><rect x="186" y="89" width="35" height="14" rx="7"/><rect x="230" y="89" width="35" height="14" rx="7"/><path d="M286 86h53v13l-7 6h-39l-7-6z"/><path d="M365 78h50v31h-11v7h-28v-7h-11z" stroke="#b2ea86"/><rect x="445" y="80" width="60" height="30" rx="3"/><rect x="518" y="80" width="60" height="30" rx="3"/></g>
+<g fill="none" stroke="#b2ea86" stroke-width="2"><path d="M46 83V43"/><path d="M99 107v36l22 9"/><path d="M390 77V43"/></g>
+<g font-family="sans-serif" font-size="23" font-weight="bold" fill="#d6ffb9"><text x="14" y="32">开机键</text><text x="120" y="168">电源口</text><text x="334" y="32">网口 RJ-45</text></g>
+</svg><figcaption>示意图按背面接口顺序绘制。普通网线有塑料卡扣，插在 HDMI 和右侧两个大接口之间的网口。</figcaption>
+</figure>
+<h2>按这个顺序接</h2>
+<ol>
+<li><strong>接网线。</strong>一端插 DGX 的 RJ-45 网口，另一端插办公室交换机或路由器空闲的 LAN 口。选与演示电脑（跳板机）能互通、能上网的办公网络。保留演示电脑和易来网关原有接线。</li>
+<li><strong>接原装电源。</strong>把原装适配器接墙上电源，USB-C 电源线插入主机背面靠近开机键的电源口。将主机放在通风的桌面。</li>
+<li><strong>开机。</strong>如果主机还没亮，短按一次开机键。让主机、电源和网线保持连接；演示电脑也请保持开机联网。</li>
+</ol>
+<section class="reply"><strong>接完后，在易来群回「DGX 已接网线并开机」。</strong><p>如果开不了机、网口找不到或没有空闲 LAN 口，请发一张主机背面和网线另一端的照片。我们据此处理。</p></section>
+<footer>接口实物图见 <a href="https://www.nvidia.com/content/dam/en-zz/Solutions/dgx-spark/DGX-Spark-Quick-Start-Guide.pdf#page=5">NVIDIA 快速入门指南第 5 页</a>。</footer>
+</main>
+</html>
