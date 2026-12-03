@@ -10,7 +10,7 @@
 
 到场后，维护人员先从独立管理通道登录 DGX，检查有线接口链路与 DHCP 地址，然后从跳板机解析主机名并核对已固定的主机公钥。若办公室未转发本地主机名解析，使用管理通道查得的有线地址，保留原有指纹校验。启动跳板机的模型隧道后，先从跳板机取得两种灯态的真实评分，再为员工会话配置模型与设备授权，完成一次网页开灯、现场读回、恢复及复读。员工网页与同事笔记本分别验收。
 
-现场维护入口为维护电脑上的 `ssh dgx-office`。在 DGX 上用 `nmcli device status` 确认有线接口已连接，再用 `ip -4 addr show dev enP7s7` 读地址。办公室 Windows 已预置专用客户端配置；以下命令在该跳板机的项目安装账号下运行，隧道绑定在回环地址。
+现场维护入口为维护电脑上的 `ssh dgx-office`。在 DGX 上用 `nmcli device status` 确认有线接口已连接，再用 `ip -4 addr show dev enP7s7` 读地址。办公室 Windows 已预置专用客户端配置和计划任务 `MossWork-DGX-LAN-Model`。核对的任务定义使用交互登录身份，每两分钟检查一次，已有实例运行时跳过。验收时需保持该 Windows 用户已登录。也可在同一用户的终端直接运行以下命令，隧道绑定在回环地址。
 
 ```powershell
 ssh -N -T -F "$env:USERPROFILE/.ssh/dgx-office-model.conf" dgx-office-model
