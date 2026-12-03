@@ -418,13 +418,23 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "action",
-        choices=["install", "resume", "uninstall", "start", "status", "status-ui", "stop", "choose"],
+        choices=["install", "resume", "uninstall", "start", "status", "status-ui", "stop", "choose", "reconcile"],
         default="start",
         nargs="?",
     )
     parser.add_argument("--profile", type=Path)
     opt = parser.parse_args()
     with installation_lock():
+        if opt.action == "reconcile":
+            from site_lamp_turn import reconcile_closed_open
+
+            if opt.profile:
+                raise ValueError("Reconcile uses the currently installed site profile")
+            profile = Path(json.loads((DATA / "enrolled.json").read_bytes())["profile"])
+            config = validated_configs(profile).get("turn")
+            if not config or config != json.loads((DATA / "turn.json").read_bytes()):
+                raise ValueError("Active control configuration does not match enrollment")
+            return reconcile_closed_open(config)
         if opt.action in ("stop", "uninstall"):
             stop(PORTS)
             if opt.action == "uninstall":

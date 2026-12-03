@@ -1,0 +1,62 @@
+"""One native write, followed by matching, stale or conflicting mesh reports."""
+
+import importlib.util
+from collections import namedtuple
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+
+spec = importlib.util.spec_from_file_location(
+    "field_cli", Path(__file__).resolve().parents[1] / "packaging/office-windows/field_cli.py"
+)
+wrapper = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(wrapper)
+State = namedtuple("State", "power brightness color_temperature")
+
+
+@pytest.mark.parametrize("action", ["apply", "restore"])
+@pytest.mark.parametrize("scenario", ["immediate", "late", "unchanged", "other_brightness", "other_kelvin", "no_ack"])
+def test_mesh_response_after_single_write(action, scenario, monkeypatch):
+    clock = 0.0
+    writes = []
+    times = []
+    initial = State(action == "restore", 100, 4000)
+    expected = initial._replace(power=not initial.power)
+    policy = SimpleNamespace(node_id=42)
+
+    def advance(seconds):
+        nonlocal clock
+        clock += seconds
+
+    def state(reader, policy):
+        times.append(clock)
+        if not writes:
+            return initial
+        if scenario == "immediate" or (scenario == "late" and clock >= 2.986):
+            return expected
+        if scenario == "other_brightness":
+            return expected._replace(brightness=60)
+        if scenario == "other_kelvin":
+            return expected._replace(color_temperature=3500)
+        return initial
+
+    def exchange(host, port, request, timeout):
+        writes.append(request)
+        return {"result": "error" if scenario == "no_ack" else "ok"}
+
+    field = SimpleNamespace(_state=state, exchange=exchange)
+
+    def main(arguments):
+        assert field._state(None, policy) == initial
+        field.exchange("fixture", 0, {"method": "gateway_set.prop", "nodes": [
+            {"id": 42, "nt": 2, "set": {"p": expected.power}}
+        ]}, 1)
+        return field._state(None, policy) == expected
+
+    field.main = main
+    monkeypatch.setattr(wrapper, "time", SimpleNamespace(monotonic=lambda: clock, sleep=advance))
+    assert wrapper.run(field, [action, "--confirm", "local-test"]) is (scenario in {"immediate", "late"})
+    assert len(writes) == 1 and field.exchange is exchange and field._state is state
+    assert times[-1] == {"late": 3.0, "unchanged": 6.0}.get(scenario, 0.0)

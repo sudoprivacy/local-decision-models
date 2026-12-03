@@ -428,7 +428,7 @@ def test_field_wrapper_records_real_return_values_without_issuing_extra_io(tmp_p
 import json
 from types import SimpleNamespace
 
-def exchange(request):
+def exchange(host, port, request, timeout):
     return {"result": "ok", "unrelated": "private"}
 
 def _state(power, brightness):
@@ -436,8 +436,8 @@ def _state(power, brightness):
 
 def main(args):
     _state(False, 100)
-    exchange({"method": "gateway_get.node"})
-    exchange({"method": "gateway_set.prop"})
+    exchange("loopback", 0, {"method": "gateway_get.node"}, 1)
+    exchange("loopback", 0, {"method": "gateway_set.prop"}, 1)
     _state(True, 60)
     _state(True, 60)
     print(json.dumps(dict(trial_id=args[-1], status="manual_recovery", requested_power="on",
@@ -495,6 +495,48 @@ def test_repeatable_grant_holds_after_ambiguous_write(tmp_path):
         body = dict(actor="a", thread="t", text="打开办公室演示灯", message=message)
         assert site.run_turn(cfg, body, device, score)["status"] == "pending_reconciliation"
     assert operations == ["prepare", "apply"]
+
+
+def test_same_native_manual_closure_releases_only_future_messages(tmp_path):
+    cfg = dict(actor="a", thread="t", environment="fixture", ledger=tmp_path / "turn.sqlite",
+               grant="g", grant_mode="repeatable", expires_at=time.time() + 300)
+    req = dict(actor="a", thread="t", text="打开办公室演示灯", message="first")
+    calls = []
+    status = dict(trial_id="trial-one", requested_power="on", restore_power="off",
+                  write_attempts_upper_bound=1, last_write_acknowledged=True)
+
+    def device(cfg, action, *args):
+        calls.append(action)
+        if action == "prepare":
+            return dict(status, status="prepared", write_attempts_upper_bound=0,
+                        confirmation_expires_at_unix=time.time() + 60)
+        assert action == "apply"
+        return dict(status, status="manual_recovery", last_error_code="lamp_readback_mismatch")
+
+    def run(message):
+        return site.run_turn(cfg, {**req, "message": message}, device,
+                             lambda *_: dict(model_action="turn_on", inference_ms=1))
+
+    original = run("first")
+    assert original["status"] == "pending_reconciliation"
+    held = run("already-held")
+    assert held["executed"] is False
+    closed = dict(status, status="manual_closed")
+    for change in ({"trial_id": "other"}, {"status": "manual_recovery"},
+                   {"write_attempts_upper_bound": True}, {"last_write_acknowledged": False}):
+        with pytest.raises(ValueError):
+            site.reconcile_closed_open(cfg, lambda *_: {**closed, **change})
+
+    def check(cfg, action):
+        assert action == "status"
+        return closed
+
+    for _ in range(2):
+        assert site.reconcile_closed_open(cfg, check)["device_commands_sent"] == 0
+    assert run("first") == original and run("already-held") == held
+    assert calls == ["prepare", "apply"]
+    run("fresh")
+    assert calls == ["prepare", "apply", "prepare", "apply"]
 
 
 def test_revocation_during_inference_suppresses_dispatch(tmp_path):

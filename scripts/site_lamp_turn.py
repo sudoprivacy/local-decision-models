@@ -127,6 +127,41 @@ def write_outcome(receipt, trial, *, opening):
     return {"status": expected, "executed": True if ack else None, "gateway_ack": ack, "power_after": opening}
 
 
+def create_recovery_table(db):
+    db.execute("CREATE TABLE IF NOT EXISTS verified_recoveries (cycle TEXT PRIMARY KEY, "
+               "trial_id TEXT NOT NULL, verified_at REAL NOT NULL)")
+
+
+def reconcile_closed_open(config, call_device=device):
+    """Record independent field closure without changing the original web receipt."""
+    if config.get("grant_mode") != "repeatable":
+        raise ValueError("Requires an installed repeatable grant")
+    with closing(sqlite3.connect(config["ledger"], timeout=5)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute(
+            "SELECT m.cycle,p.trial_id,t.receipt FROM grant_messages m "
+            "LEFT JOIN prepared p ON p.grant_id=m.cycle LEFT JOIN trials t ON t.grant_id=m.cycle "
+            "WHERE m.enrollment=? AND m.kind='open' AND m.refusal IS NULL ORDER BY m.rowid DESC LIMIT 1",
+            (config["grant"],),
+        ).fetchone()
+        if not row or not row[1] or not row[2]:
+            raise ValueError("Missing correlated open receipt")
+        cycle, trial, raw = row
+        receipt = json.loads(raw)
+        if not (receipt.get("status") == "pending_reconciliation" and receipt.get("gateway_ack") is True
+                and receipt.get("readback_matched") is False and receipt.get("power_before") is False):
+            raise ValueError("Open did not report an acknowledged readback mismatch")
+        field = call_device(config, "status")
+        if not (field.get("trial_id") == trial and field.get("status") == "manual_closed"
+                and field.get("requested_power") == "on" and field.get("restore_power") == "off"
+                and type(field.get("write_attempts_upper_bound")) is int and field["write_attempts_upper_bound"] == 1
+                and field.get("last_write_acknowledged") is True):
+            raise ValueError("The same field operation has no verified closure")
+        create_recovery_table(db)
+        db.execute("INSERT OR IGNORE INTO verified_recoveries VALUES (?,?,?)", (cycle, trial, time.time()))
+    return {"status": "independent_recovery_verified", "device_commands_sent": 0}
+
+
 def reserve_repeatable(db, config, message, opening, restore_for):
     """Bind this message to exactly one open/restore cycle, including rejected requests."""
     kind = "open" if opening else "restore"
@@ -163,9 +198,11 @@ def reserve_repeatable(db, config, message, opening, restore_for):
             return row[2], row[3]
         if db.execute("SELECT 1 FROM trials WHERE grant_id=?", (enrollment,)).fetchone():
             raise PermissionError("register a separate repeatable grant")
+        create_recovery_table(db)
         latest = db.execute(
-            "SELECT m.message,m.cycle,t.receipt,r.receipt FROM grant_messages m "
+            "SELECT m.message,m.cycle,t.receipt,r.receipt,v.trial_id FROM grant_messages m "
             "LEFT JOIN trials t ON t.grant_id=m.cycle LEFT JOIN restorations r ON r.grant_id=m.cycle "
+            "LEFT JOIN verified_recoveries v ON v.cycle=m.cycle "
             "WHERE m.enrollment=? AND m.kind='open' AND m.refusal IS NULL ORDER BY m.rowid DESC LIMIT 1",
             (enrollment,),
         ).fetchone()
@@ -174,7 +211,7 @@ def reserve_repeatable(db, config, message, opening, restore_for):
             if latest:
                 state = json.loads(latest[2])["status"] if latest[2] else "pending_reconciliation"
                 restored = latest[3] and json.loads(latest[3])["status"] == "restored"
-                if state == "pending_reconciliation":
+                if state == "pending_reconciliation" and latest[4] is None:
                     refusal = "pending_reconciliation"
                 elif state == "applied" and not restored:
                     refusal = "restore_required"

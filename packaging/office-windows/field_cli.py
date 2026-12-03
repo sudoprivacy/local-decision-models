@@ -9,46 +9,77 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 
+# The office gateway can acknowledge a write before its mesh reports the new power.
+READBACK_WINDOW_SECONDS = 6.0
+READBACK_INTERVAL_SECONDS = 1.0
+
+
 def run(field, args):
-    # This process runs exactly one native CLI command. Observe existing function
-    # returns so that recording a sample never requests another read or write.
-    state_code = getattr(getattr(field, "_state", None), "__code__", None)
-    exchange_code = getattr(getattr(field, "exchange", None), "__code__", None)
-    if not (len(args) >= 3 and args[-3] in ("apply", "restore") and args[-2] == "--confirm"
-            and state_code and exchange_code and sys.getprofile() is None):
+    if not (len(args) >= 3 and args[-3] in ("apply", "restore") and args[-2] == "--confirm"):
         return field.main(args)
-    events = []
-    start = time.perf_counter_ns()
 
-    def record(frame, event, value):
-        if event != "return" or len(events) >= 12:
-            return
-        if frame.f_code is state_code:
-            row = {"event": "read"}
-            power = getattr(value, "power", None)
-            brightness = getattr(value, "brightness", None)
-            kelvin = getattr(value, "color_temperature", None)
-            if type(power) is bool and type(brightness) is int and type(kelvin) is int:
-                row.update(power=power, brightness_percent=brightness, color_temperature_kelvin=kelvin)
-        elif frame.f_code is exchange_code:
-            request = frame.f_locals.get("request")
-            if not isinstance(request, dict) or request.get("method") != "gateway_set.prop":
-                return
-            row = {"event": "write_reply", "ack": value.get("result") == "ok" if isinstance(value, dict) else None}
-        else:
-            return
-        row["elapsed_ms"] = (time.perf_counter_ns() - start) // 1_000_000
-        row["at"] = datetime.now(UTC).isoformat(timespec="milliseconds")
-        events.append(row)
+    read_state, exchange = field._state, field.exchange
+    samples = []
+    start = time.monotonic()
+    before = None
+    pending = None
 
-    sys.setprofile(record)
+    def record(**row):
+        if len(samples) < 12:
+            row["elapsed_ms"] = round((time.monotonic() - start) * 1000)
+            row["at"] = datetime.now(UTC).isoformat(timespec="milliseconds")
+            samples.append(row)
+
+    def read(reader, policy):
+        value = read_state(reader, policy)
+        record(event="read", power=value.power, brightness_percent=value.brightness,
+               color_temperature_kelvin=value.color_temperature)
+        return value
+
+    def read_after_ack(reader, policy):
+        nonlocal before, pending
+        value = read(reader, policy)
+        if pending is None:
+            before = value
+            return value
+
+        node, deadline = pending
+        pending = None
+        # Preserve the native full-state comparison, including real changes to
+        # brightness or temperature. Extend reads only while the old state persists.
+        if policy.node_id == node:
+            while value == before:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                time.sleep(min(READBACK_INTERVAL_SECONDS, remaining))
+                value = read(reader, policy)
+        return value
+
+    def send(host, port, request, timeout):
+        nonlocal pending
+        reply = exchange(host, port, request, timeout)
+        if request.get("method") == "gateway_set.prop":
+            ack = isinstance(reply, dict) and reply.get("result") == "ok"
+            record(event="write_reply", ack=ack)
+            nodes = request.get("nodes", [])
+            if ack and len(nodes) == 1 and before is not None:
+                node = nodes[0]
+                target_power = node.get("set", {}).get("p")
+                if node.get("nt") == 2 and type(target_power) is bool and target_power != before.power:
+                    pending = node["id"], time.monotonic() + READBACK_WINDOW_SECONDS
+        return reply
+
+    # One CLI process handles one confirmed operation. Native code owns authorization,
+    # reservation, the write itself, readback comparison and the durable receipt.
+    field._state, field.exchange = read_after_ack, send
     try:
         return field.main(args)
     finally:
-        sys.setprofile(None)
-        if events:
+        field._state, field.exchange = read_state, exchange
+        if samples:
             try:
-                print("LDM_LAMP_TRACE " + json.dumps(events, separators=(",", ":")), file=sys.stderr)
+                print("LDM_LAMP_TRACE " + json.dumps(samples, separators=(",", ":")), file=sys.stderr)
             except OSError:
                 pass
 
