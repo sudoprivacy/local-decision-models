@@ -22,18 +22,55 @@ from ldm.contracts import DomainError
 from ldm.home_profile import build_home_profile
 
 
-def save_once(path, value, *, pretty=False):
+def grant_runtime_read(path):
+    """The elevated signer and the per-user MSI run with the same user SID."""
+    require_private_paths([path.parent, path])
+    check = r"""
+$ErrorActionPreference = 'Stop'
+$path = $env:LDM_SIGNED_LAMP_FILE
+$sidType = [Security.Principal.SecurityIdentifier]
+$user = [Security.Principal.WindowsIdentity]::GetCurrent().User
+$owners = @('S-1-5-18', 'S-1-5-32-544')
+$write = [Security.AccessControl.FileSystemRights]'Write,Delete,DeleteSubdirectoriesAndFiles,ChangePermissions,TakeOwnership'
+$parent = [IO.Directory]::GetAccessControl([IO.Path]::GetDirectoryName($path))
+$file = [IO.File]::GetAccessControl($path)
+foreach ($acl in @($parent, $file)) {
+    if ($owners -notcontains $acl.GetOwner($sidType).Value) { throw 'Expected an administrator-owned policy location' }
+    foreach ($rule in $acl.GetAccessRules($true, $true, $sidType)) {
+        if ($rule.IdentityReference -eq $user -and $rule.AccessControlType -eq 'Allow' -and ($rule.FileSystemRights -band $write)) {
+            throw 'The service account can modify the policy or its directory'
+        }
+    }
+}
+$readRule = [Security.AccessControl.FileSystemAccessRule]::new($user, 'Read', 'Allow')
+$file.AddAccessRule($readRule)
+[IO.File]::SetAccessControl($path, $file)
+"""
+    powershell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    result = subprocess.run(
+        [powershell, "-NoProfile", "-NonInteractive", "-Command", check],
+        env=dict(os.environ, LDM_SIGNED_LAMP_FILE=str(path)), capture_output=True, timeout=20,
+    )
+    if result.returncode:
+        raise PermissionError("Could not publish a service-readable policy in the administrator-owned directory")
+
+
+def save_once(path, value, *, pretty=False, readable_policy=False):
     """Publish a complete file; Windows rename refuses to replace an existing destination."""
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as temp:
         temporary = Path(temp.name)
     try:
         text = json.dumps(value, ensure_ascii=not pretty, indent=2 if pretty else None)
         temporary.write_text(text, encoding="utf-8")
+        if readable_policy:
+            grant_runtime_read(temporary)
         try:
             os.rename(temporary, path)
         except FileExistsError:
             if json.loads(path.read_bytes()) != value:
                 raise ValueError("An existing record differs; it has been preserved") from None
+            if readable_policy:
+                grant_runtime_read(path)
     finally:
         temporary.unlink(missing_ok=True)
 
@@ -181,7 +218,7 @@ def commission(root, data, profile, phase, case, witness, label=None):
     if os.path.lexists(destination):
         require_private_paths([destination])
     save_once(folder / "witness.json", witness_record)
-    save_once(destination, policy)
+    save_once(destination, policy, readable_policy=True)
     return {"case": case, "policy_verified": True, "device_commands_sent": 0}
 
 

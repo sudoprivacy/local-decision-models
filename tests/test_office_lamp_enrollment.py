@@ -23,6 +23,8 @@ def field(tmp_path, monkeypatch):
     folder.mkdir(parents=True)
     # ACL enforcement is separately exercised by test_office_lamp_credentials.
     monkeypatch.setattr(tool, "require_private_paths", lambda paths: [p.stat() for p in paths])
+    # These state-machine fixtures use a normal user's temporary directory.
+    monkeypatch.setattr(tool, "grant_runtime_read", lambda path: path.stat())
     target = {"gateway_identity": "synthetic", "room_id": 5, "node_id": 101, "product_type": 3}
     common = {"expires_at": time.time() + 900, "actor": "operator", "thread": "demo"}
     (data / "status.json").write_text(
@@ -153,6 +155,43 @@ def test_stale_or_changed_binding_cannot_continue(field):
     with pytest.raises(ValueError, match="valid repeatable"):
         step("begin")
     assert not policy.exists()
+
+
+def test_read_access_is_published_only_for_a_witnessed_matching_policy(field, monkeypatch):
+    import enroll_office_lamp as tool
+
+    step, policy, powers, _ = field
+    changes = []
+
+    def deny_access(path):
+        changes.append(path)
+        raise PermissionError("runtime read access unavailable")
+
+    monkeypatch.setattr(tool, "grant_runtime_read", deny_access)
+    case = step("begin")["case"]
+    powers[0] = True
+    step("toggled", case)
+    powers[0] = False
+    step("restored", case)
+    with pytest.raises(ValueError, match="independent confirmation"):
+        step("confirm", case)
+    assert changes == []
+    with pytest.raises(PermissionError, match="read access"):
+        step("confirm", case, "wall")
+    assert not policy.exists() and len(changes) == 1 and not changes[0].exists()
+
+    changes.clear()
+    monkeypatch.setattr(tool, "grant_runtime_read", changes.append)
+    assert step("confirm", case, "wall")["policy_verified"]
+    assert policy.exists() and policy not in changes  # permissions applied before the atomic rename
+    old = policy.read_bytes()
+    assert step("confirm", case, "wall")["policy_verified"]
+    assert changes[-1] == policy and policy.read_bytes() == old
+    changes.clear()
+    policy.write_text('{"different": true}')
+    with pytest.raises(ValueError, match="preserved"):
+        step("confirm", case, "wall")
+    assert policy not in changes and json.loads(policy.read_bytes()) == {"different": True}
 
 
 def test_installer_registers_only_the_targets_accepted_by_the_field_cli(field, tmp_path, monkeypatch):
