@@ -1,8 +1,12 @@
 import importlib.util
 import json
 import sqlite3
+import subprocess
+import sys
 import threading
 import time
+import zipfile
+from hashlib import sha256
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -367,6 +371,96 @@ def test_observed_state_without_ack_can_be_restored_and_replayed_without_resendi
                 db.execute(f"UPDATE {table} SET receipt=?", (json.dumps({**receipt, "executed": True}),))
             assert site.run_turn(cfg, request, device, score) == receipt
         assert gateway.mock_commands_sent == 2
+
+
+@pytest.mark.parametrize("uncertain", ["apply", "restore"])
+def test_manual_recovery_cli_receipt_retains_ack_without_replay(tmp_path, monkeypatch, uncertain):
+    owner = tmp_path / "owner.key"
+    owner.write_bytes(b"fixture-owner")
+    cfg = dict(actor="a", thread="t", environment="fixture", grant="g", grant_mode="repeatable",
+               ledger=tmp_path / "turn.sqlite", expires_at=time.time() + 120,
+               lamp_cli=["fixture-cli"], owner_token_file=str(owner))
+    operations = []
+
+    def invoke(argv, **kwargs):
+        action = argv[1]
+        operations.append(action)
+        status, count = {"prepare": ("prepared", 0), "apply": ("applied", 1), "restore": ("restored", 2)}[action]
+        receipt = dict(status=status, trial_id="trial", requested_power="on", restore_power="off",
+                       confirmation_expires_at_unix=time.time() + 60, write_attempts_upper_bound=count,
+                       last_write_acknowledged=True)
+        if action == uncertain:
+            receipt.update(status="manual_recovery", last_error_code="lamp_readback_mismatch")
+        return subprocess.CompletedProcess(argv, 2 if action == uncertain else 0, json.dumps(receipt).encode())
+
+    monkeypatch.setattr(site.subprocess, "run", invoke)
+    opening = dict(actor="a", thread="t", message="open", text="打开办公室演示灯")
+    def score(*_):
+        return {"model_action": "turn_on", "inference_ms": 1}
+    req = opening
+    receipt = site.run_turn(cfg, req, score=score)
+    if uncertain == "restore":
+        assert receipt["status"] == "applied"
+        req = {**opening, "message": "close", "text": site.RESTORE_REQUEST, "restore_for": "open"}
+        receipt = site.run_turn(cfg, req, score=score)
+    assert receipt["status"] == "pending_reconciliation" and receipt["executed"] is None
+    assert receipt["gateway_ack"] is True and receipt["readback_matched"] is False
+    assert "power_after" not in receipt and "restore_ref" not in receipt
+    assert site.run_turn(cfg, req, score=score) == receipt
+    assert operations == (["prepare", "apply"] if uncertain == "apply" else ["prepare", "apply", "restore"])
+
+
+@pytest.mark.parametrize("change", [{"trial_id": "other"}, {"write_attempts_upper_bound": True},
+                                    {"write_attempts_upper_bound": 2}, {"last_write_acknowledged": 1},
+                                    {"restore_power": "on"}, {"status": "applying"}])
+def test_unmatched_manual_recovery_cannot_supply_gateway_ack(change):
+    receipt = dict(trial_id="trial", requested_power="on", restore_power="off", status="manual_recovery",
+                   write_attempts_upper_bound=1, last_write_acknowledged=True)
+    with pytest.raises(ValueError):
+        site.write_outcome({**receipt, **change}, "trial", opening=True)
+
+
+def test_field_wrapper_records_real_return_values_without_issuing_extra_io(tmp_path):
+    archive = tmp_path / "synthetic-field.zip"
+    with zipfile.ZipFile(archive, "w") as package:
+        package.writestr("ldm/__init__.py", "")
+        package.writestr("ldm/lamp_control.py", '''
+import json
+from types import SimpleNamespace
+
+def exchange(request):
+    return {"result": "ok", "unrelated": "private"}
+
+def _state(power, brightness):
+    return SimpleNamespace(power=power, brightness=brightness, color_temperature=4000)
+
+def main(args):
+    _state(False, 100)
+    exchange({"method": "gateway_get.node"})
+    exchange({"method": "gateway_set.prop"})
+    _state(True, 60)
+    _state(True, 60)
+    print(json.dumps(dict(trial_id=args[-1], status="manual_recovery", requested_power="on",
+                          restore_power="off", write_attempts_upper_bound=1, last_write_acknowledged=True,
+                          last_error_code="lamp_readback_mismatch")))
+    return 2
+''')
+    owner = tmp_path / "owner.key"
+    owner.write_bytes(b"test-owner")
+    wrapper = Path(__file__).resolve().parents[1] / "packaging/office-windows/field_cli.py"
+    cfg = dict(ledger=tmp_path / "operator.sqlite", owner_token_file=owner,
+               lamp_cli=[sys.executable, "-I", str(wrapper), str(archive), sha256(archive.read_bytes()).hexdigest()])
+    result = site.device(cfg, "apply", "--confirm", "specific-trial")
+    assert result["status"] == "manual_recovery" and "samples" not in result
+    with sqlite3.connect(cfg["ledger"]) as db:
+        trial, action, raw = db.execute("SELECT trial,action,samples FROM field_readbacks").fetchone()
+    assert (trial, action) == ("specific-trial", "apply") and "private" not in raw
+    rows = json.loads(raw)
+    assert [r['event'] for r in rows] == ['read', 'write_reply', 'read', 'read']
+    assert rows[1]['ack'] is True and all(r['at'].endswith('+00:00') for r in rows)
+    assert [r['elapsed_ms'] for r in rows] == sorted(r['elapsed_ms'] for r in rows)
+    assert [(r['power'],r['brightness_percent'],r['color_temperature_kelvin']) for r in rows if r['event']=='read'] == [
+        (False, 100, 4000), (True, 60, 4000), (True, 60, 4000)]
 
 
 def test_repeatable_grant_holds_after_ambiguous_write(tmp_path):

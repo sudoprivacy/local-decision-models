@@ -11,7 +11,7 @@ import subprocess
 import sys
 import time
 import uuid
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -79,9 +79,52 @@ def model_advice(config, text, power):
 def device(config, *args):
     secret = Path(config["owner_token_file"]).read_bytes().strip()
     proc = subprocess.run([*config["lamp_cli"], *args], input=secret + b"\n", capture_output=True, timeout=45)
-    if proc.returncode or len(proc.stdout) > 65536:
+    if proc.returncode not in (0, 2) or len(proc.stdout) > 65536:
         raise ValueError("site tool failed")
-    return json.loads(proc.stdout)
+    receipt = json.loads(proc.stdout)
+    if not isinstance(receipt, dict):
+        raise ValueError("invalid field receipt")
+    if proc.returncode == 2 and not (args[0] in ("apply", "restore") and receipt.get("status") == "manual_recovery"):
+        raise ValueError("site tool did not finish the requested operation")
+    if (len(args) == 3 and args[0] in ("apply", "restore") and args[1] == "--confirm"
+            and receipt.get("trial_id") == args[2] and proc.stderr):
+        # Store the field wrapper's restricted projection in the private site ledger.
+        # Keep stderr and detailed physical samples out of the employee/model response.
+        tail = proc.stderr.rstrip().split(b"\n")[-1]
+        if tail.startswith(b"LDM_LAMP_TRACE ") and len(tail) <= 4096:
+            try:
+                samples = json.loads(tail.removeprefix(b"LDM_LAMP_TRACE "))
+                if isinstance(samples, list) and 0 < len(samples) <= 12:
+                    with closing(sqlite3.connect(config["ledger"], timeout=1)) as trace_db, trace_db:
+                        trace_db.execute("CREATE TABLE IF NOT EXISTS field_readbacks (trial TEXT, action TEXT, "
+                                         "samples TEXT NOT NULL, PRIMARY KEY(trial,action))")
+                        trace_db.execute("INSERT OR IGNORE INTO field_readbacks VALUES (?,?,?)",
+                                         (args[2], args[0], json.dumps(samples)))
+            except (ValueError, sqlite3.Error):
+                pass  # A diagnostic storage failure cannot change the field result or cause a resend.
+    return receipt
+
+
+def write_outcome(receipt, trial, *, opening):
+    """Only attribute an ACK to the confirmed attempt in this cycle."""
+    if not isinstance(receipt, dict):
+        raise ValueError("invalid field receipt")
+    expected = "applied" if opening else "restored"
+    attempts = receipt.get("write_attempts_upper_bound")
+    ack = receipt.get("last_write_acknowledged")
+    if (
+        receipt.get("trial_id") != trial or receipt.get("requested_power") != "on"
+        or receipt.get("restore_power") != "off" or type(attempts) is not int
+        or attempts != (1 if opening else 2) or type(ack) is not bool
+        or receipt.get("status") not in (expected, "manual_recovery")
+    ):
+        raise ValueError("uncorrelated field receipt")
+    if receipt["status"] == "manual_recovery":
+        outcome = {"status": "pending_reconciliation", "executed": None, "gateway_ack": ack}
+        if receipt.get("last_error_code") == "lamp_readback_mismatch":
+            outcome["readback_matched"] = False
+        return outcome
+    return {"status": expected, "executed": True if ack else None, "gateway_ack": ack, "power_after": opening}
 
 
 def reserve_repeatable(db, config, message, opening, restore_for):
@@ -182,20 +225,7 @@ def restore_turn(config, db, message, call_device):
         result["physical_commands_sent"] = 0
     try:
         receipt = call_device(config, "restore", "--confirm", trial)
-        if (
-            receipt["trial_id"] == trial
-            and receipt["status"] == "restored"
-            and receipt["requested_power"] == "on"
-            and receipt["restore_power"] == "off"
-            and receipt["write_attempts_upper_bound"] == 2
-            and type(receipt["last_write_acknowledged"]) is bool
-        ):
-            result.update(
-                status="restored",
-                executed=True if receipt["last_write_acknowledged"] else None,
-                power_after=False,
-                gateway_ack=receipt["last_write_acknowledged"],
-            )
+        result.update(write_outcome(receipt, trial, opening=False))
     except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired, http.client.HTTPException):
         pass  # Keep the durable reservation for reconciliation after any uncertain outcome.
     with db:
@@ -310,22 +340,8 @@ def run_turn(config, request, call_device=device, score=model_advice, still_enro
                 apply_started = time.perf_counter()
                 applied = call_device(config, "apply", "--confirm", trial)
                 result["apply_and_readback_ms"] = round((time.perf_counter() - apply_started) * 1000)
-                if (
-                    applied["trial_id"] != trial
-                    or applied["status"] != "applied"
-                    or applied["requested_power"] != "on"
-                    or applied["restore_power"] != "off"
-                    or applied["write_attempts_upper_bound"] != 1
-                    or type(applied["last_write_acknowledged"]) is not bool
-                ):
-                    raise ValueError("unconfirmed readback")
-                result.update(
-                    status="applied",
-                    executed=True if applied["last_write_acknowledged"] else None,
-                    power_after=True,
-                    gateway_ack=applied["last_write_acknowledged"],
-                )
-                if mode == "repeatable":
+                result.update(write_outcome(applied, trial, opening=True))
+                if result["status"] == "applied" and mode == "repeatable":
                     result["restore_ref"] = turn
         except (
             OSError,
