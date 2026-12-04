@@ -139,6 +139,57 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
             self.route(request)
             dispatch.assert_called_once_with(request, policy, "restore", [opened], restore.content)
 
+    def test_employee_room_dispatches_only_matching_enrolled_device_actions(self):
+        from unittest.mock import Mock
+        from langchain_core.messages import AIMessage, HumanMessage
+
+        root = Path(__file__).resolve().parents[1] / "plugins/office-lamp"
+        spec = importlib.util.spec_from_file_location("office_room_test", root / "main.py",
+                                                      submodule_search_locations=[str(root)])
+        module = importlib.util.module_from_spec(spec)
+        self.enterContext(patch.dict(sys.modules, {spec.name: module}))
+        spec.loader.exec_module(module)
+        self.enterContext(patch.object(module, "runtime_config", self.route.__globals__["runtime_config"]))
+        devices = [
+            dict(label="灯1", display_name="台灯", product_type=3, online=True, state={"power": False}),
+            dict(label="窗帘1", product_type=6, online=True, state={"position_percent": 10}),
+            dict(label="开关面板3", product_type=13, online=True, state={"channel_power": {"2": False}}),
+            dict(label="双路继电器1", product_type=7, online=True, state={"channel_power": {"1": True}}),
+        ]
+        snapshot = dict(observed_at="2026-01-01T00:00:00+00:00", devices=devices)
+        self.enterContext(patch.object(module, "read_status", return_value=snapshot))
+        lamp = self.enterContext(patch.object(module, "request_lamp", return_value=module.chat_reply("lamp")))
+        curtain = self.enterContext(patch.object(module, "move_curtain", return_value=module.chat_reply("curtain")))
+        channel = self.enterContext(patch.object(module, "channel_advice", return_value="channel"))
+        model = Mock(model_name="home-decision-9b", openai_api_base="http://127.0.0.1:18769/v1")
+        policy = dict(actor="test-user", thread="test-thread", room_advice=True, web_score_key_file="fixture")
+        cases = [
+            ("打开办公室台灯", "灯1", "turn_on", "room_named_lamp_control", lamp),
+            ("把办公室窗帘调到35%", "窗帘1", "position", "curtain_control", curtain),
+            ("闭合办公室开关面板3第2路触点", "开关面板3", "close_contact", "channel_control", channel),
+            ("断开办公室双路继电器1第1路触点", "双路继电器1", "open_contact", "channel_control", channel),
+        ]
+        for text, target, action, flag, handler in cases:
+            for utterance, selected, enabled, accepted in (
+                (text, target, True, True), (text, target, False, False),
+                ("明天" + text, target, True, False),
+                (text, "灯1" if target != "灯1" else "开关面板3", True, False),
+            ):
+                with self.subTest(utterance=utterance, selected=selected, enabled=enabled):
+                    for dispatch in (lamp, curtain, channel):
+                        dispatch.reset_mock()
+                    self.binding.write_text(json.dumps({**policy, flag: enabled}))
+                    model.invoke.return_value = AIMessage(content=json.dumps(dict(
+                        model="home-decision-9b", mode="advice", observed_at=snapshot["observed_at"],
+                        target=selected, action=action, inference_ms=3, executed=False)))
+                    req = SimpleNamespace(model=model, state={"messages": [HumanMessage(content=utterance, id="r1")]})
+                    result = module.route(req)
+                    self.assertEqual(model.invoke.call_args.args[0][-1].content, utterance)
+                    self.assertEqual(handler.called, accepted)
+                    self.assertEqual(sum(h.call_count for h in (lamp, curtain, channel)), int(accepted))
+                    if not accepted:
+                        self.assertIn("预览", result.result[0].content)
+
     def test_reloaded_scored_and_legacy_readbacks_keep_the_open_turn_for_restore(self):
         from langchain_core.messages import AIMessage, HumanMessage
 

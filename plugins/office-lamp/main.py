@@ -28,6 +28,9 @@ SENSOR_QUERY = re.compile(
 CHANNEL_QUERY = re.compile(
     r"(?:请)?(?:查看|查询)办公室(?:的)?((双路继电器|开关面板)[1-9][0-9]?)(?:的)?第([1-6])路(?:的)?开关状态[。？?]?"
 )
+CURTAIN_POSITION = re.compile(
+    r"(?:请)?(?:把|将)?办公室(?:的)?窗帘(?:的)?(?:目标位置|位置)?(?:设置到|设置为|设为|设到|调到|调至|移到)([0-9]{1,3})[%％][。！]?"
+)
 CHANNEL_COMMAND = re.compile(
     r"(?:请)?(闭合|断开)办公室(?:的)?((双路继电器|开关面板)([1-9][0-9]?))(?:的)?第([1-6])路(?:的)?(?:触点|接点)?[。！!]?"
 )
@@ -520,6 +523,17 @@ def chat_reply(content):
     return ModelResponse(result=[AIMessage(content=content)])
 
 
+def move_curtain(request, policy, message, text, position):
+    if position > 100:
+        return chat_reply("窗帘位置应在 0% 到 100% 之间。")
+    advice = None
+    if "curtain_web_score_key_file" in policy:
+        advice = web_curtain_score(request, policy, message, text)
+        if not isinstance(advice, dict):
+            return chat_reply(advice)
+    return request_curtain_position(policy, message, text, position, advice)
+
+
 def route_room(request, policy, text, message, history):
     control = policy.get("room_lamp_control") is True and bool(policy.get("web_score_key_file"))
     if control and text.strip() == DEMO_RESTORE:
@@ -572,12 +586,35 @@ def route_room(request, policy, text, message, history):
             and sum(device.get("demo_lamp") is True for device in snapshot["devices"]) == 1
             and row["online"] is True and row["state"].get("power") is False
         )
-        if not can_open:
-            return chat_reply(f"住宅模型建议对{target}执行「{names[action]}」。本次为预览，未操作设备。")
+        description = names[action]
     except (APIError, OSError, KeyError, TypeError, ValueError):
         return chat_reply("未取得与本次整房间读数匹配的模型回执。")
 
-    return request_lamp(request, policy, message, history, text, recheck_open=True)
+    if can_open:
+        return request_lamp(request, policy, message, history, text, recheck_open=True)
+
+    if row["online"] is True:
+        product = row["product_type"]
+        if product == 3 and policy.get("room_named_lamp_control") is True and policy.get("web_score_key_file"):
+            from .lamp_score_receipt import named_command
+
+            command = named_command(text)
+            if (command and text.strip() not in DEMO_OPEN_REQUESTS and command[0] == row.get("display_name")
+                    and action == ("turn_on" if command[1] else "turn_off")
+                    and row["state"].get("power") is (not command[1])):
+                return request_lamp(request, policy, message, history, text)
+        if product == 6 and policy.get("curtain_control") is True and action == "position":
+            move = CURTAIN_POSITION.fullmatch(text.strip())
+            if move and sum(device["product_type"] == 6 for device in snapshot["devices"]) == 1:
+                return move_curtain(request, policy, message, text, int(move[1]))
+        if product in (7, 13) and policy.get("channel_control") is True:
+            command = CHANNEL_COMMAND.fullmatch(text.strip())
+            powers = row["state"].get("channel_power")
+            if (command and command[2] == target and product == (7 if command[3] == "双路继电器" else 13)
+                    and action == ("close_contact" if command[1] == "闭合" else "open_contact")
+                    and isinstance(powers, dict) and powers.get(command[5]) is (command[1] != "闭合")):
+                return chat_reply(channel_advice(request, policy, text, command, message))
+    return chat_reply(f"住宅模型建议对{target}执行「{description}」。本次为预览，未操作设备。")
 
 
 def route(request):
@@ -619,17 +656,9 @@ def route(request):
     if query is not None:
         return ModelResponse(result=[AIMessage(content=query_with_model(request, policy, text, query))])
     if isinstance(text, str) and "窗帘" in text and len(text) <= 256:
-        move = re.fullmatch(
-            r"(?:请)?(?:把|将)?办公室(?:的)?窗帘(?:的)?(?:目标位置|位置)?(?:设置到|设置为|设为|设到|调到|调至|移到)([0-9]{1,3})[%％][。！]?",
-            text.strip(),
-        )
+        move = CURTAIN_POSITION.fullmatch(text.strip())
         if policy.get("curtain_control") is True and move:
-            advice = None
-            if "curtain_web_score_key_file" in policy:
-                advice = web_curtain_score(request, policy, last.id, text)
-                if not isinstance(advice, dict):
-                    return ModelResponse(result=[AIMessage(content=advice)])
-            return request_curtain_position(policy, last.id, text, int(move[1]), advice)
+            return move_curtain(request, policy, last.id, text, int(move[1]))
         if not registered_model(request, policy):
             return ModelResponse(result=[AIMessage(content="当前会话未连接本机登记的 DGX 住宅模型。")])
         observation = read_status(policy, all_devices=True, curtain_observation=True)
