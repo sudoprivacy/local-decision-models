@@ -14,9 +14,11 @@ pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="Windows deploym
 @pytest.fixture
 def site(tmp_path, monkeypatch):
     root = Path(__file__).resolve().parents[1]
+    monkeypatch.syspath_prepend(str(root / "plugins/office-lamp"))
     monkeypatch.syspath_prepend(str(root / "scripts"))
     monkeypatch.syspath_prepend(str(root / "packaging/office-windows"))
     import enroll_office_actuators as tool
+    import enroll_office_lamp
     import office_site
 
     data = tmp_path / "site"
@@ -62,12 +64,16 @@ def site(tmp_path, monkeypatch):
             profile.write_bytes(json.dumps(doc).encode())
         return tool.commission(data, policy_root, profile, kind, issue)
 
-    return enroll, profile, policy_root, office_site, params
+    # This fixture's private directory is owned by the non-elevated test user.
+    # Track the signed-policy publication separately from the inventory and ACL checks.
+    published = []
+    monkeypatch.setattr(enroll_office_lamp, "grant_runtime_read", published.append)
+    return enroll, profile, policy_root, office_site, params, published
 
 
 @pytest.mark.parametrize("kind", ["curtain", "channels"])
 def test_review_and_installed_consumer(site, kind):
-    enroll, profile, policy_root, office_site, params = site
+    enroll, profile, policy_root, office_site, params, published = site
     result = enroll(kind)
     path = profile.parent / result["review"]
     review = json.loads(path.read_bytes())
@@ -95,7 +101,9 @@ def test_review_and_installed_consumer(site, kind):
     assert json.loads(path.read_bytes()) == review
     issued = enroll(kind, True)
     assert issued["approved"] == 1 and issued["device_commands_sent"] == 0
+    assert len(published) == 1 and published[0].parent == policy_file.parent
     assert enroll(kind, True) == issued
+    assert published[-1] == policy_file
     turn = office_site.validated_configs(profile)["turn"]
     digest_field = ("channel" if kind == "channels" else kind) + "_policy_sha256"
     assert turn[digest_field] == issued["policy_sha256"]
@@ -112,7 +120,7 @@ def test_review_and_installed_consumer(site, kind):
 
 
 def test_stale_contact_review(site):
-    enroll, profile, policy_root, _, params = site
+    enroll, profile, policy_root, _, params, _ = site
     review = profile.parent / enroll("channels")["review"]
     doc = json.loads(review.read_bytes())
     doc["targets"][0].update(physical_target_confirmed=True, manual_control="wall", load="Test")
@@ -124,3 +132,42 @@ def test_stale_contact_review(site):
     with pytest.raises(FileNotFoundError):
         enroll("channels", True)
     assert not (policy_root / "channels/policy.private.json").exists()
+
+
+@pytest.mark.parametrize("kind", ["curtain", "channels"])
+def test_unreadable_policy_is_not_published(site, monkeypatch, kind):
+    import enroll_office_lamp
+
+    enroll, profile, policy_root, _, _, _ = site
+    review = profile.parent / enroll(kind)["review"]
+    doc = json.loads(review.read_bytes())
+    item = doc["targets"][0]
+    item.update(physical_target_confirmed=True, manual_control="app")
+    if kind == "curtain":
+        item["positions"] = [doc["position_at_prepare"], 0]
+    else:
+        item["load"] = "Synthetic bench light"
+    review.write_bytes(json.dumps(doc).encode())
+
+    def refuse_publication(path):
+        raise PermissionError("Policy cannot be published for the service user")
+
+    monkeypatch.setattr(enroll_office_lamp, "grant_runtime_read", refuse_publication)
+    with pytest.raises(PermissionError, match="published"):
+        enroll(kind, True)
+    assert not (policy_root / kind / "policy.private.json").exists()
+
+
+def test_writable_policy_directory_fails_real_windows_publication(tmp_path, monkeypatch):
+    root = Path(__file__).resolve().parents[1]
+    monkeypatch.syspath_prepend(str(root / "scripts"))
+    from enroll_office_lamp import save_once
+
+    folder = tmp_path / "curtain"
+    folder.mkdir()
+    sid = subprocess.check_output(["whoami", "/user", "/fo", "csv", "/nh"]).decode("mbcs").split('"')[-2]
+    subprocess.run(["icacls", folder, "/inheritance:r", "/grant:r", f"*{sid}:(OI)(CI)F"], check=True)
+    policy = folder / "policy.private.json"
+    with pytest.raises(PermissionError, match="administrator-owned"):
+        save_once(policy, {"positions": [0, 5]}, readable_policy=True)
+    assert list(folder.iterdir()) == []

@@ -32,7 +32,8 @@ $sidType = [Security.Principal.SecurityIdentifier]
 $user = [Security.Principal.WindowsIdentity]::GetCurrent().User
 $owners = @('S-1-5-18', 'S-1-5-32-544')
 $write = [Security.AccessControl.FileSystemRights]'Write,Delete,DeleteSubdirectoriesAndFiles,ChangePermissions,TakeOwnership'
-$parent = [IO.Directory]::GetAccessControl([IO.Path]::GetDirectoryName($path))
+$directory = [IO.Path]::GetDirectoryName($path)
+$parent = [IO.Directory]::GetAccessControl($directory)
 $file = [IO.File]::GetAccessControl($path)
 foreach ($acl in @($parent, $file)) {
     if ($owners -notcontains $acl.GetOwner($sidType).Value) { throw 'Expected an administrator-owned policy location' }
@@ -45,6 +46,10 @@ foreach ($acl in @($parent, $file)) {
 $readRule = [Security.AccessControl.FileSystemAccessRule]::new($user, 'Read', 'Allow')
 $file.AddAccessRule($readRule)
 [IO.File]::SetAccessControl($path, $file)
+# The non-elevated installer verifies this directory's attributes and ACL by exact path.
+$metadata = [Security.AccessControl.FileSystemAccessRule]::new($user, 'Traverse,ReadAttributes,ReadPermissions', 'Allow')
+$parent.AddAccessRule($metadata)
+[IO.Directory]::SetAccessControl($directory, $parent)
 """
     powershell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
     result = subprocess.run(
@@ -57,22 +62,25 @@ $file.AddAccessRule($readRule)
 
 def save_once(path, value, *, pretty=False, readable_policy=False):
     """Publish a complete file; Windows rename refuses to replace an existing destination."""
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as temp:
-        temporary = Path(temp.name)
-    try:
-        text = json.dumps(value, ensure_ascii=not pretty, indent=2 if pretty else None)
-        temporary.write_text(text, encoding="utf-8")
-        if readable_policy:
-            grant_runtime_read(temporary)
+    if not path.exists():
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as temp:
+            temporary = Path(temp.name)
         try:
-            os.rename(temporary, path)
-        except FileExistsError:
-            if json.loads(path.read_bytes()) != value:
-                raise ValueError("An existing record differs; it has been preserved") from None
+            text = json.dumps(value, ensure_ascii=not pretty, indent=2 if pretty else None)
+            temporary.write_text(text, encoding="utf-8")
             if readable_policy:
-                grant_runtime_read(path)
-    finally:
-        temporary.unlink(missing_ok=True)
+                grant_runtime_read(temporary)
+            try:
+                os.rename(temporary, path)
+                return
+            except FileExistsError:
+                pass  # A concurrent publisher won; verify its contents below.
+        finally:
+            temporary.unlink(missing_ok=True)
+    if json.loads(path.read_bytes()) != value:
+        raise ValueError("An existing record differs; it has been preserved")
+    if readable_policy:
+        grant_runtime_read(path)
 
 
 def extra_lamp_targets(status, control):

@@ -87,10 +87,10 @@ MossWork 会话直接调用 HTTPS 评分时，在网页主机的私有 `office-l
 
 ## 在办公室 Windows 安装现场服务
 
-**在与易来网关同一局域网的 Windows x64 电脑上安装。** 下载 [MossWork Office Gateway 0.3.16 离线安装包](../packaging/office-windows/releases/MossWork-Office-Gateway-0.3.16-x64.msi) 和 [SHA-256 校验文件](../packaging/office-windows/releases/MossWork-Office-Gateway-0.3.16-x64.msi.sha256)。包内已有 Python 和依赖。双击 MSI 即可安装，开始菜单中选择 **MossWork Office Gateway → Enroll site profile** 导入本场地的私有配置。管理员也可将安装和导入合为一条命令。
+**在与易来网关同一局域网的 Windows x64 电脑上安装。** 下载 [MossWork Office Gateway 0.3.22 离线安装包](../packaging/office-windows/releases/MossWork-Office-Gateway-0.3.22-x64.msi) 和 [SHA-256 校验文件](../packaging/office-windows/releases/MossWork-Office-Gateway-0.3.22-x64.msi.sha256)。包内已有 Python 和依赖。双击 MSI 即可安装，开始菜单中选择 **MossWork Office Gateway → Enroll site profile** 导入本场地的私有配置。管理员也可将安装和导入合为一条命令。
 
 ```powershell
-msiexec /i "MossWork-Office-Gateway-0.3.16-x64.msi" PROFILEPATH="C:\OfficeDemo\site.private.json" /qn /norestart
+msiexec /i "MossWork-Office-Gateway-0.3.22-x64.msi" PROFILEPATH="C:\OfficeDemo\site.private.json" /qn /norestart
 ```
 
 场地配置将已登记的网关、灯、MossWork 账号和会话绑定在一起。[配置示例](../packaging/office-windows/site-profile.example.json) 只说明字段。只读场地只填查询所需字段，省略 `control`。启用写入时引用办公室已核准的单灯策略、执行模块和凭据，并接通下文的私有转发。在开始菜单用 **Office gateway status** 查看实际监听的服务，重启电脑后用 **Start office gateway** 恢复服务。安装时没有场地配置会进入等待登记状态。
@@ -105,7 +105,7 @@ runtime\python.exe -B scripts\provision_office_lamp_credentials.py --profile <�
 
 0.3.15 支持一次准备灯具、窗帘和触点共同使用的场地。请保留现有 `control`，窗帘和触点沿用其网页传输凭据。窗帘同时沿用其模型与屋主凭据。若启用网页评分，在 `curtain_control.web_score_key_file` 和 `channel_control.web_score_key_file` 中分别命名独立文件，向上述交付命令提供对应的 `curtain_web_score_key` 和 `channel_web_score_key`。交付绑定完整配置的 SHA-256，可重复运行。写服务须在现场另行登记有效的逐设备策略后启用。
 
-**登记窗帘和触点。** 0.3.16 可在部署账号的管理员终端从现场网关生成审核清单。进入安装目录，将 `$profile` 设为本站 `read-profile` 内待启用的配置绝对路径。
+**登记窗帘和触点。** 在部署账号的管理员终端生成现场审核清单。0.3.22 在发布已核准的策略时允许同一账号以普通权限读取策略文件。重新签发相同内容可修复该文件的读取权限，已有不同内容的文件会保留。进入安装目录，将 `$profile` 设为本站 `read-profile` 内待启用的配置绝对路径。
 
 ```powershell
 & .\runtime\python.exe -B .\scripts\enroll_office_actuators.py prepare curtain --profile $profile
@@ -177,7 +177,7 @@ if ($job.ExitCode -ne 0) { throw "Windows Installer exit $($job.ExitCode)" }
 ```
 
 ```powershell
-msiexec /i "MossWork-Office-Gateway-0.3.16-x64.msi" LINKPROFILE="C:\OfficeDemo\link.private.json" /qn /norestart
+msiexec /i "MossWork-Office-Gateway-0.3.22-x64.msi" LINKPROFILE="C:\OfficeDemo\link.private.json" /qn /norestart
 ```
 
 已安装时可直接从开始菜单的 **Enroll site profile** 选择这个文件。连接以当前 Windows 用户身份运行，下次登录时启动。任务计划程序每分钟检查一次，同一连接只启动一个实例。现场的已登记服务在现场 Windows 用户登录时重新加载有效配置。无人登录的冷启动仍需单独部署系统服务。

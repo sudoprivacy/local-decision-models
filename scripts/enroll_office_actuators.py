@@ -174,7 +174,7 @@ def commission(data, root, profile, kind, issue=False):
     path = folder / "policy.private.json"
     if os.path.lexists(path):
         require_private_paths([path])
-    save_once(path, approved)
+    save_once(path, approved, readable_policy=True)
     require_private_paths([path])
     return {
         "policy_sha256": digest(path.read_bytes()),
