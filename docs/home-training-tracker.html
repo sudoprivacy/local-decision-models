@@ -223,7 +223,7 @@
     <div class="metrics" aria-label="第 27 轮模型诊断与办公室单灯试验"><div class="metric"><strong>496<span>/ 528</span></strong><b>重复旧样本组</b><small>新合成状态 · 四种顺序全对</small></div><div class="metric"><strong>528<span>/ 528</span></strong><b>新增覆盖组</b><small>相同标签数量、采样与训练预算</small></div><div class="metric"><strong>1</strong><b>相对第 21 轮历史退步</b><small>逐个状态检查全部已提供顺序</small></div><div class="metric"><strong>2</strong><b>办公室单灯试验</b><small>人工指定，开灯与恢复各 1 条命令</small></div></div>
 
     <section id="overview" aria-labelledby="overview-title">
-      <div class="update-note" id="office-browser-and-curtain"><strong>12 月 4 日 · 本机浏览器直达办公室，窗帘首次完成小行程与恢复</strong>维护电脑的 Chrome 已显示办公室原实例的登录表单，关闭远程桌面后数据库就绪检查仍通过。办公室已加载 office-lamp 0.8.0，15 项中间件测试和 61 项现场服务及登记测试通过。用易来官方集成将唯一登记电机从 0% 调至 5% 再恢复，网关独立读回两步位置。员工网页此前已验收一盏演示灯，窗帘网页写入和十路面板、继电器触点仍待验收。本轮未训练模型。<a href="https://github.com/sudoprivacy/local-decision-models/blob/main/docs/office-yeelight-runbook.md">办公室验收记录</a></div>
+      <div class="update-note" id="office-browser-and-curtain"><strong>12 月 4 日 · 本机浏览器直达办公室，窗帘首次完成小行程与恢复</strong>维护电脑的 Chrome 已显示办公室原实例的登录表单，关闭远程桌面后数据库就绪检查仍通过。办公室已加载 office-lamp 0.8.0，15 项中间件测试和 61 项现场服务及登记测试通过。用易来官方集成将唯一登记电机从 0% 调至 5% 再恢复，网关独立读回两步位置。另外三盏具名灯各开、关一次，每一步由网关核对，最后四盏灯均回到初态。员工网页此前已验收一盏演示灯，其余三盏、窗帘及十路触点仍待网页验收。旧诊断客户端的 11 个请求返回 HTTP 401，未取得新评分。本轮未训练模型。<a href="https://github.com/sudoprivacy/local-decision-models/blob/main/docs/office-yeelight-runbook.md">办公室验收记录</a></div>
       <div class="section-head"><h2 id="overview-title"><span>01</span>现在走到哪一步</h2><p>以验收证据推进，不以训练步数代替完成度。</p></div>
       <ol class="milestones">
         <li><span class="step">M01 · 环境与协议</span><span class="pill">已验证</span><h3>接入与模拟环境</h3><p>空网关可自动发现、只读查询；本机协议模拟器可控制与读回。</p></li>
