@@ -4,10 +4,11 @@ import argparse
 import hashlib
 import json
 import os
-import time
 from collections import Counter
 from datetime import UTC, datetime
 from pathlib import Path
+
+from ldm.site_approval import approval_active
 
 from ldm.yeelight import YeelightReader
 from ldm.yeelight_discovery import discover_gateways
@@ -100,7 +101,7 @@ def main():
     args = parser.parse_args()
     data = Path(os.environ["LOCALAPPDATA"]) / "LocalDecisionModels/OfficeGateway"
     cfg = json.loads((data / "status.json").read_bytes())
-    if not time.time() < cfg["expires_at"]:
+    if not approval_active(cfg):
         raise ValueError("Site enrollment expired")
     gateways = discover_gateways(interface=cfg.get("interface")).gateways
     matches = [g for g in gateways if g.identity == cfg["gateway_identity"]]
@@ -113,7 +114,7 @@ def main():
         from office_site import installation_lock
 
         with installation_lock():
-            if cfg != json.loads((data / "status.json").read_bytes()) or time.time() >= cfg["expires_at"]:
+            if cfg != json.loads((data / "status.json").read_bytes()) or not approval_active(cfg):
                 raise ValueError("Enrollment changed during inventory")
             result["staged_read_profile"] = stage(
                 data,

@@ -570,3 +570,26 @@ def test_revocation_during_inference_suppresses_dispatch(tmp_path):
 
     receipt = site.run_turn(cfg, req, prepare, score, still_enrolled=lambda: active)
     assert receipt["executed"] is False and receipt["status"] == "approval_expired"
+
+@pytest.mark.parametrize("reason", ["operator_revoked", "field_confirmation_expired"])
+def test_long_lived_registration_rechecks_both_authorities(tmp_path, reason):
+    proof = tmp_path / "issued"
+    digest = sha256(b'synthetic registration').hexdigest()
+    proof.write_text(digest)
+    cfg = dict(actor="a", thread="t", environment="fixture", grant="g", grant_mode="repeatable",
+               ledger=tmp_path / "ledger", expires_at=None, grant_lifetime="until_revoked",
+               approval_file=str(proof), approval_digest=digest)
+    assert site.approval_active(cfg)
+    calls = []
+    def device(cfg, action, *_):
+        calls.append(action)
+        return dict(trial_id="trial", status="prepared", requested_power="on", restore_power="off",
+                    write_attempts_upper_bound=0, confirmation_expires_at_unix=time.time() +
+                    (-2 if reason == "field_confirmation_expired" else 60))
+    def score(*_):
+        if reason == "operator_revoked":
+            proof.unlink()
+        return dict(model_action="turn_on", inference_ms=1)
+    result = site.run_turn(cfg, dict(actor="a", thread="t", text="打开办公室演示灯", message="one"), device, score)
+    assert result["executed"] is False and result["status"] == "approval_expired"
+    assert calls == ["prepare"]

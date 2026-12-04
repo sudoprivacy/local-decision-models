@@ -94,8 +94,8 @@ def provision(data, profile, delivery):
     target = doc["target"]
     if (
         doc["schema_version"] != 1
-        or doc["expires_at"] <= time.time()
-        or status["expires_at"] <= time.time()
+        or any(type(d.get("expires_at")) not in (int, float) or not time.time() < d["expires_at"] < float("inf")
+               for d in (doc, status))
         or any(doc[k] != status[k] for k in ("actor", "thread"))
         or set(target) != {"gateway_identity", "room_id", "node_id", "product_type"}
         or any(type(v) is not type(status[k]) or v != status[k] for k, v in target.items())

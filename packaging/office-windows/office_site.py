@@ -41,13 +41,17 @@ def installation_lock():
 
 
 def lamp_configs(profile, doc):
+    from ldm.site_approval import approval_active
+
     if doc["schema_version"] != 1:
         raise ValueError("Unsupported site profile version")
     base = {k: doc[k] for k in ("actor", "thread", "expires_at")}
     if not all(isinstance(base[k], str) and base[k] for k in ("actor", "thread")):
         raise ValueError("Missing MossWork account or thread binding")
-    if not time.time() < base["expires_at"]:
-        raise ValueError("Site approval expired")
+    if "grant_lifetime" in doc:
+        base.update(durable_binding(profile, doc))
+    if not approval_active(base):
+        raise ValueError("Site approval expired or revoked")
     ports = {**PORTS, **doc.get("ports", {})}
     if (
         set(ports) != set(PORTS)
@@ -371,6 +375,84 @@ def stop(kinds):
             p.wait(185)
 
 
+def durable_binding(profile, doc):
+    from provision_office_lamp_credentials import require_private_paths
+
+    control = doc.get("control") or {}
+    if (doc.get("grant_lifetime") != "until_revoked" or doc.get("expires_at") is not None
+            or profile.parent != DATA / "read-profile" or control.get("grant_mode") != "repeatable"
+            or not control.get("web_score_key_file") or "additional_lamps" in control
+            or "curtain_control" in doc or "channel_control" in doc):
+        raise ValueError("Long-term access requires a registered single lamp with signed model decisions")
+    require_private_paths([DATA, profile.parent, profile])
+    digest = hashlib.sha256(profile.read_bytes()).hexdigest()
+    proof = profile.parent / ("lamp-" + digest + ".approved")
+    return {"grant_lifetime": "until_revoked", "approval_file": str(proof), "approval_digest": digest}
+
+
+def write_immutable(path, contents):
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as out:
+        out.write(contents)
+        staged = Path(out.name)
+    try:
+        try:
+            staged.rename(path)  # Windows never replaces an existing destination.
+        except FileExistsError:
+            if path.read_bytes() != contents:
+                raise ValueError("A previous site registration has different contents") from None
+    finally:
+        staged.unlink(missing_ok=True)
+
+
+def manage_lamp_approval(action):
+    from provision_office_lamp_credentials import require_private_paths
+    from ldm.site_approval import approval_active
+
+    pointer = DATA / "enrolled.json"
+    current = Path(json.loads(pointer.read_bytes())["profile"])
+    if current.parent != DATA / "read-profile":
+        raise ValueError("Expected an installed private site profile")
+    require_private_paths([DATA, current.parent, pointer, current])
+    doc = json.loads(current.read_bytes())
+    if action == "revoke-lamp":
+        binding = durable_binding(current, doc)
+        proof = Path(binding["approval_file"])
+        if proof.exists():
+            require_private_paths([proof])
+            proof.rename(proof.with_suffix(".revoked"))
+        stop(PORTS)
+        return {"approval": "revoked", "device_commands_sent": 0}
+
+    if doc.get("grant_lifetime") == "until_revoked":
+        if not approval_active({**doc, **durable_binding(current, doc)}):
+            raise ValueError("This enrollment was revoked; register a new approved grant")
+        return start(current)
+    if type(doc.get("expires_at")) not in (int, float) or "grant_lifetime" in doc:
+        raise ValueError("Expected a previously enrolled time-limited site profile")
+    status, turn = (json.loads((DATA / (k + ".json")).read_bytes()) for k in ("status", "turn"))
+    if (any(doc[k] != status[k] or doc[k] != turn[k] for k in ("actor", "thread", "expires_at"))
+            or turn.get("grant") != doc.get("control", {}).get("grant")
+            or turn.get("target") != doc["target"] or status.get("read_nodes") != doc.get("read_nodes")
+            or any(status[k] != v for k, v in doc["target"].items())):
+        raise ValueError("Active employee, conversation or devices differ from the source enrollment")
+    candidate = {**doc, "expires_at": None, "grant_lifetime": "until_revoked"}
+    raw = json.dumps(candidate, sort_keys=True).encode("ascii")
+    path = current.parent / ("single-lamp-" + hashlib.sha256(raw).hexdigest() + ".json")
+    write_immutable(path, raw)
+    binding = durable_binding(path, candidate)
+    proof = Path(binding["approval_file"])
+    if proof.with_suffix(".revoked").exists():
+        raise ValueError("This grant has already been revoked")
+    write_immutable(proof, binding["approval_digest"].encode("ascii"))
+    require_private_paths([proof])
+    configs = validated_configs(path)
+    for k, old in (("status", status), ("turn", turn)):
+        if configs[k] != {**old, "expires_at": None, **binding}:
+            raise ValueError("Grant conversion must preserve the existing service configuration")
+    stop(PORTS)
+    return start(path)
+
+
 def start(profile):
     configs = validated_configs(profile)
     # Keep an existing enrollment and its processes intact on an incompatible reinstall.
@@ -418,13 +500,18 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "action",
-        choices=["install", "resume", "uninstall", "start", "status", "status-ui", "stop", "choose", "reconcile"],
+        choices=["install", "resume", "uninstall", "start", "status", "status-ui", "stop", "choose", "reconcile",
+                 "authorize-lamp-until-revoked", "revoke-lamp"],
         default="start",
         nargs="?",
     )
     parser.add_argument("--profile", type=Path)
     opt = parser.parse_args()
     with installation_lock():
+        if opt.action in ("authorize-lamp-until-revoked", "revoke-lamp"):
+            if opt.profile:
+                raise ValueError("Use the currently installed employee profile")
+            return manage_lamp_approval(opt.action)
         if opt.action == "reconcile":
             from site_lamp_turn import reconcile_closed_open
 
@@ -479,7 +566,12 @@ def main():
                 }
             raise ValueError("Select the provisioned site profile from the Start menu")
         if opt.action in ("install", "resume") and not opt.profile:
-            expiry = json.loads(profile.read_text(encoding="utf-8-sig"))["expires_at"]
+            registration = json.loads(profile.read_text(encoding="utf-8-sig"))
+            if registration.get("grant_lifetime") == "until_revoked":
+                binding = durable_binding(profile, registration)
+                if Path(binding["approval_file"]).with_suffix(".revoked").is_file():
+                    return {"installation": "installed", "enrollment": "revoked", "device_commands_sent": 0}
+            expiry = registration["expires_at"]
             if type(expiry) in (int, float) and expiry <= time.time():
                 return {"installation": "installed", "enrollment": "expired", "device_commands_sent": 0}
         return start(profile.resolve(strict=True))

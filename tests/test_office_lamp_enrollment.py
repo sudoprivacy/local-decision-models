@@ -237,3 +237,52 @@ def test_installer_registers_only_the_targets_accepted_by_the_field_cli(field, t
     probe.return_value = subprocess.CompletedProcess([], 1, b'{"error_code":"unsupported_selector"}')
     with pytest.raises(ValueError, match="field module"):
         office_site.validated_configs(profile)
+
+@pytest.mark.parametrize("scope", ["single", "additional_lamps", "curtain_control", "channel_control"])
+def test_until_revoked_only_reuses_the_commissioned_lamp(field, tmp_path, monkeypatch, scope):
+    from ldm.site_approval import approval_active
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "packaging/office-windows"))
+    import office_site as site
+    import provision_office_lamp_credentials as creds
+    _, _, _, profile = field
+    data = profile.parent.parent
+    monkeypatch.setattr(site, "DATA", data)
+    monkeypatch.setattr(creds, "require_private_paths", lambda paths: [p.stat() for p in paths])
+    monkeypatch.setenv("PROGRAMDATA", str(tmp_path))
+    doc = json.loads(profile.read_bytes())
+    doc["control"]["web_score_key_file"] = "score.key"
+    (profile.parent / "score.key").write_bytes(b"q" * 40)
+    policy = tmp_path / "LocalDecisionModels/single-lamp/policy.private.json"
+    policy.parent.mkdir(parents=True)
+    policy.write_text(json.dumps({**{k:doc["target"][k] for k in ("gateway_identity","room_id","node_id")},
+                                 "physical_target_confirmed":True, "manual_recovery_verified":True,
+                                 "owner_token_sha256":hashlib.sha256((profile.parent/"owner.key").read_bytes()).hexdigest()}))
+    profile.write_text(json.dumps(doc))
+    original = site.validated_configs(profile)
+    for name, config in original.items():
+        (data / (name + ".json")).write_text(json.dumps(config))
+    (data / "enrolled.json").write_text(json.dumps({"profile":str(profile)}))
+    stopped = []
+    def start(candidate):
+        installed = site.validated_configs(candidate)
+        (data / "enrolled.json").write_text(json.dumps({"profile":str(candidate)}))
+        return installed
+    monkeypatch.setattr(site, "start", start)
+    monkeypatch.setattr(site, "stop", lambda ports: stopped.append(tuple(ports)))
+    if scope != "single":
+        (doc["control"] if scope == "additional_lamps" else doc)[scope] = {}
+        profile.write_text(json.dumps(doc))
+        with pytest.raises(ValueError):
+            site.manage_lamp_approval("authorize-lamp-until-revoked")
+        assert not stopped
+        return
+    proof = site.manage_lamp_approval("authorize-lamp-until-revoked")
+    assert all(approval_active(config) for config in proof.values())
+    assert proof["turn"]["target"] == original["turn"]["target"]
+    assert proof["turn"]["grant"] == original["turn"]["grant"]
+    assert site.manage_lamp_approval("authorize-lamp-until-revoked") == proof
+    assert len(stopped) == 1
+    assert site.manage_lamp_approval("revoke-lamp")["device_commands_sent"] == 0
+    assert all(not approval_active(config) for config in proof.values())
+    with pytest.raises(ValueError):
+        site.manage_lamp_approval("authorize-lamp-until-revoked")

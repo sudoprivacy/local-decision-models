@@ -14,6 +14,8 @@ import uuid
 from contextlib import ExitStack, closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+
+from ldm.site_approval import approval_active
 from urllib.parse import urlsplit
 
 REQUESTS = {"打开办公室演示灯", "打开办公室的演示灯"}
@@ -247,7 +249,7 @@ def restore_turn(config, db, message, call_device):
         previous = db.execute("SELECT receipt FROM restorations WHERE grant_id=?", (grant,)).fetchone()
         if previous:
             return stored_receipt(previous[0])
-        if time.time() >= config["expires_at"]:
+        if not approval_active(config):
             raise PermissionError("approval expired")
         applied = db.execute(
             "SELECT t.receipt, p.trial_id FROM trials t JOIN prepared p USING(grant_id) WHERE t.grant_id=?",
@@ -304,7 +306,7 @@ def run_turn(config, request, call_device=device, score=model_advice, still_enro
         if mode not in ("single", "repeatable"):
             raise PermissionError("unknown grant mode")
         if mode == "repeatable":
-            if time.time() >= config["expires_at"]:
+            if not approval_active(config):
                 raise PermissionError("approval expired")
             ref = request.get("restore_for") if text == RESTORE_REQUEST else None
             if text == RESTORE_REQUEST and (not isinstance(ref, str) or not 0 < len(ref) <= 200):
@@ -324,7 +326,7 @@ def run_turn(config, request, call_device=device, score=model_advice, still_enro
                 if previous[0] != turn:
                     raise PermissionError("single-use approval already reserved")
                 return stored_receipt(previous[1])
-            if time.time() >= config["expires_at"]:
+            if not approval_active(config):
                 raise PermissionError("approval expired")
             db.execute("INSERT INTO trials VALUES (?,?,NULL)", (grant, turn))
         start = time.perf_counter()
@@ -368,7 +370,7 @@ def run_turn(config, request, call_device=device, score=model_advice, still_enro
                 result.update(status="already_on", power_after=True)
             elif power or action != "turn_on":
                 result["status"] = "action_held"
-            elif time.time() >= min(expiry, config["expires_at"]) or (
+            elif not time.time() < expiry or not approval_active(config) or (
                 still_enrolled is not None and not still_enrolled()
             ):
                 result["status"] = "approval_expired"
@@ -440,7 +442,7 @@ def named_lamp_turn(config, request, call_device, still_enrolled, read=None):
         or config.get("grant_mode") != "repeatable" or not config.get("target")
         or any(request.get(k) != config[k] for k in ("actor", "thread"))
         or not isinstance(request.get("message"), str) or not 0 < len(request["message"]) <= 200
-        or not still_enrolled() or time.time() >= config["expires_at"]
+        or not still_enrolled() or not approval_active(config)
     ):
         raise PermissionError("Missing repeatable grant on the target")
     command = named_command(request.get("text"))
@@ -535,7 +537,7 @@ class Handler(BaseHTTPRequestHandler):
                 if stop and (stop / f"stop-{os.getpid()}").exists():
                     return False
                 try:
-                    return json.loads(self.server.config_path.read_bytes()) == config
+                    return approval_active(config) and json.loads(self.server.config_path.read_bytes()) == config
                 except (OSError, ValueError):
                     return False
 

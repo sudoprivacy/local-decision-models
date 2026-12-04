@@ -5,12 +5,12 @@ import hmac
 import json
 import re
 import sys
-import time
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from ldm.site_approval import approval_active
 from ldm.contracts import DomainError
 from ldm.home_profile import build_home_profile
 from ldm.yeelight import YeelightReader
@@ -151,7 +151,7 @@ class Handler(BaseHTTPRequestHandler):
             config = self.server.config
             if request["actor"] != config["actor"] or request["thread"] != config["thread"]:
                 return self.send_error(403)
-            if time.time() >= config["expires_at"]:
+            if not approval_active(config):
                 return self.send_error(403)
             if self.path != "/lamp-status" and not config.get("read_nodes"):
                 return self.send_error(403)
@@ -192,8 +192,7 @@ if __name__ == "__main__":
         or config["room_id"] < 0
         or type(config.get("product_type")) is not int
         or config["product_type"] <= 0
-        or type(config.get("expires_at")) not in (int, float)
-        or not time.time() < config["expires_at"]
+        or not approval_active(config)
     ):
         parser.error("incomplete read-only lamp binding")
     key = Path(config["status_key_file"]).read_bytes().strip()
