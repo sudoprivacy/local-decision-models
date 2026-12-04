@@ -118,6 +118,19 @@ CONTACT_REQUEST = re.compile(
 )
 
 
+def named_lamp_power_observation(text, target, devices):
+    """Scope an immediate power request to the selected, uniquely named lamp."""
+    match = re.fullmatch(r"(?:请)?(?:打开|关闭)(?:办公室(?:的)?)?([\w -]{1,50}?)[。！!]?", text.strip())
+    if not match:
+        return None
+    name = match[1]
+    matches = [label for label, row in devices.items() if name in (label, row.get("网关名称"))]
+    row = devices[target]
+    if matches != [target] or row["在线"] is not True or type(row.get("power")) is not bool:
+        return None
+    return {"user_request": text, "device": name, "current_power": "开" if row["power"] else "关"}
+
+
 def contact_observation(text, target, kind, device):
     """Use a scoped observation only for the exact contact named in this turn."""
     match = CONTACT_REQUEST.fullmatch(text.strip())
@@ -148,7 +161,18 @@ def select_room_action(text, snapshot, choose):
         options = {**OPERATIONS[kinds[target]], "keep": "保持当前状态", **SPECIAL}
         context = {**inputs, "选中的设备": target}
         question = "接下来应做什么？"
-        if kinds[target] in (7, 13):
+        if kinds[target] == 3:
+            lamp = named_lamp_power_observation(text, target, state["设备"])
+            if lamp is not None:
+                context = lamp
+                question = "根据原话和这盏灯的当前电源状态，应如何处理？"
+                options = {
+                    "turn_on": "将这盏灯的电源从关改为开",
+                    "turn_off": "将这盏灯的电源从开改为关",
+                    "keep": "当前电源已处于要求的状态，保持不变",
+                    "clarify": "请用户明确所需操作",
+                }
+        elif kinds[target] in (7, 13):
             contact = contact_observation(text, target, kinds[target], state["设备"][target])
             if contact is not None:
                 context = contact
