@@ -553,6 +553,29 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
         ctx = scores.policy_context(**posted, policy_digest=digest)
         self.assertEqual(scores.verify_channel(key, signed, ctx)["model_action"], "close_contact")
 
+    def test_backlight_query_reads_again_after_model_selects_the_panel(self):
+        from langchain_core.messages import AIMessage
+        from unittest.mock import Mock
+
+        functions = self.route.__globals__
+        panel = dict(label="开关面板3", product_type=13, online=True, state={"channel_power": {"1": True}})
+        snap = {"devices": [panel], "observed_at": "2026-12-01T10:00:00+00:00"}
+        selected = dict(mode="advice", model="home-decision-9b", target=panel["label"],
+                        action="read", observed_at=snap["observed_at"], inference_ms=12, executed=False)
+        model = SimpleNamespace(model_name="home-decision-9b", openai_api_base="http://127.0.0.1:18769/v1",
+                                invoke=Mock(return_value=AIMessage(content=json.dumps(selected))))
+        request = SimpleNamespace(model=model)
+        query = ("backlight", panel["label"], None, "read_backlight")
+        text = "查看开关面板3的背光状态"
+        for state, expected in (({"backlight_on": False}, "背光已关闭"), ({"backlight_on": True}, "背光已开启"),
+                                ({"channel_power": {"1": True}}, "尚无有效"), ({"backlight_on": 1}, "尚无有效")):
+            answer = functions["device_readback"]([{**panel, "state": state}], query, "12:00:00")
+            with patch.dict(functions, {"read_status": Mock(side_effect=[snap, answer])}):
+                result = functions["route_room"](request, {}, text, "test-query", [])
+                self.assertIn(expected, result.result[0].content)
+                functions["read_status"].assert_called_with({}, all_devices=True, query=query)
+                self.assertEqual(model.invoke.call_args.args[0][-1].content, text)
+
     def test_scored_query_reads_only_matching_device_and_requested_property(self):
         from langchain_core.messages import AIMessage
 

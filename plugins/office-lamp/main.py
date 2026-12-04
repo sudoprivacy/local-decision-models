@@ -58,6 +58,11 @@ def device_readback(rows, query, when):
         if type(value) not in (int, float) or not 0 <= value <= 65536:
             return "该设备尚无有效的照度读数。"
         reading = f"照度 {value:g} lx"
+    elif action == "read_backlight":
+        value = state.get("backlight_on")
+        if type(value) is not bool:
+            return f"{label} 尚无有效的背光读数。"
+        reading = "背光已开启" if value else "背光已关闭"
     elif action == "read_motion":
         value = state.get("motion_detected")
         if type(value) is not bool:
@@ -179,6 +184,8 @@ def read_status(
                     return f"{label} 没有返回第 {number} 路的有效触点读数。"
                 return value
             if query is not None:
+                if not -5 <= (datetime.now(timezone.utc) - sampled).total_seconds() <= 30:
+                    return "设备读数已过期，请重新查询。"
                 if not all(isinstance(row, dict) and isinstance(row.get("state"), dict) for row in rows):
                     raise ValueError("invalid device observation")
                 return device_readback(rows, query, when)
@@ -572,6 +579,9 @@ def route_room(request, policy, text, message, history):
             values = row["state"]
             if row["online"] is not True:
                 return chat_reply(f"{target} 的在线状态未确认，当前读数未知。")
+            if action == "read" and row["product_type"] in (7, 13) and "背光" in text:
+                query = ("backlight", target, None, "read_backlight")
+                return chat_reply(read_status(policy, all_devices=True, query=query))
             if action == "read_lux":
                 value = values.get("illuminance_lux")
                 value = f"{value} 勒克斯" if type(value) in (int, float) else "未知"

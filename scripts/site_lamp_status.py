@@ -80,6 +80,9 @@ def observe_devices(config, *, for_model=False):
             "state": row["state"] if row["online"] is True else {},
         }
         if for_model:
+            # The v1 room scoring contract only accepts channel_power for contacts.
+            # Detailed reads expose all normalized device properties.
+            device["state"].pop("backlight_on", None)
             device["product_type"] = row["product_type"]
             if row["product_type"] == 3 and identifier == config["node_id"]:
                 device["demo_lamp"] = True

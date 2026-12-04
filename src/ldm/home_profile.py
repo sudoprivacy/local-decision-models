@@ -77,6 +77,8 @@ def _properties(product_type: int | None, params: dict) -> tuple[dict, list[str]
         # The installation's opening direction is not defined by this snapshot.
         state["fully_open_at_percent"] = None
     elif product_type in {7, 13}:
+        if "0-blp" in params:
+            field("0-blp", "backlight_on", _bool)
         channels = range(1, 3) if product_type == 7 else range(1, 7)
         suffix = "p" if product_type == 7 else "sp"
         # A panel can expose fewer channels than the protocol maximum.

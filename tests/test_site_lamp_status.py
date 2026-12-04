@@ -71,6 +71,19 @@ def test_authorized_queries_read_the_bound_gateway_each_time(monkeypatch):
             assert code == 200 and names["lamps"] == [
                 {"name": mock.nodes[0]["n"], "bound": True, "online": True, "power": mock.nodes[0]["params"]["p"]}
             ]
+            for index, product, wire in ((301, 13, "1-sp"), (302, 7, "1-p")):
+                mock.nodes.append(dict(id=index, nt=2, roomid=201, pt=product, o=True, params={wire: True}))
+                binding = dict(label=f"Device{index}", node_id=index, room_id=201, product_type=product)
+                server.config["read_nodes"].append(binding)
+                for raw, expected in ((False, False), (True, True), (1, None)):
+                    mock.nodes[-1]["params"]["0-blp"] = raw
+                    detailed = query(request, path="/site-observations")[1]["devices"][-1]["state"]
+                    assert detailed["backlight_on"] is expected
+                    assert detailed["channel_power"]["1"] is True
+                    room = query(request, path="/room-observation")[1]["devices"][-1]
+                    assert room["state"] == {"channel_power": {"1": True}}
+                server.config["read_nodes"].pop()
+                mock.nodes.pop()
             old_name = mock.nodes[1]["n"]
             mock.nodes[1]["n"] = mock.nodes[0]["n"]
             assert query(request, path="/named-lamps")[1]["lamps"] == []
