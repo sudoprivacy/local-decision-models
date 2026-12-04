@@ -1,0 +1,20 @@
+name: ldm-home-discovery
+services:
+  discovery:
+    image: ${LDM_SCANNER_IMAGE:-ldm-home-scanner-runtime:1}
+    build: .
+    entrypoint: ["python", "-B", "-m", "ldm.home_autoscan", "--root", "/state"]
+    environment:
+      PYTHONPATH: /app/src
+      LDM_LAN_ADAPTER: ${LDM_LAN_ADAPTER:-}
+    network_mode: host
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    user: "${LDM_SCANNER_UID:?set deployment UID}:${LDM_SCANNER_GID:?set deployment GID}"
+    mem_limit: 384m
+    cpus: 0.5
+    volumes:
+      - ../../src/ldm:/app/src/ldm:ro
+      - ${LDM_SCANNER_STATE:?set private data directory}:/state
