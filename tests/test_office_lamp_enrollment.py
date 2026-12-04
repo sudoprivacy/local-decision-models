@@ -108,6 +108,91 @@ def test_additional_lamp_gets_its_own_policy_and_observations(field):
     assert not primary.exists()
 
 
+def test_observer_publishes_saved_samples_before_operator_continues(field, monkeypatch):
+    import enroll_office_lamp as tool
+
+    step, policy, powers, _ = field
+    events = []
+    monkeypatch.setattr(tool.time, "sleep", lambda _: None)
+
+    def operator(receipt):
+        events.append((receipt.get("captured"), receipt.get("waiting_for")))
+        case_dir = policy.parent / ("commission-" + receipt["case"])
+        if "captured" in receipt:
+            assert (case_dir / (receipt["captured"] + ".json")).is_file()
+        if receipt.get("waiting_for") == "toggled":
+            powers[0] = True
+        elif receipt.get("waiting_for") == "restored":
+            assert (case_dir / "toggled.json").is_file()
+            powers[0] = False
+
+    result = tool.observe_cycle(step, None, 20, operator)
+    assert events == [("begin", None), (None, "toggled"), ("toggled", None), (None, "restored"), ("restored", None)]
+    assert result["observations_complete"] and result["device_commands_sent"] == 0
+    assert not policy.exists()
+
+
+def test_observer_resumes_same_case_after_timeout_without_losing_samples(field, monkeypatch):
+    import enroll_office_lamp as tool
+
+    step, policy, powers, _ = field
+    case = step("begin")["case"]
+    saved = policy.parent / ("commission-" + case)
+    first = (saved / "begin.json").read_bytes()
+    clock = [0]
+    monkeypatch.setattr(tool.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(tool.time, "sleep", lambda sec: clock.__setitem__(0, clock[0] + sec))
+    with pytest.raises(TimeoutError, match=case):
+        tool.observe_cycle(step, case, 2, lambda receipt: None)
+    assert not (saved / "toggled.json").exists() and not policy.exists()
+    powers[0] = True
+
+    def restore(receipt):
+        if receipt.get("captured") == "toggled":
+            powers[0] = False
+
+    result = tool.observe_cycle(step, case, 2, restore)
+    assert result["case"] == case and result["observations_complete"]
+    assert (saved / "begin.json").read_bytes() == first
+    assert not policy.exists()
+
+
+def test_observer_resumes_after_captured_toggle_without_a_second_switch(field, monkeypatch):
+    import enroll_office_lamp as tool
+
+    step, policy, powers, _ = field
+    case = step("begin")["case"]
+    powers[0] = True
+    step("toggled", case)
+    stored = policy.parent / ("commission-" + case) / "toggled.json"
+    toggled = stored.read_bytes()
+    waiting = []
+    monkeypatch.setattr(tool.time, "sleep", lambda _: None)
+
+    def operator(receipt):
+        if "waiting_for" in receipt:
+            waiting.append(receipt["waiting_for"])
+            assert receipt["waiting_for"] == "restored"
+            powers[0] = False
+
+    assert tool.observe_cycle(step, case, 10, operator)["observations_complete"]
+    assert waiting == ["restored"] and stored.read_bytes() == toggled
+    assert not policy.exists()
+
+
+def test_observer_stops_on_sibling_change_and_retains_previous_receipt(field, monkeypatch):
+    import enroll_office_lamp as tool
+
+    step, policy, powers, _ = field
+    case = step("begin")["case"]
+    powers[1] = True
+    monkeypatch.setattr(tool.time, "sleep", lambda _: pytest.fail("unexpected changes must not be polled"))
+    with pytest.raises(ValueError, match="outside the requested"):
+        tool.observe_cycle(step, case, 10, lambda _: None)
+    assert not (policy.parent / ("commission-" + case) / "toggled.json").exists()
+    assert not policy.exists()
+
+
 def test_requires_real_transitions_and_witness_before_publishing(field):
     step, policy, powers, _ = field
     case = step("begin")["case"]

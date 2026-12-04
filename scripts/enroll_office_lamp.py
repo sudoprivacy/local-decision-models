@@ -14,12 +14,16 @@ import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 
-from compare_lamp_observations import compare, observation
+from compare_lamp_observations import IncompleteObservation, compare, observation
 from provision_office_lamp_credentials import credential_paths, require_private_paths
 from site_lamp_status import registered_reader
 
 from ldm.contracts import DomainError
 from ldm.home_profile import build_home_profile
+
+
+class AwaitingSwitch(ValueError):
+    """The full lamp inventory still matches the preceding accepted state."""
 
 
 def grant_runtime_read(path):
@@ -190,18 +194,29 @@ def commission(root, data, profile, phase, case, witness, label=None):
         if not path.exists():
             snapshot = sample(status, case)
             ref = f"{case}/2/{target['node_id']}"
-            states = observation(snapshot)[2]
+            _, sampled_at, states = observation(snapshot)
             if ref not in states:
                 raise ValueError("The registered lamp is missing from the snapshot")
             if phase == "toggled":
-                original = observation(json.loads(samples[0].read_bytes()))[2]
+                _, baseline_at, original = observation(json.loads(samples[0].read_bytes()))
+                if sampled_at <= baseline_at:
+                    raise IncompleteObservation("reused_or_unordered_snapshots")
+                if states == original:
+                    raise AwaitingSwitch("Still waiting for the registered lamp's isolated power change")
                 expected = original.copy()
                 power, bright, kelvin = original[ref]
                 expected[ref] = (not power, bright, kelvin)
                 if states != expected:
-                    raise ValueError("Still waiting for the registered lamp's isolated power change")
+                    raise ValueError("Lamp inventory or properties changed outside the requested power switch")
             elif phase == "restored":
-                if compare([*(json.loads(p.read_bytes()) for p in samples[:index]), snapshot])[0] != ref:
+                previous = [json.loads(p.read_bytes()) for p in samples[:index]]
+                try:
+                    matched, _ = compare([*previous, snapshot])
+                except IncompleteObservation as error:
+                    if str(error) == "initial_state_not_restored" and states == observation(previous[1])[2]:
+                        raise AwaitingSwitch("Waiting for the registered lamp to return to its initial state") from error
+                    raise
+                if matched != ref:
                     raise ValueError("The restored observation does not match this case")
             save_once(path, snapshot)
         require_private_paths([path])
@@ -230,11 +245,40 @@ def commission(root, data, profile, phase, case, witness, label=None):
     return {"case": case, "policy_verified": True, "device_commands_sent": 0}
 
 
+def observe_cycle(capture, case, wait_seconds, report):
+    """Report each durable sample before the independent operator takes the next step."""
+    if wait_seconds < 1:
+        raise ValueError("Expected a positive number of seconds per transition")
+    if case is None:
+        baseline = capture("begin", None)
+        case = baseline["case"]
+        report(baseline)
+    for phase in ("toggled", "restored"):
+        deadline = time.monotonic() + wait_seconds
+        announced = False
+        while True:
+            try:
+                receipt = capture(phase, case)
+            except AwaitingSwitch:
+                if not announced:
+                    report({"case": case, "waiting_for": phase, "device_commands_sent": 0})
+                    announced = True
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(f"Timed out waiting for {phase}; resume with --case {case}")
+                time.sleep(min(1, remaining))
+                continue
+            report(receipt)
+            break
+    return {"case": case, "observations_complete": True, "device_commands_sent": 0}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("phase", choices=("begin", "toggled", "restored", "confirm"))
+    parser.add_argument("phase", choices=("begin", "toggled", "restored", "observe", "confirm"))
     parser.add_argument("--profile", type=Path, required=True)
     parser.add_argument("--case")
+    parser.add_argument("--wait-seconds", type=int, help="Time to wait for each independent switch in observe mode (default 180)")
     parser.add_argument("--lamp-label", help="Additional lamp label from this site's registered read inventory")
     parser.add_argument(
         "--witnessed-control",
@@ -242,13 +286,24 @@ def main():
         help="Attest that an independent operator identified, switched and restored the lamp",
     )
     args = parser.parse_args()
+    if args.wait_seconds is not None and args.phase != "observe":
+        parser.error("--wait-seconds applies to observe")
+    if args.phase == "observe" and args.witnessed_control is not None:
+        parser.error("Use confirm to attest to the independent control after observation")
     if os.name != "nt" or not ctypes.windll.shell32.IsUserAnAdmin():
         raise PermissionError("An elevated office deployment administrator is required")
     from office_site import DATA, installation_lock
 
     root = Path(os.environ["PROGRAMDATA"]) / "LocalDecisionModels/single-lamp"
-    with installation_lock():
-        return commission(root, DATA, args.profile.absolute(), args.phase, args.case, args.witnessed_control, args.lamp_label)
+
+    def capture(phase, case):
+        with installation_lock():
+            return commission(root, DATA, args.profile.absolute(), phase, case, args.witnessed_control, args.lamp_label)
+
+    if args.phase == "observe":
+        return observe_cycle(capture, args.case, 180 if args.wait_seconds is None else args.wait_seconds,
+                             lambda receipt: print(json.dumps(receipt), flush=True))
+    return capture(args.phase, args.case)
 
 
 if __name__ == "__main__":
