@@ -1,5 +1,6 @@
 """Build the registered room context and score target and action without any device transport."""
 
+import re
 from datetime import datetime
 
 # Product types and field names are from the Yeelight normalizer. A channel's
@@ -112,6 +113,31 @@ def room_state(snapshot):
     }, kinds
 
 
+CONTACT_REQUEST = re.compile(
+    r"(?:请)?(?:闭合|断开)办公室(?:的)?((双路继电器|开关面板)[1-9][0-9]?)(?:的)?第([1-6])路(?:的)?(?:触点|接点)?[。！!]?"
+)
+
+
+def contact_observation(text, target, kind, device):
+    """Use a scoped observation only for the exact contact named in this turn."""
+    match = CONTACT_REQUEST.fullmatch(text.strip())
+    if not match or match[1] != target or device["在线"] is not True:
+        return None
+    expected_kind = 7 if match[2] == "双路继电器" else 13
+    if kind != expected_kind or (kind == 7 and int(match[3]) > 2):
+        return None
+    channels = device.get("channel_power")
+    closed = channels.get(match[3]) if isinstance(channels, dict) else None
+    if type(closed) is not bool:
+        return None
+    return {
+        "user_request": text,
+        "device": target,
+        "channel": int(match[3]),
+        "current_contact": "闭合" if closed else "断开",
+    }
+
+
 def select_room_action(text, snapshot, choose):
     state, kinds = room_state(snapshot)
     inputs = {**state, "用户原话": text}
@@ -120,6 +146,18 @@ def select_room_action(text, snapshot, choose):
     action = target
     if target in kinds:
         options = {**OPERATIONS[kinds[target]], "keep": "保持当前状态", **SPECIAL}
-        action, t = choose({**inputs, "选中的设备": target}, "接下来应做什么？", options)
+        context = {**inputs, "选中的设备": target}
+        question = "接下来应做什么？"
+        if kinds[target] in (7, 13):
+            contact = contact_observation(text, target, kinds[target], state["设备"][target])
+            if contact is not None:
+                context = contact
+                question = "根据原话和当前触点状态，下一步应如何处理这一通道？"
+                options.update(
+                    close_contact="将指定通道的触点从断开改为闭合",
+                    open_contact="将指定通道的触点从闭合改为断开",
+                    keep="当前触点已处于要求的状态，保持不变",
+                )
+        action, t = choose(context, question, options)
         elapsed += t
     return {"target": target, "action": action, "inference_ms": elapsed}
