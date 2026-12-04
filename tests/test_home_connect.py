@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
+import ldm.home_autoscan as autoscan
 import ldm.home_connect as onboarding
 import ldm.yeelight_discovery as discovery
 from ldm.contracts import DomainError
@@ -24,6 +25,34 @@ def advertisement(host="192.168.50.20"):
 
 def synthetic_gateway(host="192.168.50.20", did="synthetic-1"):
     return Gateway(host, SYNTHETIC_MAC, did, "14337")
+
+
+def test_appliance_rechecks_wired_dhcp_and_withdraws_readiness(tmp_path, monkeypatch):
+    nics = {}
+    monkeypatch.setattr(autoscan.psutil, "net_if_addrs", lambda: nics)
+    bound = []
+    template = {"read_targets": 13, "rooms": 1, "unresolved_items": 0, "oversized_rooms": 0}
+
+    def connect(root, address):
+        bound.append(address)
+        return {"status": "read_only_connected", "gateways_connected": 1,
+                "gateways": [{"configuration": {"mosswork_setup": template}}]}
+
+    monkeypatch.setattr(autoscan, "home_connect", connect)
+    def check():
+        wait = autoscan.scan_once(tmp_path, "wired")
+        return wait, json.loads((tmp_path / "readiness.json").read_bytes())["status"]
+
+    assert check() == (15, "configured_adapter_has_no_unique_ipv4")
+    assert not bound
+    for ip in ("192.168.30.12", "192.168.30.20"):
+        nics["wired"] = [SimpleNamespace(family=socket.AF_INET, address=ip)]
+        assert check() == (60, "ready")
+    assert bound == ["192.168.30.12", "192.168.30.20"]
+    template["oversized_rooms"] = 1
+    assert check() == (15, "inventory_needs_review")
+    nics.clear()
+    assert check() == (15, "configured_adapter_has_no_unique_ipv4")
 
 
 def test_onboarding_reads_mock_over_tcp_and_keeps_inventory_private(tmp_path, monkeypatch):

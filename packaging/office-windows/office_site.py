@@ -332,6 +332,8 @@ def installed_port(kind):
 
 
 def service_args(kind):
+    if kind == "discovery":
+        return ["-B", "-m", "ldm.home_autoscan", "--root", str(DATA / "discovery")]
     return [
         "-B",
         str(SCRIPTS / f"site_lamp_{kind}.py"),
@@ -373,6 +375,15 @@ def stop(kinds):
         if p:
             (DATA / f"stop-{p.pid}").touch()
             p.wait(185)
+
+
+def start_discovery():
+    if not owned("discovery"):
+        subprocess.Popen(
+            [PYTHON, *service_args("discovery")],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            creationflags=subprocess.CREATE_NO_WINDOW, close_fds=True,
+        )
 
 
 def durable_binding(profile, doc):
@@ -524,6 +535,10 @@ def main():
             return reconcile_closed_open(config)
         if opt.action in ("stop", "uninstall"):
             stop(PORTS)
+            scanner = owned("discovery")
+            if scanner:
+                scanner.terminate()
+                scanner.wait(15)
             if opt.action == "uninstall":
                 import office_link
 
@@ -531,12 +546,16 @@ def main():
                     office_link.remove(receipt)
             return {"installation": "installed", "listening": []}
         if opt.action in ("status", "status-ui"):
+            receipt_path = DATA / "discovery" / "readiness.json"
             return {
                 "installation": "installed",
+                "discovery": json.loads(receipt_path.read_bytes()) if receipt_path.exists() else None,
                 "listening": [
                     k for k in PORTS if (process := owned(k)) and listening(process, installed_port(k))
                 ],
             }
+        if opt.action in ("install", "resume", "start"):
+            start_discovery()
         profile = opt.profile
         if opt.action == "choose":
             picker = "Add-Type -AssemblyName System.Windows.Forms; $p=New-Object Windows.Forms.OpenFileDialog; $p.Filter='Office profile (*.json)|*.json'; if($p.ShowDialog() -eq 'OK'){[Console]::OutputEncoding=[Text.Encoding]::UTF8; [Console]::Write($p.FileName)}"

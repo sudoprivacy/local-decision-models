@@ -1,6 +1,7 @@
 """Discover and inspect home gateways locally; connection conveys no authority."""
 
 import json
+import os
 import re
 import uuid
 from collections import Counter
@@ -136,6 +137,7 @@ def connect_gateways(root: Path, interface: str | None) -> dict:
                     "read_targets": sum(len(r["read_nodes"]) for r in setup["rooms"]),
                     "review_items": len(setup["actuator_review"]),
                     "unresolved_items": len(setup["needs_review"]),
+                    "oversized_rooms": sum(not r["within_site_limit"] for r in setup["rooms"]),
                 }
             except DomainError as error:
                 result["configuration"] = {"status": "unavailable", "error_code": error.code}
@@ -193,18 +195,22 @@ def home_connect(root: Path, interface: str | None = None) -> dict:
         root.mkdir(parents=True, exist_ok=True)
     except OSError:
         raise DomainError("gateway_connection_storage_error") from None
-    lock = root / "home-connect.lock"
     try:
-        stream = lock.open("x", encoding="utf-8")
-    except FileExistsError:
-        raise DomainError("gateway_connection_profile_busy") from None
-    except OSError:
-        raise DomainError("gateway_connection_storage_error") from None
-    try:
-        with stream:
-            stream.write("Local read-only discovery in progress.\n")
+        # Closing this handle releases the lock even after a crash or an unplug.
+        # Keep the file in place so competing processes always lock the same inode.
+        with (root / "home-connect.guard").open("a+b") as stream:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+
+                    stream.seek(0)
+                    msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except (BlockingIOError, PermissionError):
+                raise DomainError("gateway_connection_profile_busy") from None
             return connect_gateways(root, interface)
     except OSError:
         raise DomainError("gateway_connection_storage_error") from None
-    finally:
-        lock.unlink()
