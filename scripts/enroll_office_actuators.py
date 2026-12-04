@@ -134,7 +134,37 @@ def reviewed_policy(kind, policy, config, catalog, position, review):
     return validate_curtain_policy(config, {**policy, **row, "property": "tp"})
 
 
-def commission(data, root, profile, kind, issue=False):
+def archive_expired_curtain(path, previous_digest, approved):
+    """Archive an expired grant before issuing an otherwise identical, freshly reviewed one."""
+    if not re.fullmatch(r"[0-9a-f]{64}", previous_digest):
+        raise ValueError("Expected the SHA-256 of the previous curtain policy")
+    archive = path.with_name(f"expired-{previous_digest}.private.json")
+    previous = archive if os.path.lexists(archive) else path
+    require_private_paths([previous])
+    raw = previous.read_bytes()
+    if digest(raw) != previous_digest:
+        raise ValueError("The previous curtain policy differs from the selected revision")
+    old = json.loads(raw)
+    expiry = old.get("expires_at")
+    if type(expiry) not in (float, int) or not math.isfinite(expiry) or expiry > time.time():
+        raise ValueError("Only an expired curtain grant can be renewed")
+    if {**old, "expires_at": approved["expires_at"]} != approved:
+        raise ValueError("Renewal requires the same employee, device, credentials and scope")
+    if previous == path:
+        # On Windows rename cannot replace an existing archive. A concurrent retry
+        # can finish the same reviewed issuance through save_once below.
+        try:
+            path.rename(archive)
+        except (FileExistsError, FileNotFoundError):
+            pass
+        require_private_paths([archive])
+        if digest(archive.read_bytes()) != previous_digest:
+            raise ValueError("Could not confirm the archived curtain policy")
+
+
+def commission(data, root, profile, kind, issue=False, previous_digest=None):
+    if previous_digest is not None and (kind != "curtain" or not issue):
+        raise ValueError("An expired-policy revision is only accepted for curtain renewal")
     status, config, policy, revision = enrolled_site(data, profile, kind)
     catalog, position = live_catalog(status, kind, registered_gateway_reader(status))
     stamp = {
@@ -174,6 +204,8 @@ def commission(data, root, profile, kind, issue=False):
     path = folder / "policy.private.json"
     if os.path.lexists(path):
         require_private_paths([path])
+    if previous_digest is not None:
+        archive_expired_curtain(path, previous_digest, approved)
     save_once(path, approved, readable_policy=True)
     require_private_paths([path])
     return {
@@ -185,10 +217,13 @@ def commission(data, root, profile, kind, issue=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("phase", choices=["prepare", "issue"])
+    parser.add_argument("phase", choices=["prepare", "issue", "renew-expired"])
     parser.add_argument("kind", choices=["curtain", "channels"])
     parser.add_argument("--profile", type=Path, required=True)
+    parser.add_argument("--previous-policy-sha256")
     args = parser.parse_args()
+    if (args.phase == "renew-expired") != (args.previous_policy_sha256 is not None):
+        parser.error("renew-expired requires --previous-policy-sha256")
     if os.name != "nt" or not ctypes.windll.shell32.IsUserAnAdmin():
         raise PermissionError("An elevated office deployment administrator is required")
     from office_site import DATA, installation_lock
@@ -199,7 +234,8 @@ def main():
             Path(os.environ["PROGRAMDATA"]) / "LocalDecisionModels",
             args.profile.absolute(),
             args.kind,
-            args.phase == "issue",
+            args.phase != "prepare",
+            args.previous_policy_sha256,
         )
 
 

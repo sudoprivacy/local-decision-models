@@ -55,14 +55,14 @@ def site(tmp_path, monkeypatch):
 
     monkeypatch.setattr(tool, "registered_gateway_reader", lambda s: Reader())
 
-    def enroll(kind, issue=False):
+    def enroll(kind, issue=False, previous_digest=None):
         if not profile.exists():
             section = {"web_key_file": "web.key", "web_score_key_file": "score.key"}
             if kind == "curtain":
                 section.update(owner_token_file="owner.key", model_key_file="model.key")
             doc["curtain_control" if kind == "curtain" else "channel_control"] = section
             profile.write_bytes(json.dumps(doc).encode())
-        return tool.commission(data, policy_root, profile, kind, issue)
+        return tool.commission(data, policy_root, profile, kind, issue, previous_digest)
 
     # This fixture's private directory is owned by the non-elevated test user.
     # Track the signed-policy publication separately from the inventory and ACL checks.
@@ -132,6 +132,48 @@ def test_stale_contact_review(site):
     with pytest.raises(FileNotFoundError):
         enroll("channels", True)
     assert not (policy_root / "channels/policy.private.json").exists()
+
+
+def test_expired_curtain_renewal_preserves_evidence_and_requires_identical_scope(site, monkeypatch):
+    import hashlib
+    import enroll_office_actuators as tool
+
+    enroll, profile, policy_root, office_site, _, _ = site
+    review_file = profile.parent / enroll("curtain")["review"]
+    review = json.loads(review_file.read_bytes())
+    item = review["targets"][0]
+    item.update(physical_target_confirmed=True, manual_control="app", positions=[62, 65])
+    review_file.write_bytes(json.dumps(review).encode())
+    original = enroll("curtain", True)
+    path = policy_root / "curtain" / "policy.private.json"
+    with pytest.raises(ValueError, match="Only an expired"):
+        enroll("curtain", True, original["policy_sha256"])
+    expired = json.loads(path.read_bytes())
+    expired["expires_at"] = time.time() - 1
+    raw = json.dumps(expired).encode()
+    path.write_bytes(raw)
+    prior = hashlib.sha256(raw).hexdigest()
+    with pytest.raises(ValueError, match="selected revision"):
+        enroll("curtain", True, "0" * 64)
+    item["positions"].append(100)
+    review_file.write_bytes(json.dumps(review).encode())
+    with pytest.raises(ValueError, match="same employee"):
+        enroll("curtain", True, prior)
+    assert path.read_bytes() == raw
+    item["positions"].pop()
+    review_file.write_bytes(json.dumps(review).encode())
+    with monkeypatch.context() as patch:
+        def interrupt_publication(*args, **kwargs):
+            raise OSError("interrupted publication")
+        patch.setattr(tool, "save_once", interrupt_publication)
+        with pytest.raises(OSError, match="interrupted publication"):
+            enroll("curtain", True, prior)
+    assert not path.exists()
+    renewed = enroll("curtain", True, prior)
+    assert (path.parent / f"expired-{prior}.private.json").read_bytes() == raw
+    assert renewed["policy_sha256"] == office_site.validated_configs(profile)["turn"]["curtain_policy_sha256"]
+    assert renewed["device_commands_sent"] == 0
+    assert enroll("curtain", True, prior) == renewed
 
 
 @pytest.mark.parametrize("kind", ["curtain", "channels"])

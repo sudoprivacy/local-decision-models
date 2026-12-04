@@ -87,10 +87,10 @@ MossWork 会话直接调用 HTTPS 评分时，在网页主机的私有 `office-l
 
 ## 在办公室 Windows 安装现场服务
 
-**在与易来网关同一局域网的 Windows x64 电脑上安装。** 下载 [MossWork Office Gateway 0.3.22 离线安装包](../packaging/office-windows/releases/MossWork-Office-Gateway-0.3.22-x64.msi) 和 [SHA-256 校验文件](../packaging/office-windows/releases/MossWork-Office-Gateway-0.3.22-x64.msi.sha256)。包内已有 Python 和依赖。双击 MSI 即可安装，开始菜单中选择 **MossWork Office Gateway → Enroll site profile** 导入本场地的私有配置。管理员也可将安装和导入合为一条命令。
+**在与易来网关同一局域网的 Windows x64 电脑上安装。** 下载 [MossWork Office Gateway 0.3.23 离线安装包](../packaging/office-windows/releases/MossWork-Office-Gateway-0.3.23-x64.msi) 和 [SHA-256 校验文件](../packaging/office-windows/releases/MossWork-Office-Gateway-0.3.23-x64.msi.sha256)。包内已有 Python 和依赖。双击 MSI 即可安装，开始菜单中选择 **MossWork Office Gateway → Enroll site profile** 导入本场地的私有配置。管理员也可将安装和导入合为一条命令。
 
 ```powershell
-msiexec /i "MossWork-Office-Gateway-0.3.22-x64.msi" PROFILEPATH="C:\OfficeDemo\site.private.json" /qn /norestart
+msiexec /i "MossWork-Office-Gateway-0.3.23-x64.msi" PROFILEPATH="C:\OfficeDemo\site.private.json" /qn /norestart
 ```
 
 场地配置将已登记的网关、灯、MossWork 账号和会话绑定在一起。[配置示例](../packaging/office-windows/site-profile.example.json) 只说明字段。只读场地只填查询所需字段，省略 `control`。启用写入时引用办公室已核准的单灯策略、执行模块和凭据，并接通下文的私有转发。在开始菜单用 **Office gateway status** 查看实际监听的服务，重启电脑后用 **Start office gateway** 恢复服务。安装时没有场地配置会进入等待登记状态。
@@ -115,6 +115,16 @@ runtime\python.exe -B scripts\provision_office_lamp_credentials.py --profile <�
 两条命令各返回一个私有文件名，文件位于配置旁边。设备、通道号及房间已按现场清单填入。窗帘清单还记录了准备时的位置。对已核实的窗帘填写可用的独立控制方式和批准的位置百分比，包含它当前的恢复位置。对已核实的触点填写实际下游负载和可用的墙控或 App。把已核实条目的 `physical_target_confirmed` 改为 `true`，其余保持 `false`。重复准备会保留已填写的内容。
 
 将上面相应命令中的 `prepare` 改为 `issue` 即可签发该类设备的现场策略。程序重新读取现场，核对设备及通道，自动计算凭据摘要，在受保护目录生成策略，返回策略摘要。空清单、恢复位置不在批准范围、已有策略内容冲突都会停止签发。随后按本节的 **Enroll site profile** 加载所需策略齐全的配置。准备和签发的设备命令数均为零。
+
+在 Windows PowerShell 5.1 里编辑审核清单时，用 `Get-Content -Raw -Encoding UTF8` 读取。按系统默认编码读取会改变中文设备标签，签发时将报告清单与现场不匹配。
+
+0.3.23 支持同一扇窗帘在旧测试窗口到期后重新登记。管理员先为新窗口运行 `prepare curtain`，核对新清单中的设备、独立控制方式和允许位置，再取得旧策略的 SHA-256。下面的命令只接受同一员工、会话、设备、凭据和允许位置。工具按摘要归档旧策略，成功回执中的 `device_commands_sent` 应为零。
+
+```powershell
+$prior = Join-Path $env:ProgramData 'LocalDecisionModels\curtain\policy.private.json'
+$priorDigest = (Get-FileHash -LiteralPath $prior -Algorithm SHA256).Hash.ToLowerInvariant()
+& .\runtime\python.exe -B .\scripts\enroll_office_actuators.py renew-expired curtain --profile $profile --previous-policy-sha256 $priorDigest
+```
 
 **在 MossWork 查询本房间的设备。** 0.3.5 可显式登记本次盘点的节点。现场管理员用包内解释器运行 `runtime\python.exe -B scripts\office_inventory.py --stage-room-reads`，随后通过已有的场地登记入口加载输出的只读配置文件。在绑定的 MossWork 会话输入「查看办公室设备状态」。服务按登记的网关、房间、节点 ID 和产品类型核对每台设备。回执包含网关读取时间、在线状态和已识别的属性。现有只读配置须完成这一步登记才可使用该查询。
 
@@ -177,7 +187,7 @@ if ($job.ExitCode -ne 0) { throw "Windows Installer exit $($job.ExitCode)" }
 ```
 
 ```powershell
-msiexec /i "MossWork-Office-Gateway-0.3.22-x64.msi" LINKPROFILE="C:\OfficeDemo\link.private.json" /qn /norestart
+msiexec /i "MossWork-Office-Gateway-0.3.23-x64.msi" LINKPROFILE="C:\OfficeDemo\link.private.json" /qn /norestart
 ```
 
 已安装时可直接从开始菜单的 **Enroll site profile** 选择这个文件。连接以当前 Windows 用户身份运行，下次登录时启动。任务计划程序每分钟检查一次，同一连接只启动一个实例。现场的已登记服务在现场 Windows 用户登录时重新加载有效配置。无人登录的冷启动仍需单独部署系统服务。
