@@ -72,6 +72,7 @@ def main() -> int:
         "home",
         "home_mock",
         "home_profile",
+        "home_setup",
         "home_connect",
         "yeelight",
         "yeelight_discovery",

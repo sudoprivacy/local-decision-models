@@ -8,13 +8,12 @@ from collections import Counter
 from datetime import UTC, datetime
 from pathlib import Path
 
+from ldm.home_profile import build_home_profile
+from ldm.home_setup import ROOM_LABELS, room_setup
 from ldm.site_approval import approval_active
 
 from ldm.yeelight import YeelightReader
 from ldm.yeelight_discovery import discover_gateways
-
-KINDS = {3: "色温灯", 6: "窗帘", 7: "双路继电器", 13: "开关面板", 138: "移动照度传感器"}
-
 
 def summarize(inventory):
     nodes = inventory["nodes"]
@@ -38,23 +37,30 @@ def summarize(inventory):
     }
 
 
-def read_targets(nodes, topology, room):
-    targets = []
-    counts = Counter()
-    for node in sorted(nodes, key=lambda n: n["id"]):
-        product = node.get("pt")
-        rows = [r for r in topology if r.get("nt") == 2 and r.get("id") == node["id"]]
-        if len(rows) != 1 or rows[0].get("roomid") != room or product not in KINDS:
-            raise ValueError("Review changed inventory before enrolling room readings")
-        counts[product] += 1
-        targets.append(
-            {
-                "node_id": node["id"],
-                "room_id": room,
-                "product_type": product,
-                "label": KINDS[product] + str(counts[product]),
-            }
-        )
+def read_targets(inventory, topology, cfg):
+    existing = cfg.get("read_nodes", [])
+    numbers = {}
+    for old in existing:
+        prefix = ROOM_LABELS.get(old["product_type"])
+        if prefix and old["label"].startswith(prefix):
+            suffix = old["label"][len(prefix):]
+            if suffix.isascii() and suffix.isdecimal() and int(suffix) > 0:
+                numbers[f"{old['product_type']}/{old['node_id']}"] = int(suffix)
+    normalized = build_home_profile(inventory, "0" * 32, datetime.now(UTC).isoformat())
+    setup = room_setup(normalized, topology, numbers)
+    room = next((r for r in setup["rooms"] if r["room_id"] == cfg["room_id"]), None)
+    if not room or not room["within_site_limit"]:
+        raise ValueError("No supported devices or too many devices in the enrolled room")
+    targets = room["read_nodes"]
+    indexed = {r["node_id"]: r for r in targets}
+    for old in [cfg, *existing]:
+        target = indexed.get(old["node_id"])
+        if not target or any(target[k] != old[k] for k in ("room_id", "product_type")):
+            raise ValueError("An existing target moved, disappeared, or changed type")
+    for old in existing:
+        indexed[old["node_id"]]["label"] = old["label"]
+    if len({r["label"] for r in targets}) != len(targets):
+        raise ValueError("A new room label conflicts with an existing target")
     return targets
 
 
@@ -119,7 +125,7 @@ def main():
             result["staged_read_profile"] = stage(
                 data,
                 cfg,
-                read_targets(inventory["nodes"], reader.query("gateway_get.topology"), cfg["room_id"]),
+                read_targets(inventory, reader.query("gateway_get.topology"), cfg),
             )
     print(json.dumps(result))
 

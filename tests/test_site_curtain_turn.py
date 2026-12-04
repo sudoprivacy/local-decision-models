@@ -107,6 +107,22 @@ def test_room_read_staging_cannot_carry_a_control_enrollment(tmp_path, monkeypat
     assert office_inventory.stage(tmp_path, cfg, []).startswith("room-read-")
 
 
+def test_room_staging_preserves_existing_names_and_scope():
+    from office_inventory import read_targets
+
+    nodes = [{"id": i, "pt": pt} for i, pt in [(3, 3), (4, 3), (5, 6), (6, 888)]]
+    inventory = {"nodes": nodes, "rooms": [{"id": 1}, {"id": 2}]}
+    topology = [{"id": n["id"], "nt": 2, "roomid": 2 if n["id"] == 5 else 1} for n in nodes]
+    original = {"room_id": 1, "product_type": 3, "node_id": 4, "label": "色温灯1"}
+    cfg = {**original, "read_nodes": [original]}
+    assert read_targets(inventory, topology, cfg) == [
+        {"room_id": 1, "product_type": 3, "node_id": 3, "label": "色温灯2"}, original,
+    ]
+    topology[1]["roomid"] = 2
+    with pytest.raises(ValueError, match="existing target"):
+        read_targets(inventory, topology, cfg)
+
+
 @pytest.fixture
 def demo(field, monkeypatch):
     cfg, path = field

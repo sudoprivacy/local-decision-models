@@ -87,12 +87,24 @@ $key = Join-Path $env:LOCALAPPDATA 'LocalDecisionModels/OfficeGateway/read-profi
 
 MossWork 会话直接调用 HTTPS 评分时，在网页主机的私有 `office-lamp-binding.json` 中填写同一份 `model_endpoint_sha256`，在模型提供方配置中填写登记地址加 `/v1`、原专用凭据及模型名 `home-decision-9b`。插件用同步和异步客户端的实际地址和凭据摘要核对登记回执。模型地址、凭据或登记变更后，要重新完成上述两次评分再更新绑定。实物操作仍使用现场写授权。
 
-## 在办公室 Windows 安装现场服务
+## 首次扫描与按房间生成配置
 
-**在与易来网关同一局域网的 Windows x64 电脑上安装。** 下载 [MossWork Office Gateway 0.3.23 离线安装包](../packaging/office-windows/releases/MossWork-Office-Gateway-0.3.23-x64.msi) 和 [SHA-256 校验文件](../packaging/office-windows/releases/MossWork-Office-Gateway-0.3.23-x64.msi.sha256)。包内已有 Python 和依赖。双击 MSI 即可安装，开始菜单中选择 **MossWork Office Gateway → Enroll site profile** 导入本场地的私有配置。管理员也可将安装和导入合为一条命令。
+在已打开「局域网控制 → 第三方控制」的易来网关所在局域网，从仓库运行以下命令。每个场地使用一个位于仓库外的私有目录。再次扫描同一场地时复用该目录。
 
 ```powershell
-msiexec /i "MossWork-Office-Gateway-0.3.23-x64.msi" PROFILEPATH="C:\OfficeDemo\site.private.json" /qn /norestart
+uv run --locked --no-project --script scripts/home_lan.py connect --root "$env:LOCALAPPDATA\LocalDecisionModels\home-onboarding"
+```
+
+私有设备档案中的 `mosswork_setup.rooms[].read_nodes` 可用于房间读取登记。模板覆盖色温灯、窗帘、开关面板、双路继电器和移动照度传感器。开关及继电器按实际返回的通道生成候选。未匹配的型号与房间列在 `needs_review`。扫描只读取设备，实际负载、允许的动作及员工权限按场地登记。
+
+0.3.24 安装包内的 `runtime\python.exe -B scripts\office_inventory.py --stage-room-reads` 从已登记的只读场地生成一个可导入的房间配置。它保留已有标签，跳过其他房间，遇到原目标消失、换房或类型变化会报告错误。重复运行得到同一个修订。新修订通过 **Enroll site profile** 单独启用；已有写登记会受保护。
+
+## 在办公室 Windows 安装现场服务
+
+**在与易来网关同一局域网的 Windows x64 电脑上安装。** 下载 [MossWork Office Gateway 0.3.24 离线安装包](../packaging/office-windows/releases/MossWork-Office-Gateway-0.3.24-x64.msi) 和 [SHA-256 校验文件](../packaging/office-windows/releases/MossWork-Office-Gateway-0.3.24-x64.msi.sha256)。包内已有 Python 和依赖。双击 MSI 即可安装，开始菜单中选择 **MossWork Office Gateway → Enroll site profile** 导入本场地的私有配置。管理员也可将安装和导入合为一条命令。
+
+```powershell
+msiexec /i "MossWork-Office-Gateway-0.3.24-x64.msi" PROFILEPATH="C:\OfficeDemo\site.private.json" /qn /norestart
 ```
 
 场地配置将已登记的网关、灯、MossWork 账号和会话绑定在一起。[配置示例](../packaging/office-windows/site-profile.example.json) 只说明字段。只读场地只填查询所需字段，省略 `control`。启用写入时引用办公室已核准的单灯策略、执行模块和凭据，并接通下文的私有转发。在开始菜单用 **Office gateway status** 查看实际监听的服务，重启电脑后用 **Start office gateway** 恢复服务。安装时没有场地配置会进入等待登记状态。
@@ -191,7 +203,7 @@ if ($job.ExitCode -ne 0) { throw "Windows Installer exit $($job.ExitCode)" }
 ```
 
 ```powershell
-msiexec /i "MossWork-Office-Gateway-0.3.23-x64.msi" LINKPROFILE="C:\OfficeDemo\link.private.json" /qn /norestart
+msiexec /i "MossWork-Office-Gateway-0.3.24-x64.msi" LINKPROFILE="C:\OfficeDemo\link.private.json" /qn /norestart
 ```
 
 已安装时可直接从开始菜单的 **Enroll site profile** 选择这个文件。连接以当前 Windows 用户身份运行，下次登录时启动。任务计划程序每分钟检查一次，同一连接只启动一个实例。现场的已登记服务在现场 Windows 用户登录时重新加载有效配置。无人登录的冷启动仍需单独部署系统服务。
