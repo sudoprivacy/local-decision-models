@@ -1,0 +1,97 @@
+"""Activate previously commissioned lamps in the current native MossWork room."""
+
+import argparse
+import hashlib
+import hmac
+import json
+import os
+from pathlib import Path
+
+import office_site as site
+from enroll_office_lamp import extra_lamp_targets
+from provision_office_lamp_credentials import require_private_paths
+
+
+def activate(binding_path):
+    pointer = site.DATA / "enrolled.json"
+    folder = site.DATA / "read-profile"
+    require_private_paths([site.DATA, folder, pointer, binding_path.parent, binding_path])
+    current = Path(json.loads(pointer.read_bytes())["profile"])
+    if current.parent != folder or current.resolve(strict=True) != current:
+        raise ValueError("Expected the currently installed private site profile")
+    require_private_paths([current])
+    profile = json.loads(current.read_bytes())
+    configs = site.validated_configs(current)
+    status, turn = configs["status"], configs.get("turn", {})
+    if turn.get("grant_mode") != "repeatable" or not turn.get("web_score_key_file"):
+        raise ValueError("Enroll the employee for signed repeatable lamp control first")
+    for kind, config in configs.items():
+        actual = site.DATA / (kind + ".json")
+        require_private_paths([actual])
+        if json.loads(actual.read_bytes()) != config:
+            raise ValueError("The running site configuration differs from its enrollment")
+
+    binding_bytes = binding_path.read_bytes()
+    binding = json.loads(binding_bytes)
+    if (binding.get("actor") != status["actor"] or binding.get("thread") != status["thread"]
+            or binding.get("room_advice") is not True or binding.get("room_lamp_control") is not True
+            or binding.get("host") not in ("127.0.0.1", "localhost")
+            or binding.get("port") != turn["port"]):
+        raise ValueError("Select the existing native employee room with registered lamp control")
+    scorer = Path(binding["web_score_key_file"])
+    require_private_paths([scorer])
+    if (not hmac.compare_digest(scorer.read_bytes().strip(), Path(turn["web_score_key_file"]).read_bytes().strip())
+            or not hmac.compare_digest(binding["service_key"].encode(), Path(turn["web_key_file"]).read_bytes().strip())):
+        raise ValueError("The employee room credentials differ from the current site")
+
+    control = profile["control"]
+    labels = [row["label"] for row in status.get("read_nodes", [])
+              if row["product_type"] == 3 and row["room_id"] == status["room_id"] and row["node_id"] != status["node_id"]]
+    targets = extra_lamp_targets(status, {"additional_lamps": labels})
+    root = Path(os.environ["PROGRAMDATA"]) / "LocalDecisionModels" / "single-lamp" / "targets"
+    approved = []
+    for label, (handle, _) in targets.items():
+        try:
+            (root / handle / "policy.private.json").stat()
+        except FileNotFoundError:
+            continue
+        approved.append(label)
+    if not set(control.get("additional_lamps", [])).issubset(approved):
+        raise ValueError("A previously active lamp is missing its enrollment or policy")
+    if not approved:
+        return {"active_named_lamps": 0, "pending": len(targets), "device_commands_sent": 0}
+
+    candidate = current
+    if set(control.get("additional_lamps", [])) != set(approved):
+        raw = json.dumps({**profile, "control": {**control, "additional_lamps": approved}}, sort_keys=True).encode()
+        candidate = folder / ("room-lamps-" + hashlib.sha256(raw).hexdigest() + ".json")
+        site.write_immutable(candidate, raw)
+        require_private_paths([candidate])
+        # Validates every administrator-issued policy, owner digest and field CLI target selector.
+        site.validated_configs(candidate)
+    if candidate != current:
+        site.stop(site.PORTS)
+    try:
+        site.start(candidate)
+        if binding_path.read_bytes() != binding_bytes:
+            raise ValueError("The employee room binding changed during activation")
+        if binding.get("room_named_lamp_control") is not True:
+            site.store(binding_path, {**binding, "room_named_lamp_control": True})
+    except Exception:
+        if candidate != current:
+            site.stop(site.PORTS)
+            site.start(current)
+        raise
+    return {"active_named_lamps": len(approved), "pending": len(targets) - len(approved), "device_commands_sent": 0}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--binding", type=Path, required=True, help="The native employee room's existing binding file")
+    args = parser.parse_args()
+    with site.installation_lock():
+        print(json.dumps(activate(args.binding.absolute())))
+
+
+if __name__ == "__main__":
+    main()

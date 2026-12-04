@@ -323,6 +323,85 @@ def test_installer_registers_only_the_targets_accepted_by_the_field_cli(field, t
     with pytest.raises(ValueError, match="field module"):
         office_site.validated_configs(profile)
 
+def test_activates_signed_subset_from_current_window_and_preserves_old_room_on_failure(field, tmp_path, monkeypatch):
+    import subprocess
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "packaging/office-windows"))
+    import activate_office_named_lamps as activation
+    import office_site as site
+    import provision_office_lamp_credentials as credentials
+
+    _, _, _, current = field
+    data = current.parent.parent
+    monkeypatch.setattr(site, "DATA", data)
+    monkeypatch.setenv("PROGRAMDATA", str(tmp_path))
+    def check_paths(paths):
+        for path in paths:
+            path.stat()
+
+    monkeypatch.setattr(credentials, "require_private_paths", check_paths)
+    monkeypatch.setattr(activation, "require_private_paths", check_paths)
+    document = json.loads(current.read_bytes())
+    document["read_nodes"] = [dict(node_id=i, room_id=5, product_type=3, label=f"灯{i}") for i in range(101, 105)]
+    document["control"]["web_score_key_file"] = "score.key"
+    score = current.parent / "score.key"
+    score.write_bytes(b"signed" * 10)
+    old_window = dict(document, expires_at=time.time() - 600)
+    (current.parent / "yesterday.json").write_text(json.dumps(old_window))
+    current.write_text(json.dumps(document))
+    policy = dict(gateway_identity="synthetic", room_id=5, physical_target_confirmed=True, manual_recovery_verified=True,
+                  owner_token_sha256=hashlib.sha256(b"o" * 40).hexdigest())
+    root = tmp_path / "LocalDecisionModels/single-lamp"
+    root.mkdir(parents=True)
+    (root / "policy.private.json").write_text(json.dumps(dict(policy, node_id=101)))
+    def grant(node):
+        handle = hashlib.sha256(f'["synthetic",{node}]'.encode()).hexdigest()
+        path = root / "targets" / handle / "policy.private.json"
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps(dict(policy, node_id=node)))
+        return path
+
+    grant(102)
+    grant(104)
+    def probe(cmd, **kwargs):
+        assert cmd[-1] == "status"
+        return subprocess.CompletedProcess(cmd, 0, b'{"status":"idle","write_attempts_upper_bound":0}')
+    monkeypatch.setattr(site.subprocess, "run", probe)
+    def start(path):
+        for kind, config in site.validated_configs(path).items():
+            (data / (kind + ".json")).write_text(json.dumps(config))
+        (data / "enrolled.json").write_text(json.dumps({"profile": str(path)}))
+    stops = []
+    monkeypatch.setattr(site, "start", start)
+    monkeypatch.setattr(site, "stop", lambda kinds: stops.append(tuple(kinds)))
+    start(current)
+    binding = tmp_path / "employee.json"
+    original = dict(actor="operator", thread="demo", room_advice=True, room_lamp_control=True,
+                    host="127.0.0.1", port=18770, service_key="w"*40, web_score_key_file=str(score))
+    binding.write_text(json.dumps(dict(original, thread="different")))
+    with pytest.raises(ValueError, match="employee room"):
+        activation.activate(binding)
+    assert not stops
+    binding.write_text(json.dumps(original))
+    with monkeypatch.context() as scoped:
+        def fail_store(path, doc):
+            raise OSError("synthetic publication failure")
+        scoped.setattr(site, "store", fail_store)
+        with pytest.raises(OSError, match="publication failure"):
+            activation.activate(binding)
+    assert json.loads((data / "enrolled.json").read_bytes())["profile"] == str(current)
+    assert json.loads(binding.read_bytes()) == original
+    assert activation.activate(binding) == {"active_named_lamps": 2, "pending": 1, "device_commands_sent": 0}
+    installed = Path(json.loads((data / "enrolled.json").read_bytes())["profile"])
+    expected = {**document, "control": {**document["control"], "additional_lamps": ["灯102", "灯104"]}}
+    assert json.loads(installed.read_bytes()) == expected
+    assert json.loads(binding.read_bytes()) == dict(original, room_named_lamp_control=True)
+    before = len(stops)
+    assert activation.activate(binding)["active_named_lamps"] == 2 and len(stops) == before
+    grant(103)
+    assert activation.activate(binding) == {"active_named_lamps": 3, "pending": 0, "device_commands_sent": 0}
+
+
 @pytest.mark.parametrize("scope", ["single", "additional_lamps", "curtain_control", "channel_control"])
 def test_until_revoked_only_reuses_the_commissioned_lamp(field, tmp_path, monkeypatch, scope):
     from ldm.site_approval import approval_active
