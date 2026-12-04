@@ -58,6 +58,56 @@ def test_onboarding_reads_mock_over_tcp_and_keeps_inventory_private(tmp_path, mo
     assert not (tmp_path / "home-connect.lock").exists()
 
 
+def test_room_configuration_handles_mixed_homes_and_rescans(tmp_path, monkeypatch):
+    nodes = [
+        {"id": 10, "pt": 3, "n": "Fixture A"},
+        {"id": 20, "pt": 13, "params": {"1-sp": False, "3-sp": True}},
+        {"id": 30, "pt": 138, "params": {"luminance": 11}},
+        {"id": 40, "pt": 6, "params": {"cp": 73, "tp": 73}},
+        {"id": 50, "pt": 7, "params": {"1-p": True, "2-p": False}},
+        {"id": 60, "pt": 999},
+        {"id": 70, "pt": 3},
+    ]
+    topology = [{"id": n["id"], "nt": 2, "roomid": 1 if n["id"] <= 30 else 2} for n in nodes]
+    topology.append({"id": 70, "nt": 2, "roomid": 1})
+    inventory = {"rooms": [{"id": 1}, {"id": 2}], "nodes": nodes, "groups": [], "scenes": []}
+    monkeypatch.setattr(onboarding, "discover_gateways", lambda **_: Discovery([synthetic_gateway()], 1))
+    monkeypatch.setattr(
+        onboarding,
+        "inspect_gateway",
+        lambda _: {
+            "status": "read_only_connected",
+            "inventory": inventory,
+            "topology": topology,
+        },
+    )
+
+    def scan():
+        result = onboarding.home_connect(tmp_path)
+        assert result["physical_commands_sent"] == 0
+        gateway = result["gateways"][0]
+        folder = tmp_path / "gateways" / gateway["connection_id"]
+        assert "Fixture A" not in json.dumps(result)
+        return json.loads((folder / "profile.private.json").read_bytes())["mosswork_setup"]
+
+    setup = scan()
+    assert not setup["control_permission_granted"]
+    assert [len(r["read_nodes"]) for r in setup["rooms"]] == [3, 2]
+    assert all(r["within_site_limit"] for r in setup["rooms"])
+    assert {r["node_id"] for r in setup["needs_review"]} == {60, 70}
+    reviews = setup["actuator_review"]
+    assert all(r["physical_target_confirmed"] is False and r["manual_control"] is None for r in reviews)
+    assert sorted((r["channel"], r["load"]) for r in reviews if r["node_id"] == 20) == [(1, None), (3, None)]
+    assert [r["positions"] for r in reviews if r["node_id"] == 40] == [[]]
+    assert not any(r["product_type"] == 138 for r in reviews)
+    assert scan() == setup
+    nodes.insert(0, {"id": 5, "pt": 3})
+    topology.reverse()
+    topology.append({"id": 5, "nt": 2, "roomid": 1})
+    second = scan()["rooms"][0]["read_nodes"]
+    assert [r["label"] for r in second if r["product_type"] == 3] == ["色温灯2", "色温灯1"]
+
+
 def test_dhcp_change_keeps_identity_but_cached_addresses_are_never_probed(tmp_path, monkeypatch):
     current, probed = [], []
     monkeypatch.setattr(onboarding, "discover_gateways", lambda **_kwargs: Discovery(list(current), 1))

@@ -73,6 +73,26 @@ def test_mixed_inventory_over_socket_preserves_unknowns_and_does_not_write():
     assert result["training_ready"] is False
 
 
+def test_panel_relay_and_exact_lux_only_normalize_reported_channels_and_valid_readings():
+    rows = [
+        {"pt": 7, "params": {"1-p": False, "2-p": 0, "curp": 8}},
+        {"pt": 13, "params": {"1-sp": True, "3-sp": False, "7-sp": False}},
+        {"pt": 138, "params": {"mv": 1, "luminance": 15.5}},
+        {"pt": 138, "params": {"mv": False, "luminance": False}},
+        {"pt": 138, "params": {"luminance": 65537}},
+        {"pt": 6, "params": {"cp": 0, "tp": 0, "rs": 1}},
+    ]
+    nodes = profile({"nodes": [dict(row, id=i + 1) for i, row in enumerate(rows)]})["collections"]["nodes"]
+    assert nodes[0]["state"]["channel_power"] == {"1": False, "2": None}
+    assert nodes[0]["unmapped_property_names"] == ["curp"]
+    assert nodes[1]["state"]["channel_power"] == {"1": True, "3": False}
+    assert nodes[1]["unmapped_property_names"] == ["7-sp"]
+    assert nodes[2]["state"] == {"motion_detected": True, "occupancy": None, "illuminance_lux": 15.5}
+    assert nodes[3]["state"] == {"motion_detected": False, "occupancy": None, "illuminance_lux": None}
+    assert nodes[4]["state"]["illuminance_lux"] is None
+    assert nodes[5]["state"]["travel_calibrated"] is True
+
+
 def test_scene_names_and_active_status_do_not_supply_actions_or_members():
     result = profile()
     collections = result["collections"]

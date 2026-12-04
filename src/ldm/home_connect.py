@@ -12,6 +12,7 @@ from pathlib import Path
 from .contracts import DomainError
 from .data import atomic_json
 from .home_profile import build_home_profile, profile_summary
+from .home_setup import room_setup
 from .yeelight import YeelightReader
 from .yeelight_discovery import Gateway, discover_gateways
 
@@ -121,8 +122,21 @@ def connect_gateways(root: Path, interface: str | None) -> dict:
                 profile = build_home_profile(
                     result["inventory"], record["connection_id"], record["last_seen_at"]
                 )
+                aliases = record.get("room_alias_numbers", {})
+                if not isinstance(aliases, dict):
+                    raise DomainError("home_setup_invalid_alias_registry")
+                aliases = aliases.copy()
+                setup = room_setup(profile, result.get("topology", []), aliases)
+                profile["mosswork_setup"] = setup
                 atomic_json(profile_path, profile)
+                record["room_alias_numbers"] = aliases
                 result["configuration"] = profile_summary(profile)
+                result["configuration"]["mosswork_setup"] = {
+                    "rooms": len(setup["rooms"]),
+                    "read_targets": sum(len(r["read_nodes"]) for r in setup["rooms"]),
+                    "review_items": len(setup["actuator_review"]),
+                    "unresolved_items": len(setup["needs_review"]),
+                }
             except DomainError as error:
                 result["configuration"] = {"status": "unavailable", "error_code": error.code}
         else:
