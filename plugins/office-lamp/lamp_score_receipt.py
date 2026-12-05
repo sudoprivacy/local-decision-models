@@ -16,6 +16,51 @@ LAMP = b"residential.lamp.score.v1\0"
 NAMED_LAMP = b"residential.named-lamp.score.v1\0"
 CURTAIN = b"residential.curtain.score.v1\0"
 CHANNEL = b"residential.channel.score.v1\0"
+PROPERTY = b"residential.property.score.v1\0"
+
+
+def valid_property_value(prop, value):
+    if prop == "backlight_on":
+        return type(value) is bool
+    if prop == "brightness_percent":
+        return type(value) is int and 1 <= value <= 100
+    return prop == "color_temperature_kelvin" and type(value) is int and 2700 <= value <= 6500
+
+
+def property_command(text):
+    """Parse one explicit, absolute device-property request, including its unit."""
+    if not isinstance(text, str) or len(text) > 150:
+        return None
+    text = text.strip()
+    backlight = re.fullmatch(
+        r"(?:请)?(打开|关闭)(?:办公室(?:的)?)?((?:开关面板|双路继电器)[1-9][0-9]?)(?:的)?背光[。！!]?", text
+    )
+    if backlight:
+        return backlight[2], "backlight_on", backlight[1] == "打开"
+    lamp = re.fullmatch(
+        r"(?:请)?(?:把|将)?(?:办公室(?:的)?)?([\w -]{1,50}?)(?:的)?(亮度|色温)"
+        r"(?:设置为|设为|调到|调至)([0-9]{1,4})\s*([%％Kk]|开尔文)[。！!]?", text
+    )
+    if not lamp or lamp[1] != lamp[1].strip():
+        return None
+    prop = "brightness_percent" if lamp[2] == "亮度" else "color_temperature_kelvin"
+    if (prop == "brightness_percent") != (lamp[4] in ("%", "％")):
+        return None
+    value = int(lamp[3])
+    if valid_property_value(prop, value):
+        return lamp[1], prop, value
+
+
+def property_action(prop, before, goal):
+    if not all(valid_property_value(prop, v) for v in (before, goal)):
+        raise ValueError("Invalid property or requested value")
+    if before == goal:
+        return "keep"
+    if prop == "backlight_on":
+        return "backlight_on" if goal else "backlight_off"
+    if prop == "brightness_percent":
+        return "brighten" if goal > before else "dim"
+    return "cooler" if goal > before else "warmer"
 
 
 def policy_context(actor, thread, message, text, policy_digest):
@@ -115,4 +160,14 @@ def verify_channel(key_file, advice, context):
         or type(advice["contact_closed"]) is not bool
     ):
         raise ValueError("Invalid channel observation")
+    return advice
+
+
+def verify_property(key_file, advice, context, text):
+    _verify(key_file, advice, context, {"target", "name", "property", "before", "goal"}, PROPERTY)
+    command = property_command(text)
+    if (not command or (advice["name"], advice["property"], advice["goal"]) != command
+            or not isinstance(advice["target"], str) or not 1 <= len(advice["target"]) <= 50
+            or advice["model_action"] != property_action(advice["property"], advice["before"], advice["goal"])):
+        raise ValueError("Property score differs from the request or current value")
     return advice

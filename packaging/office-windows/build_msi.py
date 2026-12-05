@@ -13,7 +13,7 @@ import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-VERSION = "0.3.32"
+VERSION = "0.3.33"
 UPGRADE = uuid.UUID("9758f762-14a1-41b8-94f6-5ed5e1184786")
 PYTHON = (
     "https://www.python.org/ftp/python/3.13.17/python-3.13.17-embed-amd64.zip",
@@ -70,6 +70,7 @@ def prepare(cache, app):
                 "probe_office_model.py",
                 "site_curtain_turn.py",
                 "site_channel_turn.py",
+                "site_property_turn.py",
                 "site_server.py",
                 "provision_office_lamp_credentials.py",
                 "compare_lamp_observations.py",

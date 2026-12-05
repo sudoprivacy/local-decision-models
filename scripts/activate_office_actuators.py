@@ -13,9 +13,9 @@ from activate_office_named_lamps import current_room
 from provision_office_lamp_credentials import credential_paths, provision, require_private_paths, service_credential_names
 
 
-def stage(binding_path, curtain_score=None, channel_score=None):
-    if not curtain_score and not channel_score:
-        raise ValueError("Select a curtain or contact scoring file")
+def stage(binding_path, curtain_score=None, channel_score=None, property_score=None):
+    if not any((curtain_score, channel_score, property_score)):
+        raise ValueError("Select a device family scoring file")
     current, profile, configs, _ = current_room(binding_path)
     if profile.get("grant_lifetime") == "until_revoked":
         raise ValueError("Use a current finite employee actuator window")
@@ -24,6 +24,7 @@ def stage(binding_path, curtain_score=None, channel_score=None):
     for name, score, transport in (
         ("curtain_control", curtain_score, ("web_key_file", "model_key_file", "owner_token_file")),
         ("channel_control", channel_score, ("web_key_file",)),
+        ("property_control", property_score, ("web_key_file",)),
     ):
         if score is None:
             continue
@@ -46,7 +47,7 @@ def stage(binding_path, curtain_score=None, channel_score=None):
         path = folder / filename
         if path.exists():
             delivery[key] = path.read_bytes().strip().decode("ascii")
-        elif filename in (curtain_score, channel_score):
+        elif filename in (curtain_score, channel_score, property_score):
             delivery[key] = secrets.token_urlsafe(48)
         else:
             raise ValueError("The original service credential is missing")
@@ -60,7 +61,7 @@ def activate(binding_path, candidate):
         raise ValueError("Use the staged profile in the current site's private profile folder")
     require_private_paths([candidate])
     pending = json.loads(candidate.read_bytes())
-    families = {"curtain_control": "curtain", "channel_control": "channel"}
+    families = {"curtain_control": "curtain", "channel_control": "channel", "property_control": "property"}
     if (not families.keys() & pending.keys() or not active.keys() <= pending.keys()
             or any(pending[k] != v for k, v in active.items()) or set(pending) - set(active) - families.keys()):
         raise ValueError("Activation can only add device families to the current employee profile")
@@ -87,7 +88,8 @@ def activate(binding_path, candidate):
                 site.stop(changed)
             site.start(current)
         raise
-    return {"curtain_enabled": binding.get("curtain_control") is True,
+    return {**({"properties_enabled": True} if binding.get("property_control") is True else {}),
+            "curtain_enabled": binding.get("curtain_control") is True,
             "contacts_enabled": binding.get("channel_control") is True, "device_commands_sent": 0}
 
 
@@ -98,6 +100,7 @@ def main():
     prepare = phases.add_parser("stage")
     prepare.add_argument("--curtain-score-file")
     prepare.add_argument("--channel-score-file")
+    prepare.add_argument("--property-score-file")
     phases.add_parser("activate").add_argument("--profile", required=True, type=Path)
     args = parser.parse_args()
     if os.name != "nt" or ctypes.windll.shell32.IsUserAnAdmin():
@@ -105,7 +108,7 @@ def main():
     with site.installation_lock():
         binding = args.binding.absolute()
         if args.phase == "stage":
-            return stage(binding, args.curtain_score_file, args.channel_score_file)
+            return stage(binding, args.curtain_score_file, args.channel_score_file, args.property_score_file)
         return activate(binding, args.profile.absolute())
 
 

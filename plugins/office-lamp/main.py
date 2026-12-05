@@ -79,7 +79,7 @@ def device_readback(rows, query, when):
 
 def read_status(
     policy, *, all_devices=False, curtain_observation=False, lamp_observation=False, query=None, channel=None,
-    named_lamp=None, room=False,
+    named_lamp=None, room=False, room_properties=False,
 ):
     binding = policy.get("status")
     if not binding:
@@ -94,9 +94,10 @@ def read_status(
     try:
         conn.connect()
         connected = True
+        room_path = "/room-property-observation" if room_properties else "/room-observation"
         conn.request(
             "POST",
-            "/room-observation" if room else ("/named-lamps" if named_lamp is not None else ("/site-observations" if all_devices else "/lamp-status")),
+            room_path if room else ("/named-lamps" if named_lamp is not None else ("/site-observations" if all_devices else "/lamp-status")),
             json.dumps(body).encode(),
             {"Authorization": "Bearer " + binding["service_key"], "Content-Type": "application/json"},
         )
@@ -125,7 +126,8 @@ def read_status(
             allowed = {
                 3: {"power", "brightness_percent", "color_temperature_kelvin"},
                 6: {"position_percent", "target_position_percent", "travel_calibrated", "fully_open_at_percent"},
-                7: {"channel_power"}, 13: {"channel_power"}, 138: {"motion_detected", "illuminance_lux", "occupancy"},
+                7: {"channel_power", "backlight_on"}, 13: {"channel_power", "backlight_on"},
+                138: {"motion_detected", "illuminance_lux", "occupancy"},
             }
             labels = set()
             for row in rows:
@@ -148,6 +150,8 @@ def read_status(
                             for k, v in value.items()
                         ):
                             raise ValueError("invalid channel values")
+                    elif key == "backlight_on" and value is not None and type(value) is not bool:
+                        raise ValueError("invalid backlight state")
                     elif value is not None and type(value) not in (int, float, bool):
                         raise ValueError("invalid property value")
                 labels.add(row["label"])
@@ -541,6 +545,73 @@ def move_curtain(request, policy, message, text, position):
     return request_curtain_position(policy, message, text, position, advice)
 
 
+def request_property(policy, message, text, rows, row, decision):
+    from .lamp_score_receipt import PROPERTY, policy_context, property_command, sign, verify_property
+
+    command = property_command(text)
+    if command is None:
+        return None
+    name, prop, goal = command
+    kind = row["product_type"]
+    eligible = (7, 13) if prop == "backlight_on" else (3,)
+    matches = [r for r in rows if r["product_type"] in eligible and
+               (r["label"] if prop == "backlight_on" else r.get("display_name")) == name]
+    if len(matches) != 1 or matches[0] is not row or row["online"] is not True:
+        return "设备名称与模型选中的在线设备不匹配。"
+    if kind == 3 and row["state"].get("power") is not True:
+        return "请先打开这盏灯，再设置亮度或色温。"
+    if policy.get("host") not in LOCAL_HOSTS:
+        return "现场属性服务地址与登记不符。"
+    body = {"actor": policy["actor"], "thread": policy["thread"], "message": message, "text": text}
+    before = row["state"].get(prop)
+    advice = dict(mode="advice", model="home-decision-9b", executed=False, model_action=decision["action"],
+                  inference_ms=decision["inference_ms"], target=row["label"], name=name,
+                  property=prop, before=before, goal=goal)
+    try:
+        key = policy["property_web_score_key_file"]
+        ctx = policy_context(**body, policy_digest=policy["property_policy_sha256"])
+        body["advice"] = verify_property(key, sign(key, advice, ctx, PROPERTY), ctx, text)
+    except (KeyError, OSError, ValueError, TypeError):
+        return "属性读数、DGX 建议与登记的目标值未能同时核实。"
+    conn = http.client.HTTPConnection(policy["host"], policy["port"], timeout=45)
+    try:
+        conn.request("POST", "/property-turn", json.dumps(body).encode(), {
+            "Authorization": "Bearer " + policy["service_key"], "Content-Type": "application/json"})
+        reply = conn.getresponse()
+        if reply.status == 403:
+            return "该员工会话尚无此设备属性或目标值的有效登记。"
+        raw = reply.read(4097)
+        if reply.status != 200 or len(raw) > 4096:
+            raise ValueError("No field receipt")
+        result = json.loads(raw)
+        expected = {"message": message, "label": row["label"], "property": prop,
+                    "requested_value": goal, "model_action": decision["action"]}
+        if (result.get("environment") not in ("office", "fixture") or
+                any(type(result.get(k)) is not type(v) or result[k] != v for k, v in expected.items())):
+            raise ValueError("Different property transaction")
+        if result["status"] == "property_observed":
+            if (result.get("executed") is not True or result.get("gateway_ack") is not True
+                    or result.get("other_properties_unchanged") is not True
+                    or any(type(result.get(k)) is not type(v) or result[k] != v for k, v in
+                           (("property_before", before), ("property_after", goal)))):
+                raise ValueError("No confirmed and isolated change")
+            summary = "网关已确认，属性读回目标值，同一设备其余核对项保持原值。"
+        elif result["status"] == "already_at_state" and result.get("executed") is False:
+            if (decision["action"] != "keep" or
+                    any(type(result.get(k)) is not type(goal) or result[k] != goal
+                        for k in ("property_before", "property_after"))):
+                raise ValueError("No unchanged state receipt")
+            summary = "设备属性已经处于目标值。"
+        else:
+            return "现场未确认属性切换，请先核对网关读数和该笔回执。" + str(result["status"])
+        site = "办公室" if result["environment"] == "office" else "模拟网关"
+        return f"{site}{name} · {summary}\n\n" + json.dumps(result, ensure_ascii=False)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, http.client.HTTPException):
+        return "本次网页请求尚无可核对的属性回执，请先查看现场状态与账本。"
+    finally:
+        conn.close()
+
+
 def route_room(request, policy, text, message, history):
     control = policy.get("room_lamp_control") is True and bool(policy.get("web_score_key_file"))
     if control and text.strip() == DEMO_RESTORE:
@@ -550,7 +621,10 @@ def route_room(request, policy, text, message, history):
 
     if not registered_model(request, policy):
         return chat_reply("此会话尚未连接登记的住宅模型。")
-    snapshot = read_status(policy, room=True)
+    if policy.get("property_control") is True and "背光" in text:
+        snapshot = read_status(policy, room=True, room_properties=True)
+    else:
+        snapshot = read_status(policy, room=True)
     if not isinstance(snapshot, dict):
         return chat_reply(snapshot)
     frame = "residential.room.observation.v1\n" + json.dumps(snapshot, ensure_ascii=False)
@@ -569,11 +643,16 @@ def route_room(request, policy, text, message, history):
         row, = (r for r in snapshot["devices"] if r["label"] == target)
         if action in special:
             return chat_reply(special[action])
+        if policy.get("property_control") is True:
+            property_reply = request_property(policy, message, text, snapshot["devices"], row, result)
+            if property_reply is not None:
+                return chat_reply(property_reply)
         if action == "keep":
             return chat_reply(f"住宅模型选择保持{target}的当前状态。")
         names = {"read": "查询状态", "turn_on": "开灯", "turn_off": "关灯", "brighten": "调亮", "dim": "调暗",
                  "warmer": "调暖色温", "cooler": "调冷色温", "open": "打开窗帘", "close": "关闭窗帘",
                  "position": "设置位置", "close_contact": "闭合触点", "open_contact": "断开触点",
+                 "backlight_on": "开启背光", "backlight_off": "关闭背光",
                  "read_lux": "查询照度", "read_motion": "查询移动情况", "keep": "保持当前状态"}
         if action in ("read", "read_lux", "read_motion"):
             values = row["state"]

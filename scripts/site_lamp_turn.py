@@ -518,7 +518,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         self.connection.settimeout(5)
-        if self.path not in ("/lamp-turn", "/scored-lamp-turn", "/named-lamp-turn", "/curtain-turn", "/channel-turn") or not hmac.compare_digest(
+        if self.path not in ("/lamp-turn", "/scored-lamp-turn", "/named-lamp-turn", "/curtain-turn", "/channel-turn", "/property-turn") or not hmac.compare_digest(
             self.headers.get("Authorization", "").encode(), self.server.auth
         ):
             return self.send_error(403)
@@ -542,7 +542,13 @@ class Handler(BaseHTTPRequestHandler):
                     return False
 
             request = json.loads(self.rfile.read(size))
-            if self.path == "/channel-turn":
+            if self.path == "/property-turn":
+                if not config.get("property_policy_sha256"):
+                    return self.send_error(403)
+                from site_property_turn import property_turn
+
+                result = property_turn(config, request, still_enrolled)
+            elif self.path == "/channel-turn":
                 if not config.get("channel_policy_sha256"):
                     return self.send_error(403)
                 from site_channel_turn import channel_turn
@@ -643,9 +649,10 @@ if __name__ == "__main__":
             config["environment"] == "office"
             and not config.get("curtain_policy_sha256")
             and not config.get("channel_policy_sha256")
+            and not config.get("property_policy_sha256")
             and (not isinstance(config.get("lamp_cli"), list) or not config["lamp_cli"])
         )
-        or not (config.get("grant") or config.get("curtain_policy_sha256") or config.get("channel_policy_sha256"))
+        or not any(config.get(k) for k in ("grant", "curtain_policy_sha256", "channel_policy_sha256", "property_policy_sha256"))
         or not config["actor"]
         or not config["thread"]
     ):

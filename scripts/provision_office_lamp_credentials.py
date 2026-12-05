@@ -64,6 +64,11 @@ def service_credential_names(doc):
         if channel["web_key_file"] != control["web_key_file"]:
             raise ValueError("Contacts and lamp must share the site's transport file")
         names["channel_web_score_key"] = channel["web_score_key_file"]
+    prop = doc.get("property_control")
+    if prop is not None:
+        if prop["web_key_file"] != control["web_key_file"]:
+            raise ValueError("Device properties and lamp must share the site transport file")
+        names["property_web_score_key"] = prop["web_score_key_file"]
     return names
 
 

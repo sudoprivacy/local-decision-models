@@ -13,6 +13,11 @@ FIELDS = {
     138: ("motion_detected", "illuminance_lux", "occupancy"),
 }
 KINDS = {3: "色温灯", 6: "窗帘", 7: "继电器", 13: "开关面板", 138: "移动照度传感器"}
+BACKLIGHT_OPERATIONS = {
+    "read": "查询背光状态",
+    "backlight_on": "只开启设备自身背光",
+    "backlight_off": "只关闭设备自身背光",
+}
 OPERATIONS = {
     3: {
         "read": "查询灯态",
@@ -71,7 +76,10 @@ def room_state(snapshot):
         if online is not None and type(online) is not bool:
             raise ValueError("invalid online flag")
         props = row["state"]
-        if not isinstance(props, dict) or set(props) - set(FIELDS[product]):
+        fields = FIELDS[product]
+        if isinstance(props, dict) and product in (7, 13) and "backlight_on" in props:
+            fields += ("backlight_on",)
+        if not isinstance(props, dict) or set(props) - set(fields):
             raise ValueError("unexpected device state fields")
         for key, value in props.items():
             if value is None:
@@ -82,14 +90,14 @@ def room_state(snapshot):
                     for channel, state in value.items()
                 ):
                     raise ValueError("invalid channel states")
-            elif key in {"power", "travel_calibrated", "motion_detected", "occupancy"}:
+            elif key in {"power", "backlight_on", "travel_calibrated", "motion_detected", "occupancy"}:
                 if type(value) is not bool:
                     raise ValueError("invalid switch or sensor value")
             elif type(value) not in (int, float) or not 0 <= value <= 1_000_000:
                 raise ValueError("invalid numeric room reading")
         if online is not True:
             props = {}
-        devices[name] = {"类型": KINDS[product], "在线": online, **{k: props.get(k) for k in FIELDS[product]}}
+        devices[name] = {"类型": KINDS[product], "在线": online, **{k: props.get(k) for k in fields}}
         if "display_name" in row:
             alias = row["display_name"]
             if (
@@ -153,6 +161,12 @@ def contact_observation(text, target, kind, device):
 
 def select_room_action(text, snapshot, choose):
     state, kinds = room_state(snapshot)
+    backlight = "背光" in text
+    if backlight:
+        for kind in (7, 13):
+            if any(pt == kind and type(state["设备"][name].get("backlight_on")) is bool
+                   for name, pt in kinds.items()):
+                state["各类型能力"][KINDS[kind]] += list(BACKLIGHT_OPERATIONS.values())
     inputs = {**state, "用户原话": text}
     targets = {**{name: "选择" + name for name in kinds}, **SPECIAL}
     target, elapsed = choose(inputs, "根据全室状态，应该针对哪台设备，还是需要其他处理？", targets)
@@ -172,6 +186,15 @@ def select_room_action(text, snapshot, choose):
                     "keep": "当前电源已处于要求的状态，保持不变",
                     "clarify": "请用户明确所需操作",
                 }
+        elif backlight and kinds[target] in (7, 13):
+            device = state["设备"][target]
+            # A request about indicator lighting must never choose a load contact.
+            options = {**BACKLIGHT_OPERATIONS, "keep": "保持当前背光", **SPECIAL}
+            if type(device.get("backlight_on")) is bool:
+                context = {"用户原话": text, "选中的设备": target, "背光当前开启": device["backlight_on"]}
+                question = "根据原话和当前背光状态，应如何处理这个设备的背光？"
+            else:
+                options = {"read": "查询背光状态", **SPECIAL}
         elif kinds[target] in (7, 13):
             contact = contact_observation(text, target, kinds[target], state["设备"][target])
             if contact is not None:

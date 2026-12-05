@@ -50,6 +50,22 @@ MossWork 0.0.11 的「云端协同」支持两个普通账号配对。Windows �
 
 ## 面板与继电器的逐路控制
 
+### 员工网页设置背光、灯亮度和色温
+
+这项扩展使用安装器 0.3.33、员工插件 0.8.2 和同版本代码中的 `scripts/home_room_selection.py`。在 DGX 先用已登记模型和合成快照验证动作评分，再更新房间评分模块。普通灯控继续使用原房间快照。背光请求另取同一次房间采样中的背光、各路触点与在线状态；目标不唯一、属性未知或模型方向与原话不符时，现场服务不会写入。
+
+在原员工的有效限时登记内，由现场 Windows 普通用户在安装目录运行以下命令。`$binding` 指向原员工对话的绑定文件。与其他设备一起登记时，可在同一次 `stage` 指定已有的窗帘和触点评分文件。
+
+```powershell
+$staged = & .\runtime\python.exe -B .\scripts\activate_office_actuators.py --binding $binding stage --property-score-file device-property-score.key
+if ($LASTEXITCODE -ne 0) { throw '生成属性配置失败' }
+$profile = ($staged | ConvertFrom-Json).profile
+```
+
+现场部署管理员对这个配置运行 `enroll_office_actuators.py prepare properties --profile $profile`。在生成的现场私有审阅文件中，对已核实的目标填写物理身份确认、独立控制方式和本轮允许值 `values`；至少包含刚读到的原值和要测试的目标值。背光使用布尔值，灯亮度使用 1–100 的整数百分比，色温使用 2700–6500 的整数 K。核对后用同一解释器运行 `enroll_office_actuators.py issue properties --profile $profile`，再由原普通用户运行 `activate_office_actuators.py --binding $binding activate --profile $profile`。这些步骤只准备权限。逐项写入及恢复要从员工网页单独验收。
+
+背光指令可用「打开办公室开关面板1的背光」「关闭办公室开关面板1的背光」。灯具指令可用「把阅读灯亮度调到50%」「把阅读灯色温调到4200K」，将示例灯名替换为本次登记的唯一网关名称。灯需要已开启。每次查看 `executed`、`gateway_ack`、属性写前写后值，再独立核对同设备其余属性和全房状态；用原值恢复，确认后再换下一项。有待核对的回执时先查原记录和现场读数。
+
 **把已审核的窗帘和触点一起接到员工网页。** 0.3.32 提供两个普通用户命令。先让运行原员工网页的 Windows 用户在安装目录生成一份待启用配置。命令沿用原员工、对话、网关、灯具与有效期。将 `$binding` 设为该实例现用的 `office-lamp-binding.json` 绝对路径。参数中的两个文件名是例子，续用已有策略时填写上次登记的相应评分文件名。只增加触点时可省略窗帘参数。
 
 ```powershell

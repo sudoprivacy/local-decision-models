@@ -199,6 +199,8 @@ def validated_configs(profile):
         add_curtain_config(configs, doc, profile)
     if "channel_control" in doc:
         add_channel_config(configs, doc, profile)
+    if "property_control" in doc:
+        add_channel_config(configs, doc, profile, family="property")
     if "model_endpoint_sha256" in doc:
         from probe_office_model import registered_endpoint
 
@@ -266,13 +268,16 @@ def add_curtain_config(configs, doc, profile):
     configs["turn"] = turn
 
 
-def add_channel_config(configs, doc, profile):
+def add_channel_config(configs, doc, profile, *, family="channel"):
     from provision_office_lamp_credentials import require_private_paths
     from site_channel_turn import channel_policy
 
-    control = doc["channel_control"]
+    from site_property_turn import property_policy
+
+    control = doc[family + "_control"]
+    folder = "properties" if family == "property" else "channels"
     status = configs["status"]
-    path = Path(os.environ["PROGRAMDATA"]) / "LocalDecisionModels/channels/policy.private.json"
+    path = Path(os.environ["PROGRAMDATA"]) / "LocalDecisionModels" / folder / "policy.private.json"
     require_private_paths([path.parent, path, profile.parent, profile])
     turn = configs.setdefault(
         "turn",
@@ -285,7 +290,7 @@ def add_channel_config(configs, doc, profile):
     )
     for option, key in (
         ("web_key_file", "web_key_file"),
-        ("web_score_key_file", "channel_web_score_key_file"),
+        ("web_score_key_file", family + "_web_score_key_file"),
     ):
         name = control[option]
         if not isinstance(name, str) or Path(name).name != name or not name.endswith(".key"):
@@ -307,24 +312,25 @@ def add_channel_config(configs, doc, profile):
             "web_score_key_file",
             "curtain_web_score_key_file",
             "channel_web_score_key_file",
+            "property_web_score_key_file",
         )
         if k in turn
     )
     if min(map(len, keys)) < 32 or len(set(keys)) != len(keys):
         raise ValueError("Contacts require distinct transport and scoring credentials")
-    turn["channel_policy_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    turn[family + "_policy_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
     if "interface" in status:
         turn["interface"] = status["interface"]
-    policy = channel_policy(turn)
+    policy = property_policy(turn) if family == "property" else channel_policy(turn)
     inventory = status.get("read_nodes", [])
     if policy["gateway_identity"] != status["gateway_identity"] or any(
         not any(
             all(node[k] == contact[k] for k in ("label", "room_id", "node_id", "product_type"))
             for node in inventory
         )
-        for contact in policy["contacts"]
+        for contact in policy["properties" if family == "property" else "contacts"]
     ):
-        raise ValueError("Contact write policy differs from the registered site inventory")
+        raise ValueError("Actuator policy differs from the registered site inventory")
 
 
 def installed_port(kind):
@@ -394,7 +400,7 @@ def durable_binding(profile, doc):
     if (doc.get("grant_lifetime") != "until_revoked" or doc.get("expires_at") is not None
             or profile.parent != DATA / "read-profile" or control.get("grant_mode") != "repeatable"
             or not control.get("web_score_key_file") or "additional_lamps" in control
-            or "curtain_control" in doc or "channel_control" in doc):
+            or "curtain_control" in doc or "channel_control" in doc or "property_control" in doc):
         raise ValueError("Long-term access requires a registered single lamp with signed model decisions")
     require_private_paths([DATA, profile.parent, profile])
     digest = hashlib.sha256(profile.read_bytes()).hexdigest()

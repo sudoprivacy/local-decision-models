@@ -151,8 +151,6 @@ def channel_turn(config, request, still_enrolled, *, connect=registered_reader, 
         raise PermissionError("Request does not name a commissioned contact")
     goal = match[1] == "闭合"
     wire = f"{number}-{TYPES[pt][1]}"
-    node = json.dumps([policy["gateway_identity"], row["node_id"]])
-    message = json.dumps([request[k] for k in ("actor", "thread", "message")])
     result = dict(
         environment=config["environment"],
         message=request["message"],
@@ -165,6 +163,31 @@ def channel_turn(config, request, still_enrolled, *, connect=registered_reader, 
     )
     binding = {**row, "gateway_identity": policy["gateway_identity"], "interface": config.get("interface")}
 
+    def verify_grant():
+        return still_enrolled() and channel_policy(config) == policy and bool(verify_channel(key, advice, context))
+
+    def check_before(current):
+        if current is not advice["contact_closed"]:
+            return "state_changed"
+        action = "keep" if goal == current else ("close_contact" if goal else "open_contact")
+        if advice["model_action"] != action:
+            return "action_held"
+
+    return observed_node_turn(
+        config, binding, request, context, wire, goal, result, connect, send, read_contacts,
+        verify_grant, check_before, property_turn=False,
+    )
+
+
+def observed_node_turn(config, binding, request, context, wire, goal, result, connect, send,
+                       read_values, verify_grant, check_before, *, property_turn):
+    """Reserve the physical node once; retries only sample the existing transaction."""
+    node = json.dumps([binding["gateway_identity"], binding["node_id"]])
+    message = json.dumps([request[k] for k in ("actor", "thread", "message")])
+    before_field = "property_before" if property_turn else "contact_before"
+    after_field = "property_after" if property_turn else "contact_after"
+    siblings = "other_properties_unchanged" if property_turn else "other_contacts_unchanged"
+    observed = "property_observed" if property_turn else "contact_observed"
     with closing(sqlite3.connect(config["ledger"], timeout=15)) as db:
         db.execute("""CREATE TABLE IF NOT EXISTS contact_turns (
             message TEXT PRIMARY KEY, node TEXT, context TEXT, expected TEXT, pending INTEGER, receipt TEXT)""")
@@ -180,14 +203,14 @@ def channel_turn(config, request, still_enrolled, *, connect=registered_reader, 
             )
 
         def readback(endpoint, expected):
-            now = read_contacts(endpoint, row)
-            result["contact_after"] = now[wire]
-            result["other_contacts_unchanged"] = {k: v for k, v in now.items() if k != wire} == {
+            now = read_values(endpoint, binding)
+            result[after_field] = now[wire]
+            result[siblings] = {k: v for k, v in now.items() if k != wire} == {
                 k: v for k, v in expected.items() if k != wire
             }
             if now == expected:
                 result.update(
-                    status="contact_observed", executed=True if result.get("gateway_ack") is True else None
+                    status=observed, executed=True if result.get("gateway_ack") is True else None
                 )
 
         with db:
@@ -215,16 +238,15 @@ def channel_turn(config, request, still_enrolled, *, connect=registered_reader, 
                 return result
             expected = {}
             try:
-                before = read_contacts(connect(binding), row)
+                before = read_values(connect(binding), binding)
                 current = before[wire]
-                result["contact_before"] = current
-                required = "keep" if goal == current else ("close_contact" if goal else "open_contact")
-                if current is not advice["contact_closed"]:
-                    result["status"] = "state_changed"
-                elif advice["model_action"] != required:
-                    result["status"] = "action_held"
+                result[before_field] = current
+                held = check_before(current)
+                if held:
+                    result["status"] = held
                 elif current == goal:
-                    result.update(status="already_at_state", contact_after=current)
+                    result.update(status="already_at_state")
+                    result[after_field] = current
                 else:
                     expected = {**before, wire: goal}
                     result.update(status="pending_reconciliation", executed=None, gateway_ack=None)
@@ -247,10 +269,8 @@ def channel_turn(config, request, still_enrolled, *, connect=registered_reader, 
                 return json.loads(cached)
             try:
                 endpoint = connect(binding)
-                current_contacts = read_contacts(endpoint, row)
-                current = still_enrolled() and channel_policy(config) == policy
-                verify_channel(key, advice, context)
-                if not current:
+                current_contacts = read_values(endpoint, binding)
+                if not verify_grant():
                     result.update(status="approval_expired", executed=False)
                 elif current_contacts != before:
                     result.update(status="state_changed", executed=False)
@@ -260,11 +280,16 @@ def channel_turn(config, request, still_enrolled, *, connect=registered_reader, 
                 result.update(status="verification_failed", executed=False)
             if result["status"] == "pending_reconciliation":
                 try:
-                    result["gateway_ack"] = send(endpoint, row["node_id"], wire, goal)
+                    result["gateway_ack"] = send(endpoint, binding["node_id"], wire, goal)
                 except READ_ERRORS:
                     pass
                 try:
                     readback(endpoint, expected)
+                    if property_turn:
+                        deadline = time.monotonic() + 6
+                        while result["status"] == "pending_reconciliation" and time.monotonic() < deadline:
+                            time.sleep(0.5)
+                            readback(endpoint, expected)
                 except READ_ERRORS:
                     pass
             finish()

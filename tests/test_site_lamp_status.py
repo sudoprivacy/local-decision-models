@@ -82,6 +82,8 @@ def test_authorized_queries_read_the_bound_gateway_each_time(monkeypatch):
                     assert detailed["channel_power"]["1"] is True
                     room = query(request, path="/room-observation")[1]["devices"][-1]
                     assert room["state"] == {"channel_power": {"1": True}}
+                    extended = query(request, path="/room-property-observation")[1]["devices"][-1]
+                    assert extended == {**room, "state": detailed}
                 server.config["read_nodes"].pop()
                 mock.nodes.pop()
             old_name = mock.nodes[1]["n"]

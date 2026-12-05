@@ -60,7 +60,7 @@ def site(tmp_path, monkeypatch):
             section = {"web_key_file": "web.key", "web_score_key_file": "score.key"}
             if kind == "curtain":
                 section.update(owner_token_file="owner.key", model_key_file="model.key")
-            doc["curtain_control" if kind == "curtain" else "channel_control"] = section
+            doc[{"curtain": "curtain_control", "channels": "channel_control", "properties": "property_control"}[kind]] = section
             profile.write_bytes(json.dumps(doc).encode())
         return tool.commission(data, policy_root, profile, kind, issue, previous_digest)
 
@@ -69,6 +69,29 @@ def site(tmp_path, monkeypatch):
     published = []
     monkeypatch.setattr(enroll_office_lamp, "grant_runtime_read", published.append)
     return enroll, profile, policy_root, office_site, params, published
+
+
+def test_review_install_and_read_property_policy_with_native_profile(site):
+    enroll, profile, root, office_site, params, _ = site
+    params[71]["0-blp"] = False
+    prepared = enroll("properties")
+    review_file = profile.parent / prepared["review"]
+    review = json.loads(review_file.read_bytes())
+    row, = review["targets"]
+    assert row["property"] == "backlight_on" and row["baseline"] is False
+    assert row["node_channels"] == [1, 2]
+    assert row["physical_target_confirmed"] is False and row["values"] == []
+    row.update(physical_target_confirmed=True, manual_control="app", values=[True])
+    review_file.write_bytes(json.dumps(review).encode())
+    with pytest.raises(ValueError, match="restoration"):
+        enroll("properties", True)
+    row["values"].append(False)
+    review_file.write_bytes(json.dumps(review).encode())
+    issued = enroll("properties", True)
+    turn = office_site.validated_configs(profile)["turn"]
+    assert issued["approved"] == 1 and issued["device_commands_sent"] == 0
+    assert turn["property_policy_sha256"] == issued["policy_sha256"]
+    assert not (root / "channels/policy.private.json").exists()
 
 
 @pytest.mark.parametrize("kind", ["curtain", "channels"])

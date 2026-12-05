@@ -54,7 +54,7 @@ def observe(config):
     }
 
 
-def observe_devices(config, *, for_model=False):
+def observe_devices(config, *, for_model=False, include_backlight=False):
     allowed = config["read_nodes"]
     reader = registered_gateway_reader(config)
     topology = reader.query("gateway_get.topology")
@@ -80,9 +80,9 @@ def observe_devices(config, *, for_model=False):
             "state": row["state"] if row["online"] is True else {},
         }
         if for_model:
-            # The v1 room scoring contract only accepts channel_power for contacts.
-            # Detailed reads expose all normalized device properties.
-            device["state"].pop("backlight_on", None)
+            if not include_backlight:
+                # Keep the deployed room scorer's input stable during rolling updates.
+                device["state"].pop("backlight_on", None)
             device["product_type"] = row["product_type"]
             if row["product_type"] == 3 and identifier == config["node_id"]:
                 device["demo_lamp"] = True
@@ -140,7 +140,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         self.connection.settimeout(5)
-        if self.path not in ("/lamp-status", "/site-observations", "/named-lamps", "/room-observation"):
+        if self.path not in ("/lamp-status", "/site-observations", "/named-lamps",
+                             "/room-observation", "/room-property-observation"):
             return self.send_error(404)
         if not hmac.compare_digest(self.headers.get("Authorization", "").encode(), self.server.auth):
             return self.send_error(403)
@@ -165,8 +166,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_error(400)
         try:
             reader = {"/lamp-status": observe, "/site-observations": observe_devices, "/named-lamps": named_lamps}
-            if self.path == "/room-observation":
-                observation = observe_devices(config, for_model=True)
+            if self.path in ("/room-observation", "/room-property-observation"):
+                observation = observe_devices(
+                    config, for_model=True, include_backlight=self.path == "/room-property-observation"
+                )
             else:
                 observation = reader[self.path](config)
             body = json.dumps({"request_id": nonce, **observation}, allow_nan=False).encode()

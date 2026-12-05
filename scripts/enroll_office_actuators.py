@@ -17,6 +17,7 @@ from provision_office_lamp_credentials import require_private_paths
 from site_channel_turn import TYPES, contact_values, validate_channel_policy
 from site_curtain_turn import observation, validate_curtain_policy
 from site_lamp_status import registered_gateway_reader
+from site_property_turn import WIRES, node_properties, validate_property_policy
 
 from ldm.contracts import DomainError
 
@@ -47,8 +48,9 @@ def enrolled_site(data, profile, kind):
         raise ValueError("The staged profile must match the current read enrollment")
     config = {k: status[k] for k in ("actor", "thread")}
     config["expires_at"] = min(doc["expires_at"], status["expires_at"])
-    section = doc["channel_control" if kind == "channels" else "curtain_control"]
-    names = ["web_key", "web_score_key"] if kind == "channels" else ["web_key", "model_key", "owner_token"]
+    family = {"channels": "channel", "curtain": "curtain", "properties": "property"}[kind]
+    section = doc[family + "_control"]
+    names = ["web_key", "web_score_key"] if kind != "curtain" else ["web_key", "model_key", "owner_token"]
     if kind == "curtain" and "web_score_key_file" in section:
         names.append("web_score_key")
     filenames = [doc["status_key_file"], *(section[k + "_file"] for k in names)]
@@ -67,7 +69,7 @@ def enrolled_site(data, profile, kind):
     policy = {**config, "gateway_identity": status["gateway_identity"]}
     for name, path, secret in zip(names, paths[1:], secrets[1:], strict=True):
         setting = (
-            ("channel_" if kind == "channels" else "curtain_") + name if name == "web_score_key" else name
+            family + "_" + name if name == "web_score_key" else name
         )
         config[setting + "_file"] = str(path)
         policy[name + "_sha256"] = digest(secret)
@@ -78,7 +80,7 @@ def live_catalog(status, kind, reader):
     topology = reader.query("gateway_get.topology")
     catalog = []
     position = None
-    types = TYPES if kind == "channels" else {6}
+    types = {"channels": TYPES, "curtain": {6}, "properties": {3, *TYPES}}[kind]
     for binding in status["read_nodes"]:
         pt = binding["product_type"]
         if pt not in types:
@@ -87,6 +89,17 @@ def live_catalog(status, kind, reader):
         matches = [r for r in topology if r.get("nt") == 2 and r.get("id") == node]
         if len(matches) != 1 or matches[0].get("roomid") != binding["room_id"]:
             raise ValueError("A registered device has moved or is ambiguous")
+        if kind == "properties" and pt == 3:
+            name = matches[0].get("n")
+            if not isinstance(name, str) or not name or sum(
+                r.get("nt") == 2 and r.get("n") == name for r in topology
+            ) != 1:
+                raise ValueError("A registered lamp needs a unique topology name")
+            row = {**binding, "name": name}
+            state = node_properties(reader, row)
+            for prop in ("brightness_percent", "color_temperature_kelvin"):
+                catalog.append({**row, "property": prop, "baseline": state[WIRES[prop]]})
+            continue
         if kind == "curtain":
             state = observation(reader, node)
             if state["position"] != state["target"]:
@@ -103,7 +116,13 @@ def live_catalog(status, kind, reader):
             raise ValueError("Incomplete channel inventory")
         row = {**binding, "node_channels": numbers}
         contact_values(rows[0], row)
-        catalog.extend({**row, "channel": i} for i in numbers)
+        if kind == "properties":
+            baseline = rows[0]["params"].get("0-blp")
+            if type(baseline) is bool:
+                catalog.append({**row, "property": "backlight_on", "baseline": baseline,
+                                "name": row["label"]})
+        else:
+            catalog.extend({**row, "channel": i} for i in numbers)
     if not catalog or (kind == "curtain" and len(catalog) != 1):
         raise ValueError("Expected enrolled targets for this device family")
     return catalog, position
@@ -115,7 +134,7 @@ def reviewed_policy(kind, policy, config, catalog, position, review):
         fields = {
             "physical_target_confirmed",
             "manual_control",
-            "load" if kind == "channels" else "positions",
+            {"channels": "load", "curtain": "positions", "properties": "values"}[kind],
         }
         if set(item) != set(target) | fields or any(item[k] != v for k, v in target.items()):
             raise ValueError("Reviewed targets differ from the live inventory")
@@ -128,13 +147,17 @@ def reviewed_policy(kind, policy, config, catalog, position, review):
         raise ValueError("No physically confirmed target in the field review")
     if kind == "channels":
         return validate_channel_policy(config, {**policy, "contacts": rows})
+    if kind == "properties":
+        if any(not isinstance(row["values"], list) or row["baseline"] not in row["values"] for row in rows):
+            raise ValueError("Allowed property values must include the observed restoration value")
+        return validate_property_policy(config, {**policy, "properties": rows})
     (row,) = rows
     if not isinstance(row["positions"], list) or position not in row["positions"]:
         raise ValueError("Approved positions must include the current position for restoration")
     return validate_curtain_policy(config, {**policy, **row, "property": "tp"})
 
 
-def archive_expired_curtain(path, previous_digest, approved):
+def archive_expired_policy(path, previous_digest, approved):
     """Archive an expired grant before issuing an otherwise identical, freshly reviewed one."""
     if not re.fullmatch(r"[0-9a-f]{64}", previous_digest):
         raise ValueError("Expected the SHA-256 of the previous curtain policy")
@@ -147,7 +170,7 @@ def archive_expired_curtain(path, previous_digest, approved):
     old = json.loads(raw)
     expiry = old.get("expires_at")
     if type(expiry) not in (float, int) or not math.isfinite(expiry) or expiry > time.time():
-        raise ValueError("Only an expired curtain grant can be renewed")
+        raise ValueError("Only an expired actuator grant can be renewed")
     if {**old, "expires_at": approved["expires_at"]} != approved:
         raise ValueError("Renewal requires the same employee, device, credentials and scope")
     if previous == path:
@@ -197,8 +220,8 @@ def load_contact_survey(path, expected_digest, gateway_identity, catalog):
 
 
 def commission(data, root, profile, kind, issue=False, previous_digest=None, contact_survey=None):
-    if previous_digest is not None and (kind != "curtain" or not issue):
-        raise ValueError("An expired-policy revision is only accepted for curtain renewal")
+    if previous_digest is not None and (kind not in ("curtain", "properties") or not issue):
+        raise ValueError("An expired-policy revision is only accepted for curtain or property renewal")
     status, config, policy, revision = enrolled_site(data, profile, kind)
     catalog, position = live_catalog(status, kind, registered_gateway_reader(status))
     if contact_survey is not None and (kind != "channels" or not issue):
@@ -218,7 +241,7 @@ def commission(data, root, profile, kind, issue=False, previous_digest=None, con
                     **row,
                     "physical_target_confirmed": False,
                     "manual_control": None,
-                    **({"load": None} if kind == "channels" else {"positions": []}),
+                    **{"channels": {"load": None}, "curtain": {"positions": []}, "properties": {"values": []}}[kind],
                 }
                 for row in catalog
             ]
@@ -261,12 +284,12 @@ def commission(data, root, profile, kind, issue=False, previous_digest=None, con
     if os.path.lexists(path):
         require_private_paths([path])
     if previous_digest is not None:
-        archive_expired_curtain(path, previous_digest, approved)
+        archive_expired_policy(path, previous_digest, approved)
     save_once(path, approved, readable_policy=True)
     require_private_paths([path])
     return {
         "policy_sha256": digest(path.read_bytes()),
-        "approved": len(approved.get("contacts", [approved])),
+        "approved": len(approved.get("contacts", approved.get("properties", [approved]))),
         "device_commands_sent": 0,
     }
 
@@ -274,7 +297,7 @@ def commission(data, root, profile, kind, issue=False, previous_digest=None, con
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("phase", choices=["prepare", "issue", "renew-expired"])
-    parser.add_argument("kind", choices=["curtain", "channels"])
+    parser.add_argument("kind", choices=["curtain", "channels", "properties"])
     parser.add_argument("--profile", type=Path, required=True)
     parser.add_argument("--previous-policy-sha256")
     parser.add_argument("--contact-survey", type=Path, help="Gateway-bound, field-reviewed contact inventory")
