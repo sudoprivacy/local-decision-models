@@ -28,7 +28,11 @@ class AwaitingSwitch(ValueError):
 
 def grant_runtime_read(path):
     """The elevated signer and the per-user MSI run with the same user SID."""
-    require_private_paths([path.parent, path])
+    directories = [path.parent]
+    target_root = Path(os.environ["PROGRAMDATA"]) / "LocalDecisionModels" / "single-lamp" / "targets"
+    if path.parent.parent == target_root and re.fullmatch(r"[a-f0-9]{64}", path.parent.name):
+        directories = [target_root.parent, target_root, path.parent]
+    require_private_paths([*directories, path])
     check = r"""
 $ErrorActionPreference = 'Stop'
 $path = $env:LDM_SIGNED_LAMP_FILE
@@ -36,10 +40,10 @@ $sidType = [Security.Principal.SecurityIdentifier]
 $user = [Security.Principal.WindowsIdentity]::GetCurrent().User
 $owners = @('S-1-5-18', 'S-1-5-32-544')
 $write = [Security.AccessControl.FileSystemRights]'Write,Delete,DeleteSubdirectoriesAndFiles,ChangePermissions,TakeOwnership'
-$directory = [IO.Path]::GetDirectoryName($path)
-$parent = [IO.Directory]::GetAccessControl($directory)
+$directories = @(ConvertFrom-Json $env:LDM_SIGNED_LAMP_DIRECTORIES)
+$parents = @($directories | ForEach-Object { [IO.Directory]::GetAccessControl($_) })
 $file = [IO.File]::GetAccessControl($path)
-foreach ($acl in @($parent, $file)) {
+foreach ($acl in ($parents + @($file))) {
     if ($owners -notcontains $acl.GetOwner($sidType).Value) { throw 'Expected an administrator-owned policy location' }
     foreach ($rule in $acl.GetAccessRules($true, $true, $sidType)) {
         if ($rule.IdentityReference -eq $user -and $rule.AccessControlType -eq 'Allow' -and ($rule.FileSystemRights -band $write)) {
@@ -52,13 +56,17 @@ $file.AddAccessRule($readRule)
 [IO.File]::SetAccessControl($path, $file)
 # The non-elevated installer verifies this directory's attributes and ACL by exact path.
 $metadata = [Security.AccessControl.FileSystemAccessRule]::new($user, 'Traverse,ReadAttributes,ReadPermissions', 'Allow')
-$parent.AddAccessRule($metadata)
-[IO.Directory]::SetAccessControl($directory, $parent)
+for ($i = 0; $i -lt $directories.Count; $i++) {
+    $parents[$i].AddAccessRule($metadata)
+    [IO.Directory]::SetAccessControl($directories[$i], $parents[$i])
+}
 """
     powershell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
     result = subprocess.run(
         [powershell, "-NoProfile", "-NonInteractive", "-Command", check],
-        env=dict(os.environ, LDM_SIGNED_LAMP_FILE=str(path)), capture_output=True, timeout=20,
+        env=dict(os.environ, LDM_SIGNED_LAMP_FILE=str(path),
+                 LDM_SIGNED_LAMP_DIRECTORIES=json.dumps([str(p) for p in directories])),
+        capture_output=True, timeout=20,
     )
     if result.returncode:
         raise PermissionError("Could not publish a service-readable policy in the administrator-owned directory")
