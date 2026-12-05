@@ -193,13 +193,9 @@ def select_room_action(text, snapshot, choose):
                 state["各类型能力"][KINDS[kind]] += list(BACKLIGHT_OPERATIONS.values())
     inputs = {**state, "用户原话": text}
     setting = lamp_setting(text)
-    power = LAMP_POWER.fullmatch(text.strip())
-    name = power[1] if power else None
-    if setting:
-        name = setting[0]
-    named = unique_lamp(name, state["设备"]) if name else None
+    named = unique_lamp(setting[0], state["设备"]) if setting else None
     if named:
-        inputs["原话中精确点名的灯"] = {"网关名称或标签": name, "设备标签": named}
+        inputs["原话中精确点名的灯"] = {"网关名称或标签": setting[0], "设备标签": named}
     targets = {**{name: "选择" + name for name in kinds}, **SPECIAL}
     target, elapsed = choose(inputs, "根据全室状态，应该针对哪台设备，还是需要其他处理？", targets)
     action = target
@@ -211,7 +207,7 @@ def select_room_action(text, snapshot, choose):
             device = state["设备"][target]
             lamp = named_lamp_power_observation(text, target, state["设备"])
             if setting and target == named and device["在线"] is True and device.get("power") is True:
-                _, prop, goal = setting
+                name, prop, goal = setting
                 current = device.get(prop)
                 brightness = prop == "brightness_percent"
                 if type(current) is int and (1 <= current <= 100 if brightness else 2700 <= current <= 6500):

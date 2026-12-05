@@ -73,6 +73,8 @@ def test_room_power_score_scopes_only_an_exact_online_lamp(monkeypatch, text, on
 
     assert select_room_action(text, snapshot, choose) == {"target": selected, "action": "clarify", "inference_ms": 4}
     assert len(calls) == 2 and set(calls[0][0]["设备"]) == {"灯1", "灯2"}
+    # The deployed power scorer uses this original prompt, including field order.
+    assert list(calls[0][0]) == ["网关读取时间", "设备", "各类型能力", "说明", "用户原话"]
     context, options = calls[1]
     if focused:
         assert context == {"user_request": text, "device": "阅读灯", "current_power": "开" if power else "关"}
