@@ -70,6 +70,16 @@ $profile = ($staged | ConvertFrom-Json).profile
 
 背光指令可用「打开办公室开关面板1的背光」「关闭办公室开关面板1的背光」。灯具指令可用「把阅读灯亮度调到50%」「把阅读灯色温调到4200K」，将示例灯名替换为本次登记的唯一网关名称。灯需要已开启。每次查看 `executed`、`gateway_ack`、属性写前写后值，再独立核对同设备其余属性和全房状态；用原值恢复，确认后再换下一项。有待核对的回执时先查原记录和现场读数。
 
+**独立核对整房属性变化。** 在采集端用 `python scripts/compare_office_property_turn.py baseline <profile.private.json>` 核对现有网关档案，输出采样时间、设备数和通道数。查看当前扫描器的就绪记录，并在每次采样后核实档案时间已经更新。在 Git 外的案例目录分别保留发令前、改变后、恢复后的网关档案，文件名为 `before.private.json`、`toggled.private.json`、`restored.private.json`。把两次员工网页原消息的带时区发送时间和对应现场回执保存为 `apply-receipt.private.json`、`restore-receipt.private.json`，各自使用 `{"sent_at": "...", "receipt": {...}}`。执行下列离线核对时使用同一办公室实例的查询登记及该独立扫描器的网关登记。
+
+```sh
+python scripts/compare_office_property_turn.py check "$case_dir" \
+  --registration "$site_status_json" --registry "$scanner_registry_json" \
+  --label "$employee_device_label" --property brightness_percent --value 50
+```
+
+背光的 `--value` 使用 `true` 或 `false`，色温使用开尔文整数。只有两条员工消息按正确时序取得现场确认、独立采样中仅所选属性改变且随后恢复时，工具才会返回匹配。灯的电源、亮度、色温，窗帘的实际位置与目标位置，各路触点以及设备背光都参与比较。移动和照度可以随环境变化。输出仅含数量和证据摘要，真实档案、登记与网页回执保存在现场私有目录。
+
 **把已审核的窗帘和触点一起接到员工网页。** 0.3.32 提供两个普通用户命令。先让运行原员工网页的 Windows 用户在安装目录生成一份待启用配置。命令沿用原员工、对话、网关、灯具与有效期。将 `$binding` 设为该实例现用的 `office-lamp-binding.json` 绝对路径。参数中的两个文件名是例子，续用已有策略时填写上次登记的相应评分文件名。只增加触点时可省略窗帘参数。
 
 ```powershell
