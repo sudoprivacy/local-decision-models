@@ -92,7 +92,7 @@ def test_reject_before_creating_keys(site, problem):
     assert not any(profile.with_name(name).exists() for name in ("write.key", "model.key", "owner.key"))
 
 
-def test_add_curtain_and_contact_scoring_to_an_existing_lamp_site(site):
+def test_add_curtain_and_contact_scoring_to_an_existing_lamp_site(site, monkeypatch):
     data, profile, delivery = site
     credentials.provision(*site)
     owner = profile.with_name("owner.key").read_bytes()
@@ -115,3 +115,21 @@ def test_add_curtain_and_contact_scoring_to_an_existing_lamp_site(site):
     assert profile.with_name("contact-score.key").read_bytes() == b"t" * 40
     assert profile.with_name("owner.key").read_bytes() == owner
     assert not (data / "turn.json").exists()
+
+    # The installed runtime must also load its lamp scorer with the two extra credentials present.
+    root = source.parents[1]
+    monkeypatch.syspath_prepend(str(root / "scripts"))
+    monkeypatch.syspath_prepend(str(root / "packaging/office-windows"))
+    monkeypatch.setenv("PROGRAMDATA", str(data))
+    import office_site
+
+    archive = profile.with_name("synthetic.zip")
+    archive.write_bytes(b"fixture")
+    doc["control"].update(grant="demo", lamp_module_zip=archive.name,
+                          lamp_module_sha256=hashlib.sha256(archive.read_bytes()).hexdigest())
+    policy = data / "LocalDecisionModels/single-lamp/policy.private.json"
+    policy.parent.mkdir(parents=True)
+    policy.write_text(json.dumps({**doc["target"], "physical_target_confirmed": True,
+                                  "manual_recovery_verified": True, "owner_token_sha256": hashlib.sha256(owner).hexdigest()}))
+    turn = office_site.lamp_configs(profile, doc)["turn"]
+    assert Path(turn["web_score_key_file"]) == profile.with_name("lamp-score.key")

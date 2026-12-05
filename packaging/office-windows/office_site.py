@@ -149,7 +149,8 @@ def lamp_configs(profile, doc):
     if "web_score_key_file" in control:
         from provision_office_lamp_credentials import credential_paths, require_private_paths
 
-        _, _, _, key_file, _ = credential_paths(doc, status, profile.parent)
+        paths = credential_paths(doc, status, profile.parent)
+        key_file = next(path for path in paths if path.name == control["web_score_key_file"])
         require_private_paths([profile.parent, key_file])
         key = key_file.read_bytes().strip()
         if len(key) < 32 or key in keys or key == Path(owner).read_bytes().strip():
