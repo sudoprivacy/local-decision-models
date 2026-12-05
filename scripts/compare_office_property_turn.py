@@ -62,7 +62,47 @@ def room_snapshot(profile):
     return connection, observed, room["room_id"], topology, states
 
 
-def verify(profiles, turns, registration, registry, label, prop, goal):
+def expected_change(states, node, prop, goal, channel, topology):
+    state = states[node]
+    if prop == "channel_power":
+        channels = state.get(prop, {})
+        if type(channel) is not int or str(channel) not in channels or type(goal) is not bool:
+            raise IncompleteObservation("invalid_contact_or_channel")
+        initial = channels[str(channel)]
+        update = {prop: {**channels, str(channel): goal}}
+    elif prop == "position_percent":
+        # The curtain service identifies its single bound motor without a label in its receipt.
+        initial = state.get(prop)
+        if (channel is not None or list(topology.values()).count(6) != 1 or initial is None
+                or initial != state["target_position_percent"] or type(goal) is not int or not 0 <= goal <= 100):
+            raise IncompleteObservation("expected_one_settled_curtain")
+        update = {prop: goal, "target_position_percent": goal}
+    else:
+        initial = state.get(prop)
+        if (channel is not None or prop not in PROPERTY_ACTIONS or initial is None or type(goal) is not type(initial)
+                or (prop != "backlight_on" and state.get("power") is not True)):
+            raise IncompleteObservation("expected_a_change_to_one_supported_property")
+        update = {prop: goal}
+    if initial == goal:
+        raise IncompleteObservation("expected_an_actual_change")
+    return initial, {**states, node: {**state, **update}}
+
+
+def receipt_fields(label, prop, channel, start, end):
+    if prop == "channel_power":
+        return dict(status="contact_observed", label=label, channel=channel, requested_closed=end,
+                    contact_before=start, contact_after=end, other_contacts_unchanged=True,
+                    model_action="close_contact" if end else "open_contact")
+    if prop == "position_percent":
+        return dict(status="position_observed", requested_position=end, position_before=start,
+                    position_after=end, target_after=end, model_action="set_position")
+    lower, higher = PROPERTY_ACTIONS[prop]
+    return dict(status="property_observed", label=label, property=prop, requested_value=end,
+                property_before=start, property_after=end, other_properties_unchanged=True,
+                model_action=higher if end > start else lower)
+
+
+def verify(profiles, turns, registration, registry, label, prop, goal, channel=None):
     before, changed, restored = map(room_snapshot, profiles)
     connection, _, room, topology, states = before
     if (registry["gateways"][registration["gateway_identity"]]["connection_id"] != connection
@@ -74,14 +114,9 @@ def verify(profiles, turns, registration, registry, label, prop, goal):
             or {row["node_id"]: row["product_type"] for row in enrolled} != topology):
         raise IncompleteObservation("independent_room_differs_from_employee_inventory")
     nodes = [row["node_id"] for row in enrolled if row["label"] == label]
-    if len(nodes) != 1 or prop not in PROPERTY_ACTIONS:
+    if len(nodes) != 1:
         raise IncompleteObservation("invalid_or_ambiguous_property")
-    node = nodes[0]
-    initial = states[node].get(prop)
-    if (initial is None or type(goal) is not type(initial) or initial == goal
-            or (prop != "backlight_on" and states[node].get("power") is not True)):
-        raise IncompleteObservation("expected_a_change_to_one_supported_property")
-    expected = {**states, node: {**states[node], prop: goal}}
+    initial, expected = expected_change(states, nodes[0], prop, goal, channel, topology)
     if changed[4] != expected or restored[4] != states:
         raise IncompleteObservation("unexpected_change_or_incomplete_restoration")
     submitted = [datetime.fromisoformat(turn["sent_at"]) for turn in turns]
@@ -92,14 +127,10 @@ def verify(profiles, turns, registration, registry, label, prop, goal):
     if receipts[0]["message"] == receipts[1]["message"]:
         raise IncompleteObservation("reused_employee_message")
     for receipt, start, end in zip(receipts, (initial, goal), (goal, initial), strict=True):
-        lower, higher = PROPERTY_ACTIONS[prop]
-        action = higher if end > start else lower
-        if (receipt["status"] != "property_observed" or receipt["environment"] != "office"
-                or not isinstance(receipt["message"], str) or not receipt["message"]
-                or any(receipt[k] is not True for k in ("executed", "gateway_ack", "other_properties_unchanged"))
-                or receipt["label"] != label or receipt["property"] != prop or receipt["model_action"] != action
-                or any(type(receipt[k]) is not type(v) or receipt[k] != v
-                       for k, v in (("property_before", start), ("property_after", end), ("requested_value", end)))):
+        fields = receipt_fields(label, prop, channel, start, end)
+        fields.update(environment="office", executed=True, gateway_ack=True)
+        if (not isinstance(receipt["message"], str) or not receipt["message"]
+                or any(type(receipt.get(k)) is not type(v) or receipt[k] != v for k, v in fields.items())):
             raise IncompleteObservation("employee_receipt_differs_from_independent_snapshots")
     return {"status": "independent_snapshots_match_employee_receipts", **counts(topology, states)}
 
@@ -121,6 +152,7 @@ def main():
     check.add_argument("--registry", type=Path, required=True, help="Independent scanner gateways.private.json")
     check.add_argument("--label", required=True, help="Employee service label")
     check.add_argument("--property", required=True)
+    check.add_argument("--channel", type=int, help="One-based channel for channel_power")
     check.add_argument("--value", type=json.loads, required=True)
     args = parser.parse_args()
     try:
@@ -132,7 +164,7 @@ def main():
             raw = [(args.directory / f"{name}.private.json").read_bytes() for name in names]
             samples = list(map(json.loads, raw))
             result = verify(samples[:3], samples[3:], json.loads(args.registration.read_bytes()),
-                            json.loads(args.registry.read_bytes()), args.label, args.property, args.value)
+                            json.loads(args.registry.read_bytes()), args.label, args.property, args.value, args.channel)
             result["sample_sha256"] = {name: hashlib.sha256(value).hexdigest()
                                        for name, value in zip(names, raw, strict=True)}
     except (OSError, KeyError, IndexError, ValueError, TypeError, AttributeError, OverflowError) as exc:
