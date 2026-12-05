@@ -40,7 +40,7 @@ $sidType = [Security.Principal.SecurityIdentifier]
 $user = [Security.Principal.WindowsIdentity]::GetCurrent().User
 $owners = @('S-1-5-18', 'S-1-5-32-544')
 $write = [Security.AccessControl.FileSystemRights]'Write,Delete,DeleteSubdirectoriesAndFiles,ChangePermissions,TakeOwnership'
-$directories = @(ConvertFrom-Json $env:LDM_SIGNED_LAMP_DIRECTORIES)
+[string[]]$directories = ConvertFrom-Json $env:LDM_SIGNED_LAMP_DIRECTORIES
 $parents = @($directories | ForEach-Object { [IO.Directory]::GetAccessControl($_) })
 $file = [IO.File]::GetAccessControl($path)
 foreach ($acl in ($parents + @($file))) {

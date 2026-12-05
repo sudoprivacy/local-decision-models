@@ -1,5 +1,6 @@
 import hashlib
 import json
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -9,6 +10,33 @@ import pytest
 from ldm.home_profile import build_home_profile
 
 pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="Windows enrollment uses no-replace rename")
+
+
+def test_windows_powershell_reads_each_named_policy_directory(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    import enroll_office_lamp as tool
+
+    monkeypatch.setenv("PROGRAMDATA", str(tmp_path))
+    root = tmp_path / "LocalDecisionModels" / "single-lamp"
+    folder = root / "targets" / ("a" * 64)
+    folder.mkdir(parents=True)
+    policy = folder / "policy.private.json"
+    policy.write_text("{}")
+    run = subprocess.run
+
+    def check_directories(args, **kwargs):
+        assert json.loads(kwargs["env"]["LDM_SIGNED_LAMP_DIRECTORIES"]) == [
+            str(root), str(folder.parent), str(folder),
+        ]
+        # Exercise the deployed Windows PowerShell parser and actual metadata reads
+        # without publishing a policy or granting any rights in the test directory.
+        preflight, boundary, _ = args[-1].partition("$file = [IO.File]::GetAccessControl")
+        assert boundary
+        return run([*args[:-1], preflight + "\nif ($parents.Count -ne 3) { exit 3 }"], **kwargs)
+
+    monkeypatch.setattr(tool, "require_private_paths", lambda paths: [p.stat() for p in paths])
+    monkeypatch.setattr(tool.subprocess, "run", check_directories)
+    tool.grant_runtime_read(policy)
 
 
 @pytest.fixture
