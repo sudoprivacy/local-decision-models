@@ -162,11 +162,47 @@ def archive_expired_curtain(path, previous_digest, approved):
             raise ValueError("Could not confirm the archived curtain policy")
 
 
-def commission(data, root, profile, kind, issue=False, previous_digest=None):
+def load_contact_survey(path, expected_digest, gateway_identity, catalog):
+    raw = path.read_bytes()
+    if digest(raw) != expected_digest:
+        raise ValueError("Contact survey differs from the reviewed SHA-256")
+    survey = json.loads(raw)
+    if (not isinstance(survey, dict) or type(survey.get("schema_version")) is not int
+            or survey["schema_version"] != 1 or survey.get("gateway_identity") != gateway_identity):
+        raise ValueError("Contact survey belongs to a different gateway or format")
+    rows = survey.get("contacts")
+    if not isinstance(rows, list):
+        raise ValueError("Expected a list of surveyed contacts")
+    identity = ("room_id", "node_id", "product_type", "channel")
+    review_fields = ("physical_target_confirmed", "manual_control", "load")
+    indexed = {}
+    for row in rows:
+        if not isinstance(row, dict) or any(type(row.get(k)) is not int for k in identity):
+            raise ValueError("Expected exact integer contact identifiers")
+        if "label" not in row or any(k not in row for k in review_fields):
+            raise ValueError("Missing field review information")
+        key = tuple(row[k] for k in identity)
+        if key in indexed:
+            raise ValueError("Duplicate contact in field survey")
+        indexed[key] = row
+    targets = []
+    for live in catalog:
+        row = indexed.pop(tuple(live[k] for k in identity), None)
+        if row is None or row["label"] != live["label"]:
+            raise ValueError("A reviewed contact is missing or has changed")
+        targets.append({**live, **{k: row[k] for k in review_fields}})
+    if indexed:
+        raise ValueError("A reviewed contact is no longer in the registered inventory")
+    return targets
+
+
+def commission(data, root, profile, kind, issue=False, previous_digest=None, contact_survey=None):
     if previous_digest is not None and (kind != "curtain" or not issue):
         raise ValueError("An expired-policy revision is only accepted for curtain renewal")
     status, config, policy, revision = enrolled_site(data, profile, kind)
     catalog, position = live_catalog(status, kind, registered_gateway_reader(status))
+    if contact_survey is not None and (kind != "channels" or not issue):
+        raise ValueError("A field survey is only accepted when issuing a contact policy")
     stamp = {
         "kind": kind,
         "profile_sha256": revision,
@@ -190,6 +226,26 @@ def commission(data, root, profile, kind, issue=False, previous_digest=None):
             save_once(review, {**stamp, **info, "targets": items}, pretty=True)
         require_private_paths([review])
         return {"review": review.name, "targets": len(catalog), "device_commands_sent": 0}
+    if contact_survey is not None:
+        source, survey_digest = contact_survey
+        targets = load_contact_survey(source, survey_digest, status["gateway_identity"], catalog)
+        # Keep a separate immutable copy; preserve any pending per-site edits in the original review.
+        if review.exists():
+            existing = json.loads(review.read_bytes())
+            if any(existing.get(k) != v for k, v in stamp.items()):
+                raise ValueError("The existing review belongs to a different profile or inventory")
+            for old, target in zip(existing["targets"], targets, strict=True):
+                if any(old.get(k) != target[k] for k in ("room_id", "node_id", "product_type", "label", "channel", "node_channels")):
+                    raise ValueError("The existing review identifies a different contact")
+                if (old.get("physical_target_confirmed") is not False or old.get("load") is not None
+                        or old.get("manual_control") is not None) and old != target:
+                    raise ValueError("Field survey conflicts with an existing contact review")
+        reviewed_policy(kind, policy, config, catalog, position, targets)
+        review = review.with_name(f"channels-{revision}-{survey_digest}.issued-review.private.json")
+        if os.path.lexists(review):
+            require_private_paths([review])
+        save_once(review, {**stamp, "targets": targets}, pretty=True)
+        require_private_paths([review])
     doc = json.loads(review.read_bytes())
     expected_fields = set(stamp) | {"targets"}
     if kind == "curtain":
@@ -221,9 +277,17 @@ def main():
     parser.add_argument("kind", choices=["curtain", "channels"])
     parser.add_argument("--profile", type=Path, required=True)
     parser.add_argument("--previous-policy-sha256")
+    parser.add_argument("--contact-survey", type=Path, help="Gateway-bound, field-reviewed contact inventory")
+    parser.add_argument("--survey-sha256", help="SHA-256 of the operator-approved survey")
     args = parser.parse_args()
     if (args.phase == "renew-expired") != (args.previous_policy_sha256 is not None):
         parser.error("renew-expired requires --previous-policy-sha256")
+    survey = None
+    if args.contact_survey is not None or args.survey_sha256 is not None:
+        if (args.phase != "issue" or args.kind != "channels" or args.contact_survey is None
+                or not re.fullmatch(r"[0-9a-f]{64}", args.survey_sha256 or "")):
+            parser.error("Use --contact-survey and --survey-sha256 together with issue channels")
+        survey = args.contact_survey, args.survey_sha256
     if os.name != "nt" or not ctypes.windll.shell32.IsUserAnAdmin():
         raise PermissionError("An elevated office deployment administrator is required")
     from office_site import DATA, installation_lock
@@ -236,6 +300,7 @@ def main():
             args.kind,
             args.phase != "prepare",
             args.previous_policy_sha256,
+            survey,
         )
 
 

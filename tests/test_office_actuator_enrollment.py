@@ -134,6 +134,54 @@ def test_stale_contact_review(site):
     assert not (policy_root / "channels/policy.private.json").exists()
 
 
+def test_issue_field_survey_matches_all_live_contacts_and_preserves_review(site):
+    import hashlib
+    import enroll_office_actuators as tool
+
+    enroll, profile, root, office_site, _, _ = site
+    review_file = profile.parent / enroll("channels")["review"]
+    original = review_file.read_bytes()
+    rows = json.loads(original)["targets"]
+    contacts = [
+        {k: row[k] for k in ("room_id", "node_id", "product_type", "channel", "label")}
+        | {"physical_target_confirmed": True, "manual_control": "app", "load": "Unloaded test contact"}
+        for row in reversed(rows)
+    ]
+    survey = {"schema_version": 1, "gateway_identity": "synthetic", "contacts": contacts}
+    source = profile.parent / "field-survey.json"
+
+    def issue(document, sha=None):
+        raw = json.dumps(document).encode()
+        source.write_bytes(raw)
+        return tool.commission(
+            office_site.DATA, root, profile, "channels", True,
+            contact_survey=(source, sha or hashlib.sha256(raw).hexdigest()),
+        )
+
+    for altered, sha, error in [
+        (survey, "0" * 64, "SHA-256"),
+        ({**survey, "gateway_identity": "other"}, None, "gateway"),
+        ({**survey, "contacts": contacts[:1]}, None, "missing"),
+        ({**survey, "contacts": contacts + contacts[:1]}, None, "Duplicate"),
+        ({**survey, "contacts": [contacts[0], {**contacts[1], "label": "Other"}]}, None, "changed"),
+    ]:
+        with pytest.raises(ValueError, match=error):
+            issue(altered, sha)
+        assert not (root / "channels/policy.private.json").exists()
+        assert review_file.read_bytes() == original
+    manual = json.loads(original)
+    manual["targets"][0].update(physical_target_confirmed=True, load="Different load", manual_control="wall")
+    review_file.write_bytes(json.dumps(manual).encode())
+    with pytest.raises(ValueError, match="conflicts"):
+        issue(survey)
+    review_file.write_bytes(original)
+    result = issue(survey)
+    assert result["approved"] == 2 and result["device_commands_sent"] == 0
+    assert issue(survey) == result
+    assert review_file.read_bytes() == original
+    assert office_site.validated_configs(profile)["turn"]["channel_policy_sha256"] == result["policy_sha256"]
+
+
 def test_expired_curtain_renewal_preserves_evidence_and_requires_identical_scope(site, monkeypatch):
     import hashlib
     import enroll_office_actuators as tool
