@@ -124,17 +124,41 @@ def room_state(snapshot):
 CONTACT_REQUEST = re.compile(
     r"(?:请)?(?:闭合|断开)办公室(?:的)?((双路继电器|开关面板)[1-9][0-9]?)(?:的)?第([1-6])路(?:的)?(?:触点|接点)?[。！!]?"
 )
+LAMP_POWER = re.compile(r"(?:请)?(?:打开|关闭)(?:办公室(?:的)?)?([\w -]{1,50}?)[。！!]?")
+LAMP_SETTING = re.compile(
+    r"(?:请)?(?:把|将)?(?:办公室(?:的)?)?([\w -]{1,50}?)(?:的)?(亮度|色温)"
+    r"(?:设置为|设为|调到|调至)([0-9]{1,4})\s*([%％Kk]|开尔文)[。！!]?"
+)
+
+
+def lamp_setting(text):
+    match = LAMP_SETTING.fullmatch(text.strip())
+    if not match:
+        return None
+    name, prop, value, unit = match.groups()
+    value = int(value)
+    if prop == "亮度" and unit in ("%", "％") and 1 <= value <= 100:
+        return name, "brightness_percent", value
+    if prop == "色温" and unit in ("K", "k", "开尔文") and 2700 <= value <= 6500:
+        return name, "color_temperature_kelvin", value
+    return None
+
+
+def unique_lamp(name, devices):
+    labels = [label for label, row in devices.items() if name in (label, row.get("网关名称"))]
+    if len(labels) == 1 and devices[labels[0]]["类型"] == KINDS[3]:
+        return labels[0]
+    return None
 
 
 def named_lamp_power_observation(text, target, devices):
     """Scope an immediate power request to the selected, uniquely named lamp."""
-    match = re.fullmatch(r"(?:请)?(?:打开|关闭)(?:办公室(?:的)?)?([\w -]{1,50}?)[。！!]?", text.strip())
+    match = LAMP_POWER.fullmatch(text.strip())
     if not match:
         return None
     name = match[1]
-    matches = [label for label, row in devices.items() if name in (label, row.get("网关名称"))]
     row = devices[target]
-    if matches != [target] or row["在线"] is not True or type(row.get("power")) is not bool:
+    if unique_lamp(name, devices) != target or row["在线"] is not True or type(row.get("power")) is not bool:
         return None
     return {"user_request": text, "device": name, "current_power": "开" if row["power"] else "关"}
 
@@ -168,6 +192,14 @@ def select_room_action(text, snapshot, choose):
                    for name, pt in kinds.items()):
                 state["各类型能力"][KINDS[kind]] += list(BACKLIGHT_OPERATIONS.values())
     inputs = {**state, "用户原话": text}
+    setting = lamp_setting(text)
+    power = LAMP_POWER.fullmatch(text.strip())
+    name = power[1] if power else None
+    if setting:
+        name = setting[0]
+    named = unique_lamp(name, state["设备"]) if name else None
+    if named:
+        inputs["原话中精确点名的灯"] = {"网关名称或标签": name, "设备标签": named}
     targets = {**{name: "选择" + name for name in kinds}, **SPECIAL}
     target, elapsed = choose(inputs, "根据全室状态，应该针对哪台设备，还是需要其他处理？", targets)
     action = target
@@ -176,8 +208,23 @@ def select_room_action(text, snapshot, choose):
         context = {**inputs, "选中的设备": target}
         question = "接下来应做什么？"
         if kinds[target] == 3:
+            device = state["设备"][target]
             lamp = named_lamp_power_observation(text, target, state["设备"])
-            if lamp is not None:
+            if setting and target == named and device["在线"] is True and device.get("power") is True:
+                _, prop, goal = setting
+                current = device.get(prop)
+                brightness = prop == "brightness_percent"
+                if type(current) is int and (1 <= current <= 100 if brightness else 2700 <= current <= 6500):
+                    metric = "亮度（百分比）" if brightness else "色温（开尔文）"
+                    context = {"用户原话": text, "设备": name, "属性": metric, "当前数值": current, "目标数值": goal}
+                    question = "比较这盏灯的当前值和目标值，应采取哪个动作？"
+                    options = {
+                        ("brighten" if brightness else "cooler"): ("提高亮度" if brightness else "提高色温，调冷"),
+                        ("dim" if brightness else "warmer"): ("降低亮度" if brightness else "降低色温，调暖"),
+                        "keep": "当前数值等于目标数值，保持不变",
+                        "clarify": "用户没有说清楚要调整的属性或目标值",
+                    }
+            elif lamp is not None:
                 context = lamp
                 question = "根据原话和这盏灯的当前电源状态，应如何处理？"
                 options = {

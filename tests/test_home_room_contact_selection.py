@@ -79,3 +79,41 @@ def test_room_power_score_scopes_only_an_exact_online_lamp(monkeypatch, text, on
         assert set(options) == {"turn_on", "turn_off", "keep", "clarify"}
     else:
         assert context["用户原话"] == text and context["选中的设备"] == selected
+
+
+@pytest.mark.parametrize("name,other,online,power,current,raw,focused", [
+    ("阅读灯", "壁灯", True, True, 48, "请把办公室的阅读灯的亮度调到42％", True),
+    ("阅读灯", "壁灯", True, True, 4100, "将阅读灯色温设为4100开尔文", True),
+    ("阅读灯", "阅读灯", True, True, 48, "把阅读灯亮度调到42%", False),
+    ("阅读灯", "壁灯", False, True, 48, "把阅读灯亮度调到42%", False),
+    ("阅读灯", "壁灯", True, False, 48, "把阅读灯亮度调到42%", False),
+    ("阅读灯", "壁灯", True, True, None, "把阅读灯亮度调到42%", False),
+    ("阅读灯", "壁灯", True, True, 48, "明天把阅读灯亮度调到42%", False),
+    ("阅读灯", "壁灯", True, True, 48, "把阅读灯亮度调到42K", False),
+])
+def test_numeric_lamp_decision_keeps_whole_room_and_compares_one_property(
+        monkeypatch, name, other, online, power, current, raw, focused):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    from home_room_selection import select_room_action
+
+    state = {"power": power, "brightness_percent": 48, "color_temperature_kelvin": 4100}
+    state["brightness_percent" if "亮度" in raw else "color_temperature_kelvin"] = current
+    room = {"observed_at": "2026-01-01T00:00:00Z", "devices": [
+        {"label": "灯1", "display_name": name, "product_type": 3, "online": online, "state": state},
+        {"label": "灯2", "display_name": other, "product_type": 3, "online": True, "state": {}},
+    ]}
+    calls = []
+    def choose(context, question, options):
+        calls.append((context, set(options)))
+        return ("灯1" if len(calls) == 1 else "clarify"), 1
+
+    assert select_room_action(raw, room, choose)["action"] == "clarify"
+    assert set(calls[0][0]["设备"]) == {"灯1", "灯2"}
+    context, options = calls[1]
+    if focused:
+        assert calls[0][0]["原话中精确点名的灯"]["设备标签"] == "灯1"
+        assert context["当前数值"] == current and context["目标数值"] == (42 if "亮度" in raw else 4100)
+        assert {"keep", "clarify"} < options
+        assert len(options) == 4
+    else:
+        assert "当前数值" not in context and context["用户原话"] == raw
