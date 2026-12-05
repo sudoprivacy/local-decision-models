@@ -133,3 +133,99 @@ def test_add_curtain_and_contact_scoring_to_an_existing_lamp_site(site, monkeypa
                                   "manual_recovery_verified": True, "owner_token_sha256": hashlib.sha256(owner).hexdigest()}))
     turn = office_site.lamp_configs(profile, doc)["turn"]
     assert Path(turn["web_score_key_file"]) == profile.with_name("lamp-score.key")
+
+
+def test_employee_room_activates_reviewed_families_together_and_rolls_back(site, monkeypatch):
+    data, current, delivery = site
+    root = source.parents[1]
+    monkeypatch.syspath_prepend(str(root / "plugins/office-lamp"))
+    monkeypatch.syspath_prepend(str(root / "scripts"))
+    monkeypatch.syspath_prepend(str(root / "packaging/office-windows"))
+    import activate_office_actuators as actuator
+    import office_site as runtime
+
+    monkeypatch.setenv("PROGRAMDATA", str(data))
+    monkeypatch.setattr(runtime, "DATA", data)
+    doc = json.loads(current.read_bytes())
+    curtain = dict(label="窗帘1", room_id=1, node_id=12, product_type=6)
+    panel = dict(label="开关面板1", room_id=1, node_id=13, product_type=13)
+    doc["read_nodes"] = [dict(label="灯1", room_id=1, node_id=2, product_type=3), curtain, panel]
+    archive = current.with_name("field.zip")
+    archive.write_bytes(b"fixture")
+    doc["control"].update(grant="test", grant_mode="repeatable", web_score_key_file="lamp-score.key",
+                          lamp_module_zip=archive.name, lamp_module_sha256=hashlib.sha256(archive.read_bytes()).hexdigest())
+    runtime.store(current, doc)
+    delivery.update(web_score_key="synth-lamp" * 4, profile_sha256=hashlib.sha256(current.read_bytes()).hexdigest())
+    credentials.provision(data, current, delivery)
+    digest = lambda name: hashlib.sha256(current.with_name(name).read_bytes().strip()).hexdigest()
+    policies = data / "LocalDecisionModels"
+    primary = policies / "single-lamp/policy.private.json"
+    primary.parent.mkdir(parents=True)
+    runtime.store(primary, {**doc["target"], "physical_target_confirmed": True, "manual_recovery_verified": True,
+                            "owner_token_sha256": digest("owner.key")})
+    binding = data / "room.json"
+    original = dict(actor=doc["actor"], thread=doc["thread"], host="127.0.0.1", port=18770, room_advice=True,
+                    room_lamp_control=True, web_score_key_file=str(current.with_name("lamp-score.key")),
+                    service_key=delivery["web_key"])
+    runtime.store(binding, original)
+
+    # Only service processes are simulated. Load the real combined configs and write the real enrollment pointer.
+    def start(path):
+        for kind, config in runtime.validated_configs(path).items():
+            runtime.store(data / (kind + ".json"), config)
+        runtime.store(data / "enrolled.json", {"profile": str(path)})
+
+    monkeypatch.setattr(runtime, "start", start)
+    stopped = []
+    monkeypatch.setattr(runtime, "stop", lambda kinds: stopped.append(list(kinds)))
+    start(current)
+    staged = actuator.stage(binding, "curtain-score.key", "contact-score.key")
+    assert staged["created"] == 2 and staged["device_commands_sent"] == 0
+    candidate = Path(staged["profile"])
+    assert actuator.stage(binding, "curtain-score.key", "contact-score.key")["created"] == 0
+    with pytest.raises(FileNotFoundError):
+        actuator.activate(binding, candidate)
+    assert not stopped and json.loads(binding.read_bytes()) == original
+
+    pending = json.loads(candidate.read_bytes())
+    wrong = current.with_name("wrong.json")
+    runtime.store(wrong, {**pending, "thread": "other"})
+    with pytest.raises(ValueError, match="only add"):
+        actuator.activate(binding, wrong)
+    assert not stopped
+    common = dict(actor=doc["actor"], thread=doc["thread"], gateway_identity=doc["target"]["gateway_identity"],
+                  expires_at=doc["expires_at"], web_key_sha256=digest("write.key"))
+    for family, scope in (
+        ("curtain", {**curtain, "property": "tp", "positions": [0, 5], "physical_target_confirmed": True,
+                     "manual_control": "app", "model_key_sha256": digest("model.key"),
+                     "owner_token_sha256": digest("owner.key"), "web_score_key_sha256": digest("curtain-score.key")}),
+        ("channels", {"web_score_key_sha256": digest("contact-score.key"),
+                      "contacts": [{**panel, "channel": 1, "node_channels": [1], "load": "synthetic unloaded",
+                                    "physical_target_confirmed": True, "manual_control": "app"}]}),
+    ):
+        folder = policies / family
+        folder.mkdir()
+        runtime.store(folder / "policy.private.json", {**common, **scope})
+
+    store_file = runtime.store
+    def fail_binding(path, value):
+        if path == binding:
+            raise OSError("Synthetic interruption on publishing the web binding")
+        store_file(path, value)
+    with monkeypatch.context() as patch:
+        patch.setattr(runtime, "store", fail_binding)
+        with pytest.raises(OSError, match="interruption"):
+            actuator.activate(binding, candidate)
+    assert json.loads((data / "enrolled.json").read_bytes())["profile"] == str(current)
+    assert json.loads(binding.read_bytes()) == original
+    assert "channel_policy_sha256" not in json.loads((data / "turn.json").read_bytes())
+    assert all(kinds == ["turn"] for kinds in stopped)
+    result = actuator.activate(binding, candidate)
+    assert result == {"curtain_enabled": True, "contacts_enabled": True, "device_commands_sent": 0}
+    active = json.loads(binding.read_bytes())
+    turn = json.loads((data / "turn.json").read_bytes())
+    for key in ("curtain_policy_sha256", "channel_policy_sha256", "curtain_web_score_key_file", "channel_web_score_key_file"):
+        assert active[key] == turn[key]
+    assert original.items() <= active.items()
+    stops_before_retry = len(stopped)
+    assert actuator.activate(binding, candidate) == result and len(stopped) == stops_before_retry

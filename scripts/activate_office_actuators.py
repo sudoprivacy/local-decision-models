@@ -1,0 +1,113 @@
+"""Stage and activate reviewed curtain and contact controls in an existing employee room."""
+
+import argparse
+import ctypes
+import hashlib
+import json
+import os
+import secrets
+from pathlib import Path
+
+import office_site as site
+from activate_office_named_lamps import current_room
+from provision_office_lamp_credentials import credential_paths, provision, require_private_paths, service_credential_names
+
+
+def stage(binding_path, curtain_score=None, channel_score=None):
+    if not curtain_score and not channel_score:
+        raise ValueError("Select a curtain or contact scoring file")
+    current, profile, configs, _ = current_room(binding_path)
+    if profile.get("grant_lifetime") == "until_revoked":
+        raise ValueError("Use a current finite employee actuator window")
+    doc = dict(profile)
+    shared = profile["control"]
+    for name, score, transport in (
+        ("curtain_control", curtain_score, ("web_key_file", "model_key_file", "owner_token_file")),
+        ("channel_control", channel_score, ("web_key_file",)),
+    ):
+        if score is None:
+            continue
+        section = {**{key: shared[key] for key in transport}, "web_score_key_file": score}
+        if name in doc and doc[name] != section:
+            raise ValueError("An active device family uses different settings")
+        doc[name] = section
+    folder = current.parent
+    paths = credential_paths(doc, configs["status"], folder)
+    require_private_paths([path for path in paths if os.path.lexists(path)])
+    raw = json.dumps(doc, sort_keys=True).encode()
+    candidate = current
+    if doc != profile:
+        candidate = folder / ("room-actuators-" + hashlib.sha256(raw).hexdigest() + ".json")
+        if os.path.lexists(candidate):
+            require_private_paths([candidate])
+        site.write_immutable(candidate, raw)
+    delivery = {"profile_sha256": hashlib.sha256(candidate.read_bytes()).hexdigest()}
+    for key, filename in service_credential_names(doc).items():
+        path = folder / filename
+        if path.exists():
+            delivery[key] = path.read_bytes().strip().decode("ascii")
+        elif filename in (curtain_score, channel_score):
+            delivery[key] = secrets.token_urlsafe(48)
+        else:
+            raise ValueError("The original service credential is missing")
+    result = provision(site.DATA, candidate, delivery)
+    return {**result, "profile": str(candidate)}
+
+
+def activate(binding_path, candidate):
+    current, active, previous, binding_bytes = current_room(binding_path)
+    if candidate.parent != current.parent or candidate.resolve(strict=True) != candidate:
+        raise ValueError("Use the staged profile in the current site's private profile folder")
+    require_private_paths([candidate])
+    pending = json.loads(candidate.read_bytes())
+    families = {"curtain_control": "curtain", "channel_control": "channel"}
+    if (not families.keys() & pending.keys() or not active.keys() <= pending.keys()
+            or any(pending[k] != v for k, v in active.items()) or set(pending) - set(active) - families.keys()):
+        raise ValueError("Activation can only add device families to the current employee profile")
+    configs = site.validated_configs(candidate)
+    turn = configs["turn"]
+    binding = json.loads(binding_bytes)
+    for section, family in families.items():
+        if section in pending:
+            binding[section] = True
+            for key in (family + "_policy_sha256", family + "_web_score_key_file"):
+                binding[key] = turn[key]
+    changed = [kind for kind, config in configs.items() if previous.get(kind) != config]
+    try:
+        if changed:
+            site.stop(changed)
+        site.start(candidate)
+        if binding_path.read_bytes() != binding_bytes:
+            raise ValueError("The employee binding changed during activation")
+        if binding != json.loads(binding_bytes):
+            site.store(binding_path, binding)
+    except Exception:
+        if candidate != current:
+            if changed:
+                site.stop(changed)
+            site.start(current)
+        raise
+    return {"curtain_enabled": binding.get("curtain_control") is True,
+            "contacts_enabled": binding.get("channel_control") is True, "device_commands_sent": 0}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--binding", required=True, type=Path)
+    phases = parser.add_subparsers(dest="phase", required=True)
+    prepare = phases.add_parser("stage")
+    prepare.add_argument("--curtain-score-file")
+    prepare.add_argument("--channel-score-file")
+    phases.add_parser("activate").add_argument("--profile", required=True, type=Path)
+    args = parser.parse_args()
+    if os.name != "nt" or ctypes.windll.shell32.IsUserAnAdmin():
+        raise PermissionError("Use the ordinary Windows identity that runs the employee room")
+    with site.installation_lock():
+        binding = args.binding.absolute()
+        if args.phase == "stage":
+            return stage(binding, args.curtain_score_file, args.channel_score_file)
+        return activate(binding, args.profile.absolute())
+
+
+if __name__ == "__main__":
+    print(json.dumps(main()))

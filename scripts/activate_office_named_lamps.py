@@ -12,7 +12,7 @@ from enroll_office_lamp import extra_lamp_targets
 from provision_office_lamp_credentials import require_private_paths
 
 
-def activate(binding_path):
+def current_room(binding_path):
     pointer = site.DATA / "enrolled.json"
     folder = site.DATA / "read-profile"
     require_private_paths([site.DATA, folder, pointer, binding_path.parent, binding_path])
@@ -43,7 +43,14 @@ def activate(binding_path):
     if (not hmac.compare_digest(scorer.read_bytes().strip(), Path(turn["web_score_key_file"]).read_bytes().strip())
             or not hmac.compare_digest(binding["service_key"].encode(), Path(turn["web_key_file"]).read_bytes().strip())):
         raise ValueError("The employee room credentials differ from the current site")
+    return current, profile, configs, binding_bytes
 
+
+def activate(binding_path):
+    current, profile, configs, binding_bytes = current_room(binding_path)
+    folder = current.parent
+    status = configs["status"]
+    binding = json.loads(binding_bytes)
     control = profile["control"]
     labels = [row["label"] for row in status.get("read_nodes", [])
               if row["product_type"] == 3 and row["room_id"] == status["room_id"] and row["node_id"] != status["node_id"]]
