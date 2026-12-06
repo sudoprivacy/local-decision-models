@@ -195,9 +195,13 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
         read = Mock(return_value=snap)
         calls = []
 
-        def device(_request, _policy, child, _history, command, *, restore_reference=None):
+        def device(_request, _policy, child, _history, command, *, restore_reference=None, room_named=None):
             name = command.split("办公室")[1]
             goal = command.startswith("打开")
+            if goal:
+                self.assertEqual(room_named, {**bindings[name], "name": name, "power": False, "online": True})
+            else:
+                self.assertIsNone(room_named)
             calls.append((name, child, restore_reference))
             next(r for r in rows if r["display_name"] == name)["state"]["power"] = goal
             item = dict(message=child, status="applied" if goal else "restored", executed=True, gateway_ack=True,
@@ -232,7 +236,8 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
             close = propose("关闭办公室所有灯带", False, "close-all")
             old = AIMessage(content="", additional_kwargs={"office_lamp_restore_ref": "older",
                                                          "office_lamp_target": bindings["灯带1"]["target_handle"]})
-            out = mod.route_room(request, policy, close, "confirm2", [old, HumanMessage(content=approval)]).result[0].content
+            with patch.object(mod, "room_sample_current", return_value=False):
+                out = mod.route_room(request, policy, close, "confirm2", [old, HumanMessage(content=approval)]).result[0].content
             self.assertEqual(out.count("网关已确认并读回"), 2)
             self.assertEqual({name: ref for name, _, ref in calls[2:]}, original)
             self.assertFalse(any(r["state"]["power"] for r in rows))
@@ -624,6 +629,14 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
             model.invoke.reset_mock()
             self.assertEqual(self.route(req).result[0].content, "没有返回本通道")
             model.invoke.assert_not_called()
+            model.invoke.return_value = AIMessage(content=json.dumps(valid))
+            call = functions["channel_advice"](
+                req, {"actor": "test-user", "thread": "test-thread"}, text,
+                functions["CHANNEL_COMMAND"].fullmatch(text), "channel-test", closed=False,
+            )
+            self.assertIn("DGX 建议闭合", call)
+            functions["read_status"].assert_called_once()
+            self.assertEqual(model.invoke.call_args.args[0][-1].content, text)
         for invalid in ("不要" + text, text + "以及其他路", "闭合办公室开关面板3全部触点"):
             self.assertIsNone(functions["CHANNEL_COMMAND"].fullmatch(invalid))
 
