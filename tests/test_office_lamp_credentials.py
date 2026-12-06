@@ -135,7 +135,8 @@ def test_add_curtain_and_contact_scoring_to_an_existing_lamp_site(site, monkeypa
     assert Path(turn["web_score_key_file"]) == profile.with_name("lamp-score.key")
 
 
-def test_employee_room_activates_reviewed_families_together_and_rolls_back(site, monkeypatch):
+@pytest.mark.parametrize("site_scored_curtain", [False, True])
+def test_employee_room_activates_reviewed_families_together_and_rolls_back(site, monkeypatch, site_scored_curtain):
     data, current, delivery = site
     root = source.parents[1]
     monkeypatch.syspath_prepend(str(root / "plugins/office-lamp"))
@@ -188,6 +189,10 @@ def test_employee_room_activates_reviewed_families_together_and_rolls_back(site,
     assert not stopped and json.loads(binding.read_bytes()) == original
 
     pending = json.loads(candidate.read_bytes())
+    if site_scored_curtain:
+        pending["curtain_control"].pop("web_score_key_file")
+        candidate = current.with_name("previously-commissioned-site-scored-curtain.json")
+        runtime.store(candidate, pending)
     wrong = current.with_name("wrong.json")
     runtime.store(wrong, {**pending, "thread": "other"})
     with pytest.raises(ValueError, match="only add"):
@@ -205,6 +210,8 @@ def test_employee_room_activates_reviewed_families_together_and_rolls_back(site,
     ):
         folder = policies / family
         folder.mkdir()
+        if family == "curtain" and site_scored_curtain:
+            scope.pop("web_score_key_sha256")
         runtime.store(folder / "policy.private.json", {**common, **scope})
 
     store_file = runtime.store
@@ -224,8 +231,12 @@ def test_employee_room_activates_reviewed_families_together_and_rolls_back(site,
     assert result == {"curtain_enabled": True, "contacts_enabled": True, "device_commands_sent": 0}
     active = json.loads(binding.read_bytes())
     turn = json.loads((data / "turn.json").read_bytes())
-    for key in ("curtain_policy_sha256", "channel_policy_sha256", "curtain_web_score_key_file", "channel_web_score_key_file"):
+    for key in ("curtain_policy_sha256", "channel_policy_sha256", "channel_web_score_key_file"):
         assert active[key] == turn[key]
+    if site_scored_curtain:
+        assert "curtain_web_score_key_file" not in active and "curtain_web_score_key_file" not in turn
+    else:
+        assert active["curtain_web_score_key_file"] == turn["curtain_web_score_key_file"]
     assert original.items() <= active.items()
     stops_before_retry = len(stopped)
     assert actuator.activate(binding, candidate) == result and len(stopped) == stops_before_retry

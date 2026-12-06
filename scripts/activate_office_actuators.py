@@ -71,8 +71,15 @@ def activate(binding_path, candidate):
     for section, family in families.items():
         if section in pending:
             binding[section] = True
-            for key in (family + "_policy_sha256", family + "_web_score_key_file"):
-                binding[key] = turn[key]
+            policy_key = family + "_policy_sha256"
+            binding[policy_key] = turn[policy_key]
+            score_key = family + "_web_score_key_file"
+            if family == "curtain" and "web_score_key_file" not in pending[section]:
+                # A site-scored curtain calls the registered model from the field service.
+                if score_key in binding:
+                    raise ValueError("The employee room still references a different curtain scoring mode")
+            else:
+                binding[score_key] = turn[score_key]
     changed = [kind for kind, config in configs.items() if previous.get(kind) != config]
     try:
         if changed:
