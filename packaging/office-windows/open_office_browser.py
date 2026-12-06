@@ -44,18 +44,41 @@ def listener(alias, ssh):
     return True
 
 
-def connect(alias):
+def ssh_arguments(alias):
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}", alias):
         raise ValueError("Use the previously enrolled DGX SSH host alias.")
     ssh = Path(os.environ["SystemRoot"]) / "System32/OpenSSH/ssh.exe"
+    return [
+        str(ssh), "-CnNT", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+        "-o", "ForwardAgent=no", "-o", "ExitOnForwardFailure=yes", "-o", "ConnectTimeout=20",
+        "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", "-L", FORWARD, alias,
+    ]
+
+
+def start_ssh(args):
+    return subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW)
+
+
+def serve(alias):
+    """Keep this user's loopback forward alive across terminal exits and network reconnects."""
+    args = ssh_arguments(alias)
+    delay = 2
+    while True:
+        if listener(alias, args[0]):
+            time.sleep(10)
+            continue
+        start = time.monotonic()
+        start_ssh(args).wait()
+        delay = 2 if time.monotonic() - start >= 60 else min(30, delay * 2)
+        time.sleep(delay)
+
+
+def connect(alias):
+    args = ssh_arguments(alias)
+    ssh = args[0]
     if not listener(alias, ssh):
-        args = [
-            str(ssh), "-CnNT", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
-            "-o", "ForwardAgent=no", "-o", "ExitOnForwardFailure=yes", "-o", "ConnectTimeout=20",
-            "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=6", "-L", FORWARD, alias,
-        ]
-        subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                         stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW)
+        start_ssh(args)
     http = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     deadline = time.monotonic() + 40
     while time.monotonic() < deadline:
@@ -75,11 +98,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--ssh-host", required=True)
     parser.add_argument("--check-only", action="store_true")
+    parser.add_argument("--serve", action="store_true",
+                        help="Maintain the loopback connection for the signed-in Windows user")
     args = parser.parse_args()
     try:
+        if args.serve:
+            return serve(args.ssh_host)
         connect(args.ssh_host)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
-        if args.check_only:
+        if args.check_only or args.serve:
             parser.exit(1, f"{error}\n")
         ctypes.windll.user32.MessageBoxW(None, str(error), "MossWork", 16)
         return 1
