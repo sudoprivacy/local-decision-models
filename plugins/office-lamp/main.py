@@ -941,8 +941,6 @@ def route_room(request, policy, text, message, history):
             if policy.get("property_control") is not True:
                 return chat_reply("当前员工会话尚未启用灯具色温控制。请管理员核对该灯的属性登记。")
             return chat_reply("请指定一盏灯的完整网关名称和目标色温，例如「把阅读灯的色温调到3800K」。")
-        if action == "keep":
-            return chat_reply(f"住宅模型选择保持{target}的当前状态。")
         names = {"read": "查询状态", "turn_on": "开灯", "turn_off": "关灯", "brighten": "调亮", "dim": "调暗",
                  "warmer": "调暖色温", "cooler": "调冷色温", "open": "打开窗帘", "close": "关闭窗帘",
                  "position": "设置位置", "close_contact": "闭合触点", "open_contact": "断开触点",
@@ -963,17 +961,30 @@ def route_room(request, policy, text, message, history):
             else:
                 value = json.dumps(values, ensure_ascii=False)
             return chat_reply(f"{target} · {value}（网关读取时间 {snapshot['observed_at']}）")
-        can_open = (
-            control and text.strip() in DEMO_OPEN_REQUESTS and action == "turn_on"
-            and row.get("demo_lamp") is True and row["product_type"] == 3
-            and sum(device.get("demo_lamp") is True for device in snapshot["devices"]) == 1
-            and row["online"] is True and row["state"].get("power") is False
-        )
+        demo_open = text.strip() in DEMO_OPEN_REQUESTS and action in ("turn_on", "keep")
+        if demo_open:
+            if (row["product_type"] != 3 or row.get("demo_lamp") is not True
+                    or sum(device.get("demo_lamp") is True for device in snapshot["devices"]) != 1):
+                return chat_reply("模型选中的目标与登记的演示灯不匹配，未发送开灯指令。")
+            if row["online"] is not True:
+                return chat_reply("演示灯未确认在线，未发送开灯指令。")
+            if row["state"].get("power") is True:
+                return chat_reply(f"网关读到演示灯已经开启，无需再次开灯。读取时间 {snapshot['observed_at']}。")
+            if row["state"].get("power") is not False:
+                return chat_reply("未取得有效开关读数，未发送开灯指令。")
+            if action == "keep":
+                return chat_reply(f"网关读到演示灯关闭，住宅模型选择保持现状，本次未开灯。读取时间 {snapshot['observed_at']}。")
+            if policy.get("room_lamp_control") is not True:
+                return chat_reply("住宅模型建议开灯。当前员工会话未启用演示灯写入，未发送开灯指令。")
+            if not policy.get("web_score_key_file"):
+                return chat_reply("住宅模型建议开灯。当前员工会话尚未配置写入所需的评分签名，未发送开灯指令。")
+        if action == "keep":
+            return chat_reply(f"住宅模型选择保持{target}的当前状态。")
         description = names[action]
     except (APIError, OSError, KeyError, TypeError, ValueError):
         return chat_reply("未取得与本次整房间读数匹配的模型回执。")
 
-    if can_open:
+    if demo_open:
         return request_lamp(request, policy, message, history, text, recheck_open=True)
 
     if row["online"] is True:

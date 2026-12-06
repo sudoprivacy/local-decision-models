@@ -202,8 +202,9 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
             )))
             request = SimpleNamespace(model=model, state={"messages": [HumanMessage(content=utterance, id="open")]})
             with patch.dict(namespace, {"read_status": Mock(return_value=snapshot), "request_lamp": dispatch}):
-                self.route(request)
+                reply = self.route(request)
             self.assertEqual(model.invoke.call_args.args[0][-1].content, utterance)
+            return reply
 
         for utterance, target, action, settings in [
             (text, other["label"], "turn_on", policy),
@@ -221,8 +222,26 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
                 check(text, lamp["label"], "turn_on", policy)
                 dispatch.assert_not_called()
         with patch.dict(other, demo_lamp=True):
-            check(text, lamp["label"], "turn_on", policy)
+            self.assertIn("与登记的演示灯不匹配", check(text, lamp["label"], "turn_on", policy).result[0].content)
             dispatch.assert_not_called()
+        for power, reason in [(True, "已经开启"), (False, "选择保持现状，本次未开灯")]:
+            with patch.dict(lamp, state={"power": power}):
+                reply = check(text, lamp["label"], "keep", policy)
+                self.assertIn(reason, reply.result[0].content)
+                self.assertIn(snapshot["observed_at"], reply.result[0].content)
+                dispatch.assert_not_called()
+        for settings, selected, changed, reason in [
+            ({**policy, "room_lamp_control": False}, lamp, {}, "未启用演示灯写入"),
+            ({**policy, "web_score_key_file": ""}, lamp, {}, "尚未配置写入所需的评分签名"),
+            (policy, other, {}, "与登记的演示灯不匹配"),
+            (policy, lamp, {"online": False}, "未确认在线"),
+            (policy, lamp, {"state": {"power": None}}, "未取得有效开关读数"),
+            (policy, lamp, {"state": {"power": True}}, "已经开启"),
+        ]:
+            with self.subTest(reason=reason), patch.dict(lamp, changed):
+                reply = check(text, selected["label"], "turn_on", settings)
+                self.assertIn(reason, reply.result[0].content)
+                dispatch.assert_not_called()
         check(text, lamp["label"], "turn_on", policy)
         self.assertEqual(dispatch.call_args.args[2:], ("open", [], text))
         self.assertEqual(dispatch.call_args.kwargs, {"recheck_open": True})
