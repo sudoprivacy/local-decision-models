@@ -633,6 +633,57 @@ def test_manual_close_after_uncertain_restore_releases_only_new_open(tmp_path, r
     assert actions[-2:] == ["prepare", "apply"]
 
 
+def test_expired_applied_lamp_requires_matching_independent_native_closure(tmp_path):
+    cfg = dict(actor="a", thread="t", environment="fixture", ledger=tmp_path / "turn.sqlite",
+               grant="g", grant_mode="repeatable", expires_at=time.time() + 600)
+    req = dict(actor="a", thread="t", message="original", text="打开办公室演示灯")
+    base = dict(trial_id="one", requested_power="on", restore_power="off",
+                confirmation_expires_at_unix=time.time() + 60)
+    native = {}
+    operations = []
+    at_baseline = False
+
+    def device(_cfg, action, *args):
+        operations.append(action)
+        if action == "prepare":
+            native.update(base, status="prepared", write_attempts_upper_bound=0)
+        elif action == "apply":
+            native.update(status="applied", write_attempts_upper_bound=1, last_write_acknowledged=True)
+        elif action == "manual-close":
+            assert args == ("--confirm", base["trial_id"])
+            if not at_baseline:
+                raise ValueError("Native reader still sees a different physical state")
+            native["status"] = "manual_closed"
+        else:
+            assert action == "status"
+        return native.copy()
+
+    def run(message):
+        return site.run_turn(cfg, {**req, "message": message}, device,
+                             lambda *_: dict(model_action="turn_on", inference_ms=1))
+
+    opened = run("original")
+    assert opened["status"] == "applied"
+    with pytest.raises(ValueError):
+        site.reconcile_closed_open(cfg, device, close_expired=True)
+    assert "manual-close" not in operations
+    native["confirmation_expires_at_unix"] = time.time() - 1
+    with pytest.raises(ValueError):
+        site.reconcile_closed_open(cfg, device, close_expired=True)
+    assert run("while-on")["status"] == "restore_required"
+    at_baseline = True
+    native["trial_id"] = "another"
+    with pytest.raises(ValueError):
+        site.reconcile_closed_open(cfg, device, close_expired=True)
+    native["trial_id"] = base["trial_id"]
+    for _ in range(2):
+        assert site.reconcile_closed_open(cfg, device, close_expired=True)["device_commands_sent"] == 0
+    assert operations.count("manual-close") == 2
+    assert run("original") == opened and run("while-on")["status"] == "restore_required"
+    assert run("next")["status"] == "applied"
+    assert operations.count("apply") == 2 and "restore" not in operations
+
+
 def test_revocation_during_inference_suppresses_dispatch(tmp_path):
     cfg = dict(
         actor="demo",

@@ -135,7 +135,7 @@ def create_recovery_table(db):
                "trial_id TEXT NOT NULL, verified_at REAL NOT NULL)")
 
 
-def reconcile_closed_open(config, call_device=device):
+def reconcile_closed_open(config, call_device=device, *, close_expired=False):
     """Record independent field closure without changing the original web receipt."""
     if config.get("grant_mode") != "repeatable":
         raise ValueError("Requires an installed repeatable grant")
@@ -157,10 +157,23 @@ def reconcile_closed_open(config, call_device=device):
         uncertain_restore = (receipt.get("status") == "applied" and receipt.get("power_after") is True
                              and receipt.get("restore_ref") == open_message and restore.get("status") == "pending_reconciliation"
                              and "executed" in restore and restore["executed"] is None)
+        expired_open = (close_expired and restoration is None and receipt.get("status") == "applied"
+                        and receipt.get("power_after") is True and receipt.get("restore_ref") == open_message)
         if (receipt.get("power_before") is not False or receipt.get("gateway_ack") is not True
-                or not (uncertain_open or uncertain_restore)):
+                or not (uncertain_open or uncertain_restore or expired_open)):
             raise ValueError("No matching acknowledged open mismatch or unresolved restoration")
         field = call_device(config, "status")
+        if expired_open and field.get("status") == "applied":
+            expires = field.get("confirmation_expires_at_unix")
+            if (field.get("trial_id") != trial or type(expires) not in (float, int)
+                    or not 0 < expires <= time.time() or field.get("requested_power") != "on"
+                    or field.get("restore_power") != "off" or field.get("last_write_acknowledged") is not True
+                    or type(field.get("write_attempts_upper_bound")) is not int
+                    or field["write_attempts_upper_bound"] != 1):
+                raise ValueError("Field open is not the same expired acknowledged trial")
+            # The native manual-close reads the full original state and sends no device command.
+            call_device(config, "manual-close", "--confirm", trial)
+            field = call_device(config, "status")
         attempts = field.get("write_attempts_upper_bound")
         ack = field.get("last_write_acknowledged")
         if not (field.get("trial_id") == trial and field.get("status") == "manual_closed"
@@ -450,6 +463,20 @@ def scored_lamp_turn(config, request, call_device, still_enrolled):
     return run_turn(config, request, call_device, field_checked_score, still_enrolled)
 
 
+def lamp_target_config(config, handle):
+    if handle is not None:
+        target = config.get("additional_lamps", {}).get(handle)
+        if not target:
+            raise PermissionError("Target is outside this site's lamp grants")
+        config = {
+            **config,
+            "target": target,
+            "grant": json.dumps([config["grant"], handle], separators=(",", ":")),
+            "lamp_cli": [*config["lamp_cli"], "--target", handle],
+        }
+    return config
+
+
 def named_lamp_turn(config, request, call_device, still_enrolled, read=None):
     from lamp_score_receipt import lamp_context, named_command, verify_named
     from site_lamp_status import named_lamps, registered_gateway_reader
@@ -473,16 +500,7 @@ def named_lamp_turn(config, request, call_device, still_enrolled, read=None):
         advice = verify_named(key, request.get("advice"), context, name)
     except ValueError as exc:
         raise PermissionError("Invalid named lamp score") from exc
-    if handle is not None:
-        target = config.get("additional_lamps", {}).get(handle)
-        if not target:
-            raise PermissionError("Target is outside this site's lamp grants")
-        config = {
-            **config,
-            "target": target,
-            "grant": json.dumps([config["grant"], handle], separators=(",", ":")),
-            "lamp_cli": [*config["lamp_cli"], "--target", handle],
-        }
+    config = lamp_target_config(config, handle)
     target = config["target"]
     read_config = {**target, "interface": config.get("interface"), "read_nodes": [target]}
 

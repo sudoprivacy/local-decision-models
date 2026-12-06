@@ -518,20 +518,23 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "action",
-        choices=["install", "resume", "uninstall", "start", "status", "status-ui", "stop", "choose", "reconcile",
+        choices=["install", "resume", "uninstall", "start", "status", "status-ui", "stop", "choose", "reconcile", "close-expired-open",
                  "authorize-lamp-until-revoked", "revoke-lamp"],
         default="start",
         nargs="?",
     )
     parser.add_argument("--profile", type=Path)
+    parser.add_argument("--target", help="Registered additional lamp handle for reconciliation")
     opt = parser.parse_args()
+    if opt.target is not None and opt.action not in ("reconcile", "close-expired-open"):
+        parser.error("--target is only valid for lamp reconciliation")
     with installation_lock():
         if opt.action in ("authorize-lamp-until-revoked", "revoke-lamp"):
             if opt.profile:
                 raise ValueError("Use the currently installed employee profile")
             return manage_lamp_approval(opt.action)
-        if opt.action == "reconcile":
-            from site_lamp_turn import reconcile_closed_open
+        if opt.action in ("reconcile", "close-expired-open"):
+            from site_lamp_turn import lamp_target_config, reconcile_closed_open
 
             if opt.profile:
                 raise ValueError("Reconcile uses the currently installed site profile")
@@ -539,7 +542,8 @@ def main():
             config = validated_configs(profile).get("turn")
             if not config or config != json.loads((DATA / "turn.json").read_bytes()):
                 raise ValueError("Active control configuration does not match enrollment")
-            return reconcile_closed_open(config)
+            return reconcile_closed_open(lamp_target_config(config, opt.target),
+                                         close_expired=opt.action == "close-expired-open")
         if opt.action in ("stop", "uninstall"):
             stop(PORTS)
             scanner = owned("discovery")
