@@ -199,3 +199,29 @@ def test_unknown_room_schema_does_not_fall_back_to_the_synthetic_preview():
     with pytest.raises(ValueError, match="unsupported residential observation schema"):
         preview.read_observation(messages)
     assert preview.read_observation(messages[1:]) is None
+
+
+
+def test_room_with_tied_model_scores_requests_clarification(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    import home_room_selection
+
+    scorer = object.__new__(preview.Scorer)
+    scorer.engine = SimpleNamespace(template=SimpleNamespace(truncation_strategy="raise"))
+    scores = iter([{"probabilities": [0.9, 0.1], "latency_ms": 3},
+                   {"probabilities": [0.5, 0.5], "latency_ms": 7}])
+    monkeypatch.setitem(sys.modules, "home_target_score",
+                        SimpleNamespace(load_engine=None, score_options=lambda *args: next(scores)))
+
+    def select(text, room, choose, **kw):
+        choose({}, "范围", {"one": "甲", "two": "乙"})
+        return choose({}, "目标", {"one": "甲", "two": "乙"})
+
+    monkeypatch.setattr(home_room_selection, "select_room_action", select)
+    reply = scorer.observed_room("模拟查询", {"observed_at": "2026-12-06T00:00:00Z", "devices": []})
+    assert reply["target"] == reply["action"] == "clarify"
+    assert reply["reason"] == "tied_model_scores" and reply["inference_ms"] == 10
+    assert reply["executed"] is False

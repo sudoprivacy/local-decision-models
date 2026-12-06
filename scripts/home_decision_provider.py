@@ -129,6 +129,12 @@ def last_user_text(messages):
     return content
 
 
+class TiedDecision(ValueError):
+    def __init__(self, elapsed_ms):
+        super().__init__("The highest scoring options are tied")
+        self.elapsed_ms = elapsed_ms
+
+
 class Scorer:
     def __init__(self, args):
         from home_brightness_preview import BrightnessPreview
@@ -191,10 +197,12 @@ class Scorer:
             len(probabilities) != len(actions)
             or not all(math.isfinite(p) and 0 <= p <= 1 for p in probabilities)
             or abs(sum(probabilities) - 1) > 1e-4
-            or probabilities.count(max(probabilities)) != 1
         ):
             raise ValueError("invalid scores")
-        return actions[probabilities.index(max(probabilities))], round(score["latency_ms"])
+        elapsed = round(score["latency_ms"])
+        if probabilities.count(max(probabilities)) != 1:
+            raise TiedDecision(elapsed)
+        return actions[probabilities.index(max(probabilities))], elapsed
 
     def brightness_choice(self, text, step, override):
         from home_brightness_preview import CHOICES
@@ -226,13 +234,22 @@ class Scorer:
     def observed_room(self, text, snapshot):
         from home_room_selection import select_room_action
 
+        elapsed = 0
+
         def choose(inputs, question, options):
-            return self.choose(inputs, {"question": question, "options": list(options.values())},
-                               list(options), require_full_input=True)
+            nonlocal elapsed
+            choice, latency = self.choose(inputs, {"question": question, "options": list(options.values())},
+                                          list(options), require_full_input=True)
+            elapsed += latency
+            return choice, latency
 
         room = {"observed_at": snapshot["observed_at"], "devices": snapshot["devices"]}
-        selected = select_room_action(text, room, choose, include_inventory=snapshot.get("include_inventory", False),
-                                      include_groups=snapshot.get("include_groups", False))
+        try:
+            selected = select_room_action(text, room, choose, include_inventory=snapshot.get("include_inventory", False),
+                                          include_groups=snapshot.get("include_groups", False))
+        except TiedDecision as tie:
+            selected = {"target": "clarify", "action": "clarify", "inference_ms": elapsed + tie.elapsed_ms,
+                        "reason": "tied_model_scores"}
         return {"mode": "advice", "model": MODEL, "observed_at": snapshot["observed_at"],
                 **selected, "executed": False}
 

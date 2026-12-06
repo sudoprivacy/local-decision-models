@@ -210,6 +210,8 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
                 item["restore_ref"] = child
             return mod.chat_reply("现场回执\n\n" + json.dumps(item))
 
+        previews = {}
+
         def propose(text, goal, message):
             result = dict(mode="advice", executed=False, observed_at=snap["observed_at"], model="home-decision-9b",
                           inference_ms=1, target="group", action="turn_on" if goal else "turn_off", group="全部灯带",
@@ -221,6 +223,7 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
             self.assertTrue(system.content.startswith("residential.room.observation.v3\n"))
             self.assertNotIn("target_handle", system.content)
             self.assertIn("灯带1、灯带2", reply)
+            previews[message] = AIMessage(content=reply)
             return re.search(r"确认批量 [a-f0-9]{16}", reply)[0]
 
         with patch.object(mod, "read_status", read), patch.object(mod, "request_lamp", device):
@@ -228,7 +231,12 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
             self.assertEqual(calls, [])
             self.assertIn("另一会话", mod.route_room(request, {**policy,"thread":"other"}, approval, "x", []).result[0].content)
             self.assertEqual(calls, [])
-            out = mod.route_room(request, policy, approval, "confirm1", []).result[0].content
+            previous = HumanMessage(content="打开办公室所有灯带", id="open-all")
+            for unrelated in ([], [previous, AIMessage(content="请确认")],
+                              [HumanMessage(content="无关", id="other"), previews["open-all"]]):
+                self.assertIn("请先发出", mod.route_room(request, policy, "确认执行", "x", unrelated).result[0].content)
+            self.assertEqual(calls, [])
+            out = mod.route_room(request, policy, "确认执行", "confirm1", [previous, previews["open-all"]]).result[0].content
             self.assertEqual(out.count("网关已确认并读回"), 2)
             self.assertEqual(mod.route_room(request, policy, approval, "repeat", []).result[0].content.count("已处理"), 1)
             self.assertEqual(len(calls), 2)
@@ -237,7 +245,7 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
             old = AIMessage(content="", additional_kwargs={"office_lamp_restore_ref": "older",
                                                          "office_lamp_target": bindings["灯带1"]["target_handle"]})
             with patch.object(mod, "room_sample_current", return_value=False):
-                out = mod.route_room(request, policy, close, "confirm2", [old, HumanMessage(content=approval)]).result[0].content
+                out = mod.route_room(request, policy, close, "confirm2", [old, previous, previews["open-all"], HumanMessage(content="确认执行")]).result[0].content
             self.assertEqual(out.count("网关已确认并读回"), 2)
             self.assertEqual({name: ref for name, _, ref in calls[2:]}, original)
             self.assertFalse(any(r["state"]["power"] for r in rows))
@@ -245,6 +253,26 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
             rows[1]["online"] = False
             self.assertIn("整批未发送", mod.route_room(request, policy, stale, "c3", []).result[0].content)
             self.assertEqual(len(calls), 4)
+
+    def test_model_selected_open_curtain_shows_enrolled_positions(self):
+        from datetime import datetime, timezone
+        from unittest.mock import Mock
+        from langchain_core.messages import AIMessage
+
+        mod = self.route.__globals__
+        read = dict(observed_at=datetime.now(timezone.utc).isoformat(), devices=[dict(
+            product_type=6, label="窗帘1", online=True, state={"position_percent": 0})])
+        policy = dict(curtain_control=True, curtain_positions=[0, 5])
+        request = Mock()
+        actual = dict(mode="advice", model="home-decision-9b", inference_ms=1, executed=False,
+                      target="窗帘1", action="open", observed_at=read["observed_at"])
+        reply = AIMessage(content=json.dumps(actual))
+        with patch.dict(mod, {"registered_model": lambda *_: True, "read_status": Mock(return_value=read),
+                              "score_advice": Mock(return_value=reply), "move_curtain": Mock()}):
+            result = mod["route_room"](request, policy, "把窗帘打开", "test-curtain", [])
+            self.assertIn("0%、5%", result.result[0].content)
+            self.assertIn("把办公室窗帘调到5%", result.result[0].content)
+            mod["move_curtain"].assert_not_called()
 
     def test_power_preview_can_be_followed_by_a_separate_scored_employee_turn(self):
         from unittest.mock import Mock

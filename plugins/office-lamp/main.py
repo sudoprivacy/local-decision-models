@@ -729,14 +729,24 @@ def lamp_preview_command(policy, row, devices, action, history):
     return command
 
 
+def preceding_batch(db, batch, policy, history):
+    if len(history) >= 2 and isinstance(history[-1], AIMessage) and isinstance(history[-2], HumanMessage):
+        return batch.reviewed_code(db, policy, history[-2].id, history[-1].content)
+    return None
+
+
 def named_restore_ref(history, db, batch, policy, name, handle):
     # Find the newest single or group opening in conversation order. Group
     # receipts live in the employee's ledger even when chat is reloaded.
-    for turn in reversed(history):
+    for index in range(len(history) - 1, -1, -1):
+        turn = history[index]
         if isinstance(turn, HumanMessage) and isinstance(turn.content, str):
             confirmed = re.fullmatch(r"确认批量 ([a-f0-9]{16})", turn.content.strip())
-            if confirmed:
-                item = batch.latest_item(db, policy, name, handle, confirmed[1])
+            code = confirmed[1] if confirmed else None
+            if turn.content.strip() == "确认执行":
+                code = preceding_batch(db, batch, policy, history[:index])
+            if code:
+                item = batch.latest_item(db, policy, name, handle, code)
                 if item:
                     return item.get("restore_ref") if item["status"] == "applied" else None
         ref = last_restore_ref([turn], handle)
@@ -840,6 +850,17 @@ def execute_room_batch(request, policy, code, history):
 def route_room(request, policy, text, message, history):
     groups_enabled = policy.get("room_batch_control") is True
     approval = re.fullmatch(r"确认批量 ([a-f0-9]{16})", text.strip()) if groups_enabled else None
+    if groups_enabled and text.strip() == "确认执行":
+        if not registered_model(request, policy):
+            return chat_reply("此会话尚未连接登记的住宅模型。")
+        from contextlib import closing
+        from . import room_batch as batch
+
+        with closing(batch.database()) as db:
+            code = preceding_batch(db, batch, policy, history)
+        if code:
+            return execute_room_batch(request, policy, code, history)
+        return chat_reply("请先发出操作请求，看到设备清单后再回复「确认执行」。")
     if approval:
         if not registered_model(request, policy):
             return chat_reply("此会话尚未连接登记的住宅模型。")
@@ -960,6 +981,16 @@ def route_room(request, policy, text, message, history):
                     named = {**binding, "name": name, "power": row["state"]["power"], "online": True}
                     return request_lamp(request, policy, message, history, text, room_named=named)
                 return request_lamp(request, policy, message, history, text)
+        if product == 6 and action in ("open", "close"):
+            if policy.get("curtain_control") is not True:
+                return chat_reply("当前员工会话尚未登记窗帘控制。")
+            positions = policy.get("curtain_positions")
+            if (isinstance(positions, list) and positions
+                    and all(type(v) is int and 0 <= v <= 100 for v in positions)):
+                allowed = "、".join(f"{v}%" for v in sorted(set(positions)))
+                example = next((v for v in positions if v != row["state"].get("position_percent")), positions[0])
+                return chat_reply(f"当前窗帘可选位置为 {allowed}。请选择目标位置，例如「把办公室窗帘调到{example}%」。")
+            return chat_reply("当前窗帘按登记的位置操作。请用百分比指定本次目标位置。")
         if product == 6 and policy.get("curtain_control") is True and action == "position":
             move = CURTAIN_POSITION.fullmatch(text.strip())
             if move and sum(device["product_type"] == 6 for device in snapshot["devices"]) == 1:

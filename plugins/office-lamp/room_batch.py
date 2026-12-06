@@ -22,7 +22,7 @@ def members(decision, snapshot, policy):
     if not isinstance(group, str) or not 1 <= len(group) <= 55 or not group.isprintable():
         raise ValueError("Invalid group")
     labels = decision["members"]
-    if not isinstance(labels, list) or not 2 <= len(labels) <= 13 or len(set(labels)) != len(labels):
+    if not isinstance(labels, list) or not 1 <= len(labels) <= 13 or len(set(labels)) != len(labels):
         raise ValueError("No complete group")
     rows = {r["label"]: r for r in snapshot["devices"]}
     kinds = {"全部灯具": 3, "全部开关面板": 13, "全部双路继电器": 7}
@@ -31,7 +31,7 @@ def members(decision, snapshot, policy):
     elif group.startswith("全部") and lights:
         family = group[2:]
         expected = {r["label"] for r in rows.values() if r["product_type"] == 3 and family and
-                    re.fullmatch(re.escape(family) + r"[\s_-]*[0-9]+", r.get("display_name", ""))}
+                    re.sub(r"[\s_-]*[0-9]+$", "", r.get("display_name", "")).strip() == family}
     else:
         raise ValueError("Unknown device group")
     if set(labels) != expected:
@@ -82,10 +82,23 @@ def propose(db, policy, message, text, decision, targets):
                          (policy["actor"], policy["thread"], message)).fetchone()
     if row["state"] != "pending" or json.loads(row["plan"]) != plan or time.time() - row["created"] > 300:
         return "这份批量预览已结束，请重新说明要操作的设备。"
+    return preview(row["code"], plan)
+
+
+def preview(code, plan):
+    targets = plan["members"]
     names = [m["name"] if "name" in m else f'{m["label"]}第{m["channel"]}路' for m in targets]
     verb = {"turn_on": "开灯", "turn_off": "关灯", "close_contact": "闭合触点", "open_contact": "断开触点"}[plan["action"]]
-    return (f'批量预览 · {verb} · {len(targets)} 项\n' + "、".join(names)
-            + f'。\n如需现在执行，请发送「确认批量 {row["code"]}」。本次尚未操作设备。')
+    return (f'待确认 · 批量预览 · {verb} · {len(targets)} 项：' + "、".join(names)
+            + f'。\n请核对设备后直接回复「确认执行」；也可以发送「确认批量 {code}」。确认前设备保持原状。')
+
+
+def reviewed_code(db, policy, source, rendered):
+    row = db.execute("SELECT code,plan FROM batches WHERE actor=? AND thread=? AND source=?",
+                     (policy["actor"], policy["thread"], source)).fetchone()
+    if row and rendered == preview(row["code"], json.loads(row["plan"])):
+        return row["code"]
+
 
 
 def claim(db, policy, code):

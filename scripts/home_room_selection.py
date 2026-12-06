@@ -53,10 +53,10 @@ def room_power_groups(snapshot):
     families = {}
     for row in devices:
         if row["product_type"] == 3 and row.get("display_name"):
-            match = re.fullmatch(r"(.+?)[\s_-]*[0-9]+", row["display_name"])
-            if match:
-                families.setdefault("全部" + match[1], []).append(row)
-    groups.update({name: group for name, group in families.items() if len(group) >= 2 and name not in groups})
+            name = re.sub(r"[\s_-]*[0-9]+$", "", row["display_name"]).strip()
+            if name:
+                families.setdefault("全部" + name, []).append(row)
+    groups.update({name: group for name, group in families.items() if name not in groups})
     return groups
 
 
@@ -67,6 +67,11 @@ def select_power_group(text, snapshot, choose):
                if any(rows[0]["product_type"] == kind for rows in groups.values())}
     category, class_ms = choose({"用户原话": text}, "用户点名的是哪种设备？", present)
     groups = {name: rows for name, rows in groups.items() if rows[0]["product_type"] == category}
+    # A singleton family has no second alias to establish it as a category.
+    # Offer it when the utterance names that family, alongside the whole class.
+    groups = {key: rows for key, rows in groups.items() if len(rows) > 1 or key[2:] in text}
+    if not groups:
+        return {"target": "clarify", "action": "clarify", "inference_ms": class_ms}
     names = {g: [r.get("display_name", r["label"]) for r in rows] for g, rows in groups.items()}
     inputs = {"用户原话": text, "每组包含的设备": names,
               "房间设备分类": {"开关": "开关面板的各路触点，含单开和双键面板",
@@ -86,6 +91,13 @@ def select_power_group(text, snapshot, choose):
     if selected == "clarify":
         return {"target": "clarify", "action": "clarify", "inference_ms": elapsed}
     rows = groups[selected]
+    if len(rows) == 1:
+        intent, intent_ms = choose({"用户原话": text}, "用户是在询问如何操作，还是明确要求现在改变设备状态？",
+                                   {"question": "询问操作方法、状态或可能性，或没有要求现在执行",
+                                    "command": "要求现在执行一次具体的设备控制"})
+        elapsed += intent_ms
+        if intent != "command":
+            return {"target": "clarify", "action": "clarify", "inference_ms": elapsed}
     lamps = rows[0]["product_type"] == 3
     operations = ({"turn_on": "现在打开这一组灯", "turn_off": "现在关闭这一组灯"} if lamps else
                   {"close_contact": "打开这组开关或继电器，即闭合触点",
