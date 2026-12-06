@@ -1,5 +1,31 @@
 # 办公室 Yeelight 接入与两端 Codex 交接
 
+## 0.3.39 在当前员工窗口为一盏灯增补实测色温
+
+[Windows x64 离线安装包](../packaging/office-windows/releases/MossWork-Office-Gateway-0.3.39-x64.msi) · [SHA-256](../packaging/office-windows/releases/MossWork-Office-Gateway-0.3.39-x64.msi.sha256)。本节适用于已启用灯具属性、仍在有效期内的员工房间。审核对象是已经指认、已有开关控制的具名灯具。原员工、对话、设备范围、其他属性、凭据和截止时间均随原配置保留。
+
+1. 维护方将独立易来入口的逐步回执放在现场私有目录。回执应有按时间顺序的 `matched`、`read_target`、每个实测值一条 `independent_kelvin`、最后一条 `independent_restored`。部署管理员须核对这份回执确实来自本房间和对应实物。回执中的灯名本身不足以标识场地。工具还会向已登记网关只读核对唯一灯名、房间、灯数和恢复后的电源、亮度、色温。
+2. 安装 0.3.39 后，从安装目录使用同一部署账号的**管理员窗口**运行下列命令。`$witness` 为现场回执路径，`$lamp` 为网关的完整灯名。得到的审阅件位于 `%ProgramData%\LocalDecisionModels\properties`。核对灯具身份、原值、拟增加的值、证据 SHA-256 和原截止时间。
+
+   ```powershell
+   $site = Join-Path $env:LOCALAPPDATA 'LocalDecisionModels\OfficeGateway'
+   $profile = (Get-Content -Raw (Join-Path $site 'enrolled.json') | ConvertFrom-Json).profile
+   $old = (Get-Content -Raw (Join-Path $site 'turn.json') | ConvertFrom-Json).property_policy_sha256
+   $common = @('--profile', $profile, '--witness', $witness, '--lamp', $lamp, '--previous-policy-sha256', $old)
+   & .\runtime\python.exe -B .\scripts\amend_office_kelvin.py review @common
+   ```
+3. 部署管理员核验审阅件后，将其 SHA-256 设为 `$reviewHash`，执行签发。返回 `issued` 和候选配置路径。程序在管理员保护目录写入单独的不可变修订，原策略仍可按原摘要读取；此时员工仍使用原配置。
+
+   ```powershell
+   & .\runtime\python.exe -B .\scripts\amend_office_kelvin.py issue @common --review-sha256 $reviewHash
+   ```
+4. 在**原普通服务账号的窗口**，将 `$candidate` 设为签发返回的完整路径，`$binding` 设为原员工绑定文件，使用现有激活器切换。若同时启用了窗帘，激活器会把经签发的允许位置同步给员工插件。激活中断后，可用同一候选重试；原配置、审阅件和旧回执均保留。
+
+   ```powershell
+   & .\runtime\python.exe -B .\scripts\activate_office_actuators.py --binding $binding activate --profile $candidate
+   ```
+5. 员工网页的实机验收另行记录。先核对初态，再逐个测试已签发色温并恢复；记录各笔网关确认、独立色温读数和其他灯的状态。若窗口已到期，按原登记流程办理下一个测试窗口。新增色温不会延长授权。
+
 ## 办公室 Windows 原生网页入口
 
 在办公室跳板机上打开 `http://127.0.0.1:18775/login`。这里运行的是 MossWork 0.0.11 的 Windows 原生服务。该地址仅供跳板机上的浏览器访问，远程桌面连接后也可使用。另一台电脑的同名回环地址会指向它自己。

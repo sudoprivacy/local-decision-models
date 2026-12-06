@@ -272,7 +272,7 @@ def add_channel_config(configs, doc, profile, *, family="channel"):
     from provision_office_lamp_credentials import require_private_paths
     from site_channel_turn import channel_policy
 
-    from site_property_turn import property_policy
+    from site_property_turn import property_policy, revision_path
 
     control = doc[family + "_control"]
     folder = "properties" if family == "property" else "channels"
@@ -319,6 +319,11 @@ def add_channel_config(configs, doc, profile, *, family="channel"):
     if min(map(len, keys)) < 32 or len(set(keys)) != len(keys):
         raise ValueError("Contacts require distinct transport and scoring credentials")
     turn[family + "_policy_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    if family == "property" and "amendment_sha256" in control:
+        revision = control["amendment_sha256"]
+        require_private_paths([revision_path(path, revision)])
+        turn["property_base_sha256"] = turn["property_policy_sha256"]
+        turn["property_policy_sha256"] = revision
     if "interface" in status:
         turn["interface"] = status["interface"]
     policy = property_policy(turn) if family == "property" else channel_policy(turn)

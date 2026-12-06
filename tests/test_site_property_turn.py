@@ -297,3 +297,37 @@ def test_open_at_requested_kelvin_writes_only_power(employee_room):
     answer = room.post("打开办公室阅读灯 色温调到4000K", "灯1", "keep", "only-power")
     assert '"status": "already_at_state"' in answer
     assert [frame["set"] for frame in room.dispatches] == [{"p": True}]
+
+
+def test_employee_kelvin_revision_changes_only_reviewed_values(employee_room, tmp_path):
+    import amend_office_kelvin as amend
+
+    room = employee_room
+    base = tmp_path / "LocalDecisionModels/properties/policy.private.json"
+    original_bytes = base.read_bytes()
+    old = json.loads(original_bytes)
+    earlier = room.config["property_policy_sha256"]
+    set_temp = "把阅读灯色温调到4500K"
+    assert "有效登记" in room.post(set_temp, "灯1", "cooler", "before-amendment")
+    assert not room.dispatches
+    scope = {k: v for k, v in old.items() if k != "properties"}
+    row = old["properties"][1]
+    target = {k: v for k, v in row.items() if k not in {"values", "manual_control", "physical_target_confirmed"}}
+    target["baseline"] = 4000
+    state = dict(p=True, ct=4000, l=40)
+    start = dict(power=True, baseline_ct=4000, baseline_brightness=40)
+    approved = amend.proposal(old, room.config, scope, target, start, state, [4000, 4500])
+    raw = json.dumps(dict(base_sha256=earlier, policy=approved)).encode()
+    revision = amend.digest(raw)
+    site_property_turn.revision_path(base, revision).write_bytes(raw)
+    room.config.update(property_policy_sha256=revision, property_base_sha256=earlier)
+    room.turns.config_path.write_text(json.dumps(room.config))
+    room.binding["property_policy_sha256"] = revision
+    for i, (text, direction, expected) in enumerate([
+        (set_temp, "cooler", 4500), ("把阅读灯色温调到4000K", "warmer", 4000)
+    ]):
+        reply = room.post(text, "灯1", direction, f"revised-{i}")
+        receipt = json.loads(reply.split("\n\n")[1])
+        assert receipt["gateway_ack"] and receipt["executed"] and room.mock.nodes[0]["params"]["ct"] == expected
+    assert "有效登记" in room.post("把阅读灯色温调到5000K", "灯1", "cooler", "outside")
+    assert len(room.dispatches) == 2 and room.mock.nodes == room.original and base.read_bytes() == original_bytes

@@ -4,6 +4,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import sqlite3
 import time
 from contextlib import closing
@@ -17,10 +18,28 @@ from site_lamp_status import registered_reader
 WIRES = {"backlight_on": "0-blp", "brightness_percent": "l", "color_temperature_kelvin": "ct"}
 
 
+def revision_path(base, revision):
+    if not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{64}", revision):
+        raise ValueError("Invalid property revision SHA-256")
+    return base.with_name(f"revision-{revision}.private.json")
+
+
 def property_policy(config):
-    path = Path(os.environ["PROGRAMDATA"]) / "LocalDecisionModels/properties/policy.private.json"
-    raw = path.read_bytes()
-    if hashlib.sha256(raw).hexdigest() != config["property_policy_sha256"]:
+    base = Path(os.environ["PROGRAMDATA"]) / "LocalDecisionModels/properties/policy.private.json"
+    raw = base.read_bytes()
+    base_sha = hashlib.sha256(raw).hexdigest()
+    expected = config["property_policy_sha256"]
+    if "property_base_sha256" in config:
+        if base_sha != config["property_base_sha256"]:
+            raise PermissionError("The original property grant has changed")
+        raw = revision_path(base, expected).read_bytes()
+        if hashlib.sha256(raw).hexdigest() != expected:
+            raise PermissionError("Device property revision changed")
+        record = json.loads(raw)
+        if record["base_sha256"] != base_sha:
+            raise PermissionError("Device property revision belongs to another grant")
+        return validate_property_policy(config, record["policy"])
+    if base_sha != expected:
         raise PermissionError("Device property policy changed")
     return validate_property_policy(config, json.loads(raw))
 
