@@ -17,6 +17,21 @@ def brighten(text, default, override):
     return "brighten_relative", 450
 
 
+def test_model_attribution_requires_an_actual_score():
+    demo = brightness.BrightnessPreview(":memory:")
+    try:
+        previous = None
+        for text in ("开始亮度测试", "查看亮度偏好", "以后我说一点，只加 5 个百分点", "确认保存"):
+            result = demo.run(text, previous, lambda *args: pytest.fail("unexpected model call"))
+            assert result["decision_source"] == "local_demo_workflow"
+            assert result["model"] is None and result["model_action"] is None
+            previous = ref(result)
+        scored = demo.run("把灯调亮一点", previous, brighten)
+        assert scored["model"] == "home-decision-9b" and scored["model_action"] == "brighten_relative"
+    finally:
+        demo.db.close()
+
+
 def test_two_homes_override_then_confirm_and_reopen(tmp_path):
     path = tmp_path / "demo.sqlite3"
     demo = brightness.BrightnessPreview(path)

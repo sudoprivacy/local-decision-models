@@ -70,7 +70,7 @@ class BrightnessPreview:
             return None
         result = {
             "mode": "preview",
-            "model": "home-decision-9b",
+            "model": None,
             "user_request": text,
             "target": "mock-light-101",
             "executed": False,
@@ -135,6 +135,7 @@ class BrightnessPreview:
         action, elapsed = score(text, step, amount)
         agrees = action == "brighten_relative"
         result.update(
+            model="home-decision-9b",
             model_action=action,
             inference_ms=elapsed,
             decision_source="local_9b_and_demo_workflow",

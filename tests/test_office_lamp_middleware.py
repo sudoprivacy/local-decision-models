@@ -171,6 +171,34 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
         self.assertEqual(dispatch.call_args.args[2:], ("open", [], text))
         self.assertEqual(dispatch.call_args.kwargs, {"recheck_open": True})
 
+    def test_power_preview_can_be_followed_by_a_separate_scored_employee_turn(self):
+        from unittest.mock import Mock
+        from langchain_core.messages import AIMessage, HumanMessage
+
+        lamp = dict(label="色温灯2", display_name="筒灯", product_type=3, online=True,
+                    demo_lamp=True, state={"power": False})
+        snapshot = dict(observed_at="2026-01-01T00:00:00+00:00", devices=[lamp])
+        policy = dict(actor="test-user", thread="test-thread", room_advice=True,
+                      room_lamp_control=True, web_score_key_file="fixture")
+        self.binding.write_text(json.dumps(policy))
+        model = Mock(model_name="home-decision-9b", openai_api_base="http://127.0.0.1:18769/v1")
+        model.invoke.return_value = AIMessage(content=json.dumps(dict(
+            mode="advice", model="home-decision-9b", observed_at=snapshot["observed_at"], target=lamp["label"],
+            action="turn_on", executed=False, inference_ms=3)))
+        dispatch = Mock(return_value=self.route.__globals__["chat_reply"]("field receipt"))
+        request = SimpleNamespace(model=model, state={"messages": []})
+        with patch.dict(self.route.__globals__, {"read_status": Mock(return_value=snapshot), "request_lamp": dispatch}):
+            for index, text in enumerate(("麻烦把办公室的筒灯打开一下。", "怎么打开办公室筒灯？", "把筒灯和灯带1一起打开。")):
+                request.state["messages"] = [HumanMessage(content=text, id=str(index))]
+                reply = self.route(request).result[0].content
+                self.assertIn("单独操作「筒灯」，请发送「打开办公室演示灯」", reply)
+                self.assertEqual(model.invoke.call_args.args[0][-1].content, text)
+                dispatch.assert_not_called()
+            request.state["messages"].append(HumanMessage(content="打开办公室演示灯", id="approved"))
+            self.assertEqual(self.route(request).result[0].content, "field receipt")
+            self.assertEqual(dispatch.call_args.args[2], "approved")
+            self.assertEqual(dispatch.call_count, 1)
+
     def test_room_recheck_holds_a_changed_lamp_and_recovery_requires_the_open_turn(self):
         from unittest.mock import Mock
         from langchain_core.messages import AIMessage, HumanMessage
@@ -246,6 +274,20 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
                     self.assertEqual(sum(h.call_count for h in (lamp, curtain, channel)), int(accepted))
                     if not accepted:
                         self.assertIn("预览", result.result[0].content)
+
+        settings = {**policy, "room_named_lamp_control": True}
+        target = devices[0]
+        for power, bound, extra, expected in [
+            (False, True, [], "打开办公室台灯"),
+            (False, False, [], None),
+            (True, True, [], None),
+            (False, True, [{**target, "label": "灯2"}], None),
+        ]:
+            with self.subTest(power=power, bound=bound, duplicate=bool(extra)), patch.object(
+                module, "read_status", return_value={"name": "台灯", "bound": bound, "power": power}
+            ):
+                self.assertEqual(module.lamp_preview_command(settings, target, devices + extra, "turn_on", []),
+                                 expected)
 
     def test_reloaded_scored_and_legacy_readbacks_keep_the_open_turn_for_restore(self):
         from langchain_core.messages import AIMessage, HumanMessage

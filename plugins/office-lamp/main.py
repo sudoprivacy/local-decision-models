@@ -621,6 +621,39 @@ def request_property(policy, message, text, rows, row, decision):
         conn.close()
 
 
+def lamp_preview_command(policy, row, devices, action, history):
+    """Offer a new, explicit employee turn for the one lamp the model selected."""
+    if (action not in ("turn_on", "turn_off") or row["product_type"] != 3 or row["online"] is not True
+            or not policy.get("web_score_key_file")):
+        return None
+    opening = action == "turn_on"
+    if row["state"].get("power") is not (not opening):
+        return None
+    if (row.get("demo_lamp") is True and policy.get("room_lamp_control") is True
+            and sum(r.get("demo_lamp") is True for r in devices) == 1):
+        if opening:
+            return "打开办公室演示灯"
+        if last_restore_ref(history):
+            return DEMO_RESTORE
+    if policy.get("room_named_lamp_control") is not True:
+        return None
+    alias = row.get("display_name")
+    if not isinstance(alias, str) or sum(r.get("display_name") == alias for r in devices) != 1:
+        return None
+    from .lamp_score_receipt import named_command
+
+    command = ("打开办公室" if opening else "关闭办公室") + alias
+    if named_command(command) != (alias, opening) or command in DEMO_OPEN_REQUESTS:
+        return None
+    observed = read_status(policy, named_lamp=alias)
+    if (not isinstance(observed, dict) or observed.get("bound") is not True
+            or observed.get("power") is not (not opening)):
+        return None
+    if not opening and not last_restore_ref(history, observed.get("target_handle")):
+        return None
+    return command
+
+
 def route_room(request, policy, text, message, history):
     control = policy.get("room_lamp_control") is True and bool(policy.get("web_score_key_file"))
     if control and text.strip() == DEMO_RESTORE:
@@ -721,7 +754,12 @@ def route_room(request, policy, text, message, history):
                     and action == ("close_contact" if command[1] == "闭合" else "open_contact")
                     and isinstance(powers, dict) and powers.get(command[5]) is (command[1] != "闭合")):
                 return chat_reply(channel_advice(request, policy, text, command, message))
-    return chat_reply(f"住宅模型建议对{target}执行「{description}」。本次为预览，未操作设备。")
+    preview = f"住宅模型建议对{target}执行「{description}」。本次为预览，未操作设备。"
+    command = lamp_preview_command(policy, row, snapshot["devices"], action, history)
+    if command and command != text.strip():
+        label = row.get("display_name") or target
+        preview += f"\n如果你现在想单独操作「{label}」，请发送「{command}」。届时会重新核对灯态和授权。"
+    return chat_reply(preview)
 
 
 def route(request):
