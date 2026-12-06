@@ -511,8 +511,15 @@ def named_lamp_turn(config, request, call_device, still_enrolled, read=None):
             raise PermissionError("Name does not identify the field executor's bound node")
         return observations[0]["power"] if observations[0]["online"] is True else None
 
+    def discover():
+        reader = registered_gateway_reader(read_config)
+        return reader, time.monotonic()
+
     power = advice["power_before"]
-    actual = observed()
+    # Restore has no prepare phase. Keep this discovery local to the request
+    # and fetch the topology and current power again before dispatch.
+    restore_discovery = discover() if not goal and power and read is None else None
+    actual = observed(restore_discovery[0] if restore_discovery else None)
     receipt = {"lamp_name": name, "message": request["message"], "environment": config["environment"]}
     if handle is not None:
         receipt["target_handle"] = handle
@@ -543,10 +550,6 @@ def named_lamp_turn(config, request, call_device, still_enrolled, read=None):
     with ExitStack() as resources:
         discovery = None
 
-        def discover():
-            reader = registered_gateway_reader(read_config)
-            return reader, time.monotonic()
-
         def checked_device(local, *args):
             nonlocal discovery
             if args[0] == "prepare" and goal and not power and read is None:
@@ -554,8 +557,9 @@ def named_lamp_turn(config, request, call_device, still_enrolled, read=None):
                 discovery = pool.submit(discover)
             if args[0] in ("apply", "restore"):
                 reader = None
-                if discovery is not None:
-                    resolved, completed = discovery.result()
+                candidate = discovery.result() if discovery is not None else restore_discovery
+                if candidate is not None:
+                    resolved, completed = candidate
                     if time.monotonic() - completed <= 2:
                         reader = resolved
                 if not valid() or observed(reader) is not power or goal is power:

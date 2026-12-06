@@ -21,7 +21,10 @@ site = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(site)
 
 
-def test_named_commands_reuse_the_bound_trial_and_never_select_a_different_lamp(tmp_path):
+@pytest.mark.parametrize("discovery_age,state_changed", [(0, False), (3, False), (0, True)])
+def test_named_commands_reuse_the_bound_trial_and_never_select_a_different_lamp(tmp_path, monkeypatch, discovery_age, state_changed):
+    from types import SimpleNamespace
+    import site_lamp_status
     from lamp_score_receipt import NAMED_LAMP, request_digest, sign
     from office_lamp_fixture import LampFixture
 
@@ -55,7 +58,26 @@ def test_named_commands_reuse_the_bound_trial_and_never_select_a_different_lamp(
             call({**closing, "message":"tampered"})
         assert call(request("no-ref", "关闭走廊灯7", True, "turn_off"))["status"] == "restore_unmatched"
         closing["restore_for"] = receipt["restore_ref"]
-        restored = call(closing)
+        reader = gateway.reader()
+        clock = [100.0]
+        reads = []
+        def named(config, *, reader):
+            reads.append(reader)
+            if len(reads) == 1:
+                clock[0] += discovery_age
+            result = read(config)
+            if len(reads) == 2 and state_changed:
+                result["lamps"][0]["power"] = False
+            return result
+        monkeypatch.setattr(site_lamp_status, "registered_gateway_reader", lambda _config: reader)
+        monkeypatch.setattr(site_lamp_status, "named_lamps", named)
+        monkeypatch.setattr(site, "time", SimpleNamespace(time=time.time, perf_counter=time.perf_counter,
+                                                         monotonic=lambda: clock[0]))
+        restored = site.named_lamp_turn(cfg, closing, device, lambda: True)
+        assert reads == [reader, reader if discovery_age <= 2 else None]
+        if state_changed:
+            assert restored["status"] == "pending_reconciliation" and gateway.mock_commands_sent == 1
+            return
         assert restored["status"] == "restored" and restored["power_after"] is False
         assert call(closing) == restored and gateway.mock_commands_sent == 2
 
