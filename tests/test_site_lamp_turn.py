@@ -539,6 +539,58 @@ def test_same_native_manual_closure_releases_only_future_messages(tmp_path):
     assert calls == ["prepare", "apply", "prepare", "apply"]
 
 
+@pytest.mark.parametrize("restore_attempted", [False, True])
+def test_manual_close_after_uncertain_restore_releases_only_new_open(tmp_path, restore_attempted):
+    cfg = dict(actor="a", thread="t", environment="fixture", ledger=tmp_path / "turn.sqlite",
+               grant="g", grant_mode="repeatable", expires_at=time.time() + 300)
+    base = dict(trial_id="first-trial", requested_power="on", restore_power="off")
+    closed = dict(base, status="manual_closed", write_attempts_upper_bound=1 + int(restore_attempted),
+                  last_write_acknowledged=not restore_attempted)
+    actions = []
+
+    def device(_cfg, action, *args):
+        actions.append(action)
+        if action == "prepare":
+            return dict(base, status="prepared", write_attempts_upper_bound=0,
+                        confirmation_expires_at_unix=time.time() + 60)
+        if action == "apply":
+            return dict(base, status="applied", write_attempts_upper_bound=1, last_write_acknowledged=True)
+        if action == "restore":
+            if not restore_attempted:
+                raise ValueError("No usable restore receipt")
+            return dict(base, status="manual_recovery", write_attempts_upper_bound=2, last_write_acknowledged=False)
+        assert action == "status"
+        return closed
+
+    def turn(message, restore=None):
+        body = dict(actor="a", thread="t", message=message, text="打开办公室演示灯")
+        if restore:
+            body.update(text=site.RESTORE_REQUEST, restore_for=restore)
+        return site.run_turn(cfg, body, device, lambda *_: dict(model_action="turn_on", inference_ms=1))
+
+    opened = turn("first")
+    assert opened["status"] == "applied"
+    with pytest.raises(ValueError):
+        site.reconcile_closed_open(cfg, device)
+    pending = turn("undo", restore="first")
+    assert pending["status"] == "pending_reconciliation" and pending["executed"] is None
+    held = turn("before-close")
+    assert held["status"] == "restore_required"
+    for change in ({"status": "manual_recovery"}, {"trial_id": "unrelated"}, {"restore_power": "on"},
+                   {"write_attempts_upper_bound": True}, {"write_attempts_upper_bound": 3},
+                   {"last_write_acknowledged": None},
+                   {"last_write_acknowledged": not closed["last_write_acknowledged"]}):
+        with pytest.raises(ValueError):
+            site.reconcile_closed_open(cfg, lambda *_: {**closed, **change})
+    for _ in range(2):
+        assert site.reconcile_closed_open(cfg, device)["device_commands_sent"] == 0
+    assert turn("first") == opened and turn("undo", restore="first") == pending and turn("before-close") == held
+    assert turn("extra-restore", restore="first")["status"] == "restore_unmatched"
+    assert [a for a in actions if a != "status"] == ["prepare", "apply", "restore"]
+    assert turn("new-open")["status"] == "applied"
+    assert actions[-2:] == ["prepare", "apply"]
+
+
 def test_revocation_during_inference_suppresses_dispatch(tmp_path):
     cfg = dict(
         actor="demo",

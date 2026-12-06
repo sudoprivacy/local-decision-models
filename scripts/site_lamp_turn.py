@@ -141,23 +141,38 @@ def reconcile_closed_open(config, call_device=device):
     with closing(sqlite3.connect(config["ledger"], timeout=5)) as db, db:
         db.execute("BEGIN IMMEDIATE")
         row = db.execute(
-            "SELECT m.cycle,p.trial_id,t.receipt FROM grant_messages m "
+            "SELECT m.cycle,p.trial_id,t.receipt,m.message,r.receipt FROM grant_messages m "
             "LEFT JOIN prepared p ON p.grant_id=m.cycle LEFT JOIN trials t ON t.grant_id=m.cycle "
+            "LEFT JOIN restorations r ON r.grant_id=m.cycle "
             "WHERE m.enrollment=? AND m.kind='open' AND m.refusal IS NULL ORDER BY m.rowid DESC LIMIT 1",
             (config["grant"],),
         ).fetchone()
         if not row or not row[1] or not row[2]:
             raise ValueError("Missing correlated open receipt")
-        cycle, trial, raw = row
+        cycle, trial, raw, open_message, restoration = row
         receipt = json.loads(raw)
-        if not (receipt.get("status") == "pending_reconciliation" and receipt.get("gateway_ack") is True
-                and receipt.get("readback_matched") is False and receipt.get("power_before") is False):
-            raise ValueError("Open did not report an acknowledged readback mismatch")
+        restore = json.loads(restoration) if restoration else {}
+        uncertain_open = receipt.get("status") == "pending_reconciliation" and receipt.get("readback_matched") is False
+        uncertain_restore = (receipt.get("status") == "applied" and receipt.get("power_after") is True
+                             and receipt.get("restore_ref") == open_message and restore.get("status") == "pending_reconciliation"
+                             and "executed" in restore and restore["executed"] is None)
+        if (receipt.get("power_before") is not False or receipt.get("gateway_ack") is not True
+                or not (uncertain_open or uncertain_restore)):
+            raise ValueError("No matching acknowledged open mismatch or unresolved restoration")
         field = call_device(config, "status")
+        attempts = field.get("write_attempts_upper_bound")
+        ack = field.get("last_write_acknowledged")
         if not (field.get("trial_id") == trial and field.get("status") == "manual_closed"
                 and field.get("requested_power") == "on" and field.get("restore_power") == "off"
-                and type(field.get("write_attempts_upper_bound")) is int and field["write_attempts_upper_bound"] == 1
-                and field.get("last_write_acknowledged") is True):
+                and type(attempts) is int and type(ack) is bool):
+            raise ValueError("The same field operation has no verified closure")
+        # At one attempt the ACK must be the original open. At two it belongs
+        # to the restore and must agree with any ACK the web service recorded.
+        if attempts == 1:
+            matches = ack and "gateway_ack" not in restore
+        else:
+            matches = attempts == 2 and uncertain_restore and ("gateway_ack" not in restore or restore["gateway_ack"] is ack)
+        if not matches:
             raise ValueError("The same field operation has no verified closure")
         create_recovery_table(db)
         db.execute("INSERT OR IGNORE INTO verified_recoveries VALUES (?,?,?)", (cycle, trial, time.time()))
@@ -215,12 +230,13 @@ def reserve_repeatable(db, config, message, opening, restore_for):
                 restored = latest[3] and json.loads(latest[3])["status"] == "restored"
                 if state == "pending_reconciliation" and latest[4] is None:
                     refusal = "pending_reconciliation"
-                elif state == "applied" and not restored:
+                elif state == "applied" and not restored and latest[4] is None:
                     refusal = "restore_required"
             if not refusal:
                 cycle = "cycle-" + uuid.uuid4().hex
         elif (
-            latest and restore_for == latest[0] and latest[2] and json.loads(latest[2])["status"] == "applied"
+            latest and restore_for == latest[0] and latest[2] and latest[4] is None
+            and json.loads(latest[2])["status"] == "applied"
         ):
             cycle = latest[1]
         else:
