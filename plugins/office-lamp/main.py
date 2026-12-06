@@ -627,7 +627,7 @@ def route_room(request, policy, text, message, history):
         snapshot = read_status(policy, room=True)
     if not isinstance(snapshot, dict):
         return chat_reply(snapshot)
-    frame = "residential.room.observation.v1\n" + json.dumps(snapshot, ensure_ascii=False)
+    frame = "residential.room.observation.v2\n" + json.dumps(snapshot, ensure_ascii=False)
     try:
         answer = request.model.invoke([SystemMessage(content=frame), HumanMessage(content=text)])
         result = json.loads(answer.text)
@@ -636,6 +636,15 @@ def route_room(request, policy, text, message, history):
                 or type(result.get("inference_ms")) is not int or result["inference_ms"] < 0):
             raise ValueError("unmatched room decision")
         target, action = result["target"], result["action"]
+        if (target, action) == ("room", "list_devices"):
+            rows = snapshot["devices"]
+            names = []
+            for row in rows:
+                label = row["label"]
+                alias = row.get("display_name", label)
+                names.append(label if alias == label else f"{alias}（{label}）")
+            return chat_reply(f"本次查到 {len(rows)} 台已登记设备。\n" + "、".join(names)
+                              + f"。\n网关读取时间 {snapshot['observed_at']}。")
         special = {"clarify": "请说明想调整的设备或位置。", "future_rule": "这是一条未来规则，创建规则的功能尚未启用。",
                    "unsupported": "此房间尚无对应的已登记设备或能力。"}
         if target in special and action == target:
@@ -772,7 +781,8 @@ def request_lamp(request, policy, message, history, text, *, recheck_open=False)
         command = named_command(text)
         if not command or not policy.get("web_score_key_file"):
             return ModelResponse(result=[AIMessage(
-                content="可输入「查看办公室演示灯状态」「打开办公室演示灯」或「恢复办公室演示灯」。"
+                content="此会话使用兼容模式，这条消息没有送入住宅模型。"
+                        "可输入「查看办公室演示灯状态」「打开办公室演示灯」或「恢复办公室演示灯」。"
             )])
         name, named_goal = command
         named = read_status(policy, named_lamp=name)

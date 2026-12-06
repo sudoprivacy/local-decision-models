@@ -21,6 +21,7 @@ OBSERVATION_PREFIX = "residential.lamp.observation.v1\n"
 CURTAIN_OBSERVATION_PREFIX = "residential.curtain.observation.v1\n"
 DEVICE_QUERY_PREFIX = "residential.device.query.v1\n"
 ROOM_OBSERVATION_PREFIX = "residential.room.observation.v1\n"
+ROOM_INVENTORY_PREFIX = "residential.room.observation.v2\n"
 CHANNEL_OBSERVATION_PREFIX = "residential.channel.observation.v1\n"
 
 
@@ -39,14 +40,17 @@ def read_observation(messages):
         raise ValueError("one observation and one user turn required")
     if not frames[0].startswith((
         OBSERVATION_PREFIX, CURTAIN_OBSERVATION_PREFIX, DEVICE_QUERY_PREFIX,
-        CHANNEL_OBSERVATION_PREFIX, ROOM_OBSERVATION_PREFIX,
+        CHANNEL_OBSERVATION_PREFIX, ROOM_OBSERVATION_PREFIX, ROOM_INVENTORY_PREFIX,
     )):
         raise ValueError("unsupported residential observation schema")
-    if frames[0].startswith(ROOM_OBSERVATION_PREFIX):
+    if frames[0].startswith((ROOM_OBSERVATION_PREFIX, ROOM_INVENTORY_PREFIX)):
         from home_room_selection import room_state
 
-        obs = json.loads(frames[0][len(ROOM_OBSERVATION_PREFIX):])
+        prefix, payload = frames[0].split("\n", 1)
+        obs = json.loads(payload)
         room_state(obs)
+        if prefix + "\n" == ROOM_INVENTORY_PREFIX:
+            obs["include_inventory"] = True
         return obs
     if frames[0].startswith(CHANNEL_OBSERVATION_PREFIX):
         obs = json.loads(frames[0][len(CHANNEL_OBSERVATION_PREFIX) :])
@@ -223,7 +227,8 @@ class Scorer:
             return self.choose(inputs, {"question": question, "options": list(options.values())},
                                list(options), require_full_input=True)
 
-        selected = select_room_action(text, snapshot, choose)
+        room = {"observed_at": snapshot["observed_at"], "devices": snapshot["devices"]}
+        selected = select_room_action(text, room, choose, include_inventory=snapshot.get("include_inventory", False))
         return {"mode": "advice", "model": MODEL, "observed_at": snapshot["observed_at"],
                 **selected, "executed": False}
 

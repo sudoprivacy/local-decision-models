@@ -4,6 +4,30 @@ from pathlib import Path
 import pytest
 
 
+def test_room_inventory_scores_original_request_once_in_a_full_room(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    from home_room_selection import ROOM_INVENTORY, select_room_action
+
+    labels = ["room", *(f"灯{i}" for i in range(1, 13))]
+    snapshot = {"observed_at": "2026-01-01T00:00:00Z", "devices": [
+        {"label": label, "product_type": 3, "online": False, "state": {}} for label in labels
+    ]}
+    utterance = "我刚到这里，给我介绍下装了些什么？"
+    calls = []
+
+    def choose(inputs, question, options):
+        calls.append(question)
+        assert inputs["用户原话"] == utterance
+        assert set(options) == {*labels, ROOM_INVENTORY, None}
+        assert len(options) <= 16
+        return ROOM_INVENTORY, 7
+
+    assert select_room_action(utterance, snapshot, choose) == {
+        "target": "room", "action": "list_devices", "inference_ms": 7,
+    }
+    assert len(calls) == 1
+
+
 @pytest.mark.parametrize(
     "text,target,online,channels,focused",
     [
@@ -27,6 +51,8 @@ def test_action_score_uses_only_a_known_explicit_contact(monkeypatch, text, targ
     calls = []
 
     def choose(context, question, options):
+        if ("room", "list_devices") in options:
+            return None, 0
         calls.append((context, list(options)))
         return (target if len(calls) == 1 else "clarify"), 2
 
@@ -68,6 +94,8 @@ def test_room_power_score_scopes_only_an_exact_online_lamp(monkeypatch, text, on
     ]}
     calls = []
     def choose(context, question, options):
+        if ("room", "list_devices") in options:
+            return None, 0
         calls.append((context, options))
         return (selected if len(calls) == 1 else "clarify"), 2
 
@@ -106,6 +134,8 @@ def test_numeric_lamp_decision_keeps_whole_room_and_compares_one_property(
     ]}
     calls = []
     def choose(context, question, options):
+        if ("room", "list_devices") in options:
+            return None, 0
         calls.append((context, set(options)))
         return ("灯1" if len(calls) == 1 else "clarify"), 1
 

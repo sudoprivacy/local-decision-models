@@ -66,6 +66,40 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
             reserved.bind(("127.0.0.1", 0))
             self.assertIn("本条指令未发送到办公室", self.turn(reserved.getsockname()[1]))
 
+    def test_inventory_uses_model_decision_and_only_authorized_gateway_rows(self):
+        from unittest.mock import Mock
+        from langchain_core.messages import AIMessage, HumanMessage
+
+        policy = {"actor": "test-user", "thread": "test-thread", "room_advice": True}
+        self.binding.write_text(json.dumps(policy))
+        text = "办公室都有哪些设备?"
+        model = Mock(model_name="home-decision-9b", openai_api_base="http://127.0.0.1:18769/v1")
+        request = SimpleNamespace(model=model, state={"messages": [HumanMessage(content=text, id="inventory")]})
+        snapshot = {"observed_at": "2026-01-01T00:00:00Z", "devices": [
+            {"label": "灯1", "display_name": "台灯", "product_type": 3, "online": False, "state": {}},
+            {"label": "窗帘1", "product_type": 6, "online": True, "state": {}},
+        ]}
+        model.invoke.return_value = AIMessage(content=json.dumps({
+            "mode": "advice", "model": "home-decision-9b", "observed_at": snapshot["observed_at"],
+            "target": "room", "action": "list_devices", "inference_ms": 7, "executed": False,
+            "devices": ["虚构设备"],
+        }))
+        read = Mock(side_effect=[snapshot, "现场拒绝查询"])
+        write = Mock(side_effect=AssertionError("inventory must be read-only"))
+        with patch.dict(self.route.__globals__, {"read_status": read, "request_lamp": write,
+                        "move_curtain": write, "channel_advice": write, "request_property": write}):
+            reply = self.route(request).result[0].content
+            self.assertIn("2 台", reply)
+            self.assertIn("台灯（灯1）、窗帘1", reply)
+            self.assertIn(snapshot["observed_at"], reply)
+            self.assertNotIn("虚构设备", reply)
+            self.assertEqual(self.route(request).result[0].content, "现场拒绝查询")
+        self.assertEqual(model.invoke.call_count, 1)
+        system, user = model.invoke.call_args.args[0]
+        self.assertEqual(system.content.split("\n", 1)[0], "residential.room.observation.v2")
+        self.assertEqual(user.content, text)
+        write.assert_not_called()
+
     def test_room_open_requires_the_bound_lamp_to_be_online_and_off(self):
         from unittest.mock import Mock
         from langchain_core.messages import AIMessage, HumanMessage

@@ -38,6 +38,8 @@ SPECIAL = {
     "future_rule": "设置将来执行的规则",
     "unsupported": "无合适设备或能力",
 }
+# Scope keys cannot collide with device labels, which are always strings.
+ROOM_INVENTORY = ("room", "list_devices")
 
 
 def room_state(snapshot):
@@ -183,7 +185,7 @@ def contact_observation(text, target, kind, device):
     }
 
 
-def select_room_action(text, snapshot, choose):
+def select_room_action(text, snapshot, choose, *, include_inventory=True):
     state, kinds = room_state(snapshot)
     backlight = "背光" in text
     if backlight:
@@ -196,8 +198,20 @@ def select_room_action(text, snapshot, choose):
     named = unique_lamp(setting[0], state["设备"]) if setting else None
     if named:
         inputs["原话中精确点名的灯"] = {"网关名称或标签": setting[0], "设备标签": named}
-    targets = {**{name: "选择" + name for name in kinds}, **SPECIAL}
-    target, elapsed = choose(inputs, "根据全室状态，应该针对哪台设备，还是需要其他处理？", targets)
+    devices = {name: "选择" + name for name in kinds}
+    question = "根据全室状态，应该针对哪台设备，还是需要其他处理？"
+    scope_ms = 0
+    if include_inventory:
+        # The head has 16 slots. Score room scope against visible devices,
+        # then use the original target distribution for all device requests.
+        scopes = {**devices, ROOM_INVENTORY: "列出房间内已登记的设备清单",
+                  None: "其他处理：需要澄清、设置未来规则或没有合适能力"}
+        scope, scope_ms = choose(inputs, question, scopes)
+        if scope == ROOM_INVENTORY:
+            return {"target": "room", "action": "list_devices", "inference_ms": scope_ms}
+        if scope not in scopes:
+            raise ValueError("unknown room scope")
+    target, elapsed = choose(inputs, question, {**devices, **SPECIAL})
     action = target
     if target in kinds:
         options = {**OPERATIONS[kinds[target]], "keep": "保持当前状态", **SPECIAL}
@@ -250,4 +264,4 @@ def select_room_action(text, snapshot, choose):
                 )
         action, t = choose(context, question, options)
         elapsed += t
-    return {"target": target, "action": action, "inference_ms": elapsed}
+    return {"target": target, "action": action, "inference_ms": scope_ms + elapsed}
