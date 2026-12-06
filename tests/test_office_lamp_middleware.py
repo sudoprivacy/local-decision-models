@@ -171,6 +171,76 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
         self.assertEqual(dispatch.call_args.args[2:], ("open", [], text))
         self.assertEqual(dispatch.call_args.kwargs, {"recheck_open": True})
 
+    def test_group_proposal_confirmation_and_recovery_references_in_the_employee_route(self):
+        import re
+        from datetime import datetime, timezone
+        from unittest.mock import Mock
+        from langchain_core.messages import AIMessage, HumanMessage
+
+        root = Path(__file__).resolve().parents[1] / "plugins/office-lamp"
+        spec = importlib.util.spec_from_file_location("office_batch_test", root / "main.py",
+                                                      submodule_search_locations=[str(root)])
+        mod = importlib.util.module_from_spec(spec)
+        self.enterContext(patch.dict(sys.modules, {spec.name: mod}))
+        spec.loader.exec_module(mod)
+        self.enterContext(patch.dict(os.environ, {"LOCALAPPDATA": str(self.binding.parent)}))
+        policy = dict(actor="employee", thread="room", room_batch_control=True, room_lamp_control=True,
+                      room_named_lamp_control=True, web_score_key_file="fixture")
+        model = Mock(model_name="home-decision-9b", openai_api_base="http://127.0.0.1:18769/v1")
+        request = SimpleNamespace(model=model)
+        rows = [dict(product_type=3, label=f"灯{i}", display_name=f"灯带{i}", online=True,
+                     state={"power": False}) for i in (1, 2)]
+        bindings = {r["display_name"]: {"bound": True, "target_handle": str(i) * 64} for i,r in enumerate(rows)}
+        snap = dict(observed_at=datetime.now(timezone.utc).isoformat(), devices=rows, lamp_bindings=bindings)
+        read = Mock(return_value=snap)
+        calls = []
+
+        def device(_request, _policy, child, _history, command, *, restore_reference=None):
+            name = command.split("办公室")[1]
+            goal = command.startswith("打开")
+            calls.append((name, child, restore_reference))
+            next(r for r in rows if r["display_name"] == name)["state"]["power"] = goal
+            item = dict(message=child, status="applied" if goal else "restored", executed=True, gateway_ack=True,
+                        lamp_name=name, target_handle=bindings[name]["target_handle"])
+            if goal:
+                item["restore_ref"] = child
+            return mod.chat_reply("现场回执\n\n" + json.dumps(item))
+
+        def propose(text, goal, message):
+            result = dict(mode="advice", executed=False, observed_at=snap["observed_at"], model="home-decision-9b",
+                          inference_ms=1, target="group", action="turn_on" if goal else "turn_off", group="全部灯带",
+                          members=[r["label"] for r in rows])
+            model.invoke.return_value = AIMessage(content=json.dumps(result))
+            reply = mod.route_room(request, policy, text, message, []).result[0].content
+            system, user = model.invoke.call_args.args[0]
+            self.assertEqual(user.content, text)
+            self.assertTrue(system.content.startswith("residential.room.observation.v3\n"))
+            self.assertNotIn("target_handle", system.content)
+            self.assertIn("灯带1、灯带2", reply)
+            return re.search(r"确认批量 [a-f0-9]{16}", reply)[0]
+
+        with patch.object(mod, "read_status", read), patch.object(mod, "request_lamp", device):
+            approval = propose("打开办公室所有灯带", True, "open-all")
+            self.assertEqual(calls, [])
+            self.assertIn("另一会话", mod.route_room(request, {**policy,"thread":"other"}, approval, "x", []).result[0].content)
+            self.assertEqual(calls, [])
+            out = mod.route_room(request, policy, approval, "confirm1", []).result[0].content
+            self.assertEqual(out.count("网关已确认并读回"), 2)
+            self.assertEqual(mod.route_room(request, policy, approval, "repeat", []).result[0].content.count("已处理"), 1)
+            self.assertEqual(len(calls), 2)
+            original = {name: child for name, child, _ in calls}
+            close = propose("关闭办公室所有灯带", False, "close-all")
+            old = AIMessage(content="", additional_kwargs={"office_lamp_restore_ref": "older",
+                                                         "office_lamp_target": bindings["灯带1"]["target_handle"]})
+            out = mod.route_room(request, policy, close, "confirm2", [old, HumanMessage(content=approval)]).result[0].content
+            self.assertEqual(out.count("网关已确认并读回"), 2)
+            self.assertEqual({name: ref for name, _, ref in calls[2:]}, original)
+            self.assertFalse(any(r["state"]["power"] for r in rows))
+            stale = propose("打开所有灯带", True, "expire")
+            rows[1]["online"] = False
+            self.assertIn("整批未发送", mod.route_room(request, policy, stale, "c3", []).result[0].content)
+            self.assertEqual(len(calls), 4)
+
     def test_power_preview_can_be_followed_by_a_separate_scored_employee_turn(self):
         from unittest.mock import Mock
         from langchain_core.messages import AIMessage, HumanMessage

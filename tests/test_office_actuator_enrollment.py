@@ -173,11 +173,11 @@ def test_issue_field_survey_matches_all_live_contacts_and_preserves_review(site)
     survey = {"schema_version": 1, "gateway_identity": "synthetic", "contacts": contacts}
     source = profile.parent / "field-survey.json"
 
-    def issue(document, sha=None):
+    def issue(document, sha=None, previous=None):
         raw = json.dumps(document).encode()
         source.write_bytes(raw)
         return tool.commission(
-            office_site.DATA, root, profile, "channels", True,
+            office_site.DATA, root, profile, "channels", True, previous_digest=previous,
             contact_survey=(source, sha or hashlib.sha256(raw).hexdigest()),
         )
 
@@ -203,6 +203,18 @@ def test_issue_field_survey_matches_all_live_contacts_and_preserves_review(site)
     assert issue(survey) == result
     assert review_file.read_bytes() == original
     assert office_site.validated_configs(profile)["turn"]["channel_policy_sha256"] == result["policy_sha256"]
+    path = root / "channels/policy.private.json"
+    expired = json.loads(path.read_bytes())
+    expired["expires_at"] = time.time() - 1
+    raw = json.dumps(expired).encode()
+    path.write_bytes(raw)
+    prior = hashlib.sha256(raw).hexdigest()
+    with pytest.raises(ValueError, match="same employee"):
+        issue({**survey, "contacts": [{**row, "load": "Another load"} for row in contacts]}, previous=prior)
+    assert path.read_bytes() == raw
+    renewed = issue(survey, previous=prior)
+    assert renewed["approved"] == 2 and renewed["device_commands_sent"] == 0
+    assert path.with_name(f"expired-{prior}.private.json").read_bytes() == raw
 
 
 def test_expired_curtain_renewal_preserves_evidence_and_requires_identical_scope(site, monkeypatch):

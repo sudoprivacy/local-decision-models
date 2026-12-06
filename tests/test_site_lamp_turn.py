@@ -60,6 +60,48 @@ def test_named_commands_reuse_the_bound_trial_and_never_select_a_different_lamp(
         assert call(closing) == restored and gateway.mock_commands_sent == 2
 
 
+@pytest.mark.parametrize("changed_after_preparation", [False, True])
+def test_named_lamp_still_resolves_fresh_nodes_after_overlapping_discovery(tmp_path, monkeypatch, changed_after_preparation):
+    import site_lamp_status
+    from lamp_score_receipt import NAMED_LAMP, request_digest, sign
+    from office_lamp_fixture import LampFixture
+
+    key = tmp_path / "score.key"
+    key.write_bytes(b"k" * 48)
+    name, text = "走廊灯7", "打开走廊灯7"
+    cfg = dict(actor="operator", thread="room", environment="fixture", grant="overlap", grant_mode="repeatable",
+               target={"node_id": 101}, web_score_key_file=key, ledger=tmp_path / "turn.db", expires_at=time.time()+120)
+    req = dict(actor="operator", thread="room", message="test-open", text=text)
+    advice = dict(model="home-decision-9b", mode="advice", executed=False, inference_ms=2,
+                  lamp_name=name, power_before=False, model_action="turn_on")
+    req["advice"] = sign(key, advice, request_digest("operator", "room", "test-open", text), NAMED_LAMP)
+    detected, prepared = threading.Event(), threading.Event()
+    readers = []
+    with MockGateway() as gateway:
+        fixture = LampFixture(gateway)
+        gateway.nodes[0]["params"]["p"] = False
+        def discover(_config):
+            detected.set()
+            return gateway.reader()
+        def named(_config, *, reader):
+            readers.append(reader)
+            after = reader is not None
+            if after:
+                assert prepared.is_set()
+            return {"lamps": [dict(name=name, online=True, bound=True, power=after and changed_after_preparation)]}
+        def device(config, *args):
+            if args[0] == "prepare":
+                assert detected.wait(3)
+                prepared.set()
+            return fixture(config, *args)
+        monkeypatch.setattr(site_lamp_status, "registered_gateway_reader", discover)
+        monkeypatch.setattr(site_lamp_status, "named_lamps", named)
+        result = site.named_lamp_turn(cfg, req, device, lambda: True)
+        assert [r is not None for r in readers] == [False, True]
+        assert gateway.mock_commands_sent == (0 if changed_after_preparation else 1)
+        assert result["status"] == ("pending_reconciliation" if changed_after_preparation else "applied")
+
+
 def test_signed_target_controls_only_its_own_cycle(tmp_path):
     from lamp_score_receipt import NAMED_LAMP, lamp_context, sign
     from office_lamp_fixture import LampFixture

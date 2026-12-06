@@ -22,6 +22,7 @@ CURTAIN_OBSERVATION_PREFIX = "residential.curtain.observation.v1\n"
 DEVICE_QUERY_PREFIX = "residential.device.query.v1\n"
 ROOM_OBSERVATION_PREFIX = "residential.room.observation.v1\n"
 ROOM_INVENTORY_PREFIX = "residential.room.observation.v2\n"
+ROOM_GROUP_PREFIX = "residential.room.observation.v3\n"
 CHANNEL_OBSERVATION_PREFIX = "residential.channel.observation.v1\n"
 
 
@@ -40,17 +41,19 @@ def read_observation(messages):
         raise ValueError("one observation and one user turn required")
     if not frames[0].startswith((
         OBSERVATION_PREFIX, CURTAIN_OBSERVATION_PREFIX, DEVICE_QUERY_PREFIX,
-        CHANNEL_OBSERVATION_PREFIX, ROOM_OBSERVATION_PREFIX, ROOM_INVENTORY_PREFIX,
+        CHANNEL_OBSERVATION_PREFIX, ROOM_OBSERVATION_PREFIX, ROOM_INVENTORY_PREFIX, ROOM_GROUP_PREFIX,
     )):
         raise ValueError("unsupported residential observation schema")
-    if frames[0].startswith((ROOM_OBSERVATION_PREFIX, ROOM_INVENTORY_PREFIX)):
+    if frames[0].startswith((ROOM_OBSERVATION_PREFIX, ROOM_INVENTORY_PREFIX, ROOM_GROUP_PREFIX)):
         from home_room_selection import room_state
 
         prefix, payload = frames[0].split("\n", 1)
         obs = json.loads(payload)
         room_state(obs)
-        if prefix + "\n" == ROOM_INVENTORY_PREFIX:
+        if prefix + "\n" in (ROOM_INVENTORY_PREFIX, ROOM_GROUP_PREFIX):
             obs["include_inventory"] = True
+        if prefix + "\n" == ROOM_GROUP_PREFIX:
+            obs["include_groups"] = True
         return obs
     if frames[0].startswith(CHANNEL_OBSERVATION_PREFIX):
         obs = json.loads(frames[0][len(CHANNEL_OBSERVATION_PREFIX) :])
@@ -228,7 +231,8 @@ class Scorer:
                                list(options), require_full_input=True)
 
         room = {"observed_at": snapshot["observed_at"], "devices": snapshot["devices"]}
-        selected = select_room_action(text, room, choose, include_inventory=snapshot.get("include_inventory", False))
+        selected = select_room_action(text, room, choose, include_inventory=snapshot.get("include_inventory", False),
+                                      include_groups=snapshot.get("include_groups", False))
         return {"mode": "advice", "model": MODEL, "observed_at": snapshot["observed_at"],
                 **selected, "executed": False}
 

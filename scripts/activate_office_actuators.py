@@ -73,6 +73,11 @@ def activate(binding_path, candidate):
             binding[section] = True
             policy_key = family + "_policy_sha256"
             binding[policy_key] = turn[policy_key]
+            if family == "channel":
+                from site_channel_turn import channel_policy
+
+                contacts = channel_policy(turn)["contacts"]
+                binding["room_batch_contacts"] = [[r["label"], r["channel"]] for r in contacts]
             score_key = family + "_web_score_key_file"
             if family == "curtain" and "web_score_key_file" not in pending[section]:
                 # A site-scored curtain calls the registered model from the field service.

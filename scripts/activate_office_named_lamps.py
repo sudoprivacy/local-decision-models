@@ -46,7 +46,7 @@ def current_room(binding_path):
     return current, profile, configs, binding_bytes
 
 
-def activate(binding_path):
+def activate(binding_path, *, batch_control=False):
     current, profile, configs, binding_bytes = current_room(binding_path)
     folder = current.parent
     status = configs["status"]
@@ -82,8 +82,11 @@ def activate(binding_path):
         site.start(candidate)
         if binding_path.read_bytes() != binding_bytes:
             raise ValueError("The employee room binding changed during activation")
-        if binding.get("room_named_lamp_control") is not True:
-            site.store(binding_path, {**binding, "room_named_lamp_control": True})
+        updated = {**binding, "room_named_lamp_control": True}
+        if batch_control:
+            updated["room_batch_control"] = True
+        if updated != binding:
+            site.store(binding_path, updated)
     except Exception:
         if candidate != current:
             site.stop(site.PORTS)
@@ -95,9 +98,11 @@ def activate(binding_path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binding", type=Path, required=True, help="The native employee room's existing binding file")
+    parser.add_argument("--batch-control", action="store_true",
+                        help="Enable model-selected groups with per-target enrollment and employee confirmation")
     args = parser.parse_args()
     with site.installation_lock():
-        print(json.dumps(activate(args.binding.absolute())))
+        print(json.dumps(activate(args.binding.absolute(), batch_control=args.batch_control)))
 
 
 if __name__ == "__main__":

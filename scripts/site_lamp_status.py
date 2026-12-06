@@ -66,6 +66,7 @@ def observe_devices(config, *, for_model=False, include_backlight=False):
     if len(by_id) != len(nodes):
         raise ValueError("Duplicate node identifier")
     devices = []
+    lamp_bindings = {}
     for binding in allowed:
         identifier = binding["node_id"]
         entries = [r for r in topology if r.get("nt") == 2 and r.get("id") == identifier]
@@ -92,13 +93,20 @@ def observe_devices(config, *, for_model=False, include_backlight=False):
                     and sum(t.get("n") == name and t.get("nt") == 2 for t in topology) == 1
                     and any(n["id"] == identifier and n.get("n") == name for n in nodes)):
                 device["display_name"] = name
+                if row["product_type"] == 3:
+                    handle = config.get("additional_lamps", {}).get(str(identifier))
+                    lamp_bindings[name] = {
+                        "bound": identifier == config["node_id"] or handle is not None,
+                        **({"target_handle": handle} if handle is not None else {}),
+                    }
         devices.append(device)
-    return {"devices": devices, "observed_at": when}
+    return {"devices": devices, "observed_at": when, **({"lamp_bindings": lamp_bindings} if for_model else {})}
 
 
-def named_lamps(config):
+def named_lamps(config, *, reader=None):
     """Resolve user-visible names against both live collections and enrolled room/node bindings."""
-    reader = registered_gateway_reader(config)
+    if reader is None:
+        reader = registered_gateway_reader(config)
     topology = [r for r in reader.query("gateway_get.topology") if r.get("nt") == 2]
     nodes = reader.query("gateway_get.node")
     lamps = []

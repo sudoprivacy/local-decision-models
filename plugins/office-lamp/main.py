@@ -158,7 +158,21 @@ def read_status(
                 labels.add(row["label"])
             if not -5 <= (datetime.now(timezone.utc) - sampled).total_seconds() <= 30:
                 return "整房间读数已过期，请重新查询。"
-            return {"devices": rows, "observed_at": receipt["observed_at"]}
+            result = {"devices": rows, "observed_at": receipt["observed_at"]}
+            if "lamp_bindings" in receipt:
+                bindings = receipt["lamp_bindings"]
+                if not isinstance(bindings, dict) or len(bindings) > len(rows):
+                    raise ValueError("invalid lamp bindings")
+                for name, binding in bindings.items():
+                    if (sum(r["product_type"] == 3 and r.get("display_name") == name for r in rows) != 1
+                            or not isinstance(binding, dict) or type(binding.get("bound")) is not bool
+                            or binding.keys() - {"bound", "target_handle"}
+                            or ("target_handle" in binding and (binding["bound"] is not True
+                                or not isinstance(binding["target_handle"], str)
+                                or not re.fullmatch("[0-9a-f]{64}", binding["target_handle"])))):
+                        raise ValueError("inconsistent room lamp binding")
+                result["lamp_bindings"] = bindings
+            return result
         if named_lamp is not None:
             rows = receipt["lamps"]
             if not isinstance(rows, list) or len(rows) > 64:
@@ -654,7 +668,114 @@ def lamp_preview_command(policy, row, devices, action, history):
     return command
 
 
+def named_restore_ref(history, db, batch, policy, name, handle):
+    # Find the newest single or group opening in conversation order. Group
+    # receipts live in the employee's ledger even when chat is reloaded.
+    for turn in reversed(history):
+        if isinstance(turn, HumanMessage) and isinstance(turn.content, str):
+            confirmed = re.fullmatch(r"确认批量 ([a-f0-9]{16})", turn.content.strip())
+            if confirmed:
+                item = batch.latest_item(db, policy, name, handle, confirmed[1])
+                if item:
+                    return item.get("restore_ref") if item["status"] == "applied" else None
+        ref = last_restore_ref([turn], handle)
+        if ref:
+            return ref
+    item = batch.latest_item(db, policy, name, handle)
+    return item.get("restore_ref") if item and item["status"] == "applied" else None
+
+
+def execute_room_batch(request, policy, code, history):
+    from contextlib import closing
+    from . import room_batch as batch
+    from .lamp_score_receipt import named_command
+
+    with closing(batch.database()) as db:
+        plan = batch.claim(db, policy, code)
+        if plan is None:
+            return chat_reply("这份批量指令已处理、已过期或属于另一会话。请核对原回执。")
+        snapshot = read_status(policy, room=True)
+        if not isinstance(snapshot, dict):
+            batch.finish(db, code, "held")
+            return chat_reply("确认时未取得新的房间读数，整批未发送。")
+        targets = plan["members"]
+        labels = list(dict.fromkeys(m["label"] for m in targets))
+        try:
+            refreshed = batch.members({**plan, "members": labels}, snapshot, policy)
+            if refreshed != targets:
+                raise ValueError("Group membership changed")
+            lights = plan["action"] in ("turn_on", "turn_off")
+            goal = plan["action"] in ("turn_on", "close_contact")
+            current = {r["label"]: r for r in snapshot["devices"]}
+            steps = []
+            for item in targets:
+                row = current[item["label"]]
+                if lights:
+                    name = item["name"]
+                    cmd = ("打开办公室" if goal else "关闭办公室") + name
+                    binding = snapshot.get("lamp_bindings", {}).get(name)
+                    if binding is not None:
+                        observed = {**binding, "name": name, "power": row["state"]["power"], "online": True}
+                    else:
+                        observed = read_status(policy, named_lamp=name)
+                    if (not isinstance(observed, dict) or observed.get("bound") is not True or
+                            observed.get("power") is not row["state"]["power"] or named_command(cmd) != (name, goal)
+                            or cmd in DEMO_OPEN_REQUESTS):
+                        raise ValueError("Unenrolled or ambiguous lamp")
+                    handle = observed.get("target_handle")
+                    restore = named_restore_ref(history, db, batch, policy, name, handle) if not goal else None
+                    if not goal and observed["power"] and not restore:
+                        raise ValueError("No opening receipt for one of the lamps")
+                    steps.append((name, cmd, restore))
+                else:
+                    name = item["label"] + "第" + item["channel"] + "路"
+                    cmd = ("闭合办公室" if goal else "断开办公室") + name + "触点"
+                    if not CHANNEL_COMMAND.fullmatch(cmd):
+                        raise ValueError("Invalid channel")
+                    steps.append((name, cmd, None))
+        except (KeyError, TypeError, ValueError):
+            batch.finish(db, code, "held")
+            return chat_reply("有成员的绑定、当前读数或恢复回执不匹配，整批未发送。")
+        summaries = []
+        successful = True
+        for index, (name, cmd, restore) in enumerate(steps):
+            child = batch.child_id(code, index)
+            batch.start_item(db, code, index, child)
+            if lights:
+                # The employee explicitly confirmed the enumerated child commands. The
+                # normal named lamp path obtains a current observation and a fresh score.
+                response = request_lamp(request, policy, child, history, cmd, restore_reference=restore)
+                output = response.result[0].content
+            else:
+                output = channel_advice(request, policy, cmd, CHANNEL_COMMAND.fullmatch(cmd), child)
+            try:
+                receipt = json.loads(output.rsplit("\n\n", 1)[-1])
+                if not isinstance(receipt, dict) or receipt.get("message") != child:
+                    raise ValueError("Different child receipt")
+            except (AttributeError, KeyError, IndexError, TypeError, ValueError):
+                receipt = {"message": child, "status": "unverified"}
+            batch.record(db, code, index, receipt)
+            expected = ("applied" if goal else "restored") if lights else "contact_observed"
+            if receipt.get("status") == expected and receipt.get("gateway_ack") is True and receipt.get("executed") is True:
+                summaries.append(name + " · 网关已确认并读回")
+            elif receipt.get("status") in ("already_at_state", "already_on") and receipt.get("executed") is False:
+                summaries.append(name + " · 已是目标状态")
+            else:
+                summaries.append(name + " · 未确认改变或执行受限，停止后续项目")
+                successful = False
+                break
+        batch.finish(db, code, "complete" if successful else "requires_review")
+        return chat_reply("批量操作回执\n" + "\n".join(summaries) +
+                          (f"\n其余 {len(steps)-len(summaries)} 项未发送。" if len(summaries) < len(steps) else ""))
+
+
 def route_room(request, policy, text, message, history):
+    groups_enabled = policy.get("room_batch_control") is True
+    approval = re.fullmatch(r"确认批量 ([a-f0-9]{16})", text.strip()) if groups_enabled else None
+    if approval:
+        if not registered_model(request, policy):
+            return chat_reply("此会话尚未连接登记的住宅模型。")
+        return execute_room_batch(request, policy, approval[1], history)
     control = policy.get("room_lamp_control") is True and bool(policy.get("web_score_key_file"))
     if control and text.strip() == DEMO_RESTORE:
         if not last_restore_ref(history):
@@ -669,7 +790,9 @@ def route_room(request, policy, text, message, history):
         snapshot = read_status(policy, room=True)
     if not isinstance(snapshot, dict):
         return chat_reply(snapshot)
-    frame = "residential.room.observation.v2\n" + json.dumps(snapshot, ensure_ascii=False)
+    model_room = {"devices": snapshot["devices"], "observed_at": snapshot["observed_at"]}
+    version = "v3" if groups_enabled else "v2"
+    frame = f"residential.room.observation.{version}\n" + json.dumps(model_room, ensure_ascii=False)
     try:
         answer = score_advice(request, frame, text)
         result = json.loads(answer.text)
@@ -678,6 +801,16 @@ def route_room(request, policy, text, message, history):
                 or type(result.get("inference_ms")) is not int or result["inference_ms"] < 0):
             raise ValueError("unmatched room decision")
         target, action = result["target"], result["action"]
+        if target == "group" and groups_enabled:
+            from contextlib import closing
+            from . import room_batch as batch
+
+            try:
+                targets = batch.members(result, snapshot, policy)
+            except (KeyError, TypeError, ValueError):
+                return chat_reply("这组设备的授权、成员或在线状态尚未全部核实，未发送批量指令。")
+            with closing(batch.database()) as db:
+                return chat_reply(batch.propose(db, policy, message, text, result, targets))
         if (target, action) == ("room", "list_devices"):
             rows = snapshot["devices"]
             names = []
@@ -742,6 +875,12 @@ def route_room(request, policy, text, message, history):
             if (command and text.strip() not in DEMO_OPEN_REQUESTS and command[0] == row.get("display_name")
                     and action == ("turn_on" if command[1] else "turn_off")
                     and row["state"].get("power") is (not command[1])):
+                name = command[0]
+                binding = snapshot.get("lamp_bindings", {}).get(name)
+                if binding is not None and -5 <= (datetime.now(timezone.utc) -
+                        datetime.fromisoformat(snapshot["observed_at"])).total_seconds() <= 30:
+                    named = {**binding, "name": name, "power": row["state"]["power"], "online": True}
+                    return request_lamp(request, policy, message, history, text, room_named=named)
                 return request_lamp(request, policy, message, history, text)
         if product == 6 and policy.get("curtain_control") is True and action == "position":
             move = CURTAIN_POSITION.fullmatch(text.strip())
@@ -820,7 +959,7 @@ def route(request):
     return request_lamp(request, policy, last.id, messages[:-1], text)
 
 
-def request_lamp(request, policy, message, history, text, *, recheck_open=False):
+def request_lamp(request, policy, message, history, text, *, recheck_open=False, room_named=None, restore_reference=None):
     named = None
     named_goal = None
     if not isinstance(text, str) or (text.strip() not in DEMO_OPEN_REQUESTS and text.strip() != DEMO_RESTORE):
@@ -832,7 +971,7 @@ def request_lamp(request, policy, message, history, text, *, recheck_open=False)
                         "可输入「查看办公室演示灯状态」「打开办公室演示灯」或「恢复办公室演示灯」。"
             )])
         name, named_goal = command
-        named = read_status(policy, named_lamp=name)
+        named = room_named if room_named is not None else read_status(policy, named_lamp=name)
         if not isinstance(named, dict):
             return ModelResponse(result=[AIMessage(content=named)])
     # Windows Docker Desktop reaches the host loopback through its internal DNS name.
@@ -847,7 +986,15 @@ def request_lamp(request, policy, message, history, text, *, recheck_open=False)
         "text": text.strip(),
     }
     if body["text"] == "恢复办公室演示灯" or named_goal is False:
-        ref = last_restore_ref(history, named.get("target_handle") if named else None)
+        ref = restore_reference
+        if not ref and policy.get("room_batch_control") is True and named is not None:
+            from contextlib import closing
+            from . import room_batch as batch
+
+            with closing(batch.database()) as db:
+                ref = named_restore_ref(history, db, batch, policy, name, named.get("target_handle"))
+        elif not ref:
+            ref = last_restore_ref(history, named.get("target_handle") if named else None)
         if ref:
             body["restore_for"] = ref
     metadata = {}

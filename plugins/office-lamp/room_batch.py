@@ -1,0 +1,133 @@
+"""Employee review and durable receipts for a model-selected group in one room."""
+
+import hashlib
+import json
+import os
+import re
+import secrets
+import sqlite3
+import time
+from pathlib import Path
+
+
+def members(decision, snapshot, policy):
+    """Resolve every selected label or reject the whole group before suggesting it."""
+    action = decision["action"]
+    lights = action in ("turn_on", "turn_off")
+    if not lights and action not in ("close_contact", "open_contact"):
+        raise ValueError("Unknown group operation")
+    if policy.get("room_named_lamp_control" if lights else "channel_control") is not True:
+        raise ValueError("Group control for this family is not enrolled")
+    group = decision["group"]
+    if not isinstance(group, str) or not 1 <= len(group) <= 55 or not group.isprintable():
+        raise ValueError("Invalid group")
+    labels = decision["members"]
+    if not isinstance(labels, list) or not 2 <= len(labels) <= 13 or len(set(labels)) != len(labels):
+        raise ValueError("No complete group")
+    rows = {r["label"]: r for r in snapshot["devices"]}
+    kinds = {"全部灯具": 3, "全部开关面板": 13, "全部双路继电器": 7}
+    if group in kinds:
+        expected = {r["label"] for r in rows.values() if r["product_type"] == kinds[group]}
+    elif group.startswith("全部") and lights:
+        family = group[2:]
+        expected = {r["label"] for r in rows.values() if r["product_type"] == 3 and family and
+                    re.fullmatch(re.escape(family) + r"[\s_-]*[0-9]+", r.get("display_name", ""))}
+    else:
+        raise ValueError("Unknown device group")
+    if set(labels) != expected:
+        raise ValueError("Group membership changed")
+    result = []
+    for label in labels:
+        row = rows[label]
+        if row["online"] is not True:
+            raise ValueError("Member is offline")
+        if lights:
+            name = row.get("display_name")
+            if (row["product_type"] != 3 or not isinstance(name, str) or not name.isprintable()
+                    or sum(r.get("display_name") == name for r in rows.values()) != 1
+                    or type(row["state"].get("power")) is not bool):
+                raise ValueError("Lamp is not uniquely identifiable")
+            result.append({"label": label, "name": name})
+        else:
+            values = row["state"].get("channel_power")
+            if row["product_type"] not in (7, 13) or not isinstance(values, dict) or not values:
+                raise ValueError("Missing channels")
+            for channel in sorted(values):
+                if channel not in ("1", "2", "3", "4", "5", "6") or type(values[channel]) is not bool:
+                    raise ValueError("Unknown channel state")
+                if [label, int(channel)] not in policy.get("room_batch_contacts", []):
+                    raise ValueError("Contact is outside the enrolled group scope")
+                result.append({"label": label, "channel": channel})
+    return result
+
+
+def database():
+    base = Path(os.environ.get("LOCALAPPDATA") or Path.home() / ".local" / "state") / "LocalDecisionModels"
+    base.mkdir(parents=True, exist_ok=True)
+    db = sqlite3.connect(base / "office-room-batches.sqlite3", timeout=5)
+    db.row_factory = sqlite3.Row
+    db.execute("CREATE TABLE IF NOT EXISTS batches (code TEXT PRIMARY KEY, actor TEXT, thread TEXT, "
+               "source TEXT, created REAL, plan TEXT, state TEXT, UNIQUE(actor,thread,source))")
+    db.execute("CREATE TABLE IF NOT EXISTS batch_items (code TEXT, seq INTEGER, data TEXT, PRIMARY KEY(code,seq))")
+    return db
+
+
+def propose(db, policy, message, text, decision, targets):
+    plan = {"text": text, "action": decision["action"], "group": decision["group"], "members": targets}
+    with db:
+        db.execute("INSERT INTO batches VALUES (?,?,?,?,?,?,?) ON CONFLICT(actor,thread,source) DO NOTHING",
+                   (secrets.token_hex(8), policy["actor"], policy["thread"], message, time.time(),
+                    json.dumps(plan, ensure_ascii=False), "pending"))
+        row = db.execute("SELECT * FROM batches WHERE actor=? AND thread=? AND source=?",
+                         (policy["actor"], policy["thread"], message)).fetchone()
+    if row["state"] != "pending" or json.loads(row["plan"]) != plan or time.time() - row["created"] > 300:
+        return "这份批量预览已结束，请重新说明要操作的设备。"
+    names = [m["name"] if "name" in m else f'{m["label"]}第{m["channel"]}路' for m in targets]
+    verb = {"turn_on": "开灯", "turn_off": "关灯", "close_contact": "闭合触点", "open_contact": "断开触点"}[plan["action"]]
+    return (f'批量预览 · {verb} · {len(targets)} 项\n' + "、".join(names)
+            + f'。\n如需现在执行，请发送「确认批量 {row["code"]}」。本次尚未操作设备。')
+
+
+def claim(db, policy, code):
+    with db:
+        updated = db.execute("UPDATE batches SET state='running' WHERE code=? AND actor=? AND thread=? "
+                             "AND state='pending' AND created BETWEEN ? AND ?",
+                             (code, policy["actor"], policy["thread"], time.time() - 300, time.time())).rowcount
+        if updated != 1:
+            return None
+        return json.loads(db.execute("SELECT plan FROM batches WHERE code=?", (code,)).fetchone()[0])
+
+
+def child_id(code, ordinal):
+    return "group-" + hashlib.sha256(f"{code}/{ordinal}".encode()).hexdigest()
+
+
+def start_item(db, code, index, message):
+    with db:
+        db.execute("INSERT INTO batch_items VALUES (?,?,?)",
+                   (code, index, json.dumps({"status": "started", "message": message})))
+
+
+def record(db, code, index, receipt):
+    with db:
+        db.execute("UPDATE batch_items SET data=? WHERE code=? AND seq=?",
+                   (json.dumps(receipt, ensure_ascii=False), code, index))
+
+
+def finish(db, code, state):
+    with db:
+        db.execute("UPDATE batches SET state=? WHERE code=? AND state='running'", (state, code))
+
+
+def latest_item(db, policy, name, handle, code=None):
+    condition = " AND b.code=?" if code else ""
+    rows = db.execute("SELECT i.data FROM batch_items i JOIN batches b ON b.code=i.code "
+                      "WHERE b.actor=? AND b.thread=?" + condition + " ORDER BY i.rowid DESC",
+                      (policy["actor"], policy["thread"], *((code,) if code else ())))
+    for (data,) in rows:
+        receipt = json.loads(data)
+        if receipt.get("lamp_name") == name and receipt.get("target_handle") == handle:
+            if receipt.get("status") in ("applied", "restored") and receipt.get("gateway_ack") is True:
+                return receipt
+    return None
+

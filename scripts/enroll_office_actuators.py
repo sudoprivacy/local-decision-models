@@ -160,13 +160,13 @@ def reviewed_policy(kind, policy, config, catalog, position, review):
 def archive_expired_policy(path, previous_digest, approved):
     """Archive an expired grant before issuing an otherwise identical, freshly reviewed one."""
     if not re.fullmatch(r"[0-9a-f]{64}", previous_digest):
-        raise ValueError("Expected the SHA-256 of the previous curtain policy")
+        raise ValueError("Expected the SHA-256 of the previous actuator policy")
     archive = path.with_name(f"expired-{previous_digest}.private.json")
     previous = archive if os.path.lexists(archive) else path
     require_private_paths([previous])
     raw = previous.read_bytes()
     if digest(raw) != previous_digest:
-        raise ValueError("The previous curtain policy differs from the selected revision")
+        raise ValueError("The previous actuator policy differs from the selected revision")
     old = json.loads(raw)
     expiry = old.get("expires_at")
     if type(expiry) not in (float, int) or not math.isfinite(expiry) or expiry > time.time():
@@ -182,7 +182,7 @@ def archive_expired_policy(path, previous_digest, approved):
             pass
         require_private_paths([archive])
         if digest(archive.read_bytes()) != previous_digest:
-            raise ValueError("Could not confirm the archived curtain policy")
+            raise ValueError("Could not confirm the archived actuator policy")
 
 
 def load_contact_survey(path, expected_digest, gateway_identity, catalog):
@@ -220,8 +220,8 @@ def load_contact_survey(path, expected_digest, gateway_identity, catalog):
 
 
 def commission(data, root, profile, kind, issue=False, previous_digest=None, contact_survey=None):
-    if previous_digest is not None and (kind not in ("curtain", "properties") or not issue):
-        raise ValueError("An expired-policy revision is only accepted for curtain or property renewal")
+    if previous_digest is not None and (kind not in ("curtain", "channels", "properties") or not issue):
+        raise ValueError("An expired-policy revision requires reviewed actuator renewal")
     status, config, policy, revision = enrolled_site(data, profile, kind)
     catalog, position = live_catalog(status, kind, registered_gateway_reader(status))
     if contact_survey is not None and (kind != "channels" or not issue):
@@ -307,9 +307,9 @@ def main():
         parser.error("renew-expired requires --previous-policy-sha256")
     survey = None
     if args.contact_survey is not None or args.survey_sha256 is not None:
-        if (args.phase != "issue" or args.kind != "channels" or args.contact_survey is None
+        if (args.phase not in ("issue", "renew-expired") or args.kind != "channels" or args.contact_survey is None
                 or not re.fullmatch(r"[0-9a-f]{64}", args.survey_sha256 or "")):
-            parser.error("Use --contact-survey and --survey-sha256 together with issue channels")
+            parser.error("Use the contact survey and its digest together when issuing or renewing channels")
         survey = args.contact_survey, args.survey_sha256
     if os.name != "nt" or not ctypes.windll.shell32.IsUserAnAdmin():
         raise PermissionError("An elevated office deployment administrator is required")

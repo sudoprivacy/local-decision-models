@@ -11,6 +11,7 @@ import subprocess
 import sys
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -451,7 +452,7 @@ def scored_lamp_turn(config, request, call_device, still_enrolled):
 
 def named_lamp_turn(config, request, call_device, still_enrolled, read=None):
     from lamp_score_receipt import lamp_context, named_command, verify_named
-    from site_lamp_status import named_lamps
+    from site_lamp_status import named_lamps, registered_gateway_reader
 
     if (
         not isinstance(request, dict) or not config.get("web_score_key_file")
@@ -485,8 +486,9 @@ def named_lamp_turn(config, request, call_device, still_enrolled, read=None):
     target = config["target"]
     read_config = {**target, "interface": config.get("interface"), "read_nodes": [target]}
 
-    def observed():
-        observations = (read or named_lamps)(read_config)["lamps"]
+    def observed(reader=None):
+        sample = read(read_config) if read is not None else named_lamps(read_config, reader=reader)
+        observations = sample["lamps"]
         if len(observations) != 1 or observations[0]["name"] != name or observations[0]["bound"] is not True:
             raise PermissionError("Name does not identify the field executor's bound node")
         return observations[0]["power"] if observations[0]["online"] is True else None
@@ -517,14 +519,32 @@ def named_lamp_turn(config, request, call_device, still_enrolled, read=None):
             raise ValueError("Lamp changed after model inference")
         return advice
 
-    def checked_device(local, *args):
-        if args[0] in ("apply", "restore") and (
-            not valid() or observed() is not power or goal is power
-        ):
-            raise ValueError("Lamp changed before dispatch")
-        return call_device(local, *args)
+    # Overlap the next LAN discovery with the read-only preparation. Never
+    # share the result between turns. Node, name, room and current power are
+    # still fetched at dispatch, and the field CLI performs its own checks.
+    with ExitStack() as resources:
+        discovery = None
 
-    result = run_turn(config, canonical, checked_device, checked_score, valid)
+        def discover():
+            reader = registered_gateway_reader(read_config)
+            return reader, time.monotonic()
+
+        def checked_device(local, *args):
+            nonlocal discovery
+            if args[0] == "prepare" and goal and not power and read is None:
+                pool = resources.enter_context(ThreadPoolExecutor(max_workers=1))
+                discovery = pool.submit(discover)
+            if args[0] in ("apply", "restore"):
+                reader = None
+                if discovery is not None:
+                    resolved, completed = discovery.result()
+                    if time.monotonic() - completed <= 2:
+                        reader = resolved
+                if not valid() or observed(reader) is not power or goal is power:
+                    raise ValueError("Lamp changed before dispatch")
+            return call_device(local, *args)
+
+        result = run_turn(config, canonical, checked_device, checked_score, valid)
     return {**result, **receipt}
 
 
