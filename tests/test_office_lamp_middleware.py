@@ -119,9 +119,65 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
             self.assertEqual(self.route(request).result[0].content, "现场拒绝查询")
         self.assertEqual(model.invoke.call_count, 1)
         system, user = model.invoke.call_args.args[0]
-        self.assertEqual(system.content.split("\n", 1)[0], "residential.room.observation.v2")
+        self.assertEqual(system.content.split("\n", 1)[0], "residential.room.observation.v3")
         self.assertEqual(user.content, text)
         write.assert_not_called()
+
+    def test_group_scoring_is_available_without_write_enrollment(self):
+        from unittest.mock import Mock
+        from langchain_core.messages import AIMessage
+
+        ns = self.route.__globals__
+        sample = {"devices": [{"label": "色温灯4", "display_name": "射灯", "product_type": 3,
+                               "online": True, "state": {"power": False}}],
+                  "observed_at": "2026-01-01T00:00:00Z"}
+        text = "打开所有射灯"
+        answer = {"mode": "advice", "model": "home-decision-9b", "executed": False,
+                  "target": "group", "action": "turn_on", "group": "全部射灯", "members": ["色温灯4"],
+                  "observed_at": sample["observed_at"], "inference_ms": 5}
+        score = Mock(return_value=AIMessage(content=json.dumps(answer)))
+        dispatch = Mock(side_effect=AssertionError("unenrolled batch"))
+        with patch.dict(ns, {"registered_model": lambda *_: True, "read_status": Mock(return_value=sample),
+                             "score_advice": score, "execute_room_batch": dispatch, "request_lamp": dispatch}):
+            reply = ns["route_room"](object(), {}, text, "group-request", []).result[0].content
+            self.assertEqual(score.call_args.args[2], text)
+            self.assertTrue(score.call_args.args[1].startswith("residential.room.observation.v3\n"))
+            self.assertIn("未启用批量控制", reply)
+            self.assertNotIn("确认执行", reply)
+            for confirm in ("确认执行", "确认批量 0123456789abcdef"):
+                self.assertIn("未启用批量控制", ns["route_room"](object(), {}, confirm, "reply", []).result[0].content)
+        score.assert_called_once()
+        dispatch.assert_not_called()
+
+    def test_room_schema_fallback_requires_explicit_legacy_response(self):
+        from unittest.mock import Mock
+        import httpx
+        from langchain_core.messages import AIMessage
+        from openai import BadRequestError
+
+        ns = self.route.__globals__
+        snap = {"devices": [], "observed_at": "2026-01-01T00:00:00Z"}
+        legacy = "unsupported residential observation schema"
+        final = AIMessage(content=json.dumps({"mode": "advice", "model": "home-decision-9b",
+            "observed_at": snap["observed_at"], "executed": False, "inference_ms": 5,
+            "target": "room", "action": "list_devices"}))
+        for detail, enrolled, expected_calls in [(legacy, False, 2), (legacy, True, 1),
+                                                  ("invalid room receipt", False, 1)]:
+            with self.subTest(detail=detail, enrolled=enrolled):
+                response = httpx.Response(400, request=httpx.Request("POST", "http://localhost/v1/chat/completions"))
+                error = BadRequestError(detail, response=response, body={"message": detail})
+                score = Mock(side_effect=[error, final])
+                with patch.dict(ns, {"registered_model": lambda *_: True, "read_status": Mock(return_value=snap),
+                                     "score_advice": score}):
+                    reply = ns["route_room"](object(), {"room_batch_control": enrolled}, "查设备", "m", []).result[0]
+                self.assertEqual(score.call_count, expected_calls)
+                if expected_calls == 2:
+                    first, second = [c.args[1].split("\n", 1) for c in score.call_args_list]
+                    self.assertEqual(first, ["residential.room.observation.v3", second[1]])
+                    self.assertEqual(second[0], "residential.room.observation.v2")
+                    self.assertIn("本次查到", reply.content)
+                else:
+                    self.assertIn("未取得", reply.content)
 
     def test_room_open_requires_the_bound_lamp_to_be_online_and_off(self):
         from unittest.mock import Mock

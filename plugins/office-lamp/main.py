@@ -17,7 +17,7 @@ from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langgraph.constants import TAG_NOSTREAM
 from moss_harness.middleware.runtime import runtime_config
 from moss_harness.plugins import AgentMiddleware
-from openai import APIError
+from openai import APIError, BadRequestError
 
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "host.docker.internal"}
 DEMO_OPEN_REQUESTS = {"打开办公室演示灯", "打开办公室的演示灯"}
@@ -849,7 +849,9 @@ def execute_room_batch(request, policy, code, history):
 
 def route_room(request, policy, text, message, history):
     groups_enabled = policy.get("room_batch_control") is True
-    approval = re.fullmatch(r"确认批量 ([a-f0-9]{16})", text.strip()) if groups_enabled else None
+    approval = re.fullmatch(r"确认批量 ([a-f0-9]{16})", text.strip())
+    if not groups_enabled and (approval or text.strip() == "确认执行"):
+        return chat_reply("当前员工会话未启用批量控制，没有提交设备指令。")
     if groups_enabled and text.strip() == "确认执行":
         if not registered_model(request, policy):
             return chat_reply("此会话尚未连接登记的住宅模型。")
@@ -880,17 +882,25 @@ def route_room(request, policy, text, message, history):
     if not isinstance(snapshot, dict):
         return chat_reply(snapshot)
     model_room = {"devices": snapshot["devices"], "observed_at": snapshot["observed_at"]}
-    version = "v3" if groups_enabled else "v2"
-    frame = f"residential.room.observation.{version}\n" + json.dumps(model_room, ensure_ascii=False)
+    payload = json.dumps(model_room, ensure_ascii=False)
     try:
-        answer = score_advice(request, frame, text)
+        try:
+            answer = score_advice(request, "residential.room.observation.v3\n" + payload, text)
+        except BadRequestError as exc:
+            # Older registered scorers explicitly reject v3 before any inference.
+            detail = exc.body if isinstance(exc.body, dict) else {}
+            if groups_enabled or detail.get("message") != "unsupported residential observation schema":
+                raise
+            answer = score_advice(request, "residential.room.observation.v2\n" + payload, text)
         result = json.loads(answer.text)
         if (not isinstance(result, dict) or result.get("mode") != "advice" or result.get("executed") is not False
                 or result.get("model") != "home-decision-9b" or result.get("observed_at") != snapshot["observed_at"]
                 or type(result.get("inference_ms")) is not int or result["inference_ms"] < 0):
             raise ValueError("unmatched room decision")
         target, action = result["target"], result["action"]
-        if target == "group" and groups_enabled:
+        if target == "group":
+            if not groups_enabled:
+                return chat_reply("住宅模型将本次请求识别为整组操作。当前员工会话未启用批量控制，没有提交设备指令。")
             from contextlib import closing
             from . import room_batch as batch
 
