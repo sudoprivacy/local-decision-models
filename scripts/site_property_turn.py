@@ -4,10 +4,12 @@ import hashlib
 import json
 import math
 import os
+import sqlite3
 import time
+from contextlib import closing
 from pathlib import Path
 
-from lamp_score_receipt import policy_context, valid_property_value, verify_property
+from lamp_score_receipt import open_kelvin_command, policy_context, valid_property_value, verify_property
 from site_channel_turn import TYPES, contact_values, observed_node_turn, write_contact
 from site_lamp_status import registered_reader
 
@@ -82,7 +84,26 @@ def node_properties(reader, row):
     return {k: params[k] for k in ("p", "l", "ct")}
 
 
-def property_turn(config, request, still_enrolled, *, connect=registered_reader, send=write_contact):
+def kelvin_plan(config, request, context, initial=None):
+    # A replay must never re-open a lamp after an employee has restored it.
+    key = json.dumps([request[k] for k in ("actor", "thread", "message")])
+    with closing(sqlite3.connect(config["ledger"], timeout=15)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("""CREATE TABLE IF NOT EXISTS kelvin_plans (
+            message TEXT PRIMARY KEY, context TEXT NOT NULL, initial TEXT NOT NULL)""")
+        prior = db.execute("SELECT context,initial FROM kelvin_plans WHERE message=?", (key,)).fetchone()
+        if prior:
+            if json.loads(prior[0]) != context:
+                raise PermissionError("Employee turn already bound to another request")
+            return json.loads(prior[1]), False
+        if initial is None:
+            raise PermissionError("Compound setting requires its initial field observation")
+        db.execute("INSERT INTO kelvin_plans VALUES (?,?,?)", (key, json.dumps(context), json.dumps(initial)))
+        return initial, True
+
+
+def property_turn(config, request, still_enrolled, *, connect=registered_reader, send=write_contact,
+                  prepare_kelvin=False):
     if (not isinstance(request, dict) or set(request) != {"actor", "thread", "message", "text", "advice"}
             or any(request[k] != config[k] for k in ("actor", "thread"))
             or not isinstance(request["message"], str) or not 1 <= len(request["message"]) <= 200
@@ -109,11 +130,25 @@ def property_turn(config, request, still_enrolled, *, connect=registered_reader,
     result = dict(environment=config["environment"], message=request["message"], label=row["label"],
                   property=prop, requested_value=goal, executed=False, model_action=advice["model_action"],
                   model_ms=advice["inference_ms"])
+    compound = open_kelvin_command(request["text"])
+    initial = None
+    if prepare_kelvin:
+        if not compound:
+            raise PermissionError("Expected an explicit named open and color temperature")
+        state = node_properties(connect(binding), binding)
+        if state["ct"] != advice["before"] or not still_enrolled():
+            return {**result, "status": "state_changed"}
+        initial, created = kelvin_plan(config, request, context, state)
+        return {**result, "status": "prepared" if created else "already_prepared", "initial": initial}
+    if compound:
+        initial, _ = kelvin_plan(config, request, context)
 
     def current_state(endpoint, device):
         state = node_properties(endpoint, device)
         if device["product_type"] == 3 and state["p"] is not True:
             raise ValueError("Adjust an illuminated lamp; a property request must not switch its power")
+        if initial is not None and state["l"] != initial["l"]:
+            raise ValueError("Lamp brightness changed during the compound request")
         return state
 
     def grant():
@@ -121,6 +156,8 @@ def property_turn(config, request, still_enrolled, *, connect=registered_reader,
 
     def check_before(current):
         if current != advice["before"]:
+            return "state_changed"
+        if initial is not None and current != initial["ct"]:
             return "state_changed"
 
     return observed_node_turn(config, binding, request, context, WIRES[prop], goal, result, connect,

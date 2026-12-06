@@ -534,7 +534,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         self.connection.settimeout(5)
-        if self.path not in ("/lamp-turn", "/scored-lamp-turn", "/named-lamp-turn", "/curtain-turn", "/channel-turn", "/property-turn") or not hmac.compare_digest(
+        if self.path not in ("/lamp-turn", "/scored-lamp-turn", "/named-lamp-turn", "/curtain-turn",
+                             "/channel-turn", "/property-turn", "/property-prepare-kelvin") or not hmac.compare_digest(
             self.headers.get("Authorization", "").encode(), self.server.auth
         ):
             return self.send_error(403)
@@ -558,12 +559,13 @@ class Handler(BaseHTTPRequestHandler):
                     return False
 
             request = json.loads(self.rfile.read(size))
-            if self.path == "/property-turn":
+            if self.path in ("/property-turn", "/property-prepare-kelvin"):
                 if not config.get("property_policy_sha256"):
                     return self.send_error(403)
                 from site_property_turn import property_turn
 
-                result = property_turn(config, request, still_enrolled)
+                result = property_turn(config, request, still_enrolled,
+                                       prepare_kelvin=self.path == "/property-prepare-kelvin")
             elif self.path == "/channel-turn":
                 if not config.get("channel_policy_sha256"):
                     return self.send_error(403)

@@ -268,7 +268,7 @@ def last_restore_ref(messages, target_handle=None):
             )
             if sep and match:
                 try:
-                    saved = json.loads(payload)
+                    saved = json.loads(payload.partition("\n\n色温步骤\n")[0])
                 except ValueError:
                     continue
                 if (
@@ -554,7 +554,7 @@ def move_curtain(request, policy, message, text, position):
     return request_curtain_position(policy, message, text, position, advice)
 
 
-def request_property(policy, message, text, rows, row, decision):
+def request_property(policy, message, text, rows, row, decision, *, prepare_kelvin=False, prepared_advice=None):
     from .lamp_score_receipt import PROPERTY, policy_context, property_command, sign, verify_property
 
     command = property_command(text)
@@ -567,7 +567,7 @@ def request_property(policy, message, text, rows, row, decision):
                (r["label"] if prop == "backlight_on" else r.get("display_name")) == name]
     if len(matches) != 1 or matches[0] is not row or row["online"] is not True:
         return "设备名称与模型选中的在线设备不匹配。"
-    if kind == 3 and row["state"].get("power") is not True:
+    if kind == 3 and row["state"].get("power") is not True and not prepare_kelvin and prepared_advice is None:
         return "请先打开这盏灯，再设置亮度或色温。"
     if policy.get("host") not in LOCAL_HOSTS:
         return "现场属性服务地址与登记不符。"
@@ -579,15 +579,19 @@ def request_property(policy, message, text, rows, row, decision):
     try:
         key = policy["property_web_score_key_file"]
         ctx = policy_context(**body, policy_digest=policy["property_policy_sha256"])
-        body["advice"] = verify_property(key, sign(key, advice, ctx, PROPERTY), ctx, text)
+        signed = prepared_advice if prepared_advice is not None else sign(key, advice, ctx, PROPERTY)
+        body["advice"] = verify_property(key, signed, ctx, text)
     except (KeyError, OSError, ValueError, TypeError):
         return "属性读数、DGX 建议与登记的目标值未能同时核实。"
     conn = http.client.HTTPConnection(policy["host"], policy["port"], timeout=45)
     try:
-        conn.request("POST", "/property-turn", json.dumps(body).encode(), {
+        path = "/property-prepare-kelvin" if prepare_kelvin else "/property-turn"
+        conn.request("POST", path, json.dumps(body).encode(), {
             "Authorization": "Bearer " + policy["service_key"], "Content-Type": "application/json"})
         reply = conn.getresponse()
         if reply.status == 403:
+            if prepare_kelvin:
+                return "现场未接受色温准备请求，请核对该灯和目标值的有效登记及现场服务版本。"
             return "该员工会话尚无此设备属性或目标值的有效登记。"
         raw = reply.read(4097)
         if reply.status != 200 or len(raw) > 4096:
@@ -598,6 +602,17 @@ def request_property(policy, message, text, rows, row, decision):
         if (result.get("environment") not in ("office", "fixture") or
                 any(type(result.get(k)) is not type(v) or result[k] != v for k, v in expected.items())):
             raise ValueError("Different property transaction")
+        if prepare_kelvin:
+            if result["status"] == "already_prepared":
+                return "现场已登记过同一条组合请求，请查看原回执和当前灯态。"
+            initial = result.get("initial")
+            if (result["status"] != "prepared" or result.get("executed") is not False
+                    or not isinstance(initial, dict) or type(initial.get("p")) is not bool
+                    or initial["p"] is not row["state"].get("power")
+                    or type(initial.get("ct")) is not int or initial["ct"] != before
+                    or type(initial.get("l")) is not int or initial["l"] != row["state"].get("brightness_percent")):
+                return "准备期间灯态有变化，请重新查询该灯。"
+            return initial, body["advice"]
         if result["status"] == "property_observed":
             if (result.get("executed") is not True or result.get("gateway_ack") is not True
                     or result.get("other_properties_unchanged") is not True
@@ -616,9 +631,54 @@ def request_property(policy, message, text, rows, row, decision):
         site = "办公室" if result["environment"] == "office" else "模拟网关"
         return f"{site}{name} · {summary}\n\n" + json.dumps(result, ensure_ascii=False)
     except (OSError, ValueError, KeyError, TypeError, AttributeError, http.client.HTTPException):
+        if prepare_kelvin:
+            return "尚未取得色温准备回执，开灯和色温设置均停在准备阶段。"
         return "本次网页请求尚无可核对的属性回执，请先查看现场状态与账本。"
     finally:
         conn.close()
+
+
+def open_with_kelvin(request, policy, message, text, rows, row, decision, history, name):
+    from .lamp_score_receipt import named_command
+
+    if policy.get("property_control") is not True:
+        return chat_reply("当前员工会话尚未启用灯具色温控制。这条组合请求停在预览。")
+    opening = "打开办公室" + name
+    demo = opening in DEMO_OPEN_REQUESTS
+    if row["state"].get("power") is False:
+        if demo:
+            can_open = (policy.get("room_lamp_control") is True and row.get("demo_lamp") is True
+                        and sum(r.get("demo_lamp") is True for r in rows) == 1)
+        else:
+            can_open = policy.get("room_named_lamp_control") is True and named_command(opening) == (name, True)
+        if not can_open or not policy.get("web_score_key_file"):
+            return chat_reply("当前员工会话未启用这盏灯的开灯权限，组合请求已停止。")
+    prepared = request_property(policy, message, text, rows, row, decision, prepare_kelvin=True)
+    if not isinstance(prepared, tuple):
+        return chat_reply(prepared)
+    initial, signed = prepared
+    power_reply = None
+    if not initial["p"]:
+        power_reply = request_lamp(request, policy, message, history, opening, recheck_open=True)
+        reply = power_reply.result[0]
+        try:
+            native = json.loads(reply.content.rsplit("\n\n", 1)[-1])
+        except (ValueError, TypeError):
+            native = {}
+        if (not isinstance(native, dict) or reply.additional_kwargs.get("office_lamp_restore_ref") != message
+                or native.get("status") != "applied" or native.get("gateway_ack") is not True
+                or native.get("executed") is not True or native.get("power_after") is not True):
+            return ModelResponse(result=[reply.model_copy(update={"content": reply.content + "\n\n色温步骤\n尚未提交。"})])
+    setting = request_property(policy, message, text, rows, row, decision, prepared_advice=signed)
+    baseline = initial["ct"]
+    if power_reply is None:
+        return chat_reply(f"{name}原已开启，原色温为{baseline}K。\n{setting}")
+    reply = power_reply.result[0]
+    restore = DEMO_RESTORE if demo else "关闭办公室" + name
+    summary = (f"{reply.content}\n\n色温步骤\n{setting}\n恢复时先查询色温，如有变化可发送"
+               f"「把{name}的色温调到{baseline}K」。核实色温恢复后，"
+               f"再在本对话发送「{restore}」引用本次开灯回执。")
+    return ModelResponse(result=[reply.model_copy(update={"content": summary})])
 
 
 def lamp_preview_command(policy, row, devices, action, history):
@@ -694,10 +754,21 @@ def route_room(request, policy, text, message, history):
         row, = (r for r in snapshot["devices"] if r["label"] == target)
         if action in special:
             return chat_reply(special[action])
+        if re.match(r"(?:请)?打开", text.strip()) and re.search(r"色温(?:调|设)", text):
+            from .lamp_score_receipt import open_kelvin_command
+            compound = open_kelvin_command(text)
+            if compound:
+                return open_with_kelvin(request, policy, message, text, snapshot["devices"], row, result, history,
+                                        compound[0])
+            return chat_reply("请指定一盏灯和一个 2700–6500 K 的目标色温，例如「打开阅读灯 色温调到3800K」。")
         if policy.get("property_control") is True:
             property_reply = request_property(policy, message, text, snapshot["devices"], row, result)
             if property_reply is not None:
                 return chat_reply(property_reply)
+        if row["product_type"] == 3 and action in ("warmer", "cooler"):
+            if policy.get("property_control") is not True:
+                return chat_reply("当前员工会话尚未启用灯具色温控制。请管理员核对该灯的属性登记。")
+            return chat_reply("请指定一盏灯的完整网关名称和目标色温，例如「把阅读灯的色温调到3800K」。")
         if action == "keep":
             return chat_reply(f"住宅模型选择保持{target}的当前状态。")
         names = {"read": "查询状态", "turn_on": "开灯", "turn_off": "关灯", "brighten": "调亮", "dim": "调暗",

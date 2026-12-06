@@ -22,7 +22,26 @@ import lamp_score_receipt as scores
 import site_lamp_status
 import site_lamp_turn
 import site_property_turn
-from home_room_selection import select_room_action
+from home_room_selection import lamp_setting, select_room_action
+
+
+@pytest.mark.parametrize("text, kelvin", [
+    ("把阅读灯的色温调到3800K", 3800),
+    ("请把阅读灯的色温调整为 2700 K", 2700),
+    ("将阅读灯色温调成6500开尔文", 6500),
+    ("把阅读灯的色温调至 4100k", 4100),
+    ("阅读灯色温调整到 4000 K 吗？", None),
+    ("阅读灯色温调整到 2699 K", None),
+    ("阅读灯色温调整到 6501 K", None),
+    ("阅读灯色温调整到 4000", None),
+    ("阅读灯色温调整到 4000%", None),
+    ("把阅读灯的色温调暖一点", None),
+    ("打开办公室阅读灯 色温调到2700K", 2700),
+    ("请打开阅读灯，并将色温调至6500K", 6500),
+])
+def test_kelvin_request_agrees_across_model_and_field(text, kelvin):
+    expected = None if kelvin is None else ("阅读灯", "color_temperature_kelvin", kelvin)
+    assert lamp_setting(text) == scores.property_command(text) == expected
 
 
 @pytest.mark.parametrize("text", [
@@ -57,8 +76,10 @@ def test_backlight_scoring_distinguishes_contact_and_unknown_state():
         select_room_action("查看面板背光", room, choose)
 
 
-def test_employee_property_handler_change_restore_and_replay(tmp_path, monkeypatch):
+@pytest.fixture
+def employee_room(tmp_path, monkeypatch):
     web = pytest.importorskip("office-lamp.main", exc_type=ImportError)
+    from office_lamp_fixture import LampFixture
     expiry = time.time() + 3600
     base = {"actor": "fixture-employee", "thread": "fixture-room", "expires_at": expiry}
     config = {**base, "environment": "fixture", "ledger": str(tmp_path / "ledger.sqlite")}
@@ -66,7 +87,7 @@ def test_employee_property_handler_change_restore_and_replay(tmp_path, monkeypat
         dict(label="灯1", name="阅读灯", room_id=201, node_id=101, product_type=3,
              property="brightness_percent", values=[40, 50]),
         dict(label="灯1", name="阅读灯", room_id=201, node_id=101, product_type=3,
-             property="color_temperature_kelvin", values=[4000, 4200]),
+             property="color_temperature_kelvin", values=[2700, 4000, 4200]),
         dict(label="开关面板1", name="开关面板1", room_id=201, node_id=102, product_type=13,
              property="backlight_on", values=[False, True], node_channels=[1]),
         dict(label="双路继电器1", name="双路继电器1", room_id=201, node_id=103, product_type=7,
@@ -86,10 +107,14 @@ def test_employee_property_handler_change_restore_and_replay(tmp_path, monkeypat
     approved.write_text(json.dumps(policy))
     config["property_policy_sha256"] = hashlib.sha256(approved.read_bytes()).hexdigest()
     profile = tmp_path / "turn.json"
-    profile.write_text(json.dumps(config))
     registered = [{k: r[k] for k in ("label", "node_id", "room_id", "product_type")} for r in rows]
     status = {**base, **registered[0], "gateway_identity": "synthetic",
               "read_nodes": [registered[i] for i in (0, 2, 3)]}
+    power_key = tmp_path / "named-power.key"
+    power_key.write_bytes(b"distinct-test-named-lamp-score-key.")
+    config.update(grant="fixture-power", grant_mode="repeatable", target=status,
+                  web_score_key_file=str(power_key))
+    profile.write_text(json.dumps(config))
     dispatches = []
     with ExitStack() as stack:
         mock = stack.enter_context(MockGateway())
@@ -120,6 +145,7 @@ def test_employee_property_handler_change_restore_and_replay(tmp_path, monkeypat
         readers.config, readers.auth = status, b"Bearer " + read_key
         turns = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), site_lamp_turn.Handler))
         turns.config_path, turns.enrollment = profile, config
+        turns.call_device = LampFixture(mock)
         turns.stop_directory, turns.environment, turns.auth = None, "fixture", b"Bearer " + write_key
         for srv in (readers, turns):
             worker = threading.Thread(target=srv.serve_forever, daemon=True)
@@ -133,15 +159,21 @@ def test_employee_property_handler_change_restore_and_replay(tmp_path, monkeypat
                    "status": {"host": "127.0.0.1", "port": readers.server_port, "service_key": read_key.decode()}}
         monkeypatch.setattr(web, "registered_model", lambda req, policy: True)
         frames = []
-        def post(text, target, action, ident):
+        def post(text, target, action, ident, history=()):
             def invoke(messages, *, config):
                 assert config["tags"] == ["nostream"]
                 room = json.loads(messages[0].content.split("\n", 1)[1])
+                if "devices" not in room:
+                    opening = messages[1].content == "打开办公室阅读灯"
+                    assert opening or messages[1].content == "关闭办公室阅读灯"
+                    return SimpleNamespace(text=json.dumps(dict(model="home-decision-9b", mode="advice",
+                        executed=False, inference_ms=1, lamp_name=room["lamp_name"], power_before=room["power"],
+                        model_action="turn_on" if opening else "turn_off")))
                 assert len(room["devices"]) == 3 and messages[1].content == text
                 return SimpleNamespace(text=json.dumps(dict(model="home-decision-9b", mode="advice",
                     executed=False, observed_at=room["observed_at"], inference_ms=1, target=target, action=action)))
             req = SimpleNamespace(model=SimpleNamespace(invoke=invoke))
-            return web.route_room(req, binding, text, ident, []).result[0].content
+            return web.route_room(req, binding, text, ident, history).result[0].content
         # Replay the very same HTTP body through the field handler after both site reads change.
         from http.client import HTTPConnection
         original_request = HTTPConnection.request
@@ -150,21 +182,118 @@ def test_employee_property_handler_change_restore_and_replay(tmp_path, monkeypat
                 frames.append(body)
             return original_request(conn, method, url, body, headers or {}, **kwargs)
         monkeypatch.setattr(HTTPConnection, "request", capture)
-        cases = [("灯1", "把阅读灯亮度调到50%", "brighten", "把阅读灯亮度调到40%", "dim"),
-                 ("灯1", "把阅读灯色温调到4200K", "cooler", "把阅读灯色温调到4000K", "warmer"),
-                 ("开关面板1", "打开办公室开关面板1的背光", "backlight_on", "关闭开关面板1的背光", "backlight_off"),
-                 ("双路继电器1", "打开办公室双路继电器1的背光", "backlight_on", "关闭双路继电器1的背光", "backlight_off")]
-        for i, (label, change, action, undo, reverse) in enumerate(cases):
-            answer = post(change, label, action, f"apply-{i}")
-            receipt = json.loads(answer.split("\n\n")[1])
-            assert receipt["status"] == "property_observed" and receipt["executed"] and receipt["gateway_ack"]
-            assert receipt["other_properties_unchanged"]
-            cached = site_property_turn.property_turn(config, json.loads(frames[-1]), lambda: True)
-            assert cached == receipt and len(dispatches) == i * 2 + 1
-            assert json.loads(post(undo, label, reverse, f"restore-{i}").split("\n\n")[1])["executed"]
-            assert mock.nodes == original
-        assert len(dispatches) == 8
-        assert "有效登记" in post("把阅读灯亮度调到60%", "灯1", "brighten", "unregistered")
-        assert "未能同时核实" in post("把阅读灯亮度调到50%", "灯1", "dim", "wrong-score")
-        assert "不匹配" in post("打开开关面板1的背光", "双路继电器1", "backlight_on", "wrong-target")
-        assert len(dispatches) == 8 and mock.nodes == original
+        yield SimpleNamespace(post=post, binding=binding, mock=mock, dispatches=dispatches, frames=frames,
+                              config=config, original=original, web=web, turns=turns)
+
+
+def test_employee_property_handler_change_restore_and_replay(employee_room):
+    post, config, frames = employee_room.post, employee_room.config, employee_room.frames
+    mock, original, dispatches = employee_room.mock, employee_room.original, employee_room.dispatches
+    binding = employee_room.binding
+    cases = [("灯1", "把阅读灯亮度调到50%", "brighten", "把阅读灯亮度调到40%", "dim"),
+             ("灯1", "请把阅读灯的色温调整为 4200 K", "cooler", "将阅读灯色温调成4000开尔文", "warmer"),
+             ("开关面板1", "打开办公室开关面板1的背光", "backlight_on", "关闭开关面板1的背光", "backlight_off"),
+             ("双路继电器1", "打开办公室双路继电器1的背光", "backlight_on", "关闭双路继电器1的背光", "backlight_off")]
+    for i, (label, change, action, undo, reverse) in enumerate(cases):
+        answer = post(change, label, action, f"apply-{i}")
+        receipt = json.loads(answer.split("\n\n")[1])
+        assert receipt["status"] == "property_observed" and receipt["executed"] and receipt["gateway_ack"]
+        assert receipt["other_properties_unchanged"]
+        cached = site_property_turn.property_turn(config, json.loads(frames[-1]), lambda: True)
+        assert cached == receipt and len(dispatches) == i * 2 + 1
+        assert json.loads(post(undo, label, reverse, f"restore-{i}").split("\n\n")[1])["executed"]
+        assert mock.nodes == original
+    assert len(dispatches) == 8
+    assert "有效登记" in post("把阅读灯亮度调到60%", "灯1", "brighten", "unregistered")
+    assert "未能同时核实" in post("把阅读灯亮度调到50%", "灯1", "dim", "wrong-score")
+    assert "不匹配" in post("打开开关面板1的背光", "双路继电器1", "backlight_on", "wrong-target")
+    assert "目标色温" in post("把阅读灯调暖一点", "灯1", "warmer", "missing-kelvin")
+    for i, text in enumerate(("怎么把阅读灯的色温调整为 4200 K？", "明天把阅读灯的色温调成4200K",
+                              "不要把阅读灯的色温调整到4200K", "把阅读灯和壁灯的色温调成4200K")):
+        post(text, "灯1", "cooler", f"not-immediate-one-lamp-{i}")
+    binding["property_control"] = False
+    assert "尚未启用" in post("请把阅读灯的色温调整为 4200 K", "灯1", "cooler", "no-grant")
+    assert len(dispatches) == 8 and mock.nodes == original
+
+
+@pytest.mark.parametrize("initial_power", [True, False])
+def test_combined_kelvin_uses_enrolled_legs_and_restores(employee_room, initial_power):
+    room = employee_room
+    if not initial_power:
+        room.binding.update(room_named_lamp_control=True, web_score_key_file=room.config["web_score_key_file"])
+    room.mock.nodes[0]["params"]["p"] = initial_power
+    original = copy.deepcopy(room.mock.nodes)
+    text = "打开办公室阅读灯 色温调到2700K"
+    answer = room.post(text, "灯1", "warmer", "compound")
+    assert '"status": "property_observed"' in answer, answer
+    transitions = [frame["set"] for frame in room.dispatches]
+    assert transitions == ([{"ct": 2700}] if initial_power else [{"p": True}, {"ct": 2700}])
+    assert room.mock.nodes[0]["params"] == {"p": True, "ct": 2700, "l": 40}
+    assert room.mock.nodes[1:] == original[1:]
+    assert "登记过" in room.post(text, "灯1", "keep", "compound")
+    assert len(room.dispatches) == len(transitions)
+    room.post("把阅读灯色温调到4000K", "灯1", "cooler", "restore-ct")
+    if not initial_power:
+        history = [room.web.AIMessage(content=answer)]
+        assert room.web.last_restore_ref(history) == "compound"
+        closed = room.post("关闭办公室阅读灯", "灯1", "turn_off", "restore-power", history)
+        assert '"status": "restored"' in closed, closed
+    assert room.mock.nodes == original
+    assert "登记过" in room.post(text, "灯1", "warmer", "compound")
+    assert len(room.dispatches) == 2 * len(transitions)
+
+
+def test_no_open_when_kelvin_missing_or_not_authorized(employee_room):
+    room = employee_room
+    room.mock.nodes[0]["params"]["p"] = False
+    text = "打开办公室阅读灯 色温调到2700K"
+    assert "开灯权限" in room.post(text, "灯1", "warmer", "no-power")
+    room.binding.update(room_named_lamp_control=True, web_score_key_file=room.config["web_score_key_file"])
+    assert "有效登记" in room.post(text.replace("2700", "2900"), "灯1", "warmer", "no-kelvin")
+    assert "同时核实" in room.post(text, "灯1", "turn_on", "power-score-only")
+    assert "不匹配" in room.post(text, "开关面板1", "warmer", "other-target")
+    assert "2700–6500" in room.post(text.replace("2700", "2200"), "灯1", "turn_on", "out-of-range")
+    assert not room.dispatches
+
+
+@pytest.mark.parametrize("setting_delivered", [True, False])
+def test_power_succeeded_but_kelvin_unconfirmed_keeps_recovery_receipt(employee_room, monkeypatch, setting_delivered):
+    room = employee_room
+    room.binding.update(room_named_lamp_control=True, web_score_key_file=room.config["web_score_key_file"])
+    room.mock.nodes[0]["params"]["p"] = False
+    text = "打开办公室阅读灯 色温调到2700K"
+    actual = room.web.http.client.HTTPConnection.request
+
+    def disconnect(conn, method, path, *args, **kwargs):
+        if path == "/property-turn":
+            if setting_delivered:
+                actual(conn, method, path, *args, **kwargs)
+                assert conn.getresponse().status == 200
+            raise OSError("fixture transport unavailable")
+        return actual(conn, method, path, *args, **kwargs)
+
+    monkeypatch.setattr(room.web.http.client.HTTPConnection, "request", disconnect)
+    answer = room.post(text, "灯1", "warmer", "partial")
+    assert "网关已读回开启" in answer and "尚无可核对的属性回执" in answer
+    observed_ct = 2700 if setting_delivered else 4000
+    assert room.mock.nodes[0]["params"] == {"p": True, "l": 40, "ct": observed_ct}
+    assert "登记过" in room.post(text, "灯1", "keep" if setting_delivered else "warmer", "partial")
+    monkeypatch.setattr(room.web.http.client.HTTPConnection, "request", actual)
+    if setting_delivered:
+        restored_ct = room.post("把阅读灯色温调到4000K", "灯1", "cooler", "recover-temperature")
+        assert '"status": "property_observed"' in restored_ct
+    history = [room.web.AIMessage(content=answer)]
+    closed = room.post("关闭办公室阅读灯", "灯1", "turn_off", "recover-partial", history)
+    assert '"status": "restored"' in closed, closed
+    expected_ct = [{"ct": 2700}, {"ct": 4000}] if setting_delivered else []
+    assert [r["set"] for r in room.dispatches] == [{"p": True}, *expected_ct, {"p": False}]
+    assert room.mock.nodes[0]["params"] == {"p": False, "l": 40, "ct": 4000}
+
+
+def test_open_at_requested_kelvin_writes_only_power(employee_room):
+    room = employee_room
+    room.binding.update(room_named_lamp_control=True, web_score_key_file=room.config["web_score_key_file"])
+    room.mock.nodes[0]["params"]["p"] = False
+    answer = room.post("打开办公室阅读灯 色温调到4000K", "灯1", "keep", "only-power")
+    assert '"status": "already_at_state"' in answer
+    assert [frame["set"] for frame in room.dispatches] == [{"p": True}]
