@@ -229,7 +229,32 @@ def observed_node_turn(config, binding, request, context, wire, goal, result, co
                     except READ_ERRORS:
                         pass
                 return result
-            if db.execute("SELECT 1 FROM contact_turns WHERE node=? AND pending=1", (node,)).fetchone():
+            previous = db.execute(
+                "SELECT message,context,expected,receipt FROM contact_turns WHERE node=? AND pending=1", (node,)
+            ).fetchone()
+            if previous and not property_turn:
+                previous_key, previous_scope, previous_expected, previous_raw = map(json.loads, previous)
+                same_contact = (
+                    previous_key[:2] == [request["actor"], request["thread"]]
+                    and previous_scope[1:] == context[1:]
+                    and previous_raw.get("gateway_ack") is True
+                    and previous_raw.get("channel") == binding["channel"]
+                    and previous_raw.get("label") == binding["label"]
+                    and previous_raw.get("requested_closed") is (not goal)
+                    and previous_expected.get(wire) is (not goal)
+                )
+                if same_contact and verify_grant():
+                    try:
+                        matched = read_values(connect(binding), binding) == previous_expected
+                    except READ_ERRORS:
+                        matched = False
+                    if matched:
+                        previous_raw.update(status=observed, executed=True, contact_after=not goal,
+                                            other_contacts_unchanged=True)
+                        db.execute("UPDATE contact_turns SET pending=0,receipt=? WHERE message=? AND pending=1",
+                                   (json.dumps(previous_raw), previous[0]))
+                        previous = None
+            if previous:
                 result["status"] = "previous_turn_unresolved"
                 db.execute(
                     "INSERT INTO contact_turns VALUES (?,?,?,?,?,?)",
@@ -285,7 +310,7 @@ def observed_node_turn(config, binding, request, context, wire, goal, result, co
                     pass
                 try:
                     readback(endpoint, expected)
-                    if property_turn:
+                    if property_turn or result.get("gateway_ack") is True:
                         deadline = time.monotonic() + 6
                         while result["status"] == "pending_reconciliation" and time.monotonic() < deadline:
                             time.sleep(0.5)

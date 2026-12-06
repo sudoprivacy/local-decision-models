@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 
 from langchain.agents.middleware import ModelRequest, ModelResponse
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
+from langgraph.constants import TAG_NOSTREAM
 from moss_harness.middleware.runtime import runtime_config
 from moss_harness.plugins import AgentMiddleware
 from openai import APIError
@@ -326,6 +327,14 @@ def registered_model(request, policy):
     )
 
 
+def score_advice(request, frame, text):
+    """Keep intermediate decisions out of the employee-facing message stream."""
+    return request.model.invoke(
+        [SystemMessage(content=frame), HumanMessage(content=text)],
+        config={"tags": [TAG_NOSTREAM]},
+    )
+
+
 def channel_advice(request, policy, text, command, message):
     verb, label, device, index, number = command.groups()
     if device == "双路继电器" and int(number) > 2:
@@ -341,7 +350,7 @@ def channel_advice(request, policy, text, command, message):
     }
     frame = "residential.channel.observation.v1\n" + json.dumps(observed)
     try:
-        response = request.model.invoke([SystemMessage(content=frame), HumanMessage(content=text)])
+        response = score_advice(request, frame, text)
         result = json.loads(response.text)
         if (
             not isinstance(result, dict) or result.get("mode") != "advice"
@@ -455,7 +464,7 @@ def query_with_model(request, policy, text, query):
         return "当前会话未连接登记的 DGX 住宅模型。"
     frame = "residential.device.query.v1\n" + json.dumps({"device_kind": kind})
     try:
-        response = request.model.invoke([SystemMessage(content=frame), HumanMessage(content=text)])
+        response = score_advice(request, frame, text)
     except (APIError, OSError):
         return "本次未取得 DGX 的读取动作。"
     try:
@@ -487,7 +496,7 @@ def web_lamp_score(request, policy, message, text, named=None):
         return observation
     frame = "residential.lamp.observation.v1\n" + json.dumps(observation)
     try:
-        response = request.model.invoke([SystemMessage(content=frame), HumanMessage(content=text)])
+        response = score_advice(request, frame, text)
         advice = json.loads(response.text)
         if (
             not isinstance(advice, dict)
@@ -519,8 +528,8 @@ def web_curtain_score(request, policy, message, text):
     key = policy["curtain_web_score_key_file"]
     try:
         context = curtain_context(policy["actor"], policy["thread"], message, text, policy["curtain_policy_sha256"])
-        frame = SystemMessage(content="residential.curtain.observation.v1\n" + json.dumps(obs))
-        reply = request.model.invoke([frame, HumanMessage(content=text)])
+        frame = "residential.curtain.observation.v1\n" + json.dumps(obs)
+        reply = score_advice(request, frame, text)
         advice = json.loads(reply.text)
         if not isinstance(advice, dict) or advice.get("position_before") != obs["position"]:
             raise ValueError("Mismatched curtain observation")
@@ -629,7 +638,7 @@ def route_room(request, policy, text, message, history):
         return chat_reply(snapshot)
     frame = "residential.room.observation.v2\n" + json.dumps(snapshot, ensure_ascii=False)
     try:
-        answer = request.model.invoke([SystemMessage(content=frame), HumanMessage(content=text)])
+        answer = score_advice(request, frame, text)
         result = json.loads(answer.text)
         if (not isinstance(result, dict) or result.get("mode") != "advice" or result.get("executed") is not False
                 or result.get("model") != "home-decision-9b" or result.get("observed_at") != snapshot["observed_at"]

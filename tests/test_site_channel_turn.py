@@ -200,6 +200,44 @@ def test_sibling_change_ack_loss_and_read_only_reconciliation(contact):
     assert len(sent) == 1
 
 
+def test_delayed_ack_readback_and_later_restore_use_only_one_write_each(contact, monkeypatch):
+    cfg, row, _ = contact
+    suffix = site.TYPES[row["product_type"]][1]
+    target, sibling = "2-" + suffix, "1-" + suffix
+    state = {target: False, sibling: False}
+    commands = []
+    clock = [0]
+    delay = [15]
+
+    class Device:
+        def query(self, method, identifier):
+            if commands and clock[0] >= commands[-1][1]:
+                state[target] = commands[-1][0]
+            return [dict(id=identifier, nt=2, pt=row["product_type"], o=True, params=state.copy())]
+
+    def send(endpoint, node, wire, value):
+        commands.append((value, clock[0] + delay[0]))
+        return True
+
+    # Advance the observation clock without sleeping in the test.
+    from types import SimpleNamespace
+    monkeypatch.setattr(site, "time", SimpleNamespace(
+        time=time.time, monotonic=lambda: clock[0], sleep=lambda dt: clock.__setitem__(0, clock[0] + dt)))
+
+    def run(req):
+        return site.channel_turn(cfg, req, lambda: True, connect=lambda _: Device(), send=send)
+
+    close = body(cfg, row, "closed", True, False)
+    assert run(close)["status"] == "pending_reconciliation"
+    clock[0] = 16
+    delay[0] = 2
+    undo = run(body(cfg, row, "restore", False, True))
+    assert undo["status"] == "contact_observed" and undo["contact_after"] is False
+    original = run(close)
+    assert original["executed"] is True and original["contact_after"] is True
+    assert commands == [(True, 15), (False, 18)]
+
+
 def test_unknown_load_expired_policy_and_missing_sibling(contact):
     cfg, row, path = contact
     doc = json.loads(path.read_bytes())

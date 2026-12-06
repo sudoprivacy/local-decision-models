@@ -42,6 +42,29 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
         )
         return self.route(request).result[0].content
 
+    def test_stream_emits_only_the_field_receipt_after_two_model_decisions(self):
+        from langchain_core.language_models.fake_chat_models import FakeListChatModel
+        from langchain_core.messages import HumanMessage
+        from langgraph.graph import END, START, MessagesState, StateGraph
+
+        score = self.route.__globals__["score_advice"]
+        model = FakeListChatModel(responses=['{"executed": false}'] * 2)
+        final = "网关确认开灯，已读回开启。"
+
+        def decide(state):
+            request = SimpleNamespace(model=model)
+            for frame in ("room", "lamp"):
+                result = score(request, frame, state["messages"][-1].content)
+                self.assertEqual(json.loads(result.content), {"executed": False})
+            return {"messages": self.route.__globals__["chat_reply"](final).result}
+
+        graph = StateGraph(MessagesState)
+        graph.add_node("decide", decide)
+        graph.add_edge(START, "decide")
+        graph.add_edge("decide", END)
+        messages = graph.compile().stream({"messages": [HumanMessage(content="开灯")]}, stream_mode="messages")
+        self.assertEqual("".join(msg.content for msg, _ in messages), final)
+
     def test_room_advice_routes_unmatched_language_before_lamp_command_matching(self):
         from langchain_core.messages import AIMessage, HumanMessage
         from unittest.mock import Mock

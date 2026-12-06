@@ -39,7 +39,7 @@ def test_backlight_scoring_distinguishes_contact_and_unknown_state():
     choices = []
     def choose(data, question, options):
         choices.append(options)
-        return ("开关面板1" if len(choices) == 1 else "clarify"), 1
+        return ("开关面板1" if "开关面板1" in options else "clarify"), 1
 
     state = {"channel_power": {"1": True}, "backlight_on": False}
     row = {"label": "开关面板1", "product_type": 13, "online": True, "state": state}
@@ -48,8 +48,10 @@ def test_backlight_scoring_distinguishes_contact_and_unknown_state():
         state["backlight_on"] = initial
         choices.clear()
         select_room_action("请关闭开关面板1的背光", room, choose)
-        assert "close_contact" not in choices[1] and "open_contact" not in choices[1]
-        assert ("backlight_off" in choices[1]) is (initial is not None)
+        assert len(choices) == 3  # Room scope, selected device, then action.
+        actions = choices[-1]
+        assert "close_contact" not in actions and "open_contact" not in actions
+        assert ("backlight_off" in actions) is (initial is not None)
     state["backlight_on"] = 1
     with pytest.raises(ValueError):
         select_room_action("查看面板背光", room, choose)
@@ -132,7 +134,8 @@ def test_employee_property_handler_change_restore_and_replay(tmp_path, monkeypat
         monkeypatch.setattr(web, "registered_model", lambda req, policy: True)
         frames = []
         def post(text, target, action, ident):
-            def invoke(messages):
+            def invoke(messages, *, config):
+                assert config["tags"] == ["nostream"]
                 room = json.loads(messages[0].content.split("\n", 1)[1])
                 assert len(room["devices"]) == 3 and messages[1].content == text
                 return SimpleNamespace(text=json.dumps(dict(model="home-decision-9b", mode="advice",
