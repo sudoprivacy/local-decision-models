@@ -27,11 +27,26 @@ def valid_property_value(prop, value):
     return prop == "color_temperature_kelvin" and type(value) is int and 2700 <= value <= 6500
 
 
+def open_kelvin_command(text):
+    """Both the named power request and the absolute setting must be explicit."""
+    if not isinstance(text, str) or len(text) > 150:
+        return None
+    m = re.fullmatch(
+        r"(?:请)?打开(?:办公室(?:的)?)?([\w -]{1,50}?)(?:(?:[ \t]+|[，,][ \t]*)(?:并(?:将)?)?|并(?:将)?)色温"
+        r"(?:设置为|设为|调(?:整)?[为到至成])[ \t]*([0-9]{4})[ \t]*(?:[Kk]|开尔文)[。！!]?", text.strip()
+    )
+    if m and m[1] == m[1].strip() and valid_property_value("color_temperature_kelvin", int(m[2])):
+        return m[1], "color_temperature_kelvin", int(m[2])
+
+
 def property_command(text):
     """Parse one explicit, absolute device-property request, including its unit."""
     if not isinstance(text, str) or len(text) > 150:
         return None
     text = text.strip()
+    compound = open_kelvin_command(text)
+    if compound:
+        return compound
     backlight = re.fullmatch(
         r"(?:请)?(打开|关闭)(?:办公室(?:的)?)?((?:开关面板|双路继电器)[1-9][0-9]?)(?:的)?背光[。！!]?", text
     )
@@ -39,7 +54,7 @@ def property_command(text):
         return backlight[2], "backlight_on", backlight[1] == "打开"
     lamp = re.fullmatch(
         r"(?:请)?(?:把|将)?(?:办公室(?:的)?)?([\w -]{1,50}?)(?:的)?(亮度|色温)"
-        r"(?:设置为|设为|调到|调至)([0-9]{1,4})\s*([%％Kk]|开尔文)[。！!]?", text
+        r"(?:设置为|设为|调(?:整)?[为到至成])[ \t]*([0-9]{1,4})\s*([%％Kk]|开尔文)[。！!]?", text
     )
     if not lamp or lamp[1] != lamp[1].strip():
         return None

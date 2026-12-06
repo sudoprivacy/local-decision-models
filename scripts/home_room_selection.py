@@ -187,11 +187,20 @@ CONTACT_REQUEST = re.compile(
 LAMP_POWER = re.compile(r"(?:请)?(?:打开|关闭)(?:办公室(?:的)?)?([\w -]{1,50}?)[。！!]?")
 LAMP_SETTING = re.compile(
     r"(?:请)?(?:把|将)?(?:办公室(?:的)?)?([\w -]{1,50}?)(?:的)?(亮度|色温)"
-    r"(?:设置为|设为|调到|调至)([0-9]{1,4})\s*([%％Kk]|开尔文)[。！!]?"
+    r"(?:设置为|设为|调(?:整)?[为到至成])[ \t]*([0-9]{1,4})\s*([%％Kk]|开尔文)[。！!]?"
+)
+
+
+OPEN_KELVIN = re.compile(
+    r"(?:请)?打开(?:办公室(?:的)?)?([\w -]{1,50}?)(?:(?:[ \t]+|[，,][ \t]*)(?:并(?:将)?)?|并(?:将)?)色温"
+    r"(?:设置为|设为|调(?:整)?[为到至成])[ \t]*([0-9]{4})[ \t]*(?:[Kk]|开尔文)[。！!]?"
 )
 
 
 def lamp_setting(text):
+    compound = OPEN_KELVIN.fullmatch(text.strip())
+    if compound and compound[1] == compound[1].strip() and 2700 <= int(compound[2]) <= 6500:
+        return compound[1], "color_temperature_kelvin", int(compound[2])
     match = LAMP_SETTING.fullmatch(text.strip())
     if not match:
         return None
@@ -287,7 +296,9 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
         if kinds[target] == 3:
             device = state["设备"][target]
             lamp = named_lamp_power_observation(text, target, state["设备"])
-            if setting and target == named and device["在线"] is True and device.get("power") is True:
+            power = device.get("power")
+            can_compare = power is True or (power is False and OPEN_KELVIN.fullmatch(text.strip()))
+            if setting and target == named and device["在线"] is True and can_compare:
                 name, prop, goal = setting
                 current = device.get(prop)
                 brightness = prop == "brightness_percent"
