@@ -272,7 +272,10 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
         batch_scope, scope_ms = choose({"用户原话": text}, "请求属于哪一种操作范围？",
                                        {True: "批量操作：开关全部同类灯具；闭合或断开多个面板或继电器的触点",
                                         False: "其他请求：单个设备、查询、否定、将来执行或没有要求立即操作"})
-        if batch_scope is True:
+        # A fully qualified contact address bounds the request to one channel.
+        # Keep target and action scoring on the original utterance for that address.
+        exact_contact = CONTACT_REQUEST.fullmatch(text.strip())
+        if batch_scope is True and not exact_contact:
             batch = select_power_group(text, snapshot, choose)
             batch["inference_ms"] += scope_ms
             return batch

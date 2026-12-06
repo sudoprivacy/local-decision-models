@@ -4,6 +4,29 @@ from pathlib import Path
 import pytest
 
 
+def test_group_score_cannot_expand_one_addressed_contact(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    from home_room_selection import select_room_action
+
+    snapshot = {"observed_at": "2026-01-01T00:00:00Z", "devices": [
+        {"label": f"双路继电器{i}", "product_type": 7, "online": True,
+         "state": {"channel_power": {"1": False, "2": True}}}
+        for i in (1, 2)
+    ]}
+    text = "闭合办公室双路继电器1第1路触点"
+    responses = iter([True, "双路继电器1", "双路继电器1", "close_contact"])
+
+    def choose(inputs, question, options):
+        assert inputs.get("用户原话", inputs.get("user_request")) == text
+        choice = next(responses)
+        assert choice in options
+        return choice, 1
+
+    assert select_room_action(text, snapshot, choose, include_groups=True) == {
+        "target": "双路继电器1", "action": "close_contact", "inference_ms": 4,
+    }
+
+
 def test_room_inventory_scores_original_request_once_in_a_full_room(monkeypatch):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
     from home_room_selection import ROOM_INVENTORY, select_room_action
