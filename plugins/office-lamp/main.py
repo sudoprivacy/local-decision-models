@@ -106,7 +106,11 @@ def read_status(
         limit = 65536 if room or all_devices or named_lamp is not None else 4096
         raw = response.read(limit + 1)
         if response.status == 403:
+            if room:
+                return "现场服务未接受当前员工会话的房间读取授权，无法取得已登记设备及状态。"
             return "现场查询服务未接受本次会话的查询授权，当前灯态未知。"
+        if room and response.status == 404:
+            return "现场服务未提供房间读取接口，无法向住宅模型提供设备清单。"
         if response.status == 503:
             return "现场服务未取得绑定灯具的有效读数，当前灯态未知。"
         if response.status != 200:
@@ -303,7 +307,7 @@ def last_restore_ref(messages, target_handle=None):
 
 
 def registered_model(request, policy):
-    model = request.model
+    model = getattr(request, "model", None)
     name = getattr(model, "model_name", "") or ""
     if name.rsplit("/", 1)[-1] != "home-decision-9b":
         return False
@@ -1056,24 +1060,39 @@ def route(request):
         and text[0].get("type") == "text"
     ):
         text = text[0].get("text")
+    if not isinstance(text, str) or not 1 <= len(text.strip()) <= 512:
+        return chat_reply("请用简短文字说明办公室设备请求。")
     if policy.get("room_advice") is True:
-        if not isinstance(text, str) or not 1 <= len(text.strip()) <= 512:
-            return ModelResponse(result=[AIMessage(content="请用简短文字说明办公室设备请求。")])
         return route_room(request, policy, text, last.id, messages[:-1])
-    if isinstance(text, str) and text.strip() in STATUS_REQUESTS:
-        return ModelResponse(result=[AIMessage(content=read_status(policy))])
-    if isinstance(text, str) and text.strip() == "查看办公室设备状态":
-        return ModelResponse(result=[AIMessage(content=read_status(policy, all_devices=True))])
-    command = CHANNEL_COMMAND.fullmatch(text.strip()) if isinstance(text, str) and len(text) <= 256 else None
+
+    # Existing single-device bindings can still submit their original, scoped operations.
+    if text.strip() in DEMO_OPEN_REQUESTS or text.strip() == DEMO_RESTORE:
+        return request_lamp(request, policy, last.id, messages[:-1], text)
+    command = CHANNEL_COMMAND.fullmatch(text.strip())
     if command:
         return ModelResponse(result=[AIMessage(content=channel_advice(request, policy, text, command, last.id))])
-    query = device_query(text) if isinstance(text, str) and len(text) <= 256 else None
+    move = CURTAIN_POSITION.fullmatch(text.strip())
+    if policy.get("curtain_control") is True and move:
+        return move_curtain(request, policy, last.id, text, int(move[1]))
+    if policy.get("web_score_key_file") and "窗帘" not in text:
+        from .lamp_score_receipt import named_command
+        if named_command(text):
+            return request_lamp(request, policy, last.id, messages[:-1], text)
+
+    # Older bindings lack room_advice. The field service enforces actor/thread,
+    # read_nodes and expiry before returning any room data. Pass only read grants.
+    if "room_advice" not in policy and policy.get("status") and text.strip() not in STATUS_REQUESTS:
+        read_policy = {key: policy[key] for key in ("actor", "thread", "status", "model_endpoint_sha256")
+                       if key in policy}
+        return route_room(request, read_policy, text, last.id, messages[:-1])
+    if text.strip() in STATUS_REQUESTS:
+        return chat_reply(read_status(policy))
+    if text.strip() == "查看办公室设备状态":
+        return chat_reply(read_status(policy, all_devices=True))
+    query = device_query(text)
     if query is not None:
         return ModelResponse(result=[AIMessage(content=query_with_model(request, policy, text, query))])
-    if isinstance(text, str) and "窗帘" in text and len(text) <= 256:
-        move = CURTAIN_POSITION.fullmatch(text.strip())
-        if policy.get("curtain_control") is True and move:
-            return move_curtain(request, policy, last.id, text, int(move[1]))
+    if "窗帘" in text and len(text) <= 256:
         if not registered_model(request, policy):
             return ModelResponse(result=[AIMessage(content="当前会话未连接本机登记的 DGX 住宅模型。")])
         observation = read_status(policy, all_devices=True, curtain_observation=True)
@@ -1087,7 +1106,9 @@ def route(request):
             tool_choice=None,
             response_format=None,
         )
-    return request_lamp(request, policy, last.id, messages[:-1], text)
+    if "room_advice" in policy:
+        return chat_reply("当前员工会话未启用整房模型，无法回答整房设备问题。")
+    return chat_reply("当前员工会话未配置现场设备读取，无法向住宅模型提供房间状态。")
 
 
 def request_lamp(request, policy, message, history, text, *, recheck_open=False, room_named=None, restore_reference=None):
@@ -1097,10 +1118,7 @@ def request_lamp(request, policy, message, history, text, *, recheck_open=False,
         from .lamp_score_receipt import named_command
         command = named_command(text)
         if not command or not policy.get("web_score_key_file"):
-            return ModelResponse(result=[AIMessage(
-                content="此会话使用兼容模式，这条消息没有送入住宅模型。"
-                        "可输入「查看办公室演示灯状态」「打开办公室演示灯」或「恢复办公室演示灯」。"
-            )])
+            return chat_reply("本次请求与已登记的单灯写入操作不匹配，未发送设备指令。")
         name, named_goal = command
         named = room_named if room_named is not None else read_status(policy, named_lamp=name)
         if not isinstance(named, dict):

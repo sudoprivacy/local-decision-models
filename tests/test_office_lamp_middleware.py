@@ -4,7 +4,6 @@ import hashlib
 import importlib.util
 import json
 import os
-import runpy
 import socket
 import sys
 import tempfile
@@ -20,7 +19,12 @@ from unittest.mock import patch
 class OfficeLampMiddlewareTests(unittest.TestCase):
     def setUp(self):
         source = Path(__file__).resolve().parents[1] / "plugins/office-lamp/main.py"
-        self.route = runpy.run_path(str(source))["route"]
+        spec = importlib.util.spec_from_file_location("office_middleware_test", source,
+                                                      submodule_search_locations=[str(source.parent)])
+        plugin = importlib.util.module_from_spec(spec)
+        self.enterContext(patch.dict(sys.modules, {spec.name: plugin}))
+        spec.loader.exec_module(plugin)
+        self.route = plugin.route
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.binding = Path(folder.name) / "binding.json"
@@ -88,6 +92,39 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
         with socket.socket() as reserved:
             reserved.bind(("127.0.0.1", 0))
             self.assertIn("本条指令未发送到办公室", self.turn(reserved.getsockname()[1]))
+
+    def test_legacy_room_questions_use_the_registered_scorer_and_authorized_inventory(self):
+        from langchain_core.messages import AIMessage, HumanMessage
+        from unittest.mock import Mock
+
+        policy = {"actor": "test-user", "thread": "test-thread", "status": {"port": 18774},
+                  "property_control": True, "room_batch_control": True}
+        self.binding.write_text(json.dumps(policy))
+        snapshot = {"devices": [{"label": "测试灯", "product_type": 3, "online": True, "state": {"power": False}}],
+                    "observed_at": "2026-12-07T00:00:00Z"}
+        model = Mock(model_name="home-decision-9b", openai_api_base="http://127.0.0.1:18769/v1")
+        def ask(text):
+            return self.route(SimpleNamespace(model=model, state={"messages": [HumanMessage(content=text,id="q")]})).result[0].content
+        answer = dict(mode="advice", model="home-decision-9b", executed=False, observed_at=snapshot["observed_at"],
+                      target="room", action="list_devices", inference_ms=1)
+        model.invoke.return_value = AIMessage(content=json.dumps(answer))
+        read = Mock(return_value=snapshot)
+        with patch.dict(self.route.__globals__, {"read_status": read}):
+            for question in ("办公室都有哪些设备？", "这里一共登记了几样东西", "这里有哪些灯和窗帘？"):
+                self.assertIn("1 台已登记设备", ask(question))
+                system, user = model.invoke.call_args.args[0]
+                self.assertEqual(user.content, question)
+                self.assertEqual(json.loads(system.content.split("\n",1)[1]), snapshot)
+            model.invoke.return_value = AIMessage(content=json.dumps({**answer, "target": "group", "action": "turn_on"}))
+            self.assertIn("未启用批量控制", ask("把所有的灯都点亮"))
+            read.return_value = "现场拒绝整房读取"
+            count = model.invoke.call_count
+            self.assertEqual(ask("办公室都有哪些设备？"), "现场拒绝整房读取")
+            self.binding.write_text(json.dumps({**policy, "room_advice": False}))
+            self.assertIn("未启用整房", ask("办公室都有哪些设备？"))
+            self.binding.write_text(json.dumps({"actor":"test-user","thread":"test-thread"}))
+            self.assertIn("未配置", ask("办公室都有哪些设备？"))
+            self.assertEqual(model.invoke.call_count, count)
 
     def test_inventory_uses_model_decision_and_only_authorized_gateway_rows(self):
         from unittest.mock import Mock
