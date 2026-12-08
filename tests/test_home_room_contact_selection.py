@@ -4,6 +4,44 @@ from pathlib import Path
 import pytest
 
 
+@pytest.mark.parametrize("utterance", ["点亮按键上用来定位的小灯", "把设备自身的背光打开"])
+def test_panel_component_decision_uses_the_same_available_actions_for_both_wordings(monkeypatch, utterance):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    from home_room_selection import select_panel_action
+
+    device = {"backlight_on": False, "channel_power": {"1": False, "2": True}}
+    choices = iter(["backlight", "backlight_on", "now"])
+
+    def choose(observation, question, options):
+        assert observation["用户原话"] == utterance
+        value = next(choices)
+        if value == "backlight":
+            assert set(options) == {"backlight", "contact", "overview", "clarify"}
+        assert value in options
+        return value, 1
+
+    assert select_panel_action(utterance, "合成面板", device, choose) == ("backlight_on", None, 3)
+
+
+def test_missing_contact_state_only_offers_information_or_deferral(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    from home_room_selection import select_panel_action
+
+    choices = iter(["contact", "2", "clarify"])
+
+    def choose(context, question, options):
+        value = next(choices)
+        assert value in options
+        if value == "contact":
+            assert "backlight" not in options
+        if value == "clarify":
+            assert "open_contact" not in options and "close_contact" not in options
+        return value, 1
+
+    assert select_panel_action("把二号输出接上", "合成面板",
+                               {"channel_power": {"2": None}}, choose) == ("clarify", 2, 3)
+
+
 def test_group_score_cannot_expand_one_addressed_contact(monkeypatch):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
     from home_room_selection import select_room_action

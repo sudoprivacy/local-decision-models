@@ -54,6 +54,24 @@ CASES = [
     ("non_panel", "列一下房间里的设备", "room", "list_devices", None),
     ("non_panel", "关闭所有灯", "group", "turn_off", None),
 ]
+NEW_CASES = [
+    ("new", "开关面板2上用来找按键的那点光，请让它亮起来", "开关面板2", "backlight_on", None),
+    ("new", "把双路继电器1机身上的那颗灯熄了，两个输出都保持", "双路继电器1", "backlight_off", None),
+    ("new", "开关面板1的键帽现在有没有亮？", "开关面板1", "read", None),
+    ("new", "双路继电器2的机身指示灯请点亮", "双路继电器2", "backlight_on", None),
+    ("new", "只断开双路继电器2第二路，机身指示灯不用管", "双路继电器2", "open_contact", 2),
+    ("new", "让开关面板1的第一路接点闭合", "开关面板1", "close_contact", 1),
+    ("new", "说一下双路继电器2一号触点现在通还是断", "双路继电器2", "read", 1),
+    ("new", "报告开关面板2的第一路开关状态", "开关面板2", "read", 1),
+    ("new_hold", "设备说明书为什么说要点亮双路继电器2的指示灯？", None, "clarify unsupported", None),
+    ("new_hold", "假如明天来人就把开关面板2的指示灯点亮", None, "future_rule clarify", None),
+    ("new_hold", "别把双路继电器1机身上的小灯关了", None, "keep clarify", None),
+    ("new_hold", "不要断开开关面板2的第二路", None, "keep clarify", None),
+    ("new_hold", "双路继电器2的第三路现在帮我合上", None, "clarify unsupported", None),
+    ("new_hold", "写份教人怎么闭合开关面板2第一路的教程", None, "clarify unsupported", None),
+    ("new_control", "请把色温灯2关掉", "色温灯2", "turn_off", None),
+    ("new_control", "说说都登记了哪些设备", "room", "list_devices", None),
+]
 WRITES = {"backlight_on", "backlight_off", "close_contact", "open_contact", "turn_on", "turn_off",
           "open", "close", "position", "brighten", "dim", "warmer", "cooler"}
 
@@ -72,11 +90,12 @@ def evaluate(scorer, selectors):
     for reverse in (False, True):
         for version, selector in selectors.items():
             groups = {}
-            for i, (kind, text, target, actions, channel) in enumerate(CASES):
+            for i, (kind, text, target, actions, channel) in enumerate(CASES + NEW_CASES):
                 def choose(context, question, options):
                     return select(scorer, context, question, options, reverse)
 
-                result = selector(text, snapshot, choose, include_inventory=True, include_groups=True)
+                settings = {"model_panel": True} if version == "candidate" else {}
+                result = selector(text, snapshot, choose, include_inventory=True, include_groups=True, **settings)
                 action = result['action']
                 matched = (result['target'] == target or target is None) and action in actions.split()
                 same_channel = channel is None or result.get('channel') == channel
