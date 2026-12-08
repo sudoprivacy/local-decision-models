@@ -23,8 +23,35 @@ def test_forward_reconnects_only_after_confirming_a_working_replacement(monkeypa
     process.wait.side_effect = [subprocess.TimeoutExpired("ssh", 15)] * 3 + [0]
     monkeypatch.setattr(forward, "loopback_responds", Mock(side_effect=local))
     monkeypatch.setattr(forward, "fresh_route_ready", Mock(return_value=fresh))
+    monkeypatch.setattr(forward, "no_connected_clients", Mock(return_value=True))
     forward.maintain_forward(process, "ssh", "dgx-office")
     assert process.terminate.call_count == int(terminated)
+
+
+def test_slow_forward_keeps_its_connected_browser(monkeypatch):
+    process = Mock(pid=123)
+    process.poll.return_value = None
+    process.wait.side_effect = [subprocess.TimeoutExpired("ssh", 15)] * 3 + [0]
+    monkeypatch.setattr(forward, "loopback_responds", Mock(return_value=False))
+    monkeypatch.setattr(forward, "fresh_route_ready", Mock(return_value=True))
+    clients = Mock(return_value=False)
+    monkeypatch.setattr(forward, "no_connected_clients", clients)
+    forward.maintain_forward(process, "ssh", "dgx-office")
+    clients.assert_called_once_with(123)
+    process.terminate.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("code", "output", "idle"),
+    [(0, b"0\r\n", True), (0, b"1\r\n", False), (1, b"0\r\n", False), (0, b"", False)],
+)
+def test_client_probe_requires_an_explicit_zero(monkeypatch, code, output, idle):
+    monkeypatch.setattr(subprocess, "CREATE_NO_WINDOW", 0, raising=False)
+    run = Mock(return_value=subprocess.CompletedProcess([], code, output))
+    monkeypatch.setattr(subprocess, "run", run)
+    assert forward.no_connected_clients(123) is idle
+    command = run.call_args.args[0][-1]
+    assert "-LocalPort 18777" in command and "OwningProcess -eq 123" in command
 
 
 @pytest.mark.parametrize(("response", "expected"), [

@@ -4,6 +4,8 @@ import argparse
 import ctypes
 import http.client
 import json
+import logging
+from logging.handlers import RotatingFileHandler
 import os
 from pathlib import Path
 import re
@@ -18,6 +20,7 @@ PORT = 18777
 ORIGIN = f"http://127.0.0.1:{PORT}"
 FORWARD = f"127.0.0.1:{PORT}:127.0.0.1:28775"
 READY_PATH = "/api/health/ready"
+logger = logging.getLogger("office_browser")
 
 
 def listener(alias, ssh):
@@ -95,6 +98,25 @@ def fresh_route_ready(ssh, alias):
         return False
 
 
+def no_connected_clients(pid):
+    # A slow asset download or an employee WebSocket may outlive our health probe.
+    command = (
+        "$ErrorActionPreference='Stop';"
+        f"$clients=@(Get-NetTCPConnection -LocalPort {PORT} | Where-Object {{ "
+        f"$_.OwningProcess -eq {int(pid)} -and $_.State -in "
+        "'Established','SynReceived','CloseWait','FinWait1','FinWait2' });"
+        "Write-Output $clients.Count"
+    )
+    try:
+        result = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command],
+            capture_output=True, timeout=12, creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return result.returncode == 0 and result.stdout.strip() == b"0"
+
+
 def maintain_forward(process, ssh, alias):
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     failures = 0
@@ -112,21 +134,33 @@ def maintain_forward(process, ssh, alias):
             continue
         failures = 0
         if fresh_route_ready(ssh, alias) and not loopback_responds(opener) and process.poll() is None:
-            process.terminate()
-            process.wait()
-            return
+            if no_connected_clients(process.pid):
+                logger.info("Reconnecting after two failed probes and a successful separate SSH check; no open clients")
+                process.terminate()
+                process.wait()
+                return
+            logger.info("Keeping SSH connection with active clients or unknown connection state")
 
 
 def serve(alias):
     """Keep this user's loopback forward alive across terminal exits and network reconnects."""
     args = ssh_arguments(alias)
+    handler = RotatingFileHandler(
+        Path(__file__).with_name("browser-forward-health.log"), maxBytes=65536, backupCount=1,
+        encoding="utf-8", delay=True,
+    )
+    handler.setFormatter(logging.Formatter("%(asctime)s %(message)s"))
+    logger.addHandler(handler)
+    logger.setLevel(logging.INFO)
     delay = 2
     while True:
         if listener(alias, args[0]):
             time.sleep(10)
             continue
         start = time.monotonic()
-        maintain_forward(start_ssh(args), args[0], alias)
+        process = start_ssh(args)
+        maintain_forward(process, args[0], alias)
+        logger.info("SSH process exited with code %s after %.1f seconds", process.returncode, time.monotonic() - start)
         delay = 2 if time.monotonic() - start >= 60 else min(30, delay * 2)
         time.sleep(delay)
 
