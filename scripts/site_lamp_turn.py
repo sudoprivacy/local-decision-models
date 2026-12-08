@@ -203,7 +203,8 @@ def reconcile_closed_open(config, call_device=device, *, close_expired=False):
         if attempts == 1:
             matches = ack and "gateway_ack" not in restore
         else:
-            matches = attempts == 2 and uncertain_restore and ("gateway_ack" not in restore or restore["gateway_ack"] is ack)
+            matches = (attempts == 2 and uncertain_restore and not restore.get("restore_confirmation_expired")
+                       and ("gateway_ack" not in restore or restore["gateway_ack"] is ack))
         if not matches:
             raise ValueError("The same field operation has no verified closure")
         create_recovery_table(db)
@@ -313,6 +314,11 @@ def restore_turn(config, db, message, call_device):
     try:
         receipt = call_device(config, "restore", "--confirm", trial)
         result.update(write_outcome(receipt, trial, opening=False))
+    except FieldProcessError as exc:
+        # This native error is emitted before reserving a write. Physical restoration
+        # still needs a matching independent read and closure of the original trial.
+        if exc.exit_code == 1 and exc.field_code == "lamp_confirmation_expired":
+            result["restore_confirmation_expired"] = True
     except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired, http.client.HTTPException):
         pass  # Keep the durable reservation for reconciliation after any uncertain outcome.
     with db:
