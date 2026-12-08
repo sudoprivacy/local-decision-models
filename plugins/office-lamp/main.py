@@ -4,15 +4,17 @@ import asyncio
 import hashlib
 import http.client
 import json
+import logging
 import os
 import re
 import socket
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from langchain.agents.middleware import ModelRequest, ModelResponse
+from langchain.agents.middleware import ModelResponse
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langgraph.constants import TAG_NOSTREAM
 from moss_harness.middleware.runtime import runtime_config
@@ -22,30 +24,10 @@ from openai import APIError, BadRequestError
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "host.docker.internal"}
 DEMO_OPEN_REQUESTS = {"打开办公室演示灯", "打开办公室的演示灯"}
 DEMO_RESTORE = "恢复办公室演示灯"
-STATUS_REQUESTS = {"查看办公室演示灯状态", "查看办公室演示灯的状态"}
-SENSOR_QUERY = re.compile(
-    r"(?:请)?(?:查看|查询)办公室(?:的)?(移动照度传感器[1-9][0-9]?)(?:的)?(照度|移动状态)[。？?]?"
-)
-CHANNEL_QUERY = re.compile(
-    r"(?:请)?(?:查看|查询)办公室(?:的)?((双路继电器|开关面板)[1-9][0-9]?)(?:的)?第([1-6])路(?:的)?开关状态[。？?]?"
-)
-CURTAIN_POSITION = re.compile(
-    r"(?:请)?(?:把|将)?办公室(?:的)?窗帘(?:的)?(?:目标位置|位置)?(?:设置到|设置为|设为|设到|调到|调至|移到)([0-9]{1,3})[%％][。！]?"
-)
+# Machine commands produced after the model selects an operation must match the field protocol.
 CHANNEL_COMMAND = re.compile(
     r"(?:请)?(闭合|断开)办公室(?:的)?((双路继电器|开关面板)([1-9][0-9]?))(?:的)?第([1-6])路(?:的)?(?:触点|接点)?[。！!]?"
 )
-
-
-def device_query(text):
-    sensor = SENSOR_QUERY.fullmatch(text.strip())
-    if sensor:
-        action = "read_illuminance" if sensor[2] == "照度" else "read_motion"
-        return "motion_lux_sensor", sensor[1], None, action
-    channel = CHANNEL_QUERY.fullmatch(text.strip())
-    if channel:
-        kind = "relay_channel" if channel[2] == "双路继电器" else "panel_channel"
-        return kind, channel[1], channel[3], "read_channel_power"
 
 
 def device_readback(rows, query, when):
@@ -54,7 +36,7 @@ def device_readback(rows, query, when):
     if len(matches) != 1 or matches[0].get("online") is not True:
         return "未取得该登记设备的唯一在线读数。"
     state = matches[0]["state"]
-    if action == "read_illuminance":
+    if action == "read_lux":
         value = state.get("illuminance_lux")
         if type(value) not in (int, float) or not 0 <= value <= 65536:
             return "该设备尚无有效的照度读数。"
@@ -80,7 +62,7 @@ def device_readback(rows, query, when):
 
 def read_status(
     policy, *, all_devices=False, curtain_observation=False, lamp_observation=False, query=None, channel=None,
-    named_lamp=None, room=False, room_properties=False,
+    named_lamp=None, room=False, room_properties=False, single_room=False,
 ):
     binding = policy.get("status")
     if not binding:
@@ -242,6 +224,15 @@ def read_status(
             return f"网关于北京时间 {when} 读取了 {len(rows)} 台设备。\n\n" + "\n\n".join(lines)
         if type(receipt["online"]) is not bool:
             raise ValueError("invalid lamp observation")
+        if single_room:
+            if not -5 <= (datetime.now(timezone.utc) - sampled).total_seconds() <= 30:
+                return "演示灯读数已过期。"
+            power = receipt.get("power")
+            if power is not None and type(power) is not bool:
+                raise ValueError("invalid bound lamp power")
+            return {"observed_at": receipt["observed_at"], "devices": [
+                {"label": "演示灯", "product_type": 3, "online": receipt["online"], "demo_lamp": True,
+                 "state": {"power": power}}]}
         if lamp_observation:
             age = (datetime.now(timezone.utc) - sampled).total_seconds()
             if receipt["online"] is not True or type(receipt.get("power")) is not bool or not -5 <= age <= 30:
@@ -353,7 +344,7 @@ def score_advice(request, frame, text):
     )
 
 
-def channel_advice(request, policy, text, command, message, *, closed=None):
+def channel_advice(request, policy, text, command, message, *, closed=None, user_text=None):
     verb, label, device, index, number = command.groups()
     if device == "双路继电器" and int(number) > 2:
         return "双路继电器只支持第 1 或第 2 路。"
@@ -369,7 +360,7 @@ def channel_advice(request, policy, text, command, message, *, closed=None):
     }
     frame = "residential.channel.observation.v1\n" + json.dumps(observed)
     try:
-        response = score_advice(request, frame, text)
+        response = score_advice(request, frame, text if user_text is None else user_text)
         result = json.loads(response.text)
         if (
             not isinstance(result, dict) or result.get("mode") != "advice"
@@ -477,34 +468,7 @@ def request_channel_change(policy, message, text, label, number, goal, advice):
         conn.close()
 
 
-def query_with_model(request, policy, text, query):
-    kind, _, _, expected_action = query
-    if not registered_model(request, policy):
-        return "当前会话未连接登记的 DGX 住宅模型。"
-    frame = "residential.device.query.v1\n" + json.dumps({"device_kind": kind})
-    try:
-        response = score_advice(request, frame, text)
-    except (APIError, OSError):
-        return "本次未取得 DGX 的读取动作。"
-    try:
-        result = json.loads(response.text)
-        if (
-            result.get("mode") != "advice"
-            or result.get("model") != "home-decision-9b"
-            or result.get("executed") is not False
-            or result.get("device_kind") != kind
-            or result.get("model_action") != expected_action
-            or type(result.get("inference_ms")) is not int
-            or result["inference_ms"] < 0
-        ):
-            return "DGX 未选中本次请求的读取动作。"
-    except (ValueError, TypeError, AttributeError):
-        return "DGX 未返回可核对的设备查询建议。"
-    reading = read_status(policy, all_devices=True, query=query)
-    return f"{reading}\n\nDGX 动作 {expected_action}，推理 {result['inference_ms']} 毫秒。"
-
-
-def web_lamp_score(request, policy, message, text, named=None):
+def web_lamp_score(request, policy, message, text, named=None, *, user_text=None):
     from .lamp_score_receipt import LAMP, NAMED_LAMP, lamp_context, sign
 
     if not registered_model(request, policy):
@@ -515,7 +479,7 @@ def web_lamp_score(request, policy, message, text, named=None):
         return observation
     frame = "residential.lamp.observation.v1\n" + json.dumps(observation)
     try:
-        response = score_advice(request, frame, text)
+        response = score_advice(request, frame, text if user_text is None else user_text)
         advice = json.loads(response.text)
         if (
             not isinstance(advice, dict)
@@ -534,43 +498,27 @@ def web_lamp_score(request, policy, message, text, named=None):
         return "本次未取得可核对的 DGX 开灯决策回执。"
 
 
-def web_curtain_score(request, policy, message, text):
-    from .lamp_score_receipt import CURTAIN, curtain_context, sign, verify_curtain
-
-    if not registered_model(request, policy):
-        return "当前会话未连接登记的 DGX 住宅模型。"
-    obs = read_status(policy, all_devices=True, curtain_observation=True)
-    if not isinstance(obs, dict):
-        return obs
-    if obs["calibrated"] is not True or obs["target"] != obs["position"]:
-        return "请等待窗帘完成行程校准并停止移动。"
-    key = policy["curtain_web_score_key_file"]
-    try:
-        context = curtain_context(policy["actor"], policy["thread"], message, text, policy["curtain_policy_sha256"])
-        frame = "residential.curtain.observation.v1\n" + json.dumps(obs)
-        reply = score_advice(request, frame, text)
-        advice = json.loads(reply.text)
-        if not isinstance(advice, dict) or advice.get("position_before") != obs["position"]:
-            raise ValueError("Mismatched curtain observation")
-        signed = sign(key, advice, context, CURTAIN)
-        return verify_curtain(key, signed, context)
-    except (APIError, OSError, ValueError, KeyError, TypeError):
-        return "本次未取得与现场位置匹配的 DGX 窗帘评分。"
-
-
 def chat_reply(content):
     return ModelResponse(result=[AIMessage(content=content)])
 
 
-def move_curtain(request, policy, message, text, position):
-    if position > 100:
-        return chat_reply("窗帘位置应在 0% 到 100% 之间。")
-    advice = None
-    if "curtain_web_score_key_file" in policy:
-        advice = web_curtain_score(request, policy, message, text)
-        if not isinstance(advice, dict):
-            return chat_reply(advice)
-    return request_curtain_position(policy, message, text, position, advice)
+def move_curtain(policy, message, row, position, decision):
+    from .lamp_score_receipt import CURTAIN, curtain_context, sign, verify_curtain
+
+    before = row["state"]["position_percent"]
+    if type(before) is not int or not 0 <= before <= 100:
+        return chat_reply("尚未取得这台窗帘的有效位置。")
+    wire = f"把办公室窗帘调到{position}%"
+    if not policy.get("curtain_web_score_key_file"):
+        return chat_reply("当前员工会话尚未配置窗帘写入所需的评分签名。")
+    key = policy["curtain_web_score_key_file"]
+    context = curtain_context(policy["actor"], policy["thread"], message, wire, policy["curtain_policy_sha256"])
+    # The field protocol uses set_position for calibrated open/close endpoints as well.
+    advice = dict(mode=decision["mode"], model=decision["model"], executed=decision["executed"],
+                  model_action="set_position", position_before=before, proposed_position=position,
+                  inference_ms=decision["inference_ms"])
+    signed = verify_curtain(key, sign(key, advice, context, CURTAIN), context)
+    return request_curtain_position(policy, message, wire, position, signed)
 
 
 def request_property(policy, message, text, rows, row, decision, *, prepare_kelvin=False, prepared_advice=None):
@@ -657,7 +605,7 @@ def request_property(policy, message, text, rows, row, decision, *, prepare_kelv
         conn.close()
 
 
-def open_with_kelvin(request, policy, message, text, rows, row, decision, history, name):
+def open_with_kelvin(request, policy, message, text, rows, row, decision, history, name, *, user_text):
     from .lamp_score_receipt import named_command
 
     if policy.get("property_control") is not True:
@@ -678,7 +626,7 @@ def open_with_kelvin(request, policy, message, text, rows, row, decision, histor
     initial, signed = prepared
     power_reply = None
     if not initial["p"]:
-        power_reply = request_lamp(request, policy, message, history, opening, recheck_open=True)
+        power_reply = request_lamp(request, policy, message, history, opening, recheck_open=True, user_text=user_text)
         reply = power_reply.result[0]
         try:
             native = json.loads(reply.content.rsplit("\n\n", 1)[-1])
@@ -700,39 +648,6 @@ def open_with_kelvin(request, policy, message, text, rows, row, decision, histor
     return ModelResponse(result=[reply.model_copy(update={"content": summary})])
 
 
-def lamp_preview_command(policy, row, devices, action, history):
-    """Offer a new, explicit employee turn for the one lamp the model selected."""
-    if (action not in ("turn_on", "turn_off") or row["product_type"] != 3 or row["online"] is not True
-            or not policy.get("web_score_key_file")):
-        return None
-    opening = action == "turn_on"
-    if row["state"].get("power") is not (not opening):
-        return None
-    if (row.get("demo_lamp") is True and policy.get("room_lamp_control") is True
-            and sum(r.get("demo_lamp") is True for r in devices) == 1):
-        if opening:
-            return "打开办公室演示灯"
-        if last_restore_ref(history):
-            return DEMO_RESTORE
-    if policy.get("room_named_lamp_control") is not True:
-        return None
-    alias = row.get("display_name")
-    if not isinstance(alias, str) or sum(r.get("display_name") == alias for r in devices) != 1:
-        return None
-    from .lamp_score_receipt import named_command
-
-    command = ("打开办公室" if opening else "关闭办公室") + alias
-    if named_command(command) != (alias, opening) or command in DEMO_OPEN_REQUESTS:
-        return None
-    observed = read_status(policy, named_lamp=alias)
-    if (not isinstance(observed, dict) or observed.get("bound") is not True
-            or observed.get("power") is not (not opening)):
-        return None
-    if not opening and not last_restore_ref(history, observed.get("target_handle")):
-        return None
-    return command
-
-
 def preceding_batch(db, batch, policy, history):
     if len(history) >= 2 and isinstance(history[-1], AIMessage) and isinstance(history[-2], HumanMessage):
         return batch.reviewed_code(db, policy, history[-2].id, history[-1].content)
@@ -744,11 +659,15 @@ def named_restore_ref(history, db, batch, policy, name, handle):
     # receipts live in the employee's ledger even when chat is reloaded.
     for index in range(len(history) - 1, -1, -1):
         turn = history[index]
-        if isinstance(turn, HumanMessage) and isinstance(turn.content, str):
-            confirmed = re.fullmatch(r"确认批量 ([a-f0-9]{16})", turn.content.strip())
-            code = confirmed[1] if confirmed else None
-            if turn.content.strip() == "确认执行":
-                code = preceding_batch(db, batch, policy, history[:index])
+        if isinstance(turn, HumanMessage) and turn.id:
+            code = batch.confirmed_code(db, policy, turn.id)
+            if not code and index + 1 < len(history):
+                # Older deployments persisted child receipts but not the confirmation message ID.
+                reply = history[index + 1]
+                if (isinstance(reply, AIMessage) and isinstance(reply.content, str)
+                        and reply.content.startswith("批量操作回执\n")):
+                    codes = re.findall(r"(?<![a-fA-F0-9])[a-f0-9]{16}(?![a-fA-F0-9])", turn.content) if isinstance(turn.content, str) else []
+                    code = codes[0] if len(codes) == 1 else preceding_batch(db, batch, policy, history[:index])
             if code:
                 item = batch.latest_item(db, policy, name, handle, code)
                 if item:
@@ -765,13 +684,13 @@ def room_sample_current(snapshot):
     return -5 <= (datetime.now(timezone.utc) - observed).total_seconds() <= 30
 
 
-def execute_room_batch(request, policy, code, history):
+def execute_room_batch(request, policy, code, history, confirmation):
     from contextlib import closing
     from . import room_batch as batch
     from .lamp_score_receipt import named_command
 
     with closing(batch.database()) as db:
-        plan = batch.claim(db, policy, code)
+        plan = batch.claim(db, policy, code, confirmation)
         if plan is None:
             return chat_reply("这份批量指令已处理、已过期或属于另一会话。请核对原回执。")
         snapshot = read_status(policy, room=True)
@@ -826,10 +745,11 @@ def execute_room_batch(request, policy, code, history):
                 # The field executor independently verifies each lamp before writing.
                 # Reuse the confirmation's room read only while it is still current.
                 response = request_lamp(request, policy, child, history, cmd, room_named=observed,
-                                        restore_reference=restore)
+                                        restore_reference=restore, user_text=plan["text"])
                 output = response.result[0].content
             else:
-                output = channel_advice(request, policy, cmd, CHANNEL_COMMAND.fullmatch(cmd), child, closed=observed)
+                output = channel_advice(request, policy, cmd, CHANNEL_COMMAND.fullmatch(cmd), child,
+                                        closed=observed, user_text=plan["text"])
             try:
                 receipt = json.loads(output.rsplit("\n\n", 1)[-1])
                 if not isinstance(receipt, dict) or receipt.get("message") != child:
@@ -851,57 +771,71 @@ def execute_room_batch(request, policy, code, history):
                           (f"\n其余 {len(steps)-len(summaries)} 项未发送。" if len(summaries) < len(steps) else ""))
 
 
+def referenced_devices(text, rows):
+    names = {}
+    for row in rows:
+        aliases = {row["label"], row.get("display_name")}
+        if row.get("demo_lamp") is True:
+            aliases.add("演示灯")
+        for alias in aliases - {None, ""}:
+            names.setdefault(alias, set()).add(row["label"])
+    if not names:
+        return set()
+    patterns = [re.escape(n) + (r"(?![0-9])" if n[-1].isdigit() else "")
+                for n in sorted(names, key=len, reverse=True)]
+    return {label for m in re.finditer("|".join(patterns), text) for label in names[m[0]]}
+
+
 def route_room(request, policy, text, message, history):
+    started = time.perf_counter()
     groups_enabled = policy.get("room_batch_control") is True
-    approval = re.fullmatch(r"确认批量 ([a-f0-9]{16})", text.strip())
-    if not groups_enabled and (approval or text.strip() == "确认执行"):
-        return chat_reply("当前员工会话未启用批量控制，没有提交设备指令。")
-    if groups_enabled and text.strip() == "确认执行":
-        if not registered_model(request, policy):
-            return chat_reply("此会话尚未连接登记的住宅模型。")
-        from contextlib import closing
-        from . import room_batch as batch
-
-        with closing(batch.database()) as db:
-            code = preceding_batch(db, batch, policy, history)
-        if code:
-            return execute_room_batch(request, policy, code, history)
-        return chat_reply("请先发出操作请求，看到设备清单后再回复「确认执行」。")
-    if approval:
-        if not registered_model(request, policy):
-            return chat_reply("此会话尚未连接登记的住宅模型。")
-        return execute_room_batch(request, policy, approval[1], history)
-    control = policy.get("room_lamp_control") is True and bool(policy.get("web_score_key_file"))
-    if control and text.strip() == DEMO_RESTORE:
-        if not last_restore_ref(history):
-            return chat_reply("当前会话没有可恢复的演示灯开灯回执。")
-        return request_lamp(request, policy, message, history, text)
-
     if not registered_model(request, policy):
         return chat_reply("此会话尚未连接登记的住宅模型。")
-    if policy.get("property_control") is True and "背光" in text:
+    if policy.get("room_advice") is False:
+        snapshot = read_status(policy, single_room=True)
+    elif policy.get("property_control") is True:
         snapshot = read_status(policy, room=True, room_properties=True)
     else:
         snapshot = read_status(policy, room=True)
     if not isinstance(snapshot, dict):
         return chat_reply(snapshot)
+    read_ms = round((time.perf_counter() - started) * 1000)
     model_room = {"devices": snapshot["devices"], "observed_at": snapshot["observed_at"]}
-    payload = json.dumps(model_room, ensure_ascii=False)
+    code = None
+    supplied_codes = re.findall(r"(?<![a-fA-F0-9])[a-f0-9]{16}(?![a-fA-F0-9])", text)
+    if groups_enabled:
+        from contextlib import closing
+        from . import room_batch as batch
+        with closing(batch.database()) as db:
+            code = supplied_codes[0] if len(supplied_codes) == 1 else preceding_batch(db, batch, policy, history)
+            review = batch.review_context(db, policy, code) if code else None
+            if review:
+                model_room["pending_review"] = review
     try:
-        try:
-            answer = score_advice(request, "residential.room.observation.v3\n" + payload, text)
-        except BadRequestError as exc:
-            # Older registered scorers explicitly reject v3 before any inference.
-            detail = exc.body if isinstance(exc.body, dict) else {}
-            if groups_enabled or detail.get("message") != "unsupported residential observation schema":
-                raise
-            answer = score_advice(request, "residential.room.observation.v2\n" + payload, text)
+        frame = "residential.room.observation.v4\n" + json.dumps(model_room, ensure_ascii=False)
+        before_model = time.perf_counter()
+        answer = score_advice(request, frame, text)
+        model_ms = round((time.perf_counter() - before_model) * 1000)
         result = json.loads(answer.text)
         if (not isinstance(result, dict) or result.get("mode") != "advice" or result.get("executed") is not False
                 or result.get("model") != "home-decision-9b" or result.get("observed_at") != snapshot["observed_at"]
                 or type(result.get("inference_ms")) is not int or result["inference_ms"] < 0):
             raise ValueError("unmatched room decision")
         target, action = result["target"], result["action"]
+        logging.getLogger(__name__).info("Office room read_ms=%d model_roundtrip_ms=%d inference_ms=%d",
+                                         read_ms, model_ms, result["inference_ms"])
+        if target in ("confirm_plan", "cancel_plan") and action == target:
+            if not groups_enabled or "pending_review" not in model_room:
+                return chat_reply("当前员工会话没有有效的待确认批量操作。")
+            if target == "cancel_plan":
+                with closing(batch.database()) as db:
+                    cancelled = batch.cancel(db, policy, code)
+                return chat_reply("已取消这份批量操作。" if cancelled else "这份批量操作已结束，请查看原回执。")
+            if supplied_codes and supplied_codes != [code]:
+                return chat_reply(f"请核对上一次展示的设备清单，同意执行时在回复中带上确认码 {code}。")
+            return execute_room_batch(request, policy, code, history, message)
+        if supplied_codes:
+            return chat_reply("未取得与本次确认码和执行意图都匹配的批量授权，未发送设备指令。")
         if target == "group":
             if not groups_enabled:
                 return chat_reply("住宅模型将本次请求识别为整组操作。当前员工会话未启用批量控制，没有提交设备指令。")
@@ -930,110 +864,127 @@ def route_room(request, policy, text, message, history):
         row, = (r for r in snapshot["devices"] if r["label"] == target)
         if action in special:
             return chat_reply(special[action])
-        if re.match(r"(?:请)?打开", text.strip()) and re.search(r"色温(?:调|设)", text):
-            from .lamp_score_receipt import open_kelvin_command
-            compound = open_kelvin_command(text)
-            if compound:
-                return open_with_kelvin(request, policy, message, text, snapshot["devices"], row, result, history,
-                                        compound[0])
-            return chat_reply("请指定一盏灯和一个 2700–6500 K 的目标色温，例如「打开阅读灯 色温调到3800K」。")
-        if policy.get("property_control") is True:
-            property_reply = request_property(policy, message, text, snapshot["devices"], row, result)
-            if property_reply is not None:
-                return chat_reply(property_reply)
-        if row["product_type"] == 3 and action in ("warmer", "cooler"):
+        values = row["state"]
+        product = row["product_type"]
+        name = row.get("display_name") or target
+        if row["online"] is not True:
+            return chat_reply(f"{name} 的在线状态未确认，当前读数未知。")
+        writes = {"turn_on", "turn_off", "brighten", "dim", "warmer", "cooler", "backlight_on", "backlight_off",
+                  "open", "close", "position", "open_contact", "close_contact"}
+        if action in writes or result.get("open_first") is True:
+            if result.get("act_now") is not True:
+                return chat_reply("住宅模型尚未确认现在执行这项操作，未发送设备指令。")
+            mentioned = referenced_devices(text, snapshot["devices"])
+            if mentioned and mentioned != {target}:
+                return chat_reply("模型选中的设备与原话中点名的设备不一致，未发送设备指令。")
+        if result.get("open_first") is True:
+            goal = result.get("value")
+            if (product != 3 or type(goal) is not int or not 2700 <= goal <= 6500
+                    or action not in ("warmer", "cooler", "keep")):
+                raise ValueError("Invalid compound lamp decision")
+            wire = f"打开{name} 色温调到{goal}K"
+            return open_with_kelvin(request, policy, message, wire, snapshot["devices"], row, result, history, name, user_text=text)
+        if action in ("brighten", "dim", "warmer", "cooler", "backlight_on", "backlight_off"):
             if policy.get("property_control") is not True:
-                return chat_reply("当前员工会话尚未启用灯具色温控制。请管理员核对该灯的属性登记。")
-            return chat_reply("请指定一盏灯的完整网关名称和目标色温，例如「把阅读灯的色温调到3800K」。")
+                return chat_reply(f"模型选择了{name}，当前会话尚未登记这项属性控制。")
+            if action in ("backlight_on", "backlight_off") and product in (7, 13):
+                wire = ("打开" if action == "backlight_on" else "关闭") + target + "的背光"
+            elif product == 3 and type(result.get("value")) is int:
+                setting, unit = ("亮度", "%") if action in ("brighten", "dim") else ("色温", "K")
+                wire = f"把{name}的{setting}调到{result['value']}{unit}"
+            else:
+                return chat_reply(f"请说明{name}这次要设置的目标值。")
+            reply = request_property(policy, message, wire, snapshot["devices"], row, result)
+            return chat_reply(reply if isinstance(reply, str) else "现场协议未接受这项目标值。")
         names = {"read": "查询状态", "turn_on": "开灯", "turn_off": "关灯", "brighten": "调亮", "dim": "调暗",
                  "warmer": "调暖色温", "cooler": "调冷色温", "open": "打开窗帘", "close": "关闭窗帘",
                  "position": "设置位置", "close_contact": "闭合触点", "open_contact": "断开触点",
                  "backlight_on": "开启背光", "backlight_off": "关闭背光",
                  "read_lux": "查询照度", "read_motion": "查询移动情况", "keep": "保持当前状态"}
-        if action in ("read", "read_lux", "read_motion"):
-            values = row["state"]
-            if row["online"] is not True:
-                return chat_reply(f"{target} 的在线状态未确认，当前读数未知。")
-            if action == "read" and row["product_type"] in (7, 13) and "背光" in text:
-                query = ("backlight", target, None, "read_backlight")
-                return chat_reply(read_status(policy, all_devices=True, query=query))
-            if action == "read_lux":
-                value = values.get("illuminance_lux")
-                value = f"{value} 勒克斯" if type(value) in (int, float) else "未知"
-            elif action == "read_motion":
-                value = {True: "检测到移动", False: "未检测到移动", None: "未知"}[values.get("motion_detected")]
-            else:
-                value = json.dumps(values, ensure_ascii=False)
-            return chat_reply(f"{target} · {value}（网关读取时间 {snapshot['observed_at']}）")
-        demo_open = text.strip() in DEMO_OPEN_REQUESTS and action in ("turn_on", "keep")
-        if demo_open:
-            if (row["product_type"] != 3 or row.get("demo_lamp") is not True
-                    or sum(device.get("demo_lamp") is True for device in snapshot["devices"]) != 1):
-                return chat_reply("模型选中的目标与登记的演示灯不匹配，未发送开灯指令。")
-            if row["online"] is not True:
-                return chat_reply("演示灯未确认在线，未发送开灯指令。")
-            if row["state"].get("power") is True:
-                return chat_reply(f"网关读到演示灯已经开启，无需再次开灯。读取时间 {snapshot['observed_at']}。")
-            if row["state"].get("power") is not False:
-                return chat_reply("未取得有效开关读数，未发送开灯指令。")
-            if action == "keep":
-                return chat_reply(f"网关读到演示灯关闭，住宅模型选择保持现状，本次未开灯。读取时间 {snapshot['observed_at']}。")
-            if policy.get("room_lamp_control") is not True:
-                return chat_reply("住宅模型建议开灯。当前员工会话未启用演示灯写入，未发送开灯指令。")
-            if not policy.get("web_score_key_file"):
-                return chat_reply("住宅模型建议开灯。当前员工会话尚未配置写入所需的评分签名，未发送开灯指令。")
+        if action in ("read", "read_lux", "read_motion", "read_backlight"):
+            if action == "read" and "channel" not in result:
+                return chat_reply(f"{target} · {json.dumps(values, ensure_ascii=False)}（网关读取时间 {snapshot['observed_at']}）")
+            number = result.get("channel")
+            if action == "read" and (type(number) is not int or not 1 <= number <= 6):
+                raise ValueError("Invalid observed channel")
+            query = (None, target, str(number), action)
+            if action == "read_backlight" and "backlight_on" not in values:
+                return chat_reply(read_status(policy, all_devices=True, query=("backlight", target, None, action)))
+            when = datetime.fromisoformat(snapshot["observed_at"]).astimezone(timezone(timedelta(hours=8)))
+            return chat_reply(device_readback(snapshot["devices"], query, when.isoformat()))
         if action == "keep":
-            return chat_reply(f"住宅模型选择保持{target}的当前状态。")
-        description = names[action]
-    except (APIError, OSError, KeyError, TypeError, ValueError):
-        return chat_reply("未取得与本次整房间读数匹配的模型回执。")
-
-    if demo_open:
-        return request_lamp(request, policy, message, history, text, recheck_open=True)
-
-    if row["online"] is True:
-        product = row["product_type"]
-        if product == 3 and policy.get("room_named_lamp_control") is True and policy.get("web_score_key_file"):
-            from .lamp_score_receipt import named_command
-
-            command = named_command(text)
-            if (command and text.strip() not in DEMO_OPEN_REQUESTS and command[0] == row.get("display_name")
-                    and action == ("turn_on" if command[1] else "turn_off")
-                    and row["state"].get("power") is (not command[1])):
-                name = command[0]
+            detail = ""
+            if product == 3 and type(values.get("power")) is bool:
+                detail = "（电源已开启）" if values["power"] else "（电源已关闭）"
+            return chat_reply(f"住宅模型选择保持{name}的当前状态{detail}。网关读取时间 {snapshot['observed_at']}。")
+        if product == 3 and action in ("turn_on", "turn_off"):
+            goal = action == "turn_on"
+            if type(values.get("power")) is not bool:
+                return chat_reply("未取得灯具的有效开关读数。")
+            if values["power"] is goal:
+                return chat_reply(f"网关确认{name}已{'开启' if goal else '关闭'}，本次无需发令。")
+            demo = row.get("demo_lamp") is True and policy.get("room_lamp_control") is True
+            if demo:
+                if sum(r.get("demo_lamp") is True for r in snapshot["devices"]) != 1:
+                    raise ValueError("Ambiguous bound demo lamp")
+                wire = "打开办公室演示灯" if goal else DEMO_RESTORE
+                if not goal and not last_restore_ref(history):
+                    return chat_reply("当前会话没有可恢复的演示灯开灯回执。")
+                named = None
+            elif policy.get("room_named_lamp_control") is True:
+                from .lamp_score_receipt import named_command
+                wire = ("打开办公室" if goal else "关闭办公室") + name
+                if (named_command(wire) != (name, goal) or wire in DEMO_OPEN_REQUESTS or
+                        sum(r.get("display_name") == name for r in snapshot["devices"]) != 1):
+                    raise ValueError("Ambiguous field lamp name")
                 binding = snapshot.get("lamp_bindings", {}).get(name)
-                if binding is not None and room_sample_current(snapshot):
-                    named = {**binding, "name": name, "power": row["state"]["power"], "online": True}
-                    return request_lamp(request, policy, message, history, text, room_named=named)
-                return request_lamp(request, policy, message, history, text)
-        if product == 6 and action in ("open", "close"):
+                named = ({**binding, "name": name, "power": values["power"], "online": True}
+                         if binding and room_sample_current(snapshot) else None)
+            else:
+                return chat_reply(f"住宅模型建议对{name}执行{names[action]}。当前会话未启用该灯的写入。")
+            if not policy.get("web_score_key_file"):
+                return chat_reply("当前员工会话尚未配置写入所需的评分签名。")
+            return request_lamp(request, policy, message, history, wire, recheck_open=demo and goal,
+                                room_named=named, user_text=text)
+        if product == 6 and action in ("open", "close", "position"):
             if policy.get("curtain_control") is not True:
                 return chat_reply("当前员工会话尚未登记窗帘控制。")
-            positions = policy.get("curtain_positions")
-            if (isinstance(positions, list) and positions
-                    and all(type(v) is int and 0 <= v <= 100 for v in positions)):
-                allowed = "、".join(f"{v}%" for v in sorted(set(positions)))
-                example = next((v for v in positions if v != row["state"].get("position_percent")), positions[0])
-                return chat_reply(f"当前窗帘可选位置为 {allowed}。请选择目标位置，例如「把办公室窗帘调到{example}%」。")
-            return chat_reply("当前窗帘按登记的位置操作。请用百分比指定本次目标位置。")
-        if product == 6 and policy.get("curtain_control") is True and action == "position":
-            move = CURTAIN_POSITION.fullmatch(text.strip())
-            if move and sum(device["product_type"] == 6 for device in snapshot["devices"]) == 1:
-                return move_curtain(request, policy, message, text, int(move[1]))
-        if product in (7, 13) and policy.get("channel_control") is True:
-            command = CHANNEL_COMMAND.fullmatch(text.strip())
-            powers = row["state"].get("channel_power")
-            if (command and command[2] == target and product == (7 if command[3] == "双路继电器" else 13)
-                    and action == ("close_contact" if command[1] == "闭合" else "open_contact")
-                    and isinstance(powers, dict) and powers.get(command[5]) is (command[1] != "闭合")):
-                closed = powers[command[5]] if room_sample_current(snapshot) else None
-                return chat_reply(channel_advice(request, policy, text, command, message, closed=closed))
-    preview = f"住宅模型建议对{target}执行「{description}」。本次为预览，未操作设备。"
-    command = lamp_preview_command(policy, row, snapshot["devices"], action, history)
-    if command and command != text.strip():
-        label = row.get("display_name") or target
-        preview += f"\n如果你现在想单独操作「{label}」，请发送「{command}」。届时会重新核对灯态和授权。"
-    return chat_reply(preview)
+            goal = result.get("value")
+            fully_open = values.get("fully_open_at_percent")
+            if action in ("open", "close") and type(fully_open) is int and fully_open in (0, 100):
+                goal = fully_open if action == "open" else 100 - fully_open
+            allowed = policy.get("curtain_positions", [])
+            if type(goal) is not int or goal not in allowed or not 0 <= goal <= 100:
+                return chat_reply("请选择已登记的窗帘目标位置：" + "、".join(f"{v}%" for v in allowed) + "。")
+            if sum(r["product_type"] == 6 for r in snapshot["devices"]) != 1:
+                raise ValueError("Ambiguous field curtain")
+            if values.get("travel_calibrated") is not True or values.get("target_position_percent") != values.get("position_percent"):
+                return chat_reply("请等待窗帘完成行程校准并停止移动。")
+            if values.get("position_percent") == goal:
+                return chat_reply(f"窗帘已经处于 {goal}%。")
+            return move_curtain(policy, message, row, goal, result)
+        if product in (7, 13) and action in ("open_contact", "close_contact"):
+            ch = result.get("channel")
+            powers = values.get("channel_power")
+            if type(ch) is not int or not isinstance(powers, dict) or type(powers.get(str(ch))) is not bool:
+                return chat_reply("未取得模型选定通道的有效触点读数。")
+            if policy.get("channel_control") is not True:
+                return chat_reply("当前会话尚未登记该触点的写入。")
+            goal = action == "close_contact"
+            wire = ("闭合办公室" if goal else "断开办公室") + f"{target}第{ch}路触点"
+            command = CHANNEL_COMMAND.fullmatch(wire)
+            if not command or product != (7 if command[3] == "双路继电器" else 13):
+                raise ValueError("Unknown contact address")
+            return chat_reply(channel_advice(request, policy, wire, command, message, closed=powers[str(ch)],
+                                            user_text=text))
+        return chat_reply(f"模型选择了{name}；现场没有适用的执行操作。")
+    except BadRequestError as exc:
+        detail = exc.body if isinstance(exc.body, dict) else {}
+        if detail.get("message") == "unsupported residential observation schema":
+            return chat_reply("当前 DGX 评分服务需要升级才能理解这次房间请求。")
+        return chat_reply("DGX 未接受这次房间观测。")
+    except (APIError, OSError, KeyError, TypeError, ValueError):
+        return chat_reply("本次整房间模型回执或现场操作结果未能核实，请查看读数和原回执。")
 
 
 def route(request):
@@ -1062,56 +1013,19 @@ def route(request):
         text = text[0].get("text")
     if not isinstance(text, str) or not 1 <= len(text.strip()) <= 512:
         return chat_reply("请用简短文字说明办公室设备请求。")
-    if policy.get("room_advice") is True:
+    if "room_advice" not in policy:
+        # An older binding may enumerate only the devices permitted by its field credentials.
+        # A whole-room execution grant must be explicitly enrolled.
+        policy = {k: policy[k] for k in ("actor", "thread", "status", "model_endpoint_sha256") if k in policy}
+    started = time.perf_counter()
+    try:
         return route_room(request, policy, text, last.id, messages[:-1])
-
-    # Existing single-device bindings can still submit their original, scoped operations.
-    if text.strip() in DEMO_OPEN_REQUESTS or text.strip() == DEMO_RESTORE:
-        return request_lamp(request, policy, last.id, messages[:-1], text)
-    command = CHANNEL_COMMAND.fullmatch(text.strip())
-    if command:
-        return ModelResponse(result=[AIMessage(content=channel_advice(request, policy, text, command, last.id))])
-    move = CURTAIN_POSITION.fullmatch(text.strip())
-    if policy.get("curtain_control") is True and move:
-        return move_curtain(request, policy, last.id, text, int(move[1]))
-    if policy.get("web_score_key_file") and "窗帘" not in text:
-        from .lamp_score_receipt import named_command
-        if named_command(text):
-            return request_lamp(request, policy, last.id, messages[:-1], text)
-
-    # Older bindings lack room_advice. The field service enforces actor/thread,
-    # read_nodes and expiry before returning any room data. Pass only read grants.
-    if "room_advice" not in policy and policy.get("status") and text.strip() not in STATUS_REQUESTS:
-        read_policy = {key: policy[key] for key in ("actor", "thread", "status", "model_endpoint_sha256")
-                       if key in policy}
-        return route_room(request, read_policy, text, last.id, messages[:-1])
-    if text.strip() in STATUS_REQUESTS:
-        return chat_reply(read_status(policy))
-    if text.strip() == "查看办公室设备状态":
-        return chat_reply(read_status(policy, all_devices=True))
-    query = device_query(text)
-    if query is not None:
-        return ModelResponse(result=[AIMessage(content=query_with_model(request, policy, text, query))])
-    if "窗帘" in text and len(text) <= 256:
-        if not registered_model(request, policy):
-            return ModelResponse(result=[AIMessage(content="当前会话未连接本机登记的 DGX 住宅模型。")])
-        observation = read_status(policy, all_devices=True, curtain_observation=True)
-        if not isinstance(observation, dict):
-            return ModelResponse(result=[AIMessage(content=observation)])
-        frame = "residential.curtain.observation.v1\n" + json.dumps(observation)
-        return request.override(
-            messages=[HumanMessage(content=text)],
-            system_message=SystemMessage(content=frame),
-            tools=[],
-            tool_choice=None,
-            response_format=None,
-        )
-    if "room_advice" in policy:
-        return chat_reply("当前员工会话未启用整房模型，无法回答整房设备问题。")
-    return chat_reply("当前员工会话未配置现场设备读取，无法向住宅模型提供房间状态。")
+    finally:
+        logging.getLogger(__name__).info("Office turn plugin_ms=%d", round((time.perf_counter() - started) * 1000))
 
 
-def request_lamp(request, policy, message, history, text, *, recheck_open=False, room_named=None, restore_reference=None):
+def request_lamp(request, policy, message, history, text, *, recheck_open=False, room_named=None, restore_reference=None,
+                 user_text=None):
     named = None
     named_goal = None
     if not isinstance(text, str) or (text.strip() not in DEMO_OPEN_REQUESTS and text.strip() != DEMO_RESTORE):
@@ -1150,7 +1064,7 @@ def request_lamp(request, policy, message, history, text, *, recheck_open=False,
     path = "/lamp-turn"
     model_summary = ""
     if policy.get("web_score_key_file") and body["text"] != "恢复办公室演示灯":
-        advice = web_lamp_score(request, policy, message, body["text"], named=named)
+        advice = web_lamp_score(request, policy, message, body["text"], named=named, user_text=user_text)
         if not isinstance(advice, dict):
             return ModelResponse(result=[AIMessage(content=advice)])
         if recheck_open and (advice["power_before"] is not False or advice["model_action"] != "turn_on"):
@@ -1314,43 +1228,13 @@ def request_curtain_position(policy, message, text, goal, advice=None):
     return ModelResponse(result=[AIMessage(content=reply)])
 
 
-def curtain_reply(response, frame):
-    content = response.content
-    if isinstance(content, list):
-        content = "".join(
-            p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text"
-        )
-    try:
-        result = json.loads(content)
-        observation = json.loads(frame.content.split("\n", 1)[1])
-        if (
-            result["mode"] != "advice"
-            or result["model"] != "home-decision-9b"
-            or result["executed"] is not False
-            or type(result["position_before"]) is not int
-            or result["position_before"] != observation["position"]
-        ):
-            raise ValueError("Unmatched model advice")
-    except (ValueError, KeyError, TypeError):
-        return ModelResponse(result=[AIMessage(content="DGX 回复未匹配本次窗帘读数，已停止处理。")])
-    return ModelResponse(result=[AIMessage(content=json.dumps(result, ensure_ascii=False, indent=2))])
-
-
 class LampTurn(AgentMiddleware):
     def wrap_model_call(self, request, handler):
         result = route(request)
-        if isinstance(result, ModelRequest):
-            frame = result.system_message
-            response = result.model.invoke([frame, *result.messages])
-            return curtain_reply(response, frame)
         return result if result is not None else handler(request)
 
     async def awrap_model_call(self, request, handler):
         result = await asyncio.to_thread(route, request)
-        if isinstance(result, ModelRequest):
-            frame = result.system_message
-            response = await result.model.ainvoke([frame, *result.messages])
-            return curtain_reply(response, frame)
         return result if result is not None else await handler(request)
 
 

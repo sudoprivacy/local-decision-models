@@ -23,6 +23,7 @@ DEVICE_QUERY_PREFIX = "residential.device.query.v1\n"
 ROOM_OBSERVATION_PREFIX = "residential.room.observation.v1\n"
 ROOM_INVENTORY_PREFIX = "residential.room.observation.v2\n"
 ROOM_GROUP_PREFIX = "residential.room.observation.v3\n"
+ROOM_TURN_PREFIX = "residential.room.observation.v4\n"
 CHANNEL_OBSERVATION_PREFIX = "residential.channel.observation.v1\n"
 
 
@@ -41,14 +42,28 @@ def read_observation(messages):
         raise ValueError("one observation and one user turn required")
     if not frames[0].startswith((
         OBSERVATION_PREFIX, CURTAIN_OBSERVATION_PREFIX, DEVICE_QUERY_PREFIX,
-        CHANNEL_OBSERVATION_PREFIX, ROOM_OBSERVATION_PREFIX, ROOM_INVENTORY_PREFIX, ROOM_GROUP_PREFIX,
+        CHANNEL_OBSERVATION_PREFIX, ROOM_OBSERVATION_PREFIX, ROOM_INVENTORY_PREFIX, ROOM_GROUP_PREFIX, ROOM_TURN_PREFIX,
     )):
         raise ValueError("unsupported residential observation schema")
-    if frames[0].startswith((ROOM_OBSERVATION_PREFIX, ROOM_INVENTORY_PREFIX, ROOM_GROUP_PREFIX)):
+    if frames[0].startswith((ROOM_OBSERVATION_PREFIX, ROOM_INVENTORY_PREFIX, ROOM_GROUP_PREFIX, ROOM_TURN_PREFIX)):
         from home_room_selection import room_state
 
         prefix, payload = frames[0].split("\n", 1)
         obs = json.loads(payload)
+        if prefix + "\n" == ROOM_TURN_PREFIX:
+            if not isinstance(obs, dict):
+                raise ValueError("expected room observation")
+            review = obs.pop("pending_review", None)
+            if review is not None and (
+                not isinstance(review, dict) or set(review) != {"group", "action", "member_count"}
+                or not isinstance(review["group"], str) or not 1 <= len(review["group"]) <= 55
+                or not review["group"].isprintable()
+                or review["action"] not in ("turn_on", "turn_off", "open_contact", "close_contact")
+                or type(review["member_count"]) is not int or not 1 <= review["member_count"] <= 78
+            ):
+                raise ValueError("invalid pending room review")
+            room_state(obs)
+            return {**obs, "room_turn": True, "pending_review": review}
         room_state(obs)
         if prefix + "\n" in (ROOM_INVENTORY_PREFIX, ROOM_GROUP_PREFIX):
             obs["include_inventory"] = True
@@ -135,6 +150,9 @@ class TiedDecision(ValueError):
         self.elapsed_ms = elapsed_ms
 
 
+_TIED = object()
+
+
 class Scorer:
     def __init__(self, args):
         from home_brightness_preview import BrightnessPreview
@@ -168,7 +186,8 @@ class Scorer:
             raise ValueError("candidate mismatch")
 
     def release_if_idle(self):
-        if self.engine is not None and time.monotonic() - self.last_use >= self.args.idle_seconds:
+        if (self.engine is not None and self.args.idle_seconds > 0
+                and time.monotonic() - self.last_use >= self.args.idle_seconds):
             import torch
 
             self.engine = None
@@ -176,11 +195,20 @@ class Scorer:
             torch.cuda.empty_cache()
             logging.info("Released idle checkpoint")
 
-    def choose(self, state, question, actions, *, require_full_input=False):
-        from home_target_score import load_engine, score_options
+    def ensure_loaded(self):
+        if self.engine is not None:
+            return
+        from home_target_score import load_engine
 
-        if self.engine is None:
-            self.engine = load_engine(self.args.base_model, self.args.adapter)
+        start = time.perf_counter()
+        self.engine = load_engine(self.args.base_model, self.args.adapter)
+        self.last_use = time.monotonic()
+        logging.info("Checkpoint load completed in %.0f ms", (time.perf_counter() - start) * 1000)
+
+    def choose(self, state, question, actions, *, require_full_input=False):
+        from home_target_score import score_options
+
+        self.ensure_loaded()
         self.last_use = time.monotonic()
         if require_full_input:
             template = self.engine.template
@@ -192,17 +220,44 @@ class Scorer:
                 template.truncation_strategy = previous
         else:
             score = score_options(self.engine, state, question)
-        probabilities = score["probabilities"]
+        elapsed = round(score["latency_ms"])
+        winner = self.winner(actions, score["probabilities"])
+        if winner is _TIED:
+            raise TiedDecision(elapsed)
+        return winner, elapsed
+
+    @staticmethod
+    def winner(actions, probabilities):
         if (
             len(probabilities) != len(actions)
             or not all(math.isfinite(p) and 0 <= p <= 1 for p in probabilities)
             or abs(sum(probabilities) - 1) > 1e-4
         ):
             raise ValueError("invalid scores")
-        elapsed = round(score["latency_ms"])
         if probabilities.count(max(probabilities)) != 1:
-            raise TiedDecision(elapsed)
-        return actions[probabilities.index(max(probabilities))], elapsed
+            return _TIED
+        return actions[probabilities.index(max(probabilities))]
+
+    def choose_room_pair(self, questions):
+        from home_target_score import score_option_batch
+
+        self.ensure_loaded()
+        self.last_use = time.monotonic()
+        engine = self.engine
+        previous_size = engine.max_batch_size
+        previous_truncation = engine.template.truncation_strategy
+        items = [(state, {"question": question, "options": list(options.values())})
+                 for state, question, options in questions]
+        try:
+            engine.max_batch_size = 2
+            engine.template.truncation_strategy = "raise"
+            probabilities, ms = score_option_batch(engine, items)
+        finally:
+            engine.max_batch_size = previous_size
+            engine.template.truncation_strategy = previous_truncation
+        keys = [self.winner(list(options), distribution)
+                for (_, _, options), distribution in zip(questions, probabilities, strict=True)]
+        return [None if key is _TIED else key for key in keys], round(ms)
 
     def brightness_choice(self, text, step, override):
         from home_brightness_preview import CHOICES
@@ -232,7 +287,7 @@ class Scorer:
         )
 
     def observed_room(self, text, snapshot):
-        from home_room_selection import select_room_action
+        from home_room_selection import select_room_action, select_room_turn
 
         elapsed = 0
 
@@ -243,13 +298,25 @@ class Scorer:
             elapsed += latency
             return choice, latency
 
+        def choose_pair(questions):
+            nonlocal elapsed
+            keys, latency = self.choose_room_pair(questions)
+            elapsed += latency
+            return keys, latency
+
         room = {"observed_at": snapshot["observed_at"], "devices": snapshot["devices"]}
+        started = time.perf_counter()
         try:
-            selected = select_room_action(text, room, choose, include_inventory=snapshot.get("include_inventory", False),
-                                          include_groups=snapshot.get("include_groups", False))
+            if snapshot.get("room_turn"):
+                selected = select_room_turn(text, room, choose, snapshot.get("pending_review"), choose_pair=choose_pair)
+            else:
+                selected = select_room_action(text, room, choose, include_inventory=snapshot.get("include_inventory", False),
+                                              include_groups=snapshot.get("include_groups", False))
         except TiedDecision as tie:
             selected = {"target": "clarify", "action": "clarify", "inference_ms": elapsed + tie.elapsed_ms,
                         "reason": "tied_model_scores"}
+        logging.info("Room decision provider_ms=%d inference_ms=%d",
+                     round((time.perf_counter() - started) * 1000), selected["inference_ms"])
         return {"mode": "advice", "model": MODEL, "observed_at": snapshot["observed_at"],
                 **selected, "executed": False}
 
@@ -541,16 +608,19 @@ def main():
         parser.add_argument("--" + flag, required=True, type=Path)
     parser.add_argument("--row-id", required=True)
     parser.add_argument("--demo-database", type=Path, default=Path("/cache/brightness-preview.sqlite3"))
-    parser.add_argument("--idle-seconds", type=int, default=900)
+    parser.add_argument("--idle-seconds", type=int, default=900,
+                        help="Seconds before releasing the checkpoint. Zero loads it at startup and keeps it resident.")
     args = parser.parse_args()
-    if args.idle_seconds < 1:
-        parser.error("idle-seconds must be positive")
+    if args.idle_seconds < 0:
+        parser.error("idle-seconds cannot be negative")
     secret = args.key_file.read_bytes().strip()
     if len(secret) < 32:
         raise ValueError("channel credential required")
     os.umask(0o077)
     logging.basicConfig(level=logging.INFO)
     score = Scorer(args)
+    if args.idle_seconds == 0:
+        score.ensure_loaded()
 
     class ModelServer(socketserver.UnixStreamServer):
         def get_request(self):

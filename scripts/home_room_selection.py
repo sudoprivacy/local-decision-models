@@ -358,3 +358,137 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
         action, t = choose(context, question, options)
         elapsed += t
     return {"target": target, "action": action, "inference_ms": scope_ms + elapsed}
+
+
+def select_room_turn(text, snapshot, choose, review=None, *, choose_pair=None):
+    """Score a free-text employee turn against the observed room and its capabilities."""
+    state, kinds = room_state(snapshot)
+    devices = state["设备"]
+    elapsed = 0
+    act_now = False
+
+    def pick(context, question, options):
+        nonlocal elapsed
+        key, ms = choose({"用户原话": text, **context}, question, options)
+        if key not in options:
+            raise ValueError("unknown decision option")
+        elapsed += ms
+        return key
+
+    def result(target, action, **details):
+        return {"target": target, "action": action, "inference_ms": elapsed, **({"act_now": True} if act_now else {}), **details}
+
+    scopes = {
+        "room": "查询房间里有哪些、多少台设备或获取设备清单",
+        "device": "查询或操作一台具体设备、一个触点或一个传感器",
+        "group": "明确要求现在操作一组设备的电源或一组触点",
+        "future_rule": "定时、以后或满足其他条件时才执行",
+        "clarify": "尚未要求可判断的操作、询问操作方法、撤回或否定指令",
+        "unsupported": "超出本房间设备和能力",
+    }
+    scope_context = {"房间设备": [row.get("display_name", row["label"]) for row in snapshot["devices"]]}
+    references = [label for label, row in devices.items()
+                  if label in text or (row.get("网关名称") and row["网关名称"] in text)]
+    if review is not None:
+        scopes.update(confirm_plan="同意现在原样执行上一份已展示的批量清单",
+                      cancel_plan="取消这份清单或要求先别执行")
+        scope_context["待确认的上一份清单"] = review
+    scope_question = "本句话请求的范围或处理方式是什么？"
+    candidates = references if len(references) == 1 else devices
+    labels = {name: "选择" + name + "（" + devices[name].get("网关名称", devices[name]["类型"]) +
+              ("，演示灯" if devices[name].get("演示灯") else "") + "）" for name in candidates}
+    target_context = {"房间设备": {name: devices[name] for name in candidates}, "原话提及的登记设备": references}
+    target_question = "用户所指的设备是哪一台？"
+    target_options = {**labels, **SPECIAL}
+    if choose_pair is None:
+        scope = pick(scope_context, scope_question, scopes)
+    else:
+        (scope, target), elapsed = choose_pair((
+            ({"用户原话": text, **scope_context}, scope_question, scopes),
+            ({"用户原话": text, **target_context}, target_question, target_options),
+        ))
+        if scope is None or (scope == "device" and target is None):
+            return result("clarify", "clarify", reason="tied_model_scores")
+        if scope not in scopes or (scope == "device" and target not in target_options):
+            raise ValueError("unknown decision option")
+    if scope == "room":
+        return result("room", "list_devices")
+    if scope == "group":
+        if not room_power_groups(snapshot):
+            return result("clarify", "clarify")
+        group = select_power_group(text, snapshot, choose)
+        group["inference_ms"] += elapsed
+        return group
+    if scope != "device":
+        return result(scope, scope)
+
+    if choose_pair is None:
+        target = pick(target_context, target_question, target_options)
+    if target in SPECIAL:
+        return result(target, target)
+    device = devices[target]
+    kind = kinds[target]
+    context = {"已选目标": target, "设备状态": device}
+    actions = dict(OPERATIONS[kind])
+    if kind == 3:
+        actions["open_kelvin"] = "同时要求开灯并设置指定色温"
+    if kind in (7, 13):
+        domain = pick({"所选设备": target}, "原话说的是这个设备的哪项属性？",
+                      {"indicator": "背光（面板自身指示灯）", "contact": "第几路触点（负载开关）",
+                       "overview": "设备整体状态或未说明属性"})
+        if domain == "overview":
+            return result(target, "read")
+        if domain == "indicator":
+            if type(device.get("backlight_on")) is not bool:
+                return result(target, "read_backlight")
+            context = {"已选目标": target, "背光当前开启": device["backlight_on"]}
+            actions = {"read_backlight": "查询背光状态", "backlight_on": "开启设备自身背光",
+                       "backlight_off": "关闭设备自身背光"}
+    action = pick(context, "根据原话和设备当前状态，应执行哪一项？",
+                  {**actions, "keep": "已满足要求，保持当前状态", **SPECIAL})
+    if action not in ("read", "read_backlight", "read_lux", "read_motion", "keep", *SPECIAL):
+        timing = pick({"已选设备": target, "待核对操作": actions[action]}, "用户是否明确要求对这台设备现在执行此操作？",
+                      {"now": "本人明确要求现在执行", "future_rule": "稍后、定时或条件触发才执行",
+                       "clarify": "查询、引用、否定、没有明确要求或对象不匹配"})
+        if timing != "now":
+            return result(timing, timing)
+        act_now = True
+    if kind in (7, 13) and action in ("read", "open_contact", "close_contact"):
+        channels = device.get("channel_power")
+        if isinstance(channels, dict) and channels:
+            options = {n: f"第{n}路触点" for n in channels}
+            channel = pick(context, "原话指定哪一路？询问整台状态可返回全部，只写明确指定的一路。",
+                           {**options, **({"all": "查询整台设备状态"} if action == "read" else {}),
+                            "clarify": "缺少明确通道或该通道不存在"})
+            if channel == "clarify":
+                return result(target, "clarify")
+            if channel != "all":
+                return result(target, action, channel=int(channel))
+        elif action != "read":
+            return result(target, "clarify")
+    if action in ("position", "brighten", "dim", "warmer", "cooler", "open_kelvin"):
+        # These are numeric arguments only. The model chooses the device, action and value.
+        percent = action in ("position", "brighten", "dim")
+        unit = "%" if percent else "K"
+        pattern = r"(?<![0-9.])([0-9]{1,3})\s*[%％]" if percent else r"(?<![0-9.])([0-9]{4})\s*(?:[Kk]|开尔文)"
+        low, high = (0 if kind == 6 else 1, 100) if percent else (2700, 6500)
+        values = {int(v) for v in re.findall(pattern, text) if low <= int(v) <= high}
+        if not values:
+            return result(target, action)
+        goal = pick(context, "选择用户明确要求的绝对目标数值。相对改变量不可当作目标值。",
+                    {**{v: f"目标为 {v}{unit}" for v in sorted(values)[:14]},
+                     "other": "相对调整、其他或不明确"})
+        if goal != "other":
+            if kind == 3:
+                prop = "brightness_percent" if percent else "color_temperature_kelvin"
+                current = device.get(prop)
+                if type(current) is not int:
+                    return result(target, "clarify")
+                options = ({"dim": "降低亮度", "brighten": "提高亮度"} if percent else
+                           {"warmer": "降低色温，调暖", "cooler": "提高色温，调冷"})
+                adjustment = pick({"已选目标": target, "当前数值": current, "目标数值": goal, "单位": unit},
+                                  "比较这盏灯的当前值和目标值，应采取哪个动作？",
+                                  {**options, "keep": "当前数值等于目标数值，保持不变", "clarify": "无法确定"})
+                return result(target, adjustment, value=goal, **({"open_first": True} if action == "open_kelvin" else {}))
+            return result(target, action, value=goal)
+    return result(target, action)

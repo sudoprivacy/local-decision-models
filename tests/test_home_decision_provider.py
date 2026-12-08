@@ -193,7 +193,7 @@ def test_room_model_keeps_all_observations_and_original_turn(monkeypatch):
 
 def test_unknown_room_schema_does_not_fall_back_to_the_synthetic_preview():
     messages = [
-        {"role": "system", "content": "residential.room.observation.v4\n{}"},
+        {"role": "system", "content": "residential.room.observation.v5\n{}"},
         {"role": "user", "content": "我觉得有点暗"},
     ]
     with pytest.raises(ValueError, match="unsupported residential observation schema"):
@@ -225,3 +225,32 @@ def test_room_with_tied_model_scores_requests_clarification(monkeypatch):
     assert reply["target"] == reply["action"] == "clarify"
     assert reply["reason"] == "tied_model_scores" and reply["inference_ms"] == 10
     assert reply["executed"] is False
+
+
+@pytest.mark.parametrize(("scope", "expected"), [("room", "list_devices"), ("device", "clarify")])
+def test_room_pair_only_uses_target_scores_for_single_device_requests(monkeypatch, scope, expected):
+    import sys
+    from types import SimpleNamespace
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    text = "看看这屋里装了哪些东西"
+    scorer = object.__new__(preview.Scorer)
+    engine = SimpleNamespace(max_batch_size=1, template=SimpleNamespace(truncation_strategy="left"))
+    scorer.engine = engine
+
+    def score_batch(current, questions):
+        assert current is engine and engine.max_batch_size == 2
+        assert engine.template.truncation_strategy == "raise"
+        assert len(questions) == 2 and all(state["用户原话"] == text for state, _ in questions)
+        first, second = [q["options"] for _, q in questions]
+        scope_scores = [0.0] * len(first)
+        scope_scores[0 if scope == "room" else 1] = 1.0
+        return [scope_scores, [1 / len(second)] * len(second)], 71
+
+    monkeypatch.setitem(sys.modules, "home_target_score", SimpleNamespace(score_option_batch=score_batch))
+    room = dict(room_turn=True, observed_at="2026-12-08T00:00:00Z",
+                devices=[dict(label="灯1", display_name="阅读灯", product_type=3, online=True, state={"power": False})])
+    result = scorer.observed_room(text, room)
+    assert result["action"] == expected and result["inference_ms"] == 71
+    assert result["executed"] is False
+    assert engine.max_batch_size == 1 and engine.template.truncation_strategy == "left"

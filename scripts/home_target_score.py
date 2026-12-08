@@ -45,23 +45,34 @@ def load_engine(model, adapter):
     return engine
 
 
-def score_options(engine, state, question):
+def score_option_batch(engine, items):
+    """Score each independent question as its own record in one engine call."""
     import home_swift_plugin
     import torch
     from swift.infer_engine import RequestConfig
 
-    request = home_swift_plugin.home_decision_request(state, question)
+    requests = [home_swift_plugin.home_decision_request(state, question) for state, question in items]
     torch.cuda.synchronize()
     started = time.perf_counter()
-    response = engine.infer([request], RequestConfig(stream=False), use_tqdm=False)[0]
+    responses = engine.infer(requests, RequestConfig(stream=False), use_tqdm=False)
     torch.cuda.synchronize()
     elapsed = (time.perf_counter() - started) * 1000
-    if isinstance(response, Exception):
-        raise response
-    content = response.choices[0].message.content
-    if isinstance(content, str):
-        content = json.loads(content)
-    return {"probabilities": content[0]["probs"], "latency_ms": elapsed}
+    if len(responses) != len(requests):
+        raise ValueError("missing decision response")
+    distributions = []
+    for response in responses:
+        if isinstance(response, Exception):
+            raise response
+        content = response.choices[0].message.content
+        if isinstance(content, str):
+            content = json.loads(content)
+        distributions.append(content[0]["probs"])
+    return distributions, elapsed
+
+
+def score_options(engine, state, question):
+    (probabilities,), elapsed = score_option_batch(engine, [(state, question)])
+    return {"probabilities": probabilities, "latency_ms": elapsed}
 
 
 def main():

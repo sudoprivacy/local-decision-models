@@ -69,6 +69,8 @@ def database():
     db.execute("CREATE TABLE IF NOT EXISTS batches (code TEXT PRIMARY KEY, actor TEXT, thread TEXT, "
                "source TEXT, created REAL, plan TEXT, state TEXT, UNIQUE(actor,thread,source))")
     db.execute("CREATE TABLE IF NOT EXISTS batch_items (code TEXT, seq INTEGER, data TEXT, PRIMARY KEY(code,seq))")
+    db.execute("CREATE TABLE IF NOT EXISTS batch_confirmations (code TEXT PRIMARY KEY, actor TEXT, "
+               "thread TEXT, message TEXT, UNIQUE(actor,thread,message))")
     return db
 
 
@@ -90,23 +92,55 @@ def preview(code, plan):
     names = [m["name"] if "name" in m else f'{m["label"]}第{m["channel"]}路' for m in targets]
     verb = {"turn_on": "开灯", "turn_off": "关灯", "close_contact": "闭合触点", "open_contact": "断开触点"}[plan["action"]]
     return (f'待确认 · 批量预览 · {verb} · {len(targets)} 项：' + "、".join(names)
-            + f'。\n请核对设备后直接回复「确认执行」；也可以发送「确认批量 {code}」。确认前设备保持原状。')
+            + f'。\n核对后可直接回复，也可在稍后的回复中附上确认码 {code}。')
 
 
 def reviewed_code(db, policy, source, rendered):
     row = db.execute("SELECT code,plan FROM batches WHERE actor=? AND thread=? AND source=?",
                      (policy["actor"], policy["thread"], source)).fetchone()
-    if row and rendered == preview(row["code"], json.loads(row["plan"])):
-        return row["code"]
+    if row and isinstance(rendered, str):
+        code = row["code"]
+        current = preview(code, json.loads(row["plan"]))
+        # Previously displayed proposals can still be present in a reopened chat.
+        legacy = current.split("\n", 1)[0] + f"\n请核对设备后直接回复「确认执行」；也可以发送「确认批量 {code}」。确认前设备保持原状。"
+        if rendered in (current, legacy):
+            return code
+
+
+def review_context(db, policy, code):
+    now = time.time()
+    row = db.execute("SELECT plan FROM batches WHERE actor=? AND thread=? AND code=? AND state='pending' "
+                     "AND created BETWEEN ? AND ?", (policy["actor"], policy["thread"], code, now - 300, now)).fetchone()
+    if row is not None:
+        plan = json.loads(row["plan"])
+        return {"group": plan["group"], "action": plan["action"], "member_count": len(plan["members"])}
+
+
+def cancel(db, policy, code):
+    with db:
+        return db.execute("UPDATE batches SET state='cancelled' WHERE actor=? AND thread=? AND code=? "
+                          "AND state='pending'", (policy["actor"], policy["thread"], code)).rowcount == 1
 
 
 
-def claim(db, policy, code):
+def confirmed_code(db, policy, message):
+    row = db.execute("SELECT code FROM batch_confirmations WHERE actor=? AND thread=? AND message=?",
+                     (policy["actor"], policy["thread"], message)).fetchone()
+    return row["code"] if row else None
+
+
+def claim(db, policy, code, message):
     with db:
         updated = db.execute("UPDATE batches SET state='running' WHERE code=? AND actor=? AND thread=? "
                              "AND state='pending' AND created BETWEEN ? AND ?",
                              (code, policy["actor"], policy["thread"], time.time() - 300, time.time())).rowcount
         if updated != 1:
+            return None
+        try:
+            db.execute("INSERT INTO batch_confirmations VALUES (?,?,?,?)",
+                       (code, policy["actor"], policy["thread"], message))
+        except sqlite3.IntegrityError:
+            db.rollback()
             return None
         return json.loads(db.execute("SELECT plan FROM batches WHERE code=?", (code,)).fetchone()[0])
 
