@@ -684,7 +684,18 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
                 self.assertIn("旧操作待核对", self.turn(server.server_port))
                 response["executed"] = None
                 self.assertIn("执行结果待核对", self.turn(server.server_port))
-                self.assertEqual(len(requests), 15)
+                from langchain_core.messages import AIMessage, HumanMessage
+
+                opened = AIMessage(content="", additional_kwargs={"office_lamp_restore_ref": "open"})
+                undo = HumanMessage(content="恢复办公室演示灯", id="undo")
+                restore = SimpleNamespace(state={"messages": [opened, undo]})
+                response = dict(environment="fixture", status="pending_reconciliation", executed=None,
+                                restore_confirmation_expired=True)
+                self.assertIn("发出恢复指令前停止", self.route(restore).result[0].content)
+                self.assertEqual(requests[-1]["restore_for"], "open")
+                response["gateway_ack"] = True
+                self.assertIn("执行结果待核对", self.route(restore).result[0].content)
+                self.assertEqual(len(requests), 17)
             finally:
                 server.shutdown()
                 worker.join()

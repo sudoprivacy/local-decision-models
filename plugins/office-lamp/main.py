@@ -1222,6 +1222,11 @@ def request_lamp(request, policy, message, history, text, *, recheck_open=False,
                 "restore_unmatched": "此次恢复未匹配当前开灯记录，请核对现场账本",
             }
             status = receipt["status"]
+            if status == "pending_reconciliation" and receipt.get("restore_confirmation_expired") is True:
+                if (not body.get("restore_for") or "executed" not in receipt
+                        or receipt["executed"] is not None or "gateway_ack" in receipt):
+                    raise ValueError("inconsistent restore receipt")
+                summary[status] = "本轮开灯的恢复确认已过期，现场程序在发出恢复指令前停止。请核对灯态并结清原记录。"
             if status == "observation_failed" and receipt.get("prior_lamp_trial_pending") is True:
                 if receipt.get("executed") is not False:
                     raise ValueError("inconsistent preparation receipt")

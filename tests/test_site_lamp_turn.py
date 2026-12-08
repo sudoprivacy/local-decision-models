@@ -634,8 +634,8 @@ def test_same_native_manual_closure_releases_only_future_messages(tmp_path):
     assert calls == ["prepare", "apply", "prepare", "apply"]
 
 
-@pytest.mark.parametrize("restore_attempted", [False, True])
-def test_manual_close_after_uncertain_restore_releases_only_new_open(tmp_path, restore_attempted):
+@pytest.mark.parametrize("restore_attempted,expired", [(False, False), (True, False), (False, True)])
+def test_manual_close_after_uncertain_restore_releases_only_new_open(tmp_path, restore_attempted, expired):
     cfg = dict(actor="a", thread="t", environment="fixture", ledger=tmp_path / "turn.sqlite",
                grant="g", grant_mode="repeatable", expires_at=time.time() + 300)
     base = dict(trial_id="first-trial", requested_power="on", restore_power="off")
@@ -651,6 +651,9 @@ def test_manual_close_after_uncertain_restore_releases_only_new_open(tmp_path, r
         if action == "apply":
             return dict(base, status="applied", write_attempts_upper_bound=1, last_write_acknowledged=True)
         if action == "restore":
+            if expired:
+                raise site.FieldProcessError(subprocess.CompletedProcess(
+                    [], 1, stdout=b'{"error_code":"lamp_confirmation_expired"}'))
             if not restore_attempted:
                 raise ValueError("No usable restore receipt")
             return dict(base, status="manual_recovery", write_attempts_upper_bound=2, last_write_acknowledged=False)
@@ -669,6 +672,10 @@ def test_manual_close_after_uncertain_restore_releases_only_new_open(tmp_path, r
         site.reconcile_closed_open(cfg, device)
     pending = turn("undo", restore="first")
     assert pending["status"] == "pending_reconciliation" and pending["executed"] is None
+    assert pending.get("restore_confirmation_expired", False) is expired
+    if expired:
+        with pytest.raises(ValueError):
+            site.reconcile_closed_open(cfg, lambda *_: {**closed, "write_attempts_upper_bound": 2})
     held = turn("before-close")
     assert held["status"] == "restore_required"
     for change in ({"status": "manual_recovery"}, {"trial_id": "unrelated"}, {"restore_power": "on"},
