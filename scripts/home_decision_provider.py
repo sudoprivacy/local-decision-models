@@ -211,6 +211,10 @@ class Scorer:
                     or type(get_scoring_head(engine.model)) is not JevVerbalizerHead):
                 raise ValueError("Last-token projection requires the Qwen3.5 JEV scoring head")
             engine.model.register_forward_pre_hook(last_token_readout, with_kwargs=True)
+        if getattr(self.args, "prefill_graph", False):
+            from home_prefill_graph import enable_prefill_graph
+
+            enable_prefill_graph(engine.model)
         self.engine = engine
         self.last_use = time.monotonic()
         logging.info("Checkpoint load completed in %.0f ms", (time.perf_counter() - start) * 1000)
@@ -585,6 +589,8 @@ def main():
                         help="Expand the loaded NF4 weights to bfloat16 in GPU memory once per load.")
     parser.add_argument("--last-token-readout", action="store_true",
                         help="Project just the last token for left-padded JEV inference of 900 tokens or more.")
+    parser.add_argument("--prefill-graph", action="store_true",
+                        help="Use the pinned CUDA graph of the PyTorch row updates for single-request Qwen3.5 prefill.")
     args = parser.parse_args()
     if args.idle_seconds < 0:
         parser.error("idle-seconds cannot be negative")

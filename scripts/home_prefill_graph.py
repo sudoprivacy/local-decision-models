@@ -1,0 +1,162 @@
+# Copyright 2025 The Qwen Team and The HuggingFace Inc. team. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Optional single-request prefill for the office Qwen3.5 inference worker.
+
+Adapted from Transformers 5.8.1. The chunk-local row recurrence replays the
+original PyTorch operations in a CUDA graph. Other shapes and cache modes use Transformers.
+"""
+
+import hashlib
+import inspect
+from functools import partial
+
+import torch
+from torch.nn import functional as F
+from transformers.models.qwen3_5.modeling_qwen3_5 import (
+    Qwen3_5GatedDeltaNet,
+    l2norm,
+    torch_chunk_gated_delta_rule,
+)
+
+
+def _update_rows(attn):
+    for index in range(1, attn.shape[-1]):
+        row = attn[..., index, :index].clone()
+        sub = attn[..., :index, :index].clone()
+        attn[..., index, :index] = row + (row.unsqueeze(-1) * sub).sum(-2)
+
+
+class _RowGraphs:
+    """Share captures across layers of one serial inference worker."""
+
+    def __init__(self):
+        self.entries = {}
+
+    def __call__(self, attn):
+        current = torch.cuda.current_stream(attn.device)
+        key = (attn.device, current.cuda_stream, attn.dtype, attn.shape)
+        if key not in self.entries:
+            if len(self.entries) >= 12 or not attn.is_contiguous():
+                _update_rows(attn)
+                return
+            with torch.cuda.device(attn.device):
+                static = torch.empty_like(attn)
+                static.copy_(attn)
+                side = torch.cuda.Stream(device=attn.device)
+                side.wait_stream(current)
+                with torch.cuda.stream(side):
+                    _update_rows(static)
+                current.wait_stream(side)
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, stream=side):
+                    _update_rows(static)
+            self.entries[key] = static, graph
+        static, graph = self.entries[key]
+        static.copy_(attn)
+        graph.replay()
+        attn.copy_(static)
+
+
+def _graph_prefill(
+    update_rows,
+    query,
+    key,
+    value,
+    g,
+    beta,
+    chunk_size=64,
+    initial_state=None,
+    output_final_state=False,
+    use_qk_l2norm_in_kernel=False,
+):
+    if (
+        torch.is_grad_enabled() or initial_state is not None or output_final_state or chunk_size != 64
+        or not query.is_cuda or query.dtype != torch.bfloat16 or query.shape[0] != 1
+        or not 1 <= query.shape[1] <= 2048
+    ):
+        return torch_chunk_gated_delta_rule(
+            query, key, value, g, beta, chunk_size, initial_state, output_final_state, use_qk_l2norm_in_kernel,
+        )
+    initial_dtype = query.dtype
+    if use_qk_l2norm_in_kernel:
+        query = l2norm(query, dim=-1, eps=1e-6)
+        key = l2norm(key, dim=-1, eps=1e-6)
+    query, key, value, beta, g = [
+        x.transpose(1, 2).contiguous().to(torch.float32) for x in (query, key, value, beta, g)
+    ]
+
+    batch_size, num_heads, sequence_length, k_head_dim = key.shape
+    v_head_dim = value.shape[-1]
+    pad_size = (chunk_size - sequence_length % chunk_size) % chunk_size
+    query = F.pad(query, (0, 0, 0, pad_size))
+    key = F.pad(key, (0, 0, 0, pad_size))
+    value = F.pad(value, (0, 0, 0, pad_size))
+    beta = F.pad(beta, (0, pad_size))
+    g = F.pad(g, (0, pad_size))
+    total_sequence_length = sequence_length + pad_size
+    scale = 1 / (query.shape[-1] ** 0.5)
+    query = query * scale
+
+    v_beta = value * beta.unsqueeze(-1)
+    k_beta = key * beta.unsqueeze(-1)
+    # reshape to chunks
+    query, key, value, k_beta, v_beta = [
+        x.reshape(x.shape[0], x.shape[1], -1, chunk_size, x.shape[-1]) for x in (query, key, value, k_beta, v_beta)
+    ]
+    g = g.reshape(g.shape[0], g.shape[1], -1, chunk_size)
+    mask = torch.triu(torch.ones(chunk_size, chunk_size, dtype=torch.bool, device=query.device), diagonal=0)
+
+    # chunk decay
+    g = g.cumsum(dim=-1)
+    decay_mask = ((g.unsqueeze(-1) - g.unsqueeze(-2)).tril().exp().float()).tril()
+    attn = -((k_beta @ key.transpose(-1, -2)) * decay_mask).masked_fill(mask, 0)
+    update_rows(attn)
+    attn = attn + torch.eye(chunk_size, dtype=attn.dtype, device=attn.device)
+    value = attn @ v_beta
+    k_cumdecay = attn @ (k_beta * g.exp().unsqueeze(-1))
+    last_recurrent_state = value.new_zeros((batch_size, num_heads, k_head_dim, v_head_dim))
+    core_attn_out = torch.zeros_like(value)
+
+    # for each chunk
+    for i in range(0, total_sequence_length // chunk_size):
+        q_i, k_i, v_i = query[:, :, i], key[:, :, i], value[:, :, i]
+        attn = q_i @ k_i.transpose(-1, -2) * decay_mask[:, :, i]
+        v_prime = (k_cumdecay[:, :, i]) @ last_recurrent_state
+        v_new = v_i - v_prime
+        attn_inter = (q_i * g[:, :, i, :, None].exp()) @ last_recurrent_state
+        core_attn_out[:, :, i] = attn_inter + attn @ v_new
+        last_recurrent_state = (
+            last_recurrent_state * g[:, :, i, -1, None, None].exp()
+            + (k_i * (g[:, :, i, -1, None] - g[:, :, i]).exp()[..., None]).transpose(-1, -2) @ v_new
+        )
+
+    core_attn_out = core_attn_out.reshape(core_attn_out.shape[0], core_attn_out.shape[1], -1, core_attn_out.shape[-1])
+    core_attn_out = core_attn_out[:, :, :sequence_length]
+    core_attn_out = core_attn_out.transpose(1, 2).contiguous().to(initial_dtype)
+    return core_attn_out, None
+
+
+def enable_prefill_graph(model):
+    """Install on the pinned fallback only. Leave other models and fast kernels alone."""
+    digest = hashlib.sha256(inspect.getsource(torch_chunk_gated_delta_rule).encode()).hexdigest()
+    layers = [m for m in model.modules() if isinstance(m, Qwen3_5GatedDeltaNet)]
+    if digest != "b0541ee0e4e9d1a5c719faa1f544a4bb4561229337418e2263253df38cd691e9" or not layers:
+        raise ValueError("Unsupported Qwen3.5 gated delta implementation for captured row operations")
+    if any(layer.chunk_gated_delta_rule is not torch_chunk_gated_delta_rule for layer in layers):
+        raise ValueError("Prefill graph requires the stock PyTorch gated delta rule")
+    update_rows = _RowGraphs()
+    prefill = partial(_graph_prefill, update_rows)
+    for layer in layers:
+        layer.chunk_gated_delta_rule = prefill
