@@ -875,6 +875,65 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
         ctx = scores.policy_context(**posted, policy_digest=digest)
         self.assertEqual(scores.verify_channel(key, signed, ctx)["model_action"], "close_contact")
 
+    def test_readable_room_properties_reach_the_model_without_a_write_grant(self):
+        from datetime import datetime, timezone
+        from langchain_core.messages import AIMessage, HumanMessage
+        from unittest.mock import Mock
+
+        requests = []
+        row = dict(label="开关面板1", product_type=13, online=True, state={"backlight_on": True})
+        modes = {"/room-property-observation": 200, "/room-observation": 200}
+        class Field(BaseHTTPRequestHandler):
+            def do_POST(self):
+                requests.append(self.path)
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                self.send_response(modes[self.path])
+                self.end_headers()
+                if modes[self.path] == 200:
+                    device = row if self.path == "/room-property-observation" else {**row, "state": {}}
+                    self.wfile.write(json.dumps(dict(request_id=body["request_id"], devices=[device],
+                        observed_at=datetime.now(timezone.utc).isoformat())).encode())
+            def log_message(self, *args):
+                pass
+
+        with HTTPServer(("127.0.0.1", 0), Field) as server:
+            worker = threading.Thread(target=server.serve_forever)
+            worker.start()
+            try:
+                self.binding.write_text(json.dumps(dict(actor="test-user", thread="test-thread", room_advice=True,
+                    status={"host": "127.0.0.1", "port": server.server_port, "service_key": "fixture"})))
+                text = "把面板上的小指示灯关了吧"
+                def decide(messages, *, config):
+                    self.assertIn(self.route.__globals__["TAG_NOSTREAM"], config["tags"])
+                    self.assertEqual(messages[-1].content, text)
+                    snapshot = json.loads(messages[0].content.split("\n", 1)[1])
+                    state = snapshot["devices"][0]["state"]
+                    self.assertEqual(state, {"backlight_on": True} if modes["/room-property-observation"] == 200 else {})
+                    action = "backlight_off" if state.get("backlight_on") else "clarify"
+                    target = "clarify" if action == "clarify" else row["label"]
+                    return AIMessage(content=json.dumps(dict(model="home-decision-9b", mode="advice", executed=False,
+                        observed_at=snapshot["observed_at"], target=target, action=action, act_now=True, inference_ms=2)))
+                model = Mock(model_name="home-decision-9b", openai_api_base="http://127.0.0.1:18769/v1")
+                model.invoke.side_effect = decide
+                request = SimpleNamespace(model=model, state={"messages": [HumanMessage(content=text, id="indicator")]})
+                writer = Mock()
+                with patch.dict(self.route.__globals__, {"request_property": writer}):
+                    for code, expected, paths in [
+                        (200, "本次为预览", ["/room-property-observation"]),
+                        (404, "请说明", ["/room-property-observation", "/room-observation"]),
+                        (403, "读取授权", ["/room-property-observation"]),
+                    ]:
+                        requests.clear()
+                        modes["/room-property-observation"] = code
+                        with self.subTest(status=code):
+                            self.assertIn(expected, self.route(request).result[0].content)
+                            self.assertEqual(requests, paths)
+                            writer.assert_not_called()
+                    self.assertEqual(model.invoke.call_count, 2)
+            finally:
+                server.shutdown()
+                worker.join()
+
     def test_backlight_query_reads_again_after_model_selects_the_panel(self):
         from langchain_core.messages import AIMessage
         from unittest.mock import Mock
