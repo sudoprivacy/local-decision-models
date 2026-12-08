@@ -369,7 +369,10 @@ def select_room_turn(text, snapshot, choose, review=None, *, choose_pair=None):
         return key
 
     def result(target, action, **details):
-        return {"target": target, "action": action, "inference_ms": elapsed, **({"act_now": True} if act_now else {}), **details}
+        decision = {"target": target, "action": action, "inference_ms": elapsed, **details}
+        if act_now and action not in SPECIAL and (action != "keep" or details.get("open_first")):
+            decision["act_now"] = True
+        return decision
 
     scopes = {
         "room": "查询房间里有哪些、多少台设备或获取设备清单",
@@ -463,11 +466,11 @@ def select_room_turn(text, snapshot, choose, review=None, *, choose_pair=None):
         pattern = r"(?<![0-9.])([0-9]{1,3})\s*[%％]" if percent else r"(?<![0-9.])([0-9]{4})\s*(?:[Kk]|开尔文)"
         low, high = (0 if kind == 6 else 1, 100) if percent else (2700, 6500)
         values = {int(v) for v in re.findall(pattern, text) if low <= int(v) <= high}
-        if not values:
-            return result(target, action)
-        goal = pick(context, "选择用户明确要求的绝对目标数值。相对改变量不可当作目标值。",
-                    {**{v: f"目标为 {v}{unit}" for v in sorted(values)[:14]},
-                     "other": "相对调整、其他或不明确"})
+        goal = "other"
+        if values:
+            goal = pick(context, "选择用户明确要求的绝对目标数值。相对改变量不可当作目标值。",
+                        {**{v: f"目标为 {v}{unit}" for v in sorted(values)[:14]},
+                         "other": "相对调整、其他或不明确"})
         if goal != "other":
             if kind == 3:
                 prop = "brightness_percent" if percent else "color_temperature_kelvin"
@@ -479,6 +482,10 @@ def select_room_turn(text, snapshot, choose, review=None, *, choose_pair=None):
                 adjustment = pick({"已选目标": target, "当前数值": current, "目标数值": goal, "单位": unit},
                                   "比较这盏灯的当前值和目标值，应采取哪个动作？",
                                   {**options, "keep": "当前数值等于目标数值，保持不变", "clarify": "无法确定"})
+                if adjustment == "clarify":
+                    return result(target, "clarify")
                 return result(target, adjustment, value=goal, **({"open_first": True} if action == "open_kelvin" else {}))
             return result(target, action, value=goal)
+        if action == "open_kelvin":
+            return result(target, "clarify")
     return result(target, action)

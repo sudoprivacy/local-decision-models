@@ -224,3 +224,33 @@ def test_model_can_decline_even_the_only_group(monkeypatch, names, groups):
         return "clarify", 1
 
     assert select_power_group(text, room, choose) == {"target": "clarify", "action": "clarify", "inference_ms": 2}
+
+
+@pytest.mark.parametrize("text,choices,expected", [
+    ("把阅读灯调暖些", [], {"action": "clarify"}),
+    ("打开阅读灯并调到9000K", [], {"action": "clarify"}),
+    ("阅读灯的4100K只是举例", ["other"], {"action": "clarify"}),
+    ("打开阅读灯并调到4100K", [4100, "clarify"], {"action": "clarify"}),
+    ("打开阅读灯并调到4100K", [4100, "keep"],
+     {"action": "keep", "value": 4100, "open_first": True, "act_now": True}),
+    ("打开阅读灯并调到3700K", [3700, "warmer"],
+     {"action": "warmer", "value": 3700, "open_first": True, "act_now": True}),
+])
+def test_compound_open_requires_a_resolved_kelvin_argument(monkeypatch, text, choices, expected):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    from home_room_selection import select_room_turn
+
+    room = {"observed_at": "2026-01-01T00:00:00Z", "devices": [{
+        "label": "灯1", "display_name": "阅读灯", "product_type": 3, "online": True,
+        "state": {"power": False, "color_temperature_kelvin": 4100},
+    }]}
+    answers = iter(["device", "灯1", "open_kelvin", "now", *choices])
+
+    def choose(context, question, options):
+        assert context["用户原话"] == text
+        answer = next(answers)
+        assert answer in options
+        return answer, 1
+
+    result = select_room_turn(text, room, choose)
+    assert result == {"target": "灯1", "inference_ms": 4 + len(choices), **expected}
