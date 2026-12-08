@@ -172,3 +172,55 @@ def test_numeric_lamp_decision_keeps_whole_room_and_compares_one_property(
         assert len(options) == 4
     else:
         assert "当前数值" not in context and context["用户原话"] == raw
+
+
+@pytest.mark.parametrize("paired", [False, True])
+def test_mentioned_lamp_does_not_remove_other_targets(monkeypatch, paired):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    from home_room_selection import select_room_turn
+
+    text = "阅读灯别动，另一盏现在亮着吗？"
+    room = {"observed_at": "2026-01-01T00:00:00Z", "devices": [
+        {"label": label, "display_name": name, "product_type": 3, "online": True, "state": {"power": False}}
+        for label, name in [("灯1", "阅读灯"), ("灯2", "壁灯")]
+    ]}
+    def choose(context, question, options):
+        assert context["用户原话"] == text
+        if "device" in options:
+            return "device", 1
+        if "灯1" in options:
+            assert set(context["房间设备"]) == {"灯1", "灯2"}
+            assert {"灯1", "灯2", "clarify"} <= options.keys()
+            return "灯2", 1
+        assert "read" in options
+        return "read", 1
+
+    def choose_pair(requests):
+        choices = [choose(*args)[0] for args in requests]
+        return choices, 1
+
+    result = select_room_turn(text, room, choose, choose_pair=choose_pair if paired else None)
+    assert (result["target"], result["action"]) == ("灯2", "read")
+
+
+@pytest.mark.parametrize("names,groups", [
+    (["阅读灯", "射灯"], {"全部灯具", "全部阅读灯", "全部射灯"}),
+    ([None, None], {"全部灯具"}),
+])
+def test_model_can_decline_even_the_only_group(monkeypatch, names, groups):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    from home_room_selection import select_power_group
+
+    text = "把走廊的那一组关掉"
+    room = {"devices": [
+        {"label": f"灯{i}", "product_type": 3, **({"display_name": name} if name else {})}
+        for i, name in enumerate(names)
+    ]}
+    def choose(context, question, options):
+        assert context["用户原话"] == text
+        if 3 in options:
+            return 3, 1
+        assert set(options) == groups | {"clarify"}
+        return "clarify", 1
+
+    assert select_power_group(text, room, choose) == {"target": "clarify", "action": "clarify", "inference_ms": 2}

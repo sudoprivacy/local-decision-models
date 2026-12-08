@@ -67,9 +67,6 @@ def select_power_group(text, snapshot, choose):
                if any(rows[0]["product_type"] == kind for rows in groups.values())}
     category, class_ms = choose({"用户原话": text}, "用户点名的是哪种设备？", present)
     groups = {name: rows for name, rows in groups.items() if rows[0]["product_type"] == category}
-    # A singleton family has no second alias to establish it as a category.
-    # Offer it when the utterance names that family, alongside the whole class.
-    groups = {key: rows for key, rows in groups.items() if len(rows) > 1 or key[2:] in text}
     if not groups:
         return {"target": "clarify", "action": "clarify", "inference_ms": class_ms}
     names = {g: [r.get("display_name", r["label"]) for r in rows] for g, rows in groups.items()}
@@ -82,11 +79,7 @@ def select_power_group(text, snapshot, choose):
     if "全部灯具" in choices:
         choices["全部灯具"] = "办公室所有的灯，不限灯具种类"
     choices["clarify"] = "点名的设备组合不在这些分组中"
-    if len(groups) == 1:
-        selected, = groups
-        elapsed = 0
-    else:
-        selected, elapsed = choose(inputs, "按用户点名的类别，选择操作对象。开关指开关面板，灯具指灯。", choices)
+    selected, elapsed = choose(inputs, "按用户点名的类别，选择操作对象。开关指开关面板，灯具指灯。", choices)
     elapsed += class_ms
     if selected == "clarify":
         return {"target": "clarify", "action": "clarify", "inference_ms": elapsed}
@@ -387,17 +380,14 @@ def select_room_turn(text, snapshot, choose, review=None, *, choose_pair=None):
         "unsupported": "超出本房间设备和能力",
     }
     scope_context = {"房间设备": [row.get("display_name", row["label"]) for row in snapshot["devices"]]}
-    references = [label for label, row in devices.items()
-                  if label in text or (row.get("网关名称") and row["网关名称"] in text)]
     if review is not None:
         scopes.update(confirm_plan="同意现在原样执行上一份已展示的批量清单",
                       cancel_plan="取消这份清单或要求先别执行")
         scope_context["待确认的上一份清单"] = review
     scope_question = "本句话请求的范围或处理方式是什么？"
-    candidates = references if len(references) == 1 else devices
-    labels = {name: "选择" + name + "（" + devices[name].get("网关名称", devices[name]["类型"]) +
-              ("，演示灯" if devices[name].get("演示灯") else "") + "）" for name in candidates}
-    target_context = {"房间设备": {name: devices[name] for name in candidates}, "原话提及的登记设备": references}
+    labels = {name: "选择" + name + "（" + row.get("网关名称", row["类型"]) +
+              ("，演示灯" if row.get("演示灯") else "") + "）" for name, row in devices.items()}
+    target_context = {"房间设备": devices}
     target_question = "用户所指的设备是哪一台？"
     target_options = {**labels, **SPECIAL}
     if choose_pair is None:
