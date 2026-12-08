@@ -32,10 +32,10 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
         cfg = {"configurable": {"thread_id": "test-thread", "user": "test-user"}}
         self.enterContext(patch.dict(self.route.__globals__, {"runtime_config": lambda _: cfg}))
 
-    def turn(self, port):
+    def turn(self, port, *, command="打开办公室演示灯", history=()):
         # Field transport tests below exercise socket and ACK handling after the model decision.
         policy = dict(actor="test-user", thread="test-thread", host="127.0.0.1", port=port, service_key="test")
-        return self.route.__globals__["request_lamp"](None, policy, "test-turn", [], "打开办公室演示灯").result[0].content
+        return self.route.__globals__["request_lamp"](None, policy, "test-turn", history, command).result[0].content
 
     def test_stream_emits_only_the_field_receipt_after_two_model_decisions(self):
         from langchain_core.language_models.fake_chat_models import FakeListChatModel
@@ -780,17 +780,15 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
                 self.assertIn("旧操作待核对", self.turn(server.server_port))
                 response["executed"] = None
                 self.assertIn("执行结果待核对", self.turn(server.server_port))
-                from langchain_core.messages import AIMessage, HumanMessage
+                from langchain_core.messages import AIMessage
 
                 opened = AIMessage(content="", additional_kwargs={"office_lamp_restore_ref": "open"})
-                undo = HumanMessage(content="恢复办公室演示灯", id="undo")
-                restore = SimpleNamespace(state={"messages": [opened, undo]})
                 response = dict(environment="fixture", status="pending_reconciliation", executed=None,
                                 restore_confirmation_expired=True)
-                self.assertIn("发出恢复指令前停止", self.route(restore).result[0].content)
+                self.assertIn("发出恢复指令前停止", self.turn(server.server_port, command="恢复办公室演示灯", history=[opened]))
                 self.assertEqual(requests[-1]["restore_for"], "open")
                 response["gateway_ack"] = True
-                self.assertIn("执行结果待核对", self.route(restore).result[0].content)
+                self.assertIn("执行结果待核对", self.turn(server.server_port, command="恢复办公室演示灯", history=[opened]))
                 self.assertEqual(len(requests), 17)
             finally:
                 server.shutdown()
