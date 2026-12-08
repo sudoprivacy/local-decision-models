@@ -193,9 +193,6 @@ def room_state(snapshot):
     }, kinds
 
 
-CONTACT_REQUEST = re.compile(
-    r"(?:请)?(?:闭合|断开)办公室(?:的)?((双路继电器|开关面板)[1-9][0-9]?)(?:的)?第([1-6])路(?:的)?(?:触点|接点)?[。！!]?"
-)
 LAMP_POWER = re.compile(r"(?:请)?(?:打开|关闭)(?:办公室(?:的)?)?([\w -]{1,50}?)[。！!]?")
 LAMP_SETTING = re.compile(
     r"(?:请)?(?:把|将)?(?:办公室(?:的)?)?([\w -]{1,50}?)(?:的)?(亮度|色温)"
@@ -244,34 +241,44 @@ def named_lamp_power_observation(text, target, devices):
     return {"user_request": text, "device": name, "current_power": "开" if row["power"] else "关"}
 
 
-def contact_observation(text, target, kind, device):
-    """Use a scoped observation only for the exact contact named in this turn."""
-    match = CONTACT_REQUEST.fullmatch(text.strip())
-    if not match or match[1] != target or device["在线"] is not True:
-        return None
-    expected_kind = 7 if match[2] == "双路继电器" else 13
-    if kind != expected_kind or (kind == 7 and int(match[3]) > 2):
-        return None
-    channels = device.get("channel_power")
-    closed = channels.get(match[3]) if isinstance(channels, dict) else None
-    if type(closed) is not bool:
-        return None
-    return {
-        "user_request": text,
-        "device": target,
-        "channel": int(match[3]),
-        "current_contact": "闭合" if closed else "断开",
-    }
+def select_panel_action(text, target, device, choose):
+    """Score the physical control first, then its action using its observed state."""
+    channels = device.get("channel_power") or {}
+    indicator = device.get("backlight_on")
+    components = {}
+    if type(indicator) is bool:
+        components["backlight"] = "设备自身的背光、按键指示灯或定位灯"
+    for number in channels:
+        components[number] = f"第 {number} 路输出触点 / 负载开关"
+    components.update(overview="询问整台设备的当前状态", **SPECIAL)
+    common = {"用户原话": text, "选中的设备": target}
+    component, elapsed = choose(common, "用户指的是该设备的哪项功能，或需要其他处理？", components)
+    if component == "overview":
+        return "read", None, elapsed
+    if component in SPECIAL:
+        return component, None, elapsed
+    if component not in components:
+        raise ValueError("unknown panel component")
+    if component == "backlight":
+        context = {**common, "控制对象": "面板或控制器自身的指示灯", "背光当前开启": indicator}
+        options = {**BACKLIGHT_OPERATIONS, "keep": "保持当前背光", **SPECIAL}
+    else:
+        context = {**common, "控制对象": "输出触点", "通道": component, "当前闭合": channels[component]}
+        options = {"read": "查询这一路的开关状态", "keep": "保持当前状态", **SPECIAL}
+        if type(channels[component]) is bool:
+            options.update(close_contact="现在闭合这一路触点", open_contact="现在断开这一路触点")
+    action, delay = choose(context, "根据整句原话和当前状态，现在应该做什么？", options)
+    if action not in options:
+        raise ValueError("unknown panel action")
+    return action, int(component) if component in channels else None, elapsed + delay
 
 
 def select_room_action(text, snapshot, choose, *, include_inventory=True, include_groups=False):
     state, kinds = room_state(snapshot)
-    backlight = "背光" in text
-    if backlight:
-        for kind in (7, 13):
-            if any(pt == kind and type(state["设备"][name].get("backlight_on")) is bool
-                   for name, pt in kinds.items()):
-                state["各类型能力"][KINDS[kind]] += list(BACKLIGHT_OPERATIONS.values())
+    for panel_kind in (7, 13):
+        if any(kind == panel_kind and type(state["设备"][name].get("backlight_on")) is bool
+               for name, kind in kinds.items()):
+            state["各类型能力"][KINDS[panel_kind]] += list(BACKLIGHT_OPERATIONS.values())
     inputs = {**state, "用户原话": text}
     setting = lamp_setting(text)
     named = unique_lamp(setting[0], state["设备"]) if setting else None
@@ -284,10 +291,7 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
         batch_scope, scope_ms = choose({"用户原话": text}, "请求属于哪一种操作范围？",
                                        {True: "批量操作：开关全部同类灯具；闭合或断开多个面板或继电器的触点",
                                         False: "其他请求：单个设备、查询、否定、将来执行或没有要求立即操作"})
-        # A fully qualified contact address bounds the request to one channel.
-        # Keep target and action scoring on the original utterance for that address.
-        exact_contact = CONTACT_REQUEST.fullmatch(text.strip())
-        if batch_scope is True and not exact_contact:
+        if batch_scope is True:
             batch = select_power_group(text, snapshot, choose)
             batch["inference_ms"] += scope_ms
             return batch
@@ -336,25 +340,12 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
                     "keep": "当前电源已处于要求的状态，保持不变",
                     "clarify": "请用户明确所需操作",
                 }
-        elif backlight and kinds[target] in (7, 13):
-            device = state["设备"][target]
-            # A request about indicator lighting must never choose a load contact.
-            options = {**BACKLIGHT_OPERATIONS, "keep": "保持当前背光", **SPECIAL}
-            if type(device.get("backlight_on")) is bool:
-                context = {"用户原话": text, "选中的设备": target, "背光当前开启": device["backlight_on"]}
-                question = "根据原话和当前背光状态，应如何处理这个设备的背光？"
-            else:
-                options = {"read": "查询背光状态", **SPECIAL}
         elif kinds[target] in (7, 13):
-            contact = contact_observation(text, target, kinds[target], state["设备"][target])
-            if contact is not None:
-                context = contact
-                question = "根据原话和当前触点状态，下一步应如何处理这一通道？"
-                options.update(
-                    close_contact="将指定通道的触点从断开改为闭合",
-                    open_contact="将指定通道的触点从闭合改为断开",
-                    keep="当前触点已处于要求的状态，保持不变",
-                )
+            action, channel, cost = select_panel_action(text, target, state["设备"][target], choose)
+            result = {"target": target, "action": action, "inference_ms": scope_ms + elapsed + cost}
+            if channel is not None:
+                result["channel"] = channel
+            return result
         action, t = choose(context, question, options)
         elapsed += t
     return {"target": target, "action": action, "inference_ms": scope_ms + elapsed}
