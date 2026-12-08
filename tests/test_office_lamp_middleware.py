@@ -389,7 +389,7 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
         calls = []
 
         def device(_request, _policy, child, _history, command, *, restore_reference=None, room_named=None,
-                   employee_text=None):
+                   employee_text=None, prepared_score=None, after_submit=None):
             name = command.split("办公室")[1]
             goal = command.startswith("打开")
             self.assertEqual(employee_text, "打开办公室所有灯带" if goal else "关闭办公室所有灯带")
@@ -448,6 +448,100 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
             rows[1]["online"] = False
             self.assertIn("整批未发送", mod.route_room(request, policy, stale, "c3", []).result[0].content)
             self.assertEqual(len(calls), 4)
+
+    def test_next_lamp_is_scored_during_readback_and_posted_only_after_a_verified_receipt(self):
+        from contextlib import closing
+        from datetime import datetime, timezone
+        from unittest.mock import Mock
+
+        ns = self.route.__globals__
+        batch = importlib.import_module("office_middleware_test.room_batch")
+        self.enterContext(patch.dict(os.environ, {"LOCALAPPDATA": str(self.binding.parent)}))
+        key = self.binding.with_suffix(".key")
+        key.write_bytes(b"synthetic-key-for-group-read-ahead" * 2)
+        names = ["灯带1", "灯带2"]
+        raw = "帮我把所有灯带打开"
+        targets = [dict(label=n, name=n) for n in names]
+        snapshot = dict(observed_at=datetime.now(timezone.utc).isoformat(),
+                        devices=[dict(label=n, display_name=n, product_type=3, online=True,
+                                      state={"power": False}) for n in names],
+                        lamp_bindings={n: dict(bound=True, target_handle=str(i) * 64) for i, n in enumerate(names)})
+        policy = dict(actor="u", thread="t", web_score_key_file=str(key), room_named_lamp_control=True,
+                      host="127.0.0.1", service_key="fixture")
+        decision = dict(action="turn_on", group="全部灯带", members=names)
+        for case in ("complete", "missing_ack", "model_failure", "stale"):
+            with self.subTest(case=case), closing(batch.database()) as db:
+                first_post = threading.Event()
+                second_score = threading.Event()
+                scores, posts = [], []
+                order_errors = []
+                def score(_request, frame, utterance):
+                    self.assertEqual(utterance, raw)
+                    name = json.loads(frame.split("\n", 1)[1])["lamp_name"]
+                    scores.append(name)
+                    if name == names[1]:
+                        self.assertTrue(first_post.wait(3))
+                        second_score.set()
+                        if case == "model_failure":
+                            raise RuntimeError("synthetic provider failure")
+                    return SimpleNamespace(text=json.dumps(dict(mode="advice", model="home-decision-9b",
+                        lamp_name=name, power_before=False, model_action="turn_on", executed=False, inference_ms=2)))
+
+                def read(_policy, *, room=False, named_lamp=None):
+                    if room:
+                        return snapshot
+                    return dict(snapshot["lamp_bindings"][named_lamp], name=named_lamp, online=True, power=False)
+
+                class Field(BaseHTTPRequestHandler):
+                    def log_message(self, *_):
+                        pass
+
+                    def do_POST(self):
+                        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                        name = body["advice"]["lamp_name"]
+                        posts.append(name)
+                        if name == names[0]:
+                            first_post.set()
+                            if not second_score.wait(3):
+                                order_errors.append("second lamp was not scored during the first readback")
+                        else:
+                            with closing(batch.database()) as field_db:
+                                previous = field_db.execute("SELECT data FROM batch_items WHERE code=? AND seq=0",
+                                                            (code,)).fetchone()
+                                if json.loads(previous[0]).get("gateway_ack") is not True:
+                                    order_errors.append("second write preceded the first verified receipt")
+                        ack = case != "missing_ack"
+                        result = dict(environment="fixture", message=body["message"], lamp_name=name,
+                                      target_handle=body["target_handle"], power_after=True, gateway_ack=ack,
+                                      executed=ack, status="applied", restore_ref=body["message"])
+                        self.send_response(200)
+                        self.end_headers()
+                        self.wfile.write(json.dumps(result).encode())
+
+                batch.propose(db, policy, case, raw, decision, targets)
+                code = db.execute("SELECT code FROM batches WHERE source=?", (case,)).fetchone()[0]
+                # A stale room snapshot after the first receipt must discard its prefetched score.
+                fresh = Mock(side_effect=[True, True, False]) if case == "stale" else Mock(return_value=True)
+                with HTTPServer(("127.0.0.1", 0), Field) as server:
+                    policy["port"] = server.server_port
+                    worker = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+                    worker.start()
+                    try:
+                        with patch.dict(ns, read_status=read, registered_model=lambda *_: True, score_advice=score,
+                                        room_sample_current=fresh):
+                            ns["execute_room_batch"](object(), policy, code, [])
+                    finally:
+                        server.shutdown()
+                        worker.join()
+                self.assertEqual(order_errors, [])
+                self.assertEqual(scores, names + ([names[1]] if case == "stale" else []))
+                success = case in ("complete", "stale")
+                self.assertEqual(posts, names if success else names[:1])
+                state = db.execute("SELECT state FROM batches WHERE code=?", (code,)).fetchone()[0]
+                self.assertEqual(state, "complete" if success else "requires_review")
+                if case == "model_failure":
+                    saved = db.execute("SELECT data FROM batch_items WHERE code=? AND seq=0", (code,)).fetchone()
+                    self.assertIs(json.loads(saved[0])["gateway_ack"], True)
 
     def test_model_selected_open_curtain_shows_enrolled_positions(self):
         from datetime import datetime, timezone

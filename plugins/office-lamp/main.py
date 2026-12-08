@@ -4,12 +4,14 @@ import asyncio
 import hashlib
 import http.client
 import json
+import logging
 import os
 import re
 import socket
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -888,15 +890,34 @@ def execute_room_batch(request, policy, code, history):
             return chat_reply("有成员的绑定、当前读数或恢复回执不匹配，整批未发送。")
         summaries = []
         successful = True
+        pending_scores = {}
+
+        def score_next_lamp(index):
+            _, cmd, _, observed = steps[index]
+            if not observed or not observed.get("target_handle") or not room_sample_current(snapshot):
+                return
+            child = batch.child_id(code, index)
+            try:
+                pending_scores[child] = web_lamp_score(
+                    request, policy, child, cmd, named=observed, employee_text=employee_text
+                )
+            except Exception as exc:
+                # The previous lamp's POST is already in flight. Always collect that receipt.
+                logging.getLogger(__name__).warning("Next lamp score unavailable (%s)", type(exc).__name__)
+                pending_scores[child] = "本次未取得下一盏灯的 DGX 评分。"
+
         for index, (name, cmd, restore, room_observation) in enumerate(steps):
             child = batch.child_id(code, index)
             batch.start_item(db, code, index, child)
             observed = room_observation if room_observation is not None and room_sample_current(snapshot) else None
             if lights:
-                # The field executor independently verifies each lamp before writing.
-                # Reuse the confirmation's room read only while it is still current.
+                # Score one member ahead after the current POST. Only this loop can send
+                # another POST, after storing and checking the previous field receipt.
+                next_score = partial(score_next_lamp, index + 1) if index + 1 < len(steps) else None
                 response = request_lamp(request, policy, child, history, cmd, room_named=observed,
-                                        restore_reference=restore, employee_text=employee_text)
+                                        restore_reference=restore, employee_text=employee_text,
+                                        prepared_score=pending_scores.pop(child, None) if observed is not None else None,
+                                        after_submit=next_score)
                 output = response.result[0].content
             else:
                 output = channel_advice(request, policy, cmd, CHANNEL_COMMAND.fullmatch(cmd), child,
@@ -1187,7 +1208,7 @@ def route(request):
 
 
 def request_lamp(request, policy, message, history, text, *, recheck_open=False, room_named=None,
-                 restore_reference=None, room_power=None, employee_text=None):
+                 restore_reference=None, room_power=None, employee_text=None, prepared_score=None, after_submit=None):
     named = None
     named_goal = None
     if not isinstance(text, str) or (text.strip() not in DEMO_OPEN_REQUESTS and text.strip() != DEMO_RESTORE):
@@ -1226,8 +1247,19 @@ def request_lamp(request, policy, message, history, text, *, recheck_open=False,
     path = "/lamp-turn"
     model_summary = ""
     if policy.get("web_score_key_file") and body["text"] != "恢复办公室演示灯":
-        advice = web_lamp_score(request, policy, message, body["text"], named=named, room_power=room_power,
-                                employee_text=employee_text)
+        advice = prepared_score
+        if advice is None or room_named is None:
+            advice = web_lamp_score(request, policy, message, body["text"], named=named, room_power=room_power,
+                                    employee_text=employee_text)
+        elif isinstance(advice, dict):
+            from .lamp_score_receipt import lamp_context, verify_named
+            context = lamp_context(policy["actor"], policy["thread"], message, body["text"], named["target_handle"])
+            try:
+                verify_named(policy["web_score_key_file"], advice, context, name)
+                if advice["power_before"] is not named["power"]:
+                    raise ValueError("Changed power")
+            except (OSError, ValueError):
+                return chat_reply("下一盏灯的评分与本次成员或读数不符，未发送设备指令。")
         if not isinstance(advice, dict):
             return ModelResponse(result=[AIMessage(content=advice)])
         if recheck_open and (advice["power_before"] is not False or advice["model_action"] != "turn_on"):
@@ -1258,6 +1290,8 @@ def request_lamp(request, policy, message, history, text, *, recheck_open=False,
             json.dumps(body).encode(),
             {"Authorization": "Bearer " + policy["service_key"], "Content-Type": "application/json"},
         )
+        if after_submit is not None:
+            after_submit()
         response = conn.getresponse()
         raw = response.read(4097)
         if response.status == 403:
