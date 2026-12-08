@@ -12,7 +12,7 @@ from pathlib import Path
 
 
 # The office gateway can acknowledge a write before its mesh reports the new power.
-READBACK_OFFSETS_SECONDS = (0.1, 0.25, 0.5, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0)
+READBACK_OFFSETS_SECONDS = (0.1, 0.25, 0.5, 1.0, 1.25, 1.5, 1.75, 2.0, 3.0, 4.0, 5.0, 6.0)
 
 
 def run(field, args):
@@ -26,7 +26,7 @@ def run(field, args):
     pending = None
 
     def record(**row):
-        if len(samples) < 12:
+        if len(samples) < 3 + len(READBACK_OFFSETS_SECONDS):
             row["elapsed_ms"] = round((time.monotonic() - start) * 1000)
             row["at"] = datetime.now(UTC).isoformat(timespec="milliseconds")
             samples.append(row)

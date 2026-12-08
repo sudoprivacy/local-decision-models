@@ -18,7 +18,8 @@ State = namedtuple("State", "power brightness color_temperature")
 
 @pytest.mark.parametrize("action", ["apply", "restore"])
 @pytest.mark.parametrize("scenario", [
-    "immediate", "fast", "subsecond", "slow_read", "late", "unchanged", "other_brightness", "other_kelvin", "no_ack"
+    "immediate", "fast", "subsecond", "one_quarter", "one_half", "one_three_quarters",
+    "slow_read", "late", "unchanged", "other_brightness", "other_kelvin", "no_ack"
 ])
 def test_mesh_response_after_single_write(action, scenario, monkeypatch):
     clock = 0.0
@@ -42,7 +43,10 @@ def test_mesh_response_after_single_write(action, scenario, monkeypatch):
                 advance(0.4)
                 return initial
             return expected
-        ready_at = {"immediate": 0, "fast": 0.075, "subsecond": 0.22, "late": 2.986}.get(scenario)
+        ready_at = {
+            "immediate": 0, "fast": 0.075, "subsecond": 0.22, "one_quarter": 1.20,
+            "one_half": 1.38, "one_three_quarters": 1.64, "late": 2.986,
+        }.get(scenario)
         if ready_at is not None and clock >= ready_at:
             return expected
         if scenario == "other_brightness":
@@ -67,10 +71,11 @@ def test_mesh_response_after_single_write(action, scenario, monkeypatch):
     field.main = main
     monkeypatch.setattr(wrapper, "time", SimpleNamespace(monotonic=lambda: clock, sleep=advance))
     assert wrapper.run(field, [action, "--confirm", "local-test"]) is (scenario in {
-        "immediate", "fast", "subsecond", "slow_read", "late"
+        "immediate", "fast", "subsecond", "one_quarter", "one_half", "one_three_quarters", "slow_read", "late"
     })
     assert len(writes) == 1 and field.exchange is exchange and field._state is state
     assert times[-1] == {"fast": 0.1, "subsecond": 0.25, "slow_read": 0.5,
+                         "one_quarter": 1.25, "one_half": 1.5, "one_three_quarters": 1.75,
                          "late": 3.0, "unchanged": 6.0}.get(scenario, 0.0)
     if scenario == "slow_read":
         assert times == [0, 0, 0.5]
