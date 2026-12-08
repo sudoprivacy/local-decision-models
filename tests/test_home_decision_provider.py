@@ -11,6 +11,24 @@ preview = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(preview)
 
 
+def test_resident_worker_keeps_the_same_engine_between_turns(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    load = Mock(return_value=object())
+    monkeypatch.setitem(sys.modules, "home_target_score", SimpleNamespace(load_engine=load))
+    scorer = object.__new__(preview.Scorer)
+    scorer.args = SimpleNamespace(base_model="base", adapter="adapter", idle_seconds=0)
+    scorer.engine = None
+    scorer.ensure_loaded()
+    scorer.last_use -= 86400
+    scorer.release_if_idle()
+    scorer.ensure_loaded()
+    load.assert_called_once_with("base", "adapter")
+    assert scorer.engine is load.return_value
+
+
 @pytest.mark.parametrize("kind,channel", [("panel_channel", 6), ("relay_channel", 2)])
 def test_channel_observation_binds_one_typed_contact(kind, channel):
     obs = dict(device_kind=kind, device_index=1, channel=channel, online=True, contact_closed=False)

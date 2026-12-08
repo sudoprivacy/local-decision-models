@@ -168,7 +168,8 @@ class Scorer:
             raise ValueError("candidate mismatch")
 
     def release_if_idle(self):
-        if self.engine is not None and time.monotonic() - self.last_use >= self.args.idle_seconds:
+        if (self.engine is not None and self.args.idle_seconds > 0
+                and time.monotonic() - self.last_use >= self.args.idle_seconds):
             import torch
 
             self.engine = None
@@ -176,11 +177,20 @@ class Scorer:
             torch.cuda.empty_cache()
             logging.info("Released idle checkpoint")
 
-    def choose(self, state, question, actions, *, require_full_input=False):
-        from home_target_score import load_engine, score_options
+    def ensure_loaded(self):
+        if self.engine is not None:
+            return
+        from home_target_score import load_engine
 
-        if self.engine is None:
-            self.engine = load_engine(self.args.base_model, self.args.adapter)
+        start = time.perf_counter()
+        self.engine = load_engine(self.args.base_model, self.args.adapter)
+        self.last_use = time.monotonic()
+        logging.info("Checkpoint load completed in %.0f ms", (time.perf_counter() - start) * 1000)
+
+    def choose(self, state, question, actions, *, require_full_input=False):
+        from home_target_score import score_options
+
+        self.ensure_loaded()
         self.last_use = time.monotonic()
         if require_full_input:
             template = self.engine.template
@@ -541,16 +551,19 @@ def main():
         parser.add_argument("--" + flag, required=True, type=Path)
     parser.add_argument("--row-id", required=True)
     parser.add_argument("--demo-database", type=Path, default=Path("/cache/brightness-preview.sqlite3"))
-    parser.add_argument("--idle-seconds", type=int, default=900)
+    parser.add_argument("--idle-seconds", type=int, default=900,
+                        help="Seconds before releasing the checkpoint. Zero loads it at startup and keeps it resident.")
     args = parser.parse_args()
-    if args.idle_seconds < 1:
-        parser.error("idle-seconds must be positive")
+    if args.idle_seconds < 0:
+        parser.error("idle-seconds cannot be negative")
     secret = args.key_file.read_bytes().strip()
     if len(secret) < 32:
         raise ValueError("channel credential required")
     os.umask(0o077)
     logging.basicConfig(level=logging.INFO)
     score = Scorer(args)
+    if args.idle_seconds == 0:
+        score.ensure_loaded()
 
     class ModelServer(socketserver.UnixStreamServer):
         def get_request(self):
