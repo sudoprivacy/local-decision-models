@@ -2,6 +2,7 @@
 
 import argparse
 import ctypes
+import http.client
 import json
 import os
 from pathlib import Path
@@ -16,6 +17,7 @@ import webbrowser
 PORT = 18777
 ORIGIN = f"http://127.0.0.1:{PORT}"
 FORWARD = f"127.0.0.1:{PORT}:127.0.0.1:28775"
+READY_PATH = "/api/health/ready"
 
 
 def listener(alias, ssh):
@@ -60,6 +62,61 @@ def start_ssh(args):
                             stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW)
 
 
+def loopback_responds(opener):
+    try:
+        with opener.open(ORIGIN + READY_PATH, timeout=6) as response:
+            response.read(4096)
+        return True
+    except urllib.error.HTTPError as error:
+        # Even a server error proves this forwarding connection carried a response.
+        error.close()
+        return True
+    except (OSError, http.client.HTTPException):
+        return False
+
+
+def fresh_route_ready(ssh, alias):
+    # Test the same destination through a second host-key-checked SSH session.
+    request = f"GET {READY_PATH} HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n".encode("ascii")
+    try:
+        result = subprocess.run(
+            [ssh, "-T", "-o", "StrictHostKeyChecking=yes", "-o", "BatchMode=yes", "-o", "ForwardAgent=no",
+             "-o", "ConnectTimeout=10", "-W", "127.0.0.1:28775", alias],
+            input=request, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            timeout=18, creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        head, _, body = result.stdout.partition(b"\r\n\r\n")
+        if result.returncode or head.splitlines()[0].split()[1] != b"200" or len(body) > 4096:
+            return False
+        payload = json.loads(body)
+        return (isinstance(payload, dict) and payload.get("ok") is True
+                and isinstance(payload.get("checks"), dict) and payload["checks"].get("database") is True)
+    except (OSError, subprocess.TimeoutExpired, ValueError, IndexError):
+        return False
+
+
+def maintain_forward(process, ssh, alias):
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    failures = 0
+    while process.poll() is None:
+        try:
+            process.wait(timeout=15)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+        if loopback_responds(opener):
+            failures = 0
+            continue
+        failures += 1
+        if failures < 3:
+            continue
+        failures = 0
+        if fresh_route_ready(ssh, alias) and not loopback_responds(opener) and process.poll() is None:
+            process.terminate()
+            process.wait()
+            return
+
+
 def serve(alias):
     """Keep this user's loopback forward alive across terminal exits and network reconnects."""
     args = ssh_arguments(alias)
@@ -69,7 +126,7 @@ def serve(alias):
             time.sleep(10)
             continue
         start = time.monotonic()
-        start_ssh(args).wait()
+        maintain_forward(start_ssh(args), args[0], alias)
         delay = 2 if time.monotonic() - start >= 60 else min(30, delay * 2)
         time.sleep(delay)
 
