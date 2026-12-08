@@ -454,6 +454,7 @@ def test_observed_state_without_ack_can_be_restored_and_replayed_without_resendi
 
 
 @pytest.mark.parametrize("raw,expected_code", [
+    (b'{"error_code":"lamp_trial_needs_recovery","detail":"private test detail"}', "lamp_trial_needs_recovery"),
     (b'{"error_code":"lamp_readback_mismatch","detail":"private test detail"}', "lamp_readback_mismatch"),
     (b'{"error_code":"private test detail"}', None),
     (b'not JSON', None),
@@ -475,6 +476,7 @@ def test_failed_prepare_records_local_diagnostic_and_never_resubmits(tmp_path, m
     assert 0 <= first["prepare_ms"] <= first["site_ms"]
     assert site.run_turn(cfg, req) == first
     assert attempts == [["prepare", "on"]]
+    assert first.get("prior_lamp_trial_pending", False) is (expected_code == "lamp_trial_needs_recovery")
     assert "private test detail" not in json.dumps(first) and "field_code" not in first
     with sqlite3.connect(cfg["ledger"]) as db:
         assert db.execute("SELECT exception_type,exit_code,field_code FROM prepare_failures").fetchall() == [

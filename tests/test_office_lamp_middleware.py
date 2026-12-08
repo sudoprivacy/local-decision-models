@@ -774,7 +774,13 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
                     text, payload = self.turn(server.server_port).split("\n\n")
                     self.assertIn("网关已读回开启，开灯指令未获网关确认", text)
                     self.assertIsNone(json.loads(payload)["executed"])
-                self.assertEqual(len(requests), 12)
+                response = dict(environment="fixture", status="observation_failed", executed=False)
+                self.assertIn("未取得目标灯的有效读数", self.turn(server.server_port))
+                response["prior_lamp_trial_pending"] = True
+                self.assertIn("旧操作待核对", self.turn(server.server_port))
+                response["executed"] = None
+                self.assertIn("执行结果待核对", self.turn(server.server_port))
+                self.assertEqual(len(requests), 15)
             finally:
                 server.shutdown()
                 worker.join()
