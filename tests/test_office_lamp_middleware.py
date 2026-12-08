@@ -376,6 +376,10 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
                 self.assertIn("待确认", close_group("old-read"))
             with patch.dict(bindings, {"灯带1": {"bound": False}}):
                 self.assertIn("待确认", close_group("missing-binding"))
+            with patch.dict(bindings, {"灯带1": {"bound": True}}):
+                self.assertIn("待确认", close_group("missing-handle"))
+                with patch.dict(rows[0], {"demo_lamp": True}):
+                    self.assertIn("均已关闭", close_group("primary-and-additional"))
             stale = propose("打开所有灯带", True, "expire")
             rows[1]["online"] = False
             self.assertIn("整批未发送", mod.route_room(request, policy, stale, "c3", []).result[0].content)

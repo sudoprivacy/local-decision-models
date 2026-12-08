@@ -78,10 +78,17 @@ def all_at_goal(action, targets, snapshot):
     rows = {row["label"]: row for row in snapshot["devices"]}
     goal = action in ("turn_on", "close_contact")
     for member in targets:
-        state = rows[member["label"]]["state"]
+        row = rows[member["label"]]
+        state = row["state"]
         if "name" in member:
             binding = snapshot.get("lamp_bindings", {}).get(member["name"], {})
-            if binding.get("bound") is not True or not binding.get("target_handle"):
+            # The primary lamp is identified by its unique room marker. Only
+            # additional lamps receive a target handle from the field service.
+            if binding.get("bound") is not True:
+                return False
+            if not binding.get("target_handle") and not (
+                row.get("demo_lamp") is True and sum(r.get("demo_lamp") is True for r in rows.values()) == 1
+            ):
                 return False
             value = state["power"]
         else:
