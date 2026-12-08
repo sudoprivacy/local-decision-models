@@ -102,6 +102,46 @@ def test_named_lamp_still_resolves_fresh_nodes_after_overlapping_discovery(tmp_p
         assert result["status"] == ("pending_reconciliation" if changed_after_preparation else "applied")
 
 
+@pytest.mark.parametrize("move_before_dispatch", [False, True])
+def test_signed_turn_rechecks_monitored_target_before_native_dispatch(tmp_path, monkeypatch, move_before_dispatch):
+    import site_lamp_status
+    from ldm.yeelight_discovery import Gateway
+    from lamp_score_receipt import NAMED_LAMP, request_digest, sign
+    from office_lamp_fixture import LampFixture
+
+    key = tmp_path / "score.key"
+    key.write_bytes(b"k" * 48)
+    gateway = Gateway("127.0.0.1", "mac", "did", "1")
+    target = dict(node_id=101, room_id=201, product_type=3, gateway_identity=gateway.identity)
+    config = dict(actor="employee", thread="room", environment="fixture", grant="named", grant_mode="repeatable",
+                  target=target, web_score_key_file=key, ledger=tmp_path / "site.db", expires_at=time.time() + 60)
+    monitor = site_lamp_status.RegisteredGatewayMonitor({**config, "gateway_identity": gateway.identity})
+    monitor.first_scan.set()
+    monitor.latest = time.monotonic(), gateway
+    probes = []
+    def verify(g, interface):
+        probes.append(g)
+        return True
+    monkeypatch.setattr(site_lamp_status, "verify_gateway_address", verify)
+    with MockGateway() as mock:
+        fixture = LampFixture(mock)
+        mock.nodes[0].update(roomid=201, n="走廊灯")
+        monkeypatch.setattr(site_lamp_status, "YeelightReader", lambda host: mock.reader())
+        def device(cfg, *args):
+            receipt = fixture(cfg, *args)
+            if move_before_dispatch and args[0] == "prepare":
+                mock.nodes[0]["roomid"] = 202
+            return receipt
+        req = dict(actor="employee", thread="room", message="msg", text="打开走廊灯")
+        advice = dict(model="home-decision-9b", mode="advice", executed=False, inference_ms=2,
+                      lamp_name="走廊灯", power_before=False, model_action="turn_on")
+        req["advice"] = sign(key, advice, request_digest("employee", "room", "msg", "打开走廊灯"), NAMED_LAMP)
+        result = site.named_lamp_turn(config, req, device, lambda: True, read=monitor.read_named_lamps)
+        assert probes == [gateway, gateway]
+        assert mock.mock_commands_sent == (0 if move_before_dispatch else 1)
+        assert result["status"] == ("pending_reconciliation" if move_before_dispatch else "applied")
+
+
 def test_signed_target_controls_only_its_own_cycle(tmp_path):
     from lamp_score_receipt import NAMED_LAMP, lamp_context, sign
     from office_lamp_fixture import LampFixture

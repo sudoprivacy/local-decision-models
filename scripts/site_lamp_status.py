@@ -30,6 +30,8 @@ def select_registered(gateways, identity):
 
 def registered_gateway_reader(config):
     discovery = discover_gateways(interface=config.get("interface"))
+    if discovery.interface_failures:
+        raise ValueError("incomplete office discovery")
     return YeelightReader(select_registered(discovery.gateways, config["gateway_identity"]).host)
 
 
@@ -110,6 +112,13 @@ class RegisteredGatewayMonitor:
                     or time.monotonic() - self.latest[0] > 4 or not approval_active(self.config)):
                 raise ValueError("gateway discovery changed during verification")
         return YeelightReader(gateway.host)
+
+    def read_named_lamps(self, target):
+        # Each named turn resolves the installed target against live nodes and topology.
+        if (target["gateway_identity"] != self.config["gateway_identity"]
+                or target.get("interface") != self.config.get("interface")):
+            return named_lamps(target)
+        return named_lamps(target, reader=self.reader())
 
 
 def registered_reader(config, reader=None):

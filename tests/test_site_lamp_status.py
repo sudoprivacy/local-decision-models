@@ -180,3 +180,31 @@ def test_directed_discovery_timeout_uses_full_resolution(monkeypatch):
     monkeypatch.setattr(site, "discover_gateways", lambda interface: Discovery([Gateway("10.0.0.3","a","b","1")], 1))
     monkeypatch.setattr(site, "YeelightReader", lambda host: host)
     assert monitor.reader() == "10.0.0.3"
+
+
+def test_named_turn_checks_current_state_and_gateway_scope_on_each_read(monkeypatch):
+    import pytest
+
+    gateway = Gateway("127.0.0.1", "mock-mac", "mock-did", "3")
+    monitor = site.RegisteredGatewayMonitor(dict(gateway_identity=gateway.identity, expires_at=time.time() + 60))
+    monitor.first_scan.set()
+    monitor.latest = (time.monotonic(), gateway)
+    verified = []
+    monkeypatch.setattr(site, "verify_gateway_address", lambda g, interface: verified.append(g) is None)
+    monkeypatch.setattr(site, "discover_gateways", lambda interface: Discovery([gateway], 2, interface_failures=1))
+    node = dict(node_id=101, room_id=201, product_type=3)
+    target = dict(**node, gateway_identity=gateway.identity, read_nodes=[node])
+    with MockGateway() as mock:
+        mock.nodes[0]["roomid"] = 201
+        monkeypatch.setattr(site, "YeelightReader", lambda host: mock.reader())
+        for power in (False, True):
+            mock.nodes[0]["params"]["p"] = power
+            assert monitor.read_named_lamps(target)["lamps"][0]["power"] is power
+        mock.nodes[0]["roomid"] = 202
+        with pytest.raises(ValueError, match="room"):
+            monitor.read_named_lamps(target)
+        for outside in (dict(gateway_identity="other"), dict(interface="other")):
+            with pytest.raises(ValueError, match="incomplete"):
+                monitor.read_named_lamps({**target, **outside})
+        assert verified == [gateway] * 3
+        assert mock.mock_commands_sent == 0

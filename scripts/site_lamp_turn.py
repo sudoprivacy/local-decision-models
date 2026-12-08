@@ -17,6 +17,7 @@ from contextlib import ExitStack, closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from ldm.contracts import DomainError
 from ldm.site_approval import approval_active
 from urllib.parse import urlsplit
 
@@ -678,7 +679,8 @@ class Handler(BaseHTTPRequestHandler):
                 if self.server.environment == "office" and not config.get("lamp_cli"):
                     return self.send_error(403)
                 if self.path == "/named-lamp-turn":
-                    result = named_lamp_turn(config, request, self.server.call_device, still_enrolled)
+                    result = named_lamp_turn(config, request, self.server.call_device, still_enrolled,
+                                             read=getattr(self.server, "read_named_lamps", None))
                 elif self.path == "/scored-lamp-turn":
                     result = scored_lamp_turn(config, request, self.server.call_device, still_enrolled)
                 else:
@@ -687,7 +689,7 @@ class Handler(BaseHTTPRequestHandler):
                     result = run_turn(config, request, self.server.call_device, still_enrolled=still_enrolled)
         except PermissionError:
             return self.send_error(403)
-        except (OSError, sqlite3.Error):
+        except (OSError, sqlite3.Error, DomainError):
             return self.send_error(503)
         except (ValueError, TypeError, KeyError):
             return self.send_error(400)
@@ -759,6 +761,13 @@ if __name__ == "__main__":
         server.stop_directory = args.stop_directory
         server.environment = config["environment"]
         server.auth = b"Bearer " + key
+        if config["environment"] == "office" and config.get("target") and config.get("web_score_key_file"):
+            from site_lamp_status import RegisteredGatewayMonitor
+
+            monitor = resources.enter_context(RegisteredGatewayMonitor(
+                {**config, "gateway_identity": config["target"]["gateway_identity"]}
+            ))
+            server.read_named_lamps = monitor.read_named_lamps
         from site_server import serve
 
         serve(server, args.stop_directory)
