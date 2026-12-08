@@ -849,7 +849,10 @@ def route_room(request, policy, text, message, history):
             except (KeyError, TypeError, ValueError):
                 return chat_reply("这组设备的授权、成员或在线状态尚未全部核实，未发送批量指令。")
             with closing(batch.database()) as db:
-                return chat_reply(batch.propose(db, policy, message, text, result, targets))
+                satisfied_at = snapshot["observed_at"] if (
+                    room_sample_current(snapshot) and batch.all_at_goal(action, targets, snapshot)
+                ) else None
+                return chat_reply(batch.propose(db, policy, message, text, result, targets, satisfied_at=satisfied_at))
         if (target, action) == ("room", "list_devices"):
             rows = snapshot["devices"]
             names = []

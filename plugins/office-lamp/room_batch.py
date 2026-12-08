@@ -74,22 +74,50 @@ def database():
     return db
 
 
-def propose(db, policy, message, text, decision, targets):
+def all_at_goal(action, targets, snapshot):
+    rows = {row["label"]: row for row in snapshot["devices"]}
+    goal = action in ("turn_on", "close_contact")
+    for member in targets:
+        state = rows[member["label"]]["state"]
+        if "name" in member:
+            binding = snapshot.get("lamp_bindings", {}).get(member["name"], {})
+            if binding.get("bound") is not True or not binding.get("target_handle"):
+                return False
+            value = state["power"]
+        else:
+            value = state["channel_power"][member["channel"]]
+        if value is not goal:
+            return False
+    return bool(targets)
+
+
+def propose(db, policy, message, text, decision, targets, *, satisfied_at=None):
     plan = {"text": text, "action": decision["action"], "group": decision["group"], "members": targets}
+    initial = {**plan, "satisfied_at": satisfied_at} if satisfied_at else plan
     with db:
         db.execute("INSERT INTO batches VALUES (?,?,?,?,?,?,?) ON CONFLICT(actor,thread,source) DO NOTHING",
                    (secrets.token_hex(8), policy["actor"], policy["thread"], message, time.time(),
-                    json.dumps(plan, ensure_ascii=False), "pending"))
+                    json.dumps(initial, ensure_ascii=False), "observed" if satisfied_at else "pending"))
         row = db.execute("SELECT * FROM batches WHERE actor=? AND thread=? AND source=?",
                          (policy["actor"], policy["thread"], message)).fetchone()
-    if row["state"] != "pending" or json.loads(row["plan"]) != plan or time.time() - row["created"] > 300:
+    saved = json.loads(row["plan"])
+    sampled = saved.pop("satisfied_at", None)
+    if row["state"] == "observed" and sampled and saved == plan:
+        state = {"turn_on": "开启", "turn_off": "关闭", "close_contact": "闭合", "open_contact": "断开"}[plan["action"]]
+        names = "、".join(member_names(targets))
+        return f"{names}共 {len(targets)} 项，网关读回均已{state}。本次无需发送控制指令。\n网关读取时间 {sampled}。"
+    if row["state"] != "pending" or saved != plan or time.time() - row["created"] > 300:
         return "这份批量预览已结束，请重新说明要操作的设备。"
     return preview(row["code"], plan)
 
 
+def member_names(targets):
+    return [m["name"] if "name" in m else f'{m["label"]}第{m["channel"]}路' for m in targets]
+
+
 def preview(code, plan):
     targets = plan["members"]
-    names = [m["name"] if "name" in m else f'{m["label"]}第{m["channel"]}路' for m in targets]
+    names = member_names(targets)
     verb = {"turn_on": "开灯", "turn_off": "关灯", "close_contact": "闭合触点", "open_contact": "断开触点"}[plan["action"]]
     return (f'待确认 · 批量预览 · {verb} · {len(targets)} 项：' + "、".join(names)
             + f'。\n核对后可直接回复，也可在稍后的回复中附上确认码 {code}。')

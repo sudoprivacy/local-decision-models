@@ -352,10 +352,62 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
             self.assertEqual(out.count("网关已确认并读回"), 2)
             self.assertEqual({name: ref for name, _, ref in calls[2:]}, original)
             self.assertFalse(any(r["state"]["power"] for r in rows))
+            model.invoke.return_value = AIMessage(content=json.dumps(dict(
+                mode="advice", executed=False, observed_at=snap["observed_at"], model="home-decision-9b",
+                inference_ms=1, target="group", action="turn_off", group="全部灯带", members=["灯1", "灯2"])))
+            def close_group(message):
+                return mod.route_room(request, policy, "关掉所有灯带", message, []).result[0].content
+
+            count = model.invoke.call_count
+            unchanged = close_group("all-off")
+            self.assertIn("灯带1、灯带2共 2 项，网关读回均已关闭", unchanged)
+            self.assertIn(snap["observed_at"], unchanged)
+            self.assertNotIn("确认码", unchanged)
+            self.assertEqual(model.invoke.call_count, count + 1)
+            self.assertEqual(model.invoke.call_args.args[0][1].content, "关掉所有灯带")
+            # A replay cannot turn an observation into a new write proposal.
+            rows[0]["state"]["power"] = True
+            self.assertEqual(close_group("all-off"), unchanged)
+            mixed = close_group("mixed")
+            self.assertIn("待确认", mixed)
+            rows[0]["state"]["power"] = False
+            self.assertEqual(close_group("mixed"), mixed)
+            with patch.object(mod, "room_sample_current", return_value=False):
+                self.assertIn("待确认", close_group("old-read"))
+            with patch.dict(bindings, {"灯带1": {"bound": False}}):
+                self.assertIn("待确认", close_group("missing-binding"))
             stale = propose("打开所有灯带", True, "expire")
             rows[1]["online"] = False
             self.assertIn("整批未发送", mod.route_room(request, policy, stale, "c3", []).result[0].content)
             self.assertEqual(len(calls), 4)
+
+    def test_group_contact_observation_requires_every_enrolled_channel_at_the_requested_state(self):
+        from datetime import datetime, timezone
+        from unittest.mock import Mock
+
+        from langchain_core.messages import AIMessage
+
+        ns = self.route.__globals__
+        self.enterContext(patch.dict(os.environ, {"LOCALAPPDATA": str(self.binding.parent)}))
+        contacts = {"1": False, "2": False}
+        row = dict(label="双路继电器1", product_type=7, online=True, state={"channel_power": contacts})
+        snap = dict(observed_at=datetime.now(timezone.utc).isoformat(), devices=[row])
+        result = dict(mode="advice", executed=False, observed_at=snap["observed_at"], model="home-decision-9b",
+                      target="group", action="open_contact", group="全部双路继电器", members=[row["label"]], inference_ms=5)
+        policy = dict(actor="employee", thread="room", room_batch_control=True, channel_control=True,
+                      room_batch_contacts=[[row["label"], 1], [row["label"], 2]])
+        score = Mock(return_value=AIMessage(content=json.dumps(result)))
+        with patch.dict(ns, {"registered_model": lambda *_: True, "read_status": lambda *a, **k: snap,
+                             "score_advice": score}):
+            def ask(message):
+                return ns["route_room"](object(), policy, "断开所有继电器触点", message, []).result[0].content
+
+            self.assertIn("共 2 项，网关读回均已断开", ask("no-change"))
+            contacts["2"] = True
+            self.assertIn("待确认", ask("one-closed"))
+            policy["room_batch_contacts"].pop()
+            self.assertIn("尚未全部核实", ask("partial-grant"))
+            self.assertEqual(score.call_count, 3)
 
     def test_model_selected_open_curtain_shows_enrolled_positions(self):
         from datetime import datetime, timezone
