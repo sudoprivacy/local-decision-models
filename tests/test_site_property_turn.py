@@ -186,6 +186,22 @@ def employee_room(tmp_path, monkeypatch):
                               config=config, original=original, web=web, turns=turns)
 
 
+def test_property_write_holds_if_second_gateway_verification_fails(employee_room):
+    room = employee_room
+    checked = []
+
+    def connect(binding):
+        checked.append(binding["node_id"])
+        if len(checked) == 2:
+            raise ValueError("gateway identity changed")
+        return site_lamp_status.registered_reader(binding, room.mock.reader())
+
+    room.turns.connect_node = connect
+    answer = room.post("把阅读灯亮度调到50%", "灯1", "brighten", "changed-network")
+    assert "verification_failed" in answer
+    assert checked == [101, 101] and not room.dispatches
+
+
 def test_employee_property_handler_change_restore_and_replay(employee_room):
     post, config, frames = employee_room.post, employee_room.config, employee_room.frames
     mock, original, dispatches = employee_room.mock, employee_room.original, employee_room.dispatches

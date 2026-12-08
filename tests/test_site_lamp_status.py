@@ -210,6 +210,30 @@ def test_named_turn_checks_current_state_and_gateway_scope_on_each_read(monkeypa
         assert mock.mock_commands_sent == 0
 
 
+def test_actuator_monitor_rechecks_room_and_gateway_for_each_connection(monkeypatch):
+    import pytest
+
+    gateway = Gateway("10.0.0.2", "a", "b", "1")
+    monitor = site.RegisteredGatewayMonitor(dict(gateway_identity=gateway.identity, expires_at=time.time()+60))
+    monitor.first_scan.set()
+    monitor.latest = time.monotonic(), gateway
+    target = dict(gateway_identity=gateway.identity, room_id=201, node_id=101)
+    checked = []
+    monkeypatch.setattr(site, "verify_gateway_address", lambda g, interface: checked.append(g) is None)
+    monkeypatch.setattr(site, "discover_gateways", lambda interface: Discovery([gateway], 2, interface_failures=1))
+    with MockGateway() as mock:
+        mock.nodes[0]["roomid"] = 201
+        monkeypatch.setattr(site, "YeelightReader", lambda host: mock.reader())
+        assert monitor.connect_node(target).host == mock.reader().host
+        mock.nodes[0]["roomid"] = 202
+        with pytest.raises(ValueError, match="room"):
+            monitor.connect_node(target)
+        for change in (dict(interface="other"), dict(gateway_identity="other")):
+            with pytest.raises(ValueError, match="incomplete"):
+                monitor.connect_node({**target, **change})
+        assert checked == [gateway, gateway] and mock.mock_commands_sent == 0
+
+
 def test_field_monitor_rejects_interface_changes_even_when_target_stays_reachable(monkeypatch):
     import pytest
 
@@ -219,7 +243,7 @@ def test_field_monitor_rejects_interface_changes_even_when_target_stays_reachabl
     monitor.first_scan.set()
     monitor.latest = (time.monotonic(), gateway, ("first",))
     current = ["first"]
-    monkeypatch.setattr(site, "lan_interfaces", lambda: list(current))
+    monkeypatch.setattr(site, "lan_interfaces", lambda interface: list(current))
     def verify(*_):
         current.append("second")
         return True
@@ -228,3 +252,15 @@ def test_field_monitor_rejects_interface_changes_even_when_target_stays_reachabl
         monitor.reader()
     with pytest.raises(ValueError, match="interfaces changed"):
         monitor.reader()
+
+
+def test_monitor_tracks_the_interfaces_in_its_discovery_scope(monkeypatch):
+    gateway = Gateway("10.0.0.2", "a", "b", "1")
+    config = dict(gateway_identity=gateway.identity, interface="10.0.0.1", expires_at=time.time() + 60)
+    monitor = site.RegisteredGatewayMonitor(config, track_interfaces=True)
+    monkeypatch.setattr(site, "lan_interfaces", lambda addr: ("office",) if addr == config["interface"]
+                        else ("office", "wifi"))
+    monkeypatch.setattr(site, "discover_gateways", lambda interface: Discovery([gateway], 1, 0))
+    monkeypatch.setattr(site, "verify_gateway_address", lambda *args: True)
+    with monitor:
+        assert monitor.reader().host == gateway.host

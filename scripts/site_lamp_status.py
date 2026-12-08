@@ -81,13 +81,16 @@ class RegisteredGatewayMonitor:
         self.stopping.set()
         self.worker.join()
 
+    def monitored_interfaces(self):
+        return tuple(lan_interfaces(self.config.get("interface")))
+
     def scan(self):
         while not self.stopping.is_set() and approval_active(self.config):
             try:
-                interfaces = tuple(lan_interfaces()) if self.track_interfaces else None
+                interfaces = self.monitored_interfaces() if self.track_interfaces else None
                 report = discover_gateways(interface=self.config.get("interface"))
                 if self.track_interfaces and (len(interfaces) != report.interfaces_checked
-                                              or interfaces != tuple(lan_interfaces())):
+                                              or interfaces != self.monitored_interfaces()):
                     raise ValueError("network interfaces changed during discovery")
                 if report.interface_failures:
                     raise ValueError("incomplete office discovery")
@@ -107,7 +110,7 @@ class RegisteredGatewayMonitor:
         if sample is None or time.monotonic() - sample[0] > 4 or not approval_active(self.config):
             raise ValueError("no current unambiguous gateway discovery")
         gateway = sample[1]
-        if self.track_interfaces and sample[2] != tuple(lan_interfaces()):
+        if self.track_interfaces and sample[2] != self.monitored_interfaces():
             raise ValueError("network interfaces changed since discovery")
         if not verify_gateway_address(gateway, self.config.get("interface")):
             # Gateways without directed discovery still use the supported full scan.
@@ -116,17 +119,24 @@ class RegisteredGatewayMonitor:
             return registered_gateway_reader(self.config)
         with self.lock:
             if (self.latest is None or self.latest[1] != gateway
-                    or (self.track_interfaces and self.latest[2] != tuple(lan_interfaces()))
+                    or (self.track_interfaces and self.latest[2] != self.monitored_interfaces())
                     or time.monotonic() - self.latest[0] > 4 or not approval_active(self.config)):
                 raise ValueError("gateway discovery changed during verification")
         return YeelightReader(gateway.host)
 
-    def read_named_lamps(self, target):
-        # Each named turn resolves the installed target against live nodes and topology.
+    def gateway_for(self, target):
         if (target["gateway_identity"] != self.config["gateway_identity"]
                 or target.get("interface") != self.config.get("interface")):
-            return named_lamps(target)
-        return named_lamps(target, reader=self.reader())
+            return registered_gateway_reader(target)
+        return self.reader()
+
+    def read_named_lamps(self, target):
+        return named_lamps(target, reader=self.gateway_for(target))
+
+    def connect_node(self, target):
+        # Recheck the current network, gateway identity and live room membership at
+        # each existing transaction boundary. Only the full discovery scan is shared.
+        return registered_reader(target, reader=self.gateway_for(target))
 
 
 def registered_reader(config, reader=None):

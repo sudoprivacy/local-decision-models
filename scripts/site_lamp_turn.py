@@ -20,6 +20,7 @@ from pathlib import Path
 
 from ldm.contracts import DomainError
 from ldm.site_approval import approval_active
+from site_lamp_status import registered_reader
 from urllib.parse import urlsplit
 
 REQUESTS = {"打开办公室演示灯", "打开办公室的演示灯"}
@@ -629,19 +630,20 @@ class Handler(BaseHTTPRequestHandler):
                     return False
 
             request = json.loads(self.rfile.read(size))
+            connect_node = getattr(self.server, "connect_node", registered_reader)
             if self.path in ("/property-turn", "/property-prepare-kelvin"):
                 if not config.get("property_policy_sha256"):
                     return self.send_error(403)
                 from site_property_turn import property_turn
 
-                result = property_turn(config, request, still_enrolled,
+                result = property_turn(config, request, still_enrolled, connect=connect_node,
                                        prepare_kelvin=self.path == "/property-prepare-kelvin")
             elif self.path == "/channel-turn":
                 if not config.get("channel_policy_sha256"):
                     return self.send_error(403)
                 from site_channel_turn import channel_turn
 
-                result = channel_turn(config, request, still_enrolled)
+                result = channel_turn(config, request, still_enrolled, connect=connect_node)
             elif self.path == "/curtain-turn":
                 if not config.get("curtain_policy_sha256"):
                     return self.send_error(403)
@@ -677,7 +679,7 @@ class Handler(BaseHTTPRequestHandler):
                             return False
                         return still_enrolled()
 
-                result = curtain_turn(config, request, score, current_grant)
+                result = curtain_turn(config, request, score, current_grant, connect=connect_node)
             else:
                 if self.server.environment == "office" and not config.get("lamp_cli"):
                     return self.send_error(403)
@@ -774,9 +776,10 @@ if __name__ == "__main__":
             from site_lamp_status import RegisteredGatewayMonitor
 
             monitor = resources.enter_context(RegisteredGatewayMonitor(
-                {**config, "gateway_identity": config["target"]["gateway_identity"]}
+                {**config, "gateway_identity": config["target"]["gateway_identity"]}, track_interfaces=True
             ))
             server.read_named_lamps = monitor.read_named_lamps
+            server.connect_node = monitor.connect_node
         from site_server import serve
 
         serve(server, args.stop_directory)
