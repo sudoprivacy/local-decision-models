@@ -2,11 +2,11 @@
 param([switch]$VerifyOnly)
 $ErrorActionPreference = 'Stop'
 
-$msiName = 'MossWork-Office-Gateway-0.3.39-x64.msi'
+$msiName = 'MossWork-Office-Gateway-0.3.40-x64.msi'
 $zipName = 'office-lamp-0.8.11.zip'
 $expected = @{
     'restore-office-web.ps1' = '10c71f49aaf0cfdb3739542f38c67d75c4c26edd960baedaebaa642d25ebabd6'
-    $msiName = '11f542e63e6567b1fd9bbad3f45a1f55ca21a07fbb9d9561b017956af8f3cc4d'
+    $msiName = 'da083050c24ad92ac221a12205abd7457bde67f10081fe6e330173061535bf60'
     $zipName = 'f0eb065b3e8ca113f3aede480ffc8f6a5a1fe8c0c62339f7b63c7e511f892fc0'
 }
 function Get-ReleaseDigest([string]$FilePath) {
@@ -53,7 +53,7 @@ $oldPid = (Get-NetTCPConnection -LocalPort 18775 -State Listen -ErrorAction Stop
 if (-not $oldPid -or (Get-ScheduledTask -TaskName $taskName).State -ne 'Running') {
     throw 'Original office web service not running. Check the existing task.'
 }
-$work = Join-Path $officeRuntime ('release-039-0811-' + [guid]::NewGuid().ToString('N'))
+$work = Join-Path $officeRuntime ('release-040-0811-' + [guid]::NewGuid().ToString('N'))
 New-Item -Path $work -ItemType Directory -ErrorAction Stop | Out-Null
 $archive = Join-Path $PSScriptRoot $zipName
 $src = Join-Path $work 'candidate'
@@ -64,8 +64,9 @@ $installLog = Join-Path $work 'install.log'
 $msiArguments = '/i "{0}" PROFILEPATH="{1}" /qn /norestart /L*v "{2}"' -f $msi, $currentProfile, $installLog
 $msiResult = Start-Process msiexec.exe -ArgumentList $msiArguments -Wait -PassThru -WindowStyle Hidden
 if ($msiResult.ExitCode -ne 0) { throw "MSI exit $($msiResult.ExitCode). See $installLog." }
-if (-not (Test-Path -LiteralPath (Join-Path $officeApp 'scripts/amend_office_kelvin.py'))) {
-    throw 'The 0.3.39 site amendment tool was not installed.'
+if ((Get-ReleaseDigest (Join-Path $officeApp 'scripts/site_lamp_status.py')) -ne
+    'D96C2940A898977E2016F5F286B873F0CE417E72641C2C0D751685D5E3506DBA') {
+    throw 'Installed status service differs from the 0.3.40 release.'
 }
 Write-Output 'GATEWAY_INSTALL_VERIFIED'
 & $python $launcher plugin install $src --force
