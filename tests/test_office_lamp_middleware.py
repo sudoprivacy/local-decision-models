@@ -542,6 +542,46 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
         self.assertEqual(find_ref(history, key_b), "opened-b")
         self.assertIsNone(find_ref(history, "3" * 64))
 
+
+    def test_restore_clears_only_its_matching_opening_across_reloads(self):
+        from langchain_core.messages import AIMessage
+
+        find = self.route.__globals__["last_restore_ref"]
+        key_a, key_b = "a" * 64, "b" * 64
+
+        def opened(ref, key):
+            return AIMessage(content="现场回执", additional_kwargs={
+                "office_lamp_restore_ref": ref, "office_lamp_target": key,
+            })
+
+        def restored(key, ref=None):
+            payload = {"environment": "office", "status": "restored", "power_after": False,
+                       "executed": True, "gateway_ack": True, "lamp_name": "书房灯", "target_handle": key}
+            if ref is not None:
+                payload["restore_for"] = ref
+            return AIMessage(content="书房灯 · 网关已读回原来的关闭状态，恢复指令已有网关确认\n\n" + json.dumps(payload))
+
+        history = [opened("a-1", key_a), opened("b-1", key_b)]
+        for end in (restored(key_a, "a-1"), restored(key_a), AIMessage(content="回执", additional_kwargs={
+            "office_lamp_restored_ref": "a-1", "office_lamp_target": key_a,
+        })):
+            self.assertIsNone(find([*history, end], key_a))
+            self.assertEqual(find([*history, end], key_b), "b-1")
+        reopened = [*history, restored(key_a, "a-1"), opened("a-2", key_a)]
+        self.assertEqual(find([*reopened, restored(key_a, "a-1")], key_a), "a-2")
+        self.assertIsNone(find([*reopened, restored(key_a, "a-2")], key_a))
+
+    def test_closed_single_lamp_does_not_reuse_older_batch_receipt(self):
+        from langchain_core.messages import AIMessage
+
+        named = self.route.__globals__["named_restore_ref"]
+        key = "a" * 64
+        history = [AIMessage(content="现场恢复回执", additional_kwargs={
+            "office_lamp_restored_ref": "child-1", "office_lamp_target": key,
+        })]
+        batch = SimpleNamespace(latest_item=lambda *args: {"status": "applied", "restore_ref": "child-1"})
+        self.assertIsNone(named(history, None, batch, {}, "台灯", key))
+
     def test_https_provider_must_match_the_enrollment_receipt_and_both_sdk_clients(self):
         from langchain_openai import ChatOpenAI
 

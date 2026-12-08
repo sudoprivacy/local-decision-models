@@ -278,40 +278,76 @@ def read_status(
         conn.close()
 
 
-def last_restore_ref(messages, target_handle=None):
-    for previous in reversed(messages):
-        if not isinstance(previous, AIMessage):
-            continue
-        ref = previous.additional_kwargs.get("office_lamp_restore_ref")
-        if ref and previous.additional_kwargs.get("office_lamp_target") != target_handle:
-            continue
-        if not ref and isinstance(previous.content, str):
-            # Transcript reloads may retain only the rendered assistant text.
-            label, sep, payload = previous.content.partition("\n\n")
-            match = re.fullmatch(
-                r"(?:本次网关读数为关。DGX 动作 turn_on，推理 [0-9]+ 毫秒。)?"
-                r"([\w -]{1,50}) · 网关已读回开启(?:，开灯指令已有网关确认|，开灯指令未获网关确认)?", label
-            )
-            if sep and match:
-                try:
-                    saved = json.loads(payload.partition("\n\n色温步骤\n")[0])
-                except ValueError:
-                    continue
-                if (
-                    isinstance(saved, dict) and saved.get("status") == "applied"
-                    and saved.get("target_handle") == target_handle
-                    and (match[1] == "模拟设备" and saved.get("environment") == "fixture"
-                         or saved.get("environment") == "office" and match[1] in ("办公室演示灯", saved.get("lamp_name")))
-                    and saved.get("power_after") is True
-                    and (saved.get("executed") is True or (
-                        "executed" in saved and saved["executed"] is None
-                        and saved.get("gateway_ack") is not True and label.endswith("开灯指令未获网关确认")
-                    ))
-                ):
-                    ref = saved.get("restore_ref")
-        if isinstance(ref, str) and 0 < len(ref) <= 200:
-            return ref
+def lamp_history_event(previous, target_handle):
+    if not isinstance(previous, AIMessage):
+        return None
+    metadata = previous.additional_kwargs
+    if metadata.get("office_lamp_target") == target_handle:
+        for field, status in (("office_lamp_restored_ref", "restored"), ("office_lamp_restore_ref", "applied")):
+            ref = metadata.get(field)
+            if isinstance(ref, str) and 0 < len(ref) <= 200:
+                return status, ref
+
+    # Reloaded conversations can retain the rendered field receipt without its metadata.
+    if not isinstance(previous.content, str):
+        return None
+    label, sep, payload = previous.content.partition("\n\n")
+    if not sep:
+        return None
+    match = re.fullmatch(
+        r"(?:本次网关读数为[开关]。DGX 动作 [a-z_]+，推理 [0-9]+ 毫秒。)?"
+        r"([\w -]{1,50}) · (网关已读回开启|网关已读回原来的关闭状态)(?:，(开灯|恢复)指令(已有网关确认|未获网关确认))?", label
+    )
+    if not match:
+        return None
+    try:
+        saved = json.loads(payload.partition("\n\n色温步骤\n")[0])
+    except ValueError:
+        return None
+    if not isinstance(saved, dict) or saved.get("target_handle") != target_handle:
+        return None
+    source_matches = (
+        (saved.get("environment") == "fixture" and match[1] == "模拟设备")
+        or (saved.get("environment") == "office" and match[1] in ("办公室演示灯", saved.get("lamp_name")))
+    )
+    opening = match[2] == "网关已读回开启"
+    status = "applied" if opening else "restored"
+    if opening and label.startswith("本次网关读数") and not label.startswith("本次网关读数为关。DGX 动作 turn_on，"):
+        return None
+    if (not source_matches or saved.get("status") != status or saved.get("power_after") is not opening
+            or match[3] not in (None, "开灯" if opening else "恢复")):
+        return None
+    if saved.get("executed") is not True and not (
+        "executed" in saved and saved["executed"] is None and saved.get("gateway_ack") is not True
+        and match[4] == "未获网关确认"
+    ):
+        return None
+    ref = saved.get("restore_ref" if opening else "restore_for")
+    if isinstance(ref, str) and 0 < len(ref) <= 200:
+        return status, ref
+    # Older successful restores name the target and its final state but omit the opening ID.
+    if not opening and ref is None:
+        return status, None
     return None
+
+
+def outstanding_lamp_open(events):
+    closed = set()
+    for event in events:
+        if event is None:
+            continue
+        status, ref = event
+        if status == "applied":
+            return ref if ref not in closed else None
+        if ref is None:
+            return None
+        closed.add(ref)
+    return None
+
+
+def last_restore_ref(messages, target_handle=None):
+    events = (lamp_history_event(previous, target_handle) for previous in reversed(messages))
+    return outstanding_lamp_open(events)
 
 
 def registered_model(request, policy):
@@ -748,24 +784,26 @@ def preceding_batch(db, batch, policy, history):
 
 
 def named_restore_ref(history, db, batch, policy, name, handle):
-    # Find the newest single or group opening in conversation order. Group
-    # receipts live in the employee's ledger even when chat is reloaded.
-    for index in range(len(history) - 1, -1, -1):
-        turn = history[index]
-        if isinstance(turn, HumanMessage) and isinstance(turn.content, str):
-            confirmed = re.fullmatch(r"确认批量 ([a-f0-9]{16})", turn.content.strip())
-            code = confirmed[1] if confirmed else None
-            if turn.content.strip() == "确认执行":
-                code = preceding_batch(db, batch, policy, history[:index])
-            if code:
-                item = batch.latest_item(db, policy, name, handle, code)
-                if item:
-                    return item.get("restore_ref") if item["status"] == "applied" else None
-        ref = last_restore_ref([turn], handle)
-        if ref:
-            return ref
-    item = batch.latest_item(db, policy, name, handle)
-    return item.get("restore_ref") if item and item["status"] == "applied" else None
+    def events():
+        # Group child receipts live in the employee's ledger even after chat reloads.
+        for index in range(len(history) - 1, -1, -1):
+            turn = history[index]
+            if isinstance(turn, HumanMessage) and isinstance(turn.content, str):
+                confirmed = re.fullmatch(r"确认批量 ([a-f0-9]{16})", turn.content.strip())
+                code = confirmed[1] if confirmed else None
+                if turn.content.strip() == "确认执行":
+                    code = preceding_batch(db, batch, policy, history[:index])
+                if code:
+                    item = batch.latest_item(db, policy, name, handle, code)
+                    if item:
+                        yield item["status"], item.get("restore_ref" if item["status"] == "applied" else "restore_for")
+            else:
+                yield lamp_history_event(turn, handle)
+        item = batch.latest_item(db, policy, name, handle)
+        if item:
+            yield item["status"], item.get("restore_ref" if item["status"] == "applied" else "restore_for")
+
+    return outstanding_lamp_open(events())
 
 
 def room_sample_current(snapshot):
@@ -1237,6 +1275,12 @@ def request_lamp(request, policy, message, history, text, *, recheck_open=False,
                 receipt["executed"] = True if ack is True else None
                 operation = "开灯" if opening else "恢复"
                 summary[status] += f"，{operation}指令" + ("已有网关确认" if ack is True else "未获网关确认")
+            if status == "restored" and body.get("restore_for"):
+                # Keep the exact opening paired with this verified restore across transcript reloads.
+                receipt["restore_for"] = body["restore_for"]
+                metadata["office_lamp_restored_ref"] = body["restore_for"]
+                if receipt.get("target_handle"):
+                    metadata["office_lamp_target"] = receipt["target_handle"]
             if receipt.get("status") == "applied" and receipt.get("restore_ref") == message:
                 metadata["office_lamp_restore_ref"] = message
                 if receipt.get("target_handle"):
