@@ -183,7 +183,15 @@ class Scorer:
         from home_target_score import load_engine
 
         start = time.perf_counter()
-        self.engine = load_engine(self.args.base_model, self.args.adapter)
+        engine = load_engine(self.args.base_model, self.args.adapter)
+        if getattr(self.args, "expand_nf4", False):
+            import torch
+            from transformers.integrations.bitsandbytes import dequantize_and_replace
+
+            with torch.inference_mode():
+                dequantize_and_replace(engine.model, quantization_config=engine.model.config.quantization_config,
+                                       dtype=torch.bfloat16)
+        self.engine = engine
         self.last_use = time.monotonic()
         logging.info("Checkpoint load completed in %.0f ms", (time.perf_counter() - start) * 1000)
 
@@ -553,6 +561,8 @@ def main():
     parser.add_argument("--demo-database", type=Path, default=Path("/cache/brightness-preview.sqlite3"))
     parser.add_argument("--idle-seconds", type=int, default=900,
                         help="Seconds before releasing the checkpoint. Zero loads it at startup and keeps it resident.")
+    parser.add_argument("--expand-nf4", action="store_true",
+                        help="Expand the loaded NF4 weights to bfloat16 in GPU memory once per load.")
     args = parser.parse_args()
     if args.idle_seconds < 0:
         parser.error("idle-seconds cannot be negative")
