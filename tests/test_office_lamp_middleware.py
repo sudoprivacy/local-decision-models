@@ -327,6 +327,43 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
                 else:
                     self.assertEqual(result, reading)
 
+    def test_group_member_models_receive_employee_words_and_field_commands_keep_the_member_binding(self):
+        from unittest.mock import Mock
+
+        ns = self.route.__globals__
+        key = self.binding.with_suffix(".key")
+        key.write_bytes(b"synthetic-score-key" * 2)
+        policy = dict(actor="employee", thread="room", web_score_key_file=str(key), channel_control=True)
+        raw = "请把这个屋里同类的设备全关掉"
+        lamp_cmd = "关闭办公室灯带1"
+        named = dict(name="灯带1", power=True, target_handle="f" * 64)
+        common = dict(mode="advice", model="home-decision-9b", executed=False, inference_ms=2)
+        capture = Mock(return_value=SimpleNamespace(text=json.dumps({
+            **common, "model_action": "turn_off", "lamp_name": named["name"], "power_before": True,
+        })))
+        field = Mock(return_value="模拟现场回执")
+        with patch.dict(ns, registered_model=lambda *_: True, score_advice=capture, request_channel_change=field):
+            signed = ns["web_lamp_score"](object(), policy, "lamp-child", lamp_cmd, named, employee_text=raw)
+            _, frame, utterance = capture.call_args.args
+            self.assertEqual(utterance, raw)
+            self.assertEqual(json.loads(frame.split("\n", 1)[1])["lamp_name"], named["name"])
+            from office_middleware_test.lamp_score_receipt import lamp_context, verify_named
+            context = lamp_context("employee", "room", "lamp-child", lamp_cmd, named["target_handle"])
+            self.assertEqual(verify_named(key, signed, context, named["name"])["model_action"], "turn_off")
+
+            cmd = "断开办公室开关面板3第2路触点"
+            capture.return_value = SimpleNamespace(text=json.dumps({
+                **common, "model_action": "open_contact", "device_kind": "panel_channel",
+                "device_index": 3, "channel": 2, "online": True, "contact_closed": True,
+            }))
+            reply = ns["channel_advice"](object(), policy, cmd, ns["CHANNEL_COMMAND"].fullmatch(cmd),
+                                         "panel-child", closed=True, employee_text=raw)
+            self.assertEqual(reply, "模拟现场回执")
+            _, frame, utterance = capture.call_args.args
+            self.assertEqual(utterance, raw)
+            self.assertEqual(json.loads(frame.split("\n", 1)[1])["channel"], 2)
+            self.assertEqual(field.call_args.args[1:6], ("panel-child", cmd, "开关面板3", 2, False))
+
     def test_group_proposal_confirmation_and_recovery_references_in_the_employee_route(self):
         import re
         from datetime import datetime, timezone
@@ -351,9 +388,11 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
         read = Mock(return_value=snap)
         calls = []
 
-        def device(_request, _policy, child, _history, command, *, restore_reference=None, room_named=None):
+        def device(_request, _policy, child, _history, command, *, restore_reference=None, room_named=None,
+                   employee_text=None):
             name = command.split("办公室")[1]
             goal = command.startswith("打开")
+            self.assertEqual(employee_text, "打开办公室所有灯带" if goal else "关闭办公室所有灯带")
             if goal:
                 self.assertEqual(room_named, {**bindings[name], "name": name, "power": False, "online": True})
             else:

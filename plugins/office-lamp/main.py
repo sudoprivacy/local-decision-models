@@ -398,7 +398,7 @@ def score_advice(request, frame, text):
     )
 
 
-def channel_advice(request, policy, text, command, message, *, closed=None):
+def channel_advice(request, policy, text, command, message, *, closed=None, employee_text=None):
     verb, label, device, index, number = command.groups()
     if device == "双路继电器" and int(number) > 2:
         return "双路继电器只支持第 1 或第 2 路。"
@@ -414,7 +414,7 @@ def channel_advice(request, policy, text, command, message, *, closed=None):
     }
     frame = "residential.channel.observation.v1\n" + json.dumps(observed)
     try:
-        response = score_advice(request, frame, text)
+        response = score_advice(request, frame, text if employee_text is None else employee_text)
         result = json.loads(response.text)
         if (
             not isinstance(result, dict) or result.get("mode") != "advice"
@@ -549,7 +549,7 @@ def query_with_model(request, policy, text, query):
     return f"{reading}\n\nDGX 动作 {expected_action}，推理 {result['inference_ms']} 毫秒。"
 
 
-def web_lamp_score(request, policy, message, text, named=None, *, room_power=None):
+def web_lamp_score(request, policy, message, text, named=None, *, room_power=None, employee_text=None):
     from .lamp_score_receipt import LAMP, NAMED_LAMP, lamp_context, sign
 
     if not registered_model(request, policy):
@@ -562,6 +562,7 @@ def web_lamp_score(request, policy, message, text, named=None, *, room_power=Non
         observation = read_status(policy, lamp_observation=True)
     if not isinstance(observation, dict):
         return observation
+    utterance = text if employee_text is None else employee_text
     frame = "residential.lamp.observation.v1\n" + json.dumps(observation)
     try:
         if room_power is not None:
@@ -569,14 +570,14 @@ def web_lamp_score(request, policy, message, text, named=None, *, room_power=Non
             # Keep the model call in the request context and sign only after both agree.
             with ThreadPoolExecutor(max_workers=1) as pool:
                 reading = pool.submit(read_status, policy, lamp_observation=True)
-                response = score_advice(request, frame, text)
+                response = score_advice(request, frame, utterance)
                 current = reading.result()
             if not isinstance(current, dict):
                 return current
             if current != observation:
                 return "复读演示灯时状态已变化，请按当前灯态重新发起请求。"
         else:
-            response = score_advice(request, frame, text)
+            response = score_advice(request, frame, utterance)
         advice = json.loads(response.text)
         if (
             not isinstance(advice, dict)
@@ -841,6 +842,12 @@ def execute_room_batch(request, policy, code, history):
         if not isinstance(snapshot, dict):
             batch.finish(db, code, "held")
             return chat_reply("确认时未取得新的房间读数，整批未发送。")
+        # Use the original request from the employee's reviewed plan for every member score.
+        # The field service separately validates the member command and its signed child ID.
+        employee_text = plan.get("text")
+        if not isinstance(employee_text, str) or not 1 <= len(employee_text.strip()) <= 512:
+            batch.finish(db, code, "held")
+            return chat_reply("未能核对这份清单的员工原话，整批未发送。")
         targets = plan["members"]
         labels = list(dict.fromkeys(m["label"] for m in targets))
         try:
@@ -889,10 +896,11 @@ def execute_room_batch(request, policy, code, history):
                 # The field executor independently verifies each lamp before writing.
                 # Reuse the confirmation's room read only while it is still current.
                 response = request_lamp(request, policy, child, history, cmd, room_named=observed,
-                                        restore_reference=restore)
+                                        restore_reference=restore, employee_text=employee_text)
                 output = response.result[0].content
             else:
-                output = channel_advice(request, policy, cmd, CHANNEL_COMMAND.fullmatch(cmd), child, closed=observed)
+                output = channel_advice(request, policy, cmd, CHANNEL_COMMAND.fullmatch(cmd), child,
+                                        closed=observed, employee_text=employee_text)
             try:
                 receipt = json.loads(output.rsplit("\n\n", 1)[-1])
                 if not isinstance(receipt, dict) or receipt.get("message") != child:
@@ -1179,7 +1187,7 @@ def route(request):
 
 
 def request_lamp(request, policy, message, history, text, *, recheck_open=False, room_named=None,
-                 restore_reference=None, room_power=None):
+                 restore_reference=None, room_power=None, employee_text=None):
     named = None
     named_goal = None
     if not isinstance(text, str) or (text.strip() not in DEMO_OPEN_REQUESTS and text.strip() != DEMO_RESTORE):
@@ -1218,7 +1226,8 @@ def request_lamp(request, policy, message, history, text, *, recheck_open=False,
     path = "/lamp-turn"
     model_summary = ""
     if policy.get("web_score_key_file") and body["text"] != "恢复办公室演示灯":
-        advice = web_lamp_score(request, policy, message, body["text"], named=named, room_power=room_power)
+        advice = web_lamp_score(request, policy, message, body["text"], named=named, room_power=room_power,
+                                employee_text=employee_text)
         if not isinstance(advice, dict):
             return ModelResponse(result=[AIMessage(content=advice)])
         if recheck_open and (advice["power_before"] is not False or advice["model_action"] != "turn_on"):
