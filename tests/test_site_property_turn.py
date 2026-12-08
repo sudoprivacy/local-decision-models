@@ -2,10 +2,11 @@ import copy
 import hashlib
 import importlib
 import json
+import sqlite3
 import sys
 import threading
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -230,6 +231,9 @@ def test_employee_property_handler_change_restore_and_replay(employee_room):
     binding["property_control"] = False
     assert "尚未启用" in post("请把阅读灯的色温调整为 4200 K", "灯1", "cooler", "no-grant")
     assert len(dispatches) == 8 and mock.nodes == original
+    with closing(sqlite3.connect(config["ledger"])) as db:
+        timings = db.execute("SELECT dispatch_unix_ms,ack_unix_ms,matched_unix_ms FROM node_write_timing").fetchall()
+    assert len(timings) == 8 and all(start <= ack <= matched for start, ack, matched in timings)
 
 
 @pytest.mark.parametrize("initial_power", [True, False])

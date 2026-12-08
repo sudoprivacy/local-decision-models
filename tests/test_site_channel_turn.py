@@ -2,10 +2,12 @@ import hashlib
 import http.client
 import importlib
 import json
+import sqlite3
 import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
@@ -198,6 +200,10 @@ def test_sibling_change_ack_loss_and_read_only_reconciliation(contact):
     assert readback["gateway_ack"] is None and readback["other_contacts_unchanged"]
     assert run(other)["status"] == "previous_turn_unresolved"
     assert len(sent) == 1
+    with closing(sqlite3.connect(cfg["ledger"])) as db:
+        [(start, ack, matched)] = db.execute("SELECT dispatch_unix_ms,ack_unix_ms,matched_unix_ms "
+                                            "FROM node_write_timing").fetchall()
+        assert ack is None and start <= matched
 
 
 def test_delayed_ack_readback_and_later_restore_use_only_one_write_each(contact, monkeypatch):
@@ -221,8 +227,10 @@ def test_delayed_ack_readback_and_later_restore_use_only_one_write_each(contact,
 
     # Advance the observation clock without sleeping in the test.
     from types import SimpleNamespace
+    epoch = time.time()
     monkeypatch.setattr(site, "time", SimpleNamespace(
-        time=time.time, monotonic=lambda: clock[0], sleep=lambda dt: clock.__setitem__(0, clock[0] + dt)))
+        time=lambda: epoch + clock[0], monotonic=lambda: clock[0],
+        sleep=lambda dt: clock.__setitem__(0, clock[0] + dt)))
 
     def run(req):
         return site.channel_turn(cfg, req, lambda: True, connect=lambda _: Device(), send=send)
@@ -236,6 +244,10 @@ def test_delayed_ack_readback_and_later_restore_use_only_one_write_each(contact,
     original = run(close)
     assert original["executed"] is True and original["contact_after"] is True
     assert commands == [(True, 15), (False, 18)]
+    with closing(sqlite3.connect(cfg["ledger"])) as db:
+        timings = db.execute("SELECT dispatch_unix_ms,ack_unix_ms,matched_unix_ms FROM node_write_timing "
+                             "ORDER BY dispatch_unix_ms").fetchall()
+    assert [(ack - start, matched - ack) for start, ack, matched in timings] == [(0, 16_000), (0, 2_000)]
 
 
 def test_unknown_load_expired_policy_and_missing_sibling(contact):

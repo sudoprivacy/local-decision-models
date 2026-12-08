@@ -194,6 +194,9 @@ def observed_node_turn(config, binding, request, context, wire, goal, result, co
         db.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS pending_contact_node ON contact_turns(node) WHERE pending=1"
         )
+        db.execute("""CREATE TABLE IF NOT EXISTS node_write_timing (
+            message TEXT PRIMARY KEY, dispatch_unix_ms INTEGER NOT NULL,
+            ack_unix_ms INTEGER, matched_unix_ms INTEGER)""")
         scope = json.dumps(context)
 
         def finish():
@@ -202,6 +205,11 @@ def observed_node_turn(config, binding, request, context, wire, goal, result, co
                 (int(result["status"] == "pending_reconciliation"), json.dumps(result), message),
             )
 
+        def record_match(message_key):
+            # Old operations may have no timing row. A later replay cannot reconstruct their dispatch.
+            db.execute("UPDATE node_write_timing SET matched_unix_ms=? "
+                       "WHERE message=? AND matched_unix_ms IS NULL", (round(time.time() * 1000), message_key))
+
         def readback(endpoint, expected):
             now = read_values(endpoint, binding)
             result[after_field] = now[wire]
@@ -209,6 +217,7 @@ def observed_node_turn(config, binding, request, context, wire, goal, result, co
                 k: v for k, v in expected.items() if k != wire
             }
             if now == expected:
+                record_match(message)
                 result.update(
                     status=observed, executed=True if result.get("gateway_ack") is True else None
                 )
@@ -249,6 +258,7 @@ def observed_node_turn(config, binding, request, context, wire, goal, result, co
                     except READ_ERRORS:
                         matched = False
                     if matched:
+                        record_match(previous[0])
                         previous_raw.update(status=observed, executed=True, contact_after=not goal,
                                             other_contacts_unchanged=True)
                         db.execute("UPDATE contact_turns SET pending=0,receipt=? WHERE message=? AND pending=1",
@@ -304,10 +314,16 @@ def observed_node_turn(config, binding, request, context, wire, goal, result, co
             except READ_ERRORS:
                 result.update(status="verification_failed", executed=False)
             if result["status"] == "pending_reconciliation":
+                dispatched_ms = round(time.time() * 1000)
+                ack_ms = None
                 try:
                     result["gateway_ack"] = send(endpoint, binding["node_id"], wire, goal)
+                    if result["gateway_ack"] is True:
+                        ack_ms = round(time.time() * 1000)
                 except READ_ERRORS:
                     pass
+                db.execute("INSERT INTO node_write_timing(message, dispatch_unix_ms, ack_unix_ms) VALUES (?,?,?)",
+                           (message, dispatched_ms, ack_ms))
                 try:
                     readback(endpoint, expected)
                     if property_turn or result.get("gateway_ack") is True:
