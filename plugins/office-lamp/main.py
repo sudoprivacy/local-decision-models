@@ -1039,17 +1039,19 @@ def route_room(request, policy, text, message, history):
                  "position": "设置位置", "close_contact": "闭合触点", "open_contact": "断开触点",
                  "backlight_on": "开启背光", "backlight_off": "关闭背光",
                  "read_lux": "查询照度", "read_motion": "查询移动情况", "keep": "保持当前状态"}
-        if action in ("read", "read_lux", "read_motion"):
+        panel = row["product_type"] in (7, 13)
+        if action in ("read", "read_lux", "read_motion") or (panel and action == "keep"):
             values = row["state"]
+            decision = "住宅模型选择保持当前状态。\n" if action == "keep" else ""
             if row["online"] is not True:
-                return chat_reply(f"{target} 的在线状态未确认，当前读数未知。")
-            if action == "read" and row["product_type"] in (7, 13):
+                return chat_reply(decision + f"{target} 的在线状态未确认，当前读数未知。")
+            if panel and action in ("read", "keep"):
                 query = ("panel", target, None, "read_panel_state")
-                if type(values.get("backlight_on")) is bool:
+                if action == "keep" or type(values.get("backlight_on")) is bool:
                     when = datetime.fromisoformat(snapshot["observed_at"]).astimezone(
                         timezone(timedelta(hours=8))
                     ).strftime("%Y-%m-%d %H:%M:%S")
-                    return chat_reply(device_readback([row], query, when))
+                    return chat_reply(decision + device_readback([row], query, when))
                 # Legacy room snapshots omit the indicator. Fetch the same registered device's full reading.
                 return chat_reply(read_status(policy, all_devices=True, query=query))
             if action == "read_lux":

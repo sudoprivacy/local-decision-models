@@ -1188,6 +1188,24 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
             fresh.assert_called_once_with({}, room=True, room_properties=True)
             self.assertEqual(model.invoke.call_args.args[0][-1].content, text)
 
+        selected["action"] = "keep"
+        model.invoke.return_value = AIMessage(content=json.dumps(selected))
+        for online, state, expected in [
+            (True, panel["state"], "背光已关闭，第 1 路触点闭合，第 2 路触点断开"),
+            (True, {}, "尚无有效的背光读数"),
+            (False, panel["state"], "在线状态未确认"),
+        ]:
+            fresh = Mock(return_value={"devices": [{**panel, "online": online, "state": state}], "observed_at": current})
+            writer = Mock(side_effect=AssertionError("keep cannot write"))
+            with patch.dict(functions, {"read_status": fresh, "request_channel_change": writer}):
+                result = functions["route_room"](request, {}, text, "test-keep", []).result[0].content
+            self.assertIn("住宅模型选择保持当前状态", result)
+            self.assertIn(expected, result)
+            if online:
+                self.assertIn("网关读取时间", result)
+            fresh.assert_called_once_with({}, room=True, room_properties=True)
+            writer.assert_not_called()
+
     def test_scored_query_reads_only_matching_device_and_requested_property(self):
         from langchain_core.messages import AIMessage
 
