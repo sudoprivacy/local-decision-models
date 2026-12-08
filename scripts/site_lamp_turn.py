@@ -441,6 +441,8 @@ def run_turn(config, request, call_device=device, score=model_advice, still_enro
         ) as exc:
             if phase == "prepare":
                 result["prepare_ms"] = round((time.perf_counter() - start) * 1000)
+                if isinstance(exc, FieldProcessError) and exc.field_code == "lamp_trial_needs_recovery":
+                    result["prior_lamp_trial_pending"] = True
                 # Operators can inspect the cause locally. Keep native output, paths and tokens out of the web reply.
                 try:
                     db.execute("CREATE TABLE IF NOT EXISTS prepare_failures "
