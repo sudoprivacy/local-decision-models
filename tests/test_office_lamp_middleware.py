@@ -946,7 +946,7 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
         model = SimpleNamespace(model_name="home-decision-9b", openai_api_base="http://127.0.0.1:18769/v1",
                                 invoke=Mock(return_value=AIMessage(content=json.dumps(selected))))
         request = SimpleNamespace(model=model)
-        query = ("backlight", panel["label"], None, "read_backlight")
+        query = ("panel", panel["label"], None, "read_panel_state")
         text = "查看开关面板3的背光状态"
         for state, expected in (({"backlight_on": False}, "背光已关闭"), ({"backlight_on": True}, "背光已开启"),
                                 ({"channel_power": {"1": True}}, "尚无有效"), ({"backlight_on": 1}, "尚无有效")):
@@ -956,6 +956,20 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
                 self.assertIn(expected, result.result[0].content)
                 functions["read_status"].assert_called_with({}, all_devices=True, query=query)
                 self.assertEqual(model.invoke.call_args.args[0][-1].content, text)
+
+        from datetime import datetime, timezone
+        current = datetime.now(timezone.utc).isoformat()
+        panel = {**panel, "state": {"channel_power": {"1": True, "2": False}, "backlight_on": False}}
+        selected["observed_at"] = current
+        for text in ("这个面板的小指示灯亮着吗？", "开关面板3当前状态怎么样？"):
+            model.invoke.return_value = AIMessage(content=json.dumps(selected))
+            fresh = Mock(return_value={"devices": [panel], "observed_at": current})
+            with patch.dict(functions, {"read_status": fresh}):
+                result = functions["route_room"](request, {}, text, "test-panel-read", [])
+            self.assertIn("背光已关闭", result.result[0].content)
+            self.assertIn("第 1 路触点闭合，第 2 路触点断开", result.result[0].content)
+            fresh.assert_called_once_with({}, room=True, room_properties=True)
+            self.assertEqual(model.invoke.call_args.args[0][-1].content, text)
 
     def test_scored_query_reads_only_matching_device_and_requested_property(self):
         from langchain_core.messages import AIMessage

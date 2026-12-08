@@ -59,11 +59,16 @@ def device_readback(rows, query, when):
         if type(value) not in (int, float) or not 0 <= value <= 65536:
             return "该设备尚无有效的照度读数。"
         reading = f"照度 {value:g} lx"
-    elif action == "read_backlight":
+    elif action == "read_panel_state":
         value = state.get("backlight_on")
-        if type(value) is not bool:
-            return f"{label} 尚无有效的背光读数。"
-        reading = "背光已开启" if value else "背光已关闭"
+        readings = ["背光已开启" if value else "背光已关闭"] if type(value) is bool else ["尚无有效的背光读数"]
+        channels = state.get("channel_power")
+        if isinstance(channels, dict):
+            for number in ("1", "2", "3", "4", "5", "6"):
+                closed = channels.get(number)
+                if type(closed) is bool:
+                    readings.append(f"第 {number} 路触点" + ("闭合" if closed else "断开"))
+        reading = "，".join(readings)
     elif action == "read_motion":
         value = state.get("motion_detected")
         if type(value) is not bool:
@@ -954,8 +959,14 @@ def route_room(request, policy, text, message, history):
             values = row["state"]
             if row["online"] is not True:
                 return chat_reply(f"{target} 的在线状态未确认，当前读数未知。")
-            if action == "read" and row["product_type"] in (7, 13) and "背光" in text:
-                query = ("backlight", target, None, "read_backlight")
+            if action == "read" and row["product_type"] in (7, 13):
+                query = ("panel", target, None, "read_panel_state")
+                if type(values.get("backlight_on")) is bool:
+                    when = datetime.fromisoformat(snapshot["observed_at"]).astimezone(
+                        timezone(timedelta(hours=8))
+                    ).strftime("%Y-%m-%d %H:%M:%S")
+                    return chat_reply(device_readback([row], query, when))
+                # Legacy room snapshots omit the indicator. Fetch the same registered device's full reading.
                 return chat_reply(read_status(policy, all_devices=True, query=query))
             if action == "read_lux":
                 value = values.get("illuminance_lux")
