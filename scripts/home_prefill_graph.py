@@ -15,11 +15,12 @@
 """Optional single-request prefill for the office Qwen3.5 inference worker.
 
 Adapted from Transformers 5.8.1. The chunk-local row recurrence replays the
-original PyTorch operations in a CUDA graph. Other shapes and cache modes use Transformers.
+original PyTorch operations in a CUDA graph or a checked GB10 kernel. Other shapes and cache modes use Transformers.
 """
 
 import hashlib
 import inspect
+import logging
 from functools import partial
 
 import torch
@@ -67,6 +68,91 @@ class _RowGraphs:
         static.copy_(attn)
         graph.replay()
         attn.copy_(static)
+
+
+
+class _FusedRowUpdate:
+    """One block per chunk on the validated GB10 runtime."""
+
+    def __init__(self, cupy):
+        self.cupy = cupy
+        self.kernel = cupy.RawKernel(_ROW_KERNEL, "update_chunk_rows", options=("--std=c++17",))
+        self.other_shapes = _RowGraphs()
+
+    def __call__(self, attn):
+        if attn.dtype != torch.float32 or attn.shape[-2:] != (64, 64) or not attn.is_contiguous():
+            self.other_shapes(attn)
+            return
+        cupy = self.cupy
+        with cupy.cuda.Device(attn.device.index):
+            stream = cupy.cuda.Stream.from_external(torch.cuda.current_stream(attn.device))
+            with stream:
+                array = cupy.asarray(attn.detach())
+                if array.data.ptr != attn.data_ptr():
+                    raise RuntimeError("Expected a zero-copy CUDA view of the attention matrix")
+                self.kernel((array.size // 4096,), (64,), (array,), stream=stream)
+
+
+_ROW_KERNEL = r"""
+// Each matrix is an independent strict lower-triangular chunk. Each thread
+// produces one column. The four accumulators follow the FP32 reduction used
+// by the pinned PyTorch build for these short strided sums.
+extern "C" __global__ void update_chunk_rows(float* matrices) {
+    constexpr int width = 64;
+    const int column = threadIdx.x;
+    float* matrix = matrices + static_cast<size_t>(blockIdx.x) * width * width;
+    __shared__ float rows[width][width];
+    __shared__ float coefficients[width];
+    for (int row = 0; row < width; ++row) rows[row][column] = matrix[row * width + column];
+    __syncthreads();
+
+    for (int row = 1; row < width; ++row) {
+        coefficients[column] = rows[row][column];
+        __syncthreads();
+        if (column < row) {
+            float accum[4] = {};
+            for (int k = 0; k < row; ++k) {
+                const float product = __fmul_rn(coefficients[k], rows[k][column]);
+                accum[k % 4] = __fadd_rn(accum[k % 4], product);
+            }
+            const float sum = __fadd_rn(__fadd_rn(__fadd_rn(accum[0], accum[1]), accum[2]), accum[3]);
+            rows[row][column] = __fadd_rn(coefficients[column], sum);
+        }
+        __syncthreads();
+    }
+    for (int row = 1; row < width; ++row) matrix[row * width + column] = rows[row][column];
+}
+"""
+
+
+def _row_update_for_device(device):
+    fallback = _RowGraphs()
+    if (device.type != "cuda" or torch.__version__ != "2.11.0+cu130"
+            or torch.cuda.get_device_name(device) != "NVIDIA GB10"):
+        return fallback
+    try:
+        import cupy
+    except (ImportError, OSError):
+        return fallback
+    if cupy.__version__ != "14.0.1":
+        return fallback
+    try:
+        fused = _FusedRowUpdate(cupy)
+        # Check the pinned reduction order before using the kernel for employee requests.
+        with torch.inference_mode(), torch.cuda.device(device):
+            generator = torch.Generator(device=device).manual_seed(1209)
+            matrices = torch.randn((1, 32, 2, 64, 64), generator=generator, device=device,
+                                   dtype=torch.float32).tril_(-1).mul_(0.08)
+            expected = matrices.clone()
+            _update_rows(expected)
+            fused(matrices)
+            if not torch.equal(expected, matrices):
+                raise ValueError("Fused prefill startup comparison failed")
+    except (cupy.cuda.compiler.CompileException, OSError, RuntimeError, ValueError) as exc:
+        logging.getLogger(__name__).warning("Using CUDA row graphs after fused prefill check: %s", type(exc).__name__)
+        return fallback
+    logging.getLogger(__name__).info("GB10 fused prefill row check passed")
+    return fused
 
 
 def _graph_prefill(
@@ -156,7 +242,7 @@ def enable_prefill_graph(model):
         raise ValueError("Unsupported Qwen3.5 gated delta implementation for captured row operations")
     if any(layer.chunk_gated_delta_rule is not torch_chunk_gated_delta_rule for layer in layers):
         raise ValueError("Prefill graph requires the stock PyTorch gated delta rule")
-    update_rows = _RowGraphs()
+    update_rows = _row_update_for_device(next(layers[0].parameters()).device)
     prefill = partial(_graph_prefill, update_rows)
     for layer in layers:
         layer.chunk_gated_delta_rule = prefill
