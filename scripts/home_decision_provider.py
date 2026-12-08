@@ -135,6 +135,16 @@ class TiedDecision(ValueError):
         self.elapsed_ms = elapsed_ms
 
 
+def last_token_readout(model, args, kwargs):
+    # The JEV head reads the last position of each left-padded inference row.
+    # Qwen can project just that position while encoding the entire prompt.
+    meta = kwargs.get("decision_meta")
+    if (not model.training and isinstance(meta, dict) and meta.get("left_padding") is True
+            and kwargs.get("labels") is None and "logits_to_keep" not in kwargs):
+        return args, {**kwargs, "logits_to_keep": 1}
+    return None
+
+
 class Scorer:
     def __init__(self, args):
         from home_brightness_preview import BrightnessPreview
@@ -191,6 +201,13 @@ class Scorer:
             with torch.inference_mode():
                 dequantize_and_replace(engine.model, quantization_config=engine.model.config.quantization_config,
                                        dtype=torch.bfloat16)
+        if getattr(self.args, "last_token_readout", False):
+            from swift.model.decision_head import JevVerbalizerHead, get_scoring_head
+
+            if (engine.model.config.model_type != "qwen3_5"
+                    or type(get_scoring_head(engine.model)) is not JevVerbalizerHead):
+                raise ValueError("Last-token projection requires the Qwen3.5 JEV scoring head")
+            engine.model.register_forward_pre_hook(last_token_readout, with_kwargs=True)
         self.engine = engine
         self.last_use = time.monotonic()
         logging.info("Checkpoint load completed in %.0f ms", (time.perf_counter() - start) * 1000)
@@ -563,6 +580,8 @@ def main():
                         help="Seconds before releasing the checkpoint. Zero loads it at startup and keeps it resident.")
     parser.add_argument("--expand-nf4", action="store_true",
                         help="Expand the loaded NF4 weights to bfloat16 in GPU memory once per load.")
+    parser.add_argument("--last-token-readout", action="store_true",
+                        help="Project only the last token for left-padded JEV decision inference.")
     args = parser.parse_args()
     if args.idle_seconds < 0:
         parser.error("idle-seconds cannot be negative")

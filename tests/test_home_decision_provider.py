@@ -11,6 +11,26 @@ preview = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(preview)
 
 
+@pytest.mark.parametrize(("left_padding", "training", "extra", "optimized"), [
+    (True, False, {}, True),
+    (False, False, {}, False),
+    (True, True, {}, False),
+    (True, False, {"labels": [1]}, False),
+    (True, False, {"logits_to_keep": 4}, False),
+])
+def test_last_token_readout_only_changes_supported_inference(left_padding, training, extra, optimized):
+    from types import SimpleNamespace
+
+    kwargs = {"decision_meta": {"left_padding": left_padding}, **extra}
+    original = kwargs.copy()
+    result = preview.last_token_readout(SimpleNamespace(training=training), (), kwargs)
+    if optimized:
+        assert result == ((), {**kwargs, "logits_to_keep": 1})
+    else:
+        assert result is None
+    assert kwargs == original
+
+
 def test_resident_worker_keeps_the_same_engine_between_turns(monkeypatch):
     import sys
     from types import SimpleNamespace
