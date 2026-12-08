@@ -10,8 +10,7 @@ from pathlib import Path
 
 
 # The office gateway can acknowledge a write before its mesh reports the new power.
-READBACK_WINDOW_SECONDS = 6.0
-READBACK_INTERVAL_SECONDS = 1.0
+READBACK_OFFSETS_SECONDS = (0.1, 0.25, 0.5, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0)
 
 
 def run(field, args):
@@ -43,16 +42,19 @@ def run(field, args):
             before = value
             return value
 
-        node, deadline = pending
+        node, acknowledged_at = pending
         pending = None
         # Preserve the native full-state comparison, including real changes to
         # brightness or temperature. Extend reads only while the old state persists.
         if policy.node_id == node:
-            while value == before:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
+            for offset in READBACK_OFFSETS_SECONDS:
+                if value != before:
                     break
-                time.sleep(min(READBACK_INTERVAL_SECONDS, remaining))
+                # A slow read can cover several scheduled checks. Skip missed slots.
+                remaining = acknowledged_at + offset - time.monotonic()
+                if remaining <= 0:
+                    continue
+                time.sleep(remaining)
                 value = read(reader, policy)
         return value
 
@@ -67,7 +69,7 @@ def run(field, args):
                 node = nodes[0]
                 target_power = node.get("set", {}).get("p")
                 if node.get("nt") == 2 and type(target_power) is bool and target_power != before.power:
-                    pending = node["id"], time.monotonic() + READBACK_WINDOW_SECONDS
+                    pending = node["id"], time.monotonic()
         return reply
 
     # One CLI process handles one confirmed operation. Native code owns authorization,
