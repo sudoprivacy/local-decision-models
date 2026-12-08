@@ -21,6 +21,7 @@ original PyTorch operations in a CUDA graph or a checked GB10 kernel. Other shap
 import hashlib
 import inspect
 import logging
+import sys
 from functools import partial
 
 import torch
@@ -68,7 +69,6 @@ class _RowGraphs:
         static.copy_(attn)
         graph.replay()
         attn.copy_(static)
-
 
 
 class _FusedRowUpdate:
@@ -151,7 +151,7 @@ def _row_update_for_device(device):
     except (cupy.cuda.compiler.CompileException, OSError, RuntimeError, ValueError) as exc:
         logging.getLogger(__name__).warning("Using CUDA row graphs after fused prefill check: %s", type(exc).__name__)
         return fallback
-    logging.getLogger(__name__).info("GB10 fused prefill row check passed")
+    print("GB10 fused prefill row check passed", file=sys.stderr, flush=True)
     return fused
 
 
