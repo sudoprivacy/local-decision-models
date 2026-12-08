@@ -28,6 +28,7 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.binding = Path(folder.name) / "binding.json"
+        self.enterContext(patch.dict(os.environ, {"LOCALAPPDATA": folder.name}))
         self.enterContext(patch.dict(os.environ, {"MOSSWORK_LAMP_BINDING": str(self.binding)}))
         cfg = {"configurable": {"thread_id": "test-thread", "user": "test-user"}}
         self.enterContext(patch.dict(self.route.__globals__, {"runtime_config": lambda _: cfg}))
@@ -568,33 +569,127 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
             self.assertIn("把办公室窗帘调到5%", result.result[0].content)
             mod["move_curtain"].assert_not_called()
 
-    def test_power_preview_can_be_followed_by_a_separate_scored_employee_turn(self):
+    def test_employee_can_review_the_model_selected_lamp_without_retyping_a_command(self):
+        import asyncio
         from unittest.mock import Mock
         from langchain_core.messages import AIMessage, HumanMessage
+        from langgraph.checkpoint.memory import InMemorySaver
+        from langgraph.graph import END, START, MessagesState, StateGraph
+        from langgraph.types import Command
+        from office_middleware_test import lamp_review
 
+        ns = self.route.__globals__
         lamp = dict(label="色温灯2", display_name="筒灯", product_type=3, online=True,
                     demo_lamp=True, state={"power": False})
         snapshot = dict(observed_at="2026-01-01T00:00:00+00:00", devices=[lamp])
-        policy = dict(actor="test-user", thread="test-thread", room_advice=True,
-                      room_lamp_control=True, web_score_key_file="fixture")
+        policy = dict(actor="test-user", thread="test-thread", room_advice=True, room_lamp_control=True,
+                      web_score_key_file="fixture")
         self.binding.write_text(json.dumps(policy))
         model = Mock(model_name="home-decision-9b", openai_api_base="http://127.0.0.1:18769/v1")
         model.invoke.return_value = AIMessage(content=json.dumps(dict(
             mode="advice", model="home-decision-9b", observed_at=snapshot["observed_at"], target=lamp["label"],
             action="turn_on", executed=False, inference_ms=3)))
-        dispatch = Mock(return_value=self.route.__globals__["chat_reply"]("field receipt"))
-        request = SimpleNamespace(model=model, state={"messages": []})
-        with patch.dict(self.route.__globals__, {"read_status": Mock(return_value=snapshot), "request_lamp": dispatch}):
-            for index, text in enumerate(("麻烦把办公室的筒灯打开一下。", "怎么打开办公室筒灯？", "把筒灯和灯带1一起打开。")):
-                request.state["messages"] = [HumanMessage(content=text, id=str(index))]
-                reply = self.route(request).result[0].content
-                self.assertIn("单独操作「筒灯」，请发送「打开办公室演示灯」", reply)
-                self.assertEqual(model.invoke.call_args.args[0][-1].content, text)
-                dispatch.assert_not_called()
-            request.state["messages"].append(HumanMessage(content="打开办公室演示灯", id="approved"))
-            self.assertEqual(self.route(request).result[0].content, "field receipt")
-            self.assertEqual(dispatch.call_args.args[2], "approved")
-            self.assertEqual(dispatch.call_count, 1)
+        dispatch = Mock(return_value=ns["chat_reply"]("field receipt"))
+
+        async def run_scenarios():
+            async def turn(state):
+                response = await ns["LampTurn"]().awrap_model_call(SimpleNamespace(model=model, state=state), None)
+                return {"messages": response.result}
+
+            graph = StateGraph(MessagesState)
+            graph.add_node("employee", turn)
+            graph.add_edge(START, "employee")
+            graph.add_edge("employee", END)
+            app = graph.compile(checkpointer=InMemorySaver())
+            for case, wording, expected in [
+                ("approve", "麻烦把办公室的筒灯打开一下。", "field receipt"),
+                ("reject", "怎么打开办公室筒灯？", "已取消"),
+                ("rebound", "把筒灯点亮。", "未找到原来展示"),
+                ("changed", "帮我点亮筒灯。", "灯态"),
+                ("revoked", "筒灯打开一下。", "现场授权"),
+                ("expired", "打开这盏筒灯吧。", "过期"),
+            ]:
+                cfg = {"configurable": {"thread_id": case}}
+                message = HumanMessage(content=wording, id=case)
+                calls = dispatch.call_count
+                pending = await app.ainvoke({"messages": [message]}, cfg)
+                action, = pending["__interrupt__"][0].value["action_requests"]
+                self.assertEqual(action["args"], {"设备": "筒灯", "操作": "打开"})
+                self.assertEqual(model.invoke.call_args.args[0][-1].content, wording)
+                model_count = model.invoke.call_count
+                self.assertEqual(dispatch.call_count, calls)
+                if case == "rebound":
+                    lamp["display_name"] = "其他"
+                if case == "changed":
+                    lamp["state"]["power"] = True
+                if case == "revoked":
+                    self.binding.write_text(json.dumps({**policy, "room_lamp_control": False}))
+                if case == "expired":
+                    import sqlite3
+                    from contextlib import closing
+                    with closing(sqlite3.connect(lamp_review._database())) as db, db:
+                        db.execute("UPDATE reviews SET created=0 WHERE message=?", (case,))
+                outcome = "reject" if case == "reject" else "approve"
+                result = await app.ainvoke(Command(resume={"decisions": [{"type": outcome}]}), cfg)
+                self.assertIn(expected, result["messages"][-1].content)
+                self.assertEqual(model.invoke.call_count, model_count)
+                if case == "approve":
+                    self.assertEqual(dispatch.call_args.args[4], "打开办公室演示灯")
+                    self.assertEqual(dispatch.call_args.kwargs["employee_text"], wording)
+                    self.assertEqual(dispatch.call_count, calls + 1)
+                    repeated = self.route(SimpleNamespace(model=model, state={"messages": [message]}))
+                    self.assertIn("已处理", repeated.result[0].content)
+                    self.assertEqual(dispatch.call_count, calls + 1)
+                else:
+                    self.assertEqual(dispatch.call_count, calls)
+                lamp.update(display_name="筒灯", state={"power": False})
+                self.binding.write_text(json.dumps(policy))
+
+        with patch.dict(ns, read_status=Mock(return_value=snapshot), request_lamp=dispatch):
+            asyncio.run(run_scenarios())
+
+    def test_named_review_pins_binding_and_restore_receipt(self):
+        from unittest.mock import Mock
+        from langchain_core.messages import AIMessage
+        from office_middleware_test import lamp_review
+
+        ns = self.route.__globals__
+        handle = "a" * 64
+        row = dict(label="色温灯4", display_name="射灯", product_type=3, online=True, state={"power": False})
+        snapshot = {"devices": [row]}
+        observed = dict(name="射灯", target_handle=handle, bound=True, online=True, power=False)
+        def read(_policy, *, room=False, named_lamp=None):
+            return snapshot if room else observed
+        policy = dict(actor="u", thread="t", room_named_lamp_control=True, web_score_key_file="fixture")
+        dispatch = Mock(return_value=ns["chat_reply"]("accepted"))
+        self.enterContext(patch.dict(ns, read_status=read, request_lamp=dispatch, registered_model=lambda *_: True))
+        self.enterContext(patch.object(lamp_review, "interactive", return_value=True))
+        self.enterContext(patch.object(lamp_review, "interrupt", return_value={"decisions":[{"type":"approve"}]}))
+        for case in ("open", "close", "replaced", "lost-opening"):
+            opening = case == "open"
+            row["state"]["power"] = observed["power"] = not opening
+            observed["target_handle"] = ("b" * 64) if case == "replaced" else handle
+            text = "麻烦把射灯点亮。" if opening else "把射灯熄灭一下。"
+            cmd = ("打开办公室" if opening else "关闭办公室") + "射灯"
+            history = [AIMessage(content="", additional_kwargs={"office_lamp_restore_ref":"earlier",
+                                                                 "office_lamp_target":handle})]
+            offer = dict(label=row["label"], name=row["display_name"], command=cmd, handle=handle,
+                         restore_ref=None if opening else "earlier", action="turn_on" if opening else "turn_off",
+                         raw_digest=lamp_review.raw_digest(text))
+            saved = lamp_review.lookup(policy, case, offer=offer)
+            self.assertIsNone(lamp_review.lookup({**policy,"thread":"someone-else"}, case))
+            if case == "lost-opening":
+                history = []
+            calls = dispatch.call_count
+            ns["finish_lamp_review"](None, policy, case, text, history, saved)
+            if case in ("open", "close"):
+                self.assertEqual(dispatch.call_args.args[4], cmd)
+                self.assertEqual(dispatch.call_args.kwargs["employee_text"], text)
+                self.assertEqual(dispatch.call_args.kwargs["room_named"]["target_handle"], handle)
+                self.assertEqual(dispatch.call_args.kwargs["restore_reference"], offer["restore_ref"])
+                self.assertEqual(dispatch.call_count, calls+1)
+            else:
+                self.assertEqual(dispatch.call_count, calls)
 
     def test_room_recheck_holds_a_changed_lamp_and_recovery_requires_the_open_turn(self):
         from unittest.mock import Mock

@@ -954,7 +954,46 @@ def execute_room_batch(request, policy, code, history):
                           (f"\n其余 {len(steps)-len(summaries)} 项未发送。" if len(summaries) < len(steps) else ""))
 
 
+def finish_lamp_review(request, policy, message, text, history, saved):
+    from . import lamp_review
+
+    if not registered_model(request, policy):
+        return chat_reply("当前会话未连接登记的住宅模型。")
+    approved, status = lamp_review.decide(policy, message, saved, text)
+    if not approved:
+        return chat_reply(status)
+    plan = json.loads(saved["offer"])
+    snapshot = read_status(policy, room=True)
+    if not isinstance(snapshot, dict):
+        return chat_reply("确认后未取得新的房间读数，未发令。")
+    rows = snapshot["devices"]
+    matches = [r for r in rows if r["label"] == plan["label"] and r.get("display_name", r["label"]) == plan["name"]]
+    if len(matches) != 1 or matches[0]["product_type"] != 3 or matches[0]["online"] is not True:
+        return chat_reply("确认时未找到原来展示的在线灯具，未发令。")
+    row = matches[0]
+    # Re-derive the scoped field command and recovery reference from current enrollment.
+    cmd = lamp_preview_command(policy, row, rows, plan["action"], history)
+    if cmd is None or cmd != plan["command"]:
+        return chat_reply("确认时灯态、现场授权或可恢复的操作已变化，未发令。")
+    if plan["action"] == "turn_off" and last_restore_ref(history, plan["handle"]) != plan["restore_ref"]:
+        return chat_reply("原开灯回执已发生变化，未发令。")
+    if cmd in DEMO_OPEN_REQUESTS or cmd == DEMO_RESTORE:
+        return request_lamp(request, policy, message, history, cmd, recheck_open=plan["action"] == "turn_on",
+                            employee_text=text, room_power=row["state"]["power"], restore_reference=plan["restore_ref"])
+    named = read_status(policy, named_lamp=plan["name"])
+    if (not isinstance(named, dict) or not plan["handle"] or named.get("target_handle") != plan["handle"]
+            or named.get("bound") is not True or named.get("power") is not row["state"]["power"]):
+        return chat_reply("现场单灯绑定或开关读数已变化，未发令。")
+    return request_lamp(request, policy, message, history, cmd, room_named=named, employee_text=text,
+                        restore_reference=plan["restore_ref"])
+
+
 def route_room(request, policy, text, message, history):
+    from . import lamp_review
+
+    saved = lamp_review.lookup(policy, message)
+    if saved is not None:
+        return finish_lamp_review(request, policy, message, text, history, saved)
     groups_enabled = policy.get("room_batch_control") is True
     approval = re.fullmatch(r"确认批量 ([a-f0-9]{16})", text.strip())
     if not groups_enabled and (approval or text.strip() == "确认执行"):
@@ -1144,8 +1183,22 @@ def route_room(request, policy, text, message, history):
     preview = f"住宅模型建议对{target}执行「{description}」。本次为预览，未操作设备。"
     command = lamp_preview_command(policy, row, snapshot["devices"], action, history)
     if command and command != text.strip():
-        label = row.get("display_name") or target
-        preview += f"\n如果你现在想单独操作「{label}」，请发送「{command}」。届时会重新核对灯态和授权。"
+        from . import lamp_review
+
+        if not lamp_review.interactive():
+            return chat_reply(preview)
+        name = row.get("display_name", target)
+        handle = None
+        if command not in DEMO_OPEN_REQUESTS and command != DEMO_RESTORE:
+            named = snapshot.get("lamp_bindings", {}).get(name) or read_status(policy, named_lamp=name)
+            if not isinstance(named, dict) or named.get("bound") is not True or not named.get("target_handle"):
+                return chat_reply(preview)
+            handle = named["target_handle"]
+        restore = last_restore_ref(history, handle) if action == "turn_off" else None
+        offer = {"label": target, "name": name, "command": command, "handle": handle, "restore_ref": restore,
+                 "action": action, "raw_digest": lamp_review.raw_digest(text)}
+        saved = lamp_review.lookup(policy, message, offer=offer)
+        return finish_lamp_review(request, policy, message, text, history, saved)
     return chat_reply(preview)
 
 

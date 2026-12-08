@@ -1,0 +1,75 @@
+"""One native MossWork approval per model-selected single-lamp proposal."""
+
+from contextlib import closing
+import hashlib
+import json
+import os
+import sqlite3
+import time
+from pathlib import Path
+
+from langgraph.config import get_config
+from langgraph.types import interrupt
+
+
+def _database():
+    base = Path(os.environ.get("LOCALAPPDATA") or Path.home() / ".local" / "state")
+    return base / "LocalDecisionModels" / "office-lamp-reviews.sqlite3"
+
+
+def lookup(policy, message, *, offer=None):
+    path = _database()
+    if offer is None and not path.exists():
+        return None
+    path.parent.mkdir(parents=True, exist_ok=True)
+    key = policy["actor"], policy["thread"], message
+    with closing(sqlite3.connect(path, timeout=5)) as db, db:
+        db.row_factory = sqlite3.Row
+        db.execute("CREATE TABLE IF NOT EXISTS reviews (actor TEXT, thread TEXT, message TEXT, "
+                   "offer TEXT NOT NULL, created REAL NOT NULL, status TEXT NOT NULL, PRIMARY KEY(actor,thread,message))")
+        if offer is not None:
+            db.execute("INSERT INTO reviews VALUES (?,?,?,?,?,'pending') ON CONFLICT DO NOTHING",
+                       (*key, json.dumps(offer, ensure_ascii=False), time.time()))
+        return db.execute("SELECT offer,created,status FROM reviews WHERE actor=? AND thread=? AND message=?", key).fetchone()
+
+
+def interactive():
+    try:
+        config = get_config()
+    except RuntimeError:
+        return False
+    return bool(config.get("configurable", {}).get("__pregel_checkpointer"))
+
+
+def raw_digest(text):
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def decide(policy, message, saved, text):
+    """A graph resume always reviews the original offer, even if the room has since changed."""
+    offer = json.loads(saved["offer"])
+    if saved["status"] != "pending" or offer["raw_digest"] != raw_digest(text):
+        return False, "这份单灯确认已处理或与本条消息不符。请查设备状态和现场回执。"
+    if not 0 <= time.time() - saved["created"] <= 300:
+        return False, "这份单灯确认已过期，请重新说明要操作的设备。"
+    if not interactive():
+        return False, "请回到员工对话核对这份单灯操作。"
+    verb = "打开" if offer["action"] == "turn_on" else "关闭"
+    title = "单灯操作"
+    reply = interrupt({
+        "action_requests": [{"name": title, "description": f"只{verb}「{offer['name']}」。",
+                             "args": {"设备": offer["name"], "操作": verb}}],
+        "review_configs": [{"action_name": title, "allowed_decisions": ["approve", "reject"]}],
+    })
+    decisions = reply.get("decisions") if isinstance(reply, dict) else None
+    approved = (isinstance(decisions, list) and len(decisions) == 1 and isinstance(decisions[0], dict)
+                and decisions[0].get("type") == "approve" and not decisions[0].keys() - {"type", "message"})
+    now = time.time()
+    with closing(sqlite3.connect(_database(), timeout=5)) as db, db:
+        n = db.execute("UPDATE reviews SET status=? WHERE actor=? AND thread=? AND message=? "
+                       "AND status='pending' AND offer=? AND created BETWEEN ? AND ?",
+                       ("claimed" if approved else "cancelled", policy["actor"], policy["thread"],
+                        message, saved["offer"], now-300, now)).rowcount
+    if n != 1:
+        return False, "这份单灯确认已过期或已经处理。"
+    return approved, "" if approved else "已取消单灯操作。"
