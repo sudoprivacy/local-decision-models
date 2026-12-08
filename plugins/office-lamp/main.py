@@ -8,6 +8,7 @@ import logging
 import os
 import re
 import socket
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
@@ -551,7 +552,17 @@ def query_with_model(request, policy, text, query):
     return f"{reading}\n\nDGX 动作 {expected_action}，推理 {result['inference_ms']} 毫秒。"
 
 
-def web_lamp_score(request, policy, message, text, named=None, *, room_power=None, employee_text=None):
+def timed_call(timings, stage, operation, /, *args, **kwargs):
+    if timings is None:
+        return operation(*args, **kwargs)
+    start = time.perf_counter()
+    try:
+        return operation(*args, **kwargs)
+    finally:
+        timings[stage] = round((time.perf_counter() - start) * 1000)
+
+
+def web_lamp_score(request, policy, message, text, named=None, *, room_power=None, employee_text=None, timings=None):
     from .lamp_score_receipt import LAMP, NAMED_LAMP, lamp_context, sign
 
     if not registered_model(request, policy):
@@ -561,7 +572,7 @@ def web_lamp_score(request, policy, message, text, named=None, *, room_power=Non
     elif room_power is not None:
         observation = {"online": True, "power": room_power}
     else:
-        observation = read_status(policy, lamp_observation=True)
+        observation = timed_call(timings, "lamp_read", read_status, policy, lamp_observation=True)
     if not isinstance(observation, dict):
         return observation
     utterance = text if employee_text is None else employee_text
@@ -571,15 +582,15 @@ def web_lamp_score(request, policy, message, text, named=None, *, room_power=Non
             # Score the room's bound-lamp observation while independently refreshing it.
             # Keep the model call in the request context and sign only after both agree.
             with ThreadPoolExecutor(max_workers=1) as pool:
-                reading = pool.submit(read_status, policy, lamp_observation=True)
-                response = score_advice(request, frame, utterance)
+                reading = pool.submit(timed_call, timings, "lamp_read", read_status, policy, lamp_observation=True)
+                response = timed_call(timings, "lamp_model", score_advice, request, frame, utterance)
                 current = reading.result()
             if not isinstance(current, dict):
                 return current
             if current != observation:
                 return "复读演示灯时状态已变化，请按当前灯态重新发起请求。"
         else:
-            response = score_advice(request, frame, utterance)
+            response = timed_call(timings, "lamp_model", score_advice, request, frame, utterance)
         advice = json.loads(response.text)
         if (
             not isinstance(advice, dict)
@@ -971,12 +982,14 @@ def route_room(request, policy, text, message, history):
 
     if not registered_model(request, policy):
         return chat_reply("此会话尚未连接登记的住宅模型。")
-    snapshot = read_status(policy, room=True, room_properties=True)
+    timings = {}
+    snapshot = timed_call(timings, "room_read", read_status, policy, room=True, room_properties=True)
     if not isinstance(snapshot, dict):
         return chat_reply(snapshot)
     model_room = {"devices": snapshot["devices"], "observed_at": snapshot["observed_at"]}
     payload = json.dumps(model_room, ensure_ascii=False)
     try:
+        room_started = time.perf_counter()
         try:
             answer = score_advice(request, "residential.room.observation.v3\n" + payload, text)
         except BadRequestError as exc:
@@ -985,6 +998,7 @@ def route_room(request, policy, text, message, history):
             if groups_enabled or detail.get("message") != "unsupported residential observation schema":
                 raise
             answer = score_advice(request, "residential.room.observation.v2\n" + payload, text)
+        timings["room_model"] = round((time.perf_counter() - room_started) * 1000)
         result = json.loads(answer.text)
         if (not isinstance(result, dict) or result.get("mode") != "advice" or result.get("executed") is not False
                 or result.get("model") != "home-decision-9b" or result.get("observed_at") != snapshot["observed_at"]
@@ -1087,7 +1101,8 @@ def route_room(request, policy, text, message, history):
 
     if demo_open:
         room_power = row["state"]["power"] if room_sample_current(snapshot) else None
-        return request_lamp(request, policy, message, history, text, recheck_open=True, room_power=room_power)
+        return request_lamp(request, policy, message, history, text, recheck_open=True, room_power=room_power,
+                            timings=timings)
 
     if row["online"] is True:
         product = row["product_type"]
@@ -1210,7 +1225,10 @@ def route(request):
 
 
 def request_lamp(request, policy, message, history, text, *, recheck_open=False, room_named=None,
-                 restore_reference=None, room_power=None, employee_text=None, prepared_score=None, after_submit=None):
+                 restore_reference=None, room_power=None, employee_text=None, prepared_score=None, after_submit=None,
+                 timings=None):
+    lamp_started = time.perf_counter()
+    timings = {} if timings is None else timings
     named = None
     named_goal = None
     if not isinstance(text, str) or (text.strip() not in DEMO_OPEN_REQUESTS and text.strip() != DEMO_RESTORE):
@@ -1252,7 +1270,7 @@ def request_lamp(request, policy, message, history, text, *, recheck_open=False,
         advice = prepared_score
         if advice is None or room_named is None:
             advice = web_lamp_score(request, policy, message, body["text"], named=named, room_power=room_power,
-                                    employee_text=employee_text)
+                                    employee_text=employee_text, timings=timings)
         elif isinstance(advice, dict):
             from .lamp_score_receipt import lamp_context, verify_named
             context = lamp_context(policy["actor"], policy["thread"], message, body["text"], named["target_handle"])
@@ -1280,12 +1298,14 @@ def request_lamp(request, policy, message, history, text, *, recheck_open=False,
     reply = "已尝试提交指令，执行结果待核对。请先查看现场账本，再决定是否重试。"
     try:
         try:
-            conn.connect()
+            timed_call(timings, "control_connect", conn.connect)
             conn.sock.settimeout(200)  # The established bridge can wait for a slow field read or model turn.
         except OSError:
             return ModelResponse(
                 result=[AIMessage(content=model_summary + "网页未能连接现场控制通道，本条指令未发送到办公室。")]
             )
+        control_started = time.perf_counter()
+        timings["lamp_to_submit"] = round((control_started - lamp_started) * 1000)
         conn.request(
             "POST",
             path,
@@ -1296,6 +1316,7 @@ def request_lamp(request, policy, message, history, text, *, recheck_open=False,
             after_submit()
         response = conn.getresponse()
         raw = response.read(4097)
+        timings["control_request"] = round((time.perf_counter() - control_started) * 1000)
         if response.status == 403:
             reply = "本次会话或操作没有可用的现场授权。"
         elif response.status == 200 and len(raw) <= 4096:
@@ -1349,6 +1370,8 @@ def request_lamp(request, policy, message, history, text, *, recheck_open=False,
                 metadata["office_lamp_restore_ref"] = message
                 if receipt.get("target_handle"):
                     metadata["office_lamp_target"] = receipt["target_handle"]
+            # These web intervals describe this submission. They may overlap and never enter the signed score.
+            receipt["web_timing_ms"] = timings
             reply = (
                 label + " · " + summary[receipt["status"]] + "\n\n" + json.dumps(receipt, ensure_ascii=False)
             )

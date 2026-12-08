@@ -217,7 +217,7 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
                     self.assertIn("未取得", reply.content)
 
     def test_room_open_requires_the_bound_lamp_to_be_online_and_off(self):
-        from unittest.mock import Mock
+        from unittest.mock import ANY, Mock
         from langchain_core.messages import AIMessage, HumanMessage
 
         namespace = self.route.__globals__
@@ -281,12 +281,14 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
                 dispatch.assert_not_called()
         check(text, lamp["label"], "turn_on", policy)
         self.assertEqual(dispatch.call_args.args[2:], ("open", [], text))
-        self.assertEqual(dispatch.call_args.kwargs, {"recheck_open": True, "room_power": None})
+        self.assertEqual(dispatch.call_args.kwargs, {"recheck_open": True, "room_power": None,
+                                                    "timings": {"room_read": ANY, "room_model": ANY}})
         from datetime import datetime, timezone
 
         snapshot["observed_at"] = datetime.now(timezone.utc).isoformat()
         check(text, lamp["label"], "turn_on", policy)
-        self.assertEqual(dispatch.call_args.kwargs, {"recheck_open": True, "room_power": False})
+        self.assertEqual(dispatch.call_args.kwargs, {"recheck_open": True, "room_power": False,
+                                                    "timings": {"room_read": ANY, "room_model": ANY}})
 
     def test_bound_lamp_scores_the_original_request_while_checking_the_latest_power(self):
         from unittest.mock import Mock
@@ -319,7 +321,10 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
 
                 with patch.dict(ns, {"registered_model": Mock(return_value=True), "read_status": read,
                                      "score_advice": score}):
-                    result = ns["web_lamp_score"](object(), policy, "message", text, room_power=False)
+                    timings = {}
+                    result = ns["web_lamp_score"](object(), policy, "message", text, room_power=False, timings=timings)
+                self.assertEqual(set(timings), {"lamp_read", "lamp_model"})
+                self.assertTrue(all(type(ms) is int and ms >= 0 for ms in timings.values()))
                 if outcome == "signed":
                     self.assertIn("signature", result)
                 elif outcome == "changed":
@@ -886,7 +891,12 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
                 ):
                     self.assertIn("执行结果待核对", self.turn(server.server_port))
                 response = good
-                self.assertIn("模拟设备 · 网关已读回开启，开灯指令已有网关确认", self.turn(server.server_port))
+                message, raw = self.turn(server.server_port).split("\n\n")
+                self.assertIn("模拟设备 · 网关已读回开启，开灯指令已有网关确认", message)
+                timing = json.loads(raw)["web_timing_ms"]
+                self.assertEqual(set(timing), {"control_connect", "lamp_to_submit", "control_request"})
+                self.assertTrue(all(type(ms) is int and ms >= 0 for ms in timing.values()))
+                self.assertNotIn("web_timing_ms", requests[-1])
                 for response in (
                     {**good, "gateway_ack": False, "executed": None},
                     {**good, "gateway_ack": False},
