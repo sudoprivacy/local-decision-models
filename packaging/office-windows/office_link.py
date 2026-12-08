@@ -7,12 +7,44 @@ import json
 import os
 import re
 import subprocess
+import sys
 import tempfile
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta
 from pathlib import Path
 
 DATA = Path(os.environ.get("LOCALAPPDATA", ".")) / "LocalDecisionModels" / "OfficeGateway" / "links"
+TASK_NAMESPACE = "http://schemas.microsoft.com/windows/2004/02/mit/task"
+ET.register_namespace("", TASK_NAMESPACE)
+
+
+def background_action(ssh, args):
+    # The interactive task needs a GUI-subsystem parent AND a console-less SSH child.
+    # Task Scheduler's Hidden setting only hides the task in its management UI.
+    pythonw = Path(sys.executable).with_name("pythonw.exe")
+    if not pythonw.is_file():
+        raise ValueError("The gateway's windowless Python runtime is required")
+    launch = (
+        "import subprocess as s,sys; "
+        "sys.exit(s.call(sys.argv[1:],stdin=s.DEVNULL,stdout=s.DEVNULL,"
+        "stderr=s.DEVNULL,creationflags=s.CREATE_NO_WINDOW))"
+    )
+    return pythonw, ["-I", "-B", "-c", launch, str(ssh), *args]
+
+
+def migrate_action(definition, ssh, args, executable, background_args):
+    actions = list(definition.findall("./{*}Actions/*"))
+    if len(actions) == 1 and actions[0].tag == f"{{{TASK_NAMESPACE}}}Exec":
+        action = actions[0]
+        command = os.path.normcase(action.findtext("{*}Command", ""))
+        arguments_text = action.findtext("{*}Arguments", "")
+        if command == os.path.normcase(str(executable)) and arguments_text == subprocess.list2cmdline(background_args):
+            return False
+        if command == os.path.normcase(str(ssh)) and arguments_text == subprocess.list2cmdline(args):
+            action.find("{*}Command").text = str(executable)
+            action.find("{*}Arguments").text = subprocess.list2cmdline(background_args)
+            return True
+    raise ValueError("Scheduled action differs from the registered OpenSSH command")
 
 
 def arguments(profile):
@@ -121,6 +153,7 @@ def enroll(profile):
     ssh = system / "OpenSSH" / "ssh.exe"
     if not ssh.is_file():
         raise ValueError("The Windows OpenSSH client is required")
+    executable, background_args = background_action(ssh, args)
     DATA.mkdir(parents=True, exist_ok=True)
     receipt = DATA / (name + ".json")
     task = str(system / "schtasks.exe")
@@ -128,30 +161,29 @@ def enroll(profile):
     exists = current.returncode == 0
     if exists and (not receipt.exists() or json.loads(receipt.read_bytes()) != profile):
         raise ValueError("Remove the existing link before changing its enrollment")
-    repair = False
+    replacement = None
     if exists:
         # schtasks can emit the current OEM encoding despite its UTF-16 XML declaration.
         raw = current.stdout
         xml_text = raw.decode("utf-16") if b"\0" in raw[:30] else raw.decode("mbcs")
         definition = ET.fromstring(xml_text.lstrip("\ufeff"))
-        actual = definition.findall("./{*}Actions/{*}Exec")
-        if (
-            len(actual) != 1
-            or os.path.normcase(actual[0].findtext("{*}Command", "")) != os.path.normcase(str(ssh))
-            or actual[0].findtext("{*}Arguments") != subprocess.list2cmdline(args)
-        ):
-            raise ValueError("Scheduled action differs from the registered OpenSSH command")
-        repair = definition.find("./{*}Triggers/{*}TimeTrigger/{*}Repetition/{*}Interval") is None
-    if not exists or repair:
+        migrated = migrate_action(definition, ssh, args, executable, background_args)
+        if definition.find("./{*}Triggers/{*}TimeTrigger/{*}Repetition/{*}Interval") is None:
+            replacement = task_xml(sid, executable, background_args)
+        elif migrated:
+            replacement = ET.tostring(definition, encoding="utf-16", xml_declaration=True)
+    else:
+        replacement = task_xml(sid, executable, background_args)
+    if replacement is not None:
         with tempfile.TemporaryDirectory(dir=DATA) as directory:
             xml = Path(directory) / "link.xml"
-            xml.write_bytes(task_xml(sid, ssh, args))
+            xml.write_bytes(replacement)
             # Keep an ownership record before registration so an interrupted install is recoverable.
             pending = Path(directory) / "profile.json"
             pending.write_text(json.dumps(profile), encoding="utf-8")
             os.replace(pending, receipt)
             subprocess.run(
-                [task, "/Create", "/TN", name, "/XML", str(xml), *(["/F"] if repair else [])], check=True
+                [task, "/Create", "/TN", name, "/XML", str(xml), *(["/F"] if exists else [])], check=True
             )
     subprocess.run([task, "/Run", "/TN", name], check=True)
     return {"mode": profile["mode"], "task_started": True}
