@@ -568,7 +568,8 @@ def main(args):
     assert (trial, action) == ("specific-trial", "apply") and "private" not in raw
     rows = json.loads(raw)
     assert [r['event'] for r in rows] == ['read', 'write_reply', 'read', 'read']
-    assert rows[1]['ack'] is True and all(r['at'].endswith('+00:00') for r in rows)
+    assert rows[1]['ack'] is True and 0 <= rows[1]['exchange_ms'] <= rows[1]['elapsed_ms']
+    assert all(r['at'].endswith('+00:00') for r in rows)
     assert [r['elapsed_ms'] for r in rows] == sorted(r['elapsed_ms'] for r in rows)
     assert [(r['power'],r['brightness_percent'],r['color_temperature_kelvin']) for r in rows if r['event']=='read'] == [
         (False, 100, 4000), (True, 60, 4000), (True, 60, 4000)]

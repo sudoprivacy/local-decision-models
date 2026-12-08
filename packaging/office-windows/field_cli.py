@@ -12,7 +12,10 @@ from pathlib import Path
 
 
 # The office gateway can acknowledge a write before its mesh reports the new power.
-READBACK_OFFSETS_SECONDS = (0.1, 0.25, 0.5, 1.0, 1.25, 1.5, 1.75, 2.0, 3.0, 4.0, 5.0, 6.0)
+READBACK_OFFSETS_SECONDS = (
+    0.1, 0.25, 0.5, 1.0, 1.25, 1.5, 1.75, 2.0,
+    2.25, 2.5, 2.75, 3.0, 3.25, 3.5, 3.75, 4.0, 5.0, 6.0,
+)
 
 
 def run(field, args):
@@ -62,10 +65,11 @@ def run(field, args):
 
     def send(host, port, request, timeout):
         nonlocal pending
+        started = time.monotonic()
         reply = exchange(host, port, request, timeout)
         if request.get("method") == "gateway_set.prop":
             ack = isinstance(reply, dict) and reply.get("result") == "ok"
-            record(event="write_reply", ack=ack)
+            record(event="write_reply", ack=ack, exchange_ms=round((time.monotonic() - started) * 1000))
             nodes = request.get("nodes", [])
             if ack and len(nodes) == 1 and before is not None:
                 node = nodes[0]

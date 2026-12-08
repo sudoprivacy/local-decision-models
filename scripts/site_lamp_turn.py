@@ -120,7 +120,8 @@ def device(config, *args, run_command=None):
         if tail.startswith(b"LDM_LAMP_TRACE ") and len(tail) <= 4096:
             try:
                 samples = json.loads(tail.removeprefix(b"LDM_LAMP_TRACE "))
-                if isinstance(samples, list) and 0 < len(samples) <= 15:
+                # Initial read, write reply, immediate read, then at most 18 scheduled reads.
+                if isinstance(samples, list) and 0 < len(samples) <= 21:
                     with closing(sqlite3.connect(config["ledger"], timeout=1)) as trace_db, trace_db:
                         trace_db.execute("CREATE TABLE IF NOT EXISTS field_readbacks (trial TEXT, action TEXT, "
                                          "samples TEXT NOT NULL, PRIMARY KEY(trial,action))")
