@@ -11,17 +11,19 @@ preview = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(preview)
 
 
-@pytest.mark.parametrize(("left_padding", "training", "extra", "optimized"), [
-    (True, False, {}, True),
-    (False, False, {}, False),
-    (True, True, {}, False),
-    (True, False, {"labels": [1]}, False),
-    (True, False, {"logits_to_keep": 4}, False),
+@pytest.mark.parametrize(("length", "left_padding", "training", "extra", "optimized"), [
+    (900, True, False, {}, True),
+    (899, True, False, {}, False),
+    (1024, False, False, {}, False),
+    (1024, True, True, {}, False),
+    (1024, True, False, {"labels": [1]}, False),
+    (1024, True, False, {"logits_to_keep": 4}, False),
+    (1024, True, False, {"input_ids": None}, False),
 ])
-def test_last_token_readout_only_changes_supported_inference(left_padding, training, extra, optimized):
+def test_last_token_readout_only_changes_supported_inference(length, left_padding, training, extra, optimized):
     from types import SimpleNamespace
 
-    kwargs = {"decision_meta": {"left_padding": left_padding}, **extra}
+    kwargs = {"input_ids": SimpleNamespace(shape=(1, length)), "decision_meta": {"left_padding": left_padding}, **extra}
     original = kwargs.copy()
     result = preview.last_token_readout(SimpleNamespace(training=training), (), kwargs)
     if optimized:

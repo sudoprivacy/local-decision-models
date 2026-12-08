@@ -137,9 +137,12 @@ class TiedDecision(ValueError):
 
 def last_token_readout(model, args, kwargs):
     # The JEV head reads the last position of each left-padded inference row.
-    # Qwen can project just that position while encoding the entire prompt.
+    # The office GB10 showed a consistent gain on the 917–979 token room prompts.
+    # On shorter prompts the original projection was competitive.
     meta = kwargs.get("decision_meta")
-    if (not model.training and isinstance(meta, dict) and meta.get("left_padding") is True
+    tokens = kwargs.get("input_ids")
+    if (not model.training and tokens is not None and tokens.shape[-1] >= 900
+            and isinstance(meta, dict) and meta.get("left_padding") is True
             and kwargs.get("labels") is None and "logits_to_keep" not in kwargs):
         return args, {**kwargs, "logits_to_keep": 1}
     return None
@@ -581,7 +584,7 @@ def main():
     parser.add_argument("--expand-nf4", action="store_true",
                         help="Expand the loaded NF4 weights to bfloat16 in GPU memory once per load.")
     parser.add_argument("--last-token-readout", action="store_true",
-                        help="Project only the last token for left-padded JEV decision inference.")
+                        help="Project just the last token for left-padded JEV inference of 900 tokens or more.")
     args = parser.parse_args()
     if args.idle_seconds < 0:
         parser.error("idle-seconds cannot be negative")
