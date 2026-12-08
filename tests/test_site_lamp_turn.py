@@ -437,6 +437,35 @@ def test_observed_state_without_ack_can_be_restored_and_replayed_without_resendi
         assert gateway.mock_commands_sent == 2
 
 
+@pytest.mark.parametrize("raw,expected_code", [
+    (b'{"error_code":"lamp_readback_mismatch","detail":"private test detail"}', "lamp_readback_mismatch"),
+    (b'{"error_code":"private test detail"}', None),
+    (b'not JSON', None),
+])
+def test_failed_prepare_records_local_diagnostic_and_never_resubmits(tmp_path, monkeypatch, raw, expected_code):
+    owner = tmp_path / "owner.key"
+    owner.write_bytes(b"fixture-owner")
+    cfg = dict(actor="a", thread="t", environment="fixture", grant="g", grant_mode="repeatable",
+               ledger=tmp_path / "turn.sqlite", expires_at=time.time() + 120,
+               lamp_cli=["fixture-cli"], owner_token_file=str(owner))
+    attempts = []
+    def invoke(argv, **kwargs):
+        attempts.append(argv[1:])
+        return subprocess.CompletedProcess(argv, 1, raw, b"private test detail")
+    monkeypatch.setattr(site.subprocess, "run", invoke)
+    req = dict(actor="a", thread="t", message="open", text="打开办公室演示灯")
+    first = site.run_turn(cfg, req)
+    assert first["status"] == "observation_failed" and first["executed"] is False
+    assert 0 <= first["prepare_ms"] <= first["site_ms"]
+    assert site.run_turn(cfg, req) == first
+    assert attempts == [["prepare", "on"]]
+    assert "private test detail" not in json.dumps(first) and "field_code" not in first
+    with sqlite3.connect(cfg["ledger"]) as db:
+        assert db.execute("SELECT exception_type,exit_code,field_code FROM prepare_failures").fetchall() == [
+            ("FieldProcessError", 1, expected_code)
+        ]
+
+
 @pytest.mark.parametrize("uncertain", ["apply", "restore"])
 def test_manual_recovery_cli_receipt_retains_ack_without_replay(tmp_path, monkeypatch, uncertain):
     owner = tmp_path / "owner.key"

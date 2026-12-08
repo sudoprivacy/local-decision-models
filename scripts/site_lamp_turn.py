@@ -6,6 +6,7 @@ import hmac
 import http.client
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -79,11 +80,28 @@ def model_advice(config, text, power):
     return advice
 
 
+class FieldProcessError(ValueError):
+    def __init__(self, proc):
+        super().__init__("site tool failed")
+        self.exit_code = proc.returncode
+        self.field_code = None
+        if len(proc.stdout) <= 65536:
+            try:
+                failure = json.loads(proc.stdout)
+            except (ValueError, UnicodeDecodeError):
+                return
+            code = failure.get("error_code") if isinstance(failure, dict) else None
+            if isinstance(code, str) and re.fullmatch(r"lamp_[a-z_]{1,60}", code):
+                self.field_code = code
+
+
 def device(config, *args):
     secret = Path(config["owner_token_file"]).read_bytes().strip()
     proc = subprocess.run([*config["lamp_cli"], *args], input=secret + b"\n", capture_output=True, timeout=45)
-    if proc.returncode not in (0, 2) or len(proc.stdout) > 65536:
-        raise ValueError("site tool failed")
+    if proc.returncode not in (0, 2):
+        raise FieldProcessError(proc)
+    if len(proc.stdout) > 65536:
+        raise ValueError("oversized field receipt")
     receipt = json.loads(proc.stdout)
     if not isinstance(receipt, dict):
         raise ValueError("invalid field receipt")
@@ -420,7 +438,17 @@ def run_turn(config, request, call_device=device, score=model_advice, still_enro
             IndexError,
             subprocess.TimeoutExpired,
             http.client.HTTPException,
-        ):
+        ) as exc:
+            if phase == "prepare":
+                result["prepare_ms"] = round((time.perf_counter() - start) * 1000)
+                # Operators can inspect the cause locally. Keep native output, paths and tokens out of the web reply.
+                try:
+                    db.execute("CREATE TABLE IF NOT EXISTS prepare_failures "
+                               "(grant_id TEXT PRIMARY KEY, exception_type TEXT NOT NULL, exit_code INTEGER, field_code TEXT)")
+                    db.execute("INSERT OR IGNORE INTO prepare_failures VALUES (?,?,?,?)",
+                               (grant, type(exc).__name__, getattr(exc, "exit_code", None), getattr(exc, "field_code", None)))
+                except sqlite3.Error:
+                    pass  # A diagnostic failure must not alter the turn receipt or trigger another command.
             result["status"] = {
                 "prepare": "observation_failed",
                 "score": "scoring_failed",
