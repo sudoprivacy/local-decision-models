@@ -64,8 +64,9 @@ def verify_gateway_address(gateway, interface):
 class RegisteredGatewayMonitor:
     """Keep running full discovery windows for one enrolled read service; never store device state."""
 
-    def __init__(self, config):
+    def __init__(self, config, *, track_interfaces=False):
         self.config = config
+        self.track_interfaces = track_interfaces
         self.stopping = threading.Event()
         self.first_scan = threading.Event()
         self.lock = threading.Lock()
@@ -83,11 +84,15 @@ class RegisteredGatewayMonitor:
     def scan(self):
         while not self.stopping.is_set() and approval_active(self.config):
             try:
+                interfaces = tuple(lan_interfaces()) if self.track_interfaces else None
                 report = discover_gateways(interface=self.config.get("interface"))
+                if self.track_interfaces and (len(interfaces) != report.interfaces_checked
+                                              or interfaces != tuple(lan_interfaces())):
+                    raise ValueError("network interfaces changed during discovery")
                 if report.interface_failures:
                     raise ValueError("incomplete office discovery")
                 target = select_registered(report.gateways, self.config["gateway_identity"])
-                sample = (time.monotonic(), target)
+                sample = (time.monotonic(), target, interfaces)
             except (ValueError, OSError, DomainError):
                 sample = None
             with self.lock:
@@ -102,6 +107,8 @@ class RegisteredGatewayMonitor:
         if sample is None or time.monotonic() - sample[0] > 4 or not approval_active(self.config):
             raise ValueError("no current unambiguous gateway discovery")
         gateway = sample[1]
+        if self.track_interfaces and sample[2] != tuple(lan_interfaces()):
+            raise ValueError("network interfaces changed since discovery")
         if not verify_gateway_address(gateway, self.config.get("interface")):
             # Gateways without directed discovery still use the supported full scan.
             if not approval_active(self.config):
@@ -109,6 +116,7 @@ class RegisteredGatewayMonitor:
             return registered_gateway_reader(self.config)
         with self.lock:
             if (self.latest is None or self.latest[1] != gateway
+                    or (self.track_interfaces and self.latest[2] != tuple(lan_interfaces()))
                     or time.monotonic() - self.latest[0] > 4 or not approval_active(self.config)):
                 raise ValueError("gateway discovery changed during verification")
         return YeelightReader(gateway.host)

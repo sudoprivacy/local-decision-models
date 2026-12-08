@@ -2,9 +2,11 @@
 
 import hashlib
 import importlib
+import io
 import json
 import sys
 import time
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -86,9 +88,63 @@ def run(field, args):
                 pass
 
 
+def serve(field, archive, expected, registration):
+    # The archived native package takes precedence. Add installed companion
+    # modules only for names absent from the reviewed field release.
+    import ldm
+    ldm.__path__.append(str(Path(__file__).resolve().parents[1] / "src" / "ldm"))
+    from site_lamp_status import RegisteredGatewayMonitor, approval_active
+
+    config = json.loads(registration.read_bytes())
+    # The reviewed native reader discovers on *all* interfaces, even if the
+    # web's separate room-read monitor is configured for just one interface.
+    config = {**config, "interface": None, "gateway_identity": config["target"]["gateway_identity"]}
+    original_reader = field._reader
+    with RegisteredGatewayMonitor(config, track_interfaces=True) as monitor:
+        def reader(policy):
+            if policy.gateway_identity != config["gateway_identity"]:
+                return original_reader(policy)
+            try:
+                return monitor.reader()
+            except (ValueError, OSError) as error:
+                raise field.DomainError("lamp_gateway_identity_unverified") from error
+
+        field._reader = reader
+        try:
+            incoming = sys.stdin
+            while line := incoming.buffer.readline(8193):
+                if len(line) > 8192 or not line.endswith(b"\n"):
+                    return 1
+                request = json.loads(line)
+                if hashlib.sha256(archive.read_bytes()).hexdigest() != expected:
+                    return 1
+                out, trace = io.StringIO(), io.StringIO()
+                if not approval_active(config):
+                    code = 1
+                    out.write('{"error_code":"lamp_approval_expired"}')
+                else:
+                    try:
+                        sys.stdin = io.StringIO(request["token"] + "\n")
+                        with redirect_stdout(out), redirect_stderr(trace):
+                            code = run(field, request["args"])
+                    finally:
+                        sys.stdin = incoming
+                print(json.dumps([code, out.getvalue(), trace.getvalue()]), flush=True)
+        finally:
+            field._reader = original_reader
+    return 0
+
+
 if __name__ == "__main__":
     archive, expected, *arguments = sys.argv[1:]
     if hashlib.sha256(Path(archive).read_bytes()).hexdigest() != expected:
         raise SystemExit("Field executor digest mismatch")
+    if arguments[:1] == ["--serve"]:
+        from site_field_process import SUPPORTED_FIELD_RELEASES
+        if expected not in SUPPORTED_FIELD_RELEASES:
+            raise SystemExit("Unsupported resident field release")
     sys.path.insert(0, archive)
-    raise SystemExit(run(importlib.import_module("ldm.lamp_control"), arguments))
+    field = importlib.import_module("ldm.lamp_control")
+    if len(arguments) == 2 and arguments[0] == "--serve":
+        raise SystemExit(serve(field, Path(archive), expected, Path(arguments[1])))
+    raise SystemExit(run(field, arguments))

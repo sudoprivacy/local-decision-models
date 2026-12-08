@@ -14,6 +14,7 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing
+from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -96,9 +97,11 @@ class FieldProcessError(ValueError):
                 self.field_code = code
 
 
-def device(config, *args):
+def device(config, *args, run_command=None):
+    if run_command is None:
+        run_command = subprocess.run
     secret = Path(config["owner_token_file"]).read_bytes().strip()
-    proc = subprocess.run([*config["lamp_cli"], *args], input=secret + b"\n", capture_output=True, timeout=45)
+    proc = run_command([*config["lamp_cli"], *args], input=secret + b"\n", capture_output=True, timeout=45)
     if proc.returncode not in (0, 2):
         raise FieldProcessError(proc)
     if len(proc.stdout) > 65536:
@@ -754,6 +757,12 @@ if __name__ == "__main__":
             from ldm.home_mock import MockGateway
 
             call_device = LampFixture(resources.enter_context(MockGateway()))
+        elif config.get("target") and config.get("lamp_cli"):
+            from site_field_process import NativeFieldProcess
+
+            if NativeFieldProcess.supports(config["lamp_cli"]):
+                worker = resources.enter_context(NativeFieldProcess(config["lamp_cli"], args.config))
+                call_device = partial(device, run_command=worker.run_command)
         server = resources.enter_context(ThreadingHTTPServer(("127.0.0.1", args.port), Handler))
         server.call_device = call_device
         server.config_path = args.config

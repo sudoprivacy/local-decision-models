@@ -208,3 +208,23 @@ def test_named_turn_checks_current_state_and_gateway_scope_on_each_read(monkeypa
                 monitor.read_named_lamps({**target, **outside})
         assert verified == [gateway] * 3
         assert mock.mock_commands_sent == 0
+
+
+def test_field_monitor_rejects_interface_changes_even_when_target_stays_reachable(monkeypatch):
+    import pytest
+
+    gateway = Gateway("10.0.0.2", "a", "b", "1")
+    monitor = site.RegisteredGatewayMonitor(dict(gateway_identity=gateway.identity, expires_at=time.time() + 60),
+                                            track_interfaces=True)
+    monitor.first_scan.set()
+    monitor.latest = (time.monotonic(), gateway, ("first",))
+    current = ["first"]
+    monkeypatch.setattr(site, "lan_interfaces", lambda: list(current))
+    def verify(*_):
+        current.append("second")
+        return True
+    monkeypatch.setattr(site, "verify_gateway_address", verify)
+    with pytest.raises(ValueError, match="discovery changed"):
+        monitor.reader()
+    with pytest.raises(ValueError, match="interfaces changed"):
+        monitor.reader()
