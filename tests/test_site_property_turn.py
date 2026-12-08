@@ -164,8 +164,9 @@ def employee_room(tmp_path, monkeypatch):
                 assert config["tags"] == ["nostream"]
                 room = json.loads(messages[0].content.split("\n", 1)[1])
                 if "devices" not in room:
-                    opening = messages[1].content == "打开办公室阅读灯"
-                    assert opening or messages[1].content == "关闭办公室阅读灯"
+                    assert messages[1].content == text
+                    opening = text.startswith("打开办公室阅读灯")
+                    assert opening or text == "关闭办公室阅读灯"
                     return SimpleNamespace(text=json.dumps(dict(model="home-decision-9b", mode="advice",
                         executed=False, inference_ms=1, lamp_name=room["lamp_name"], power_before=room["power"],
                         model_action="turn_on" if opening else "turn_off")))

@@ -742,7 +742,7 @@ def open_with_kelvin(request, policy, message, text, rows, row, decision, histor
     initial, signed = prepared
     power_reply = None
     if not initial["p"]:
-        power_reply = request_lamp(request, policy, message, history, opening, recheck_open=True)
+        power_reply = request_lamp(request, policy, message, history, opening, recheck_open=True, employee_text=text)
         reply = power_reply.result[0]
         try:
             native = json.loads(reply.content.rsplit("\n\n", 1)[-1])
