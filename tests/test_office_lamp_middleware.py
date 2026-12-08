@@ -633,6 +633,23 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
                 self.assertEqual(json.loads(frame.content.split("\n", 1)[1])["lamp_name"], named)
                 read.return_value["bound"] = True
                 self.assertIn("本条指令未发送到办公室", field().result[0].content)
+                source = "  请点亮走廊灯7。  "
+                wire = "打开走廊灯7"
+                policy = json.loads(self.binding.read_bytes())
+                with patch.object(module.http.client, "HTTPConnection") as transport:
+                    transport.return_value.getresponse.return_value.status = 403
+                    module.request_lamp(request, policy, "named-turn", [], wire, user_text=source)
+                    method, path, raw, _headers = transport.return_value.request.call_args.args
+                self.assertEqual((method, path), ("POST", "/named-lamp-turn"))
+                body = json.loads(raw)
+                self.assertEqual(model.invoke.call_args.args[0][-1].content, source)
+                self.assertEqual((body["user_text"], body["text"]), (source, wire))
+                signed = sys.modules[spec.name + ".lamp_score_receipt"]
+                ctx = signed.lamp_context(policy["actor"], policy["thread"], "named-turn", wire, user_text=source)
+                self.assertEqual(signed.verify_named(key, body["advice"], ctx, named)["model_action"], "turn_on")
+                with self.assertRaises(ValueError):
+                    signed.verify_named(key, body["advice"], signed.lamp_context(
+                        policy["actor"], policy["thread"], "named-turn", wire), named)
 
     def test_curtain_rejects_preview_stale_or_executed_model_results(self):
         from langchain_core.messages import AIMessage, HumanMessage

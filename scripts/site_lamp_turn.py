@@ -465,7 +465,7 @@ def run_turn(config, request, call_device=device, score=model_advice, still_enro
 
 
 def scored_lamp_turn(config, request, call_device, still_enrolled):
-    from lamp_score_receipt import request_digest, verify
+    from lamp_score_receipt import lamp_context, verify
 
     key = config.get("web_score_key_file")
     if (
@@ -475,11 +475,12 @@ def scored_lamp_turn(config, request, call_device, still_enrolled):
         or not isinstance(request.get("message"), str)
     ):
         raise PermissionError("Request outside the registered web scoring route")
-    context = request_digest(request["actor"], request["thread"], request["message"], request["text"])
     advice = request.get("advice")
     if not isinstance(advice, dict) or type(advice.get("power_before")) is not bool:
         raise PermissionError("Missing scored observation")
     try:
+        context = lamp_context(request["actor"], request["thread"], request["message"], request["text"],
+                               user_text=request.get("user_text"))
         verify(key, advice, context, advice["power_before"])
     except ValueError as error:
         raise PermissionError("Score does not match the authorized turn") from error
@@ -524,7 +525,8 @@ def named_lamp_turn(config, request, call_device, still_enrolled, read=None):
     handle = request.get("target_handle")
     key = config["web_score_key_file"]
     try:
-        context = lamp_context(request["actor"], request["thread"], request["message"], request["text"], handle)
+        context = lamp_context(request["actor"], request["thread"], request["message"], request["text"], handle,
+                               user_text=request.get("user_text"))
         advice = verify_named(key, request.get("advice"), context, name)
     except ValueError as exc:
         raise PermissionError("Invalid named lamp score") from exc

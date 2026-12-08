@@ -87,10 +87,14 @@ def policy_context(actor, thread, message, text, policy_digest):
 curtain_context = policy_context
 
 
-def lamp_context(actor, thread, message, text, handle=None):
-    if handle is None:
-        return request_digest(actor, thread, message, text)
-    return policy_context(actor, thread, message, text, handle)
+def lamp_context(actor, thread, message, text, handle=None, *, user_text=None):
+    wire = (request_digest(actor, thread, message, text) if handle is None
+            else policy_context(actor, thread, message, text, handle))
+    if user_text is None:
+        return wire  # Older clients score the field command itself.
+    if not isinstance(user_text, str) or not user_text.strip() or len(user_text) > 512:
+        raise ValueError("Invalid original employee message")
+    return ["lamp-source-v1", wire, request_digest(actor, thread, message, user_text)]
 
 
 def signature(key_file, advice, domain=LAMP):

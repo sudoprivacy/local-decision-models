@@ -495,7 +495,8 @@ def web_lamp_score(request, policy, message, text, named=None, *, user_text=None
             or not isinstance(advice["model_action"], str)
         ):
             raise ValueError("Invalid model response")
-        context = lamp_context(policy["actor"], policy["thread"], message, text, named.get("target_handle") if named else None)
+        context = lamp_context(policy["actor"], policy["thread"], message, text,
+                               named.get("target_handle") if named else None, user_text=user_text)
         return sign(policy["web_score_key_file"], advice, context, NAMED_LAMP if named is not None else LAMP)
     except (APIError, OSError, ValueError, KeyError, TypeError):
         return "本次未取得可核对的 DGX 开灯决策回执。"
@@ -1071,6 +1072,8 @@ def request_lamp(request, policy, message, history, text, *, recheck_open=False,
         if recheck_open and (advice["power_before"] is not False or advice["model_action"] != "turn_on"):
             return chat_reply("复读目标灯后，当前状态或模型建议不再符合本次开灯条件。")
         body["advice"] = advice
+        if user_text is not None:
+            body["user_text"] = user_text
         path = "/named-lamp-turn" if named is not None else "/scored-lamp-turn"
         before = "开" if advice["power_before"] else "关"
         model_summary = f"本次网关读数为{before}。DGX 动作 {advice['model_action']}，推理 {advice['inference_ms']} 毫秒。"
@@ -1093,7 +1096,7 @@ def request_lamp(request, policy, message, history, text, *, recheck_open=False,
         conn.request(
             "POST",
             path,
-            json.dumps(body).encode(),
+            json.dumps(body, ensure_ascii=False).encode(),
             {"Authorization": "Bearer " + policy["service_key"], "Content-Type": "application/json"},
         )
         response = conn.getresponse()

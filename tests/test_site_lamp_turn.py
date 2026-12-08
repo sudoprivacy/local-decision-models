@@ -156,9 +156,10 @@ def test_signed_target_controls_only_its_own_cycle(tmp_path):
             handle = handles[ident]
             advice = dict(model="home-decision-9b", mode="advice", lamp_name=names[ident], power_before=not opening,
                           model_action="turn_on" if opening else "turn_off", inference_ms=3, executed=False)
-            return dict(actor="operator", thread="room", message=message, text=text, target_handle=handle,
-                        restore_for=restore,
-                        advice=sign(key, advice, lamp_context("operator", "room", message, text, handle), NAMED_LAMP))
+            original = f"麻烦让{names[ident]}亮起来。" if opening else f"请把{names[ident]}恢复到关。"
+            context = lamp_context("operator", "room", message, text, handle, user_text=original)
+            return dict(actor="operator", thread="room", message=message, text=text, user_text=original,
+                        target_handle=handle, restore_for=restore, advice=sign(key, advice, context, NAMED_LAMP))
 
         def send(body):
             return site.named_lamp_turn(config, body, execute, lambda: True, read)
@@ -166,6 +167,9 @@ def test_signed_target_controls_only_its_own_cycle(tmp_path):
         a, b = request(102, True, "a-on"), request(103, True, "b-on")
         with pytest.raises(PermissionError):
             send({**a, "target_handle": key_b})
+        with pytest.raises(PermissionError):
+            send({**a, "user_text": b["user_text"]})
+        assert first.mock_commands_sent == second.mock_commands_sent == 0
         for body in (a, b):
             opened = send(body)
             assert opened["status"] == "applied" and opened["target_handle"] == body["target_handle"]
@@ -193,8 +197,9 @@ def test_fixture_power_survives_a_second_request_and_readback():
         assert gateway.mock_commands_sent == 1
 
 
-def test_web_scored_turn_checks_fresh_field_power_authority_and_replay(tmp_path, monkeypatch):
-    from lamp_score_receipt import request_digest, sign
+@pytest.mark.parametrize("user_text", [None, "  麻烦让演示灯亮起来。  "])
+def test_web_scored_turn_checks_fresh_field_power_authority_and_replay(tmp_path, monkeypatch, user_text):
+    from lamp_score_receipt import lamp_context, sign
 
     fixture = importlib.util.spec_from_file_location("fixture", Path(site.__file__).with_name("office_lamp_fixture.py"))
     fixture_module = importlib.util.module_from_spec(fixture)
@@ -204,7 +209,9 @@ def test_web_scored_turn_checks_fresh_field_power_authority_and_replay(tmp_path,
     cfg = dict(actor="a", thread="t", environment="fixture", grant="single", web_score_key_file=key,
                ledger=tmp_path / "turns.db", expires_at=time.time() + 120)
     req = dict(actor="a", thread="t", message="m1", text="打开办公室演示灯")
-    context = request_digest(*[req[k] for k in ("actor", "thread", "message", "text")])
+    if user_text is not None:
+        req["user_text"] = user_text
+    context = lamp_context(req["actor"], req["thread"], req["message"], req["text"], user_text=user_text)
     decision = dict(model="home-decision-9b", mode="advice", power_before=False, model_action="turn_on",
                     executed=False, inference_ms=3)
     signed = sign(key, decision, context)
@@ -217,6 +224,15 @@ def test_web_scored_turn_checks_fresh_field_power_authority_and_replay(tmp_path,
         ):
             with pytest.raises(PermissionError):
                 site.scored_lamp_turn(cfg, invalid, device, lambda: True)
+        # Substituting the employee text or dropping it from a signed semantic request is rejected before prepare.
+        for modified in ["如何点亮演示灯？", 47, " "]:
+            with pytest.raises(PermissionError):
+                site.scored_lamp_turn(cfg, {**req, "user_text": modified, "advice": signed}, device, lambda: True)
+        if user_text is not None:
+            stripped = {k: v for k, v in req.items() if k != "user_text"}
+            with pytest.raises(PermissionError):
+                site.scored_lamp_turn(cfg, {**stripped, "advice": signed}, device, lambda: True)
+        assert not (tmp_path / "turns.db").exists()
         with monkeypatch.context() as clock:
             clock.setattr(time, "time", lambda: signed["issued_at"] + 121)
             with pytest.raises(PermissionError):
