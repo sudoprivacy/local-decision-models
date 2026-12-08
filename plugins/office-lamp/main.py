@@ -8,6 +8,7 @@ import os
 import re
 import socket
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -548,18 +549,34 @@ def query_with_model(request, policy, text, query):
     return f"{reading}\n\nDGX 动作 {expected_action}，推理 {result['inference_ms']} 毫秒。"
 
 
-def web_lamp_score(request, policy, message, text, named=None):
+def web_lamp_score(request, policy, message, text, named=None, *, room_power=None):
     from .lamp_score_receipt import LAMP, NAMED_LAMP, lamp_context, sign
 
     if not registered_model(request, policy):
         return "当前会话未连接登记的 DGX 住宅模型。"
-    observation = ({"online": True, "power": named["power"], "lamp_name": named["name"]}
-                   if named is not None else read_status(policy, lamp_observation=True))
+    if named is not None:
+        observation = {"online": True, "power": named["power"], "lamp_name": named["name"]}
+    elif room_power is not None:
+        observation = {"online": True, "power": room_power}
+    else:
+        observation = read_status(policy, lamp_observation=True)
     if not isinstance(observation, dict):
         return observation
     frame = "residential.lamp.observation.v1\n" + json.dumps(observation)
     try:
-        response = score_advice(request, frame, text)
+        if room_power is not None:
+            # Score the room's bound-lamp observation while independently refreshing it.
+            # Keep the model call in the request context and sign only after both agree.
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                reading = pool.submit(read_status, policy, lamp_observation=True)
+                response = score_advice(request, frame, text)
+                current = reading.result()
+            if not isinstance(current, dict):
+                return current
+            if current != observation:
+                return "复读演示灯时状态已变化，请按当前灯态重新发起请求。"
+        else:
+            response = score_advice(request, frame, text)
         advice = json.loads(response.text)
         if (
             not isinstance(advice, dict)
@@ -1038,7 +1055,8 @@ def route_room(request, policy, text, message, history):
         return chat_reply("未取得与本次整房间读数匹配的模型回执。")
 
     if demo_open:
-        return request_lamp(request, policy, message, history, text, recheck_open=True)
+        room_power = row["state"]["power"] if room_sample_current(snapshot) else None
+        return request_lamp(request, policy, message, history, text, recheck_open=True, room_power=room_power)
 
     if row["online"] is True:
         product = row["product_type"]
@@ -1160,7 +1178,8 @@ def route(request):
     return chat_reply("当前员工会话未配置现场设备读取，无法向住宅模型提供房间状态。")
 
 
-def request_lamp(request, policy, message, history, text, *, recheck_open=False, room_named=None, restore_reference=None):
+def request_lamp(request, policy, message, history, text, *, recheck_open=False, room_named=None,
+                 restore_reference=None, room_power=None):
     named = None
     named_goal = None
     if not isinstance(text, str) or (text.strip() not in DEMO_OPEN_REQUESTS and text.strip() != DEMO_RESTORE):
@@ -1199,7 +1218,7 @@ def request_lamp(request, policy, message, history, text, *, recheck_open=False,
     path = "/lamp-turn"
     model_summary = ""
     if policy.get("web_score_key_file") and body["text"] != "恢复办公室演示灯":
-        advice = web_lamp_score(request, policy, message, body["text"], named=named)
+        advice = web_lamp_score(request, policy, message, body["text"], named=named, room_power=room_power)
         if not isinstance(advice, dict):
             return ModelResponse(result=[AIMessage(content=advice)])
         if recheck_open and (advice["power_before"] is not False or advice["model_action"] != "turn_on"):

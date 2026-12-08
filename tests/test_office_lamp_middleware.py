@@ -281,7 +281,51 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
                 dispatch.assert_not_called()
         check(text, lamp["label"], "turn_on", policy)
         self.assertEqual(dispatch.call_args.args[2:], ("open", [], text))
-        self.assertEqual(dispatch.call_args.kwargs, {"recheck_open": True})
+        self.assertEqual(dispatch.call_args.kwargs, {"recheck_open": True, "room_power": None})
+        from datetime import datetime, timezone
+
+        snapshot["observed_at"] = datetime.now(timezone.utc).isoformat()
+        check(text, lamp["label"], "turn_on", policy)
+        self.assertEqual(dispatch.call_args.kwargs, {"recheck_open": True, "room_power": False})
+
+    def test_bound_lamp_scores_the_original_request_while_checking_the_latest_power(self):
+        from unittest.mock import Mock
+
+        ns = self.route.__globals__
+        self.binding.write_bytes(b"synthetic-test-key" * 2)
+        policy = {"web_score_key_file": str(self.binding), "actor": "test-user", "thread": "test-room"}
+        text = "打开办公室的演示灯"
+        for reading, outcome in [({"online": True, "power": False}, "signed"),
+                                 ({"online": True, "power": True}, "changed"),
+                                 ("当前灯态未知", "unknown")]:
+            with self.subTest(outcome=outcome):
+                overlap = threading.Barrier(2, timeout=4)
+
+                def read(settings, *, lamp_observation):
+                    self.assertIs(settings, policy)
+                    self.assertIs(lamp_observation, True)
+                    overlap.wait()
+                    return reading
+
+                def score(request, frame, utterance):
+                    self.assertEqual(utterance, text)
+                    schema, body = frame.split("\n", 1)
+                    self.assertEqual(schema, "residential.lamp.observation.v1")
+                    self.assertEqual(json.loads(body), {"online": True, "power": False})
+                    overlap.wait()
+                    return SimpleNamespace(text=json.dumps(dict(mode="advice", executed=False, power_before=False,
+                                                                model="home-decision-9b", model_action="turn_on",
+                                                                inference_ms=1)))
+
+                with patch.dict(ns, {"registered_model": Mock(return_value=True), "read_status": read,
+                                     "score_advice": score}):
+                    result = ns["web_lamp_score"](object(), policy, "message", text, room_power=False)
+                if outcome == "signed":
+                    self.assertIn("signature", result)
+                elif outcome == "changed":
+                    self.assertIn("状态已变化", result)
+                else:
+                    self.assertEqual(result, reading)
 
     def test_group_proposal_confirmation_and_recovery_references_in_the_employee_route(self):
         import re
