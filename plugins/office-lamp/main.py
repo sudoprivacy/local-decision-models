@@ -92,6 +92,9 @@ def read_status(
                 return "现场服务未接受当前员工会话的房间读取授权，无法取得已登记设备及状态。"
             return "现场查询服务未接受本次会话的查询授权，当前灯态未知。"
         if room and response.status == 404:
+            if room_properties:
+                # Earlier field services support only the base room snapshot under the same employee read grant.
+                return read_status(policy, room=True)
             return "现场服务未提供房间读取接口，无法向住宅模型提供设备清单。"
         if response.status == 503:
             return "现场服务未取得绑定灯具的有效读数，当前灯态未知。"
@@ -793,10 +796,8 @@ def route_room(request, policy, text, message, history):
         return chat_reply("此会话尚未连接登记的住宅模型。")
     if policy.get("room_advice") is False:
         snapshot = read_status(policy, single_room=True)
-    elif policy.get("property_control") is True:
-        snapshot = read_status(policy, room=True, room_properties=True)
     else:
-        snapshot = read_status(policy, room=True)
+        snapshot = read_status(policy, room=True, room_properties=True)
     if not isinstance(snapshot, dict):
         return chat_reply(snapshot)
     read_ms = round((time.perf_counter() - started) * 1000)
