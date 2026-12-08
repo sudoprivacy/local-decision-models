@@ -2,9 +2,13 @@
 
 import argparse
 import hmac
+import ipaddress
 import json
 import re
+import socket
 import sys
+import threading
+import time
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -14,20 +18,104 @@ from ldm.site_approval import approval_active
 from ldm.contracts import DomainError
 from ldm.home_profile import build_home_profile
 from ldm.yeelight import YeelightReader
-from ldm.yeelight_discovery import discover_gateways
+from ldm.yeelight_discovery import DISCOVERY_PORT, PROBES, discover_gateways, lan_interfaces, parse_discovery
+
+
+def select_registered(gateways, identity):
+    registered = [gateway for gateway in gateways if gateway.identity == identity]
+    if len(registered) != 1 or sum(g.host == registered[0].host for g in gateways) != 1:
+        raise ValueError("registered gateway unavailable or ambiguous")
+    return registered[0]
 
 
 def registered_gateway_reader(config):
-    gateways = discover_gateways(interface=config.get("interface")).gateways
-    registered = [gateway for gateway in gateways if gateway.identity == config["gateway_identity"]]
-    if len(registered) != 1 or sum(g.host == registered[0].host for g in gateways) != 1:
-        raise ValueError("registered gateway unavailable or ambiguous")
-    return YeelightReader(registered[0].host)
+    discovery = discover_gateways(interface=config.get("interface"))
+    return YeelightReader(select_registered(discovery.gateways, config["gateway_identity"]).host)
 
 
-def registered_reader(config):
+def verify_gateway_address(gateway, interface):
+    """Confirm the discovery identity at its current address. Never send a device command."""
+    matches = [lan for lan in lan_interfaces(interface) if ipaddress.IPv4Address(gateway.host) in lan.network]
+    if len(matches) != 1:
+        return False
+    lan = matches[0]
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.bind((lan.address, 0))
+        for probe in PROBES:
+            sock.sendto(probe, (gateway.host, DISCOVERY_PORT))
+        deadline = time.monotonic() + 0.3
+        while (remaining := deadline - time.monotonic()) > 0:
+            sock.settimeout(remaining)
+            try:
+                payload, source = sock.recvfrom(4097)
+            except TimeoutError:
+                break
+            if source[0] == gateway.host:
+                candidate = parse_discovery(payload, source[0], lan)
+                if candidate is not None:
+                    if candidate != gateway:
+                        raise ValueError("gateway identity changed at its registered address")
+                    return True
+    return False
+
+
+class RegisteredGatewayMonitor:
+    """Keep running full discovery windows for one enrolled read service; never store device state."""
+
+    def __init__(self, config):
+        self.config = config
+        self.stopping = threading.Event()
+        self.first_scan = threading.Event()
+        self.lock = threading.Lock()
+        self.latest = None
+        self.worker = threading.Thread(target=self.scan, name="office-gateway-discovery", daemon=True)
+
+    def __enter__(self):
+        self.worker.start()
+        return self
+
+    def __exit__(self, *_):
+        self.stopping.set()
+        self.worker.join()
+
+    def scan(self):
+        while not self.stopping.is_set() and approval_active(self.config):
+            try:
+                report = discover_gateways(interface=self.config.get("interface"))
+                if report.interface_failures:
+                    raise ValueError("incomplete office discovery")
+                target = select_registered(report.gateways, self.config["gateway_identity"])
+                sample = (time.monotonic(), target)
+            except (ValueError, OSError, DomainError):
+                sample = None
+            with self.lock:
+                self.latest = sample
+            self.first_scan.set()
+            self.stopping.wait(0.2 if sample else 1)
+
+    def reader(self):
+        self.first_scan.wait(4)
+        with self.lock:
+            sample = self.latest
+        if sample is None or time.monotonic() - sample[0] > 4 or not approval_active(self.config):
+            raise ValueError("no current unambiguous gateway discovery")
+        gateway = sample[1]
+        if not verify_gateway_address(gateway, self.config.get("interface")):
+            # Gateways without directed discovery still use the supported full scan.
+            if not approval_active(self.config):
+                raise ValueError("office read registration expired")
+            return registered_gateway_reader(self.config)
+        with self.lock:
+            if (self.latest is None or self.latest[1] != gateway
+                    or time.monotonic() - self.latest[0] > 4 or not approval_active(self.config)):
+                raise ValueError("gateway discovery changed during verification")
+        return YeelightReader(gateway.host)
+
+
+def registered_reader(config, reader=None):
     node_id = config["node_id"]
-    reader = registered_gateway_reader(config)
+    if reader is None:
+        reader = registered_gateway_reader(config)
     topology = reader.query("gateway_get.topology")
     entries = [row for row in topology if row.get("nt") == 2 and row.get("id") == node_id]
     if len(entries) != 1 or entries[0].get("roomid") != config["room_id"]:
@@ -35,8 +123,8 @@ def registered_reader(config):
     return reader
 
 
-def observe(config):
-    reader = registered_reader(config)
+def observe(config, *, reader=None):
+    reader = registered_reader(config, reader)
     node_id = config["node_id"]
     nodes = reader.query("gateway_get.node", node_id)
     if len(nodes) != 1 or nodes[0].get("id") != node_id:
@@ -54,9 +142,10 @@ def observe(config):
     }
 
 
-def observe_devices(config, *, for_model=False, include_backlight=False):
+def observe_devices(config, *, for_model=False, include_backlight=False, reader=None):
     allowed = config["read_nodes"]
-    reader = registered_gateway_reader(config)
+    if reader is None:
+        reader = registered_gateway_reader(config)
     topology = reader.query("gateway_get.topology")
     nodes = reader.query("gateway_get.node")
     when = datetime.now(UTC).isoformat(timespec="milliseconds")
@@ -173,13 +262,15 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError, OSError):
             return self.send_error(400)
         try:
+            monitor = getattr(self.server, "gateway_monitor", None)
+            source = {"reader": monitor.reader()} if monitor is not None else {}
             reader = {"/lamp-status": observe, "/site-observations": observe_devices, "/named-lamps": named_lamps}
             if self.path in ("/room-observation", "/room-property-observation"):
                 observation = observe_devices(
-                    config, for_model=True, include_backlight=self.path == "/room-property-observation"
+                    config, for_model=True, include_backlight=self.path == "/room-property-observation", **source
                 )
             else:
-                observation = reader[self.path](config)
+                observation = reader[self.path](config, **source)
             body = json.dumps({"request_id": nonce, **observation}, allow_nan=False).encode()
         except (OSError, ValueError, DomainError):
             return self.send_error(503)
@@ -217,4 +308,5 @@ if __name__ == "__main__":
         server.auth = b"Bearer " + key
         from site_server import serve
 
-        serve(server, args.stop_directory)
+        with RegisteredGatewayMonitor(config) as server.gateway_monitor:
+            serve(server, args.stop_directory)

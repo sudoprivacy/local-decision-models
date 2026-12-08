@@ -118,3 +118,65 @@ def test_authorized_queries_read_the_bound_gateway_each_time(monkeypatch):
         finally:
             server.shutdown()
             worker.join()
+
+
+def test_warm_reads_verify_the_address_and_require_a_recent_unambiguous_scan(monkeypatch):
+    import pytest
+
+    gateway = Gateway("127.0.0.1", "a", "b", "1")
+    policy = dict(gateway_identity=gateway.identity, expires_at=time.time() + 60)
+    monitor = site.RegisteredGatewayMonitor(policy)
+    monitor.first_scan.set()
+    monitor.latest = (time.monotonic(), gateway)
+    verified = []
+
+    def verify(target, interface):
+        verified.append(target)
+        return True
+
+    monkeypatch.setattr(site, "verify_gateway_address", verify)
+    monkeypatch.setattr(site, "YeelightReader", lambda host: host)
+    assert monitor.reader() == gateway.host
+    assert monitor.reader() == gateway.host
+    assert verified == [gateway, gateway]
+    monitor.latest = (time.monotonic() - 10, gateway)
+    with pytest.raises(ValueError, match="no current"):
+        monitor.reader()
+    monitor.latest = (time.monotonic(), gateway)
+    policy["expires_at"] = time.time() - 1
+    with pytest.raises(ValueError, match="no current"):
+        monitor.reader()
+    assert len(verified) == 2
+
+
+def test_discovery_change_in_flight_is_rejected(monkeypatch):
+    import pytest
+
+    gateway = Gateway("10.0.0.2", "a", "b", "1")
+    monitor = site.RegisteredGatewayMonitor(dict(gateway_identity=gateway.identity, expires_at=time.time() + 60))
+    monitor.first_scan.set()
+    monitor.latest = (time.monotonic(), gateway)
+
+    def changed(*_):
+        monitor.latest = None
+        return True
+
+    monkeypatch.setattr(site, "verify_gateway_address", changed)
+    with pytest.raises(ValueError, match="discovery changed"):
+        monitor.reader()
+    with pytest.raises(ValueError, match="ambiguous"):
+        site.select_registered([gateway, Gateway(gateway.host, "c", "d", "2")], gateway.identity)
+    with pytest.raises(ValueError, match="ambiguous"):
+        site.select_registered([gateway, Gateway("10.0.0.9", "a", "b", "1")], gateway.identity)
+
+
+def test_directed_discovery_timeout_uses_full_resolution(monkeypatch):
+    gateway = Gateway("10.0.0.2", "a", "b", "1")
+    policy = dict(gateway_identity=gateway.identity, expires_at=time.time() + 60)
+    monitor = site.RegisteredGatewayMonitor(policy)
+    monitor.first_scan.set()
+    monitor.latest = (time.monotonic(), gateway)
+    monkeypatch.setattr(site, "verify_gateway_address", lambda *_: False)
+    monkeypatch.setattr(site, "discover_gateways", lambda interface: Discovery([Gateway("10.0.0.3","a","b","1")], 1))
+    monkeypatch.setattr(site, "YeelightReader", lambda host: host)
+    assert monitor.reader() == "10.0.0.3"
