@@ -117,3 +117,13 @@ def review_curtain_alternatives(choose, text, observation, positions, *, reverse
             or value == observation["position"]):
         return None, elapsed
     return value, elapsed
+
+
+def review_curtain_consensus(choose, text, observation, positions):
+    """Propose a position only when the same scorer agrees after reversing the choices."""
+    positions = _positions(positions)
+    first, elapsed = review_curtain_alternatives(choose, text, observation, positions)
+    if first is None:
+        return None, elapsed
+    second, repeated_ms = review_curtain_alternatives(choose, text, observation, positions, reverse=True)
+    return (first if first == second else None), elapsed + repeated_ms

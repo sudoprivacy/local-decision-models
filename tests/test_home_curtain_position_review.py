@@ -5,7 +5,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from home_curtain_position_review import (
-    choose_curtain_position, position_label, review_curtain_alternatives, review_curtain_request,
+    choose_curtain_position, position_label, review_curtain_alternatives, review_curtain_consensus,
+    review_curtain_request,
 )
 from home_curtain_training_rows import training_rows
 
@@ -61,6 +62,20 @@ class CurtainPositionReviewTests(unittest.TestCase):
         for change in ({"calibrated": False}, {"online": False}, {"target": 75}):
             self.assertEqual(review_curtain_alternatives(lambda *a, **k: (75, 40), raw, {**obs, **change},
                                                          [25, 75]), (None, 40))
+
+    def test_agreement_requires_the_same_position_in_both_orders(self):
+        obs = {"online": True, "calibrated": True, "position": 25, "target": 25}
+        for picks, result in [([50, 50], (50, 80)), ([75, 50], (None, 80)),
+                              ([75, "explain"], (None, 80)), (["explain"], (None, 40))]:
+            remaining = iter(picks)
+            orders = []
+            def choose(state, prompt, keys, *, require_full_input):
+                orders.append(keys)
+                return next(remaining), 40
+            self.assertEqual(review_curtain_consensus(choose, "屋主原话", obs, iter([25, 50, 75])), result)
+            self.assertEqual(len(orders), len(picks))
+            if len(orders) == 2:
+                self.assertEqual(orders[0], orders[1][::-1])
 
 
 
