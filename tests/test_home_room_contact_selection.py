@@ -4,53 +4,31 @@ from pathlib import Path
 import pytest
 
 
-@pytest.mark.parametrize("selection", [("room", "list_devices"), ("传感器二", "read_motion")])
-def test_compact_scope_reads_one_registered_answer_without_rephrasing(monkeypatch, selection):
-    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
-    from home_room_selection import select_room_action
-
-    room = {"observed_at": "2026-01-01T00:00:00Z", "devices": [
-        {"label": label, "product_type": kind, "online": False, "state": {}}
-        for label, kind in (("灯一", 3), ("灯二", 3), ("传感器二", 138))
-    ]}
-    raw = " 能帮我看下吗？ "
-    answers = [selection] if selection[0] == "room" else [selection[1], selection[0]]
-    calls = []
-
-    def choose(state, question, options):
-        assert state == {"用户原话": raw}
-        answer = answers[len(calls)]
-        assert answer in options
-        calls.append(question)
-        return answer, 12
-
-    assert select_room_action(raw, room, choose, include_groups=True, direct_read_scope=True) == {
-        "target": selection[0], "action": selection[1], "inference_ms": 12 * len(answers),
-    }
-    assert len(calls) == len(answers)
-
-
-def test_unresolved_sensor_identity_falls_back_to_full_room_scoring(monkeypatch):
+@pytest.mark.parametrize("short,expected", [
+    (("room", "list_devices"), ("room", "list_devices")), ("read_lux", ("传感器甲", "read_lux")),
+    (True, ("传感器甲", "read_lux")),
+])
+def test_compact_inventory_cannot_dispatch_device_or_group_actions(monkeypatch, short, expected):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
     from home_room_selection import ROOM_INVENTORY, select_room_action
 
     room = {"observed_at": "2026-01-01T00:00:00Z", "devices": [
-        {"label": str(i), "product_type": 3 if i < 2 else 138, "online": True, "state": {}}
-        for i in range(10)
+        {"label": label, "product_type": kind, "online": True, "state": {}}
+        for label, kind in (("灯一", 3), ("灯二", 3), ("传感器甲", 138))
     ]}
-    received = []
-
+    raw = " 帮我看看这里的情况。 "
+    answers = [False, short] if short == ROOM_INVENTORY else [False, short, "传感器甲", "read_lux"]
+    seen = []
     def choose(state, question, options):
-        received.append(set(options))
-        answer = ["read_lux", None, ROOM_INVENTORY][len(received) - 1]
+        assert state["用户原话"] == raw
+        answer = answers[len(seen)]
         assert answer in options
-        return answer, 4
-
-    output = select_room_action("帮我列一下设备。", room, choose, include_groups=True, direct_read_scope=True)
-    assert len(received[0]) == 5
-    assert received[1] == {None, *(str(i) for i in range(2, 10))}
-    assert len(received) == 3
-    assert output == {"target": "room", "action": "list_devices", "inference_ms": 12}
+        seen.append(question)
+        return answer, 5
+    result = select_room_action(raw, room, choose, include_groups=True, compact_inventory=True)
+    assert (result["target"], result["action"]) == expected
+    assert result["inference_ms"] == 5 * len(answers)
+    assert len(seen) == len(answers)
 
 
 def test_group_score_cannot_expand_one_addressed_contact(monkeypatch):

@@ -265,7 +265,7 @@ def contact_observation(text, target, kind, device):
 
 
 def select_room_action(text, snapshot, choose, *, include_inventory=True, include_groups=False,
-                       direct_read_scope=False):
+                       compact_inventory=False):
     state, kinds = room_state(snapshot)
     backlight = "背光" in text
     if backlight:
@@ -282,28 +282,9 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
     question = "根据全室状态，应该针对哪台设备，还是需要其他处理？"
     scope_ms = 0
     if include_groups and room_power_groups(snapshot):
-        choices = {True: "批量操作：开关全部同类灯具；闭合或断开多个面板或继电器的触点",
-                   False: "其他请求：单个设备、查询、否定、将来执行或没有要求立即操作"}
-        scope_question = "请求属于哪一种操作范围？"
-        if direct_read_scope and include_inventory:
-            choices = {ROOM_INVENTORY: "设备清单：查询房间有哪些设备或一共有多少台"}
-            sensors = {k: state["设备"][k].get("网关名称", k) for k, kind in kinds.items() if kind == 138}
-            if sensors:
-                choices.update(read_lux="环境照度：查看传感器测得的光照值或勒克斯数",
-                               read_motion="移动检测：查看传感器有没有检测到人或物体移动")
-            choices[True] = "成组控制：开关一组灯具，或闭合、断开多个触点"
-            choices[False] = "其他设备操作、状态查询、将来规则、否定或意思不明确"
-            scope_question = "员工这句话要求的结果是什么？"
-        batch_scope, scope_ms = choose({"用户原话": text}, scope_question, choices)
-        if batch_scope == ROOM_INVENTORY and batch_scope in choices:
-            return {"target": "room", "action": "list_devices", "inference_ms": scope_ms}
-        if direct_read_scope and batch_scope in ("read_lux", "read_motion") and batch_scope in choices:
-            names = {label: label if alias == label else f"{alias}（{label}）" for label, alias in sensors.items()}
-            names[None] = "没有唯一指定上述某台传感器"
-            sensor, target_ms = choose({"用户原话": text}, "员工要查询哪台传感器？", names)
-            scope_ms += target_ms
-            if sensor in sensors:
-                return {"target": sensor, "action": batch_scope, "inference_ms": scope_ms}
+        batch_scope, scope_ms = choose({"用户原话": text}, "请求属于哪一种操作范围？",
+                                       {True: "批量操作：开关全部同类灯具；闭合或断开多个面板或继电器的触点",
+                                        False: "其他请求：单个设备、查询、否定、将来执行或没有要求立即操作"})
         # A fully qualified contact address bounds the request to one channel.
         # Keep target and action scoring on the original utterance for that address.
         exact_contact = CONTACT_REQUEST.fullmatch(text.strip())
@@ -311,7 +292,22 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
             batch = select_power_group(text, snapshot, choose)
             batch["inference_ms"] += scope_ms
             return batch
-    if include_inventory:
+    if include_inventory and compact_inventory:
+        # This question can return a device list. Every control and target decision still
+        # uses the original group and device questions below or above.
+        choices = {ROOM_INVENTORY: "设备清单：查询房间有哪些设备或一共有多少台"}
+        if 138 in kinds.values():
+            choices.update(read_lux="环境照度：查看传感器测得的光照值或勒克斯数",
+                           read_motion="移动检测：查看传感器有没有检测到人或物体移动")
+        choices[True] = "成组控制：开关一组灯具，或闭合、断开多个触点"
+        choices[False] = "其他设备操作、状态查询、将来规则、否定或意思不明确"
+        picked, cost = choose({"用户原话": text}, "员工这句话要求的结果是什么？", choices)
+        scope_ms += cost
+        if picked == ROOM_INVENTORY:
+            return {"target": "room", "action": "list_devices", "inference_ms": scope_ms}
+        if picked not in choices:
+            raise ValueError("unknown room scope")
+    elif include_inventory:
         # The head has 16 slots. Score room scope against visible devices,
         # then use the original target distribution for all device requests.
         scopes = {**devices, ROOM_INVENTORY: "列出房间内已登记的设备清单",
