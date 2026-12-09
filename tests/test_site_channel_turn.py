@@ -315,3 +315,22 @@ def test_installer_requires_matching_inventory_and_protected_score_key(contact, 
     )
     with pytest.raises(ValueError, match="distinct"):
         office_site.validated_configs(profile)
+
+
+def test_reuse_commissioned_contacts_in_repeatable_room(contact, tmp_path):
+    cfg, row, old_path = contact
+    original = json.loads(old_path.read_bytes())
+    parent = "a" * 64
+    proof = tmp_path / "approved"
+    proof.write_text(parent, encoding="ascii")
+    cfg.update(grant_lifetime="until_revoked", expires_at=None, approval_digest=parent,
+               approval_file=str(proof), channel_registration=parent)
+    doc = {**original, "expires_at": None, "parent_approval_sha256": parent}
+    path = site.channel_policy_path(cfg)
+    path.write_text(json.dumps(doc))
+    cfg["channel_policy_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    assert site.channel_policy(cfg)["contacts"] == [row]
+    assert json.loads(old_path.read_bytes()) == original
+    proof.unlink()
+    with pytest.raises(PermissionError):
+        site.channel_policy(cfg)

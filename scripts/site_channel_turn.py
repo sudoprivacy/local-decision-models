@@ -14,6 +14,7 @@ from lamp_score_receipt import policy_context, verify_channel
 from site_lamp_status import registered_reader
 
 from ldm.contracts import DomainError
+from ldm.site_approval import approval_active
 from ldm.yeelight import exchange
 
 TYPES = {7: ("双路继电器", "p", 2), 13: ("开关面板", "sp", 6)}
@@ -23,8 +24,18 @@ READBACK_OFFSETS_SECONDS = (0.1, 0.25, 0.5, 1, 1.5, 2, 2.5, 3, 3.5, 4, 4.5, 5, 5
 READ_ERRORS = (OSError, DomainError, ValueError, TypeError, KeyError)
 
 
+def channel_policy_path(config):
+    folder = Path(os.environ["PROGRAMDATA"]) / "LocalDecisionModels/channels"
+    if "channel_registration" not in config:
+        return folder / "policy.private.json"
+    parent = config["channel_registration"]
+    if not isinstance(parent, str) or not re.fullmatch("[0-9a-f]{64}", parent) or parent != config.get("approval_digest"):
+        raise ValueError("Contact registration must identify the approved room")
+    return folder / f"room-{parent}.private.json"
+
+
 def channel_policy(config):
-    path = Path(os.environ["PROGRAMDATA"]) / "LocalDecisionModels/channels/policy.private.json"
+    path = channel_policy_path(config)
     raw = path.read_bytes()
     if hashlib.sha256(raw).hexdigest() != config["channel_policy_sha256"]:
         raise PermissionError("Contact policy changed")
@@ -32,11 +43,18 @@ def channel_policy(config):
 
 
 def validate_channel_policy(config, policy):
+    if "channel_registration" in config:
+        active = (config.get("grant_lifetime") == "until_revoked" and approval_active(config)
+                  and policy.get("parent_approval_sha256") == config["channel_registration"] == config["approval_digest"]
+                  and "expires_at" in policy and policy["expires_at"] is None)
+    else:
+        expiry = policy.get("expires_at")
+        active = (type(expiry) in (int, float) and math.isfinite(expiry)
+                  and type(config.get("expires_at")) in (int, float)
+                  and time.time() < min(config["expires_at"], expiry))
     if (
         any(policy[k] != config[k] for k in ("actor", "thread"))
-        or type(policy["expires_at"]) not in (int, float)
-        or not math.isfinite(policy["expires_at"])
-        or not time.time() < min(config["expires_at"], policy["expires_at"])
+        or not active
         or not isinstance(policy["gateway_identity"], str)
         or not policy["gateway_identity"]
         or not isinstance(policy["contacts"], list)
