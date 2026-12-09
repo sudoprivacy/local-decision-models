@@ -223,6 +223,16 @@
     <div class="metrics" aria-label="第 27 轮模型诊断与办公室单灯试验"><div class="metric"><strong>496<span>/ 528</span></strong><b>重复旧样本组</b><small>新合成状态 · 四种顺序全对</small></div><div class="metric"><strong>528<span>/ 528</span></strong><b>新增覆盖组</b><small>相同标签数量、采样与训练预算</small></div><div class="metric"><strong>1</strong><b>相对第 21 轮历史退步</b><small>逐个状态检查全部已提供顺序</small></div><div class="metric"><strong>2</strong><b>办公室单灯试验</b><small>人工指定，开灯与恢复各 1 条命令</small></div></div>
 
     <section id="overview" aria-labelledby="overview-title">
+      <div class="update-note" id="office-core-field-1209">
+        <strong>12 月 9 日 · 员工网页真实开灯并恢复，两次独立查询读到开和关</strong>
+        <p>同一员工对话从关灯开始，开灯及恢复均有网关执行回执，恢复后亮度、色温也与初态一致。开灯专项评分 274 毫秒，回车到显示开灯回执 30.693 秒，恢复 6.672 秒。仍需缩短员工实际等待时间。</p>
+        <p>窗帘在线并停在 0%。同一网页的 5% 指令得到模型位置建议，当前员工会话只显示预览，现场独立读回仍是 0%。已定位到员工运行配置没有启用窗帘执行。工程演示优先验收实际设备能力。</p>
+      </div>
+      <div class="update-note" id="office-curtain-grounded-value-1209">
+        <strong>12 月 9 日 · 员工插件把原话送入真实 9B，能区分请求值和授权值</strong>
+        <p>四设备模拟房间中，同样要求开到七成，登记 60% 和 80% 时明确显示请求值 70% 超出范围，登记也包含 70% 时给出 70% 预览。仅提供一台窗帘时，整房模型却对同一句话要求澄清。另测 12 个明确数值，专项模型正确提取 11 个，将各自正确值移出登记范围后均无提案。</p>
+        <p>按员工实际整房选项复测 84 条，正确移动提案 23/28，误提案 4/56。 热态专项 HTTP 为 142–145 毫秒，四设备集成样例中的整房评分仍占 722–732 毫秒。员工插件候选只供预览，现场设备写入为零。接下来优先核对真实员工写入和设备读回。<a href="https://github.com/sudoprivacy/local-decision-models/commit/a109688c18495bb738662afff696087b2ac5c881">模型输入与范围核验</a> · <a href="https://github.com/sudoprivacy/local-decision-models/commit/f86af1d273f0a77c0ff386fa9dc6c1830fd32c3b">员工插件候选</a></p>
+      </div>
       <div class="update-note" id="office-curtain-spoken-units-1209">
         <strong>12 月 9 日 · 84 条窗帘原话实测，模型能读懂更多分数，也会把引述或未登记开度当成命令</strong>
         <p>在役 9B 沿用原权重。给候选位置补充等价成数和分数，并要求正序、逆序两次选择同一位置后，三组合成场景中应移动的正确建议从 12/28 增至 23/28，应保持的误建议仍是 5/56。独立的 24 条里正确移动从 3/10 增至 9/10，14 条应保持的误建议从 3 增至 4。窗帘专项评分中位数从 155 增至 409 毫秒。</p>
