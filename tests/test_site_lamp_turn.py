@@ -749,6 +749,19 @@ def test_expired_applied_lamp_requires_matching_independent_native_closure(tmp_p
     for _ in range(2):
         assert site.reconcile_closed_open(cfg, device, close_expired=True)["device_commands_sent"] == 0
     assert operations.count("manual-close") == 2
+    from site_field_process import NAMED_LAMP_RELEASE
+    cfg["lamp_cli"] = ["python", "-B", "field_cli.py", "fixture.zip", NAMED_LAMP_RELEASE]
+    def historical(_cfg, action, *args):
+        if action == "status":
+            return dict(native, trial_id="later", status="restored")
+        assert (action, args) == ("historical-status", ("one",))
+        return native.copy()
+
+    native["trial_id"] = "different"
+    with pytest.raises(ValueError):
+        site.reconcile_closed_open(cfg, historical, close_expired=True)
+    native["trial_id"] = "one"
+    assert site.reconcile_closed_open(cfg, historical, close_expired=True)["device_commands_sent"] == 0
     assert run("original") == opened and run("while-on")["status"] == "restore_required"
     assert run("next")["status"] == "applied"
     assert operations.count("apply") == 2 and "restore" not in operations

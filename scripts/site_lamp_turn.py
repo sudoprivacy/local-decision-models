@@ -187,6 +187,16 @@ def reconcile_closed_open(config, call_device=device, *, close_expired=False):
                 or not (uncertain_open or uncertain_restore or expired_open)):
             raise ValueError("No matching acknowledged open mismatch or unresolved restoration")
         field = call_device(config, "status")
+        if field.get("trial_id") != trial:
+            from site_field_process import NAMED_LAMP_RELEASE
+
+            cli = config.get("lamp_cli", [])
+            if len(cli) >= 5 and cli[4] == NAMED_LAMP_RELEASE:
+                # Newer field operations can hide a genuine older closure from "status".
+                # Only a terminal receipt for this exact trial and physical target is eligible.
+                historical = call_device(config, "historical-status", trial)
+                if historical.get("status") == "manual_closed":
+                    field = historical
         if expired_open and field.get("status") == "applied":
             expires = field.get("confirmation_expires_at_unix")
             if (field.get("trial_id") != trial or type(expires) not in (float, int)

@@ -4,9 +4,10 @@ import hashlib
 import importlib
 import io
 import json
+import sqlite3
 import sys
 import time
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import closing, redirect_stderr, redirect_stdout
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -19,6 +20,17 @@ READBACK_OFFSETS_SECONDS = (
 
 
 def run(field, args):
+    if len(args) in (2, 4) and args[-2] == "historical-status" and (len(args) == 2 or args[0] == "--target"):
+        directory = field._policy_directory()
+        target = args[1] if len(args) == 4 else None
+        policy = field._selected_policy(directory, sys.stdin.readline().strip(), target)
+        path = directory / "state" / "trials.sqlite"
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+            db.row_factory = sqlite3.Row
+            row = db.execute("SELECT t.* FROM trials t JOIN lamp_bindings b ON b.binding=t.binding "
+                             "WHERE t.id=? AND b.physical=?", (args[-1], policy.physical_key())).fetchone()
+        print(json.dumps(field._receipt_row(row)))
+        return 0
     if not (len(args) >= 3 and args[-3] in ("apply", "restore") and args[-2] == "--confirm"):
         return field.main(args)
 

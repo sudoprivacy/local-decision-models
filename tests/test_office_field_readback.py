@@ -1,6 +1,9 @@
 """One native write, followed by matching, stale or conflicting mesh reports."""
 
 import importlib.util
+import io
+import json
+import sqlite3
 from collections import namedtuple
 from pathlib import Path
 from types import SimpleNamespace
@@ -14,6 +17,31 @@ spec = importlib.util.spec_from_file_location(
 wrapper = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(wrapper)
 State = namedtuple("State", "power brightness color_temperature")
+
+
+def test_historical_lookup_authenticates_and_matches_trial_to_physical_target(tmp_path, monkeypatch, capsys):
+    folder = tmp_path / "state"
+    folder.mkdir()
+    db = sqlite3.connect(folder / "trials.sqlite")
+    db.executescript("""
+        CREATE TABLE trials(id TEXT PRIMARY KEY, binding TEXT, phase TEXT);
+        CREATE TABLE lamp_bindings(binding TEXT PRIMARY KEY, physical TEXT);
+        INSERT INTO lamp_bindings VALUES ('old', 'a'), ('new', 'a'), ('other', 'b');
+        INSERT INTO trials VALUES ('closed', 'old', 'manual_closed'), ('later', 'new', 'restored'),
+                                  ('elsewhere', 'other', 'manual_closed');
+    """)
+    db.close()
+
+    def select(directory, token, target):
+        assert (directory, token, target) == (tmp_path, "owner", "lamp")
+        return SimpleNamespace(physical_key=lambda: "a")
+
+    field = SimpleNamespace(_policy_directory=lambda: tmp_path, _selected_policy=select,
+                            _receipt_row=lambda row: dict(row) if row else {})
+    for trial, expected in (("closed", "manual_closed"), ("elsewhere", None), ("missing", None)):
+        monkeypatch.setattr(wrapper.sys, "stdin", io.StringIO("owner\n"))
+        assert wrapper.run(field, ["--target", "lamp", "historical-status", trial]) == 0
+        assert json.loads(capsys.readouterr().out).get("phase") == expected
 
 
 @pytest.mark.parametrize("action", ["apply", "restore"])
