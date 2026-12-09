@@ -59,6 +59,90 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
         )
         return self.route(request).result[0].content
 
+    def test_room_history_uses_confirmed_transitions_from_this_employee_and_thread(self):
+        from importlib import import_module
+
+        log = import_module("office_middleware_test.room_power_history")
+        scope = dict(actor="test-user", thread="test-thread")
+        labels = {"fixture-a": "lamp A", "fixture-b": "lamp B"}
+        log.begin(scope, "a", "turn A off")
+        log.finish(scope, "a", ("power", "fixture-a", True, False))
+        self.assertEqual(log.begin(scope, "a", "turn A off"), "power")
+        with self.assertRaises(ValueError):
+            log.begin(scope, "a", "turn B off")
+        log.begin(scope, "q", "read A")
+        log.finish(scope, "q", "read")
+        self.assertEqual(log.begin(scope, "q", "read A"), "read")
+        log.begin(scope, "b", "turn B on")
+        log.finish(scope, "b", ("power", "fixture-b", False, True))
+        log.begin(scope, "next", "undo B")
+        turns = ("a", "q", "b")
+        rows, latest = log.observed(scope, "next", turns, labels)
+        self.assertEqual(latest, "lamp B")
+        self.assertEqual(rows["lamp A"], ("a", dict(label="lamp A", before=True, after=False)))
+        for foreign in (dict(scope, actor="other"), dict(scope, thread="other")):
+            self.assertEqual(log.observed(foreign, "next", turns, labels), ({}, None))
+        self.assertEqual(log.observed(scope, "next", ("a",), labels), ({}, None))
+        log.finish(scope, "next", ("restored", "fixture-b", True, False))
+        rows, latest = log.observed(scope, "again", (*turns, "next"), labels)
+        self.assertEqual(set(rows), {"lamp A"})
+        self.assertIsNone(latest)
+        log.begin(scope, "unfinished", "do something")
+        self.assertEqual(log.observed(scope, "again", (*turns, "next"), labels), ({}, None))
+
+    def test_room_history_will_not_infer_order_of_overlapping_writes(self):
+        from importlib import import_module
+
+        log = import_module("office_middleware_test.room_power_history")
+        scope = dict(actor="test-user", thread="test-thread")
+        log.begin(scope, "first", "turn on")
+        log.begin(scope, "second", "turn off")
+        log.finish(scope, "second", ("power", "binding", True, False))
+        log.finish(scope, "first", ("power", "binding", False, True))
+        for message, text in (("first", "turn on"), ("second", "turn off")):
+            self.assertEqual(log.begin(scope, message, text), "boundary")
+        self.assertEqual(log.observed(scope, "next", ("first", "second"), {"binding": "lamp"}), ({}, None))
+
+    def test_room_history_recovers_an_old_ack_only_from_the_bound_field_ledger(self):
+        import sqlite3
+        from contextlib import closing
+        from importlib import import_module
+
+        log = import_module("office_middleware_test.room_power_history")
+        root = self.binding.parent / "LocalDecisionModels" / "OfficeGateway"
+        root.mkdir(parents=True)
+        scope = dict(actor="test-user", thread="test-thread", port=18770, web_score_key_file=str(root / "test.key"))
+        target = dict(gateway_identity="test-gateway", room_id=1, node_id=3, product_type=3)
+        ledger = root / "turns.sqlite"
+        site = dict(scope, environment="office", grant_mode="repeatable", ledger=str(ledger), grant="test",
+                    target=target)
+        (root / "turn.json").write_text(json.dumps(site), encoding="utf-8")
+        (root / "status.json").write_text(json.dumps(target), encoding="utf-8")
+        with closing(sqlite3.connect(ledger)) as db, db:
+            db.executescript("""
+                CREATE TABLE grant_messages(enrollment, message, kind, cycle, refusal);
+                CREATE TABLE repeatable_grants(id, binding);
+                CREATE TABLE trials(grant_id, message, receipt);
+                CREATE TABLE prepared(grant_id, trial_id);
+                CREATE TABLE restorations(grant_id);
+                CREATE TABLE verified_recoveries(cycle);
+                CREATE TABLE absolute_closures(trial);
+                INSERT INTO grant_messages VALUES('test','old','open','cycle',NULL);
+                INSERT INTO prepared VALUES('cycle','field-trial');
+            """)
+            db.execute("INSERT INTO repeatable_grants VALUES('test',?)",
+                       (json.dumps(["office", scope["actor"], scope["thread"], target]),))
+            receipt = dict(status="applied", restore_ref="old", executed=True, gateway_ack=True,
+                           power_before=False, power_after=True)
+            db.execute("INSERT INTO trials VALUES('cycle','old',?)", (json.dumps(receipt),))
+        labels = {"primary:test": "lamp"}
+        log.begin(scope, "turn", "undo")
+        self.assertEqual(log.observed(scope, "turn", ("old",), labels)[1], "lamp")
+        self.assertEqual(log.observed(scope, "turn", ("old", "unknown-turn"), labels), ({}, None))
+        with closing(sqlite3.connect(ledger)) as db, db:
+            db.execute("INSERT INTO absolute_closures VALUES('field-trial')")
+        self.assertEqual(log.observed(scope, "turn", ("old",), labels), ({}, None))
+
     def test_room_turn_off_uses_raw_score_without_open_history(self):
         from datetime import UTC, datetime
         from unittest.mock import Mock
@@ -102,7 +186,8 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
             self.assertEqual(body["text"],words)
             self.assertNotIn("restore_for",body)
             verify_named(key,body["advice"],lamp_context("test-user","test-thread","fresh",words,identity),name)
-            resp.read.return_value=json.dumps({**receipt,"gateway_ack":False}).encode()
+            request.state["messages"] = [HumanMessage(content=words, id="second")]
+            resp.read.return_value=json.dumps({**receipt,"message":"second","gateway_ack":False}).encode()
             self.assertNotIn("已读回关闭",self.route(request).result[0].content)
 
     def test_group_absolute_off_scores_original_for_each_child_and_needs_no_open_receipts(self):
@@ -375,7 +460,7 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
         other = {**lamp, "label": "合成旁灯"}
         other.pop("demo_lamp")
         model = Mock(model_name="home-decision-9b", openai_api_base="http://127.0.0.1:18769/v1")
-        dispatch = Mock()
+        dispatch = Mock(return_value=namespace["chat_reply"]("field result"))
         snapshot = {"observed_at": "2026-01-01T00:00:00+00:00", "devices": [lamp, other]}
         policy = dict(actor="test-user", thread="test-thread", room_advice=True,
                       room_lamp_control=True, web_score_key_file="fixture")
@@ -386,7 +471,7 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
                 model="home-decision-9b", mode="advice", observed_at=snapshot["observed_at"], executed=False,
                 inference_ms=1, target=target, action=action,
             )))
-            request = SimpleNamespace(model=model, state={"messages": [HumanMessage(content=utterance, id="open")]})
+            request = SimpleNamespace(model=model, state={"messages": [HumanMessage(content=utterance, id=secrets.token_hex(12))]})
             with patch.dict(namespace, {"read_status": Mock(return_value=snapshot), "request_lamp": dispatch}):
                 reply = self.route(request)
             self.assertEqual(model.invoke.call_args.args[0][-1].content, utterance)
@@ -429,7 +514,8 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
                 self.assertIn(reason, reply.result[0].content)
                 dispatch.assert_not_called()
         check(text, lamp["label"], "turn_on", policy)
-        self.assertEqual(dispatch.call_args.args[2:], ("open", [], text))
+        self.assertEqual(dispatch.call_args.args[3:], ([], text))
+        self.assertTrue(dispatch.call_args.args[2])
         self.assertEqual(dispatch.call_args.kwargs, {"recheck_open": True, "room_power": None,
                                                     "timings": {"room_read": ANY, "room_model": ANY}})
         from datetime import datetime, timezone
@@ -569,7 +655,7 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
             reply = mod.route_room(request, policy, text, message, []).result[0].content
             system, user = model.invoke.call_args.args[0]
             self.assertEqual(user.content, text)
-            self.assertTrue(system.content.startswith("residential.room.observation.v3\n"))
+            self.assertTrue(system.content.startswith("residential.room.observation.v4\n"))
             self.assertNotIn("target_handle", system.content)
             self.assertIn("灯带1、灯带2", reply)
             self.assertNotIn("确认批量", reply)
@@ -589,11 +675,11 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
             for incoming in ("确认执行", "确认批量 " + code):
                 for thread in (policy["thread"], "other"):
                     before = model.invoke.call_count
-                    reply = mod.route_room(request, {**policy, "thread": thread}, incoming, "new-text",
+                    reply = mod.route_room(request, {**policy, "thread": thread}, incoming, secrets.token_hex(12),
                                            [previous, old_preview]).result[0].content
                     self.assertEqual(model.invoke.call_count, before + 1)
                     system, user = model.invoke.call_args.args[0]
-                    self.assertTrue(system.content.startswith("residential.room.observation.v3\n"))
+                    self.assertTrue(system.content.startswith("residential.room.observation.v4\n"))
                     self.assertEqual(user.content, incoming)
                     self.assertIn("预览", reply)
             self.assertEqual(calls, [])
@@ -973,13 +1059,22 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
         restore = HumanMessage(content="恢复办公室演示灯", id="restore")
         request = SimpleNamespace(state={"messages": [restore]})
         dispatch = Mock()
-        with patch.dict(g, {"registered_model": Mock(side_effect=AssertionError), "request_lamp": dispatch}):
-            self.assertIn("没有可恢复", self.route(request).result[0].content)
+        snapshot = {"devices": [], "observed_at": "2026-12-10T00:00:00+00:00"}
+        score = Mock(return_value=AIMessage(content=json.dumps(dict(mode="advice", model="home-decision-9b",
+            target=None, action="clarify", inference_ms=1, executed=False, observed_at=snapshot["observed_at"]))))
+        with patch.dict(g, registered_model=lambda *_: True, read_status=Mock(return_value=snapshot),
+                        score_advice=score, request_lamp=dispatch):
+            for case, older in enumerate(([], [AIMessage(content="模拟回执", additional_kwargs={"office_lamp_restore_ref": "open"})])):
+                restore = HumanMessage(content="恢复办公室演示灯", id=f"restore-{case}")
+                request.state["messages"] = [*older, restore]
+                self.assertIn("已完成回执", self.route(request).result[0].content)
+                frame, raw = score.call_args.args[1:]
+                self.assertTrue(frame.startswith("residential.room.observation.v4\n"))
+                self.assertEqual(json.loads(frame.split("\n", 1)[1])["completed_power_changes"], [])
+                self.assertEqual(raw, restore.content)
+                self.assertIn("已处理", self.route(request).result[0].content)
+            self.assertEqual(score.call_count, 2)
             dispatch.assert_not_called()
-            opened = AIMessage(content="模拟回执", additional_kwargs={"office_lamp_restore_ref": "open"})
-            request.state["messages"] = [opened, restore]
-            self.route(request)
-            dispatch.assert_called_once_with(request, policy, "restore", [opened], restore.content)
 
     def test_employee_room_dispatches_only_matching_enrolled_device_actions(self):
         from unittest.mock import Mock
@@ -1024,7 +1119,7 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
                     model.invoke.return_value = AIMessage(content=json.dumps(dict(
                         model="home-decision-9b", mode="advice", observed_at=snapshot["observed_at"],
                         target=selected, action=action, inference_ms=3, executed=False)))
-                    req = SimpleNamespace(model=model, state={"messages": [HumanMessage(content=utterance, id="r1")]})
+                    req = SimpleNamespace(model=model, state={"messages": [HumanMessage(content=utterance, id=secrets.token_hex(12))]})
                     result = module.route(req)
                     self.assertEqual(model.invoke.call_args.args[0][-1].content, utterance)
                     self.assertEqual(handler.called, accepted)

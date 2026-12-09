@@ -8,6 +8,7 @@ import logging
 import os
 import re
 import socket
+import sqlite3
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -645,8 +646,8 @@ def web_curtain_score(request, policy, message, text):
         return "本次未取得与现场位置匹配的 DGX 窗帘评分。"
 
 
-def chat_reply(content):
-    return ModelResponse(result=[AIMessage(content=content)])
+def chat_reply(content, *, history_read=False):
+    return ModelResponse(result=[AIMessage(content=content, additional_kwargs={"room_power_event": "read"} if history_read else {})])
 
 
 def move_curtain(request, policy, message, text, position):
@@ -799,6 +800,23 @@ def absolute_binding(policy, snapshot, row):
         return None
     identity = lamp_reference(row, binding, policy)
     return identity, {**binding, "name": name, "power": row["state"]["power"], "online": True}
+
+
+def room_power_turn(request, policy, message, text, history, snapshot, row, result, goal, timings, *, restoring=False):
+    from .lamp_score_receipt import NAMED_LAMP, lamp_context, sign
+
+    bound = absolute_binding(policy, snapshot, row)
+    if not bound or not room_sample_current(snapshot):
+        return chat_reply("未取得目标灯的有效绑定及新鲜读数。", history_read=True)
+    identity, named = bound
+    if named["power"] is goal:
+        return chat_reply("目标灯已处于请求的状态。", history_read=True)
+    advice = {k: result[k] for k in ("mode", "model", "executed", "inference_ms")}
+    advice.update(model_action="turn_on" if goal else "turn_off", lamp_name=named["name"], power_before=named["power"])
+    context = lamp_context(policy["actor"], policy["thread"], message, text, named.get("target_handle"))
+    signed = sign(policy["web_score_key_file"], advice, context, NAMED_LAMP)
+    return request_lamp(request, policy, message, history, text, room_named=named, absolute_goal=goal,
+                        history_binding=identity, restoring=restoring, prepared_score=signed, timings=timings)
 
 
 def lamp_preview_command(policy, row, devices, action, history):
@@ -1051,19 +1069,65 @@ def finish_review(request, policy, message, text, history, saved):
                         restore_reference=plan["restore_ref"])
 
 
+def history_bindings(policy, snapshot):
+    from .room_batch import lamp_reference
+
+    bindings = {}
+    for row in snapshot["devices"]:
+        if row["product_type"] != 3:
+            continue
+        name = row.get("display_name")
+        binding = snapshot.get("lamp_bindings", {}).get(name)
+        if not binding or binding.get("bound") is not True:
+            continue
+        try:
+            identity = lamp_reference(row, binding, policy)
+        except (KeyError, ValueError, OSError):
+            continue
+        if identity in bindings:
+            raise ValueError("Ambiguous lamp binding")
+        bindings[identity] = row["label"]
+    return bindings
+
+
 def route_room(request, policy, text, message, history):
+    from . import lamp_review, room_power_history
+
+    controlled = bool(policy.get("web_score_key_file")) and (
+        policy.get("room_lamp_control") is True or policy.get("room_named_lamp_control") is True)
+    if not controlled:
+        return _route_room(request, policy, text, message, history, False)
+    try:
+        previous = room_power_history.begin(policy, message, text)
+        if previous in ("power", "restored"):
+            return chat_reply("已处理这条员工消息，原操作已有网关确认及读回。")
+        if previous == "read":
+            return chat_reply("这条员工消息已处理，未改变设备。")
+        if previous in ("pending", "boundary") and lamp_review.lookup(policy, message) is None:
+            return chat_reply("这条员工消息已受理，请核对原回执。")
+    except (OSError, ValueError, sqlite3.Error):
+        return chat_reply("无法匹配本次员工消息与现场回执记录。")
+    reply = _route_room(request, policy, text, message, history, True)
+    msg = reply.result[0]
+    extra = dict(msg.additional_kwargs)
+    event = extra.pop("room_power_event", None)
+    msg = msg.model_copy(update={"additional_kwargs": extra})
+    try:
+        room_power_history.finish(policy, message, event)
+    except (OSError, ValueError, sqlite3.Error):
+        msg = msg.model_copy(update={"content": msg.content + "\n本机未能登记本次结果，后续恢复需核对现场回执。"})
+    reply.result[0] = msg
+    return reply
+
+
+def _route_room(request, policy, text, message, history, with_history):
     from . import lamp_review
+    from . import room_power_history
 
     saved = lamp_review.lookup(policy, message)
     if saved is not None:
         return finish_review(request, policy, message, text, history, saved)
     groups_enabled = policy.get("room_batch_control") is True
-    control = policy.get("room_lamp_control") is True and bool(policy.get("web_score_key_file"))
-    if control and text.strip() == DEMO_RESTORE:
-        if not last_restore_ref(history):
-            return chat_reply("当前会话没有可恢复的演示灯开灯回执。")
-        return request_lamp(request, policy, message, history, text)
-
     if not registered_model(request, policy):
         return chat_reply("此会话尚未连接登记的住宅模型。")
     timings = {}
@@ -1071,15 +1135,21 @@ def route_room(request, policy, text, message, history):
     if not isinstance(snapshot, dict):
         return chat_reply(snapshot)
     model_room = {"devices": snapshot["devices"], "observed_at": snapshot["observed_at"]}
-    payload = json.dumps(model_room, ensure_ascii=False)
     try:
+        if with_history:
+            bindings = history_bindings(policy, snapshot)
+            history_ids = dict.fromkeys(m.id for m in history if isinstance(m, HumanMessage) and m.id)
+            events, latest = room_power_history.observed(policy, message, history_ids, bindings)
+            model_room.update(completed_power_changes=[event for _, event in events.values()], latest_change=latest)
+        payload = json.dumps(model_room, ensure_ascii=False)
         room_started = time.perf_counter()
         try:
-            answer = score_advice(request, "residential.room.observation.v3\n" + payload, text)
+            version = "v4" if with_history else "v3"
+            answer = score_advice(request, f"residential.room.observation.{version}\n" + payload, text)
         except BadRequestError as exc:
             # Older registered scorers explicitly reject v3 before any inference.
             detail = exc.body if isinstance(exc.body, dict) else {}
-            if groups_enabled or detail.get("message") != "unsupported residential observation schema":
+            if with_history or groups_enabled or detail.get("message") != "unsupported residential observation schema":
                 raise
             answer = score_advice(request, "residential.room.observation.v2\n" + payload, text)
         timings["room_model"] = round((time.perf_counter() - room_started) * 1000)
@@ -1089,6 +1159,18 @@ def route_room(request, policy, text, message, history):
                 or type(result.get("inference_ms")) is not int or result["inference_ms"] < 0):
             raise ValueError("unmatched room decision")
         target, action = result["target"], result["action"]
+        if with_history and target is None and action in ("question", "clarify", "unavailable"):
+            return chat_reply("没有匹配到现在可以执行的操作。恢复需要一条与设备现状一致的已完成回执。", history_read=True)
+        if with_history and action == "review_restore":
+            current, current_latest = room_power_history.observed(policy, message, history_ids, bindings)
+            entry = events.get(target)
+            row = next((r for r in snapshot["devices"] if r["label"] == target), None)
+            if (entry is None or current.get(target) != entry or current_latest != latest or row is None
+                    or result.get("target_power") is not entry[1]["before"]
+                    or row["state"].get("power") is not entry[1]["after"]):
+                return chat_reply("找不到与这盏灯及当前开关状态一致的已完成操作。", history_read=True)
+            return room_power_turn(request, policy, message, text, history, snapshot, row, result,
+                                   entry[1]["before"], timings, restoring=True)
         if target == "group":
             if not groups_enabled:
                 return chat_reply("住宅模型将本次请求识别为整组操作。当前员工会话未启用批量控制，没有提交设备指令。")
@@ -1124,14 +1206,14 @@ def route_room(request, policy, text, message, history):
                 alias = row.get("display_name", label)
                 names.append(label if alias == label else f"{alias}（{label}）")
             return chat_reply(f"本次查到 {len(rows)} 台已登记设备。\n" + "、".join(names)
-                              + f"。\n网关读取时间 {snapshot['observed_at']}。")
+                              + f"。\n网关读取时间 {snapshot['observed_at']}。", history_read=True)
         special = {"clarify": "请说明想调整的设备或位置。", "future_rule": "这是一条未来规则，创建规则的功能尚未启用。",
                    "unsupported": "此房间尚无对应的已登记设备或能力。"}
         if target in special and action == target:
-            return chat_reply(special[target])
+            return chat_reply(special[target], history_read=True)
         row, = (r for r in snapshot["devices"] if r["label"] == target)
         if action in special:
-            return chat_reply(special[action])
+            return chat_reply(special[action], history_read=True)
         if re.match(r"(?:请)?打开", text.strip()) and re.search(r"色温(?:调|设)", text):
             from .lamp_score_receipt import open_kelvin_command
             compound = open_kelvin_command(text)
@@ -1164,9 +1246,9 @@ def route_room(request, policy, text, message, history):
                     when = datetime.fromisoformat(snapshot["observed_at"]).astimezone(
                         timezone(timedelta(hours=8))
                     ).strftime("%Y-%m-%d %H:%M:%S")
-                    return chat_reply(decision + device_readback([row], query, when))
+                    return chat_reply(decision + device_readback([row], query, when), history_read=True)
                 # Legacy room snapshots omit the indicator. Fetch the same registered device's full reading.
-                return chat_reply(read_status(policy, all_devices=True, query=query))
+                return chat_reply(read_status(policy, all_devices=True, query=query), history_read=True)
             if action == "read_lux":
                 value = values.get("illuminance_lux")
                 value = f"{value} 勒克斯" if type(value) in (int, float) else "未知"
@@ -1174,7 +1256,9 @@ def route_room(request, policy, text, message, history):
                 value = {True: "检测到移动", False: "未检测到移动", None: "未知"}[values.get("motion_detected")]
             else:
                 value = json.dumps(values, ensure_ascii=False)
-            return chat_reply(f"{target} · {value}（网关读取时间 {snapshot['observed_at']}）")
+            return chat_reply(f"{target} · {value}（网关读取时间 {snapshot['observed_at']}）", history_read=True)
+        if with_history and row["product_type"] == 3 and action in ("turn_on", "turn_off") and snapshot.get("absolute_lamp_power") is True:
+            return room_power_turn(request, policy, message, text, history, snapshot, row, result, action == "turn_on", timings)
         demo_open = text.strip() in DEMO_OPEN_REQUESTS and action in ("turn_on", "keep")
         if demo_open:
             if (row["product_type"] != 3 or row.get("demo_lamp") is not True
@@ -1213,9 +1297,9 @@ def route_room(request, policy, text, message, history):
             saved = lamp_review.lookup(policy, message, offer=offer)
             return finish_review(request, policy, message, text, history, saved)
         if action == "keep":
-            return chat_reply(f"住宅模型选择保持{target}的当前状态。")
+            return chat_reply(f"住宅模型选择保持{target}的当前状态。", history_read=True)
         description = names[action]
-    except (APIError, OSError, KeyError, TypeError, ValueError):
+    except (APIError, OSError, KeyError, TypeError, ValueError, sqlite3.Error):
         return chat_reply("未取得与本次整房间读数匹配的模型回执。")
 
     if demo_open:
@@ -1361,16 +1445,19 @@ def route(request):
 
 def request_lamp(request, policy, message, history, text, *, recheck_open=False, room_named=None,
                  restore_reference=None, room_power=None, employee_text=None, prepared_score=None, after_submit=None,
-                 timings=None, absolute_off=False):
+                 timings=None, absolute_off=False, absolute_goal=None, history_binding=None, restoring=False):
     lamp_started = time.perf_counter()
     timings = {} if timings is None else timings
     named = None
     named_goal = None
     if absolute_off:
+        absolute_goal = False
+    absolute = type(absolute_goal) is bool
+    if absolute:
         if (not isinstance(room_named, dict) or room_named.get("bound") is not True or
                 type(room_named.get("power")) is not bool or not policy.get("web_score_key_file")):
             return chat_reply("未核实本条关灯请求的目标和现场状态。")
-        named, name, named_goal = room_named, room_named["name"], False
+        named, name, named_goal = room_named, room_named["name"], absolute_goal
     elif not isinstance(text, str) or (text.strip() not in DEMO_OPEN_REQUESTS and text.strip() != DEMO_RESTORE):
         from .lamp_score_receipt import named_command
         command = named_command(text)
@@ -1391,7 +1478,7 @@ def request_lamp(request, policy, message, history, text, *, recheck_open=False,
         "message": message,
         "text": text.strip(),
     }
-    if absolute_off:
+    if absolute:
         body["text"] = text if employee_text is None else employee_text
     elif body["text"] == "恢复办公室演示灯" or named_goal is False:
         ref = restore_reference
@@ -1408,7 +1495,7 @@ def request_lamp(request, policy, message, history, text, *, recheck_open=False,
     metadata = {}
     path = "/lamp-turn"
     model_summary = ""
-    if policy.get("web_score_key_file") and (absolute_off or body["text"] != "恢复办公室演示灯"):
+    if policy.get("web_score_key_file") and (absolute or body["text"] != "恢复办公室演示灯"):
         advice = prepared_score
         if advice is None or room_named is None:
             advice = web_lamp_score(request, policy, message, body["text"], named=named, room_power=room_power,
@@ -1424,13 +1511,15 @@ def request_lamp(request, policy, message, history, text, *, recheck_open=False,
                 return chat_reply("下一盏灯的评分与本次成员或读数不符，未发送设备指令。")
         if not isinstance(advice, dict):
             return ModelResponse(result=[AIMessage(content=advice)])
-        if absolute_off and advice.get("model_action") != ("turn_off" if named["power"] else "keep"):
-            return chat_reply("本次模型评分与关闭目标灯不一致，未发令。")
+        if absolute:
+            expected = "keep" if named["power"] is absolute_goal else ("turn_on" if absolute_goal else "turn_off")
+            if advice.get("model_action") != expected:
+                return chat_reply("本次模型评分与目标开关状态不一致，未发令。")
         if recheck_open and (advice["power_before"] is not False or advice["model_action"] != "turn_on"):
             return chat_reply("复读目标灯后，当前状态或模型建议不再符合本次开灯条件。")
         body["advice"] = advice
         path = "/named-lamp-turn" if named is not None else "/scored-lamp-turn"
-        if absolute_off:
+        if absolute:
             path = "/absolute-lamp-turn"
         before = "开" if advice["power_before"] else "关"
         model_summary = f"本次网关读数为{before}。DGX 动作 {advice['model_action']}，推理 {advice['inference_ms']} 毫秒。"
@@ -1439,7 +1528,7 @@ def request_lamp(request, policy, message, history, text, *, recheck_open=False,
                 body["target_handle"] = named["target_handle"]
             if named["bound"] is not True:
                 return ModelResponse(result=[AIMessage(content=f"{name} · " + model_summary + "现场单灯执行器未绑定这盏灯，未发令。")])
-            if not absolute_off and named_goal is False and named["power"] and not body.get("restore_for"):
+            if not absolute and named_goal is False and named["power"] and not body.get("restore_for"):
                 return ModelResponse(result=[AIMessage(content=f"{name} · " + model_summary + "当前授权只允许恢复本会话此前打开的灯，未找到对应的开灯回执。")])
     reply = "已尝试提交指令，执行结果待核对。请先查看现场账本，再决定是否重试。"
     try:
@@ -1491,16 +1580,19 @@ def request_lamp(request, policy, message, history, text, *, recheck_open=False,
                 "restore_unmatched": "此次恢复未匹配当前开灯记录，请核对现场账本",
             }
             status = receipt["status"]
-            if absolute_off:
-                if (receipt.get("environment") not in ("fixture","office") or receipt.get("requested_power") is not False
+            if absolute:
+                if (receipt.get("environment") not in ("fixture","office") or receipt.get("requested_power") is not absolute_goal
                         or receipt.get("model_action") != advice["model_action"]):
                     raise ValueError("Mismatched absolute off receipt")
                 if status == "power_observed" and (
-                    receipt.get("power_after") is False and receipt.get("gateway_ack") is True and receipt.get("executed") is True
+                    receipt.get("power_after") is absolute_goal and receipt.get("gateway_ack") is True and receipt.get("executed") is True
                 ):
-                    summary[status] = "网关确认关灯，已读回关闭"
-                elif status == "already_at_state" and receipt.get("power_after") is False and receipt.get("executed") is False:
-                    pass
+                    summary[status] = "网关确认开灯，已读回开启" if absolute_goal else "网关确认关灯，已读回关闭"
+                    if history_binding:
+                        metadata["room_power_event"] = ("restored" if restoring else "power", history_binding,
+                                                        advice["power_before"], absolute_goal)
+                elif status == "already_at_state" and receipt.get("power_after") is absolute_goal and receipt.get("executed") is False:
+                    metadata["room_power_event"] = "read"
                 elif status != "pending_reconciliation" or receipt.get("executed") is not None:
                     raise ValueError("Unconfirmed absolute power receipt")
             if status in {"applied", "restored"}:
