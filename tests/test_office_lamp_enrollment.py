@@ -351,7 +351,8 @@ def test_installer_registers_only_the_targets_accepted_by_the_field_cli(field, t
     with pytest.raises(ValueError, match="field module"):
         office_site.validated_configs(profile)
 
-def test_activates_signed_subset_from_current_window_and_preserves_old_room_on_failure(field, tmp_path, monkeypatch):
+@pytest.mark.parametrize("durable", [False, True])
+def test_activates_commissioned_lamps_and_preserves_old_room_on_failure(field, tmp_path, monkeypatch, durable):
     import subprocess
 
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "packaging/office-windows"))
@@ -404,6 +405,11 @@ def test_activates_signed_subset_from_current_window_and_preserves_old_room_on_f
     monkeypatch.setattr(site, "stop", lambda kinds: stops.append(tuple(kinds)))
     start(current)
     binding = tmp_path / "employee.json"
+    if durable:
+        site.manage_lamp_approval("authorize-lamp-until-revoked")
+        current = Path(json.loads((data / "enrolled.json").read_bytes())["profile"])
+        document = json.loads(current.read_bytes())
+        stops.clear()
     original = dict(actor="operator", thread="demo", room_advice=True, room_lamp_control=True,
                     host="127.0.0.1", port=18770, service_key="w"*40, web_score_key_file=str(score))
     binding.write_text(json.dumps(dict(original, thread="different")))
@@ -422,6 +428,9 @@ def test_activates_signed_subset_from_current_window_and_preserves_old_room_on_f
     assert activation.activate(binding) == {"active_named_lamps": 2, "pending": 1, "device_commands_sent": 0}
     installed = Path(json.loads((data / "enrolled.json").read_bytes())["profile"])
     expected = {**document, "control": {**document["control"], "additional_lamps": ["灯102", "灯104"]}}
+    if durable:
+        expected["control"]["approval_parent_sha256"] = hashlib.sha256(current.read_bytes()).hexdigest()
+        assert site.validated_configs(installed)["turn"]["approval_digest"] == expected["control"]["approval_parent_sha256"]
     assert json.loads(installed.read_bytes()) == expected
     assert json.loads(binding.read_bytes()) == dict(original, room_named_lamp_control=True)
     before = len(stops)

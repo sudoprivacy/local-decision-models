@@ -37,8 +37,6 @@ def prepare(binding, score_file=None):
             or previous.get("manual_control") not in ("app", "wall", "motor")):
         raise ValueError("The commissioned curtain differs from the live room")
     parent = turn["approval_digest"]
-    if hashlib.sha256(current.read_bytes()).hexdigest() != parent:
-        raise ValueError("The current room differs from its approved profile")
     section = {k: room["control"][k] for k in ("owner_token_file", "web_key_file", "model_key_file")}
     config = {**turn, "curtain_registration": parent}
     if "web_score_key_sha256" in previous or score_file:

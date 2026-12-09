@@ -404,22 +404,31 @@ def start_discovery():
 def durable_binding(profile, doc):
     from provision_office_lamp_credentials import require_private_paths
 
-    if "curtain_control" in doc:
-        section = doc["curtain_control"]
-        parent_digest = section.get("approval_parent_sha256") if isinstance(section, dict) else None
-        if not isinstance(parent_digest, str) or not re.fullmatch("[0-9a-f]{64}", parent_digest):
-            raise ValueError("A durable curtain requires the original approved room")
+    control = doc.get("control") or {}
+    extra = "additional_lamps" in control
+    if "curtain_control" in doc or extra:
+        room = dict(doc)
+        references = []
+        if "curtain_control" in room:
+            curtain = room.pop("curtain_control")
+            references.append(curtain.get("approval_parent_sha256") if isinstance(curtain, dict) else None)
+        if extra:
+            # lamp_configs independently validates each selected lamp's site-issued policy.
+            references.append(control.get("approval_parent_sha256"))
+            room["control"] = {k: v for k, v in control.items() if k not in ("additional_lamps", "approval_parent_sha256")}
+        parent_digest = references[0]
+        if (not isinstance(parent_digest, str) or not re.fullmatch("[0-9a-f]{64}", parent_digest)
+                or any(ref != parent_digest for ref in references)):
+            raise ValueError("Commissioned devices must share the original approved room")
         parent = DATA / "read-profile" / f"single-lamp-{parent_digest}.json"
         if profile.parent != parent.parent:
             raise ValueError("Use the original private room profile directory")
         require_private_paths([DATA, parent.parent, parent, profile])
         raw = parent.read_bytes()
         original = json.loads(raw)
-        if ("curtain_control" in original or hashlib.sha256(raw).hexdigest() != parent_digest
-                or original != {key: value for key, value in doc.items() if key != "curtain_control"}):
-            raise ValueError("The curtain profile must preserve the original employee room")
+        if (hashlib.sha256(raw).hexdigest() != parent_digest or original != room):
+            raise ValueError("The device configuration must preserve the original employee room")
         return durable_binding(parent, original)
-    control = doc.get("control") or {}
     if (doc.get("grant_lifetime") != "until_revoked" or doc.get("expires_at") is not None
             or profile.parent != DATA / "read-profile" or control.get("grant_mode") != "repeatable"
             or not control.get("web_score_key_file") or "additional_lamps" in control

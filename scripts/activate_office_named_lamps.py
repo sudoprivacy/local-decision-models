@@ -70,7 +70,10 @@ def activate(binding_path, *, batch_control=False):
 
     candidate = current
     if set(control.get("additional_lamps", [])) != set(approved):
-        raw = json.dumps({**profile, "control": {**control, "additional_lamps": approved}}, sort_keys=True).encode()
+        updated_control = {**control, "additional_lamps": approved}
+        if profile.get("grant_lifetime") == "until_revoked":
+            updated_control["approval_parent_sha256"] = configs["turn"]["approval_digest"]
+        raw = json.dumps({**profile, "control": updated_control}, sort_keys=True).encode()
         candidate = folder / ("room-lamps-" + hashlib.sha256(raw).hexdigest() + ".json")
         site.write_immutable(candidate, raw)
         require_private_paths([candidate])
