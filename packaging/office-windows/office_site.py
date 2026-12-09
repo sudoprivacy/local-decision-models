@@ -287,7 +287,7 @@ def add_channel_config(configs, doc, profile, *, family="channel"):
     from provision_office_lamp_credentials import require_private_paths
     from site_channel_turn import channel_policy, channel_policy_path
 
-    from site_property_turn import property_policy, revision_path
+    from site_property_turn import property_policy, property_policy_path, revision_path
 
     control = doc[family + "_control"]
     folder = "properties" if family == "property" else "channels"
@@ -305,6 +305,11 @@ def add_channel_config(configs, doc, profile, *, family="channel"):
     if family == "channel" and "approval_parent_sha256" in control:
         turn["channel_registration"] = control["approval_parent_sha256"]
         path = channel_policy_path(turn)
+    if family == "property" and "approval_parent_sha256" in control:
+        if "amendment_sha256" in control:
+            raise ValueError("A durable room uses its own property grant")
+        turn["property_registration"] = control["approval_parent_sha256"]
+        path = property_policy_path(turn)
     require_private_paths([path.parent, path, profile.parent, profile])
     for option, key in (
         ("web_key_file", "web_key_file"),
@@ -421,10 +426,10 @@ def durable_binding(profile, doc):
 
     control = doc.get("control") or {}
     extra = "additional_lamps" in control
-    if "curtain_control" in doc or "channel_control" in doc or extra:
+    if "curtain_control" in doc or "channel_control" in doc or "property_control" in doc or extra:
         room = dict(doc)
         references = []
-        for family in ("curtain_control", "channel_control"):
+        for family in ("curtain_control", "channel_control", "property_control"):
             if family in room:
                 section = room.pop(family)
                 references.append(section.get("approval_parent_sha256") if isinstance(section, dict) else None)

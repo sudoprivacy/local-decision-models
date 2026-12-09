@@ -63,8 +63,8 @@ def prepare(binding, score_file):
     return candidate
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def enrollment_cli(prepare_family, description):
+    parser = argparse.ArgumentParser(description=description)
     parser.add_argument("--binding", type=Path, required=True)
     phases = parser.add_subparsers(dest="action", required=True)
     phases.add_parser("prepare").add_argument("--score-file", required=True)
@@ -74,9 +74,9 @@ def main():
         raise PermissionError("Prepare as the site administrator and activate as the employee service user")
     with site.installation_lock():
         if args.action == "prepare":
-            return {"profile": str(prepare(args.binding.absolute(), args.score_file)), "device_commands_sent": 0}
+            return {"profile": str(prepare_family(args.binding.absolute(), args.score_file)), "device_commands_sent": 0}
         return activate(args.binding.absolute(), args.profile.absolute())
 
 
 if __name__ == "__main__":
-    print(json.dumps(main()))
+    print(json.dumps(enrollment_cli(prepare, __doc__)))

@@ -24,8 +24,26 @@ def revision_path(base, revision):
     return base.with_name(f"revision-{revision}.private.json")
 
 
+def property_policy_path(config):
+    folder = Path(os.environ["PROGRAMDATA"]) / "LocalDecisionModels/properties"
+    if "property_registration" not in config:
+        return folder / "policy.private.json"
+    parent = config["property_registration"]
+    if not isinstance(parent, str) or not re.fullmatch("[0-9a-f]{64}", parent) or parent != config.get("approval_digest"):
+        raise ValueError("Property registration must identify the original employee room")
+    return folder / f"room-{parent}.private.json"
+
+
+def permitted_value(row, value):
+    if not valid_property_value(row["property"], value):
+        return False
+    if row.get("use_device_range") is True:
+        return True
+    return value in row["values"]
+
+
 def property_policy(config):
-    base = Path(os.environ["PROGRAMDATA"]) / "LocalDecisionModels/properties/policy.private.json"
+    base = property_policy_path(config)
     raw = base.read_bytes()
     base_sha = hashlib.sha256(raw).hexdigest()
     expected = config["property_policy_sha256"]
@@ -45,9 +63,18 @@ def property_policy(config):
 
 
 def validate_property_policy(config, policy):
-    if (any(policy[k] != config[k] for k in ("actor", "thread"))
-            or type(policy["expires_at"]) not in (float, int) or not math.isfinite(policy["expires_at"])
-            or not time.time() < min(policy["expires_at"], config["expires_at"])
+    from ldm.site_approval import approval_active
+
+    durable = "property_registration" in config
+    if durable:
+        active = (approval_active(config) and config.get("grant_lifetime") == "until_revoked"
+                  and config["property_registration"] == config.get("approval_digest") == policy.get("parent_approval_sha256")
+                  and "expires_at" in policy and policy["expires_at"] is None)
+    else:
+        expiry = policy.get("expires_at")
+        active = (type(expiry) in (float, int) and math.isfinite(expiry)
+                  and type(config.get("expires_at")) in (float, int) and time.time() < min(expiry, config["expires_at"]))
+    if (any(policy[k] != config[k] for k in ("actor", "thread")) or not active
             or not isinstance(policy["gateway_identity"], str) or not policy["gateway_identity"]
             or not isinstance(policy["properties"], list) or not 1 <= len(policy["properties"]) <= 64):
         raise PermissionError("Invalid employee property enrollment")
@@ -58,16 +85,20 @@ def validate_property_policy(config, policy):
     identities, aliases = set(), set()
     for row in policy["properties"]:
         prop, pt = row["property"], row["product_type"]
+        values = row.get("values")
+        if row.get("use_device_range") is True:
+            valid_values = durable and "values" not in row
+        else:
+            valid_values = (isinstance(values, list) and 2 <= len(values) <= 101
+                            and all(valid_property_value(prop, v) for v in values) and len(set(values)) == len(values))
         if (type(pt) is not int or not (prop == "backlight_on" and pt in TYPES
                                        or prop in ("brightness_percent", "color_temperature_kelvin") and pt == 3)
                 or type(row["node_id"]) is not int or not 0 < row["node_id"] < 2**64
                 or type(row["room_id"]) is not int or row["room_id"] < 0
                 or any(not isinstance(row[k], str) or not 1 <= len(row[k]) <= 50
                        or row[k].strip() != row[k] or not row[k].isprintable() for k in ("label", "name"))
-                or row["physical_target_confirmed"] is not True or row["manual_control"] not in ("app", "wall")
-                or not isinstance(row["values"], list) or not 2 <= len(row["values"]) <= 101
-                or not all(valid_property_value(prop, v) for v in row["values"])
-                or len(set(row["values"])) != len(row["values"])):
+                or row["physical_target_confirmed"] is not True or row["manual_control"] not in (("app", "wall", "commissioned_device") if durable else ("app", "wall"))
+                or not valid_values):
             raise PermissionError("Invalid property target or allowed values")
         if pt in TYPES:
             channels = row.get("node_channels")
@@ -143,7 +174,7 @@ def property_turn(config, request, still_enrolled, *, connect=registered_reader,
     prop, goal = advice["property"], advice["goal"]
     row = next((r for r in policy["properties"] if (r["label"], r["name"], r["property"]) ==
                 (advice["target"], advice["name"], prop)), None)
-    if row is None or goal not in row["values"] or advice["before"] not in row["values"]:
+    if row is None or not permitted_value(row, goal) or not permitted_value(row, advice["before"]):
         raise PermissionError("Target or restoration value is outside device property enrollment")
     binding = {**row, "gateway_identity": policy["gateway_identity"], "interface": config.get("interface")}
     result = dict(environment=config["environment"], message=request["message"], label=row["label"],
