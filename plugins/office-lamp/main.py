@@ -1210,8 +1210,10 @@ def route(request):
         return None
     policy = json.loads(policy_path.read_bytes())
     cfg = runtime_config(request).get("configurable") or {}
-    if str(cfg.get("thread_id")) != policy["thread"] or str(cfg.get("user")) != policy["actor"]:
+    if str(cfg.get("thread_id")) != policy["thread"]:
         return None
+    if cfg.get("user") is None or str(cfg["user"]) != policy["actor"]:
+        return chat_reply("无法核实此对话的员工身份，本次未操作设备。请用登记的员工账号重新打开对话。")
     # Other middleware can add workspace context to the model-facing copy.
     # Use the latest original graph turn for the bound authenticated thread.
     messages = request.state.get("messages", [])

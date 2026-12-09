@@ -47,6 +47,36 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
         )
         return self.route(request).result[0].content
 
+    def test_registered_thread_without_its_employee_cannot_fall_through_to_mock_preview(self):
+        import asyncio
+        from unittest.mock import AsyncMock, Mock
+
+        self.binding.write_text(json.dumps({"actor": "employee", "thread": "registered"}))
+        plugin = self.route.__globals__
+        middleware = plugin["LampTurn"]()
+        for actor in (None, "someone-else"):
+            cfg = {"thread_id": "registered"}
+            if actor is not None:
+                cfg["user"] = actor
+            fallback = Mock(return_value="mock-preview")
+            async_fallback = AsyncMock(return_value="mock-preview")
+            read = Mock(side_effect=AssertionError("unexpected gateway read"))
+            with self.subTest(actor=actor), patch.dict(plugin, {
+                "runtime_config": lambda _: {"configurable": cfg}, "read_status": read,
+            }):
+                sync = middleware.wrap_model_call(object(), fallback)
+                async_result = asyncio.run(middleware.awrap_model_call(object(), async_fallback))
+                for reply in (sync, async_result):
+                    self.assertIn("无法核实此对话的员工身份", reply.result[0].content)
+                fallback.assert_not_called()
+                async_fallback.assert_not_awaited()
+                read.assert_not_called()
+
+        with patch.dict(plugin, {"runtime_config": lambda _: {
+            "configurable": {"thread_id": "another-thread", "user": "employee"}
+        }}):
+            self.assertEqual(middleware.wrap_model_call(object(), lambda _: "other-agent"), "other-agent")
+
     def test_stream_emits_only_the_field_receipt_after_two_model_decisions(self):
         from langchain_core.language_models.fake_chat_models import FakeListChatModel
         from langchain_core.messages import HumanMessage
