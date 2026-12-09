@@ -4,7 +4,9 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from home_curtain_position_review import choose_curtain_position, review_curtain_request
+from home_curtain_position_review import (
+    choose_curtain_position, position_label, review_curtain_alternatives, review_curtain_request,
+)
 from home_curtain_training_rows import training_rows
 
 
@@ -30,9 +32,35 @@ class CurtainPositionReviewTests(unittest.TestCase):
 
     def test_invalid_registration_never_reaches_the_model(self):
         for positions in ([], [True], [1.5], [-1], [101], [0, 5, 0]):
-            for score in (choose_curtain_position, review_curtain_request):
+            for score in (choose_curtain_position, review_curtain_request, review_curtain_alternatives):
                 with self.subTest(score=score.__name__, positions=positions), self.assertRaises(ValueError):
                     score(self.fail, "窗帘调到5%", {}, positions)
+
+    def test_position_descriptions_are_exact_and_direction_independent(self):
+        for percent, fraction in [(5, "二十分之一"), (25, "四分之一"), (50, "一半"), (75, "四分之三")]:
+            self.assertIn(fraction, position_label(percent))
+        for percent, units in [(5, "半成"), (50, "五成"), (75, "七成半"), (100, "十成")]:
+            self.assertIn(units, position_label(percent).split("、"))
+        self.assertEqual(position_label(37), "37%、百分之三十七")
+        self.assertNotIn("全开", position_label(100))
+        self.assertNotIn("关闭", position_label(0))
+
+    def test_joint_choice_receives_raw_text_and_only_proposes_a_registered_position(self):
+        obs = {"online": True, "calibrated": True, "position": 25, "target": 25}
+        raw = "  请简要说明四分之三是什么意思。 "
+        for chosen, expected in [(75, 75), (25, None), (60, None), (True, None), ("explain", None)]:
+            with self.subTest(chosen=chosen):
+                def choose(state, prompt, keys, *, require_full_input):
+                    self.assertEqual(state["user_request"], raw)
+                    self.assertTrue(require_full_input)
+                    self.assertEqual(keys, ["unspecified", "defer", "explain", 75, 25])
+                    self.assertIn("四分之三", prompt["options"][3])
+                    return chosen, 40
+                self.assertEqual(review_curtain_alternatives(choose, raw, obs, [25, 75], reverse=True),
+                                 (expected, 40))
+        for change in ({"calibrated": False}, {"online": False}, {"target": 75}):
+            self.assertEqual(review_curtain_alternatives(lambda *a, **k: (75, 40), raw, {**obs, **change},
+                                                         [25, 75]), (None, 40))
 
 
 

@@ -1,5 +1,7 @@
 """Read-only comparison of explicit curtain positions using the residential scorer."""
 
+from fractions import Fraction
+
 
 def _positions(values):
     positions = tuple(values)
@@ -66,3 +68,52 @@ def review_curtain_request(choose, text, observation, positions, *, reverse=Fals
             or observation["position"] != observation["target"] or value == observation["position"]):
         value = None
     return value, elapsed + value_ms
+
+
+def _chinese_number(value):
+    digits = "零一二三四五六七八九"
+    if value < 10:
+        return digits[value]
+    if value == 100:
+        return "一百"
+    tens, units = divmod(value, 10)
+    return (digits[tens] if tens > 1 else "") + "十" + (digits[units] if units else "")
+
+
+def position_label(percent):
+    """Describe a registered absolute opening without assuming the motor direction."""
+    labels = [f"{percent}%", "百分之" + _chinese_number(percent)]
+    tens, units = divmod(percent, 10)
+    if units == 0:
+        labels.append(_chinese_number(tens) + "成")
+    elif units == 5:
+        labels.append(_chinese_number(tens) + "成半" if tens else "半成")
+    fraction = Fraction(percent, 100)
+    if 1 < fraction.denominator <= 20:
+        labels.append(_chinese_number(fraction.denominator) + "分之" + _chinese_number(fraction.numerator))
+    if percent == 50:
+        labels.append("一半")
+    return "、".join(labels)
+
+
+def review_curtain_alternatives(choose, text, observation, positions, *, reverse=False):
+    """Compare movement with speech-only and deferred requests in one scoring call."""
+    positions = _positions(positions)
+    state = {"user_request": text, "device": {"kind": "窗帘", **observation},
+             "allowed_positions": list(positions)}
+    options = [(value, f"现在让窗帘实际停在这个绝对开度：{position_label(value)}") for value in positions]
+    options.extend([
+        ("explain", "只用语言回答：查读数、说明方法、复述、翻译或演示如何表达。"),
+        ("defer", "此时保持：用户否定、取消、在作假设或约定将来的动作。"),
+        ("unspecified", "没有可执行的绝对终点：相对位移、未登记的值、别的设备或请求不明。"),
+    ])
+    if reverse:
+        options.reverse()
+    prompt = {"question": "屋主这整句话希望系统现在做什么？区分被提到的动作和实际交办的动作。",
+              "options": [label for _, label in options]}
+    value, elapsed = choose(state, prompt, [key for key, _ in options], require_full_input=True)
+    if (type(value) is not int or value not in positions or not observation["online"]
+            or not observation["calibrated"] or observation["position"] != observation["target"]
+            or value == observation["position"]):
+        return None, elapsed
+    return value, elapsed
