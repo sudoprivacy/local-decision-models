@@ -223,6 +223,12 @@
     <div class="metrics" aria-label="第 27 轮模型诊断与办公室单灯试验"><div class="metric"><strong>496<span>/ 528</span></strong><b>重复旧样本组</b><small>新合成状态 · 四种顺序全对</small></div><div class="metric"><strong>528<span>/ 528</span></strong><b>新增覆盖组</b><small>相同标签数量、采样与训练预算</small></div><div class="metric"><strong>1</strong><b>相对第 21 轮历史退步</b><small>逐个状态检查全部已提供顺序</small></div><div class="metric"><strong>2</strong><b>办公室单灯试验</b><small>人工指定，开灯与恢复各 1 条命令</small></div></div>
 
     <section id="overview" aria-labelledby="overview-title">
+      <div class="update-note" id="office-curtain-lora-1209">
+        <strong>12 月 9 日 · 窗帘自然语言训练对照完成，办公室继续使用原权重</strong>
+        <p>在 DGX 从在役适配器继续训练一个独立候选。首次预检发现推理包与训练包处理已序列化状态的方式不同。复用原 MS-SWIFT 训练预处理器后，176 个决策题与推理输入、标签全部对齐。128 个合成情境，176 步，rank 8，学习率 0.00002，耗时 216 秒。80 个适配器张量和决策头均更新。</p>
+        <p>29 条独立留出原话中，8 条需要移动、21 条须保持。新旧权重用完全相同的整房间选择和两阶段窗帘评分。候选在两种选项顺序中均做对 4/8 条移动，误建议分别为 0/21 和 1/21。在役为 4/8、5/8，误建议各 1/21。两者 11 项合成原能力回归均通过。明确命令的召回没有改善，要求复述的句子仍可能被当成执行。候选保留在隔离环境，下一步验证口语参数和员工确认。</p>
+        <p>真实员工网页另做两次只读或预览验证。查询和教程提问分别经 28.04 和 8.82 秒显示结果，其中约 25.44 和 7.00 秒发生在请求进入 DGX 之前。本轮未新增实物移动验收。<a href="https://github.com/sudoprivacy/local-decision-models/commit/66e7e2aed2c27449d815708d3dee130663880557">评分与训练转换源码</a></p>
+      </div>
       <div class="update-note" id="office-batch-words-1209">
         <strong>12 月 9 日 · 旧批量确认口令已从员工文字执行入口移除</strong>
         <p>办公室已上线员工插件 0.8.26。两种旧文字即使对应一份仍有效的旧提案，也会按原话送住宅模型，只有员工在原生卡片上确认后才能启动批量写入。旧操作的逐灯恢复引用仍可读取。原生运行时 33 项测试通过，部署后的五个文件均与发布包一致。</p>
