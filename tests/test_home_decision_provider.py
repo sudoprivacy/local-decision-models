@@ -149,6 +149,32 @@ def test_curtain_suggestion_uses_current_observation_and_valid_absolute_request(
     assert result["proposed_position"] == suggested and result["executed"] is False
 
 
+def test_curtain_v2_previews_actual_words_separately_from_grant(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    scorer = object.__new__(preview.Scorer)
+    text = "现在请开到七成。"
+    calls = []
+    def choose(state, prompt, keys, *, require_full_input):
+        assert require_full_input
+        calls.append((state, prompt, keys))
+        return 0, 17
+    scorer.choose = choose
+    def request(positions):
+        state = dict(position=40, target=40, online=True, calibrated=True, allowed_positions=positions)
+        frames = [{"role": "system", "content": preview.CURTAIN_TARGET_PREFIX + json.dumps(state)},
+                  {"role": "user", "content": text}]
+        return scorer.observed_curtain(preview.last_user_text(frames), preview.read_observation(frames))
+    for allowed, expected in [([], None), ([60, 80], None), ([60, 70, 80], 70)]:
+        result = request(allowed)
+        assert result["requested_percent_exact"] == "70" and result["proposed_position"] == expected
+        assert result["model_action"] == ("review_position" if expected else "no_proposal")
+        assert result["executed"] is False
+    assert calls[0] == calls[1] == calls[2] and calls[0][0]["user_request"] == text
+    for options in ([True], [70, 70], [101], [[70]], None):
+        with pytest.raises(ValueError, match="preview positions"):
+            request(options)
+
+
 @pytest.mark.parametrize(
     "messages",
     [

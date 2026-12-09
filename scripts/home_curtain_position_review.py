@@ -1,6 +1,7 @@
 """Read-only comparison of explicit curtain positions using the residential scorer."""
 
 from fractions import Fraction
+import re
 
 
 def _positions(values):
@@ -127,3 +128,100 @@ def review_curtain_consensus(choose, text, observation, positions):
         return None, elapsed
     second, repeated_ms = review_curtain_alternatives(choose, text, observation, positions, reverse=True)
     return (first if first == second else None), elapsed + repeated_ms
+
+
+# These tokens identify quantities, including ones outside a site's grant. They
+# do not decide whether the speaker asked for an action.
+_CN = "零〇一二两三四五六七八九十百千万点"
+_DECIMAL = r"[+-]?(?:[0-9]+(?:,[0-9]{3})*(?:\.[0-9]+)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?"
+_NUMBER = rf"(?:{_DECIMAL}|负?[{_CN}]+)"
+_QUANTITY = re.compile(
+    rf"(?<![0-9.＋+\-负{_CN}])(?<![0-9],)(?:"
+    rf"(?P<den>{_NUMBER})\s*分之\s*(?P<num>{_NUMBER})"
+    rf"|(?P<top>{_NUMBER})\s*/\s*(?P<bottom>{_NUMBER})"
+    rf"|(?P<tenths>{_NUMBER})成(?P<rest>半|[0-9零一二三四五六七八九]+)?"
+    rf"|(?P<pct>{_NUMBER})\s*(?:%|个百分点)"
+    rf"|(?P<half>一半|半成))"
+)
+_NUMERALS = {_chinese_number(n): n for n in range(101)}
+_NUMERALS.update({"〇": 0, "两": 2, "百": 100})
+_FULLWIDTH = str.maketrans("０１２３４５６７８９％．／＋－−，", "0123456789%./+--,")
+
+
+def _quantity_number(token):
+    if token.startswith("负"):
+        return -_quantity_number(token[1:])
+    if token in _NUMERALS:
+        return Fraction(_NUMERALS[token])
+    if "点" in token:
+        whole, tail = token.split("点", 1)
+        if not tail or any(d not in "零〇一二三四五六七八九" for d in tail):
+            raise ValueError("invalid fractional digits")
+        digits = "".join(str(_NUMERALS[d]) for d in tail)
+        return _quantity_number(whole) + Fraction(int(digits), 10**len(digits))
+    token = token.replace(",", "")
+    if "e" in token.lower() and abs(int(token.lower().split("e")[1])) > 9:
+        raise ValueError("exponent outside supported percentage notation")
+    return Fraction(token)
+
+
+def curtain_quantities(text):
+    """Return exact amounts with their original phrases, including fractional percentages."""
+    folded = text.translate(_FULLWIDTH)  # One code point per original character.
+    amounts = []
+    for match in _QUANTITY.finditer(folded):
+        try:
+            if match["den"] is not None:
+                amount = 100 * _quantity_number(match["num"]) / _quantity_number(match["den"])
+            elif match["top"] is not None:
+                amount = 100 * _quantity_number(match["top"]) / _quantity_number(match["bottom"])
+            elif match["tenths"] is not None:
+                amount = 10 * _quantity_number(match["tenths"])
+                rest = match["rest"]
+                if rest:
+                    if len(rest) != 1:
+                        continue
+                    suffix = 5 if rest == "半" else _quantity_number(rest)
+                    amount += -suffix if match["tenths"].startswith(("-", "负")) else suffix
+            elif match["pct"] is not None:
+                amount = _quantity_number(match["pct"])
+            else:
+                amount = Fraction(50 if match["half"] == "一半" else 5)
+        except (ValueError, ZeroDivisionError):
+            continue
+        amounts.append((text[match.start():match.end()], amount))
+    return amounts
+
+
+def extract_curtain_request(choose, text, *, reverse=False):
+    """Ask the model which cited quantity, if any, is an immediate absolute target."""
+    mentions = curtain_quantities(text)
+    state = {"user_request": text, "device_kind": "窗帘"}
+    options = [(i, f"立即把窗帘移到原话「{span}」所指的绝对终点（{value}%）。")
+               for i, (span, value) in enumerate(mentions)]
+    options.extend([
+        ("speech", "回答或处理文字：查询、说明方法、复述、翻译或讨论，窗帘保持不动。"),
+        ("defer", "否定、取消、假设或约定未来，当前不动窗帘。"),
+        ("other", "只有相对位移或未指定唯一终点，或所指的是其他设备。"),
+    ])
+    if reverse:
+        options.reverse()
+    prompt = {"question": "根据整句话，屋主现在实际交办了哪一项？",
+              "options": [description for _, description in options]}
+    selected, elapsed = choose(state, prompt, [key for key, _ in options], require_full_input=True)
+    if type(selected) is int and 0 <= selected < len(mentions):
+        return mentions[selected][1], elapsed
+    return None, elapsed
+
+
+def curtain_position_in_scope(requested, observation, positions):
+    """Apply the exact grant to the extracted value, without rounding or substituting."""
+    positions = _positions(positions)
+    if (not isinstance(requested, Fraction) or requested.denominator != 1
+            or requested.numerator not in positions
+            or observation.get("online") is not True or observation.get("calibrated") is not True):
+        return None
+    current, target = observation.get("position"), observation.get("target")
+    if type(current) is not int or type(target) is not int or not 0 <= current == target <= 100:
+        return None
+    return requested.numerator if current != requested else None

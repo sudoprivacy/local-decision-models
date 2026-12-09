@@ -19,6 +19,7 @@ MODEL = "home-decision-9b"
 MAX_ENVELOPE = 2 * 1024 * 1024
 OBSERVATION_PREFIX = "residential.lamp.observation.v1\n"
 CURTAIN_OBSERVATION_PREFIX = "residential.curtain.observation.v1\n"
+CURTAIN_TARGET_PREFIX = "residential.curtain.observation.v2\n"
 DEVICE_QUERY_PREFIX = "residential.device.query.v1\n"
 ROOM_OBSERVATION_PREFIX = "residential.room.observation.v1\n"
 ROOM_INVENTORY_PREFIX = "residential.room.observation.v2\n"
@@ -40,7 +41,7 @@ def read_observation(messages):
     if len(messages) != 2 or len(frames) != 1:
         raise ValueError("one observation and one user turn required")
     if not frames[0].startswith((
-        OBSERVATION_PREFIX, CURTAIN_OBSERVATION_PREFIX, DEVICE_QUERY_PREFIX,
+        OBSERVATION_PREFIX, CURTAIN_OBSERVATION_PREFIX, CURTAIN_TARGET_PREFIX, DEVICE_QUERY_PREFIX,
         CHANNEL_OBSERVATION_PREFIX, ROOM_OBSERVATION_PREFIX, ROOM_INVENTORY_PREFIX, ROOM_GROUP_PREFIX,
     )):
         raise ValueError("unsupported residential observation schema")
@@ -84,11 +85,20 @@ def read_observation(messages):
         ):
             raise ValueError("unknown device query")
         return query
-    if frames[0].startswith(CURTAIN_OBSERVATION_PREFIX):
-        obs = json.loads(frames[0][len(CURTAIN_OBSERVATION_PREFIX) :])
+    if frames[0].startswith((CURTAIN_OBSERVATION_PREFIX, CURTAIN_TARGET_PREFIX)):
+        prefix, data = frames[0].split("\n", 1)
+        obs = json.loads(data)
+        fields = {"online", "position", "target", "calibrated"}
+        if prefix + "\n" == CURTAIN_TARGET_PREFIX:
+            fields.add("allowed_positions")
+            values = obs.get("allowed_positions") if isinstance(obs, dict) else None
+            if (not isinstance(values, list) or len(values) > 101
+                    or any(type(v) is not int or not 0 <= v <= 100 for v in values)
+                    or len(set(values)) != len(values)):
+                raise ValueError("invalid curtain preview positions")
         if (
             not isinstance(obs, dict)
-            or set(obs) != {"online", "position", "target", "calibrated"}
+            or set(obs) != fields
             or type(obs["online"]) is not bool
             or type(obs["calibrated"]) is not bool
             or any(type(obs[k]) is not int or not 0 <= obs[k] <= 100 for k in ("position", "target"))
@@ -326,6 +336,21 @@ class Scorer:
         }
 
     def observed_curtain(self, text, obs):
+        if "allowed_positions" in obs:
+            from home_curtain_position_review import curtain_position_in_scope, extract_curtain_request
+
+            try:
+                value, elapsed = extract_curtain_request(self.choose, text)
+            except TiedDecision as tie:
+                value, elapsed = None, tie.elapsed_ms
+            allowed = obs["allowed_positions"]
+            proposed = curtain_position_in_scope(value, obs, allowed) if allowed else None
+            return {
+                "mode": "advice", "model": MODEL, "executed": False, "position_before": obs["position"],
+                "requested_percent_exact": str(value) if value is not None else None,
+                "proposed_position": proposed, "inference_ms": elapsed,
+                "model_action": "review_position" if proposed is not None else "no_proposal",
+            }
         actions = {
             "set_position": "按用户明确指定的百分比设置窗帘目标位置",
             "keep": "保持当前状态",

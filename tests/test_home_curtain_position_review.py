@@ -1,17 +1,61 @@
 import json
 import sys
 import unittest
+from fractions import Fraction
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from home_curtain_position_review import (
-    choose_curtain_position, position_label, review_curtain_alternatives, review_curtain_consensus,
-    review_curtain_request,
+    choose_curtain_position, curtain_position_in_scope, curtain_quantities, extract_curtain_request,
+    position_label, review_curtain_alternatives, review_curtain_consensus, review_curtain_request,
 )
 from home_curtain_training_rows import training_rows
 
 
 class CurtainPositionReviewTests(unittest.TestCase):
+    def test_quantity_spans_are_exact_and_preserve_spelling(self):
+        text = "不要２５％，改为七成。四分之一、三分之一、３／４ 和半成只是例子。"
+        self.assertEqual(curtain_quantities(text), [
+            ("２５％", 25), ("七成", 70), ("四分之一", 25), ("三分之一", Fraction(100, 3)),
+            ("３／４", 75), ("半成", 5)])
+        for term, amount in [("百分之四十", 40), ("九成五", 95), ("二成半", 25),
+                             ("负一成半", -15), ("１００．５％", Fraction(201, 2)),
+                             ("百分之二点五", Fraction(5, 2)), ("0%", 0), ("100%", 100),
+                             ("102%", 102), ("一半", 50), ("1,070%", 1070), ("7e1%", 70)]:
+            with self.subTest(term=term):
+                self.assertEqual(curtain_quantities(term), [(term, amount)])
+        self.assertEqual(curtain_quantities("撤销第2次操作；教我怎么调窗帘。"), [])
+        self.assertEqual(curtain_quantities("零分之一"), [])
+        self.assertEqual(curtain_quantities("设为1,07%"), [])
+        self.assertEqual(curtain_quantities("设为1e999999%"), [])
+
+    def test_model_selects_from_original_words_before_policy_is_applied(self):
+        text = "  不要六成了，开度改为七成。"
+        obs = {"online": True, "calibrated": True, "position": 60, "target": 60}
+        def choose(state, question, keys, *, require_full_input):
+            self.assertTrue(require_full_input)
+            self.assertEqual(state, {"user_request": text, "device_kind": "窗帘"})
+            self.assertEqual(keys, ["other", "defer", "speech", 1, 0])
+            self.assertIn("原话「七成」", question["options"][3])
+            return 1, 18
+        value, elapsed = extract_curtain_request(choose, text, reverse=True)
+        self.assertEqual((value, elapsed), (70, 18))
+        self.assertIsNone(curtain_position_in_scope(value, obs, [60, 80]))
+        self.assertEqual(curtain_position_in_scope(value, obs, [60, 70, 80]), 70)
+        for invalid in ({"position": False}, {"online": 1}, {"target": 70}, {"calibrated": False}):
+            self.assertIsNone(curtain_position_in_scope(value, {**obs, **invalid}, [60, 70, 80]))
+        self.assertIsNone(curtain_position_in_scope(Fraction(141, 2), obs, [70, 71]))
+
+    def test_no_mention_still_reaches_model_and_cannot_yield_a_number(self):
+        for text in ("复述这句话。", "设为明亮一点"):
+            seen = []
+            def choose(state, question, keys, *, require_full_input):
+                seen.append(state["user_request"])
+                self.assertEqual(keys, ["speech", "defer", "other"])
+                return 0, 12
+            self.assertEqual(extract_curtain_request(choose, text), (None, 12))
+            self.assertEqual(seen, [text])
+
     def test_original_request_and_enrolled_values_reach_the_model(self):
         text = "如果我说调到五成，你会怎么做？"
         observation = {"online": True, "calibrated": True, "position": 25, "target": 25}
