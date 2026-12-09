@@ -1,5 +1,6 @@
 from unittest.mock import Mock
 
+from home_recovery_review import state_source_proposal
 from home_room_selection import ROOM_INVENTORY, select_room_action
 
 
@@ -37,3 +38,23 @@ def test_ordinary_inventory_and_deferred_requests_use_the_same_first_question():
     assert result == {"target": None, "action": "clarify", "inference_ms": 7}
     assert query.call_args_list[0].args[1:] == hold.call_args.args[1:]
     assert hold.call_count == 1
+
+
+def test_state_source_probe_uses_history_only_when_model_selects_it():
+    text = "把灯变回刚才的样子"
+    events = [{"label": "A", "before": False, "after": True}]
+    historical = Mock(side_effect=[("history", 3), ("previous", 5), ("previous", 7)])
+    reply = state_source_proposal(text, room(), events, "A", historical)
+    assert reply == {"action": "review_restore", "target": "A", "target_power": False, "inference_ms": 15}
+    assert historical.call_args_list[0].args[0] == {"用户原话": text}
+    hold = Mock(return_value=("hold", 2))
+    assert state_source_proposal(text, room(), events, "A", hold)["action"] == "clarify"
+    assert hold.call_count == 1
+
+
+def test_state_source_probe_preserves_normal_room_selection():
+    text = "办公室里有什么？"
+    choose = Mock(side_effect=[("explicit", 3), (False, 5), (ROOM_INVENTORY, 7)])
+    reply = state_source_proposal(text, room(), [], None, choose)
+    assert reply == {"target": "room", "action": "list_devices", "inference_ms": 15}
+    assert all(call.args[0]["用户原话"] == text for call in choose.call_args_list)

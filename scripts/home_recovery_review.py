@@ -59,3 +59,23 @@ def recovery_proposal(text, devices, completed, latest, choose):
     if row["online"] is not True or row["state"].get("power") is not event["after"]:
         return {"action": "unavailable", "target": None, "inference_ms": cost}
     return {"action": "review_restore", "target": label, "target_power": event["before"], "inference_ms": cost}
+
+
+def state_source_proposal(text, snapshot, completed, latest, choose):
+    """Offline comparison: resolve historical intent before deciding single or group scope."""
+    from home_room_selection import room_state, select_room_action
+
+    room_state(snapshot)
+    indexed_power_changes(snapshot["devices"], completed, latest)
+    source, elapsed = choose({"用户原话": text}, "如果照办，现在该怎样确定要做的事？", {
+        "explicit": "使用这句话指定的目标，按当前读数查询或控制设备",
+        "history": "从已经完成的操作记录取出改变前的开关状态，作为这次的目标",
+        "hold": "现在保持现状；只是讲解、举例、拒绝或延后执行",
+    })
+    if source == "history":
+        result = recovery_proposal(text, snapshot["devices"], completed, latest, choose)
+    elif source == "explicit":
+        result = select_room_action(text, snapshot, choose, include_inventory=True, include_groups=True)
+    else:
+        return {"target": None, "action": "clarify", "inference_ms": elapsed}
+    return {**result, "inference_ms": elapsed + result["inference_ms"]}
