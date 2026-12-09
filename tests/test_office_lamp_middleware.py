@@ -604,6 +604,7 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
             for case, wording, expected in [
                 ("approve", "麻烦把办公室的筒灯打开一下。", "field receipt"),
                 ("reject", "怎么打开办公室筒灯？", "已取消"),
+                ("allow-all", "请点亮办公室筒灯。", "已取消"),
                 ("rebound", "把筒灯点亮。", "未找到原来展示"),
                 ("changed", "帮我点亮筒灯。", "灯态"),
                 ("revoked", "筒灯打开一下。", "现场授权"),
@@ -614,7 +615,8 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
                 calls = dispatch.call_count
                 pending = await app.ainvoke({"messages": [message]}, cfg)
                 action, = pending["__interrupt__"][0].value["action_requests"]
-                self.assertEqual(action["args"], {"设备": "筒灯", "操作": "打开"})
+                self.assertEqual(action["name"], "ask_user_question")
+                self.assertEqual(action["args"]["questions"][0]["options"][0]["label"], "只打开「筒灯」")
                 self.assertEqual(model.invoke.call_args.args[0][-1].content, wording)
                 model_count = model.invoke.call_count
                 self.assertEqual(dispatch.call_count, calls)
@@ -629,8 +631,10 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
                     from contextlib import closing
                     with closing(sqlite3.connect(lamp_review._database())) as db, db:
                         db.execute("UPDATE reviews SET created=0 WHERE message=?", (case,))
-                outcome = "reject" if case == "reject" else "approve"
-                result = await app.ainvoke(Command(resume={"decisions": [{"type": outcome}]}), cfg)
+                answer = {"type": "respond", "message": "本次单灯操作: 只打开「筒灯」"}
+                if case in ("reject", "allow-all"):
+                    answer = {"type": "reject" if case == "reject" else "approve"}
+                result = await app.ainvoke(Command(resume={"decisions": [answer]}), cfg)
                 self.assertIn(expected, result["messages"][-1].content)
                 self.assertEqual(model.invoke.call_count, model_count)
                 if case == "approve":
@@ -664,7 +668,7 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
         dispatch = Mock(return_value=ns["chat_reply"]("accepted"))
         self.enterContext(patch.dict(ns, read_status=read, request_lamp=dispatch, registered_model=lambda *_: True))
         self.enterContext(patch.object(lamp_review, "interactive", return_value=True))
-        self.enterContext(patch.object(lamp_review, "interrupt", return_value={"decisions":[{"type":"approve"}]}))
+        prompt = self.enterContext(patch.object(lamp_review, "interrupt"))
         for case in ("open", "close", "replaced", "lost-opening"):
             opening = case == "open"
             row["state"]["power"] = observed["power"] = not opening
@@ -676,6 +680,8 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
             offer = dict(label=row["label"], name=row["display_name"], command=cmd, handle=handle,
                          restore_ref=None if opening else "earlier", action="turn_on" if opening else "turn_off",
                          raw_digest=lamp_review.raw_digest(text))
+            verb = "打开" if opening else "关闭"
+            prompt.return_value = {"decisions": [{"type": "respond", "message": f"本次单灯操作: 只{verb}「射灯」"}]}
             saved = lamp_review.lookup(policy, case, offer=offer)
             self.assertIsNone(lamp_review.lookup({**policy,"thread":"someone-else"}, case))
             if case == "lost-opening":

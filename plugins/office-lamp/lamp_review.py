@@ -55,15 +55,17 @@ def decide(policy, message, saved, text):
     if not interactive():
         return False, "请回到员工对话核对这份单灯操作。"
     verb = "打开" if offer["action"] == "turn_on" else "关闭"
-    title = "单灯操作"
+    selected = f"只{verb}「{offer['name']}」"
+    question = {"header": "本次单灯操作", "question": "是否执行这项操作？",
+                "options": [{"label": selected, "description": "执行后核对网关回执。"},
+                            {"label": "取消", "description": "保持设备状态。"}]}
+    # MossWork always requires a user response for this native question, even in allow-all sessions.
     reply = interrupt({
-        "action_requests": [{"name": title, "description": f"只{verb}「{offer['name']}」。",
-                             "args": {"设备": offer["name"], "操作": verb}}],
-        "review_configs": [{"action_name": title, "allowed_decisions": ["approve", "reject"]}],
+        "action_requests": [{"name": "ask_user_question", "args": {"questions": [question]}}],
+        "review_configs": [{"action_name": "ask_user_question", "allowed_decisions": ["respond", "reject"]}],
     })
     decisions = reply.get("decisions") if isinstance(reply, dict) else None
-    approved = (isinstance(decisions, list) and len(decisions) == 1 and isinstance(decisions[0], dict)
-                and decisions[0].get("type") == "approve" and not decisions[0].keys() - {"type", "message"})
+    approved = decisions == [{"type": "respond", "message": f"{question['header']}: {selected}"}]
     now = time.time()
     with closing(sqlite3.connect(_database(), timeout=5)) as db, db:
         n = db.execute("UPDATE reviews SET status=? WHERE actor=? AND thread=? AND message=? "
