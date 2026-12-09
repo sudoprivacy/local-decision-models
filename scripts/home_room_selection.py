@@ -264,7 +264,8 @@ def contact_observation(text, target, kind, device):
     }
 
 
-def select_room_action(text, snapshot, choose, *, include_inventory=True, include_groups=False):
+def select_room_action(text, snapshot, choose, *, include_inventory=True, include_groups=False,
+                       compact_inventory=False):
     state, kinds = room_state(snapshot)
     backlight = "背光" in text
     if backlight:
@@ -291,6 +292,13 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
             batch = select_power_group(text, snapshot, choose)
             batch["inference_ms"] += scope_ms
             return batch
+    if include_inventory and include_groups and compact_inventory:
+        intent, elapsed = choose({"用户原话": text}, "用户在问整个房间里有什么，还是在说特定设备？", {
+            "specific": "操作或查询具体设备；不需要列出房间设备清单",
+            "full": "想知道有哪些设备、数量、种类，或者这句话的范围不明确",
+        })
+        scope_ms += elapsed
+        include_inventory = intent != "specific"
     if include_inventory:
         # The head has 16 slots. Score room scope against visible devices,
         # then use the original target distribution for all device requests.

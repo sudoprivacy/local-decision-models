@@ -4,6 +4,44 @@ from pathlib import Path
 import pytest
 
 
+@pytest.mark.parametrize(("inventory_vote", "full_inventory", "expected", "steps"), [
+    ("specific", False, {"target": "灯1", "action": "clarify"}, ["batch", "intent", "target", "action"]),
+    ("full", True, {"target": "room", "action": "list_devices"}, ["batch", "intent", "inventory"]),
+    ("full", False, {"target": "灯1", "action": "clarify"}, ["batch", "intent", "inventory", "target", "action"]),
+])
+def test_compact_scope_preserves_full_target_and_action_scoring(monkeypatch, inventory_vote, full_inventory,
+                                                               expected, steps):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    from home_room_selection import ROOM_INVENTORY, select_room_action
+
+    raw = "阅读灯旁边还有什么设备？"
+    room = {"observed_at": "2026-01-01T00:00:00Z", "devices": [
+        {"label": "灯1", "display_name": "阅读灯", "online": True, "product_type": 3, "state": {"power": False}},
+        {"label": "灯2", "display_name": "壁灯", "online": True, "product_type": 3, "state": {"power": True}},
+    ]}
+    seen = []
+
+    def choose(state, question, options):
+        assert state.get("用户原话", state.get("user_request")) == raw
+        if True in options:
+            phase, pick = "batch", False
+        elif "specific" in options:
+            phase, pick = "intent", inventory_vote
+        elif ROOM_INVENTORY in options:
+            phase, pick = "inventory", ROOM_INVENTORY if full_inventory else "灯1"
+        elif "灯1" in options:
+            assert set(state["设备"]) == {"灯1", "灯2"}
+            phase, pick = "target", "灯1"
+        else:
+            assert "turn_on" in options
+            phase, pick = "action", "clarify"
+        seen.append(phase)
+        return pick, 1
+
+    result = select_room_action(raw, room, choose, include_groups=True, compact_inventory=True)
+    assert seen == steps and result == {**expected, "inference_ms": len(steps)}
+
+
 def test_group_score_cannot_expand_one_addressed_contact(monkeypatch):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
     from home_room_selection import select_room_action
