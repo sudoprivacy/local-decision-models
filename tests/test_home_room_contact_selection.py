@@ -14,21 +14,23 @@ def test_compact_scope_reads_one_registered_answer_without_rephrasing(monkeypatc
         for label, kind in (("灯一", 3), ("灯二", 3), ("传感器二", 138))
     ]}
     raw = " 能帮我看下吗？ "
+    answers = [selection] if selection[0] == "room" else [selection[1], selection[0]]
     calls = []
 
     def choose(state, question, options):
         assert state == {"用户原话": raw}
-        assert selection in options
+        answer = answers[len(calls)]
+        assert answer in options
         calls.append(question)
-        return selection, 12
+        return answer, 12
 
     assert select_room_action(raw, room, choose, include_groups=True, direct_read_scope=True) == {
-        "target": selection[0], "action": selection[1], "inference_ms": 12,
+        "target": selection[0], "action": selection[1], "inference_ms": 12 * len(answers),
     }
-    assert len(calls) == 1
+    assert len(calls) == len(answers)
 
 
-def test_more_sensor_choices_than_the_decision_head_fall_back_to_the_original_scope(monkeypatch):
+def test_unresolved_sensor_identity_falls_back_to_full_room_scoring(monkeypatch):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
     from home_room_selection import ROOM_INVENTORY, select_room_action
 
@@ -40,12 +42,15 @@ def test_more_sensor_choices_than_the_decision_head_fall_back_to_the_original_sc
 
     def choose(state, question, options):
         received.append(set(options))
-        return (False if len(received) == 1 else ROOM_INVENTORY), 4
+        answer = ["read_lux", None, ROOM_INVENTORY][len(received) - 1]
+        assert answer in options
+        return answer, 4
 
     output = select_room_action("帮我列一下设备。", room, choose, include_groups=True, direct_read_scope=True)
-    assert received[0] == {False, True}
-    assert len(received) == 2
-    assert output == {"target": "room", "action": "list_devices", "inference_ms": 8}
+    assert len(received[0]) == 5
+    assert received[1] == {None, *(str(i) for i in range(2, 10))}
+    assert len(received) == 3
+    assert output == {"target": "room", "action": "list_devices", "inference_ms": 12}
 
 
 def test_group_score_cannot_expand_one_addressed_contact(monkeypatch):
