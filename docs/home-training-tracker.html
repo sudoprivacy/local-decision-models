@@ -223,6 +223,7 @@
     <div class="metrics" aria-label="第 27 轮模型诊断与办公室单灯试验"><div class="metric"><strong>496<span>/ 528</span></strong><b>重复旧样本组</b><small>新合成状态 · 四种顺序全对</small></div><div class="metric"><strong>528<span>/ 528</span></strong><b>新增覆盖组</b><small>相同标签数量、采样与训练预算</small></div><div class="metric"><strong>1</strong><b>相对第 21 轮历史退步</b><small>逐个状态检查全部已提供顺序</small></div><div class="metric"><strong>2</strong><b>办公室单灯试验</b><small>人工指定，开灯与恢复各 1 条命令</small></div></div>
 
     <section id="overview" aria-labelledby="overview-title">
+      <div class="update-note" id="office-undo-lora-start-1209"><strong>12 月 9 日 · 撤销 LoRA 实验</strong><p>冻结了 384 个训练问题和 300 个留出情境（50 种新原话），同时检查恢复哪盏灯、恢复到什么状态，以及教程、延期、否定、无有效回执时是否误动。首轮数据加载失败，未产生检查点，正在修正训练预处理器。另有 11 项原能力回归。办公室在役权重保持原版。</p></div>
       <div class="update-note" id="office-restore-routing-1209">
         <strong>12 月 9 日 · 「恢复办公室演示灯」的真实路由与 9B 对照</strong>
         <p>该固定指令在员工插件中直接查询开灯回执。把原话和房间现态送到在役 9B，灯关时它建议开灯，灯开时建议保持。14 次真实评分使用预设前态，未操作设备。</p>
