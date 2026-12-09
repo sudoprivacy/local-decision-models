@@ -160,10 +160,19 @@ def lamp_configs(profile, doc):
     if control.get("additional_lamps") is not None:
         from enroll_office_lamp import extra_lamp_targets
         from provision_office_lamp_credentials import require_private_paths
+        from site_field_process import NAMED_LAMP_RELEASE, SINGLE_LAMP_RELEASE
 
         if mode != "repeatable" or not configs["turn"].get("web_score_key_file"):
             raise ValueError("Named lamps require repeatable grants and a registered web scorer")
         targets = dict(extra_lamp_targets(status, control).values())
+        if targets and expected == SINGLE_LAMP_RELEASE:
+            # Existing single-lamp enrollments pin an executor predating --target.
+            # Commissioning extra lamps stages the reviewed multi-lamp build alongside the profile.
+            named_archive = profile.parent / f"commissioned-lamps-{NAMED_LAMP_RELEASE[:12]}.zip"
+            require_private_paths([profile.parent, named_archive])
+            if hashlib.sha256(named_archive.read_bytes()).hexdigest() != NAMED_LAMP_RELEASE:
+                raise ValueError("The commissioned multi-lamp field executor differs from its reviewed release")
+            configs["turn"]["lamp_cli"][-2:] = [str(named_archive), NAMED_LAMP_RELEASE]
         root = policy_path.parent
         for handle, extra in targets.items():
             folder = root / "targets" / handle
@@ -181,7 +190,10 @@ def lamp_configs(profile, doc):
             # Exercise the shipped target selector without preparing or writing a device.
             cmd = [*configs["turn"]["lamp_cli"], "--target", handle, "status"]
             probe = subprocess.run(cmd, input=Path(owner).read_bytes().strip() + b"\n", capture_output=True, timeout=15)
-            receipt = json.loads(probe.stdout) if probe.returncode in (0, 2) else {}
+            try:
+                receipt = json.loads(probe.stdout) if probe.returncode in (0, 2) else {}
+            except (ValueError, UnicodeDecodeError):
+                receipt = {}
             if (
                 not isinstance(receipt, dict) or not isinstance(receipt.get("status"), str)
                 or type(receipt.get("write_attempts_upper_bound")) is not int

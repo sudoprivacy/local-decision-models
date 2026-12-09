@@ -9,10 +9,9 @@ from pathlib import Path
 
 # Both separately reviewed executors implement the same full-discovery _reader.
 # Other field releases retain their original one-command process.
-SUPPORTED_FIELD_RELEASES = {
-    "665b781442f22d1e765bce910979ab9c42d0c389dd1c87505542713d847035df",
-    "87e8b84f894aa2333f02ec5739a4c1976307afe4ac4ed27bb6d736036e8ce427",
-}
+SINGLE_LAMP_RELEASE = "665b781442f22d1e765bce910979ab9c42d0c389dd1c87505542713d847035df"
+NAMED_LAMP_RELEASE = "87e8b84f894aa2333f02ec5739a4c1976307afe4ac4ed27bb6d736036e8ce427"
+SUPPORTED_FIELD_RELEASES = {SINGLE_LAMP_RELEASE, NAMED_LAMP_RELEASE}
 
 
 class NativeFieldProcess:

@@ -347,6 +347,21 @@ def test_installer_registers_only_the_targets_accepted_by_the_field_cli(field, t
     assert result["turn"]["additional_lamps"] == {handle: dict(target, node_id=102)}
     assert probe.call_args.args[0][-3:] == ["--target", handle, "status"]
     assert probe.call_args.kwargs["input"] == b"o" * 40 + b"\n"
+    import site_field_process as releases
+    monkeypatch.setattr(releases, "SINGLE_LAMP_RELEASE", doc["control"]["lamp_module_sha256"])
+    multi = b"synthetic reviewed multi-target release"
+    multi_digest = hashlib.sha256(multi).hexdigest()
+    monkeypatch.setattr(releases, "NAMED_LAMP_RELEASE", multi_digest)
+    named = profile.parent / f"commissioned-lamps-{multi_digest[:12]}.zip"
+    named.write_bytes(b"wrong artifact")
+    with pytest.raises(ValueError, match="multi-lamp field executor"):
+        office_site.validated_configs(profile)
+    named.write_bytes(multi)
+    assert office_site.validated_configs(profile)["turn"]["lamp_cli"][-2:] == [str(named), multi_digest]
+    assert probe.call_args.args[0][-5:] == [str(named), multi_digest, "--target", handle, "status"]
+    probe.return_value = subprocess.CompletedProcess([], 2, b"", b"unsupported argument")
+    with pytest.raises(ValueError, match="field module"):
+        office_site.validated_configs(profile)
     probe.return_value = subprocess.CompletedProcess([], 1, b'{"error_code":"unsupported_selector"}')
     with pytest.raises(ValueError, match="field module"):
         office_site.validated_configs(profile)
