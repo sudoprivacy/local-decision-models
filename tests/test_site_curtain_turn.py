@@ -203,6 +203,28 @@ def test_target_echo_is_not_arrival_and_reconciliation_never_repeats(demo, lose_
     assert len(motor.sent) == 1
 
 
+def test_ack_at_wrong_stopped_position_allows_a_distinct_restore_without_resending(demo, field, monkeypatch):
+    call, motor = demo
+    assert call("first-move", 5)["position_after"] == 5
+    exchange = site.exchange
+
+    def stop_elsewhere(*args):
+        ack = exchange(*args)
+        motor.params.update(cp=3, tp=3)
+        return ack
+
+    monkeypatch.setattr(site, "exchange", stop_elsewhere)
+    pending = call("second-move", 25)
+    assert pending["gateway_ack"] and pending["executed"] is None and pending["position_after"] == 3
+    monkeypatch.setattr(site, "exchange", exchange)
+    restored = call("restore", 0)
+    assert restored["executed"] is True and restored["position_after"] == 0
+    stopped = call("second-move", 25)
+    assert stopped["status"] == "position_not_reached" and stopped["confirmed_stopped_at"] == 3
+    assert stopped["executed"] is None
+    assert [wire["nodes"][0]["set"]["tp"] for wire in motor.sent] == [5, 25, 0]
+
+
 def test_only_bound_actor_explicit_position_and_unchanged_approval(demo, field):
     call, motor = demo
     for req in ({"actor": "guest"}, {"thread": "other"}, {"node_id": 20}, {"text": "不要把办公室窗帘调到5%"}):

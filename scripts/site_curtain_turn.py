@@ -111,6 +111,35 @@ def set_position(reader, node, goal):
     return response.get("result") == "ok"
 
 
+def reconcile_stopped_curtain(db, target, read_position):
+    """Close a completed observation window when a fresh motor reading confirms it stopped elsewhere."""
+    row = db.execute(
+        "SELECT message,requested,receipt FROM curtain_turns WHERE target=? AND pending=1", (target,)
+    ).fetchone()
+    if row is None:
+        return
+    message, requested, raw = row
+    receipt = json.loads(raw)
+    observed = receipt.get("position_after")
+    # The final pair is stored only after the first request has finished polling.
+    if (receipt.get("gateway_ack") is not True or not percent(observed) or observed == requested
+            or receipt.get("target_after") != observed or receipt.get("status") != "pending_reconciliation"):
+        return
+    try:
+        now = read_position()
+    except (DomainError, OSError, ValueError, TypeError, KeyError, IndexError, http.client.HTTPException):
+        return
+    if now["position"] != observed or now["target"] != observed:
+        return
+    receipt.update(status="position_not_reached", executed=None, confirmed_stopped_at=observed)
+    with db:
+        db.execute(
+            """UPDATE curtain_turns SET receipt=?,pending=0
+               WHERE target=? AND message=? AND pending=1 AND receipt=?""",
+            (json.dumps(receipt), target, message, raw),
+        )
+
+
 def curtain_turn(
     config,
     request,
@@ -163,6 +192,8 @@ def curtain_turn(
         db.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS curtain_pending ON curtain_turns(target) WHERE pending=1"
         )
+
+        reconcile_stopped_curtain(db, target, lambda: observation(reader(), node))
 
         def save():
             db.execute(
