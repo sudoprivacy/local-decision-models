@@ -4,70 +4,51 @@ from unittest.mock import Mock
 from scripts.home_recovery_review import recovery_proposal
 
 
-def lamp(label):
-    return {"label": label, "online": True, "product_type": 3, "state": {"power": True}}
-
-
-def power_change(label):
-    return {"label": label, "before": False, "after": True}
+def lamp(label, *, online=True, power=True):
+    return dict(label=label, product_type=3, online=online, state={"power": power})
 
 
 class RecoveryReviewTests(unittest.TestCase):
     def setUp(self):
-        self.devices = [lamp("A"), lamp("B")]
-        self.events = [power_change("A"), power_change("B")]
-        self.raw = "请恢复刚才那次"
+        self.raw = "恢复刚才那次"
+        self.devices = [lamp("A"), lamp("B"), dict(label="C", product_type=6)]
+        self.events = [dict(label=label, before=False, after=True) for label in ("A", "B")]
 
     def propose(self, *votes, latest="A"):
         self.choose = Mock(side_effect=[(vote, 10) for vote in votes])
         return recovery_proposal(self.raw, self.devices, self.events, latest, self.choose)
 
-    def test_tied_or_conflicting_intent_never_selects_a_target(self):
-        for pair in [(None, "undo"), ("undo", None), ("hold", "undo")]:
-            with self.subTest(pair=pair):
-                answer = self.propose(*pair)
-                self.assertEqual(answer, {"action": "clarify", "target": None, "inference_ms": 20})
+    def test_named_lamp_and_last_operation_resolve_to_their_own_verified_state(self):
+        for vote, label in [(1, "B"), ("previous", "A")]:
+            with self.subTest(vote=vote):
+                result = self.propose(vote, vote)
+                self.assertEqual(result, dict(action="review_restore", target=label, target_power=False, inference_ms=20))
+                first, second = self.choose.call_args_list
+                self.assertEqual(first.args[:2], second.args[:2])
+                self.assertEqual(first.args[0]["员工原话"], self.raw)
+                self.assertEqual(len(first.args[0]["已经执行的操作记录"]), 2)
+                self.assertEqual(list(first.args[2]), list(reversed(second.args[2])))
+                self.assertNotIn(2, first.args[2])
 
-    def test_newest_and_explicit_target_can_be_different(self):
-        for selected, wanted in [("previous", "A"), (1, "B")]:
-            with self.subTest(selected=selected):
-                answer = self.propose("undo", "undo", selected, selected, "yes", "yes")
-                self.assertEqual(answer, {"action": "review_restore", "target": wanted,
-                                          "target_power": False, "inference_ms": 60})
-                calls = self.choose.call_args_list
-                self.assertTrue(all(call.args[0]["员工原话"] == self.raw for call in calls))
-                self.assertEqual(list(calls[2].args[2]), list(reversed(calls[3].args[2])))
-                self.assertEqual(calls[0].args[0], {"员工原话": self.raw})
-                self.assertEqual(calls[4].args[0]["拟撤销的已完成操作"]["操作对象"], wanted)
+    def test_disagreement_other_scopes_and_questions_offer_no_device_operation(self):
+        for left, right in [(0, 1), ("group", "group"), ("property", "property"), (None, 0), ("other", "other")]:
+            with self.subTest(left=left, right=right):
+                self.assertIsNone(self.propose(left, right)["target"])
+        self.assertEqual(self.propose("question", "question")["action"], "question")
 
-    def test_missing_receipt_or_conflicting_reference(self):
+    def test_identity_power_and_availability_are_bound_to_the_receipt(self):
         self.events.pop()
-        for decisions in [(1, 1), (None, 0), ("previous", 0), ("other", "other")]:
-            with self.subTest(decisions=decisions):
-                self.assertIsNone(self.propose("undo", "undo", *decisions)["target"])
-        self.assertIsNone(self.propose("undo", "undo", "previous", "previous", latest=None)["target"])
+        self.assertIsNone(self.propose(1, 1)["target"])
+        self.assertIsNone(self.propose("previous", "previous", latest=None)["target"])
+        self.devices[0] = lamp("A", online=False)
+        self.assertEqual(self.propose(0, 0)["action"], "unavailable")
+        self.devices[0] = lamp("A", power=False)
+        self.assertEqual(self.propose(0, 0)["action"], "unavailable")
+        self.events[0] = dict(label="A", before=True, after=False)
+        self.assertIs(self.propose(0, 0)["target_power"], True)
 
-    def test_changed_power_or_offline_with_matching_receipt(self):
-        self.devices[0]["state"]["power"] = False
-        self.assertEqual(self.propose("undo", "undo", 0, 0)["action"], "unavailable")
-        self.devices[0]["state"]["power"] = True
-        self.devices[0]["online"] = False
-        self.assertEqual(self.propose("undo", "undo", 0, 0)["action"], "unavailable")
-
-    def test_receipts_must_be_distinct_power_changes_for_known_lamps(self):
-        invalid = [self.events + [power_change("A")], [power_change("C")],
-                   [{"label": "A", "before": True, "after": True}]]
-        for events in invalid:
-            with self.subTest(events=events), self.assertRaises(ValueError):
-                recovery_proposal(self.raw, self.devices, events, None, Mock(side_effect=AssertionError))
-        self.devices[0]["product_type"] = 2
-        with self.assertRaises(ValueError):
-            self.propose()
-
-    def test_question_has_no_referent_vote(self):
-        self.assertEqual(self.propose("question", "question"),
-                         {"action": "question", "target": None, "inference_ms": 20})
-
-    def test_proposal_must_match_the_utterance_and_the_completed_change(self):
-        for votes in [("yes", "no"), ("no", "no")]:
-            self.assertEqual(self.propose("undo", "undo", 0, 0, *votes)["action"], "clarify")
+    def test_malformed_or_duplicate_receipts_are_rejected_before_scoring(self):
+        for changes in [self.events + self.events, [dict(label="C", before=False, after=True)],
+                        [dict(label="A", before=True, after=True)]]:
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                recovery_proposal(self.raw, self.devices, changes, None, Mock(side_effect=AssertionError))
