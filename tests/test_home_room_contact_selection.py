@@ -4,6 +4,30 @@ from pathlib import Path
 import pytest
 
 
+def test_both_room_scores_show_gateway_names_and_return_registered_labels(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    from home_room_selection import ROOM_INVENTORY, select_room_action
+
+    devices = [
+        {"label": label, "product_type": 3, "online": True, "state": {"power": False}, **fields}
+        for label, fields in [("A", {"display_name": "壁灯"}), ("B", {"display_name": "壁灯"}),
+                              ("C", {"display_name": "C"}), ("D", {})]
+    ]
+    raw = "我指的是 B，目前是什么状态？"
+    calls = []
+
+    def choose(inputs, question, options):
+        calls.append(options)
+        assert inputs["用户原话"] == raw
+        return ("B" if "B" in options else "read"), 1
+
+    result = select_room_action(raw, {"observed_at": "2026-01-01T00:00:00Z", "devices": devices}, choose)
+    assert result == {"target": "B", "action": "read", "inference_ms": 3}
+    assert ROOM_INVENTORY in calls[0] and ROOM_INVENTORY not in calls[1]
+    for options in calls[:2]:
+        assert [options[label] for label in "ABCD"] == ["选择壁灯（A）", "选择壁灯（B）", "选择C", "选择D"]
+
+
 def test_group_score_cannot_expand_one_addressed_contact(monkeypatch):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
     from home_room_selection import select_room_action

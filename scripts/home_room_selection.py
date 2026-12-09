@@ -290,7 +290,11 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
     named = unique_lamp(setting[0], state["设备"]) if setting else None
     if named:
         inputs["原话中精确点名的灯"] = {"网关名称或标签": setting[0], "设备标签": named}
-    devices = {name: "选择" + name for name in kinds}
+    devices = {}
+    for label, row in state["设备"].items():
+        alias = row.get("网关名称", label)
+        display = label if alias == label else f"{alias}（{label}）"
+        devices[label] = "选择" + display
     question = "根据全室状态，应该针对哪台设备，还是需要其他处理？"
     scope_ms = 0
     groups_available = include_groups and bool(room_power_groups(snapshot))
