@@ -223,6 +223,11 @@
     <div class="metrics" aria-label="第 27 轮模型诊断与办公室单灯试验"><div class="metric"><strong>496<span>/ 528</span></strong><b>重复旧样本组</b><small>新合成状态 · 四种顺序全对</small></div><div class="metric"><strong>528<span>/ 528</span></strong><b>新增覆盖组</b><small>相同标签数量、采样与训练预算</small></div><div class="metric"><strong>1</strong><b>相对第 21 轮历史退步</b><small>逐个状态检查全部已提供顺序</small></div><div class="metric"><strong>2</strong><b>办公室单灯试验</b><small>人工指定，开灯与恢复各 1 条命令</small></div></div>
 
     <section id="overview" aria-labelledby="overview-title">
+      <div class="update-note" id="office-chat-connection-ready-1209">
+        <strong>12 月 9 日 · 员工对话提前建连，在办公室原网页完成复测</strong>
+        <p>同一句窗帘位置查询更新前曾在回车后等 28.1 秒才发出。新版提前为可见员工对话建立连接。前三次直接提交在 1.1–4.4 秒发出；另有一次等待建连 16.8 秒。两次确认连接就绪后，回车到发送为 2 和 0 毫秒，看到答案仍需 19.0 和 2.68 秒。新版七次请求的 DGX 路由耗时为 1.56–1.58 秒。未达到端到端亚秒目标。</p>
+        <p>同一就绪接口在办公室本机为 4–10 毫秒，DGX 到办公室为 32–105 毫秒，维护电脑经完整链路有一次超时，其余为 1.81–8.41 秒。复测中恢复了曾退出的网页转发任务。通过原员工账号读回真实当前位置和目标位置，所有查询均未移动窗帘。下一步分别优化跨网传输和整房评分。</p>
+      </div>
       <div class="update-note" id="office-curtain-lora-1209">
         <strong>12 月 9 日 · 窗帘自然语言训练对照完成，办公室继续使用原权重</strong>
         <p>在 DGX 从在役适配器继续训练一个独立候选。首次预检发现推理包与训练包处理已序列化状态的方式不同。复用原 MS-SWIFT 训练预处理器后，176 个决策题与推理输入、标签全部对齐。128 个合成情境，176 步，rank 8，学习率 0.00002，耗时 216 秒。80 个适配器张量和决策头均更新。</p>
