@@ -223,6 +223,11 @@
     <div class="metrics" aria-label="第 27 轮模型诊断与办公室单灯试验"><div class="metric"><strong>496<span>/ 528</span></strong><b>重复旧样本组</b><small>新合成状态 · 四种顺序全对</small></div><div class="metric"><strong>528<span>/ 528</span></strong><b>新增覆盖组</b><small>相同标签数量、采样与训练预算</small></div><div class="metric"><strong>1</strong><b>相对第 21 轮历史退步</b><small>逐个状态检查全部已提供顺序</small></div><div class="metric"><strong>2</strong><b>办公室单灯试验</b><small>人工指定，开灯与恢复各 1 条命令</small></div></div>
 
     <section id="overview" aria-labelledby="overview-title">
+      <div class="update-note" id="office-four-lights-1209">
+        <strong>12 月 9 日 · 员工网页整组开、关四盏实灯，八次网关确认</strong>
+        <p>原员工账号输入自然语言，办公室 DGX 选择整组。独立查询易来网关确认四灯从全关到全开，再回到全关，亮度和色温均恢复。四灯和窗帘沿用有效至撤销的房间配置。</p>
+        <p>回车到显示四灯确认卡分别为 3.737 和 5.437 秒，确认到完整回执分别为 13.079 和 15.900 秒。八笔逐灯执行请求各需 1.791–4.750 秒。此前一次预检未发令，首次实测仅开三盏并已恢复。修正旧执行程序选择和历史回执查询后完成整组复测。下一步定位执行和读回耗时。</p>
+      </div>
       <div class="update-note" id="office-curtain-field-1209">
         <strong>12 月 9 日 · 员工网页实控窗帘，三笔指令两次到位，最终恢复 0%</strong>
         <p>已启用办公室电机支持的 0–100% 整数开度。员工网页从 0% 调到 5%，独立网关读取确认 5%。再请求 10%，网关确认，但电机实际停在 3%。现场程序更新后，同一网页从 3% 恢复到 0%，独立读取确认当前位置和目标都是 0%。</p>
