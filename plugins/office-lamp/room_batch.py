@@ -1,6 +1,7 @@
 """Employee review and durable receipts for a model-selected group in one room."""
 
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -8,6 +9,37 @@ import secrets
 import sqlite3
 import time
 from pathlib import Path
+
+
+def lamp_reference(row, binding, policy):
+    """Pin an additional handle or the local status service's primary hardware identity."""
+    if not isinstance(binding, dict) or binding.get("bound") is not True:
+        raise ValueError("Unenrolled lamp")
+    handle = binding.get("target_handle")
+    if isinstance(handle, str) and re.fullmatch("[0-9a-f]{64}", handle):
+        return handle
+    if handle is not None or row.get("demo_lamp") is not True:
+        raise ValueError("Missing additional lamp handle")
+    # The original field protocol deliberately omits target_handle for its primary.
+    # Bind that role to the installed local reader used by this employee's request.
+    cfg = policy["status"]
+    if cfg["host"] not in ("localhost", "127.0.0.1"):
+        raise ValueError("Primary is not served by a local installation")
+    base = Path(os.environ["LOCALAPPDATA"]) / "LocalDecisionModels" / "OfficeGateway"
+    site = json.loads((base / "status.json").read_bytes())
+    if (any(site[k] != policy[k] for k in ("actor", "thread")) or site["port"] != cfg["port"]
+            or site["product_type"] != 3):
+        raise ValueError("Primary registration differs from this employee's reader")
+    key = cfg["service_key"].encode()
+    if not hmac.compare_digest(Path(site["status_key_file"]).read_bytes().strip(), key):
+        raise ValueError("Different employee status service")
+    if (not isinstance(site["gateway_identity"], str) or not site["gateway_identity"]
+            or type(site["room_id"]) is not int or type(site["node_id"]) is not int
+            or site["room_id"] < 0 or site["node_id"] <= 0):
+        raise ValueError("Incomplete primary registration")
+    identity = [site["gateway_identity"], site["room_id"], site["node_id"]]
+    data = json.dumps(identity, ensure_ascii=False, separators=(",", ":")).encode()
+    return "primary:" + hmac.digest(key, data, "sha256").hex()
 
 
 def members(decision, snapshot, policy):

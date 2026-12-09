@@ -517,10 +517,19 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
 
         ns = self.route.__globals__
         policy = dict(actor="test-user", thread="test-thread", room_advice=True, room_batch_control=True,
-                      room_named_lamp_control=True, web_score_key_file="fixture")
+                      room_named_lamp_control=True, web_score_key_file="fixture",
+                      status=dict(host="127.0.0.1", port=12345, service_key="synthetic"))
         rows = [dict(label=f"灯{i}", display_name=f"灯带{i}", product_type=3, state={"power": False}, online=True)
                 for i in (1, 2)]
         handles = {r["display_name"]: dict(bound=True, target_handle=str(i) * 64) for i,r in enumerate(rows)}
+        rows[1]["demo_lamp"] = True
+        handles["灯带2"].pop("target_handle")
+        primary = self.binding.parent / "LocalDecisionModels" / "OfficeGateway" / "status.json"
+        primary.parent.mkdir(parents=True)
+        key_file = self.binding.parent / "status.key"
+        key_file.write_bytes(b"synthetic")
+        installed = dict(actor=policy["actor"], thread=policy["thread"], port=12345, status_key_file=str(key_file),
+                         gateway_identity="test", room_id=8, node_id=3, product_type=3)
         room = dict(devices=rows, lamp_bindings=handles, observed_at=datetime.now(timezone.utc).isoformat())
         model = Mock(model_name="home-decision-9b", openai_api_base="http://127.0.0.1:18769/v1")
         model.invoke.return_value = AIMessage(content=json.dumps(dict(
@@ -542,12 +551,14 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
         with patch.dict(ns, read_status=Mock(return_value=room), request_lamp=field):
             for case, expected, sends in [("cancel", "已取消", 0), ("auto", "已取消", 0),
                                           ("rebound", "整批未发送", 0), ("offline", "整批未发送", 0),
-                                          ("revoked", "授权已变更", 0), ("expired", "过期", 0),
+                                          ("primary-rebound", "整批未发送", 0), ("revoked", "授权已变更", 0),
+                                          ("expired", "过期", 0),
                                           ("confirm", "批量操作回执", 2)]:
                 with self.subTest(case=case):
                     handles["灯带1"]["target_handle"] = "0" * 64
                     rows[1]["online"] = True
                     self.binding.write_text(json.dumps(policy))
+                    primary.write_text(json.dumps(installed))
                     cfg = {"configurable": {"thread_id": case}}
                     msg = HumanMessage(content=raw, id=case)
                     count = field.call_count
@@ -559,6 +570,8 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
                     scores = model.invoke.call_count
                     if case == "rebound":
                         handles["灯带1"]["target_handle"] = "c" * 64
+                    elif case == "primary-rebound":
+                        primary.write_text(json.dumps({**installed, "node_id": 4}))
                     elif case == "offline":
                         rows[1]["online"] = False
                     elif case == "revoked":

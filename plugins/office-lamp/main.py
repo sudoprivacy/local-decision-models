@@ -896,7 +896,7 @@ def execute_room_batch(request, policy, reference, history, *, reviewed_plan=Non
                             or cmd in DEMO_OPEN_REQUESTS):
                         raise ValueError("Unenrolled or ambiguous lamp")
                     handle = observed.get("target_handle")
-                    if reviewed_plan is not None and (not handle or plan["lamp_handles"].get(name) != handle):
+                    if reviewed_plan is not None and plan["lamp_handles"].get(name) != batch.lamp_reference(row, observed, policy):
                         raise ValueError("Different lamp than the reviewed binding")
                     restore = named_restore_ref(history, db, batch, policy, name, handle) if not goal else None
                     if not goal and observed["power"] and not restore:
@@ -908,7 +908,7 @@ def execute_room_batch(request, policy, reference, history, *, reviewed_plan=Non
                     if not CHANNEL_COMMAND.fullmatch(cmd):
                         raise ValueError("Invalid channel")
                     steps.append((name, cmd, None, row["state"]["channel_power"][item["channel"]]))
-        except (KeyError, TypeError, ValueError):
+        except (OSError, KeyError, TypeError, ValueError):
             batch.finish(db, code, "held")
             return chat_reply("有成员的绑定、当前读数或恢复回执不匹配，整批未发送。")
         summaries = []
@@ -1073,12 +1073,14 @@ def route_room(request, policy, text, message, history):
                 return chat_reply(f"批量预览 · {heading}：{names}。请在员工对话中核对并确认。")
             if action in ("turn_on", "turn_off"):
                 handles = {}
+                rows = {r["label"]: r for r in snapshot["devices"]}
                 for item in targets:
                     name = item["name"]
                     binding = snapshot.get("lamp_bindings", {}).get(name) or read_status(policy, named_lamp=name)
-                    if not isinstance(binding, dict) or binding.get("bound") is not True or not binding.get("target_handle"):
+                    try:
+                        handles[name] = batch.lamp_reference(rows[item["label"]], binding, policy)
+                    except (OSError, KeyError, TypeError, ValueError):
                         return chat_reply("这组灯的现场绑定尚未全部核实，整批未发送。")
-                    handles[name] = binding["target_handle"]
                 plan["lamp_handles"] = handles
             offer = {"batch": plan, "raw_digest": lamp_review.raw_digest(text)}
             saved = lamp_review.lookup(policy, message, offer=offer)
