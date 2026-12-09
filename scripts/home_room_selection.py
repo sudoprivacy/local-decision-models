@@ -264,7 +264,32 @@ def contact_observation(text, target, kind, device):
     }
 
 
-def select_room_action(text, snapshot, choose, *, include_inventory=True, include_groups=False):
+def named_scope_target(text, devices, scope):
+    """Reuse a model-selected target only when exactly one registered device is named."""
+    if scope not in devices:
+        return False
+    matches = set()
+    for label, device in devices.items():
+        aliases = {label, device.get("网关名称", label)}
+        if device.get("演示灯") is True:
+            aliases.add("演示灯")
+        for alias in aliases:
+            if not alias or alias not in text:
+                continue
+            # Avoid treating e.g. fixture 1 as a reference to unregistered fixture 10.
+            pattern = re.escape(alias)
+            if alias[0].isascii() and alias[0].isalnum():
+                pattern = r"(?<![A-Za-z0-9])" + pattern
+            if alias[-1].isascii() and alias[-1].isalnum():
+                pattern += r"(?![A-Za-z0-9])"
+            if re.search(pattern, text):
+                matches.add(label)
+                break
+    return matches == {scope}
+
+
+def select_room_action(text, snapshot, choose, *, include_inventory=True, include_groups=False,
+                       reuse_named_scope=False):
     state, kinds = room_state(snapshot)
     backlight = "背光" in text
     if backlight:
@@ -291,6 +316,7 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
             batch = select_power_group(text, snapshot, choose)
             batch["inference_ms"] += scope_ms
             return batch
+    target = None
     if include_inventory:
         # The head has 16 slots. Score room scope against visible devices,
         # then use the original target distribution for all device requests.
@@ -302,7 +328,11 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
             return {"target": "room", "action": "list_devices", "inference_ms": scope_ms}
         if scope not in scopes:
             raise ValueError("unknown room scope")
-    target, elapsed = choose(inputs, question, {**devices, **SPECIAL})
+        if reuse_named_scope and named_scope_target(text, state["设备"], scope):
+            target = scope
+    elapsed = 0
+    if target is None:
+        target, elapsed = choose(inputs, question, {**devices, **SPECIAL})
     action = target
     if target in kinds:
         options = {**OPERATIONS[kinds[target]], "keep": "保持当前状态", **SPECIAL}

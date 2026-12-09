@@ -4,6 +4,41 @@ from pathlib import Path
 import pytest
 
 
+@pytest.mark.parametrize("text,selected,other_alias,skip", [
+    ("请查询阅读灯的状态", "灯1", "壁灯", True),
+    ("别打开阅读灯", "灯1", "壁灯", True),
+    ("请查演示灯", "灯1", "壁灯", True),
+    ("请查灯1", "灯1", "壁灯", True),
+    ("请查灯10", "灯1", "壁灯", False),
+    ("把阅读灯旁边的壁灯点亮", "灯2", "壁灯", False),
+    ("阅读灯", "灯2", "壁灯", False),
+    ("阅读灯", "灯1", "阅读灯", False),
+    ("哪个灯开着", "灯1", "壁灯", False),
+])
+def test_named_scope_keeps_original_utterance_and_action_scoring(monkeypatch, text, selected, other_alias, skip):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    from home_room_selection import ROOM_INVENTORY, select_room_action
+
+    snapshot = {"observed_at": "2026-01-01T00:00:00Z", "devices": [
+        {"label": "灯1", "display_name": "阅读灯", "demo_lamp": True,
+         "online": True, "product_type": 3, "state": {"power": False}},
+        {"label": "灯2", "display_name": other_alias,
+         "online": True, "product_type": 3, "state": {"power": False}},
+    ]}
+    calls = []
+
+    def choose(state, question, options):
+        assert state.get("用户原话", state.get("user_request")) == text
+        calls.append(tuple(options))
+        if selected in options:
+            return selected, 1
+        return "clarify", 1
+
+    result = select_room_action(text, snapshot, choose, reuse_named_scope=True)
+    assert ROOM_INVENTORY in calls[0] and "clarify" in calls[-1]
+    assert result == {"target": selected, "action": "clarify", "inference_ms": 2 if skip else 3}
+
+
 def test_group_score_cannot_expand_one_addressed_contact(monkeypatch):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
     from home_room_selection import select_room_action
