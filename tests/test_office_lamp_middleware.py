@@ -723,6 +723,52 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
             self.assertIn("把办公室窗帘调到5%", result.result[0].content)
             mod["move_curtain"].assert_not_called()
 
+    def test_curtain_preview_preserves_employee_words_and_never_dispatches(self):
+        from datetime import datetime, timezone
+        from unittest.mock import Mock
+        from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
+
+        mod = self.route.__globals__
+        text = "请让办公室窗帘开到七成。"
+        row = dict(product_type=6, label="窗帘1", online=True, state=dict(
+            position_percent=40, target_position_percent=40, travel_calibrated=True))
+        read = dict(observed_at=datetime.now(timezone.utc).isoformat(), devices=[row])
+        selection = dict(mode="advice", model="home-decision-9b", inference_ms=1, executed=False,
+                         target=row["label"], action="position", observed_at=read["observed_at"])
+        base = dict(mode="advice", model="home-decision-9b", executed=False, position_before=40,
+                    requested_percent_exact="70", model_action="no_proposal", proposed_position=None)
+        for positions, changes, expected in [
+            ([60, 80], {}, "模型读到的目标是 70%。本次登记的可选位置为 60%、80%"),
+            ([60, 70, 80], dict(proposed_position=70, model_action="review_position"), "模型建议调到 70%"),
+            ([], {}, "可选位置为 无"),
+            ([70], dict(requested_percent_exact=None), "未能从原话确定"),
+            ([60, 80], dict(proposed_position=60, model_action="review_position"), "未取得"),
+            ([60, 80], dict(position_before=60), "未取得"),
+            ([70], dict(executed=True), "未取得"),
+        ]:
+            with self.subTest(positions=positions, changes=changes):
+                policy = dict(actor="test-user", thread="test-thread", room_advice=True,
+                              curtain_control=True, curtain_positions=positions)
+                self.binding.write_text(json.dumps(policy))
+                model = Mock(model_name="home-decision-9b", openai_api_base="http://127.0.0.1:18769/v1")
+                model.invoke.side_effect = [AIMessage(content=json.dumps(r)) for r in (selection, {**base, **changes})]
+                request = SimpleNamespace(model=model, state={"messages": [HumanMessage(content=text, id="test")]})
+                with patch.dict(mod, {"read_status": Mock(return_value=read), "move_curtain": Mock()}):
+                    reply = self.route(request).result[0].content
+                    mod["move_curtain"].assert_not_called()
+                self.assertIn(expected, reply)
+                frames = [call.args[0] for call in model.invoke.call_args_list]
+                self.assertEqual(len(frames), 2)
+                for system, user in frames:
+                    self.assertIsInstance(system, SystemMessage)
+                    self.assertIsInstance(user, HumanMessage)
+                    self.assertEqual(user.content, text)
+                self.assertTrue(frames[0][0].content.startswith("residential.room.observation.v3\n"))
+                kind, obs = frames[1][0].content.split("\n", 1)
+                self.assertEqual(kind, "residential.curtain.observation.v2")
+                self.assertEqual(json.loads(obs), dict(online=True, calibrated=True, position=40,
+                                                       target=40, allowed_positions=positions))
+
     def test_employee_can_review_the_model_selected_lamp_without_retyping_a_command(self):
         import asyncio
         from unittest.mock import Mock

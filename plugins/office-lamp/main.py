@@ -637,6 +637,47 @@ def chat_reply(content):
     return ModelResponse(result=[AIMessage(content=content)])
 
 
+def preview_curtain_position(request, policy, text, row):
+    state = row["state"]
+    positions = policy.get("curtain_positions", [])
+    current, target = state.get("position_percent"), state.get("target_position_percent")
+    if (type(state.get("travel_calibrated")) is not bool
+            or any(type(v) is not int or not 0 <= v <= 100 for v in (current, target))):
+        return chat_reply("网关未返回有效的窗帘行程和位置。")
+    if (not isinstance(positions, list) or len(positions) > 101
+            or any(type(v) is not int or not 0 <= v <= 100 for v in positions)
+            or len(positions) != len(set(positions))):
+        return chat_reply("本次无法核对现场登记的窗帘位置。")
+    obs = dict(online=row["online"], calibrated=state["travel_calibrated"], position=current,
+               target=target, allowed_positions=positions)
+    try:
+        answer = score_advice(request, "residential.curtain.observation.v2\n" + json.dumps(obs), text)
+        result = json.loads(answer.text)
+        if (not isinstance(result, dict) or result.get("mode") != "advice"
+                or result.get("model") != "home-decision-9b" or result.get("executed") is not False
+                or type(result.get("position_before")) is not int or result["position_before"] != current):
+            raise ValueError("unmatched curtain review")
+        asked, proposed = result["requested_percent_exact"], result["proposed_position"]
+        if asked is not None and (not isinstance(asked, str) or not re.fullmatch(r"-?[0-9]{1,24}(?:/[1-9][0-9]{0,23})?", asked)):
+            raise ValueError("invalid requested percentage")
+        if proposed is not None:
+            if (result["model_action"] != "review_position" or type(proposed) is not int
+                    or str(proposed) != asked or proposed not in positions or current != target
+                    or proposed == current or not obs["calibrated"]):
+                raise ValueError("unmatched curtain proposal")
+            return chat_reply(f"窗帘当前位置 {current}%。模型建议调到 {proposed}%。本次为预览，窗帘未移动。")
+        if result["model_action"] != "no_proposal":
+            raise ValueError("unmatched action")
+    except (APIError, OSError, KeyError, TypeError, ValueError):
+        return chat_reply("本次未取得与窗帘位置匹配的模型回执，窗帘未移动。")
+    if asked is None:
+        return chat_reply("模型未能从原话确定一个要立即设置的目标位置。窗帘未移动。")
+    if asked not in {str(v) for v in positions}:
+        scope = "、".join(f"{v}%" for v in sorted(positions)) or "无"
+        return chat_reply(f"模型读到的目标是 {asked}%。本次登记的可选位置为 {scope}。窗帘未移动。")
+    return chat_reply(f"模型读到的目标是 {asked}%。根据当前网关读数，本次没有移动提案。")
+
+
 def move_curtain(request, policy, message, text, position):
     if position > 100:
         return chat_reply("窗帘位置应在 0% 到 100% 之间。")
@@ -1180,8 +1221,11 @@ def route_room(request, policy, text, message, history):
             return chat_reply("当前窗帘按登记的位置操作。请用百分比指定本次目标位置。")
         if product == 6 and policy.get("curtain_control") is True and action == "position":
             move = CURTAIN_POSITION.fullmatch(text.strip())
-            if move and sum(device["product_type"] == 6 for device in snapshot["devices"]) == 1:
-                return move_curtain(request, policy, message, text, int(move[1]))
+            if sum(device["product_type"] == 6 for device in snapshot["devices"]) == 1:
+                if move:
+                    return move_curtain(request, policy, message, text, int(move[1]))
+                if room_sample_current(snapshot):
+                    return preview_curtain_position(request, policy, text, row)
         if product in (7, 13) and policy.get("channel_control") is True:
             command = CHANNEL_COMMAND.fullmatch(text.strip())
             powers = row["state"].get("channel_power")
