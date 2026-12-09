@@ -110,25 +110,27 @@ def device(config, *args, run_command=None):
     receipt = json.loads(proc.stdout)
     if not isinstance(receipt, dict):
         raise ValueError("invalid field receipt")
-    if proc.returncode == 2 and not (args[0] in ("apply", "restore") and receipt.get("status") == "manual_recovery"):
-        raise ValueError("site tool did not finish the requested operation")
-    if (len(args) == 3 and args[0] in ("apply", "restore") and args[1] == "--confirm"
-            and receipt.get("trial_id") == args[2] and proc.stderr):
+    trial = receipt.get("trial_id")
+    confirmed = len(args) == 3 and args[0] in ("apply", "restore") and args[1:] == ("--confirm", trial)
+    absolute = (len(args) == 5 and args[0] == "set-power" and isinstance(trial, str)
+                and re.fullmatch("[0-9a-f]{32}", trial) is not None)
+    if (absolute or confirmed) and proc.stderr:
         # Store the field wrapper's restricted projection in the private site ledger.
         # Keep stderr and detailed physical samples out of the employee/model response.
         tail = proc.stderr.rstrip().split(b"\n")[-1]
-        if tail.startswith(b"LDM_LAMP_TRACE ") and len(tail) <= 4096:
+        if tail.startswith(b"LDM_LAMP_TRACE ") and len(tail) <= 8192:
             try:
                 samples = json.loads(tail.removeprefix(b"LDM_LAMP_TRACE "))
-                # Initial read, write reply, immediate read, then at most 18 scheduled reads.
-                if isinstance(samples, list) and 0 < len(samples) <= 21:
+                if isinstance(samples, list) and 0 < len(samples) <= 25:
                     with closing(sqlite3.connect(config["ledger"], timeout=1)) as trace_db, trace_db:
                         trace_db.execute("CREATE TABLE IF NOT EXISTS field_readbacks (trial TEXT, action TEXT, "
                                          "samples TEXT NOT NULL, PRIMARY KEY(trial,action))")
                         trace_db.execute("INSERT OR IGNORE INTO field_readbacks VALUES (?,?,?)",
-                                         (args[2], args[0], json.dumps(samples)))
+                                         (trial, args[0], json.dumps(samples)))
             except (ValueError, sqlite3.Error):
                 pass  # A diagnostic storage failure cannot change the field result or cause a resend.
+    if proc.returncode == 2 and not (args[0] in ("apply", "restore") and receipt.get("status") == "manual_recovery"):
+        raise ValueError("site tool did not finish the requested operation")
     return receipt
 
 

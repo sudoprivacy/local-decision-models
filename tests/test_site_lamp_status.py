@@ -6,6 +6,8 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+import pytest
+
 from ldm.home_mock import MockGateway
 from ldm.yeelight_discovery import Discovery, Gateway
 
@@ -14,6 +16,24 @@ spec = importlib.util.spec_from_file_location(
 )
 site = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(site)
+
+
+@pytest.mark.parametrize("failed_method", [None, "gateway_get.topology", "gateway_get.node"])
+def test_room_collections_reads_both_live_and_propagates_either_failure(failed_method):
+    rendezvous = threading.Barrier(2, timeout=5)
+
+    class Reader:
+        def query(self, method):
+            rendezvous.wait()
+            if method == failed_method:
+                raise OSError(method)
+            return [method]
+
+    if failed_method:
+        with pytest.raises(OSError, match=failed_method):
+            site.room_collections(Reader())
+    else:
+        assert site.room_collections(Reader()) == (["gateway_get.topology"], ["gateway_get.node"])
 
 
 def test_authorized_queries_read_the_bound_gateway_each_time(monkeypatch):

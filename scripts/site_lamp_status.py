@@ -9,6 +9,7 @@ import socket
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -170,12 +171,20 @@ def observe(config, *, reader=None):
     }
 
 
+def room_collections(reader):
+    # Each query opens its own socket to the same verified gateway. Both
+    # collections must succeed before a device or its binding can be returned.
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        topology = pool.submit(reader.query, "gateway_get.topology")
+        nodes = reader.query("gateway_get.node")
+        return topology.result(), nodes
+
+
 def observe_devices(config, *, for_model=False, include_backlight=False, reader=None):
     allowed = config["read_nodes"]
     if reader is None:
         reader = registered_gateway_reader(config)
-    topology = reader.query("gateway_get.topology")
-    nodes = reader.query("gateway_get.node")
+    topology, nodes = room_collections(reader)
     when = datetime.now(UTC).isoformat(timespec="milliseconds")
     # All references are discarded before returning the observation.
     normalized = build_home_profile({"nodes": nodes}, "0" * 32, when)["collections"]["nodes"]
@@ -229,8 +238,8 @@ def named_lamps(config, *, reader=None):
     """Resolve user-visible names against both live collections and enrolled room/node bindings."""
     if reader is None:
         reader = registered_gateway_reader(config)
-    topology = [r for r in reader.query("gateway_get.topology") if r.get("nt") == 2]
-    nodes = reader.query("gateway_get.node")
+    topology, nodes = room_collections(reader)
+    topology = [r for r in topology if r.get("nt") == 2]
     lamps = []
     for target in config["read_nodes"]:
         if target["product_type"] != 3:

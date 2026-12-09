@@ -57,15 +57,19 @@ def run(field, args):
     pending = None
 
     def record(**row):
-        if len(samples) < 3 + len(READBACK_OFFSETS_SECONDS):
+        # Absolute power has two pre-write reads. Native code can also do
+        # three final checks after the wrapper exhausts its polling schedule.
+        if len(samples) < 7 + len(READBACK_OFFSETS_SECONDS):
             row["elapsed_ms"] = round((time.monotonic() - start) * 1000)
             row["at"] = datetime.now(UTC).isoformat(timespec="milliseconds")
             samples.append(row)
 
     def read(reader, policy):
+        started = time.monotonic()
         value = read_state(reader, policy)
         record(event="read", power=value.power, brightness_percent=value.brightness,
-               color_temperature_kelvin=value.color_temperature)
+               color_temperature_kelvin=value.color_temperature,
+               read_ms=round((time.monotonic() - started) * 1000))
         return value
 
     def read_after_ack(reader, policy):
