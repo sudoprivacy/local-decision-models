@@ -7,24 +7,13 @@ import socket
 import time
 from dataclasses import dataclass
 
-import psutil
-
 from .contracts import DomainError
+from .lan_interfaces import MAX_INTERFACES, PRIVATE_NETWORKS, LanInterface, lan_interfaces
 
 DISCOVERY_PORT = 1982
 PROBES = (b"YEELIGHT_GATEWAY_CONTROL_DISCOVER", b"YEELIGHT_DEVICE_CONTROL_DISCOVER")
-PRIVATE_NETWORKS = tuple(
-    ipaddress.IPv4Network(value) for value in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
-)
-MAX_INTERFACES = 16
 MAX_GATEWAYS = 16
 MAX_DATAGRAMS = 256
-
-
-@dataclass(frozen=True)
-class LanInterface:
-    address: str
-    network: ipaddress.IPv4Network
 
 
 @dataclass(frozen=True)
@@ -45,38 +34,6 @@ class Discovery:
     gateways: list[Gateway]
     interfaces_checked: int
     interface_failures: int = 0
-
-
-def lan_interfaces(address: str | None = None) -> list[LanInterface]:
-    try:
-        stats = psutil.net_if_stats()
-        addresses = psutil.net_if_addrs()
-    except OSError:
-        raise DomainError("gateway_interface_inspection_failed") from None
-    found = {}
-    for name, rows in addresses.items():
-        if name not in stats or not stats[name].isup:
-            continue
-        for row in rows:
-            if row.family != socket.AF_INET or not row.netmask or row.ptp:
-                continue
-            try:
-                interface = ipaddress.IPv4Interface(f"{row.address}/{row.netmask}")
-            except ValueError:
-                continue
-            if interface.network.prefixlen > 30 or not any(
-                interface.network.subnet_of(private) for private in PRIVATE_NETWORKS
-            ):
-                continue
-            if interface.ip in (interface.network.network_address, interface.network.broadcast_address):
-                continue
-            if address is None or str(interface.ip) == address:
-                found[str(interface.ip)] = LanInterface(str(interface.ip), interface.network)
-    if not found:
-        raise DomainError("gateway_no_active_lan_interface")
-    if len(found) > MAX_INTERFACES:
-        raise DomainError("gateway_too_many_interfaces_select_one")
-    return [found[key] for key in sorted(found)]
 
 
 def parse_discovery(payload: bytes, source: str, interface: LanInterface) -> Gateway | None:

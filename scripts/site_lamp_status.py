@@ -18,7 +18,8 @@ from ldm.site_approval import approval_active
 from ldm.contracts import DomainError
 from ldm.home_profile import build_home_profile
 from ldm.yeelight import YeelightReader
-from ldm.yeelight_discovery import DISCOVERY_PORT, PROBES, discover_gateways, lan_interfaces, parse_discovery
+from ldm.lan_interfaces import lan_interfaces
+from ldm.yeelight_discovery import DISCOVERY_PORT, PROBES, discover_gateways, parse_discovery
 
 
 def select_registered(gateways, identity):

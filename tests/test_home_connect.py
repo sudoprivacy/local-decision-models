@@ -264,11 +264,13 @@ def test_runtime_inside_checkout_is_rejected_before_discovery(monkeypatch):
 
 
 def test_interface_detection_uses_up_connected_rfc1918_networks(monkeypatch):
+    from ldm import lan_interfaces as interfaces
+    monkeypatch.setattr(interfaces, "active_ipv4", interfaces.portable_ipv4)
     def row(address, mask="255.255.255.0", ptp=None):
         return SimpleNamespace(family=socket.AF_INET, address=address, netmask=mask, ptp=ptp)
 
     monkeypatch.setattr(
-        discovery.psutil,
+        interfaces.psutil,
         "net_if_addrs",
         lambda: {
             "wired": [row("192.168.50.10")],
@@ -280,7 +282,7 @@ def test_interface_detection_uses_up_connected_rfc1918_networks(monkeypatch):
         },
     )
     monkeypatch.setattr(
-        discovery.psutil,
+        interfaces.psutil,
         "net_if_stats",
         lambda: {
             name: SimpleNamespace(isup=name != "down")
