@@ -40,6 +40,7 @@ SPECIAL = {
 }
 # Scope keys cannot collide with device labels, which are always strings.
 ROOM_INVENTORY = ("room", "list_devices")
+TARGET_QUESTION = "根据全室状态，应该针对哪台设备，还是需要其他处理？"
 
 
 def room_power_groups(snapshot):
@@ -264,6 +265,16 @@ def contact_observation(text, target, kind, device):
     }
 
 
+def full_inventory_scope(inputs, devices, choose):
+    # Leave a slot for alternatives when the complete room fits in the 16-way head.
+    scopes = {**devices, ROOM_INVENTORY: "列出房间内已登记的设备清单",
+              None: "其他处理：需要澄清、设置未来规则或没有合适能力"}
+    scope, cost = choose(inputs, TARGET_QUESTION, scopes)
+    if scope not in scopes:
+        raise ValueError("unknown room scope")
+    return scope == ROOM_INVENTORY, cost
+
+
 def select_room_action(text, snapshot, choose, *, include_inventory=True, include_groups=False,
                        compact_inventory=False):
     state, kinds = room_state(snapshot)
@@ -279,7 +290,7 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
     if named:
         inputs["原话中精确点名的灯"] = {"网关名称或标签": setting[0], "设备标签": named}
     devices = {name: "选择" + name for name in kinds}
-    question = "根据全室状态，应该针对哪台设备，还是需要其他处理？"
+    question = TARGET_QUESTION
     scope_ms = 0
     if include_groups and room_power_groups(snapshot):
         batch_scope, scope_ms = choose({"用户原话": text}, "请求属于哪一种操作范围？",
@@ -310,14 +321,10 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
     elif include_inventory:
         # The head has 16 slots. Score room scope against visible devices,
         # then use the original target distribution for all device requests.
-        scopes = {**devices, ROOM_INVENTORY: "列出房间内已登记的设备清单",
-                  None: "其他处理：需要澄清、设置未来规则或没有合适能力"}
-        scope, elapsed_scope = choose(inputs, question, scopes)
+        inventory, elapsed_scope = full_inventory_scope(inputs, devices, choose)
         scope_ms += elapsed_scope
-        if scope == ROOM_INVENTORY:
+        if inventory:
             return {"target": "room", "action": "list_devices", "inference_ms": scope_ms}
-        if scope not in scopes:
-            raise ValueError("unknown room scope")
     target, elapsed = choose(inputs, question, {**devices, **SPECIAL})
     action = target
     if target in kinds:
@@ -373,4 +380,9 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
                 )
         action, t = choose(context, question, options)
         elapsed += t
+    if include_inventory and compact_inventory and action == "clarify":
+        inventory, cost = full_inventory_scope(inputs, devices, choose)
+        elapsed += cost
+        if inventory:
+            target, action = "room", "list_devices"
     return {"target": target, "action": action, "inference_ms": scope_ms + elapsed}

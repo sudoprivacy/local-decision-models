@@ -31,6 +31,34 @@ def test_compact_inventory_cannot_dispatch_device_or_group_actions(monkeypatch, 
     assert len(seen) == len(answers)
 
 
+@pytest.mark.parametrize("device_selected", [False, True])
+@pytest.mark.parametrize("list_devices", [False, True])
+def test_ambiguous_compact_read_uses_full_room(monkeypatch, device_selected, list_devices):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    from home_room_selection import ROOM_INVENTORY, select_room_action
+
+    room = {"observed_at": "2026-01-01T00:00:00Z", "devices": [
+        {"label": "灯甲", "product_type": 3, "online": True, "state": {}}
+    ]}
+    raw = " 除了那盏灯，可以介绍一下办公室的设备吗？ "
+    scores = [False] + (["灯甲", "clarify"] if device_selected else ["clarify"])
+    scores.append(ROOM_INVENTORY if list_devices else None)
+    prompts = []
+
+    def choose(state, question, options):
+        assert state["用户原话"] == raw
+        pick = scores[len(prompts)]
+        assert pick in options
+        prompts.append((state, question))
+        return pick, 4
+
+    decision = select_room_action(raw, room, choose, compact_inventory=True)
+    assert "灯甲" in prompts[-1][0]["设备"]
+    assert decision["inference_ms"] == 4 * len(scores)
+    assert decision["action"] == ("list_devices" if list_devices else "clarify")
+    assert decision["target"] == ("room" if list_devices else "灯甲" if device_selected else "clarify")
+
+
 def test_group_score_cannot_expand_one_addressed_contact(monkeypatch):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
     from home_room_selection import select_room_action
