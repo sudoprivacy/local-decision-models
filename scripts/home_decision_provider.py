@@ -300,10 +300,14 @@ class Scorer:
 
         room = {"observed_at": snapshot["observed_at"], "devices": snapshot["devices"]}
         try:
-            selected = select_room_action(text, room, choose, include_inventory=snapshot.get("include_inventory", False),
-                                          include_groups=snapshot.get("include_groups", False),
-                                          completed_power_changes=snapshot.get("completed_power_changes"),
-                                          latest_change=snapshot.get("latest_change"))
+            if "completed_power_changes" in snapshot:
+                from home_recovery_review import state_source_proposal
+
+                selected = state_source_proposal(text, room, snapshot["completed_power_changes"],
+                                                 snapshot["latest_change"], choose)
+            else:
+                selected = select_room_action(text, room, choose, include_inventory=snapshot.get("include_inventory", False),
+                                              include_groups=snapshot.get("include_groups", False))
         except TiedDecision as tie:
             selected = {"target": "clarify", "action": "clarify", "inference_ms": elapsed + tie.elapsed_ms,
                         "reason": "tied_model_scores"}

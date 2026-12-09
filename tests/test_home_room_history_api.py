@@ -38,7 +38,7 @@ def test_invalid_history_rejected_before_inference(field, value):
 def test_messages_and_time_survive_http_request_with_no_device_executor():
     raw = "  撤销上一个已经执行的开关操作  "
     model = object.__new__(provider.Scorer)
-    model.choose = Mock(side_effect=[("restore", 3), ("previous", 5), ("previous", 7)])
+    model.choose = Mock(side_effect=[("history", 3), ("now", 2), ("previous", 5), ("previous", 7)])
     with HTTPServer(("127.0.0.1", 0), provider.Handler) as server:
         server.score = model
         server.authorization = b"Bearer test"
@@ -57,6 +57,6 @@ def test_messages_and_time_survive_http_request_with_no_device_executor():
             worker.join(timeout=5)
     advice = json.loads(reply["choices"][0]["message"]["content"])
     assert (advice["target"], advice["target_power"], advice["action"]) == ("A", False, "review_restore")
-    assert advice["executed"] is False and advice["inference_ms"] == 15
+    assert advice["executed"] is False and advice["inference_ms"] == 17
     assert advice["observed_at"] == observation()["observed_at"]
     assert model.choose.call_args_list[0].args[0]["用户原话"] == raw

@@ -43,13 +43,13 @@ def test_ordinary_inventory_and_deferred_requests_use_the_same_first_question():
 def test_state_source_probe_uses_history_only_when_model_selects_it():
     text = "把灯变回刚才的样子"
     events = [{"label": "A", "before": False, "after": True}]
-    historical = Mock(side_effect=[("history", 3), ("previous", 5), ("previous", 7)])
+    historical = Mock(side_effect=[("history", 3), ("now", 2), ("previous", 5), ("previous", 7)])
     reply = state_source_proposal(text, room(), events, "A", historical)
-    assert reply == {"action": "review_restore", "target": "A", "target_power": False, "inference_ms": 15}
+    assert reply == {"action": "review_restore", "target": "A", "target_power": False, "inference_ms": 17}
     assert historical.call_args_list[0].args[0] == {"用户原话": text}
-    hold = Mock(return_value=("hold", 2))
+    hold = Mock(side_effect=[("history", 2), ("later", 3)])
     assert state_source_proposal(text, room(), events, "A", hold)["action"] == "clarify"
-    assert hold.call_count == 1
+    assert hold.call_count == 2
 
 
 def test_state_source_probe_preserves_normal_room_selection():

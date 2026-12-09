@@ -62,7 +62,7 @@ def recovery_proposal(text, devices, completed, latest, choose):
 
 
 def state_source_proposal(text, snapshot, completed, latest, choose):
-    """Offline comparison: resolve historical intent before deciding single or group scope."""
+    """Resolve the source of the requested state, then score only relevant actions."""
     from home_room_selection import room_state, select_room_action
 
     room_state(snapshot)
@@ -73,9 +73,19 @@ def state_source_proposal(text, snapshot, completed, latest, choose):
         "hold": "现在保持现状；只是讲解、举例、拒绝或延后执行",
     })
     if source == "history":
+        timing, timing_ms = choose({"用户原话": text}, "用户要求在什么时间实际改变设备？", {
+            "now": "要求立即执行这次改变",
+            "later": "要等条件满足或留到稍后执行",
+            "none": "不执行，保持现状，或是在了解、引用做法",
+        })
+        elapsed += timing_ms
+        if timing != "now":
+            return {"target": None, "action": "clarify", "inference_ms": elapsed}
         result = recovery_proposal(text, snapshot["devices"], completed, latest, choose)
-    elif source == "explicit":
+    elif source in ("explicit", "hold"):
         result = select_room_action(text, snapshot, choose, include_inventory=True, include_groups=True)
+        if source == "hold" and result["action"] not in ("read", "read_lux", "read_motion", "list_devices"):
+            return {"target": None, "action": "clarify", "inference_ms": elapsed + result["inference_ms"]}
     else:
         return {"target": None, "action": "clarify", "inference_ms": elapsed}
     return {**result, "inference_ms": elapsed + result["inference_ms"]}
