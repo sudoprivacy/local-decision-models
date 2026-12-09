@@ -1,9 +1,11 @@
+import json
 import sys
 import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from home_curtain_position_review import choose_curtain_position, review_curtain_request
+from home_curtain_training_rows import training_rows
 
 
 class CurtainPositionReviewTests(unittest.TestCase):
@@ -59,6 +61,21 @@ class CurtainPositionReviewTests(unittest.TestCase):
             self.assertEqual(advice, expected)
             self.assertEqual(calls, [intent, value] if intent == "move" else [intent])
             self.assertEqual(elapsed, len(calls) * 20)
+
+
+    def test_training_gold_tracks_option_order_and_unspecified_targets(self):
+        obs = {"position": 25, "target": 25, "online": True, "calibrated": True}
+        for reverse in (False, True):
+            for intent, goal, expected in [
+                ("move", 75, "目标开度是 75%"),
+                ("move", None, "原话另有数值、相对变化或没有唯一明确终点"),
+                ("read", None, "询问状态、方法、可行性或原因"),
+            ]:
+                rows = training_rows("屋主原话", obs, [25, 75], intent, goal, reverse=reverse)
+                self.assertEqual(len(rows), 2 if intent == "move" else 1)
+                self.assertTrue(all(json.loads(r["state"])["user_request"] == "屋主原话" for r in rows))
+                question, = rows[-1]["questions"]
+                self.assertEqual(question["options"][question["gold"]], expected)
 
 
 if __name__ == "__main__":
