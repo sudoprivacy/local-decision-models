@@ -165,7 +165,7 @@ def latest_item(db, policy, name, handle, code=None):
     for (data,) in rows:
         receipt = json.loads(data)
         if receipt.get("lamp_name") == name and receipt.get("target_handle") == handle:
-            if receipt.get("status") in ("applied", "restored") and receipt.get("gateway_ack") is True:
+            if receipt.get("status") in ("applied", "restored", "power_observed") and receipt.get("gateway_ack") is True:
                 return receipt
     return None
 

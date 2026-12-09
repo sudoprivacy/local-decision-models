@@ -59,6 +59,111 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
         )
         return self.route(request).result[0].content
 
+    def test_room_turn_off_uses_raw_score_without_open_history(self):
+        from datetime import UTC, datetime
+        from unittest.mock import Mock
+        from langchain_core.messages import AIMessage, HumanMessage
+        from office_middleware_test.lamp_score_receipt import verify_named, lamp_context
+
+        ns = self.route.__globals__
+        key = self.binding.with_suffix(".key")
+        key.write_bytes(b"synthetic-office-score-key" * 2)
+        identity = "a" * 64
+        policy = dict(actor="test-user", thread="test-thread", room_advice=True, room_named_lamp_control=True,
+                      web_score_key_file=str(key), service_key="fixture", host="127.0.0.1", port=18770)
+        self.binding.write_text(json.dumps(policy))
+        name = "合成灯"
+        words = "  请关闭办公室的合成灯！  "
+        sampled = datetime.now(UTC).isoformat()
+        row = dict(label="灯1", display_name=name, product_type=3, state={"power":True}, online=True)
+        snap = dict(devices=[row], observed_at=sampled, absolute_lamp_power=True,
+                    lamp_bindings={name:dict(bound=True,target_handle=identity)})
+        model = Mock(model_name="home-decision-9b", openai_api_base="http://127.0.0.1:18769/v1")
+        model.invoke.return_value = AIMessage(content=json.dumps(dict(mode="advice",model="home-decision-9b",
+            executed=False, target="灯1",action="turn_off", observed_at=sampled, inference_ms=17)))
+        request = SimpleNamespace(model=model,state={"messages":[HumanMessage(content=words,id="fresh")]})
+        receipt = dict(environment="fixture",lamp_name=name,target_handle=identity,message="fresh",
+                       model_action="turn_off",requested_power=False,power_after=False,gateway_ack=True,
+                       executed=True,status="power_observed")
+        with patch.dict(ns, read_status=Mock(return_value=snap)), patch.object(ns["http"].client, "HTTPConnection") as http:
+            conn = http.return_value
+            resp = conn.getresponse.return_value
+            resp.status=200
+            resp.read.return_value=json.dumps(receipt).encode()
+            reply=self.route(request).result[0]
+            self.assertIn("已读回关闭",reply.content)
+            frame, original = model.invoke.call_args.args[0]
+            self.assertEqual(original.content,words)
+            self.assertNotIn("absolute_lamp_power",frame.content)
+            self.assertEqual(model.invoke.call_count,1)
+            method,path,data,_=conn.request.call_args.args
+            self.assertEqual((method,path),("POST","/absolute-lamp-turn"))
+            body=json.loads(data)
+            self.assertEqual(body["text"],words)
+            self.assertNotIn("restore_for",body)
+            verify_named(key,body["advice"],lamp_context("test-user","test-thread","fresh",words,identity),name)
+            resp.read.return_value=json.dumps({**receipt,"gateway_ack":False}).encode()
+            self.assertNotIn("已读回关闭",self.route(request).result[0].content)
+
+    def test_group_absolute_off_scores_original_for_each_child_and_needs_no_open_receipts(self):
+        from datetime import UTC, datetime
+        from unittest.mock import Mock
+        from langchain_core.messages import AIMessage
+        from office_middleware_test.lamp_score_receipt import verify_named, lamp_context
+
+        ns = self.route.__globals__
+        key = self.binding.with_suffix(".key")
+        key.write_bytes(b"synthetic-office-score-key" * 2)
+        policy = dict(actor="test-user", thread="test-thread", room_batch_control=True, room_named_lamp_control=True,
+                      web_score_key_file=str(key), service_key="fixture", host="127.0.0.1", port=18770)
+        names = ("灯带1", "灯带2")
+        rows = [dict(label=name, display_name=name, product_type=3, state={"power": i==0}, online=True)
+                for i,name in enumerate(names)]
+        handles = {name:str(i)*64 for i,name in enumerate(names)}
+        bindings = {name:{"target_handle":handle,"bound":True} for name,handle in handles.items()}
+        snap = dict(devices=rows, observed_at=datetime.now(UTC).isoformat(), absolute_lamp_power=True, lamp_bindings=bindings)
+        text = "两条灯带都熄了吧"
+        plan = dict(text=text, group="全部灯带", action="turn_off", members=[dict(label=n,name=n) for n in names],
+                    lamp_handles=handles)
+        model = Mock(model_name="home-decision-9b", openai_api_base="http://127.0.0.1:18769/v1")
+        def score(inputs, **kwargs):
+            frame, user = inputs
+            self.assertEqual(user.content, text)
+            obs = json.loads(frame.content.split(chr(10),1)[1])
+            return AIMessage(content=json.dumps(dict(model="home-decision-9b",mode="advice",executed=False,
+                lamp_name=obs["lamp_name"], power_before=obs["power"],inference_ms=3,
+                model_action="turn_off" if obs["power"] else "keep")))
+        model.invoke.side_effect = score
+        seen = []
+        def connection(*args, **kwargs):
+            conn=Mock()
+            def post(method, path, data, headers):
+                self.assertEqual((method, path),("POST","/absolute-lamp-turn"))
+                body=json.loads(data)
+                self.assertEqual(body["text"],text)
+                self.assertNotIn("restore_for",body)
+                name=body["advice"]["lamp_name"]
+                handle=handles[name]
+                self.assertEqual(body["target_handle"],handle)
+                verify_named(key,body["advice"],lamp_context(policy["actor"],policy["thread"],body["message"],text,handle),name)
+                seen.append((name,body["message"]))
+                write=body["advice"]["power_before"]
+                response=dict(message=body["message"],lamp_name=name,environment="fixture",target_handle=handle,
+                    model_action=body["advice"]["model_action"],requested_power=False,power_after=False,
+                    status="power_observed" if write else "already_at_state",executed=write)
+                if write: response["gateway_ack"]=True
+                conn.getresponse.return_value.status=200
+                conn.getresponse.return_value.read.return_value=json.dumps(response).encode()
+            conn.request.side_effect=post
+            return conn
+        with patch.dict(ns,read_status=Mock(return_value=snap)), patch.object(ns["http"].client,"HTTPConnection",connection):
+            reply=ns["execute_room_batch"](SimpleNamespace(model=model),policy,"group-child-test",[],reviewed_plan=plan)
+        self.assertIn("网关已确认并读回", reply.result[0].content)
+        self.assertIn("已是目标状态", reply.result[0].content)
+        self.assertEqual([name for name,_ in seen],list(names))
+        self.assertEqual(len(set(child for _,child in seen)),2)
+        self.assertEqual(model.invoke.call_count,2)
+
     def test_registered_thread_without_its_employee_cannot_fall_through_to_mock_preview(self):
         import asyncio
         from unittest.mock import AsyncMock, Mock
