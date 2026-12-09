@@ -227,6 +227,10 @@ def reconcile_closed_open(config, call_device=device, *, close_expired=False):
     return {"status": "independent_recovery_verified", "device_commands_sent": 0}
 
 
+def create_supersession_table(db):
+    db.execute("CREATE TABLE IF NOT EXISTS absolute_closures (trial TEXT PRIMARY KEY, message TEXT NOT NULL)")
+
+
 def reserve_repeatable(db, config, message, opening, restore_for):
     """Bind this message to exactly one open/restore cycle, including rejected requests."""
     kind = "open" if opening else "restore"
@@ -264,10 +268,12 @@ def reserve_repeatable(db, config, message, opening, restore_for):
         if db.execute("SELECT 1 FROM trials WHERE grant_id=?", (enrollment,)).fetchone():
             raise PermissionError("register a separate repeatable grant")
         create_recovery_table(db)
+        create_supersession_table(db)
         latest = db.execute(
-            "SELECT m.message,m.cycle,t.receipt,r.receipt,v.trial_id FROM grant_messages m "
+            "SELECT m.message,m.cycle,t.receipt,r.receipt,COALESCE(v.trial_id,a.trial) FROM grant_messages m "
             "LEFT JOIN trials t ON t.grant_id=m.cycle LEFT JOIN restorations r ON r.grant_id=m.cycle "
             "LEFT JOIN verified_recoveries v ON v.cycle=m.cycle "
+            "LEFT JOIN prepared p ON p.grant_id=m.cycle LEFT JOIN absolute_closures a ON a.trial=p.trial_id "
             "WHERE m.enrollment=? AND m.kind='open' AND m.refusal IS NULL ORDER BY m.rowid DESC LIMIT 1",
             (enrollment,),
         ).fetchone()
@@ -583,6 +589,13 @@ def absolute_lamp_turn(config, request, call_device, still_enrolled, read=None):
         return {**receipt, "status": "already_at_state", "power_after": goal, "executed": False}
     if (field.get("status") == "applied" and before is not goal and field.get("write_attempts_upper_bound") == 1
             and field.get("last_write_acknowledged") is True):
+        previous = field.get("superseded_trial")
+        if not goal and previous is not None:
+            if not isinstance(previous, str) or not re.fullmatch("[0-9a-f]{32}", previous):
+                return {**receipt, "status": "pending_reconciliation", "executed": None}
+            with closing(sqlite3.connect(local["ledger"], timeout=5)) as db, db:
+                create_supersession_table(db)
+                db.execute("INSERT OR IGNORE INTO absolute_closures VALUES (?,?)", (previous, message))
         return {**receipt, "status": "power_observed", "power_after": goal, "gateway_ack": True, "executed": True}
     return {**receipt, "status": "pending_reconciliation", "executed": None}
 

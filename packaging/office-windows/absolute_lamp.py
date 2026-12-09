@@ -6,6 +6,23 @@ import secrets
 import time
 
 
+def prepare_after_absolute_off(prepare, db, policy, previous, wanted):
+    """A confirmed absolute OFF can be followed by a regular open on the same lamp."""
+    if (previous is None or previous["binding"] != policy.binding() or previous["phase"] != "applied"
+            or previous["wanted"] or previous["attempts"] != 1 or previous["ack"] != 1
+            or not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='absolute_power_messages'").fetchone()):
+        return prepare(db, policy, previous, wanted)
+    absolute = db.execute("SELECT receipt FROM absolute_power_messages WHERE trial=? AND binding=? AND goal=0",
+                          (previous["id"], policy.binding())).fetchone()
+    if not absolute or not absolute[0] or json.loads(absolute[0]).get("status") != "applied":
+        return prepare(db, policy, previous, wanted)
+    # The caller holds the physical lamp lock. Preserve the confirmed receipt on replay.
+    prepared = prepare(db, policy, None, wanted)
+    with db:
+        db.execute("UPDATE trials SET phase='superseded' WHERE id=?", (previous["id"],))
+    return prepared
+
+
 def set_power(field, token, target, message, context, before, goal):
     if (not all(isinstance(s, str) and re.fullmatch("[0-9a-f]{64}", s) for s in (message, context))
             or type(before) is not bool or type(goal) is not bool):
@@ -21,6 +38,7 @@ def set_power(field, token, target, message, context, before, goal):
         db.execute("""CREATE TABLE IF NOT EXISTS absolute_power_messages (
             message TEXT PRIMARY KEY, context TEXT NOT NULL, binding TEXT NOT NULL,
             before_power INTEGER NOT NULL, goal INTEGER NOT NULL, trial TEXT, receipt TEXT)""")
+        db.execute("CREATE TABLE IF NOT EXISTS absolute_superseded (trial TEXT PRIMARY KEY, previous TEXT NOT NULL)")
         stored = db.execute("SELECT * FROM absolute_power_messages WHERE message=?", (message,)).fetchone()
         if stored:
             if (stored["context"], stored["binding"], stored["before_power"], stored["goal"]) != (
@@ -30,7 +48,14 @@ def set_power(field, token, target, message, context, before, goal):
             if stored["receipt"]:
                 return json.loads(stored["receipt"])
             # The process may have stopped after reserving a write. Never dispatch it twice.
-            return field._receipt(db, stored["trial"])
+            recovered = field._receipt(db, stored["trial"])
+            if recovered.get("status") == "applied" and recovered.get("last_write_acknowledged") is True:
+                prior = db.execute("SELECT previous FROM absolute_superseded WHERE trial=?", (stored["trial"],)).fetchone()
+                if prior:
+                    recovered["superseded_trial"] = prior[0]
+                with db:
+                    db.execute("UPDATE absolute_power_messages SET receipt=? WHERE message=?", (json.dumps(recovered), message))
+            return recovered
 
         with db:
             db.execute("CREATE TABLE IF NOT EXISTS lamp_bindings(binding TEXT PRIMARY KEY, physical TEXT NOT NULL)")
@@ -59,9 +84,11 @@ def set_power(field, token, target, message, context, before, goal):
 
             # Supersede the earlier plan and reserve the new one atomically.
             # Preserve its actual ACK, attempts, baseline and original expiry for audit.
-            if previous and previous["phase"] not in field.TERMINAL:
-                db.execute("UPDATE trials SET phase='superseded' WHERE id=?", (previous["id"],))
             trial = secrets.token_hex(16)
+            superseded = previous["id"] if previous and previous["phase"] not in field.TERMINAL else None
+            if superseded:
+                db.execute("INSERT INTO absolute_superseded VALUES (?,?)", (trial, superseded))
+                db.execute("UPDATE trials SET phase='superseded' WHERE id=?", (previous["id"],))
             db.execute("INSERT INTO trials(id,binding,initial,wanted,expires,phase) VALUES(?,?,?,?,?,'prepared')",
                        (trial, binding, initial.model_dump_json(by_alias=True), goal, time.time() + field.PLAN_SECONDS))
             db.execute("INSERT INTO absolute_power_messages VALUES (?,?,?,?,?,?,NULL)",
@@ -69,6 +96,8 @@ def set_power(field, token, target, message, context, before, goal):
 
         row = db.execute("SELECT * FROM trials WHERE id=?", (trial,)).fetchone()
         receipt = field._act(db, policy, row, "apply", trial, authorize)
+        if superseded:
+            receipt["superseded_trial"] = superseded
         with db:
             db.execute("UPDATE absolute_power_messages SET receipt=? WHERE message=?", (json.dumps(receipt), message))
         return receipt

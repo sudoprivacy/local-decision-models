@@ -52,7 +52,7 @@ def office(tmp_path, monkeypatch):
     score_key.write_bytes(b"test-only-scoring-key" * 3)
     cfg = dict(actor="employee", thread="room", target={**target, "product_type": 3}, grant_mode="repeatable",
                lamp_cli=["field", NAMED_LAMP_RELEASE], expires_at=time.time() + 600, environment="fixture",
-               web_score_key_file=score_key)
+               web_score_key_file=score_key, grant="test-grant", ledger=str(tmp_path / "site.sqlite"))
     with MockGateway() as gateway:
         node = gateway.nodes[0]
         node.update(n="测试灯", roomid=201)
@@ -79,7 +79,10 @@ def office(tmp_path, monkeypatch):
                 req["text"] += "。"
             return absolute_lamp_turn(cfg, req, call_device, lambda: True, read=read)
 
-        yield gateway, turn, lambda action, **kw: field.lamp_command(token, action, **kw), policy_root
+        def legacy(action, **kw):
+            return field.lamp_command(token, action, **kw)
+        legacy.config, legacy.call = cfg, call_device
+        yield gateway, turn, legacy, policy_root
 
 
 def test_absolute_off_without_prior_message_and_durable_replay(office):
@@ -126,3 +129,17 @@ def test_pending_native_write_cannot_be_superseded(office):
         db.execute("UPDATE trials SET phase='applying', attempts=1 WHERE id=?", (trial,))
     assert turn("test", "请熄灯", True, "turn_off")["executed"] is None
     assert gw.nodes[0]["params"]["p"] is True and gw.mock_commands_sent == 0
+
+def test_regular_open_after_absolute_off_still_supports_undo(office):
+    from site_lamp_turn import run_turn, RESTORE_REQUEST
+    gw, turn, legacy, _ = office
+    gw.nodes[0]["params"]["p"] = False
+    def request(message, raw, **extra):
+        return run_turn(legacy.config, dict(actor="employee", thread="room", message=message, text=raw, **extra),
+                        legacy.call, lambda *_: {"model_action":"turn_on", "inference_ms":4})
+    assert request("old", "打开办公室演示灯")["status"] == "applied"
+    assert turn("off", "把它熄掉吧", True, "turn_off")["power_after"] is False
+    assert request("undo-old", RESTORE_REQUEST, restore_for="old")["status"] == "restore_unmatched"
+    assert request("fresh", "打开办公室演示灯")["restore_ref"] == "fresh"
+    assert request("undo-fresh", RESTORE_REQUEST, restore_for="fresh")["status"] == "restored"
+    assert gw.nodes[0]["params"]["p"] is False and gw.mock_commands_sent == 4

@@ -37,6 +37,16 @@ def run(field, args):
                              "WHERE t.id=? AND b.physical=?", (args[-1], policy.physical_key())).fetchone()
         print(json.dumps(field._receipt_row(row)))
         return 0
+    if command[:1] == ["prepare"] and hasattr(field, "_selected_policy") and hasattr(field, "_prepare"):
+        from functools import partial
+        from absolute_lamp import prepare_after_absolute_off
+
+        original = field._prepare
+        field._prepare = partial(prepare_after_absolute_off, original)
+        try:
+            return field.main(args)
+        finally:
+            field._prepare = original
     if not absolute and not (len(args) >= 3 and args[-3] in ("apply", "restore") and args[-2] == "--confirm"):
         return field.main(args)
 

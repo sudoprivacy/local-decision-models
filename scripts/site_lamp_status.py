@@ -217,7 +217,12 @@ def observe_devices(config, *, for_model=False, include_backlight=False, reader=
                         **({"target_handle": handle} if handle is not None else {}),
                     }
         devices.append(device)
-    return {"devices": devices, "observed_at": when, **({"lamp_bindings": lamp_bindings} if for_model else {})}
+    result = {"devices": devices, "observed_at": when}
+    if for_model:
+        result["lamp_bindings"] = lamp_bindings
+        if config.get("additional_lamps"):
+            result["absolute_lamp_power"] = True
+    return result
 
 
 def named_lamps(config, *, reader=None):
