@@ -31,13 +31,14 @@ class RecoveryReviewTests(unittest.TestCase):
     def test_newest_and_explicit_target_can_be_different(self):
         for selected, wanted in [("previous", "A"), (1, "B")]:
             with self.subTest(selected=selected):
-                answer = self.propose("undo", "undo", selected, selected)
+                answer = self.propose("undo", "undo", selected, selected, "yes", "yes")
                 self.assertEqual(answer, {"action": "review_restore", "target": wanted,
-                                          "target_power": False, "inference_ms": 40})
+                                          "target_power": False, "inference_ms": 60})
                 calls = self.choose.call_args_list
                 self.assertTrue(all(call.args[0]["员工原话"] == self.raw for call in calls))
                 self.assertEqual(list(calls[2].args[2]), list(reversed(calls[3].args[2])))
-                self.assertEqual(len(calls[0].args[0]["本对话的已完成操作"]), 2)
+                self.assertEqual(calls[0].args[0], {"员工原话": self.raw})
+                self.assertEqual(calls[4].args[0]["拟撤销的已完成操作"]["操作对象"], wanted)
 
     def test_missing_receipt_or_conflicting_reference(self):
         self.events.pop()
@@ -66,3 +67,7 @@ class RecoveryReviewTests(unittest.TestCase):
     def test_question_has_no_referent_vote(self):
         self.assertEqual(self.propose("question", "question"),
                          {"action": "question", "target": None, "inference_ms": 20})
+
+    def test_proposal_must_match_the_utterance_and_the_completed_change(self):
+        for votes in [("yes", "no"), ("no", "no")]:
+            self.assertEqual(self.propose("undo", "undo", 0, 0, *votes)["action"], "clarify")
