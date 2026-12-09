@@ -264,7 +264,8 @@ def contact_observation(text, target, kind, device):
     }
 
 
-def select_room_action(text, snapshot, choose, *, include_inventory=True, include_groups=False):
+def select_room_action(text, snapshot, choose, *, include_inventory=True, include_groups=False,
+                       completed_power_changes=None, latest_change=None):
     state, kinds = room_state(snapshot)
     backlight = "背光" in text
     if backlight:
@@ -280,7 +281,29 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
     devices = {name: "选择" + name for name in kinds}
     question = "根据全室状态，应该针对哪台设备，还是需要其他处理？"
     scope_ms = 0
-    if include_groups and room_power_groups(snapshot):
+    groups_available = include_groups and bool(room_power_groups(snapshot))
+    if completed_power_changes is not None:
+        from home_recovery_review import recovery_proposal
+
+        options = {
+            "ordinary": "按原话查询现场或控制一个设备，所需目标状态由本次请求给出",
+            "restore": "现在撤销已完成的一次灯具开关操作，恢复到那次操作前的状态",
+            "hold": "只是在讨论、否定或推迟撤销，当前不执行恢复",
+        }
+        if groups_available:
+            options["group"] = "现在同时控制多盏灯或多个触点"
+        scope, scope_ms = choose({"用户原话": text}, "这次请求需要怎样处理？", options)
+        if scope == "restore":
+            answer = recovery_proposal(text, snapshot["devices"], completed_power_changes, latest_change, choose)
+            answer["inference_ms"] += scope_ms
+            return answer
+        if scope == "group" and groups_available:
+            answer = select_power_group(text, snapshot, choose)
+            answer["inference_ms"] += scope_ms
+            return answer
+        if scope != "ordinary":
+            return {"target": None, "action": "clarify", "inference_ms": scope_ms}
+    elif groups_available:
         batch_scope, scope_ms = choose({"用户原话": text}, "请求属于哪一种操作范围？",
                                        {True: "批量操作：开关全部同类灯具；闭合或断开多个面板或继电器的触点",
                                         False: "其他请求：单个设备、查询、否定、将来执行或没有要求立即操作"})
