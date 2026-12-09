@@ -42,6 +42,41 @@ def historical_reference(text, device_rows, completed, latest, choose, *, check_
     return _resolve(devices, receipts, latest, choices, reference, elapsed)
 
 
+def reference_kind_question(text):
+    return {"员工原话": text}, "这句话现在要做哪件事？", {
+        "named": "还原指定灯具过去的开关操作，按灯名找记录",
+        "previous": "撤回最后完成的那一步，按时间找记录",
+        "current": "处理普通设备查询或指令，目标不依赖过去的操作",
+        "hold": "只解释、保持、稍后处理，或没有要求现在执行的动作",
+    }
+
+
+def named_reference_question(text, devices):
+    lamps = [row for row in devices if row["product_type"] == 3]
+    choices = {i: row.get("display_name", row["label"]) + ("（办公室演示灯）" if row.get("demo_lamp") else "")
+               for i, row in enumerate(lamps)}
+    choices["unknown"] = "没有唯一对应的灯"
+    return {"员工原话": text}, "员工要求还原哪一盏灯？", choices
+
+
+def resolve_split_reference(text, room, completed, latest, choose):
+    """Score the type of reference before asking for the name of a particular lamp."""
+    from home_room_selection import room_state, select_room_action
+
+    room_state(room)
+    devices, receipts = indexed_power_changes(room["devices"], completed, latest)
+    kind, elapsed = choose(*reference_kind_question(text))
+    if kind == "current":
+        answer = select_room_action(text, room, choose, include_inventory=True, include_groups=True)
+        return {**answer, "inference_ms": elapsed + answer["inference_ms"]}
+    if kind == "named":
+        state, question, choices = named_reference_question(text, room["devices"])
+        index, name_ms = choose(state, question, choices)
+        return _resolve(devices, receipts, latest, choices, index if type(index) is int else None, elapsed + name_ms)
+    return _resolve(devices, receipts, latest, {}, "previous" if kind == "previous" else None, elapsed)
+
+
+
 def _resolve(devices, receipts, latest, choices, reference, elapsed):
     lamps = [row for row in devices.values() if row["product_type"] == 3]
     if reference == "previous":

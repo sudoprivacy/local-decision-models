@@ -110,6 +110,28 @@ def test_timed_history_only_resolves_a_receipt_for_an_immediate_request():
     assert result == dict(target=None, action="clarify", inference_ms=36)
 
 
+def test_split_reference_uses_latest_only_when_the_reference_kind_is_previous():
+    from home_power_reference import resolve_split_reference
+
+    snapshot = room()
+    snapshot["devices"][0]["display_name"] = "布灯"
+    snapshot["devices"][1]["display_name"] = "石灯"
+    events = [dict(label="A", before=False, after=True), dict(label="B", before=True, after=False)]
+    for latest in ("A", "B"):
+        text = "把石灯那次还原"
+        named = Mock(side_effect=[("named", 3), (1, 5)])
+        answer = resolve_split_reference(text, snapshot, events, latest, named)
+        assert (answer["target"], answer["target_power"], answer["inference_ms"]) == ("B", True, 8)
+        assert all(args.args[0] == {"员工原话": text} for args in named.call_args_list)
+        recent = Mock(return_value=("previous", 4))
+        answer = resolve_split_reference("撤掉最后一步", snapshot, events, latest, recent)
+        assert (answer["target"], answer["target_power"]) == (latest, latest == "B")
+        recent.assert_called_once()
+    unknown = Mock(side_effect=[("named", 3), ("unknown", 5)])
+    assert resolve_split_reference("还原门外的灯", snapshot, events, "A", unknown)["action"] == "clarify"
+
+
+
 def test_two_orders_must_agree_on_which_receipt_to_use():
     choose = Mock(side_effect=[(1, 8), ("previous", 6)])
     result = historical_reference("撤回电源变更", room()["devices"], [dict(label="B", before=True, after=False)],
