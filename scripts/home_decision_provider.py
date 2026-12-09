@@ -23,6 +23,7 @@ DEVICE_QUERY_PREFIX = "residential.device.query.v1\n"
 ROOM_OBSERVATION_PREFIX = "residential.room.observation.v1\n"
 ROOM_INVENTORY_PREFIX = "residential.room.observation.v2\n"
 ROOM_GROUP_PREFIX = "residential.room.observation.v3\n"
+ROOM_HISTORY_PREFIX = "residential.room.observation.v4\n"
 CHANNEL_OBSERVATION_PREFIX = "residential.channel.observation.v1\n"
 
 
@@ -41,14 +42,26 @@ def read_observation(messages):
         raise ValueError("one observation and one user turn required")
     if not frames[0].startswith((
         OBSERVATION_PREFIX, CURTAIN_OBSERVATION_PREFIX, DEVICE_QUERY_PREFIX,
-        CHANNEL_OBSERVATION_PREFIX, ROOM_OBSERVATION_PREFIX, ROOM_INVENTORY_PREFIX, ROOM_GROUP_PREFIX,
+        CHANNEL_OBSERVATION_PREFIX, ROOM_OBSERVATION_PREFIX, ROOM_INVENTORY_PREFIX, ROOM_GROUP_PREFIX, ROOM_HISTORY_PREFIX,
     )):
         raise ValueError("unsupported residential observation schema")
-    if frames[0].startswith((ROOM_OBSERVATION_PREFIX, ROOM_INVENTORY_PREFIX, ROOM_GROUP_PREFIX)):
+    if frames[0].startswith((ROOM_OBSERVATION_PREFIX, ROOM_INVENTORY_PREFIX, ROOM_GROUP_PREFIX, ROOM_HISTORY_PREFIX)):
         from home_room_selection import room_state
 
         prefix, payload = frames[0].split("\n", 1)
         obs = json.loads(payload)
+        if prefix + "\n" == ROOM_HISTORY_PREFIX:
+            from home_recovery_review import indexed_power_changes
+
+            if (messages[0].get("role") != "system" or messages[1].get("role") != "user"
+                    or not isinstance(obs, dict)
+                    or set(obs) != {"devices", "observed_at", "completed_power_changes", "latest_change"}):
+                raise ValueError("expected a room observation and its completed power changes")
+            changes, latest = obs.pop("completed_power_changes"), obs.pop("latest_change")
+            room_state(obs)
+            indexed_power_changes(obs["devices"], changes, latest)
+            return {**obs, "completed_power_changes": changes, "latest_change": latest,
+                    "include_inventory": True, "include_groups": True}
         room_state(obs)
         if prefix + "\n" in (ROOM_INVENTORY_PREFIX, ROOM_GROUP_PREFIX):
             obs["include_inventory"] = True
@@ -288,7 +301,9 @@ class Scorer:
         room = {"observed_at": snapshot["observed_at"], "devices": snapshot["devices"]}
         try:
             selected = select_room_action(text, room, choose, include_inventory=snapshot.get("include_inventory", False),
-                                          include_groups=snapshot.get("include_groups", False))
+                                          include_groups=snapshot.get("include_groups", False),
+                                          completed_power_changes=snapshot.get("completed_power_changes"),
+                                          latest_change=snapshot.get("latest_change"))
         except TiedDecision as tie:
             selected = {"target": "clarify", "action": "clarify", "inference_ms": elapsed + tie.elapsed_ms,
                         "reason": "tied_model_scores"}

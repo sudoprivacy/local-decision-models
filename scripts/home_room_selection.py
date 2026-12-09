@@ -264,6 +264,18 @@ def contact_observation(text, target, kind, device):
     }
 
 
+def power_history_scope(text, groups_available):
+    """Use the same raw employee message and choices for supervised training and room inference."""
+    options = {
+        "ordinary": "本次明确指定的操作、目标数值，或查询设备清单、当前读数",
+        "restore": "现在回到上一次实际改变以前的状态；要查当时的回执才能知道开还是关",
+        "hold": "否定、暂缓、将来的计划，或只想了解撤销的做法；无需现在改变设备",
+    }
+    if groups_available:
+        options["group"] = "现在对一组设备执行本次指定的开关动作，而非还原过去的操作"
+    return {"用户原话": text}, "按这句话，用户希望从哪里确定这次的目标状态？", options
+
+
 def select_room_action(text, snapshot, choose, *, include_inventory=True, include_groups=False,
                        completed_power_changes=None, latest_change=None):
     state, kinds = room_state(snapshot)
@@ -285,14 +297,7 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
     if completed_power_changes is not None:
         from home_recovery_review import recovery_proposal
 
-        options = {
-            "ordinary": "按原话查询现场或控制一个设备，所需目标状态由本次请求给出",
-            "restore": "现在撤销已完成的一次灯具开关操作，恢复到那次操作前的状态",
-            "hold": "只是在讨论、否定或推迟撤销，当前不执行恢复",
-        }
-        if groups_available:
-            options["group"] = "现在同时控制多盏灯或多个触点"
-        scope, scope_ms = choose({"用户原话": text}, "这次请求需要怎样处理？", options)
+        scope, scope_ms = choose(*power_history_scope(text, groups_available))
         if scope == "restore":
             answer = recovery_proposal(text, snapshot["devices"], completed_power_changes, latest_change, choose)
             answer["inference_ms"] += scope_ms

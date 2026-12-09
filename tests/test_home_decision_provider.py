@@ -233,7 +233,7 @@ def test_room_model_keeps_all_observations_and_original_turn(monkeypatch):
 
 def test_unknown_room_schema_does_not_fall_back_to_the_synthetic_preview():
     messages = [
-        {"role": "system", "content": "residential.room.observation.v4\n{}"},
+        {"role": "system", "content": "residential.room.observation.v5\n{}"},
         {"role": "user", "content": "我觉得有点暗"},
     ]
     with pytest.raises(ValueError, match="unsupported residential observation schema"):

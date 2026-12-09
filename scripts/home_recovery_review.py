@@ -1,7 +1,11 @@
 """Resolve requests about completed power changes using the residential decision head."""
 
-def recovery_proposal(text, devices, completed, latest, choose):
-    """Return advice only. Receipt IDs, native confirmations and hardware live outside this scorer."""
+def indexed_power_changes(devices, completed, latest):
+    """Validate the limited history that can enter the model-facing room observation."""
+    if (not isinstance(completed, list) or len(completed) > len(devices)
+            or (latest is not None and not isinstance(latest, str))
+            or any(not isinstance(e, dict) or not isinstance(e.get("label"), str) for e in completed)):
+        raise ValueError("invalid completed lamp changes")
     by_label = {row["label"]: row for row in devices}
     receipts = {event["label"]: event for event in completed}
     if len(by_label) != len(devices) or len(receipts) != len(completed) or receipts.keys() - by_label.keys():
@@ -13,6 +17,12 @@ def recovery_proposal(text, devices, completed, latest, choose):
                 or type(event["after"]) is not bool or event["before"] is event["after"]
                 or by_label[event["label"]]["product_type"] != 3):
             raise ValueError("expected a completed lamp power change")
+    return by_label, receipts
+
+
+def recovery_proposal(text, devices, completed, latest, choose):
+    """Return advice only. Receipt IDs, native confirmations and hardware live outside this scorer."""
+    by_label, receipts = indexed_power_changes(devices, completed, latest)
     cost = 0
 
     def agree(state, question, candidates):
