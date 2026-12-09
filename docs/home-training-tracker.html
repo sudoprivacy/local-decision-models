@@ -223,6 +223,11 @@
     <div class="metrics" aria-label="第 27 轮模型诊断与办公室单灯试验"><div class="metric"><strong>496<span>/ 528</span></strong><b>重复旧样本组</b><small>新合成状态 · 四种顺序全对</small></div><div class="metric"><strong>528<span>/ 528</span></strong><b>新增覆盖组</b><small>相同标签数量、采样与训练预算</small></div><div class="metric"><strong>1</strong><b>相对第 21 轮历史退步</b><small>逐个状态检查全部已提供顺序</small></div><div class="metric"><strong>2</strong><b>办公室单灯试验</b><small>人工指定，开灯与恢复各 1 条命令</small></div></div>
 
     <section id="overview" aria-labelledby="overview-title">
+      <div class="update-note" id="office-curtain-spoken-units-1209">
+        <strong>12 月 9 日 · 84 条窗帘原话实测，模型能读懂更多分数，也会把引述或未登记开度当成命令</strong>
+        <p>在役 9B 沿用原权重。给候选位置补充等价成数和分数，并要求正序、逆序两次选择同一位置后，三组合成场景中应移动的正确建议从 12/28 增至 23/28，应保持的误建议仍是 5/56。独立的 24 条里正确移动从 3/10 增至 9/10，14 条应保持的误建议从 3 增至 4。窗帘专项评分中位数从 155 增至 409 毫秒。</p>
+        <p>误判包括教程、引述和未登记的目标值。测试仅产生建议，办公室继续用原路径。下一步分开验证原话中的数值与允许执行的位置，重点复测未登记值和引用句。<a href="https://github.com/sudoprivacy/local-decision-models/commit/fd6df96db03dc6b053723709250902ba518c5be5">实验代码与定向测试</a></p>
+      </div>
       <div class="update-note" id="office-adapter-inference-merge-1209">
         <strong>12 月 9 日 · 提前合并在役 LoRA 让评分更快，一项歧义决策发生变化</strong>
         <p>在断开执行器的 DGX 对照中，初筛 28 项有 27 项更快，1 项输出变化。扩大到 189 个历史情境，两版均通过 185 项，耗时中位数从 588.6 降至 547.9 毫秒。一次「请求澄清」变成「读取」，办公室保留原推理路径。</p>
