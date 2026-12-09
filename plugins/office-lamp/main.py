@@ -1052,6 +1052,20 @@ def finish_review(request, policy, message, text, history, saved):
 
 
 def route_room(request, policy, text, message, history):
+    started = time.perf_counter()
+    phases = {"entered_at_ms": time.time_ns() // 1_000_000}
+    timings = {}
+    reply = _route_room(request, policy, text, message, history, timings, phases, started)
+    if not isinstance(reply, ModelResponse) or not reply.result or not isinstance(reply.result[0], AIMessage):
+        return reply
+    # Record only elapsed times on the actual reply. A missing stage was never entered.
+    phases.update((key, timings[key]) for key in ("room_read", "room_model") if key in timings)
+    phases["total_ms"] = round((time.perf_counter() - started) * 1000)
+    reply.result[0].response_metadata["office_room_timing"] = phases
+    return reply
+
+
+def _route_room(request, policy, text, message, history, timings, phases, started):
     from . import lamp_review
 
     saved = lamp_review.lookup(policy, message)
@@ -1066,7 +1080,7 @@ def route_room(request, policy, text, message, history):
 
     if not registered_model(request, policy):
         return chat_reply("此会话尚未连接登记的住宅模型。")
-    timings = {}
+    phases["before_room_read"] = round((time.perf_counter() - started) * 1000)
     snapshot = timed_call(timings, "room_read", read_status, policy, room=True, room_properties=True)
     if not isinstance(snapshot, dict):
         return chat_reply(snapshot)
@@ -1082,7 +1096,8 @@ def route_room(request, policy, text, message, history):
             if groups_enabled or detail.get("message") != "unsupported residential observation schema":
                 raise
             answer = score_advice(request, "residential.room.observation.v2\n" + payload, text)
-        timings["room_model"] = round((time.perf_counter() - room_started) * 1000)
+        finally:
+            timings["room_model"] = round((time.perf_counter() - room_started) * 1000)
         result = json.loads(answer.text)
         if (not isinstance(result, dict) or result.get("mode") != "advice" or result.get("executed") is not False
                 or result.get("model") != "home-decision-9b" or result.get("observed_at") != snapshot["observed_at"]
