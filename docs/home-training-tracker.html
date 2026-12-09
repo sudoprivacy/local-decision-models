@@ -223,6 +223,11 @@
     <div class="metrics" aria-label="第 27 轮模型诊断与办公室单灯试验"><div class="metric"><strong>496<span>/ 528</span></strong><b>重复旧样本组</b><small>新合成状态 · 四种顺序全对</small></div><div class="metric"><strong>528<span>/ 528</span></strong><b>新增覆盖组</b><small>相同标签数量、采样与训练预算</small></div><div class="metric"><strong>1</strong><b>相对第 21 轮历史退步</b><small>逐个状态检查全部已提供顺序</small></div><div class="metric"><strong>2</strong><b>办公室单灯试验</b><small>人工指定，开灯与恢复各 1 条命令</small></div></div>
 
     <section id="overview" aria-labelledby="overview-title">
+      <div class="update-note" id="office-batch-words-1209">
+        <strong>12 月 9 日 · 旧批量确认口令已从员工文字执行入口移除</strong>
+        <p>办公室已上线员工插件 0.8.26。两种旧文字即使对应一份仍有效的旧提案，也会按原话送住宅模型，只有员工在原生卡片上确认后才能启动批量写入。旧操作的逐灯恢复引用仍可读取。原生运行时 33 项测试通过，部署后的五个文件均与发布包一致。</p>
+        <p>实际员工网页发送两种旧文字，DGX 路由分别用 634 和 379 毫秒返回，网页在 3.52 和 2.88 秒显示澄清提示，执行账本没有新增批次。单灯恢复及部分设备的固定句式仍待处理。<a href="https://github.com/sudoprivacy/local-decision-models/commit/e3a2215d542d2743a560244b7a797bbeb8408d65">源码与可复验安装包</a></p>
+      </div>
       <div class="update-note" id="office-field-read-ab-1209">
         <strong>12 月 9 日 · 现场程序 0.3.48 已上线，实灯读回与网页等待已分开计时</strong>
         <p>在两版现场程序上，员工从网页开灯并调色温、恢复色温、关灯。共 8 笔网关确认，独立读取证明四灯全部恢复，限时写权限已收回。126 项原生工程测试通过。新版可在第 100 和 250 毫秒复查触点或属性。实际调到 2700 K 时，网关确认到读回由 4.253 秒变为 1.519 秒，回车到网页完整回执由 14.367 秒变为 23.106 秒。每版各一轮，尚未达到端到端亚秒目标。</p>
