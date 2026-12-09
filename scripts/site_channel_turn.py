@@ -17,6 +17,9 @@ from ldm.contracts import DomainError
 from ldm.yeelight import exchange
 
 TYPES = {7: ("双路继电器", "p", 2), 13: ("开关面板", "sp", 6)}
+# A fast mesh update can arrive just after the initial read. Retain the half-second
+# checks through six seconds and add two early reads.
+READBACK_OFFSETS_SECONDS = (0.1, 0.25, 0.5, 1, 1.5, 2, 2.5, 3, 3.5, 4, 4.5, 5, 5.5, 6)
 READ_ERRORS = (OSError, DomainError, ValueError, TypeError, KeyError)
 
 
@@ -327,9 +330,14 @@ def observed_node_turn(config, binding, request, context, wire, goal, result, co
                 try:
                     readback(endpoint, expected)
                     if property_turn or result.get("gateway_ack") is True:
-                        deadline = time.monotonic() + 6
-                        while result["status"] == "pending_reconciliation" and time.monotonic() < deadline:
-                            time.sleep(0.5)
+                        started = time.monotonic()
+                        for offset in READBACK_OFFSETS_SECONDS:
+                            if result["status"] != "pending_reconciliation":
+                                break
+                            delay = started + offset - time.monotonic()
+                            if delay <= 0:
+                                continue
+                            time.sleep(delay)
                             readback(endpoint, expected)
                 except READ_ERRORS:
                     pass

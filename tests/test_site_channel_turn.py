@@ -206,7 +206,8 @@ def test_sibling_change_ack_loss_and_read_only_reconciliation(contact):
         assert ack is None and start <= matched
 
 
-def test_delayed_ack_readback_and_later_restore_use_only_one_write_each(contact, monkeypatch):
+@pytest.mark.parametrize("restore_delay,matched_ms", [(0, 0), (0.06, 100), (0.18, 250), (2, 2000)])
+def test_delayed_ack_readback_and_later_restore_use_only_one_write_each(contact, monkeypatch, restore_delay, matched_ms):
     cfg, row, _ = contact
     suffix = site.TYPES[row["product_type"]][1]
     target, sibling = "2-" + suffix, "1-" + suffix
@@ -237,17 +238,18 @@ def test_delayed_ack_readback_and_later_restore_use_only_one_write_each(contact,
 
     close = body(cfg, row, "closed", True, False)
     assert run(close)["status"] == "pending_reconciliation"
+    assert clock[0] == 6
     clock[0] = 16
-    delay[0] = 2
+    delay[0] = restore_delay
     undo = run(body(cfg, row, "restore", False, True))
     assert undo["status"] == "contact_observed" and undo["contact_after"] is False
     original = run(close)
     assert original["executed"] is True and original["contact_after"] is True
-    assert commands == [(True, 15), (False, 18)]
+    assert commands == [(True, 15), (False, 16 + restore_delay)]
     with closing(sqlite3.connect(cfg["ledger"])) as db:
         timings = db.execute("SELECT dispatch_unix_ms,ack_unix_ms,matched_unix_ms FROM node_write_timing "
                              "ORDER BY dispatch_unix_ms").fetchall()
-    assert [(ack - start, matched - ack) for start, ack, matched in timings] == [(0, 16_000), (0, 2_000)]
+    assert [(ack - start, matched - ack) for start, ack, matched in timings] == [(0, 16_000), (0, matched_ms)]
 
 
 def test_unknown_load_expired_policy_and_missing_sibling(contact):
