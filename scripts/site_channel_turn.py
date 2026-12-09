@@ -231,8 +231,7 @@ def observed_node_turn(config, binding, request, context, wire, goal, result, co
             db.execute("UPDATE node_write_timing SET matched_unix_ms=? "
                        "WHERE message=? AND matched_unix_ms IS NULL", (round(time.time() * 1000), message_key))
 
-        def readback(endpoint, expected):
-            now = read_values(endpoint, binding)
+        def record_readback(now, expected):
             result[after_field] = now[wire]
             result[siblings] = {k: v for k, v in now.items() if k != wire} == {
                 k: v for k, v in expected.items() if k != wire
@@ -254,7 +253,7 @@ def observed_node_turn(config, binding, request, context, wire, goal, result, co
                 result = json.loads(stored[3])
                 if stored[2]:
                     try:
-                        readback(connect(binding), json.loads(stored[1]))
+                        record_readback(read_values(connect(binding), binding), json.loads(stored[1]))
                         finish()
                     except READ_ERRORS:
                         pass
@@ -345,19 +344,40 @@ def observed_node_turn(config, binding, request, context, wire, goal, result, co
                     pass
                 db.execute("INSERT INTO node_write_timing(message, dispatch_unix_ms, ack_unix_ms) VALUES (?,?,?)",
                            (message, dispatched_ms, ack_ms))
-                try:
-                    readback(endpoint, expected)
-                    if property_turn or result.get("gateway_ack") is True:
-                        started = time.monotonic()
-                        for offset in READBACK_OFFSETS_SECONDS:
-                            if result["status"] != "pending_reconciliation":
-                                break
-                            delay = started + offset - time.monotonic()
-                            if delay <= 0:
-                                continue
-                            time.sleep(delay)
-                            readback(endpoint, expected)
-                except READ_ERRORS:
-                    pass
             finish()
+
+        if result["status"] != "pending_reconciliation":
+            return result
+
+        def poll():
+            nonlocal result
+            now = read_values(endpoint, binding)
+            with db:
+                db.execute("BEGIN IMMEDIATE")
+                pending, cached = db.execute(
+                    "SELECT pending,receipt FROM contact_turns WHERE message=?", (message,)
+                ).fetchone()
+                result = json.loads(cached)
+                # A replay or the next command may have confirmed the old state
+                # and moved the device again while this caller was waiting.
+                if pending:
+                    record_readback(now, expected)
+                    finish()
+
+        # Make the ACK durable before polling. Other devices can use the
+        # ledger while this node remains individually reserved for readback.
+        try:
+            poll()
+            if property_turn or result.get("gateway_ack") is True:
+                started = time.monotonic()
+                for offset in READBACK_OFFSETS_SECONDS:
+                    if result["status"] != "pending_reconciliation":
+                        break
+                    delay = started + offset - time.monotonic()
+                    if delay <= 0:
+                        continue
+                    time.sleep(delay)
+                    poll()
+        except READ_ERRORS:
+            pass
         return result

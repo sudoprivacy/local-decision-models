@@ -252,6 +252,53 @@ def test_delayed_ack_readback_and_later_restore_use_only_one_write_each(contact,
     assert [(ack - start, matched - ack) for start, ack, matched in timings] == [(0, 16_000), (0, matched_ms)]
 
 
+def test_mesh_wait_releases_ledger_and_preserves_a_completed_replay(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    waiting, resume = threading.Event(), threading.Event()
+    config = {"ledger": str(tmp_path / "shared.sqlite")}
+    states = {31: False, 32: False}
+    writes = []
+
+    def sleep(_delay):
+        waiting.set()
+        assert resume.wait(5)
+
+    monkeypatch.setattr(site, "time", SimpleNamespace(time=time.time, monotonic=time.monotonic, sleep=sleep))
+
+    def send(endpoint, node, wire, goal):
+        writes.append((node, goal))
+        if len(writes) > 1:
+            states[node] = goal
+        return True
+
+    def change(node, message, goal):
+        binding = dict(gateway_identity="synthetic", node_id=node)
+        request = dict(actor="employee", thread="room", message=message)
+        return site.observed_node_turn(
+            config, binding, request, [message, node, goal], "0-blp", goal, {"executed": False},
+            lambda r: r["node_id"], send, lambda endpoint, _: {"0-blp": states[endpoint]},
+            lambda: True, lambda _: None, property_turn=True,
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        original = pool.submit(change, 31, "first", True)
+        try:
+            assert waiting.wait(5)
+            with closing(sqlite3.connect(config["ledger"])) as db:
+                assert db.execute("SELECT ack_unix_ms FROM node_write_timing").fetchone()[0] is not None
+            assert pool.submit(change, 32, "other", True).result(timeout=3)["executed"] is True
+            states[31] = True  # The slow device finally reports the first change.
+            replay = change(31, "first", True)
+            assert replay["executed"] is True
+            assert change(31, "reverse", False)["executed"] is True
+        finally:
+            resume.set()
+        assert original.result(timeout=5) == replay
+    assert states == {31: False, 32: True}
+    assert writes == [(31, True), (32, True), (31, False)]
+
+
 def test_unknown_load_expired_policy_and_missing_sibling(contact):
     cfg, row, path = contact
     doc = json.loads(path.read_bytes())
