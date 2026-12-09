@@ -61,7 +61,7 @@ def recovery_proposal(text, devices, completed, latest, choose):
     return {"action": "review_restore", "target": label, "target_power": event["before"], "inference_ms": cost}
 
 
-def state_source_proposal(text, snapshot, completed, latest, choose):
+def state_source_proposal(text, snapshot, completed, latest, choose, *, recover=None):
     """Resolve the source of the requested state, then score only relevant actions."""
     from home_room_selection import room_state, select_room_action
 
@@ -81,7 +81,8 @@ def state_source_proposal(text, snapshot, completed, latest, choose):
         elapsed += timing_ms
         if timing != "now":
             return {"target": None, "action": "clarify", "inference_ms": elapsed}
-        result = recovery_proposal(text, snapshot["devices"], completed, latest, choose)
+        resolve = recovery_proposal if recover is None else recover
+        result = resolve(text, snapshot["devices"], completed, latest, choose)
     elif source in ("explicit", "hold"):
         result = select_room_action(text, snapshot, choose, include_inventory=True, include_groups=True)
         if source == "hold" and result["action"] not in ("read", "read_lux", "read_motion", "list_devices"):

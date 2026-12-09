@@ -1,5 +1,6 @@
 from unittest.mock import Mock
 
+from home_power_reference import historical_reference, resolve_power_reference
 from home_recovery_review import state_source_proposal
 from home_room_selection import ROOM_INVENTORY, select_room_action
 
@@ -58,3 +59,60 @@ def test_state_source_probe_preserves_normal_room_selection():
     reply = state_source_proposal(text, room(), [], None, choose)
     assert reply == {"target": "room", "action": "list_devices", "inference_ms": 15}
     assert all(call.args[0]["用户原话"] == text for call in choose.call_args_list)
+
+
+def test_reference_is_scored_once_and_receipt_order_does_not_change_its_question():
+    snapshot = room()
+    events = [dict(label="B", before=True, after=False), dict(label="A", before=False, after=True)]
+    text = "撤回最后一笔"
+    for reference, goals in (("previous", [False, True]), (0, [False, False]), (1, [True, True])):
+        scorer = Mock(return_value=(reference, 187))
+        for latest, expected in zip(("A", "B"), goals):
+            result = resolve_power_reference(text, snapshot, events, latest, scorer)
+            assert result == dict(action="review_restore", target="B" if expected else "A",
+                                  target_power=expected, inference_ms=187)
+        assert scorer.call_count == 2
+        assert scorer.call_args_list[0] == scorer.call_args_list[1]
+        assert scorer.call_args.args[0]["员工原话"] == text
+
+
+def test_power_reference_does_not_invent_a_receipt_or_reuse_a_stale_one():
+    snapshot = room()
+    scorer = Mock(return_value=("previous", 33))
+    assert resolve_power_reference("反悔了", snapshot, [], None, scorer)["action"] == "clarify"
+    obsolete = [dict(label="A", before=True, after=False)]
+    assert resolve_power_reference("反悔了", snapshot, obsolete, "A", scorer)["action"] == "unavailable"
+    for row in snapshot["devices"]:
+        row["display_name"] = "同名"
+    assert resolve_power_reference("恢复同名", snapshot, obsolete, "A", Mock(return_value=(0, 33)))["target"] is None
+
+
+def test_current_reference_preserves_inventory_and_hold_does_not_write():
+    text = "房里都有些什么"
+    scorer = Mock(side_effect=[("current", 2), (False, 7), (ROOM_INVENTORY, 11)])
+    assert resolve_power_reference(text, room(), [], None, scorer) == dict(
+        action="list_devices", target="room", inference_ms=20)
+    held = Mock(return_value=("hold", 13))
+    assert resolve_power_reference("只解释做法", room(), [], None, held) == dict(
+        action="clarify", target=None, inference_ms=13)
+    held.assert_called_once()
+
+
+def test_timed_history_only_resolves_a_receipt_for_an_immediate_request():
+    event = [dict(label="B", before=True, after=False)]
+    for timing, expected in (("now", "review_restore"), ("later", "clarify"), ("none", "clarify")):
+        choose = Mock(side_effect=[("history", 10), (timing, 12), ("previous", 14)])
+        result = state_source_proposal("还原操作", room(), event, "B", choose, recover=historical_reference)
+        assert result["action"] == expected
+        assert result["inference_ms"] == (36 if timing == "now" else 22)
+    disagree = Mock(side_effect=[("history", 10), ("now", 12), ("current", 14)])
+    result = state_source_proposal("还原操作", room(), event, "B", disagree, recover=historical_reference)
+    assert result == dict(target=None, action="clarify", inference_ms=36)
+
+
+def test_two_orders_must_agree_on_which_receipt_to_use():
+    choose = Mock(side_effect=[(1, 8), ("previous", 6)])
+    result = historical_reference("撤回电源变更", room()["devices"], [dict(label="B", before=True, after=False)],
+                                  "B", choose, check_order=True)
+    assert result == dict(target=None, action="clarify", inference_ms=14)
+    assert list(choose.call_args_list[0].args[2]) == list(reversed(choose.call_args_list[1].args[2]))
