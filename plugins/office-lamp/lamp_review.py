@@ -1,4 +1,4 @@
-"""One native MossWork approval per model-selected single-lamp proposal."""
+"""Bind a native MossWork confirmation to one employee, message and frozen proposal."""
 
 from contextlib import closing
 import hashlib
@@ -48,15 +48,24 @@ def raw_digest(text):
 def decide(policy, message, saved, text):
     """A graph resume always reviews the original offer, even if the room has since changed."""
     offer = json.loads(saved["offer"])
+    group = offer.get("batch")
+    kind = "批量" if group else "单灯"
     if saved["status"] != "pending" or offer["raw_digest"] != raw_digest(text):
-        return False, "这份单灯确认已处理或与本条消息不符。请查设备状态和现场回执。"
+        return False, f"这份{kind}确认已处理或与本条消息不符。请查设备状态和现场回执。"
     if not 0 <= time.time() - saved["created"] <= 300:
-        return False, "这份单灯确认已过期，请重新说明要操作的设备。"
+        return False, f"这份{kind}确认已过期，请重新说明要操作的设备。"
     if not interactive():
-        return False, "请回到员工对话核对这份单灯操作。"
-    verb = "打开" if offer["action"] == "turn_on" else "关闭"
-    selected = f"只{verb}「{offer['name']}」"
-    question = {"header": "本次单灯操作", "question": "是否执行这项操作？",
+        return False, f"请回到员工对话核对这份{kind}操作。"
+    if group:
+        from .room_batch import describe
+        heading, names = describe(group)
+        prompt = f"{heading}：{names}。是否执行？"
+        selected = f"确认{heading}"
+    else:
+        verb = "打开" if offer["action"] == "turn_on" else "关闭"
+        selected = f"只{verb}「{offer['name']}」"
+        prompt = "是否执行这项操作？"
+    question = {"header": f"本次{kind}操作", "question": prompt,
                 "options": [{"label": selected, "description": "执行后核对网关回执。"},
                             {"label": "取消", "description": "保持设备状态。"}]}
     # MossWork always requires a user response for this native question, even in allow-all sessions.
@@ -73,5 +82,5 @@ def decide(policy, message, saved, text):
                        ("claimed" if approved else "cancelled", policy["actor"], policy["thread"],
                         message, saved["offer"], now-300, now)).rowcount
     if n != 1:
-        return False, "这份单灯确认已过期或已经处理。"
-    return approved, "" if approved else "已取消单灯操作。"
+        return False, f"这份{kind}确认已过期或已经处理。"
+    return approved, "" if approved else f"已取消{kind}操作。"

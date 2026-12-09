@@ -824,6 +824,11 @@ def named_restore_ref(history, db, batch, policy, name, handle):
                 code = confirmed[1] if confirmed else None
                 if turn.content.strip() == "确认执行":
                     code = preceding_batch(db, batch, policy, history[:index])
+                if not code and turn.id:
+                    row = db.execute("SELECT code,plan FROM batches WHERE actor=? AND thread=? AND source=?",
+                                     (policy["actor"], policy["thread"], turn.id)).fetchone()
+                    if row and json.loads(row["plan"]).get("text") == turn.content:
+                        code = row["code"]
                 if code:
                     item = batch.latest_item(db, policy, name, handle, code)
                     if item:
@@ -842,14 +847,19 @@ def room_sample_current(snapshot):
     return -5 <= (datetime.now(timezone.utc) - observed).total_seconds() <= 30
 
 
-def execute_room_batch(request, policy, code, history):
+def execute_room_batch(request, policy, reference, history, *, reviewed_plan=None):
     from contextlib import closing
     from . import room_batch as batch
     from .lamp_score_receipt import named_command
 
     with closing(batch.database()) as db:
-        plan = batch.claim(db, policy, code)
-        if plan is None:
+        if reviewed_plan is None:
+            code = reference
+            plan = batch.claim(db, policy, code)
+        else:
+            plan = reviewed_plan
+            code = batch.start_confirmed(db, policy, reference, plan)
+        if code is None or plan is None:
             return chat_reply("这份批量指令已处理、已过期或属于另一会话。请核对原回执。")
         snapshot = read_status(policy, room=True)
         if not isinstance(snapshot, dict):
@@ -886,6 +896,8 @@ def execute_room_batch(request, policy, code, history):
                             or cmd in DEMO_OPEN_REQUESTS):
                         raise ValueError("Unenrolled or ambiguous lamp")
                     handle = observed.get("target_handle")
+                    if reviewed_plan is not None and (not handle or plan["lamp_handles"].get(name) != handle):
+                        raise ValueError("Different lamp than the reviewed binding")
                     restore = named_restore_ref(history, db, batch, policy, name, handle) if not goal else None
                     if not goal and observed["power"] and not restore:
                         raise ValueError("No opening receipt for one of the lamps")
@@ -954,7 +966,7 @@ def execute_room_batch(request, policy, code, history):
                           (f"\n其余 {len(steps)-len(summaries)} 项未发送。" if len(summaries) < len(steps) else ""))
 
 
-def finish_lamp_review(request, policy, message, text, history, saved):
+def finish_review(request, policy, message, text, history, saved):
     from . import lamp_review
 
     if not registered_model(request, policy):
@@ -963,6 +975,10 @@ def finish_lamp_review(request, policy, message, text, history, saved):
     if not approved:
         return chat_reply(status)
     plan = json.loads(saved["offer"])
+    if "batch" in plan:
+        if policy.get("room_batch_control") is not True:
+            return chat_reply("当前会话的批量控制授权已变更，整批未发送。")
+        return execute_room_batch(request, policy, message, history, reviewed_plan=plan["batch"])
     snapshot = read_status(policy, room=True)
     if not isinstance(snapshot, dict):
         return chat_reply("确认后未取得新的房间读数，未发令。")
@@ -993,26 +1009,24 @@ def route_room(request, policy, text, message, history):
 
     saved = lamp_review.lookup(policy, message)
     if saved is not None:
-        return finish_lamp_review(request, policy, message, text, history, saved)
+        return finish_review(request, policy, message, text, history, saved)
     groups_enabled = policy.get("room_batch_control") is True
     approval = re.fullmatch(r"确认批量 ([a-f0-9]{16})", text.strip())
-    if not groups_enabled and (approval or text.strip() == "确认执行"):
-        return chat_reply("当前员工会话未启用批量控制，没有提交设备指令。")
-    if groups_enabled and text.strip() == "确认执行":
-        if not registered_model(request, policy):
-            return chat_reply("此会话尚未连接登记的住宅模型。")
+    if groups_enabled and (approval or text.strip() == "确认执行"):
         from contextlib import closing
         from . import room_batch as batch
 
         with closing(batch.database()) as db:
-            code = preceding_batch(db, batch, policy, history)
+            if approval:
+                existing = db.execute("SELECT code FROM batches WHERE code=? AND actor=? AND thread=? AND state='pending'",
+                                      (approval[1], policy["actor"], policy["thread"])).fetchone()
+                code = existing["code"] if existing else None
+            else:
+                code = preceding_batch(db, batch, policy, history)
         if code:
+            if not registered_model(request, policy):
+                return chat_reply("此会话尚未连接登记的住宅模型。")
             return execute_room_batch(request, policy, code, history)
-        return chat_reply("请先发出操作请求，看到设备清单后再回复「确认执行」。")
-    if approval:
-        if not registered_model(request, policy):
-            return chat_reply("此会话尚未连接登记的住宅模型。")
-        return execute_room_batch(request, policy, approval[1], history)
     control = policy.get("room_lamp_control") is True and bool(policy.get("web_score_key_file"))
     if control and text.strip() == DEMO_RESTORE:
         if not last_restore_ref(history):
@@ -1047,15 +1061,28 @@ def route_room(request, policy, text, message, history):
         if target == "group":
             if not groups_enabled:
                 return chat_reply("住宅模型将本次请求识别为整组操作。当前员工会话未启用批量控制，没有提交设备指令。")
-            from contextlib import closing
             from . import room_batch as batch
 
             try:
                 targets = batch.members(result, snapshot, policy)
             except (KeyError, TypeError, ValueError):
                 return chat_reply("这组设备的授权、成员或在线状态尚未全部核实，未发送批量指令。")
-            with closing(batch.database()) as db:
-                return chat_reply(batch.propose(db, policy, message, text, result, targets))
+            plan = {"group": result["group"], "action": action, "members": targets, "text": text}
+            if not lamp_review.interactive():
+                heading, names = batch.describe(plan)
+                return chat_reply(f"批量预览 · {heading}：{names}。请在员工对话中核对并确认。")
+            if action in ("turn_on", "turn_off"):
+                handles = {}
+                for item in targets:
+                    name = item["name"]
+                    binding = snapshot.get("lamp_bindings", {}).get(name) or read_status(policy, named_lamp=name)
+                    if not isinstance(binding, dict) or binding.get("bound") is not True or not binding.get("target_handle"):
+                        return chat_reply("这组灯的现场绑定尚未全部核实，整批未发送。")
+                    handles[name] = binding["target_handle"]
+                plan["lamp_handles"] = handles
+            offer = {"batch": plan, "raw_digest": lamp_review.raw_digest(text)}
+            saved = lamp_review.lookup(policy, message, offer=offer)
+            return finish_review(request, policy, message, text, history, saved)
         if (target, action) == ("room", "list_devices"):
             rows = snapshot["devices"]
             names = []
@@ -1198,7 +1225,7 @@ def route_room(request, policy, text, message, history):
         offer = {"label": target, "name": name, "command": command, "handle": handle, "restore_ref": restore,
                  "action": action, "raw_digest": lamp_review.raw_digest(text)}
         saved = lamp_review.lookup(policy, message, offer=offer)
-        return finish_lamp_review(request, policy, message, text, history, saved)
+        return finish_review(request, policy, message, text, history, saved)
     return chat_reply(preview)
 
 

@@ -72,24 +72,27 @@ def database():
     return db
 
 
-def propose(db, policy, message, text, decision, targets):
-    plan = {"text": text, "action": decision["action"], "group": decision["group"], "members": targets}
+def start_confirmed(db, policy, source, plan):
+    """Only called after the employee's native confirmation is atomically claimed."""
+    code = secrets.token_hex(8)
     with db:
-        db.execute("INSERT INTO batches VALUES (?,?,?,?,?,?,?) ON CONFLICT(actor,thread,source) DO NOTHING",
-                   (secrets.token_hex(8), policy["actor"], policy["thread"], message, time.time(),
-                    json.dumps(plan, ensure_ascii=False), "pending"))
-        row = db.execute("SELECT * FROM batches WHERE actor=? AND thread=? AND source=?",
-                         (policy["actor"], policy["thread"], message)).fetchone()
-    if row["state"] != "pending" or json.loads(row["plan"]) != plan or time.time() - row["created"] > 300:
-        return "这份批量预览已结束，请重新说明要操作的设备。"
-    return preview(row["code"], plan)
+        n = db.execute("INSERT INTO batches VALUES (?,?,?,?,?,?,?) ON CONFLICT(actor,thread,source) DO NOTHING",
+                       (code, policy["actor"], policy["thread"], source, time.time(),
+                        json.dumps(plan, ensure_ascii=False), "running")).rowcount
+    return code if n == 1 else None
 
 
-def preview(code, plan):
+def describe(plan):
     targets = plan["members"]
     names = [m["name"] if "name" in m else f'{m["label"]}第{m["channel"]}路' for m in targets]
     verb = {"turn_on": "开灯", "turn_off": "关灯", "close_contact": "闭合触点", "open_contact": "断开触点"}[plan["action"]]
-    return (f'待确认 · 批量预览 · {verb} · {len(targets)} 项：' + "、".join(names)
+    return f"{verb} · {len(targets)} 项", "、".join(names)
+
+
+def preview(code, plan):
+    """Reproduce the already delivered text of pre-0.8.24 confirmations."""
+    heading, names = describe(plan)
+    return (f'待确认 · 批量预览 · {heading}：{names}'
             + f'。\n请核对设备后直接回复「确认执行」；也可以发送「确认批量 {code}」。确认前设备保持原状。')
 
 
