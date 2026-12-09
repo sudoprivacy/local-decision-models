@@ -166,6 +166,26 @@ def test_move_duplicate_and_explicit_return_to_baseline(demo):
     assert len(motor.sent) == 2
 
 
+def test_repeatable_room_runs_full_position_range_and_returns_to_baseline(field, demo, tmp_path):
+    config, initial = field
+    call, motor = demo
+    parent = hashlib.sha256(b"original room").hexdigest()
+    proof = tmp_path / "original.approved"
+    proof.write_text(parent, encoding="ascii")
+    config.update(grant_lifetime="until_revoked", approval_file=str(proof), approval_digest=parent,
+                  curtain_registration=parent, expires_at=None)
+    record = {**json.loads(initial.read_bytes()), "positions": list(range(101)),
+              "parent_approval_sha256": parent, "expires_at": None}
+    issued = site.curtain_policy_path(config)
+    issued.write_text(json.dumps(record), encoding="utf-8")
+    config["curtain_policy_sha256"] = hashlib.sha256(issued.read_bytes()).hexdigest()
+    for goal in (70, 100, 0):
+        result = call(f"move-{goal}", goal)
+        assert result["executed"] and result["gateway_ack"] and result["position_after"] == goal
+    assert len(motor.sent) == 3
+    assert json.loads(initial.read_bytes())["positions"] == [0, 5, 25]
+
+
 @pytest.mark.parametrize("lose_ack", [True, False])
 def test_target_echo_is_not_arrival_and_reconciliation_never_repeats(demo, lose_ack):
     call, motor = demo

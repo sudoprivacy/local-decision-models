@@ -13,6 +13,7 @@ from pathlib import Path
 from site_lamp_status import registered_reader
 
 from ldm.contracts import DomainError
+from ldm.site_approval import approval_active
 from ldm.yeelight import exchange
 
 
@@ -20,8 +21,18 @@ def percent(value):
     return type(value) is int and 0 <= value <= 100
 
 
+def curtain_policy_path(config):
+    folder = Path(os.environ["PROGRAMDATA"]) / "LocalDecisionModels/curtain"
+    if "curtain_registration" not in config:
+        return folder / "policy.private.json"
+    parent = config["curtain_registration"]
+    if not isinstance(parent, str) or not re.fullmatch("[0-9a-f]{64}", parent) or parent != config.get("approval_digest"):
+        raise ValueError("Curtain registration must identify the approved room")
+    return folder / f"room-{parent}.private.json"
+
+
 def curtain_policy(config):
-    path = Path(os.environ["PROGRAMDATA"]) / "LocalDecisionModels/curtain/policy.private.json"
+    path = curtain_policy_path(config)
     raw = path.read_bytes()
     if hashlib.sha256(raw).hexdigest() != config["curtain_policy_sha256"]:
         raise PermissionError("Curtain enrollment changed")
@@ -29,6 +40,13 @@ def curtain_policy(config):
 
 
 def validate_curtain_policy(config, doc):
+    if "curtain_registration" in config:
+        active = (config.get("grant_lifetime") == "until_revoked" and approval_active(config)
+                  and doc.get("parent_approval_sha256") == config["curtain_registration"] == config["approval_digest"]
+                  and "expires_at" in doc and doc["expires_at"] is None)
+    else:
+        active = (type(doc.get("expires_at")) in (int, float) and type(config.get("expires_at")) in (int, float)
+                  and time.time() < min(doc["expires_at"], config["expires_at"]))
     if (
         doc.get("actor") != config["actor"]
         or doc.get("thread") != config["thread"]
@@ -42,8 +60,7 @@ def validate_curtain_policy(config, doc):
         or not 0 < doc["node_id"] < 2**64
         or type(doc.get("room_id")) is not int
         or doc["room_id"] < 0
-        or type(doc.get("expires_at")) not in (int, float)
-        or not time.time() < min(doc["expires_at"], config["expires_at"])
+        or not active
         or not isinstance(doc.get("positions"), list)
         or not 1 <= len(doc["positions"]) <= 101
         or not all(percent(value) for value in doc["positions"])

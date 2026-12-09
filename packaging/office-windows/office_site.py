@@ -6,6 +6,7 @@ import hmac
 import json
 import msvcrt
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -216,12 +217,10 @@ def validated_configs(profile):
 
 def add_curtain_config(configs, doc, profile):
     from provision_office_lamp_credentials import require_private_paths
-    from site_curtain_turn import curtain_policy
+    from site_curtain_turn import curtain_policy, curtain_policy_path
 
     control = doc["curtain_control"]
     status = configs["status"]
-    path = Path(os.environ["PROGRAMDATA"]) / "LocalDecisionModels/curtain/policy.private.json"
-    require_private_paths([path.parent, path])
     turn = configs.get(
         "turn",
         {
@@ -242,6 +241,10 @@ def add_curtain_config(configs, doc, profile):
         secrets.append(file.read_bytes().strip())
     if min(map(len, secrets)) < 32 or len(set(secrets)) != 4:
         raise ValueError("Separate status, control, model and owner credentials are required")
+    if "approval_parent_sha256" in control:
+        turn["curtain_registration"] = control["approval_parent_sha256"]
+    path = curtain_policy_path(turn)
+    require_private_paths([path.parent, path])
     turn["curtain_policy_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
     if "web_score_key_file" in control:
         name = control["web_score_key_file"]
@@ -401,6 +404,21 @@ def start_discovery():
 def durable_binding(profile, doc):
     from provision_office_lamp_credentials import require_private_paths
 
+    if "curtain_control" in doc:
+        section = doc["curtain_control"]
+        parent_digest = section.get("approval_parent_sha256") if isinstance(section, dict) else None
+        if not isinstance(parent_digest, str) or not re.fullmatch("[0-9a-f]{64}", parent_digest):
+            raise ValueError("A durable curtain requires the original approved room")
+        parent = DATA / "read-profile" / f"single-lamp-{parent_digest}.json"
+        if profile.parent != parent.parent:
+            raise ValueError("Use the original private room profile directory")
+        require_private_paths([DATA, parent.parent, parent, profile])
+        raw = parent.read_bytes()
+        original = json.loads(raw)
+        if ("curtain_control" in original or hashlib.sha256(raw).hexdigest() != parent_digest
+                or original != {key: value for key, value in doc.items() if key != "curtain_control"}):
+            raise ValueError("The curtain profile must preserve the original employee room")
+        return durable_binding(parent, original)
     control = doc.get("control") or {}
     if (doc.get("grant_lifetime") != "until_revoked" or doc.get("expires_at") is not None
             or profile.parent != DATA / "read-profile" or control.get("grant_mode") != "repeatable"
