@@ -20,6 +20,12 @@ READBACK_OFFSETS_SECONDS = (
 
 
 def run(field, args):
+    command = args[2:] if args[:1] == ["--target"] else args
+    absolute = command[:1] == ["set-power"]
+    if absolute and (len(command) != 5 or any(v not in ("on", "off") for v in command[1:3])
+                     or not hasattr(field, "_selected_policy") or not hasattr(field, "_trial_store")):
+        print(json.dumps({"error_code": "lamp_absolute_request_invalid"}))
+        return 1
     if len(args) in (2, 4) and args[-2] == "historical-status" and (len(args) == 2 or args[0] == "--target"):
         directory = field._policy_directory()
         target = args[1] if len(args) == 4 else None
@@ -31,7 +37,7 @@ def run(field, args):
                              "WHERE t.id=? AND b.physical=?", (args[-1], policy.physical_key())).fetchone()
         print(json.dumps(field._receipt_row(row)))
         return 0
-    if not (len(args) >= 3 and args[-3] in ("apply", "restore") and args[-2] == "--confirm"):
+    if not absolute and not (len(args) >= 3 and args[-3] in ("apply", "restore") and args[-2] == "--confirm"):
         return field.main(args)
 
     read_state, exchange = field._state, field.exchange
@@ -94,6 +100,18 @@ def run(field, args):
     # reservation, the write itself, readback comparison and the durable receipt.
     field._state, field.exchange = read_after_ack, send
     try:
+        if absolute:
+            from absolute_lamp import set_power
+
+            try:
+                receipt = set_power(field, sys.stdin.readline().rstrip("\r\n"),
+                                    args[1] if args[:1] == ["--target"] else None,
+                                    command[3], command[4], command[1] == "on", command[2] == "on")
+            except (ValueError, field.DomainError, OSError, sqlite3.Error):
+                print(json.dumps({"error_code": "lamp_absolute_request_unresolved"}))
+                return 1
+            print(json.dumps(receipt))
+            return 0 if receipt["status"] in ("applied", "no_change") else 2
         return field.main(args)
     finally:
         field._state, field.exchange = read_state, exchange

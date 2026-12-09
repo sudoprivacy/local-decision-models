@@ -521,6 +521,72 @@ def lamp_target_config(config, handle):
     return config
 
 
+def absolute_lamp_turn(config, request, call_device, still_enrolled, read=None):
+    """Apply the scored power goal to the bound lamp without using an earlier open message."""
+    from lamp_score_receipt import lamp_context, request_digest, verify_named
+    from site_field_process import NAMED_LAMP_RELEASE
+    from site_lamp_status import named_lamps
+
+    required = {"actor", "thread", "message", "text", "advice"}
+    if (not isinstance(request, dict) or request.keys() - {"target_handle"} != required
+            or not config.get("web_score_key_file") or config.get("grant_mode") != "repeatable"
+            or any(request[k] != config[k] for k in ("actor", "thread"))
+            or not isinstance(request["text"], str) or not 1 <= len(request["text"]) <= 1500
+            or not isinstance(request["message"], str) or not 1 <= len(request["message"]) <= 200
+            or not config.get("lamp_cli") or config["lamp_cli"][-1] != NAMED_LAMP_RELEASE
+            or not still_enrolled() or not approval_active(config)):
+        raise PermissionError("Missing enrolled absolute power executor")
+    handle = request.get("target_handle")
+    if handle is not None and (not isinstance(handle, str) or not re.fullmatch("[0-9a-f]{64}", handle)):
+        raise PermissionError("Invalid lamp handle")
+    local = lamp_target_config(config, handle)
+    target = local["target"]
+    actor, thread, message, text = (request[k] for k in ("actor", "thread", "message", "text"))
+    context = lamp_context(actor, thread, message, text, handle)
+    advice = request["advice"]
+    if not isinstance(advice, dict) or not isinstance(advice.get("lamp_name"), str):
+        raise PermissionError("Missing named power decision")
+    name = advice["lamp_name"]
+
+    def verify():
+        try:
+            return verify_named(config["web_score_key_file"], advice, context, name)
+        except (ValueError, TypeError) as error:
+            raise PermissionError("Invalid absolute power decision") from error
+
+    verify()
+    rows = (read or named_lamps)({**target, "interface": config.get("interface"), "read_nodes": [target]})["lamps"]
+    if (len(rows) != 1 or rows[0]["name"] != name or rows[0]["bound"] is not True or rows[0]["online"] is not True):
+        raise PermissionError("Model target differs from the enrolled lamp")
+    before, action = advice["power_before"], advice["model_action"]
+    if action not in ("turn_on", "turn_off", "keep"):
+        raise PermissionError("Scored action is outside the power capability")
+    goal = before if action == "keep" else action == "turn_on"
+    if goal is before and action != "keep":
+        raise PermissionError("Power action conflicts with its signed observation")
+    if not still_enrolled() or not approval_active(config):
+        raise PermissionError("Room grant changed during observation")
+    verify()
+    key = request_digest(actor, thread, message, "")
+    scope = hashlib.sha256(json.dumps(context, separators=(",", ":")).encode()).hexdigest()
+    receipt = dict(environment=config["environment"], lamp_name=name, message=message,
+                   model_action=action, model_ms=advice["inference_ms"], requested_power=goal)
+    if handle is not None:
+        receipt["target_handle"] = handle
+    try:
+        field = call_device(local, "set-power", "on" if before else "off", "on" if goal else "off", key, scope)
+    except (ValueError, OSError, subprocess.TimeoutExpired):
+        return {**receipt, "status": "pending_reconciliation", "executed": None}
+    if field.get("requested_power") != ("on" if goal else "off") or field.get("restore_power") != ("on" if before else "off"):
+        return {**receipt, "status": "pending_reconciliation", "executed": None}
+    if field.get("status") == "no_change" and before is goal and field.get("write_attempts_upper_bound") == 0:
+        return {**receipt, "status": "already_at_state", "power_after": goal, "executed": False}
+    if (field.get("status") == "applied" and before is not goal and field.get("write_attempts_upper_bound") == 1
+            and field.get("last_write_acknowledged") is True):
+        return {**receipt, "status": "power_observed", "power_after": goal, "gateway_ack": True, "executed": True}
+    return {**receipt, "status": "pending_reconciliation", "executed": None}
+
+
 def named_lamp_turn(config, request, call_device, still_enrolled, read=None):
     from lamp_score_receipt import lamp_context, named_command, verify_named
     from site_lamp_status import named_lamps, registered_gateway_reader
@@ -616,7 +682,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         self.connection.settimeout(5)
-        if self.path not in ("/lamp-turn", "/scored-lamp-turn", "/named-lamp-turn", "/curtain-turn",
+        if self.path not in ("/lamp-turn", "/scored-lamp-turn", "/named-lamp-turn", "/absolute-lamp-turn", "/curtain-turn",
                              "/channel-turn", "/property-turn", "/property-prepare-kelvin") or not hmac.compare_digest(
             self.headers.get("Authorization", "").encode(), self.server.auth
         ):
@@ -694,7 +760,10 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 if self.server.environment == "office" and not config.get("lamp_cli"):
                     return self.send_error(403)
-                if self.path == "/named-lamp-turn":
+                if self.path == "/absolute-lamp-turn":
+                    result = absolute_lamp_turn(config, request, self.server.call_device, still_enrolled,
+                                                read=getattr(self.server, "read_named_lamps", None))
+                elif self.path == "/named-lamp-turn":
                     result = named_lamp_turn(config, request, self.server.call_device, still_enrolled,
                                              read=getattr(self.server, "read_named_lamps", None))
                 elif self.path == "/scored-lamp-turn":

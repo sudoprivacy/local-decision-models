@@ -92,7 +92,7 @@ def prepare(cache, app):
         target.mkdir(parents=True, exist_ok=True)
         for name in files:
             shutil.copyfile(folder / name, target / name)
-    for name in ("office_site.py", "field_cli.py", "office_link.py"):
+    for name in ("office_site.py", "field_cli.py", "absolute_lamp.py", "office_link.py"):
         shutil.copyfile(Path(__file__).with_name(name), app / "scripts" / name)
     shutil.copyfile(ROOT / "plugins/office-lamp/lamp_score_receipt.py", app / "scripts/lamp_score_receipt.py")
     shutil.copyfile(Path(__file__).with_name("site-profile.example.json"), app / "site-profile.example.json")
