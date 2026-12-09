@@ -264,7 +264,8 @@ def contact_observation(text, target, kind, device):
     }
 
 
-def select_room_action(text, snapshot, choose, *, include_inventory=True, include_groups=False):
+def select_room_action(text, snapshot, choose, *, include_inventory=True, include_groups=False,
+                       direct_read_scope=False):
     state, kinds = room_state(snapshot)
     backlight = "背光" in text
     if backlight:
@@ -281,9 +282,23 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
     question = "根据全室状态，应该针对哪台设备，还是需要其他处理？"
     scope_ms = 0
     if include_groups and room_power_groups(snapshot):
-        batch_scope, scope_ms = choose({"用户原话": text}, "请求属于哪一种操作范围？",
-                                       {True: "批量操作：开关全部同类灯具；闭合或断开多个面板或继电器的触点",
-                                        False: "其他请求：单个设备、查询、否定、将来执行或没有要求立即操作"})
+        choices = {True: "批量操作：开关全部同类灯具；闭合或断开多个面板或继电器的触点",
+                   False: "其他请求：单个设备、查询、否定、将来执行或没有要求立即操作"}
+        if direct_read_scope and include_inventory:
+            readings = {ROOM_INVENTORY: "只列出房间里已登记的全部设备"}
+            for label, kind in kinds.items():
+                if kind == 138:
+                    alias = state["设备"][label].get("网关名称", label)
+                    name = label if alias == label else f"{alias}（{label}）"
+                    readings[label, "read_lux"] = f"只查询{name}测到的环境照度"
+                    readings[label, "read_motion"] = f"只查询{name}当前是否检测到移动"
+            if len(choices) + len(readings) <= 16:
+                choices[False] = "其他：控制单台设备、查询其他状态、否定、设置规则或意图不清"
+                choices.update(readings)
+        batch_scope, scope_ms = choose({"用户原话": text}, "请求属于哪一种操作范围？", choices)
+        if type(batch_scope) is tuple and batch_scope in choices:
+            target, action = batch_scope
+            return {"target": target, "action": action, "inference_ms": scope_ms}
         # A fully qualified contact address bounds the request to one channel.
         # Keep target and action scoring on the original utterance for that address.
         exact_contact = CONTACT_REQUEST.fullmatch(text.strip())

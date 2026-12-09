@@ -4,6 +4,50 @@ from pathlib import Path
 import pytest
 
 
+@pytest.mark.parametrize("selection", [("room", "list_devices"), ("传感器二", "read_motion")])
+def test_compact_scope_reads_one_registered_answer_without_rephrasing(monkeypatch, selection):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    from home_room_selection import select_room_action
+
+    room = {"observed_at": "2026-01-01T00:00:00Z", "devices": [
+        {"label": label, "product_type": kind, "online": False, "state": {}}
+        for label, kind in (("灯一", 3), ("灯二", 3), ("传感器二", 138))
+    ]}
+    raw = " 能帮我看下吗？ "
+    calls = []
+
+    def choose(state, question, options):
+        assert state == {"用户原话": raw}
+        assert selection in options
+        calls.append(question)
+        return selection, 12
+
+    assert select_room_action(raw, room, choose, include_groups=True, direct_read_scope=True) == {
+        "target": selection[0], "action": selection[1], "inference_ms": 12,
+    }
+    assert len(calls) == 1
+
+
+def test_more_sensor_choices_than_the_decision_head_fall_back_to_the_original_scope(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    from home_room_selection import ROOM_INVENTORY, select_room_action
+
+    room = {"observed_at": "2026-01-01T00:00:00Z", "devices": [
+        {"label": str(i), "product_type": 3 if i < 2 else 138, "online": True, "state": {}}
+        for i in range(10)
+    ]}
+    received = []
+
+    def choose(state, question, options):
+        received.append(set(options))
+        return (False if len(received) == 1 else ROOM_INVENTORY), 4
+
+    output = select_room_action("帮我列一下设备。", room, choose, include_groups=True, direct_read_scope=True)
+    assert received[0] == {False, True}
+    assert len(received) == 2
+    assert output == {"target": "room", "action": "list_devices", "inference_ms": 8}
+
+
 def test_group_score_cannot_expand_one_addressed_contact(monkeypatch):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
     from home_room_selection import select_room_action
