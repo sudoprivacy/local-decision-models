@@ -223,6 +223,11 @@
     <div class="metrics" aria-label="第 27 轮模型诊断与办公室单灯试验"><div class="metric"><strong>496<span>/ 528</span></strong><b>重复旧样本组</b><small>新合成状态 · 四种顺序全对</small></div><div class="metric"><strong>528<span>/ 528</span></strong><b>新增覆盖组</b><small>相同标签数量、采样与训练预算</small></div><div class="metric"><strong>1</strong><b>相对第 21 轮历史退步</b><small>逐个状态检查全部已提供顺序</small></div><div class="metric"><strong>2</strong><b>办公室单灯试验</b><small>人工指定，开灯与恢复各 1 条命令</small></div></div>
 
     <section id="overview" aria-labelledby="overview-title">
+      <div class="update-note" id="office-recovery-intent-1209">
+        <strong>12 月 9 日 · DGX 真实 9B 的恢复指令对照</strong>
+        <p>320 个离线场景，使用在役权重和适配器。程序将员工原话、已完成的操作和当前读数交给模型，再核对它指的设备。新编的 26 条表述交叉四种操作记录，80/104 个场景符合预期。20 次询问全部辨认正确。应恢复的 27 次中命中 20 次，另有 17 次把其他请求错当成单灯电源恢复，涉及属性、陌生设备、多灯及批次。24 个无回执、离线或状态已变化的对照全部保留现状。</p>
+        <p>既有 48 个回执场景中，按单灯恢复重新计算，旧方案正确建议 6/9 次，新方案为 7/9，两者均有 4 次错误建议。另一批 144 个历史场景符合预期 133 个。新表述组的模型推理中位数为 359 毫秒。候选未部署，设备指令 0 次。建议下一步在用户确认后做一次定向 LoRA 训练，单独验收未见表述和已交付的设备能力。<a href="https://github.com/sudoprivacy/local-decision-models/commit/928494fa7da182584d156348ca239dad7e13837f">候选代码与 6 项程序测试</a></p>
+      </div>
       <div class="update-note" id="office-four-native-1209"><strong>12 月 9 日 · 员工用网页确认卡完成四灯开关</strong>在原对话输入“打开所有灯”或“关闭所有灯”，页面列出 DGX 选中的动作及四个灯名。实测取消后四灯保持关闭，两次确认分别取得四笔网关回执。独立读回看到亮灯数从 0 逐盏到 4，再逐盏回到 0。已恢复原长期登记。确认至网页完整回执约 18 秒和 17 秒。<a href="https://github.com/sudoprivacy/local-decision-models/blob/main/docs/office-yeelight-runbook.md#办公室评分版本发布记录">发布、修正和现场核验</a></div>
       <div class="update-note" id="office-forward-lux-1209"><strong>12 月 9 日 · 单灯开关实测与整房模型分段耗时</strong>员工从本机浏览器经 SSH 转发开灯和恢复，两次均获网关确认。106 份独立快照显示只有目标灯改变并已恢复，回车至首次匹配读回约 6.76 和 4.21 秒。房间照度未出现可归因的同步变化。DGX 长输入的三次前向分别用时约 482、484 和 455 毫秒。缩短清单分类输入虽省约 357 毫秒，但清单询问从 31/32 降至 28/32，保留现网版本。<a href="https://github.com/sudoprivacy/local-decision-models/blob/main/docs/office-yeelight-runbook.md#办公室评分版本发布记录">现场与模型测量</a></div>
       <div class="update-note" id="office-bound-path-1209"><strong>12 月 9 日 · 员工身份异常时停止模拟预览，实测原账号仍能列出 13 台设备</strong>办公室插件 0.8.23 已经 SSH 发布。隔离身份的 6 项原生图检查通过，员工真实网页用时 2.546 秒返回现场清单。另测根据唯一设备名复用模型目标的提速方案，12 对完整评分的配对节省中位数为 486 毫秒，但 120 个保留场景中有 1 个从澄清变为错误的开灯建议，未启用。<a href="https://github.com/sudoprivacy/local-decision-models/blob/main/docs/office-yeelight-runbook.md#办公室评分版本发布记录">现场与隔离对照</a></div>
