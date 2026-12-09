@@ -816,7 +816,8 @@ def preceding_batch(db, batch, policy, history):
 
 def named_restore_ref(history, db, batch, policy, name, handle):
     def events():
-        # Group child receipts live in the employee's ledger even after chat reloads.
+        # Decode old confirmation messages only to recover past device receipts.
+        # A new employee message cannot authorize a write through this reader.
         for index in range(len(history) - 1, -1, -1):
             turn = history[index]
             if isinstance(turn, HumanMessage) and isinstance(turn.content, str):
@@ -847,19 +848,15 @@ def room_sample_current(snapshot):
     return -5 <= (datetime.now(timezone.utc) - observed).total_seconds() <= 30
 
 
-def execute_room_batch(request, policy, reference, history, *, reviewed_plan=None):
+def execute_room_batch(request, policy, reference, history, *, reviewed_plan):
     from contextlib import closing
     from . import room_batch as batch
     from .lamp_score_receipt import named_command
 
     with closing(batch.database()) as db:
-        if reviewed_plan is None:
-            code = reference
-            plan = batch.claim(db, policy, code)
-        else:
-            plan = reviewed_plan
-            code = batch.start_confirmed(db, policy, reference, plan)
-        if code is None or plan is None:
+        plan = reviewed_plan
+        code = batch.start_confirmed(db, policy, reference, plan)
+        if code is None:
             return chat_reply("这份批量指令已处理、已过期或属于另一会话。请核对原回执。")
         snapshot = read_status(policy, room=True)
         if not isinstance(snapshot, dict):
@@ -896,7 +893,7 @@ def execute_room_batch(request, policy, reference, history, *, reviewed_plan=Non
                             or cmd in DEMO_OPEN_REQUESTS):
                         raise ValueError("Unenrolled or ambiguous lamp")
                     handle = observed.get("target_handle")
-                    if reviewed_plan is not None and plan["lamp_handles"].get(name) != batch.lamp_reference(row, observed, policy):
+                    if plan["lamp_handles"].get(name) != batch.lamp_reference(row, observed, policy):
                         raise ValueError("Different lamp than the reviewed binding")
                     restore = named_restore_ref(history, db, batch, policy, name, handle) if not goal else None
                     if not goal and observed["power"] and not restore:
@@ -1011,22 +1008,6 @@ def route_room(request, policy, text, message, history):
     if saved is not None:
         return finish_review(request, policy, message, text, history, saved)
     groups_enabled = policy.get("room_batch_control") is True
-    approval = re.fullmatch(r"确认批量 ([a-f0-9]{16})", text.strip())
-    if groups_enabled and (approval or text.strip() == "确认执行"):
-        from contextlib import closing
-        from . import room_batch as batch
-
-        with closing(batch.database()) as db:
-            if approval:
-                existing = db.execute("SELECT code FROM batches WHERE code=? AND actor=? AND thread=? AND state='pending'",
-                                      (approval[1], policy["actor"], policy["thread"])).fetchone()
-                code = existing["code"] if existing else None
-            else:
-                code = preceding_batch(db, batch, policy, history)
-        if code:
-            if not registered_model(request, policy):
-                return chat_reply("此会话尚未连接登记的住宅模型。")
-            return execute_room_batch(request, policy, code, history)
     control = policy.get("room_lamp_control") is True and bool(policy.get("web_score_key_file"))
     if control and text.strip() == DEMO_RESTORE:
         if not last_restore_ref(history):

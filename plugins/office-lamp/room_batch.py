@@ -136,16 +136,6 @@ def reviewed_code(db, policy, source, rendered):
 
 
 
-def claim(db, policy, code):
-    with db:
-        updated = db.execute("UPDATE batches SET state='running' WHERE code=? AND actor=? AND thread=? "
-                             "AND state='pending' AND created BETWEEN ? AND ?",
-                             (code, policy["actor"], policy["thread"], time.time() - 300, time.time())).rowcount
-        if updated != 1:
-            return None
-        return json.loads(db.execute("SELECT plan FROM batches WHERE code=?", (code,)).fetchone()[0])
-
-
 def child_id(code, ordinal):
     return "group-" + hashlib.sha256(f"{code}/{ordinal}".encode()).hexdigest()
 
