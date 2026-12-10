@@ -22,6 +22,7 @@ CHANNEL = b"residential.channel.score.v1\0"
 ROOM_CHANNEL = b"residential.room-channel.score.v1\0"
 PROPERTY = b"residential.property.score.v1\0"
 ROOM_KELVIN = b"residential.room-kelvin.score.v1\0"
+ROOM_BACKLIGHT = b"residential.room-backlight.score.v1\0"
 
 
 def valid_property_value(prop, value):
@@ -198,6 +199,16 @@ def verify_channel(key_file, advice, context):
 
 
 def verify_property(key_file, advice, context, text):
+    if isinstance(advice, dict) and "room_backlight" in advice:
+        _verify(key_file, advice, context, {"target", "name", "property", "before", "goal", "room_backlight"},
+                ROOM_BACKLIGHT)
+        if (advice["room_backlight"] is not True or advice["property"] != "backlight_on"
+                or not isinstance(advice["target"], str) or not 1 <= len(advice["target"]) <= 50
+                or advice["name"] != advice["target"] or type(advice["before"]) is not bool
+                or type(advice["goal"]) is not bool or advice["before"] == advice["goal"]
+                or advice["model_action"] != ("backlight_on" if advice["goal"] else "backlight_off")):
+            raise ValueError("Invalid room indicator target or state")
+        return advice
     if isinstance(advice, dict) and "kelvin_literal" in advice:
         return verify_room_kelvin(key_file, advice, context, text)
     _verify(key_file, advice, context, {"target", "name", "property", "before", "goal"}, PROPERTY)

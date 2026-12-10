@@ -753,10 +753,19 @@ def move_curtain(request, policy, message, text, position):
 
 
 def request_property(policy, message, text, rows, row, decision, *, prepare_kelvin=False, prepared_advice=None):
-    from .lamp_score_receipt import PROPERTY, ROOM_KELVIN, policy_context, property_command, sign, verify_property
+    from .lamp_score_receipt import PROPERTY, ROOM_BACKLIGHT, ROOM_KELVIN, policy_context, property_command, sign, verify_property
 
     selected = decision.get("room_kelvin")
-    if "room_kelvin" in decision:
+    if "room_backlight" in decision:
+        flip = decision["room_backlight"]
+        if (not isinstance(flip, dict) or set(flip) != {"before", "goal"} or "room_kelvin" in decision
+                or prepare_kelvin or prepared_advice is not None or row["product_type"] not in (7, 13)
+                or decision.get("target") != row["label"] or type(flip["before"]) is not bool
+                or flip["before"] is not row["state"].get("backlight_on") or type(flip["goal"]) is not bool
+                or flip["before"] == flip["goal"]):
+            return "模型选中的面板指示灯或开关状态与当前读数不一致。"
+        command = (row["label"], "backlight_on", flip["goal"])
+    elif "room_kelvin" in decision:
         if (not isinstance(selected, dict) or set(selected) != {"before", "goal", "literal"}
                 or prepare_kelvin or prepared_advice is not None or row["product_type"] != 3
                 or decision.get("target") != row["label"]
@@ -787,7 +796,10 @@ def request_property(policy, message, text, rows, row, decision, *, prepare_kelv
         key = policy["property_web_score_key_file"]
         ctx = policy_context(**body, policy_digest=policy["property_policy_sha256"])
         domain = PROPERTY
-        if selected is not None:
+        if "room_backlight" in decision:
+            domain = ROOM_BACKLIGHT
+            advice["room_backlight"] = True
+        elif selected is not None:
             domain = ROOM_KELVIN
             advice["kelvin_literal"] = selected["literal"]
         signed = prepared_advice if prepared_advice is not None else sign(key, advice, ctx, domain)
@@ -1373,6 +1385,12 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
         if target in special and action == target:
             return chat_reply(special[target], history_read=True)
         row, = (r for r in snapshot["devices"] if r["label"] == target)
+        if "room_backlight" in result:
+            if not with_history or policy.get("property_control") is not True:
+                return chat_reply("当前会话尚未启用整房背光控制。")
+            if not room_sample_current(snapshot):
+                return chat_reply("背光读数已过期，请重新读取。")
+            return chat_reply(request_property(policy, message, text, snapshot["devices"], row, result))
         if with_history and "room_contact" in result:
             return execute_room_contact(policy, message, text, snapshot, row, result)
         if action == "position" and "curtain_position" in result:

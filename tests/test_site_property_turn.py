@@ -160,7 +160,7 @@ def employee_room(tmp_path, monkeypatch):
                    "status": {"host": "127.0.0.1", "port": readers.server_port, "service_key": read_key.decode()}}
         monkeypatch.setattr(web, "registered_model", lambda req, policy: True)
         frames = []
-        def post(text, target, action, ident, history=()):
+        def post(text, target, action, ident, history=(), **model_fields):
             def invoke(messages, *, config):
                 assert config["tags"] == ["nostream"]
                 room = json.loads(messages[0].content.split("\n", 1)[1])
@@ -173,7 +173,8 @@ def employee_room(tmp_path, monkeypatch):
                         model_action="turn_on" if opening else "turn_off")))
                 assert len(room["devices"]) == 3 and messages[1].content == text
                 return SimpleNamespace(text=json.dumps(dict(model="home-decision-9b", mode="advice",
-                    executed=False, observed_at=room["observed_at"], inference_ms=1, target=target, action=action)))
+                    executed=False, observed_at=room["observed_at"], inference_ms=1, target=target, action=action,
+                    **model_fields)))
             req = SimpleNamespace(model=SimpleNamespace(invoke=invoke))
             return web.route_room(req, binding, text, ident, history).result[0].content
         # Replay the very same HTTP body through the field handler after both site reads change.
@@ -186,6 +187,26 @@ def employee_room(tmp_path, monkeypatch):
         monkeypatch.setattr(HTTPConnection, "request", capture)
         yield SimpleNamespace(post=post, binding=binding, mock=mock, dispatches=dispatches, frames=frames,
                               config=config, original=original, web=web, turns=turns)
+
+
+@pytest.mark.parametrize("label", ["开关面板1", "双路继电器1"])
+def test_model_selected_indicator_uses_raw_message_and_only_writes_the_indicator(employee_room, label):
+    site = employee_room
+    site.binding.update(room_lamp_control=True, web_score_key_file=site.config["web_score_key_file"])
+    for index, (raw, action, before, goal) in enumerate([
+        (f"  让{label}自己的定位小灯亮一下。 ", "backlight_on", False, True),
+        (f"{label}上面那颗指示灯帮我熄掉", "backlight_off", True, False),
+    ]):
+        reply = site.post(raw, label, action, f"indicator-{index}", room_backlight={"before": before, "goal": goal})
+        recorded = json.loads(reply.split("\n\n")[1])
+        assert recorded["executed"] and recorded["gateway_ack"] and recorded["other_properties_unchanged"]
+        frame = json.loads(site.frames[-1])
+        assert frame["text"] == raw and frame["advice"]["room_backlight"] is True
+        assert site_property_turn.property_turn(site.config, frame, lambda: True) == recorded
+        assert len(site.dispatches) == index + 1
+        with pytest.raises(PermissionError):
+            site_property_turn.property_turn(site.config, {**frame, "text": raw + "改动"}, lambda: True)
+    assert site.mock.nodes == site.original
 
 
 def test_employee_property_handler_change_restore_and_replay(employee_room):
