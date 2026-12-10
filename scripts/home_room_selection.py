@@ -393,7 +393,8 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
         if scope != "ordinary":
             return {"target": None, "action": "clarify", "inference_ms": scope_ms}
     elif groups_available:
-        batch_scope, scope_ms = choose(*group_scope_question(text, panel_purpose is not None))
+        # Use the member-trained scope prompt only on the member-scoring path.
+        batch_scope, scope_ms = choose(*group_scope_question(text, lamp_members and panel_purpose is not None))
         # A fully qualified contact address bounds the request to one channel.
         # Keep target and action scoring on the original utterance for that address.
         exact_contact = panel_purpose is None and CONTACT_REQUEST.fullmatch(text.strip())
