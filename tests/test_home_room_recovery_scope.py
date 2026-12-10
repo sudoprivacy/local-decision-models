@@ -1,6 +1,8 @@
 from unittest.mock import Mock
+from unittest.mock import patch
 
 from home_power_reference import historical_reference, resolve_power_reference
+from home_power_reference import resolve_confirmed_reference
 from home_recovery_review import state_source_proposal
 from home_room_selection import ROOM_INVENTORY, select_room_action
 
@@ -9,6 +11,29 @@ def room():
     devices = [{"label": "A", "product_type": 3, "online": True, "state": {"power": True}},
                {"label": "B", "product_type": 3, "online": True, "state": {"power": False}}]
     return {"observed_at": "2026-12-10T00:00:00+00:00", "devices": devices}
+
+
+def test_undo_target_cross_check_obeys_name_or_recency_and_preserves_a_question():
+    raw = "只恢复我点名的那盏"
+    proposal = {"action": "review_restore", "target": "A", "target_power": False, "inference_ms": 8}
+    with patch("home_power_reference.resolve_requested_response", return_value=proposal):
+        for vote, latest, action in ((0, "B", "review_restore"), (1, "A", "clarify"),
+                                     ("latest", "B", "clarify"), ("latest", "A", "review_restore"),
+                                     ("unresolved", "A", "clarify"), (None, "A", "clarify")):
+            choose = Mock(return_value=(vote, 3))
+            result = resolve_confirmed_reference(raw, room(), [], latest, choose)
+            assert result["action"] == action
+            assert result["inference_ms"] == 11
+            assert choose.call_args.args[0] == {"员工原话": raw}
+        duplicate = room()
+        for lamp in duplicate["devices"]:
+            lamp["display_name"] = "壁灯"
+        assert resolve_confirmed_reference(raw, duplicate, [], "B", Mock(return_value=(0, 1)))["action"] == "clarify"
+    answer = {"action": "question", "target": None, "inference_ms": 4}
+    with patch("home_power_reference.resolve_requested_response", return_value=answer):
+        scorer = Mock()
+        assert resolve_confirmed_reference(raw, room(), [], None, scorer) == answer
+        scorer.assert_not_called()
 
 
 def test_same_words_follow_the_last_completed_operation():

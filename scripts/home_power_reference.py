@@ -94,6 +94,27 @@ def resolve_requested_response(text, room, completed, latest, choose):
             "inference_ms": elapsed}
 
 
+def resolve_confirmed_reference(text, room, completed, latest, choose):
+    """Cross-check the proposed undo target against the employee's own description."""
+    plan = resolve_requested_response(text, room, completed, latest, choose)
+    if plan["action"] != "review_restore":
+        return plan
+
+    lamps = [row for row in room["devices"] if row["product_type"] == 3]
+    state, _, names = named_reference_question(text, lamps)
+    choices = {key: name for key, name in names.items() if type(key) is int}
+    choices["latest"] = "以操作先后为准，员工指的是最近操作的对象"
+    choices["unresolved"] = "没有要求还原一个可以确定的对象"
+    ref, cost = choose(state, "单凭员工原话，要按哪个对象查找之前的开关记录？", choices)
+    expected = latest if ref == "latest" else None
+    if type(ref) is int and ref in choices and list(choices.values()).count(choices[ref]) == 1:
+        expected = lamps[ref]["label"]
+    elapsed = plan["inference_ms"] + cost
+    if expected == plan["target"]:
+        return {**plan, "inference_ms": elapsed}
+    return {"target": None, "action": "clarify", "inference_ms": elapsed}
+
+
 def _resolve(devices, receipts, latest, choices, reference, elapsed):
     lamps = [row for row in devices.values() if row["product_type"] == 3]
     if reference == "previous":
