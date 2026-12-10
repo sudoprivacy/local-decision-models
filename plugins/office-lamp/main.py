@@ -90,7 +90,7 @@ def device_readback(rows, query, when):
 
 def read_status(
     policy, *, all_devices=False, curtain_observation=False, lamp_observation=False, query=None, channel=None,
-    named_lamp=None, room=False, room_properties=False,
+    named_lamp=None, room=False, room_properties=False, primary_snapshot=False,
 ):
     binding = policy.get("status")
     if not binding:
@@ -123,6 +123,8 @@ def read_status(
             if room_properties:
                 # Older field services expose the base snapshot under the same employee read grant.
                 return read_status(policy, room=True)
+            if policy.get("legacy_primary_reader") is True:
+                return read_status(policy, primary_snapshot=True)
             return "现场服务未提供房间读取接口，无法向住宅模型提供设备清单。"
         if response.status == 503:
             return "现场服务未取得绑定灯具的有效读数，当前灯态未知。"
@@ -257,6 +259,15 @@ def read_status(
             return f"网关于北京时间 {when} 读取了 {len(rows)} 台设备。\n\n" + "\n\n".join(lines)
         if type(receipt["online"]) is not bool:
             raise ValueError("invalid lamp observation")
+        if primary_snapshot:
+            if not -5 <= (datetime.now(timezone.utc) - sampled).total_seconds() <= 30:
+                return "演示灯读数已过期，请重新查询。"
+            power = receipt.get("power")
+            if power is not None and type(power) is not bool:
+                raise ValueError("invalid primary lamp power")
+            row = {"label": "办公室演示灯", "demo_lamp": True, "product_type": 3, "online": receipt["online"],
+                   "state": {"power": power if receipt["online"] else None}}
+            return {"observed_at": receipt["observed_at"], "devices": [row], "primary_only": True}
         if lamp_observation:
             age = (datetime.now(timezone.utc) - sampled).total_seconds()
             if receipt["online"] is not True or type(receipt.get("power")) is not bool or not -5 <= age <= 30:
@@ -1421,6 +1432,9 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
             return finish_review(request, policy, message, text, history, saved)
         if (target, action) == ("room", "list_devices"):
             rows = snapshot["devices"]
+            if snapshot.get("primary_only"):
+                return chat_reply(f"此连接只提供办公室演示灯的读数。网关读取时间 {snapshot['observed_at']}。",
+                                  history_read=True)
             names = []
             for row in rows:
                 label = row["label"]
@@ -1655,6 +1669,16 @@ def route(request):
     if policy.get("room_advice") is True:
         return route_room(request, policy, text, last.id, messages[:-1])
 
+    legacy_read = None
+    if "room_advice" not in policy and policy.get("status"):
+        legacy_read = {key: policy[key] for key in ("actor", "thread", "status", "model_endpoint_sha256")
+                       if key in policy}
+        legacy_read["legacy_primary_reader"] = True
+        # A reader-only installation has no field command transport. Every original
+        # utterance, including an apparent write, goes to scoped room scoring.
+        if not all(policy.get(key) for key in ("host", "port", "service_key")):
+            return route_room(request, legacy_read, text, last.id, messages[:-1])
+
     # Existing single-device bindings can still submit their original, scoped operations.
     if text.strip() in DEMO_OPEN_REQUESTS or text.strip() == DEMO_RESTORE:
         return request_lamp(request, policy, last.id, messages[:-1], text)
@@ -1671,10 +1695,8 @@ def route(request):
 
     # Older bindings lack room_advice. The field service enforces actor/thread,
     # read_nodes and expiry before returning any room data. Pass only read grants.
-    if "room_advice" not in policy and policy.get("status") and text.strip() not in STATUS_REQUESTS:
-        read_policy = {key: policy[key] for key in ("actor", "thread", "status", "model_endpoint_sha256")
-                       if key in policy}
-        return route_room(request, read_policy, text, last.id, messages[:-1])
+    if legacy_read is not None:
+        return route_room(request, legacy_read, text, last.id, messages[:-1])
     if text.strip() in STATUS_REQUESTS:
         return chat_reply(read_status(policy))
     if text.strip() == "查看办公室设备状态":

@@ -500,6 +500,77 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
             self.assertIn("未配置", ask("办公室都有哪些设备？"))
             self.assertEqual(model.invoke.call_count, count)
 
+    def test_legacy_reader_scores_entire_employee_message_before_any_legacy_command(self):
+        from datetime import UTC, datetime
+        from langchain_core.messages import AIMessage, HumanMessage
+        from unittest.mock import Mock
+
+        now = datetime.now(UTC).isoformat()
+        self.binding.write_text(json.dumps({"actor": "test-user", "thread": "test-thread",
+                                           "status": {"port": 18774}}))
+        snap = {"devices": [{"label": "演示灯", "product_type": 3, "online": True,
+                             "state": {"power": False}, "demo_lamp": True}], "observed_at": now}
+        model = Mock(model_name="home-decision-9b", openai_api_base="http://127.0.0.1:18769/v1")
+        answer = dict(mode="advice", executed=False, model="home-decision-9b", target="演示灯", action="read",
+                      observed_at=now, inference_ms=2)
+        model.invoke.return_value = AIMessage(content=json.dumps(answer))
+        with patch.dict(self.route.__globals__, read_status=Mock(return_value=snap),
+                        request_lamp=Mock(side_effect=AssertionError("read grant cannot write"))):
+            for i, raw in enumerate(("查看办公室演示灯状态", "打开办公室演示灯", "恢复办公室演示灯",
+                                     "请把办公室窗帘调到5%", "闭合办公室开关面板1第1路触点",
+                                     "查看办公室设备状态", "灯目前亮没亮？")):
+                req = SimpleNamespace(model=model, state={"messages": [HumanMessage(content=raw, id=str(i))]})
+                self.assertIn(now, self.route(req).result[0].content)
+                self.assertEqual(model.invoke.call_count, i + 1)
+                system, employee = model.invoke.call_args.args[0]
+                self.assertEqual(employee.content, raw)
+                self.assertEqual(json.loads(system.content.split("\n", 1)[1]), snap)
+
+    def test_primary_only_reader_preserves_source_and_never_falls_back_on_denial(self):
+        from datetime import UTC, datetime, timedelta
+
+        paths = []
+        status = 404
+        sampled = datetime.now(UTC).isoformat()
+        class Gateway(BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                paths.append(self.path)
+                code = 200 if self.path == "/lamp-status" else status
+                result = json.dumps({"request_id": body["request_id"], "observed_at": sampled,
+                                     "online": True, "power": False}).encode()
+                self.send_response(code)
+                self.send_header("Content-Length", str(len(result)))
+                self.end_headers()
+                self.wfile.write(result)
+
+            def log_message(self, *args):
+                pass
+
+        read = self.route.__globals__["read_status"]
+        with HTTPServer(("127.0.0.1", 0), Gateway) as server:
+            th = threading.Thread(target=server.serve_forever, daemon=True)
+            th.start()
+            try:
+                policy = dict(actor="u", thread="t", legacy_primary_reader=True,
+                              status=dict(host="127.0.0.1", port=server.server_port, service_key="test"))
+                snap = read(policy, room=True, room_properties=True)
+                self.assertEqual(paths, ["/room-property-observation", "/room-observation", "/lamp-status"])
+                self.assertEqual(snap, {"primary_only": True, "observed_at": sampled, "devices": [
+                    {"label": "办公室演示灯", "product_type": 3, "online": True, "demo_lamp": True,
+                     "state": {"power": False}}]})
+                paths.clear()
+                status = 403
+                self.assertIn("未接受", read(policy, room=True, room_properties=True))
+                self.assertEqual(paths, ["/room-property-observation"])
+                status = 404
+                sampled = (datetime.now(UTC) - timedelta(minutes=2)).isoformat()
+                self.assertIn("过期", read(policy, room=True))
+            finally:
+                server.shutdown()
+                th.join()
+
+
     def test_inventory_uses_model_decision_and_only_authorized_gateway_rows(self):
         from unittest.mock import Mock
         from langchain_core.messages import AIMessage, HumanMessage
