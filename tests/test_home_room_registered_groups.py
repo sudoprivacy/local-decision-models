@@ -13,10 +13,12 @@ def test_single_registered_group_still_requires_a_model_scope_decision():
 
     def choose(state, question, options):
         assert state["员工原话"] == raw
+        if "lamp" in options:
+            return "panel", 1
         assert set(options) == {"全部开关面板", "clarify"}
         return "clarify", 8
 
-    assert select_power_group(raw, room, choose) == {"action": "clarify", "target": "clarify", "inference_ms": 8}
+    assert select_power_group(raw, room, choose) == {"action": "clarify", "target": "clarify", "inference_ms": 9}
 
 
 @pytest.mark.parametrize("group,targets", [("全部灯具", ["灯甲", "灯乙", "灯丙"]), ("全部灯带", ["灯甲", "灯乙"]),
@@ -28,6 +30,8 @@ def test_model_can_select_any_registered_group_from_unchanged_input(group, targe
 
     def choose(state, question, options):
         assert state["员工原话"] == raw
+        if "lamp" in options:
+            return "lamp", 1
         calls.append(options)
         if len(calls) == 1:
             assert set(options) == {"全部灯具", "全部灯带", "全部壁灯", "clarify"}
@@ -38,13 +42,13 @@ def test_model_can_select_any_registered_group_from_unchanged_input(group, targe
         return "turn_off", 5
 
     assert select_power_group(raw, room, choose) == {"target": "group", "action": "turn_off", "group": group,
-                                                     "members": targets, "inference_ms": 11}
+                                                     "members": targets, "inference_ms": 12}
 
 @pytest.mark.parametrize("verdict", ["different", "except", "unknown"])
 def test_model_rejects_inexact_member_set_before_action_scoring(verdict):
     raw = "楼梯旁边那盏留着，其余都关了"
     room = {"devices": [device("灯甲", 3), device("灯乙", 3)]}
-    votes = iter([("全部灯具", 4), (verdict, 3)])
+    votes = iter([("lamp", 1), ("全部灯具", 4), (verdict, 3)])
 
     def choose(state, question, options):
         assert state["员工原话"] == raw
@@ -52,4 +56,16 @@ def test_model_rejects_inexact_member_set_before_action_scoring(verdict):
         assert answer in options
         return answer, elapsed
 
-    assert select_power_group(raw, room, choose) == {"action": "clarify", "target": "clarify", "inference_ms": 7}
+    assert select_power_group(raw, room, choose) == {"action": "clarify", "target": "clarify", "inference_ms": 8}
+
+@pytest.mark.parametrize("absent", ["lamp", "relay"])
+def test_unavailable_device_class_cannot_fall_through_to_the_only_room_group(absent):
+    raw = "一并打开它们。"
+    room = {"devices": [device("面板一", 13), device("面板二", 13)]}
+
+    def choose(state, question, options):
+        assert state == {"员工原话": raw}
+        assert set(options) == {"lamp", "panel", "relay", "other"}
+        return absent, 2
+
+    assert select_power_group(raw, room, choose) == {"action": "clarify", "target": "clarify", "inference_ms": 2}

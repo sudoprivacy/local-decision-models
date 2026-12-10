@@ -65,6 +65,17 @@ def select_power_group(text, snapshot, choose):
     groups = room_power_groups(snapshot)
     if not groups:
         return {"target": "clarify", "action": "clarify", "inference_ms": 0}
+    categories = {"lamp": "照明灯具，包括灯带、筒灯以及有名称的灯具",
+                  "panel": "墙面开关面板自身的输出触点",
+                  "relay": "继电器或双路控制器自身的输出触点",
+                  "other": "不同类别混合、其他设备、设备自身背光、未指定操作对象或没有即时操作"}
+    requested, class_ms = choose({"员工原话": text},
+                                 "仅从原话判断：要同时操作的是哪一类实体设备？即使现场没有也按原话选。",
+                                 categories)
+    types = {"lamp": 3, "panel": 13, "relay": 7}
+    groups = {name: rows for name, rows in groups.items() if rows[0]["product_type"] == types.get(requested)}
+    if not groups:
+        return {"target": "clarify", "action": "clarify", "inference_ms": class_ms}
     names = {group: [row.get("display_name", row["label"]) for row in members]
              for group, members in groups.items()}
     descriptions = {
@@ -76,6 +87,7 @@ def select_power_group(text, snapshot, choose):
     options["clarify"] = "没有哪一组的成员恰好符合原话，包括只点一台、排除部分成员或未登记的类型"
     selected, elapsed = choose({"员工原话": text, "登记分组及每组完整成员": names},
                                "原话要操作的完整设备集合对应哪个分组？", options)
+    elapsed += class_ms
     if selected == "clarify":
         return {"target": "clarify", "action": "clarify", "inference_ms": elapsed}
     if selected not in groups:
