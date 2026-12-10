@@ -526,6 +526,110 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
                 self.assertEqual(employee.content, raw)
                 self.assertEqual(json.loads(system.content.split("\n", 1)[1]), snap)
 
+    def test_legacy_writer_scores_raw_before_dispatch_and_preserves_device_scope(self):
+        from datetime import UTC, datetime
+        from unittest.mock import Mock
+        from langchain_core.messages import AIMessage, HumanMessage
+
+        policy = dict(actor="test-user", thread="test-thread", status={"port": 18774},
+                      host="127.0.0.1", port=18770, service_key="fixture", room_batch_control=True)
+        snapshot = dict(observed_at=datetime.now(UTC).isoformat(), devices=[
+            dict(label="灯1", product_type=3, demo_lamp=True, online=True, state={"power": False}),
+            dict(label="灯2", display_name="壁灯", product_type=3, online=True, state={"power": False})])
+        model = Mock(model_name="home-decision-9b", openai_api_base="http://127.0.0.1:18769/v1")
+        def turn(raw, target, action, *, changes=None, history=()):
+            self.binding.write_text(json.dumps({**policy, **(changes or {})}))
+            model.invoke.reset_mock()
+            decision = dict(mode="advice", executed=False, observed_at=snapshot["observed_at"],
+                            model="home-decision-9b", target=target, action=action, inference_ms=21)
+            model.invoke.return_value = AIMessage(content=json.dumps(decision))
+            req = SimpleNamespace(model=model, state={"messages": [*history, HumanMessage(content=raw, id="ask")]})
+            response = self.route(req).result[0]
+            model.invoke.assert_called_once()
+            frame, original = model.invoke.call_args.args[0]
+            self.assertEqual(original.content, raw)
+            self.assertEqual(json.loads(frame.content.split("\n", 1)[1]), snapshot)
+            return response.content
+
+        ns = self.route.__globals__
+        write = Mock(return_value=ns["chat_reply"]("fixture submitted"))
+        old = AIMessage(content="已开", additional_kwargs={"office_lamp_restore_ref": "opened"})
+        with patch.dict(ns, read_status=Mock(return_value=snapshot), request_lamp=write):
+            for raw in ("打开办公室演示灯", "恢复办公室演示灯", "关闭办公室壁灯",
+                        "把办公室窗帘调到5%", "闭合办公室开关面板3第2路触点"):
+                self.assertIn("2 台已登记", turn(raw, "room", "list_devices"))
+            self.assertIn("批量", turn("全开", "group", "turn_on"))
+            self.assertIn("无法核实", turn("点亮壁灯", "灯2", "turn_on"))
+            self.assertIn("未启用", turn("点亮主灯", "灯1", "turn_on", changes={"room_lamp_control": False}))
+            write.assert_not_called()
+
+            raw = "请把用来演示的那盏灯点亮吧"
+            self.assertEqual(turn(raw, "灯1", "turn_on"), "fixture submitted")
+            self.assertEqual(write.call_args.args[-1], "打开办公室演示灯")
+            self.assertEqual(write.call_args.kwargs["employee_text"], raw)
+            write.reset_mock()
+            snapshot["devices"][0]["state"]["power"] = True
+            self.assertIn("没有匹配", turn("撤回那次点灯", "灯1", "turn_off"))
+            write.assert_not_called()
+            self.assertEqual(turn("撤回那次点灯", "灯1", "turn_off", history=[old]), "fixture submitted")
+            self.assertEqual(write.call_args.args[-1], "恢复办公室演示灯")
+            self.assertEqual(write.call_args.kwargs["restore_reference"], "opened")
+            write.reset_mock()
+            snapshot["devices"][1]["demo_lamp"] = True
+            self.assertIn("不唯一", turn("关回去", "灯1", "turn_off", history=[old]))
+            write.assert_not_called()
+
+    def test_legacy_named_score_is_bound_to_the_selected_handle_and_wire_action(self):
+        from datetime import UTC, datetime
+        from unittest.mock import Mock
+        ns = self.route.__globals__
+        scores = importlib.import_module("office_middleware_test.lamp_score_receipt")
+        key = self.binding.with_suffix(".key")
+        key.write_bytes(b"s" * 48)
+        policy = dict(actor="employee", thread="chat", legacy_named_control=True, web_score_key_file=str(key))
+        handle = "d" * 64
+        binding = dict(bound=True, target_handle=handle)
+        named = dict(name="壁灯", power=False, online=True, **binding)
+        row = dict(label="灯2", product_type=3, display_name="壁灯", online=True, state={"power": False})
+        snapshot = dict(observed_at=datetime.now(UTC).isoformat(), devices=[row], lamp_bindings={"壁灯": binding})
+        scored = dict(mode="advice", model="home-decision-9b", action="turn_on", executed=False, inference_ms=18)
+        field, read = Mock(), Mock(return_value=named)
+        utterance = "让那盏壁灯亮起来吧"
+        with patch.dict(ns, request_lamp=field, read_status=read):
+            def submit():
+                return ns["legacy_lamp_turn"](None, policy, "m", utterance, [], snapshot, row, scored, {})
+            submit()
+            args, kwargs = field.call_args
+            self.assertEqual(args[-1], "打开办公室壁灯")
+            self.assertEqual(kwargs["employee_text"], utterance)
+            ctx = scores.lamp_context("employee", "chat", "m", args[-1], handle)
+            signed = scores.verify_named(key, kwargs["prepared_score"], ctx, "壁灯")
+            self.assertEqual((signed["model_action"], signed["power_before"]), ("turn_on", False))
+            field.reset_mock()
+            for wrong in ({"power": True}, {"target_handle": "a" * 64}, {"name": "另一盏灯"}, {"bound": False}):
+                read.return_value = {**named, **wrong}
+                submit()
+            field.assert_not_called()
+
+    def test_legacy_curtain_translates_model_position_on_older_transport(self):
+        from datetime import UTC, datetime
+        from unittest.mock import Mock
+        ns = self.route.__globals__
+        row = dict(label="窗帘1", product_type=6, online=True,
+                   state=dict(position_percent=0, target_position_percent=0, travel_calibrated=True))
+        snapshot = dict(devices=[row], observed_at=datetime.now(UTC).isoformat())
+        policy = dict(curtain_control=True, legacy_field_transport=True)
+        decision = dict(curtain_position=dict(before=0, goal=5))
+        field = Mock()
+        raw = "把帘子移到百分之五吧"
+        with patch.dict(ns, request_curtain_position=field):
+            ns["execute_room_curtain"](policy, "abc", raw, snapshot, row, decision)
+            field.assert_called_once_with(policy, "abc", "把办公室窗帘调到5%", 5, None)
+            field.reset_mock()
+            ns["execute_room_curtain"]({**policy, "curtain_positions": [10]}, "abc", raw, snapshot, row, decision)
+            ns["execute_room_curtain"](policy, "abc", raw, snapshot, row, dict(curtain_position=dict(before=3, goal=5)))
+            field.assert_not_called()
+
     def test_primary_only_reader_preserves_source_and_never_falls_back_on_denial(self):
         from datetime import UTC, datetime, timedelta
 

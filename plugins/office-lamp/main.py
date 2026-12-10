@@ -633,7 +633,7 @@ def web_lamp_score(request, policy, message, text, named=None, *, room_power=Non
         return "本次未取得可核对的 DGX 开灯决策回执。"
 
 
-def web_curtain_score(request, policy, message, text):
+def web_curtain_score(request, policy, message, text, *, employee_text=None):
     from .lamp_score_receipt import CURTAIN, curtain_context, sign, verify_curtain
 
     if not registered_model(request, policy):
@@ -647,7 +647,7 @@ def web_curtain_score(request, policy, message, text):
     try:
         context = curtain_context(policy["actor"], policy["thread"], message, text, policy["curtain_policy_sha256"])
         frame = "residential.curtain.observation.v1\n" + json.dumps(obs)
-        reply = score_advice(request, frame, text)
+        reply = score_advice(request, frame, text if employee_text is None else employee_text)
         advice = json.loads(reply.text)
         if not isinstance(advice, dict) or advice.get("position_before") != obs["position"]:
             raise ValueError("Mismatched curtain observation")
@@ -661,7 +661,7 @@ def chat_reply(content, *, history_read=False):
     return ModelResponse(result=[AIMessage(content=content, additional_kwargs={"room_power_event": "read"} if history_read else {})])
 
 
-def execute_room_curtain(policy, message, text, snapshot, row, result):
+def execute_room_curtain(policy, message, text, snapshot, row, result, *, request=None):
     from .lamp_score_receipt import ROOM_CURTAIN, curtain_context, sign, verify_room_curtain
 
     if policy.get("curtain_control") is not True:
@@ -679,40 +679,15 @@ def execute_room_curtain(policy, message, text, snapshot, row, result):
             or any(type(v) is not int or v != before for v in observed)):
         return chat_reply("模型提议与窗帘当前读数不符。")
     positions = policy.get("curtain_positions")
-    if not isinstance(positions, list) or not any(type(v) is int and v == goal for v in positions):
+    legacy = policy.get("legacy_field_transport") is True
+    if (not legacy or positions is not None) and (
+            not isinstance(positions, list) or not any(type(v) is int and v == goal for v in positions)):
         return chat_reply(f"目标位置 {goal}% 不在这幅窗帘的登记范围内。")
-    try:
-        context = curtain_context(policy["actor"], policy["thread"], message, text, policy["curtain_policy_sha256"])
-        key = policy["curtain_web_score_key_file"]
-        advice = {k: result[k] for k in ("mode", "model", "inference_ms", "executed")}
-        advice.update(model_action="set_position", target_label=result["target"],
-                      position_before=before, proposed_position=goal)
-        signed = verify_room_curtain(key, sign(key, advice, context, ROOM_CURTAIN), context, row["label"])
-    except (KeyError, OSError, ValueError, TypeError):
-        return chat_reply("未能验证本次窗帘位置回执。")
-    return request_curtain_position(policy, message, text, goal, signed, room_score=True)
-
-
-def execute_room_curtain(policy, message, text, snapshot, row, result):
-    from .lamp_score_receipt import ROOM_CURTAIN, curtain_context, sign, verify_room_curtain
-
-    if policy.get("curtain_control") is not True:
-        return chat_reply("当前员工会话尚未登记窗帘控制。")
-    curtains = [r for r in snapshot["devices"] if r["product_type"] == 6]
-    pair = result["curtain_position"]
-    if (len(curtains) != 1 or curtains[0] is not row or row.get("online") is not True
-            or row["state"].get("travel_calibrated") is not True or not room_sample_current(snapshot)
-            or not isinstance(pair, dict) or set(pair) != {"before", "goal"}):
-        return chat_reply("未能核实目标窗帘及当前行程。")
-    before, goal = pair["before"], pair["goal"]
-    observed = row["state"].get("position_percent"), row["state"].get("target_position_percent")
-    if (type(before) is not int or type(goal) is not int or not 0 <= before <= 100
-            or not 0 <= goal <= 100 or before == goal
-            or any(type(v) is not int or v != before for v in observed)):
-        return chat_reply("模型提议与窗帘当前读数不符。")
-    positions = policy.get("curtain_positions")
-    if not isinstance(positions, list) or not any(type(v) is int and v == goal for v in positions):
-        return chat_reply(f"目标位置 {goal}% 不在这幅窗帘的登记范围内。")
+    if legacy:
+        # This field version accepts its original wire command. Use the actual
+        # employee text when the bound scorer verifies the selected position.
+        command = f"把办公室窗帘调到{goal}%"
+        return move_curtain(request, policy, message, command, goal, employee_text=text)
     try:
         context = curtain_context(policy["actor"], policy["thread"], message, text, policy["curtain_policy_sha256"])
         key = policy["curtain_web_score_key_file"]
@@ -741,14 +716,16 @@ BATCH_STOP_REASONS = {
 }
 
 
-def move_curtain(request, policy, message, text, position):
+def move_curtain(request, policy, message, text, position, *, employee_text=None):
     if position > 100:
         return chat_reply("窗帘位置应在 0% 到 100% 之间。")
     advice = None
     if "curtain_web_score_key_file" in policy:
-        advice = web_curtain_score(request, policy, message, text)
+        advice = web_curtain_score(request, policy, message, text, employee_text=employee_text)
         if not isinstance(advice, dict):
             return chat_reply(advice)
+        if employee_text is not None and (advice.get("model_action") != "set_position" or advice.get("proposed_position") != position):
+            return chat_reply("两次评分选择的窗帘操作或开度不同，本次未发令。")
     return request_curtain_position(policy, message, text, position, advice)
 
 
@@ -1450,7 +1427,7 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
             return chat_reply(special[target], history_read=True)
         row, = (r for r in snapshot["devices"] if r["label"] == target)
         if action == "position" and "curtain_position" in result:
-            return execute_room_curtain(policy, message, text, snapshot, row, result)
+            return execute_room_curtain(policy, message, text, snapshot, row, result, request=request)
         if row["product_type"] == 6 and action == "unavailable":
             return chat_reply("请先核对窗帘是否在线、已校准并停止移动。", history_read=True)
         if action == "hold":
@@ -1504,6 +1481,8 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
             else:
                 value = json.dumps(values, ensure_ascii=False)
             return chat_reply(f"{target} · {value}（网关读取时间 {snapshot['observed_at']}）", history_read=True)
+        if policy.get("legacy_field_transport") and row["product_type"] == 3 and action in ("turn_on", "turn_off"):
+            return legacy_lamp_turn(request, policy, message, text, history, snapshot, row, result, timings)
         if with_history and row["product_type"] == 3 and action in ("turn_on", "turn_off") and snapshot.get("absolute_lamp_power") is True:
             return room_power_turn(request, policy, message, text, history, snapshot, row, result, action == "turn_on", timings)
         demo_open = text.strip() in DEMO_OPEN_REQUESTS and action in ("turn_on", "keep")
@@ -1553,21 +1532,10 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
         if (room_power is False and binding and binding.get("bound") is True
                 and not binding.get("target_handle")
                 and sum(device.get("display_name") == name for device in snapshot["devices"]) == 1):
-            fresh = timed_call(timings, "lamp_read", read_status, policy, lamp_observation=True)
-            if not isinstance(fresh, dict):
-                return chat_reply(fresh)
-            if fresh.get("online") is not True or fresh.get("power") is not False:
-                return chat_reply("复读演示灯时状态已变化，请按当前灯态重新发起请求。")
-            if room_sample_current(snapshot):
-                from .lamp_score_receipt import LAMP, lamp_context, sign
-
-                advice = {k: result[k] for k in ("mode", "model", "executed", "inference_ms")}
-                advice.update(model_action=action, power_before=fresh["power"])
-                context = lamp_context(policy["actor"], policy["thread"], message, text.strip())
-                try:
-                    signed = sign(policy["web_score_key_file"], advice, context, LAMP)
-                except (OSError, ValueError):
-                    return chat_reply("未能签发本次演示灯的房间评分回执，未发令。")
+            signed = primary_room_score(policy, message, text, snapshot, result, timings)
+            if isinstance(signed, str):
+                return chat_reply(signed)
+            if signed is not None:
                 return request_lamp(request, policy, message, history, text, recheck_open=True, room_power=False,
                                     prepared_score=signed, timings=timings)
             room_power = None
@@ -1638,6 +1606,73 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
     return chat_reply(preview)
 
 
+def primary_room_score(policy, message, field_text, snapshot, result, timings):
+    """Bind the room decision to the old field protocol after a fresh primary-lamp read."""
+    from .lamp_score_receipt import LAMP, lamp_context, sign
+
+    fresh = timed_call(timings, "lamp_read", read_status, policy, lamp_observation=True)
+    if not isinstance(fresh, dict):
+        return fresh
+    if fresh.get("online") is not True or fresh.get("power") is not False:
+        return "复读演示灯时状态已变化，请按当前灯态重新发起请求。"
+    if not room_sample_current(snapshot):
+        return None
+    advice = {k: result[k] for k in ("mode", "model", "executed", "inference_ms")}
+    advice.update(model_action=result["action"], power_before=False)
+    context = lamp_context(policy["actor"], policy["thread"], message, field_text.strip())
+    try:
+        return sign(policy["web_score_key_file"], advice, context, LAMP)
+    except (OSError, ValueError):
+        return "未能签发本次演示灯的房间评分回执，未发令。"
+
+
+def legacy_lamp_turn(request, policy, message, text, history, snapshot, row, result, timings):
+    """Translate a scored single-lamp decision onto the enrolled field protocol."""
+    name = row.get("display_name", row["label"])
+    goal = result["action"] == "turn_on"
+    power = row["state"].get("power")
+    if row["online"] is not True or type(power) is not bool or not room_sample_current(snapshot):
+        return chat_reply("没有取得目标灯的新鲜在线读数，本次未发令。")
+    if power is goal:
+        return chat_reply(f"{name}已处于请求的开关状态。", history_read=True)
+    primary = row.get("demo_lamp") is True
+    named = signed = handle = None
+    if primary:
+        if not policy.get("legacy_primary_control"):
+            return chat_reply("当前员工会话未启用演示灯写入。")
+        if sum(r.get("demo_lamp") is True for r in snapshot["devices"]) != 1:
+            return chat_reply("现场演示灯绑定不唯一，未发令。")
+        command = "打开办公室演示灯" if goal else DEMO_RESTORE
+        if goal and snapshot.get("primary_only") and policy.get("web_score_key_file"):
+            signed = primary_room_score(policy, message, command, snapshot, result, timings)
+            if not isinstance(signed, dict):
+                return chat_reply(signed or "演示灯读数已过期，本次未发令。")
+    else:
+        from .lamp_score_receipt import named_command
+
+        command = ("打开办公室" if goal else "关闭办公室") + name
+        if (not policy.get("legacy_named_control") or not policy.get("web_score_key_file")
+                or named_command(command) != (name, goal)
+                or command in DEMO_OPEN_REQUESTS or sum(r.get("display_name") == name for r in snapshot["devices"]) != 1):
+            return chat_reply(f"住宅模型选择了{name}，当前单灯入口无法核实该目标。")
+        named = timed_call(timings, "lamp_read", read_status, policy, named_lamp=name)
+        if (not isinstance(named, dict) or named.get("bound") is not True or named.get("online") is not True
+                or named.get("name") != name or named.get("power") is not power or not named.get("target_handle")
+                or not room_sample_current(snapshot)):
+            return chat_reply("复读未能核实原先选中的灯和状态，本次未发令。")
+        handle = named["target_handle"]
+        original = snapshot.get("lamp_bindings", {}).get(name)
+        if original is not None and (original.get("bound") is not True or original.get("target_handle") != handle):
+            return chat_reply("评分后现场绑定发生变化，本次未发令。")
+        signed = sign_named_room_power(policy, message, command, named, result)
+    restore = None if goal else last_restore_ref(history, handle)
+    if not goal and not restore:
+        return chat_reply("此单灯入口只能恢复一笔已确认的开灯操作，当前对话没有匹配的回执。")
+    return request_lamp(request, policy, message, history, command, room_named=named, employee_text=text,
+                        recheck_open=primary and goal, room_power=power, restore_reference=restore,
+                        prepared_score=signed, timings=timings)
+
+
 def route(request):
     policy_path = Path(
         os.environ.get("MOSSWORK_LAMP_BINDING", str(Path.home() / ".mosswork/office-lamp-binding.json"))
@@ -1669,15 +1704,22 @@ def route(request):
     if policy.get("room_advice") is True:
         return route_room(request, policy, text, last.id, messages[:-1])
 
-    legacy_read = None
     if "room_advice" not in policy and policy.get("status"):
-        legacy_read = {key: policy[key] for key in ("actor", "thread", "status", "model_endpoint_sha256")
-                       if key in policy}
-        legacy_read["legacy_primary_reader"] = True
-        # A reader-only installation has no field command transport. Every original
-        # utterance, including an apparent write, goes to scoped room scoring.
-        if not all(policy.get(key) for key in ("host", "port", "service_key")):
-            return route_room(request, legacy_read, text, last.id, messages[:-1])
+        keys = ["actor", "thread", "status", "model_endpoint_sha256"]
+        writer = all(policy.get(key) for key in ("host", "port", "service_key"))
+        if writer:
+            # Retain only operations supported by those old field bindings.
+            # A control transport alone does not add group or property grants.
+            keys.extend(("host", "port", "service_key", "web_score_key_file", "curtain_control",
+                         "curtain_positions", "curtain_web_score_key_file", "curtain_policy_sha256",
+                         "channel_control", "channel_web_score_key_file", "channel_policy_sha256"))
+        scoped = {key: policy[key] for key in keys if key in policy}
+        scoped["legacy_primary_reader"] = True
+        if writer:
+            scoped["legacy_field_transport"] = True
+            scoped["legacy_primary_control"] = policy.get("room_lamp_control", True) is True
+            scoped["legacy_named_control"] = policy.get("room_named_lamp_control", True) is True
+        return route_room(request, scoped, text, last.id, messages[:-1])
 
     # Existing single-device bindings can still submit their original, scoped operations.
     if text.strip() in DEMO_OPEN_REQUESTS or text.strip() == DEMO_RESTORE:
@@ -1693,10 +1735,6 @@ def route(request):
         if named_command(text):
             return request_lamp(request, policy, last.id, messages[:-1], text)
 
-    # Older bindings lack room_advice. The field service enforces actor/thread,
-    # read_nodes and expiry before returning any room data. Pass only read grants.
-    if legacy_read is not None:
-        return route_room(request, legacy_read, text, last.id, messages[:-1])
     if text.strip() in STATUS_REQUESTS:
         return chat_reply(read_status(policy))
     if text.strip() == "查看办公室设备状态":
