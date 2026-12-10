@@ -265,3 +265,41 @@ def test_room_with_tied_model_scores_requests_clarification(monkeypatch):
     assert reply["target"] == reply["action"] == "clarify"
     assert reply["reason"] == "tied_model_scores" and reply["inference_ms"] == 10
     assert reply["executed"] is False
+
+
+@pytest.mark.parametrize(("scope", "second", "expected", "latency"), [
+    (("room", "list_devices"), None, "list_devices", 11),
+    (None, None, "clarify", 11),
+    (None, "传感器一", "read_lux", 14),
+])
+def test_batched_scope_consumes_target_only_when_needed(monkeypatch, scope, second, expected, latency):
+    from types import SimpleNamespace
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    scorer = object.__new__(preview.Scorer)
+    scorer.args = SimpleNamespace(batch_inventory_target=True)
+    query = "办公室有什么设备？"
+    snapshot = {"observed_at": "2026-01-01T01:00:00+00:00", "include_inventory": True,
+                "devices": [{"label": "传感器一", "product_type": 138, "online": True,
+                             "state": {"illuminance_lux": 24}}]}
+    consumed = []
+
+    def paired(first, other):
+        assert first[0] == other[0] and first[0]["用户原话"] == query
+        assert first[1] == other[1] and ("room", "list_devices") in first[2]
+        assert "传感器一" in other[2] and ("room", "list_devices") not in other[2]
+
+        def votes():
+            yield scope
+            consumed.append(True)
+            if second is None:
+                raise preview.TiedDecision(0)
+            yield second
+        return votes(), 11
+
+    scorer.paired_votes = paired
+    scorer.choose = lambda *args, **kwargs: ("read_lux", 3)
+    reply = scorer.observed_room(query, snapshot)
+    assert reply["action"] == expected and reply["inference_ms"] == latency
+    assert reply["executed"] is False and reply["observed_at"] == snapshot["observed_at"]
+    assert bool(consumed) == (scope is None)

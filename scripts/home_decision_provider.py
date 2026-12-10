@@ -215,6 +215,8 @@ class Scorer:
             from home_prefill_graph import enable_prefill_graph
 
             enable_prefill_graph(engine.model)
+        if getattr(self.args, "batch_inventory_target", False):
+            engine.max_batch_size = 2
         self.engine = engine
         self.last_use = time.monotonic()
         logging.info("Checkpoint load completed in %.0f ms", (time.perf_counter() - start) * 1000)
@@ -234,17 +236,40 @@ class Scorer:
                 template.truncation_strategy = previous
         else:
             score = score_options(self.engine, state, question)
-        probabilities = score["probabilities"]
+        elapsed = round(score["latency_ms"])
+        return self.winning_action(score["probabilities"], actions, elapsed), elapsed
+
+    @staticmethod
+    def winning_action(probabilities, actions, elapsed):
         if (
             len(probabilities) != len(actions)
             or not all(math.isfinite(p) and 0 <= p <= 1 for p in probabilities)
             or abs(sum(probabilities) - 1) > 1e-4
         ):
             raise ValueError("invalid scores")
-        elapsed = round(score["latency_ms"])
         if probabilities.count(max(probabilities)) != 1:
             raise TiedDecision(elapsed)
-        return actions[probabilities.index(max(probabilities))], elapsed
+        return actions[probabilities.index(max(probabilities))]
+
+    def paired_votes(self, first, second):
+        from home_target_score import option_probabilities, score_option_rows
+
+        self.ensure_loaded()
+        self.last_use = time.monotonic()
+        specs = (first, second)
+        rows = [(state, {"question": q, "options": list(options.values())}) for state, q, options in specs]
+        template = self.engine.template
+        previous = template.truncation_strategy
+        try:
+            template.truncation_strategy = "raise"
+            responses, elapsed = score_option_rows(self.engine, rows)
+        finally:
+            template.truncation_strategy = previous
+        # Read the speculative second vote only if the first vote requires it.
+        # Its GPU cost is already counted, including when a consumed row ties.
+        votes = (self.winning_action(option_probabilities(response), list(spec[2]), 0)
+                 for spec, response in zip(specs, responses, strict=True))
+        return votes, round(elapsed)
 
     def brightness_choice(self, text, step, override):
         from home_brightness_preview import CHOICES
@@ -285,10 +310,17 @@ class Scorer:
             elapsed += latency
             return choice, latency
 
+        def choose_pair(first, second):
+            nonlocal elapsed
+            votes, latency = self.paired_votes(first, second)
+            elapsed += latency
+            return votes, latency
+
+        paired = choose_pair if getattr(getattr(self, "args", None), "batch_inventory_target", False) else None
         room = {"observed_at": snapshot["observed_at"], "devices": snapshot["devices"]}
         try:
             selected = select_room_action(text, room, choose, include_inventory=snapshot.get("include_inventory", False),
-                                          include_groups=snapshot.get("include_groups", False))
+                                          include_groups=snapshot.get("include_groups", False), choose_pair=paired)
         except TiedDecision as tie:
             selected = {"target": "clarify", "action": "clarify", "inference_ms": elapsed + tie.elapsed_ms,
                         "reason": "tied_model_scores"}
@@ -589,6 +621,8 @@ def main():
                         help="Expand the loaded NF4 weights to bfloat16 in GPU memory once per load.")
     parser.add_argument("--last-token-readout", action="store_true",
                         help="Project just the last token for left-padded JEV inference of 900 tokens or more.")
+    parser.add_argument("--batch-inventory-target", action="store_true",
+                        help="Score inventory scope and device target in the same forward pass.")
     parser.add_argument("--prefill-graph", action="store_true",
                         help="Use the pinned CUDA graph of the PyTorch row updates for single-request Qwen3.5 prefill.")
     args = parser.parse_args()

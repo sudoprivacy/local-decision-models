@@ -264,7 +264,7 @@ def contact_observation(text, target, kind, device):
     }
 
 
-def select_room_action(text, snapshot, choose, *, include_inventory=True, include_groups=False):
+def select_room_action(text, snapshot, choose, *, include_inventory=True, include_groups=False, choose_pair=None):
     state, kinds = room_state(snapshot)
     backlight = "背光" in text
     if backlight:
@@ -291,18 +291,27 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
             batch = select_power_group(text, snapshot, choose)
             batch["inference_ms"] += scope_ms
             return batch
+    targets = {**devices, **SPECIAL}
+    pending = None
     if include_inventory:
         # The head has 16 slots. Score room scope against visible devices,
         # then use the original target distribution for all device requests.
         scopes = {**devices, ROOM_INVENTORY: "列出房间内已登记的设备清单",
                   None: "其他处理：需要澄清、设置未来规则或没有合适能力"}
-        scope, elapsed_scope = choose(inputs, question, scopes)
+        if choose_pair is None:
+            scope, elapsed_scope = choose(inputs, question, scopes)
+        else:
+            pending, elapsed_scope = choose_pair((inputs, question, scopes), (inputs, question, targets))
+            scope = next(pending)
         scope_ms += elapsed_scope
         if scope == ROOM_INVENTORY:
             return {"target": "room", "action": "list_devices", "inference_ms": scope_ms}
         if scope not in scopes:
             raise ValueError("unknown room scope")
-    target, elapsed = choose(inputs, question, {**devices, **SPECIAL})
+    if pending is None:
+        target, elapsed = choose(inputs, question, targets)
+    else:
+        target, elapsed = next(pending), 0
     action = target
     if target in kinds:
         options = {**OPERATIONS[kinds[target]], "keep": "保持当前状态", **SPECIAL}
