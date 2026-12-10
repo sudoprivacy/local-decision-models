@@ -13,10 +13,14 @@ def operation_question(text):
     return {"员工原话": text}, "读完这句话，对方希望你现在做什么？", MODES
 
 
-def proposed_power_matches(plan, text, choose):
+def proposed_power_matches(plan, text, choose, *, verify_order=False):
     if plan["action"] not in ("turn_on", "turn_off", "review_restore"):
         return plan
-    intent, elapsed = choose(*operation_question(text))
+    state, question, choices = operation_question(text)
+    intent, elapsed = choose(state, question, choices)
+    if verify_order and intent == plan["action"]:
+        intent, reverse_ms = choose(state, question, dict(reversed(list(choices.items()))))
+        elapsed += reverse_ms
     duration = plan["inference_ms"] + elapsed
     if intent == plan["action"]:
         return {**plan, "inference_ms": duration}

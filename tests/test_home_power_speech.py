@@ -40,3 +40,19 @@ def test_direct_training_is_reproducible_and_disjoint_from_frozen_requests():
     assert all(json.loads(r["state"])["员工原话"] not in held for r in rows)
     assert all(len(q["options"]) == 5 and 0 <= q["gold"] < 5
                for r in rows for q in r.get("questions", []))
+
+
+def test_reversed_choices_cannot_replace_a_different_action():
+    plan = {"action": "review_restore", "target": "L", "target_power": False, "inference_ms": 10}
+    calls = []
+
+    def choose(state, question, choices):
+        calls.append(tuple(choices))
+        return ("review_restore" if len(calls) == 1 else "turn_off"), 6
+
+    out = proposed_power_matches(plan, "撤回上一步", choose, verify_order=True)
+    assert out == {"action": "clarify", "target": None, "inference_ms": 22}
+    assert calls[0] == tuple(reversed(calls[1]))
+    calls.clear()
+    assert proposed_power_matches({**plan, "action": "turn_on"}, "开灯", choose, verify_order=True)["inference_ms"] == 16
+    assert len(calls) == 1
