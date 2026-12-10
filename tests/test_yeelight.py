@@ -1,3 +1,4 @@
+import copy
 import json
 import socketserver
 import threading
@@ -73,6 +74,29 @@ def test_low_confidence_wrong_space_and_offline_leave_mock_state_unchanged():
         assert gateway.reading(confirmed, "owner", [0.95, 0.03, 0.02])["status"] == "manual_fallback"
         assert gateway.reader().query("gateway_get.node", 101)[0]["params"] == before[0]["params"]
         assert gateway.mock_commands_sent == 0
+
+
+def test_mock_write_updates_only_the_addressed_online_lamp():
+    with MockGateway() as gateway:
+        extra = copy.deepcopy(gateway.nodes[0])
+        extra.update(id=105, n="Second test light")
+        gateway.nodes.append(extra)
+        primary = gateway.reader().query("gateway_get.node", 101)
+
+        def set_power(node_id):
+            return exchange(*gateway.address, {
+                "id": 7, "method": "gateway_set.prop",
+                "nodes": [{"id": node_id, "nt": 2, "set": {"p": True}}],
+            })
+
+        assert set_power(105)["result"] == "ok"
+        assert gateway.reader().query("gateway_get.node", 105)[0]["params"]["p"] is True
+        extra["o"] = False
+        for unavailable in (105, 102, 999):
+            with pytest.raises(DomainError, match="gateway_request_rejected"):
+                set_power(unavailable)
+        assert gateway.reader().query("gateway_get.node", 101) == primary
+        assert gateway.mock_commands_sent == 1
 
 
 def test_invalid_mock_write_is_atomic():

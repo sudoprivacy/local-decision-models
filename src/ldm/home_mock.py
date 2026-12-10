@@ -88,8 +88,11 @@ class MockGateway:
                 return {"id": request_id, "error": "unsupported_mock_target"}
             target = nodes[0]
             values = target.get("set")
-            if target.get("id") != 101 or target.get("nt") != 2 or not isinstance(values, dict):
+            matching = [node for node in self.nodes if node["id"] == target.get("id")]
+            if (len(matching) != 1 or target.get("nt") != 2 or matching[0]["nt"] != 2
+                    or matching[0]["pt"] != 3 or not isinstance(values, dict)):
                 return {"id": request_id, "error": "unsupported_mock_target"}
+            lamp = matching[0]
             if not values or set(values) - {"p", "l", "ct"}:
                 return {"id": request_id, "error": "unsupported_mock_property"}
             if (
@@ -101,9 +104,9 @@ class MockGateway:
                 and (type(values["ct"]) is not int or not 2700 <= values["ct"] <= 6500)
             ):
                 return {"id": request_id, "error": "invalid_mock_property"}
-            if not self.online:
+            if not self.online or not lamp["o"]:
                 return {"id": request_id, "error": "mock_device_offline"}
-            self.nodes[0]["params"].update(values)
+            lamp["params"].update(values)
             self.mock_commands_sent += 1
             return {"id": request_id, "result": "ok"}
 
