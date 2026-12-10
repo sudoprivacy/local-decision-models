@@ -69,3 +69,34 @@ def test_unavailable_device_class_cannot_fall_through_to_the_only_room_group(abs
         return absent, 2
 
     assert select_power_group(raw, room, choose) == {"action": "clarify", "target": "clarify", "inference_ms": 2}
+
+
+def test_model_can_select_registered_lamps_outside_a_preserved_family():
+    raw = "让画灯照旧，别的灯都关了"
+    room = {"devices": [device("灯甲", 3, "画灯1"), device("灯乙", 3, "画灯2"),
+                        device("灯丙", 3, "吸顶灯"), device("灯丁", 3, "柜灯")]}
+    stages = iter(["lamp", "灯具保留：画灯", "exact", "turn_off"])
+    def choose(state, question, options):
+        assert state["员工原话"] == raw
+        answer = next(stages)
+        assert answer in options
+        if answer == "灯具保留：画灯":
+            assert state["登记分组及每组完整成员"][answer] == ["吸顶灯", "柜灯"]
+        return answer, 1
+
+    result = select_power_group(raw, room, choose)
+    assert result["members"] == ["灯丙", "灯丁"]
+    assert result["action"] == "turn_off"
+
+
+def test_maximum_inventory_stays_within_model_candidate_limit():
+    suffixes = "甲乙丙丁戊己庚辛壬癸子丑寅"
+    room = {"devices": [device(f"灯-{c}", 3, f"灯{c}") for c in suffixes]}
+    votes = iter(["lamp", "exclude", "灯具保留：灯辛", "exact", "turn_on"])
+    def choose(state, question, options):
+        assert len(options) <= 16
+        answer = next(votes)
+        assert answer in options
+        return answer, 1
+    result = select_power_group("灯辛不动，其他灯都亮着", room, choose)
+    assert result["members"] == [f"灯-{c}" for c in suffixes if c != "辛"]

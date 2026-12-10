@@ -57,6 +57,19 @@ def room_power_groups(snapshot):
             if name:
                 families.setdefault("全部" + name, []).append(row)
     groups.update({name: group for name, group in families.items() if name not in groups})
+    # Offer exact alternatives from the live inventory. With two families a complement
+    # is already a named family. Three or more can require a union with no family name.
+    if len(families) >= 3:
+        lamps = [r for r in devices if r["product_type"] == 3]
+        known = {frozenset(row["label"] for row in members) for members in groups.values()}
+        for family, excluded in families.items():
+            name = "灯具保留：" + family[2:]
+            retained = {row["label"] for row in excluded}
+            others = [row for row in lamps if row["label"] not in retained]
+            ids = frozenset(row["label"] for row in others)
+            if ids and ids not in known and len(name) <= 55 and name.isprintable():
+                groups[name] = others
+                known.add(ids)
     return groups
 
 
@@ -77,6 +90,16 @@ def select_power_group(text, snapshot, choose):
     groups = {name: rows for name, rows in groups.items() if rows[0]["product_type"] == types.get(requested)}
     if not groups:
         return {"target": "clarify", "action": "clarify", "inference_ms": class_ms}
+    # The scoring head accepts 16 alternatives including clarification.
+    # Larger inventories are split by model-selected scope, never by matching the user's words.
+    if len(groups) > 15:
+        pools = {"direct": "一类指定灯具或全体灯具一起操作", "exclude": "保留一类灯具，只操作其余灯具",
+                 "unknown": "不能确定完整操作范围"}
+        pool, cost = choose({"员工原话": text}, "这次要操作的灯具怎样构成一个集合？", pools)
+        class_ms += cost
+        if pool not in ("direct", "exclude"):
+            return {"target": "clarify", "action": "clarify", "inference_ms": class_ms}
+        groups = {name: rows for name, rows in groups.items() if name.startswith("灯具保留：") == (pool == "exclude")}
     names = {group: [row.get("display_name", row["label"]) for row in members]
              for group, members in groups.items()}
     descriptions = {
@@ -84,7 +107,8 @@ def select_power_group(text, snapshot, choose):
         "全部开关面板": "所有墙面开关面板的输出触点",
         "全部双路继电器": "所有双路继电器的输出触点",
     }
-    options = {group: descriptions.get(group, group) for group in groups}
+    options = {group: ("只改变其余灯具，保持" + group.removeprefix("灯具保留：") + "原状"
+                       if group.startswith("灯具保留：") else descriptions.get(group, group)) for group in groups}
     options["clarify"] = "没有哪一组的成员恰好符合原话，包括只点一台、排除部分成员或未登记的类型"
     selected, elapsed = choose({"员工原话": text, "登记分组及每组完整成员": names},
                                "原话要操作的完整设备集合对应哪个分组？", options)
