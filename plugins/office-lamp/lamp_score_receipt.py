@@ -5,6 +5,8 @@ import hmac
 import json
 import re
 import time
+import unicodedata
+from decimal import Decimal
 from pathlib import Path
 
 
@@ -18,6 +20,7 @@ CURTAIN = b"residential.curtain.score.v1\0"
 ROOM_CURTAIN = b"residential.room-curtain.score.v1\0"
 CHANNEL = b"residential.channel.score.v1\0"
 PROPERTY = b"residential.property.score.v1\0"
+ROOM_KELVIN = b"residential.room-kelvin.score.v1\0"
 
 
 def valid_property_value(prop, value):
@@ -191,10 +194,29 @@ def verify_channel(key_file, advice, context):
 
 
 def verify_property(key_file, advice, context, text):
+    if isinstance(advice, dict) and "kelvin_literal" in advice:
+        return verify_room_kelvin(key_file, advice, context, text)
     _verify(key_file, advice, context, {"target", "name", "property", "before", "goal"}, PROPERTY)
     command = property_command(text)
     if (not command or (advice["name"], advice["property"], advice["goal"]) != command
             or not isinstance(advice["target"], str) or not 1 <= len(advice["target"]) <= 50
             or advice["model_action"] != property_action(advice["property"], advice["before"], advice["goal"])):
         raise ValueError("Property score differs from the request or current value")
+    return advice
+
+
+def verify_room_kelvin(key_file, advice, context, text):
+    _verify(key_file, advice, context, {"target", "name", "property", "before", "goal", "kelvin_literal"}, ROOM_KELVIN)
+    literal = advice["kelvin_literal"]
+    if (advice["property"] != "color_temperature_kelvin"
+            or any(not isinstance(advice[k], str) or not 1 <= len(advice[k]) <= 50 for k in ("target", "name"))
+            or not isinstance(literal, str) or not 1 <= len(literal) <= 48 or literal not in text
+            or advice["model_action"] != property_action(advice["property"], advice["before"], advice["goal"])):
+        raise ValueError("Invalid grounded room color temperature")
+    token = unicodedata.normalize("NFKC", literal).replace("−", "-")
+    match = re.fullmatch(r"([+\-]?(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?)\s*(?:[Kk]|开尔文)", token)
+    raw = unicodedata.normalize("NFKC", text).replace("−", "-")
+    whole_amount = re.search(r"(?<![0-9a-zA-Z.,+负\-])" + re.escape(token) + r"(?![A-Za-z0-9])", raw)
+    if not match or not whole_amount or Decimal(match[1].replace(",", "")) != advice["goal"]:
+        raise ValueError("Selected Kelvin literal differs from the signed goal")
     return advice

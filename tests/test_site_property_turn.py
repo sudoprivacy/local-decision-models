@@ -351,3 +351,30 @@ def test_employee_kelvin_revision_changes_only_reviewed_values(employee_room, tm
         assert receipt["gateway_ack"] and receipt["executed"] and room.mock.nodes[0]["params"]["ct"] == expected
     assert "有效登记" in room.post("把阅读灯色温调到5000K", "灯1", "cooler", "outside")
     assert len(room.dispatches) == 2 and room.mock.nodes == room.original and base.read_bytes() == original_bytes
+
+
+@pytest.mark.parametrize(("raw", "literal", "goal", "accepted"), [
+    ("请把壁灯调到３０００Ｋ", "３０００Ｋ", 3000, True),
+    ("请把壁灯调到3,000 K", "3,000 K", 3000, True),
+    ("请把壁灯调到13000K", "3000K", 3000, False),
+    ("请把壁灯调到3000K", "3000K", 3200, False),
+    ("请把壁灯调到负3000K", "3000K", 3000, False),
+])
+def test_grounded_kelvin_receipt_binds_complete_amount_and_turn(tmp_path, raw, literal, goal, accepted):
+    key = tmp_path / "score.key"
+    key.write_bytes(b"x" * 32)
+    context = scores.policy_context("employee", "room", "message", raw, "a" * 64)
+    advice = dict(mode="advice", model="home-decision-9b", executed=False, inference_ms=30,
+                  target="灯2", name="壁灯", property="color_temperature_kelvin", before=4500,
+                  goal=goal, kelvin_literal=literal, model_action="warmer")
+    signed = scores.sign(key, advice, context, scores.ROOM_KELVIN)
+    if accepted:
+        assert scores.verify_property(key, signed, context, raw) == signed
+    else:
+        with pytest.raises(ValueError):
+            scores.verify_property(key, signed, context, raw)
+    other = scores.policy_context("employee", "room", "another-message", raw, "a" * 64)
+    with pytest.raises(ValueError):
+        scores.verify_property(key, signed, other, raw)
+    with pytest.raises(ValueError):
+        scores.verify_property(key, scores.sign(key, advice, context, scores.PROPERTY), context, raw)
