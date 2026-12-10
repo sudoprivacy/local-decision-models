@@ -605,6 +605,49 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
             self.assertEqual(json.loads(frame.split("\n", 1)[1])["channel"], 2)
             self.assertEqual(field.call_args.args[1:6], ("panel-child", cmd, "开关面板3", 2, False))
 
+    def test_batch_keeps_member_failure_reason_and_stops_before_second_device(self):
+        from datetime import UTC, datetime
+        from unittest.mock import Mock
+        from langchain_core.messages import AIMessage
+        from office_middleware_test import room_batch
+
+        ns = self.route.__globals__
+        policy = dict(actor="test-user", thread="test-thread", room_named_lamp_control=True,
+                      room_batch_control=True, web_score_key_file="fixture")
+        rows = [dict(label=f"灯{i}", display_name=f"灯带{i}", product_type=3,
+                     online=True, state={"power": False}) for i in (1, 2)]
+        bindings = {r["display_name"]: dict(bound=True, target_handle=str(i)*64) for i,r in enumerate(rows)}
+        snapshot = dict(devices=rows, observed_at=datetime.now(UTC).isoformat(), lamp_bindings=bindings)
+        plan = dict(text="点亮这两盏灯", group="全部灯带", action="turn_on",
+                    members=[dict(label=r["label"], name=r["display_name"]) for r in rows],
+                    lamp_handles={n:b["target_handle"] for n,b in bindings.items()})
+        for status, expected in (("action_held", "单项模型动作与清单不一致"),
+                                 ("field_forbidden", "HTTP 403"), ("unverified", "未取得与该项匹配的现场回执")):
+            def member(_request, _policy, child, *_args, **_kw):
+                metadata = {}
+                if status == "field_forbidden":
+                    metadata["office_batch_failure"] = status
+                    content = "拒绝"
+                else:
+                    result = dict(message=child if status == "action_held" else "unrelated", status="action_held",
+                                  executed=False)
+                    content = "单项结果\n\n" + json.dumps(result)
+                return SimpleNamespace(result=[AIMessage(content=content, response_metadata=metadata)])
+
+            call = Mock(side_effect=member)
+            with self.subTest(status=status), patch.dict(ns, read_status=Mock(return_value=snapshot), request_lamp=call):
+                reply = ns["execute_room_batch"](object(), policy, status, [], reviewed_plan=plan)
+                self.assertIn(expected, reply.result[0].content)
+                self.assertIn("其余 1 项未发送", reply.result[0].content)
+                call.assert_called_once()
+                db = room_batch.database()
+                try:
+                    row = db.execute("SELECT i.data FROM batch_items i JOIN batches b ON b.code=i.code "
+                                     "WHERE b.source=? AND b.state='requires_review'", (status,)).fetchone()
+                    self.assertEqual(json.loads(row[0])["status"], status)
+                finally:
+                    db.close()
+
     def test_group_scores_legacy_confirmation_text_and_preserves_historical_restore_references(self):
         from contextlib import closing
         from datetime import datetime, timezone

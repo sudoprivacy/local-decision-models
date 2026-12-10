@@ -649,6 +649,22 @@ def chat_reply(content):
     return ModelResponse(result=[AIMessage(content=content)])
 
 
+# Only fixed diagnostic codes enter a group reply. Never render unknown field
+# text, model output, or a receipt belonging to a different child.
+BATCH_STOP_REASONS = {
+    "action_held": "单项模型动作与清单不一致",
+    "scoring_failed": "单项评分未通过核验",
+    "observation_failed": "现场未核实该设备的状态",
+    "approval_expired": "该项现场登记已到期",
+    "field_forbidden": "现场服务拒绝了该项请求（HTTP 403）",
+    "control_unreachable": "未连上现场控制服务，该项未发送",
+    "restore_required": "该设备上一笔操作仍待恢复",
+    "restore_unmatched": "现场未匹配到可恢复的操作",
+    "pending_reconciliation": "该项执行结果待现场核对",
+    "unverified": "未取得与该项匹配的现场回执",
+}
+
+
 def move_curtain(request, policy, message, text, position):
     if position > 100:
         return chat_reply("窗帘位置应在 0% 到 100% 之间。")
@@ -967,6 +983,7 @@ def execute_room_batch(request, policy, reference, history, *, reviewed_plan):
 
         for index, (name, cmd, restore, room_observation) in enumerate(steps):
             child = batch.child_id(code, index)
+            missing_status = "unverified"
             batch.start_item(db, code, index, child)
             observed = room_observation if room_observation is not None and room_sample_current(snapshot) else None
             if lights:
@@ -990,6 +1007,9 @@ def execute_room_batch(request, policy, reference, history, *, reviewed_plan):
                                         prepared_score=pending_scores.pop(child, None) if observed is not None else None,
                                         after_submit=next_score)
                 output = response.result[0].content
+                reason = getattr(response.result[0], "response_metadata", {}).get("office_batch_failure")
+                if isinstance(reason, str) and reason in BATCH_STOP_REASONS:
+                    missing_status = reason
             else:
                 output = channel_advice(request, policy, cmd, CHANNEL_COMMAND.fullmatch(cmd), child,
                                         closed=observed, employee_text=employee_text)
@@ -998,7 +1018,7 @@ def execute_room_batch(request, policy, reference, history, *, reviewed_plan):
                 if not isinstance(receipt, dict) or receipt.get("message") != child:
                     raise ValueError("Different child receipt")
             except (AttributeError, KeyError, IndexError, TypeError, ValueError):
-                receipt = {"message": child, "status": "unverified"}
+                receipt = {"message": child, "status": missing_status}
             batch.record(db, code, index, receipt)
             expected = ("power_observed" if absolute else ("applied" if goal else "restored")) if lights else "contact_observed"
             if receipt.get("status") == expected and receipt.get("gateway_ack") is True and receipt.get("executed") is True:
@@ -1006,7 +1026,8 @@ def execute_room_batch(request, policy, reference, history, *, reviewed_plan):
             elif receipt.get("status") in ("already_at_state", "already_on") and receipt.get("executed") is False:
                 summaries.append(name + " · 已是目标状态")
             else:
-                summaries.append(name + " · 未确认改变或执行受限，停止后续项目")
+                reason = BATCH_STOP_REASONS.get(receipt.get("status"), BATCH_STOP_REASONS["unverified"])
+                summaries.append(f"{name} · {reason}，停止后续项目")
                 successful = False
                 break
         batch.finish(db, code, "complete" if successful else "requires_review")
@@ -1482,7 +1503,7 @@ def request_lamp(request, policy, message, history, text, *, recheck_open=False,
             except (OSError, ValueError):
                 return chat_reply("下一盏灯的评分与本次成员或读数不符，未发送设备指令。")
         if not isinstance(advice, dict):
-            return ModelResponse(result=[AIMessage(content=advice)])
+            return ModelResponse(result=[AIMessage(content=advice, response_metadata={"office_batch_failure": "scoring_failed"})])
         if absolute_off and advice.get("model_action") != ("turn_off" if named["power"] else "keep"):
             return chat_reply("本次模型评分与关闭目标灯不一致，未发令。")
         if recheck_open and (advice["power_before"] is not False or advice["model_action"] != "turn_on"):
@@ -1507,7 +1528,8 @@ def request_lamp(request, policy, message, history, text, *, recheck_open=False,
             conn.sock.settimeout(200)  # The established bridge can wait for a slow field read or model turn.
         except OSError:
             return ModelResponse(
-                result=[AIMessage(content=model_summary + "网页未能连接现场控制通道，本条指令未发送到办公室。")]
+                result=[AIMessage(content=model_summary + "网页未能连接现场控制通道，本条指令未发送到办公室。",
+                                  response_metadata={"office_batch_failure": "control_unreachable"})]
             )
         control_started = time.perf_counter()
         timings["lamp_to_submit"] = round((control_started - lamp_started) * 1000)
@@ -1524,6 +1546,8 @@ def request_lamp(request, policy, message, history, text, *, recheck_open=False,
         timings["control_request"] = round((time.perf_counter() - control_started) * 1000)
         if response.status == 403:
             reply = "本次会话或操作没有可用的现场授权。"
+            return ModelResponse(result=[AIMessage(content=model_summary + reply,
+                                                  response_metadata={"office_batch_failure": "field_forbidden"})])
         elif response.status == 200 and len(raw) <= 4096:
             receipt = json.loads(raw)
             if not isinstance(receipt, dict):
