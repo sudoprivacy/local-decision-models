@@ -63,8 +63,8 @@ def contact(request, tmp_path, monkeypatch):
     return cfg, row, path
 
 
-def body(cfg, row, message, goal, before, *, number=2):
-    text = ("闭合" if goal else "断开") + "办公室" + row["label"] + f"第{number}路触点"
+def body(cfg, row, message, goal, before, *, number=2, room_text=None):
+    text = room_text or (("闭合" if goal else "断开") + "办公室" + row["label"] + f"第{number}路触点")
     req = dict(actor=cfg["actor"], thread=cfg["thread"], message=message, text=text)
     ctx = scores.policy_context(**req, policy_digest=cfg["channel_policy_sha256"])
     action = "keep" if before == goal else ("close_contact" if goal else "open_contact")
@@ -80,10 +80,15 @@ def body(cfg, row, message, goal, before, *, number=2):
         device_index=1,
         channel=number,
     )
-    return {**req, "advice": scores.sign(cfg["channel_web_score_key_file"], advice, ctx, scores.CHANNEL)}
+    domain = scores.CHANNEL
+    if room_text:
+        advice["goal_closed"] = goal
+        domain = scores.ROOM_CHANNEL
+    return {**req, "advice": scores.sign(cfg["channel_web_score_key_file"], advice, ctx, domain)}
 
 
-def test_http_gateway_change_restore_and_scope(contact, tmp_path, monkeypatch):
+@pytest.mark.parametrize("from_room", [False, True])
+def test_http_gateway_change_restore_and_scope(contact, tmp_path, monkeypatch, from_room):
     cfg, row, _ = contact
     suffix = site.TYPES[row["product_type"]][1]
     target, sibling = "2-" + suffix, "1-" + suffix
@@ -130,13 +135,13 @@ def test_http_gateway_change_restore_and_scope(contact, tmp_path, monkeypatch):
                 conn.close()
 
         try:
-            close = body(cfg, row, "m1", True, False)
+            close = body(cfg, row, "m1", True, False, room_text="  二号输出现在接上。 " if from_room else None)
             assert post(close, "Bearer wrong")[0] == 403
             for bad in (
                 {**close, "actor": "other"},
                 {**close, "text": "闭合办公室所有触点"},
                 {**close, "message": "unsigned"},
-                body(cfg, row, "other-contact", True, False, number=1),
+                body(cfg, row, "other-contact", True, False, number=1, room_text="接上第一路" if from_room else None),
             ):
                 assert post(bad)[0] == 403
             assert not frames
@@ -154,7 +159,7 @@ def test_http_gateway_change_restore_and_scope(contact, tmp_path, monkeypatch):
             assert post(body(cfg, row, "held", False, False))[1]["status"] == "state_changed"
             assert post(body(cfg, row, "keep", True, True))[1]["status"] == "already_at_state"
             assert post(body(cfg, row, "m1", False, True))[0] == 403
-            restored = post(body(cfg, row, "restore", False, True))[1]
+            restored = post(body(cfg, row, "restore", False, True, room_text="再分断二号输出" if from_room else None))[1]
             assert (
                 restored["gateway_ack"]
                 and restored["contact_after"] is False

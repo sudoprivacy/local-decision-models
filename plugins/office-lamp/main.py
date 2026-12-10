@@ -453,8 +453,34 @@ def channel_advice(request, policy, text, command, message, *, closed=None, empl
     return prefix + f"DGX 建议{decision}，推理 {result['inference_ms']} 毫秒。通道操作仅供预览，未向网关发令。"
 
 
+def execute_room_contact(policy, message, text, snapshot, row, result):
+    if policy.get("channel_control") is not True:
+        return chat_reply("当前员工会话尚未启用触点控制。")
+    if not room_sample_current(snapshot):
+        return chat_reply("通道读数已过期，请重新读取。")
+    product = row["product_type"]
+    label = row["label"]
+    kind = {7: "双路继电器", 13: "开关面板"}.get(product)
+    address = re.fullmatch(re.escape(kind) + r"([1-9][0-9]?)", label) if kind else None
+    contact = result["room_contact"]
+    if (not address or row["online"] is not True or not isinstance(contact, dict)
+            or set(contact) != {"channel", "before", "goal"}):
+        return chat_reply("DGX 选择的触点未匹配本次设备读数。")
+    number, before, goal = contact["channel"], contact["before"], contact["goal"]
+    powers = row["state"].get("channel_power")
+    if (type(number) is not int or not 1 <= number <= (2 if product == 7 else 6)
+            or type(before) is not bool or type(goal) is not bool or before == goal
+            or not isinstance(powers, dict) or powers.get(str(number)) is not before
+            or result["action"] != ("close_contact" if goal else "open_contact")):
+        return chat_reply("DGX 的触点、当前读数或目标开合不一致。")
+    advice = {k: result[k] for k in ("mode", "model", "inference_ms", "executed")}
+    advice.update(model_action=result["action"], device_kind="relay_channel" if product == 7 else "panel_channel",
+                  device_index=int(address[1]), channel=number, online=True, contact_closed=before, goal_closed=goal)
+    return chat_reply(request_channel_change(policy, message, text, label, number, goal, advice))
+
+
 def request_channel_change(policy, message, text, label, number, goal, advice):
-    from .lamp_score_receipt import CHANNEL, policy_context, sign, verify_channel
+    from .lamp_score_receipt import CHANNEL, ROOM_CHANNEL, policy_context, sign, verify_channel
 
     if policy.get("host") not in LOCAL_HOSTS:
         return "现场控制入口地址不符合登记。"
@@ -462,7 +488,8 @@ def request_channel_change(policy, message, text, label, number, goal, advice):
     try:
         context = policy_context(**body, policy_digest=policy["channel_policy_sha256"])
         key = policy["channel_web_score_key_file"]
-        body["advice"] = verify_channel(key, sign(key, advice, context, CHANNEL), context)
+        domain = ROOM_CHANNEL if "goal_closed" in advice else CHANNEL
+        body["advice"] = verify_channel(key, sign(key, advice, context, domain), context)
     except (OSError, ValueError, KeyError, TypeError):
         return "未取得此通道的有效签名评分。"
     conn = http.client.HTTPConnection(policy["host"], policy["port"], timeout=10)
@@ -1346,6 +1373,8 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
         if target in special and action == target:
             return chat_reply(special[target], history_read=True)
         row, = (r for r in snapshot["devices"] if r["label"] == target)
+        if with_history and "room_contact" in result:
+            return execute_room_contact(policy, message, text, snapshot, row, result)
         if action == "position" and "curtain_position" in result:
             return execute_room_curtain(policy, message, text, snapshot, row, result)
         if row["product_type"] == 6 and action == "unavailable":

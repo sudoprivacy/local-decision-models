@@ -19,6 +19,7 @@ NAMED_LAMP = b"residential.named-lamp.score.v1\0"
 CURTAIN = b"residential.curtain.score.v1\0"
 ROOM_CURTAIN = b"residential.room-curtain.score.v1\0"
 CHANNEL = b"residential.channel.score.v1\0"
+ROOM_CHANNEL = b"residential.room-channel.score.v1\0"
 PROPERTY = b"residential.property.score.v1\0"
 ROOM_KELVIN = b"residential.room-kelvin.score.v1\0"
 
@@ -173,13 +174,11 @@ def verify_room_curtain(key_file, advice, context, label):
 
 
 def verify_channel(key_file, advice, context):
-    _verify(
-        key_file,
-        advice,
-        context,
-        {"device_kind", "device_index", "channel", "online", "contact_closed"},
-        CHANNEL,
-    )
+    fields = {"device_kind", "device_index", "channel", "online", "contact_closed"}
+    from_room = isinstance(advice, dict) and "goal_closed" in advice
+    if from_room:
+        fields.add("goal_closed")
+    _verify(key_file, advice, context, fields, ROOM_CHANNEL if from_room else CHANNEL)
     limit = {"relay_channel": 2, "panel_channel": 6}.get(advice["device_kind"], 0)
     if (
         type(advice["device_index"]) is not int
@@ -190,6 +189,11 @@ def verify_channel(key_file, advice, context):
         or type(advice["contact_closed"]) is not bool
     ):
         raise ValueError("Invalid channel observation")
+    if from_room and (
+        type(advice["goal_closed"]) is not bool or advice["goal_closed"] == advice["contact_closed"]
+        or advice["model_action"] != ("close_contact" if advice["goal_closed"] else "open_contact")
+    ):
+        raise ValueError("Contact goal differs from the room model action")
     return advice
 
 

@@ -54,6 +54,32 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
         curtain = dict(product_type=6, label="窗帘1", online=True, state={"position_percent": 0})
         self.assertIn("窗帘1当前停在 0%", help_text(curtain, "position"))
 
+    def test_room_contact_binds_raw_utterance_channel_and_fresh_state(self):
+        from datetime import UTC, datetime
+        from unittest.mock import Mock
+
+        g = self.route.__globals__
+        raw = "  让二号接点通一下。 "
+        row = dict(label="双路继电器1", product_type=7, online=True, state={"channel_power": {"1": True, "2": False}})
+        sample = dict(observed_at=datetime.now(UTC).isoformat(), devices=[row])
+        result = dict(mode="advice", model="home-decision-9b", executed=False, inference_ms=20,
+                      target=row["label"], action="close_contact", room_contact={"channel": 2, "before": False, "goal": True})
+        policy = {"channel_control": True}
+        send = Mock(return_value="ok")
+        with patch.dict(g, request_channel_change=send):
+            g["execute_room_contact"](policy, "m", raw, sample, row, result)
+            args = send.call_args.args
+            self.assertEqual(args[:6], (policy, "m", raw, row["label"], 2, True))
+            self.assertIs(args[6]["goal_closed"], True)
+            self.assertIs(args[6]["contact_closed"], False)
+            send.reset_mock()
+            for changed in ({"channel": True}, {"channel": 1}, {"channel": 3}, {"before": 0}, {"goal": False}):
+                decision = {**result, "room_contact": {**result["room_contact"], **changed}}
+                g["execute_room_contact"](policy, "m", raw, sample, row, decision)
+            g["execute_room_contact"](policy, "m", raw, {**sample, "observed_at": "2020-01-01T00:00:00Z"}, row, result)
+            g["execute_room_contact"]({}, "m", raw, sample, row, result)
+            send.assert_not_called()
+
     def test_room_motor_uses_a_single_scored_target_and_does_not_fall_back_to_text(self):
         from datetime import UTC, datetime
         from unittest.mock import Mock
