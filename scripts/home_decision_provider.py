@@ -469,7 +469,8 @@ class Scorer:
             def choose(inputs, question, options):
                 nonlocal elapsed
                 choice, cost = self.choose(inputs, {"question": question, "options": list(options.values())},
-                                           list(options), require_full_input=True)
+                                           list(options), require_full_input=True,
+                                           purpose=self.room_adapters is not None)
                 elapsed += cost
                 return choice, cost
 

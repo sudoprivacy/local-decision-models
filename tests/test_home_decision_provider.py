@@ -148,7 +148,7 @@ def test_curtain_suggestion_uses_current_observation_and_valid_absolute_request(
         if "devices" in observation:
             assert observation["devices"][0]["target"] == state["target"]
             return "set_position", 7
-        assert kwargs == {"require_full_input": True}
+        assert kwargs == {"require_full_input": True, "purpose": False}
         if "speech" in actions:
             if text in ("不要把办公室窗帘调到5%", "留在原处，不要移到一半。"):
                 return "defer", 2
