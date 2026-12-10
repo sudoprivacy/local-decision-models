@@ -438,6 +438,8 @@ class Scorer:
         }
 
     def observed_curtain(self, text, obs):
+        from home_room_write_intent import ground_curtain_position
+
         actions = {
             "set_position": "按用户明确指定的百分比设置窗帘目标位置",
             "keep": "保持当前状态",
@@ -458,26 +460,40 @@ class Scorer:
         action, elapsed = self.choose(
             state, {"question": "接下来应如何处理窗帘？", "options": list(actions.values())}, list(actions)
         )
-        match = re.fullmatch(
-            r"(?:请)?(?:把|将)?办公室(?:的)?窗帘(?:的)?(?:目标位置|位置)?(?:设置到|设置为|设为|设到|调到|调至|移到)([0-9]{1,3})[%％][。！]?",
-            text.strip(),
-        )
-        position = int(match[1]) if match else None
-        permitted = (
-            action == "set_position"
-            and position is not None
-            and position <= 100
-            and obs["online"]
-            and obs["calibrated"]
-            and obs["position"] == obs["target"]
-            and position != obs["position"]
-        )
+        position = None
+        if action == "set_position":
+            room = {"devices": [{"label": "office-curtain", "online": obs["online"], "product_type": 6,
+                                 "state": {"position_percent": obs["position"], "target_position_percent": obs["target"],
+                                           "travel_calibrated": obs["calibrated"]}}]}
+
+            def choose(inputs, question, options):
+                nonlocal elapsed
+                choice, cost = self.choose(inputs, {"question": question, "options": list(options.values())},
+                                           list(options), require_full_input=True)
+                elapsed += cost
+                return choice, cost
+
+            try:
+                proposal = ground_curtain_position({"target": "office-curtain", "action": "position", "inference_ms": 0},
+                                                   text, room, choose)
+                disposition = proposal["action"]
+                if disposition == "position":
+                    position = proposal["curtain_position"]["goal"]
+                elif disposition == "keep":
+                    action = "keep"
+                elif disposition == "unavailable":
+                    action = "refresh_state"
+                else:
+                    action = "clarify"
+            except TiedDecision as tie:
+                elapsed += tie.elapsed_ms
+                action = "clarify"
         return {
             "mode": "advice",
             "model": MODEL,
             "model_action": action,
             "position_before": obs["position"],
-            "proposed_position": position if permitted else None,
+            "proposed_position": position,
             "executed": False,
             "inference_ms": elapsed,
         }
