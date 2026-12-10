@@ -67,7 +67,8 @@ def select_power_group(text, snapshot, choose):
         return {"target": "clarify", "action": "clarify", "inference_ms": 0}
     categories = {"lamp": "照明灯具，包括灯带、筒灯以及有名称的灯具",
                   "panel": "墙面开关面板自身的输出触点",
-                  "relay": "继电器或双路控制器自身的输出触点",
+                  "relay": "明确指名继电器或双路控制器这类实体及其输出触点",
+                  "unspecified": "只泛指输出、触点、线路，无法确定具体是哪类硬件",
                   "other": "不同类别混合、其他设备、设备自身背光、未指定操作对象或没有即时操作"}
     requested, class_ms = choose({"员工原话": text},
                                  "仅从原话判断：要同时操作的是哪一类实体设备？即使现场没有也按原话选。",
@@ -324,9 +325,9 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
             return {"target": None, "action": "clarify", "inference_ms": scope_ms}
     elif groups_available:
         if panel_purpose is not None:
-            scope_question = "用户要同时操作一整组设备吗？设备编号和设备内部的通道号都指向单个设备。"
-            scopes = {False: "单台设备或其中一路输出、一个指示灯，或查询、保持",
-                      True: "明确要求整组设备一起变化，例如所有灯或所有面板"}
+            scope_question = "只看这次要实际改变的设备数量。是单台或它的某一路，还是要一起改变多台同类设备？另外要求保持原状的设备不计入。"
+            scopes = {False: "一台具体设备、它内部的通道或指示灯，或没有要求一起改变多台设备",
+                      True: "同一组多台设备都要一起变化，包括只改某类而让别类保持"}
         else:
             scope_question = "请求属于哪一种操作范围？"
             scopes = {True: "批量操作：开关全部同类灯具；闭合或断开多个面板或继电器的触点",

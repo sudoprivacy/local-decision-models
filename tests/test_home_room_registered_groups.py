@@ -58,14 +58,14 @@ def test_model_rejects_inexact_member_set_before_action_scoring(verdict):
 
     assert select_power_group(raw, room, choose) == {"action": "clarify", "target": "clarify", "inference_ms": 8}
 
-@pytest.mark.parametrize("absent", ["lamp", "relay"])
+@pytest.mark.parametrize("absent", ["lamp", "relay", "unspecified"])
 def test_unavailable_device_class_cannot_fall_through_to_the_only_room_group(absent):
     raw = "一并打开它们。"
     room = {"devices": [device("面板一", 13), device("面板二", 13)]}
 
     def choose(state, question, options):
         assert state == {"员工原话": raw}
-        assert set(options) == {"lamp", "panel", "relay", "other"}
+        assert set(options) == {"lamp", "panel", "relay", "unspecified", "other"}
         return absent, 2
 
     assert select_power_group(raw, room, choose) == {"action": "clarify", "target": "clarify", "inference_ms": 2}
