@@ -247,3 +247,24 @@ def test_scope_training_keeps_names_in_the_prompt_and_rejects_overlap():
         assert 0 <= prompt["gold"] < len(prompt["options"])
     with pytest.raises(ValueError, match="overlap"):
         build(previous, {json.loads(grounded[0]["state"])["员工原话"]})
+
+
+def test_specialist_scores_only_a_conflicting_recovery_scope():
+    from home_power_reference import resolve_catalog_reference
+
+    observed = room()
+    observed["devices"][0]["display_name"] = "方灯"
+    observed["devices"][1]["display_name"] = "圆灯"
+    receipts = [dict(label="A", before=False, after=True), dict(label="B", before=True, after=False)]
+    general = Mock(side_effect=[("previous", 2), ("act", 3)])
+    specialist = Mock(return_value=(0, 7))
+    raw = "把方灯上一次开关撤回"
+    result = resolve_catalog_reference(raw, observed, receipts, "B", general, scope_choose=specialist)
+    assert result == dict(target="A", action="review_restore", target_power=False, inference_ms=12)
+    assert general.call_count == 2 and specialist.call_count == 1
+    assert specialist.call_args.args[0] == {"员工原话": raw, "原话中出现的灯名": ["方灯"]}
+    general = Mock(return_value=("hold", 3))
+    specialist.reset_mock()
+    assert resolve_catalog_reference("先别改方灯", observed, receipts, "B", general,
+                                     scope_choose=specialist)["action"] == "clarify"
+    specialist.assert_not_called()

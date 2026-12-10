@@ -131,9 +131,14 @@ def catalog_scope_question(text, mentions):
     return state, "应该在哪个范围内找要撤回的那笔操作？", choices
 
 
-def resolve_catalog_reference(text, room, completed, latest, choose):
+def resolve_catalog_reference(text, room, completed, latest, choose, *, scope_choose=None):
     """Ask which history to use when a proposed undo conflicts with a named lamp."""
     plan = resolve_requested_response(text, room, completed, latest, choose, check_power_writes=True)
+    return check_catalog_scope(plan, text, room, completed, latest, choose if scope_choose is None else scope_choose)
+
+
+def check_catalog_scope(plan, text, room, completed, latest, choose):
+    """Recheck the scope of an actionable undo without changing the original intent decision."""
     if plan["action"] != "review_restore":
         return plan
 
