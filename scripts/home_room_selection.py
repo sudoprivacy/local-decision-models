@@ -286,6 +286,18 @@ def power_history_scope(text, groups_available):
     return {"用户原话": text}, "按这句话，用户希望从哪里确定这次的目标状态？", options
 
 
+def group_scope_question(text, ground_panel):
+    if ground_panel:
+        scope_question = "只看这次要实际改变的设备数量。是单台或它的某一路，还是要一起改变多台同类设备？另外要求保持原状的设备不计入。"
+        scopes = {False: "一台具体设备、它内部的通道或指示灯，或没有要求一起改变多台设备",
+                  True: "同一组多台设备都要一起变化，包括只改某类而让别类保持"}
+    else:
+        scope_question = "请求属于哪一种操作范围？"
+        scopes = {True: "批量操作：开关全部同类灯具；闭合或断开多个面板或继电器的触点",
+                  False: "其他请求：单个设备、查询、否定、将来执行或没有要求立即操作"}
+    return {"用户原话": text}, scope_question, scopes
+
+
 def select_room_action(text, snapshot, choose, *, include_inventory=True, include_groups=False,
                        completed_power_changes=None, latest_change=None, ground_kelvin=False, choose_pair=None,
                        panel_purpose=None):
@@ -324,15 +336,7 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
         if scope != "ordinary":
             return {"target": None, "action": "clarify", "inference_ms": scope_ms}
     elif groups_available:
-        if panel_purpose is not None:
-            scope_question = "只看这次要实际改变的设备数量。是单台或它的某一路，还是要一起改变多台同类设备？另外要求保持原状的设备不计入。"
-            scopes = {False: "一台具体设备、它内部的通道或指示灯，或没有要求一起改变多台设备",
-                      True: "同一组多台设备都要一起变化，包括只改某类而让别类保持"}
-        else:
-            scope_question = "请求属于哪一种操作范围？"
-            scopes = {True: "批量操作：开关全部同类灯具；闭合或断开多个面板或继电器的触点",
-                      False: "其他请求：单个设备、查询、否定、将来执行或没有要求立即操作"}
-        batch_scope, scope_ms = choose({"用户原话": text}, scope_question, scopes)
+        batch_scope, scope_ms = choose(*group_scope_question(text, panel_purpose is not None))
         # A fully qualified contact address bounds the request to one channel.
         # Keep target and action scoring on the original utterance for that address.
         exact_contact = panel_purpose is None and CONTACT_REQUEST.fullmatch(text.strip())
