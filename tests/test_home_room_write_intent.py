@@ -102,3 +102,25 @@ def test_curtain_execution_requires_consistent_reading_of_original_request(votes
     assert all(call.args[0]["员工原话"] == raw for call in calls)
     if len(votes) == 2:
         assert tuple(calls[0].args[2]) == tuple(reversed(calls[1].args[2]))
+
+
+def test_curtain_training_uses_runtime_questions_and_refuses_held_rehearsal(tmp_path):
+    import json
+    from home_curtain_delivery_training import prepare
+    from home_room_curtain_position import curtain_delivery_question
+
+    prior = [{"state": json.dumps({"员工原话": f"rehearsal {i}"}), "questions": []} for i in range(48)]
+    (tmp_path / "parent-train.jsonl").write_text("\n".join(map(json.dumps, prior)), encoding="utf-8")
+    held = tmp_path / "held-texts.json"
+    held.write_text("[]", encoding="utf-8")
+    prepare(tmp_path)
+    payload = (tmp_path / "data/train.jsonl").read_bytes()
+    rows = [json.loads(line) for line in payload.splitlines()]
+    prompt = curtain_delivery_question("任意原话", 30)[1]
+    delivery = [r for r in rows if r["questions"] and r["questions"][0]["question"] == prompt]
+    assert len(rows) == 192 and len(delivery) == 96
+    assert len({json.loads(r["state"])["员工原话"] for r in delivery}) == 96
+    held.write_text(json.dumps(["rehearsal 0"]), encoding="utf-8")
+    with pytest.raises(ValueError, match="overlap"):
+        prepare(tmp_path)
+    assert (tmp_path / "data/train.jsonl").read_bytes() == payload
