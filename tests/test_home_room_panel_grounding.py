@@ -32,4 +32,5 @@ def test_grounded_contact_preserves_original_message(votes, current, action, bin
 
     result = select_purpose_action(text, room, [], None, choose, ground_panel=True)
     assert result["action"] == action and result.get("room_contact") == binding
+    assert result.get("room_backlight") == ({"before": True, "goal": False} if action == "backlight_off" else None)
     assert result["inference_ms"] == len(votes) * 3
