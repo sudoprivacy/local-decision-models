@@ -39,6 +39,8 @@ class HomeDecisionPreprocessor(JevPreprocessor):
     # Home decisions also require nested device, freshness and preference fields.
     @staticmethod
     def _state_to_text(state):
+        if isinstance(state, str):
+            state = json.loads(state)
         return serialize_home_state(state)
 
 

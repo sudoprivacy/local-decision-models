@@ -69,6 +69,9 @@ def main():
         training = preprocessor.preprocess(copy.deepcopy(raw))[0]
         state, question = raw["state"], raw["questions"][0]
         inference = plugin.home_decision_request(state, question)
+        serialized_row = {**copy.deepcopy(raw), "state": json.dumps(state, ensure_ascii=False, indent=2)}
+        serialized_training = preprocessor.preprocess(serialized_row)[0]
+        assert serialized_training == training, "serialized_training_state_changed"
         assert json.loads(training["messages"][0]["content"]) == state
         assert {k: v for k, v in training.items() if k != "target_probs"} == inference
         template.set_mode("train")
@@ -99,6 +102,7 @@ def main():
         "weights_loaded": False,
         "rows": len(rows),
         "train_inference_token_matches": len(rows),
+        "serialized_state_matches": len(rows),
         "gold_independence_checks": len(rows),
         "nested_state_sensitivity_checks": sensitivity_checks,
         "sensitivity_scope": "every_json_leaf_including_nested_rules_and_unknown_values",
