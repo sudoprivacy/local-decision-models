@@ -293,6 +293,8 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
             batch["inference_ms"] += scope_ms
             return batch
     targets = {**devices, **SPECIAL}
+    scopes = {**devices, ROOM_INVENTORY: "列出房间内已登记的设备清单",
+              None: "其他处理：需要澄清、设置未来规则或没有合适能力"}
     if include_inventory and joint_target:
         # The 16-way head fits 13 devices, clarification, a future rule, and
         # a room-wide answer. Only that last choice needs another question.
@@ -305,11 +307,16 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
             elapsed += cost
             if target == ROOM_INVENTORY:
                 return {"target": "room", "action": "list_devices", "inference_ms": scope_ms + elapsed}
+        if target == "clarify":
+            # A room inventory has no individual target. Use the deployed scope
+            # question to distinguish that read from an ambiguous request.
+            scope, cost = choose(inputs, question, scopes)
+            elapsed += cost
+            if scope == ROOM_INVENTORY:
+                return {"target": "room", "action": "list_devices", "inference_ms": scope_ms + elapsed}
     elif include_inventory:
         # The head has 16 slots. Score room scope against visible devices,
         # then use the original target distribution for all device requests.
-        scopes = {**devices, ROOM_INVENTORY: "列出房间内已登记的设备清单",
-                  None: "其他处理：需要澄清、设置未来规则或没有合适能力"}
         scope, elapsed_scope = choose(inputs, question, scopes)
         scope_ms += elapsed_scope
         if scope == ROOM_INVENTORY:

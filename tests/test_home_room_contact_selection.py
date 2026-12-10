@@ -54,6 +54,7 @@ def test_room_inventory_scores_original_request_once_in_a_full_room(monkeypatch)
 @pytest.mark.parametrize("first,second,target,action", [
     ("lamp", "read", "lamp", "read"),
     ("clarify", None, "clarify", "clarify"),
+    ("clarify", "room_option", "room", "list_devices"),
     ("future_rule", None, "future_rule", "future_rule"),
     ("room_option", "room_option", "room", "list_devices"),
     ("room_option", "unsupported", "unsupported", "unsupported"),
@@ -82,7 +83,7 @@ def test_joint_target_keeps_special_choices_and_original_input(monkeypatch, firs
         return key, 2
 
     result = select_room_action(raw, room, choose, joint_target=True)
-    assert len(choices) == (1 if second is None else 2)
+    assert len(choices) == (1 if first == "future_rule" else 2)
     assert result == {"target": target, "action": action, "inference_ms": 2 * len(choices)}
 
 
