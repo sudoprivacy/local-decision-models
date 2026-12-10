@@ -1241,6 +1241,29 @@ def _route_room(request, policy, text, message, history, timings, phases, starte
 
     if demo_open:
         room_power = row["state"]["power"] if room_sample_current(snapshot) else None
+        name = row.get("display_name")
+        binding = snapshot.get("lamp_bindings", {}).get(name) if name else None
+        if (room_power is False and binding and binding.get("bound") is True
+                and not binding.get("target_handle")
+                and sum(device.get("display_name") == name for device in snapshot["devices"]) == 1):
+            fresh = timed_call(timings, "lamp_read", read_status, policy, lamp_observation=True)
+            if not isinstance(fresh, dict):
+                return chat_reply(fresh)
+            if fresh.get("online") is not True or fresh.get("power") is not False:
+                return chat_reply("复读演示灯时状态已变化，请按当前灯态重新发起请求。")
+            if room_sample_current(snapshot):
+                from .lamp_score_receipt import LAMP, lamp_context, sign
+
+                advice = {k: result[k] for k in ("mode", "model", "executed", "inference_ms")}
+                advice.update(model_action=action, power_before=fresh["power"])
+                context = lamp_context(policy["actor"], policy["thread"], message, text.strip())
+                try:
+                    signed = sign(policy["web_score_key_file"], advice, context, LAMP)
+                except (OSError, ValueError):
+                    return chat_reply("未能签发本次演示灯的房间评分回执，未发令。")
+                return request_lamp(request, policy, message, history, text, recheck_open=True, room_power=False,
+                                    prepared_score=signed, timings=timings)
+            room_power = None
         return request_lamp(request, policy, message, history, text, recheck_open=True, room_power=room_power,
                             timings=timings)
 
@@ -1436,9 +1459,19 @@ def request_lamp(request, policy, message, history, text, *, recheck_open=False,
     model_summary = ""
     if policy.get("web_score_key_file") and (absolute_off or body["text"] != "恢复办公室演示灯"):
         advice = prepared_score
-        if advice is None or room_named is None:
+        if advice is None:
             advice = web_lamp_score(request, policy, message, body["text"], named=named, room_power=room_power,
                                     employee_text=employee_text, timings=timings)
+        elif room_named is None:
+            from .lamp_score_receipt import lamp_context, verify
+
+            try:
+                if not recheck_open or room_power is not False or not isinstance(advice, dict):
+                    raise ValueError("Unmatched primary room score")
+                verify(policy["web_score_key_file"], advice,
+                       lamp_context(policy["actor"], policy["thread"], message, body["text"]), False)
+            except (OSError, ValueError, TypeError):
+                return chat_reply("房间评分与本次演示灯开灯请求不符，未发令。")
         elif isinstance(advice, dict):
             from .lamp_score_receipt import lamp_context, verify_named
             context = lamp_context(policy["actor"], policy["thread"], message, body["text"], named.get("target_handle"))

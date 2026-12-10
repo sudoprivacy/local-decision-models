@@ -480,6 +480,52 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
         self.assertEqual(dispatch.call_args.kwargs, {"recheck_open": True, "room_power": False,
                                                     "timings": {"room_read": ANY, "room_model": ANY}})
 
+    def test_fresh_primary_room_score_is_signed_only_after_independent_read_and_verified_before_post(self):
+        from datetime import datetime, timezone
+        from unittest.mock import Mock
+        from langchain_core.messages import AIMessage, HumanMessage
+        from office_middleware_test.lamp_score_receipt import lamp_context, verify
+
+        key = self.binding.with_suffix(".key")
+        key.write_bytes(b"fixture-signing-key" * 3)
+        policy = dict(actor="test-user", thread="test-thread", room_advice=True, room_lamp_control=True,
+                      host="127.0.0.1", port=7, web_score_key_file=str(key), service_key="fixture")
+        self.binding.write_text(json.dumps(policy))
+        raw = "  打开办公室的演示灯  "
+        stamp = datetime.now(timezone.utc).isoformat()
+        row = dict(label="灯1", display_name="测试筒灯", demo_lamp=True, state={"power": False},
+                   online=True, product_type=3)
+        snapshot = dict(devices=[row], lamp_bindings={"测试筒灯": {"bound": True}}, observed_at=stamp)
+        decision = dict(mode="advice", model="home-decision-9b", executed=False, target="灯1",
+                        action="turn_on", observed_at=stamp, inference_ms=123)
+        ns = self.route.__globals__
+        model = Mock(model_name="home-decision-9b", openai_api_base="http://127.0.0.1:18769/v1")
+        model.invoke.return_value = AIMessage(content=json.dumps(decision))
+        req = SimpleNamespace(state={"messages": [HumanMessage(content=raw, id="m1")]}, model=model)
+        accepted = None
+        for fresh in ({"power": True, "online": True}, {"power": False, "online": None},
+                      {"power": 0, "online": True}, {"power": False, "online": True}):
+            with self.subTest(fresh=fresh):
+                reads = Mock(side_effect=[snapshot, fresh])
+                dispatch = Mock(return_value=ns["chat_reply"]("fixture"))
+                with patch.dict(ns, read_status=reads, request_lamp=dispatch):
+                    self.route(req)
+                self.assertEqual(model.invoke.call_args.args[0][-1].content, raw)
+                self.assertEqual(reads.call_count, 2)
+                if fresh["online"] is True and fresh["power"] is False:
+                    accepted = dispatch.call_args.kwargs["prepared_score"]
+                    self.assertEqual(verify(key, accepted, lamp_context("test-user", "test-thread", "m1", raw.strip()),
+                                            False)["inference_ms"], 123)
+                else:
+                    dispatch.assert_not_called()
+        self.assertEqual(model.invoke.call_count, 4)
+        for different, message in (({**accepted, "model_action": "turn_off"}, "m1"), (accepted, "other")):
+            with patch.object(ns["http"].client, "HTTPConnection") as conn:
+                reply = ns["request_lamp"](req, policy, message, [], raw, recheck_open=True, room_power=False,
+                                           prepared_score=different)
+                self.assertIn("未发令", reply.result[0].content)
+                conn.return_value.connect.assert_not_called()
+
     def test_bound_lamp_scores_the_original_request_while_checking_the_latest_power(self):
         from unittest.mock import Mock
 
