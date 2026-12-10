@@ -56,6 +56,7 @@ def select_panel_part(text, target, device, choose, *, read_only):
         decision["action"] = "keep"
     elif light:
         decision["action"] = "backlight_on" if after else "backlight_off"
+        decision["room_backlight"] = {"before": before, "goal": after}
     else:
         decision["action"] = "close_contact" if after else "open_contact"
         decision["room_contact"] = {"channel": int(part), "before": before, "goal": after}
