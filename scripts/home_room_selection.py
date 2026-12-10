@@ -66,6 +66,26 @@ def select_power_group(text, snapshot, choose):
     present = {kind: name for kind, name in classes.items()
                if any(rows[0]["product_type"] == kind for rows in groups.values())}
     category, class_ms = choose({"用户原话": text}, "用户点名的是哪种设备？", present)
+    if category == 3:
+        from home_room_lamp_sets import action_question, lamp_scopes, scope_question
+
+        lamps = {r.get("display_name", r["label"]): r["label"] for r in snapshot["devices"]
+                 if r["product_type"] == 3}
+        scopes = lamp_scopes(list(lamps))
+        # A scoring head can compare at most sixteen answers, including clarify.
+        if len(lamps) == sum(r["product_type"] == 3 for r in snapshot["devices"]) and len(scopes) < 16:
+            selected, scope_ms = choose(*scope_question(text, list(lamps), scopes))
+            elapsed = class_ms + scope_ms
+            if selected == "clarify":
+                return {"target": "clarify", "action": "clarify", "inference_ms": elapsed}
+            affected = list(scopes[selected])
+            preserved = [name for name in lamps if name not in affected]
+            action, action_ms = choose(*action_question(text, affected, preserved))
+            elapsed += action_ms
+            if action in {"turn_on", "turn_off"}:
+                return {"target": "group", "action": action, "group": selected,
+                        "members": [lamps[name] for name in affected], "inference_ms": elapsed}
+            return {"target": "clarify", "action": "clarify", "request_purpose": action, "inference_ms": elapsed}
     groups = {name: rows for name, rows in groups.items() if rows[0]["product_type"] == category}
     # A singleton family has no second alias to establish it as a category.
     # Offer it when the utterance names that family, alongside the whole class.
