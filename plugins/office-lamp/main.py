@@ -801,6 +801,15 @@ def absolute_binding(policy, snapshot, row):
     return identity, {**binding, "name": name, "power": row["state"]["power"], "online": True}
 
 
+def sign_named_room_power(policy, message, field_text, named, result):
+    from .lamp_score_receipt import NAMED_LAMP, lamp_context, sign
+
+    advice = {k: result[k] for k in ("mode", "model", "executed", "inference_ms")}
+    advice.update(model_action=result["action"], lamp_name=named["name"], power_before=named["power"])
+    context = lamp_context(policy["actor"], policy["thread"], message, field_text, named.get("target_handle"))
+    return sign(policy["web_score_key_file"], advice, context, NAMED_LAMP)
+
+
 def lamp_preview_command(policy, row, devices, action, history):
     """Offer a new, explicit employee turn for the one lamp the model selected."""
     if (action not in ("turn_on", "turn_off") or row["product_type"] != 3 or row["online"] is not True
@@ -1212,13 +1221,10 @@ def _route_room(request, policy, text, message, history, timings, phases, starte
             if not current:
                 return chat_reply("住宅模型选择关灯，现场未能核实该灯的绑定。")
             identity, named = current
-            from .lamp_score_receipt import NAMED_LAMP, lamp_context, named_command, sign
+            from .lamp_score_receipt import named_command
             if named_command(text) == (named["name"], False) and named["power"] and room_sample_current(snapshot):
                 # Reuse the actual room score. The field executor independently rereads this physical lamp.
-                advice = {k: result[k] for k in ("mode", "model", "executed", "inference_ms")}
-                advice.update(model_action=action, lamp_name=named["name"], power_before=True)
-                context = lamp_context(policy["actor"], policy["thread"], message, text, named.get("target_handle"))
-                signed = sign(policy["web_score_key_file"], advice, context, NAMED_LAMP)
+                signed = sign_named_room_power(policy, message, text, named, result)
                 return request_lamp(request, policy, message, history, text, room_named=named, absolute_off=True,
                                     prepared_score=signed, timings=timings)
             if not lamp_review.interactive():
@@ -1251,8 +1257,13 @@ def _route_room(request, policy, text, message, history, timings, phases, starte
                 binding = snapshot.get("lamp_bindings", {}).get(name)
                 if binding is not None and room_sample_current(snapshot):
                     named = {**binding, "name": name, "power": row["state"]["power"], "online": True}
-                    return request_lamp(request, policy, message, history, text, room_named=named)
-                return request_lamp(request, policy, message, history, text)
+                    if action == "turn_on" and binding.get("bound") is True and binding.get("target_handle"):
+                        signed = sign_named_room_power(policy, message, text.strip(), named, result)
+                        return request_lamp(request, policy, message, history, text, room_named=named,
+                                            prepared_score=signed, employee_text=text, timings=timings)
+                    return request_lamp(request, policy, message, history, text, room_named=named,
+                                        employee_text=text, timings=timings)
+                return request_lamp(request, policy, message, history, text, employee_text=text, timings=timings)
         if product == 6 and action in ("open", "close"):
             if policy.get("curtain_control") is not True:
                 return chat_reply("当前员工会话尚未登记窗帘控制。")

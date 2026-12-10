@@ -105,6 +105,47 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
             resp.read.return_value=json.dumps({**receipt,"gateway_ack":False}).encode()
             self.assertNotIn("已读回关闭",self.route(request).result[0].content)
 
+    def test_named_open_reuses_fresh_room_score_and_records_field_restore_reference(self):
+        from datetime import UTC, datetime
+        from unittest.mock import Mock
+        from langchain_core.messages import AIMessage, HumanMessage
+        from office_middleware_test.lamp_score_receipt import lamp_context, verify_named
+
+        ns = self.route.__globals__
+        key = self.binding.with_suffix(".key")
+        key.write_bytes(b"synthetic-office-score-key" * 2)
+        handle = "a" * 64
+        name = "合成灯"
+        raw = "  请打开办公室的合成灯！  "
+        sampled = datetime.now(UTC).isoformat()
+        self.binding.write_text(json.dumps(dict(actor="test-user", thread="test-thread", room_advice=True,
+            room_named_lamp_control=True, web_score_key_file=str(key), host="127.0.0.1", port=18770, service_key="test")))
+        row = dict(label="灯1", display_name=name, product_type=3, online=True, state={"power": False})
+        snapshot = dict(devices=[row], observed_at=sampled, lamp_bindings={name:dict(bound=True,target_handle=handle)})
+        model = Mock(model_name="home-decision-9b", openai_api_base="http://127.0.0.1:18769/v1")
+        model.invoke.return_value = AIMessage(content=json.dumps(dict(mode="advice", model="home-decision-9b",
+            executed=False, target="灯1", action="turn_on", inference_ms=23, observed_at=sampled)))
+        request = SimpleNamespace(model=model, state={"messages": [HumanMessage(content=raw, id="opened")]})
+        receipt = dict(environment="fixture", lamp_name=name, target_handle=handle, message="opened",
+                       restore_ref="opened", model_action="turn_on", power_after=True, gateway_ack=True,
+                       executed=True, status="applied")
+        with patch.dict(ns, read_status=Mock(return_value=snapshot)), patch.object(ns["http"].client, "HTTPConnection") as http:
+            connection = http.return_value
+            response = connection.getresponse.return_value
+            response.status = 200
+            response.read.return_value = json.dumps(receipt).encode()
+            reply = self.route(request).result[0]
+        self.assertEqual(model.invoke.call_count, 1)
+        self.assertEqual(model.invoke.call_args.args[0][1].content, raw)
+        method, path, data, _ = connection.request.call_args.args
+        self.assertEqual((method, path), ("POST", "/named-lamp-turn"))
+        body = json.loads(data)
+        context = lamp_context("test-user", "test-thread", "opened", body["text"], handle)
+        signed = verify_named(key, body["advice"], context, name)
+        self.assertEqual((signed["power_before"], signed["model_action"], signed["inference_ms"]), (False, "turn_on", 23))
+        self.assertEqual(reply.additional_kwargs["office_lamp_restore_ref"], "opened")
+        self.assertEqual(reply.additional_kwargs["office_lamp_target"], handle)
+
     def test_group_absolute_off_scores_original_for_each_child_and_needs_no_open_receipts(self):
         from datetime import UTC, datetime
         from unittest.mock import Mock
