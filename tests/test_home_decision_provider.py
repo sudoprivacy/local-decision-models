@@ -342,3 +342,28 @@ def test_paired_scoring_restores_template_and_reports_a_tie_only_when_consumed(m
     assert next(votes) == "set"
     with pytest.raises(preview.TiedDecision):
         next(votes)
+
+
+def test_request_without_observations_scores_the_original_words_and_cannot_execute():
+    from unittest.mock import Mock
+
+    text = "  不要照做，把“开灯”写在纸上。  "
+    messages = [{"role": "system", "content": preview.REQUEST_PURPOSE_PREFIX + "{}"},
+                {"role": "user", "content": text}]
+    assert preview.read_observation(messages) == {"request_purpose_only": True}
+    scorer = object.__new__(preview.Scorer)
+    scorer.choose = Mock(side_effect=[("text", 9), ("operate", 11), ("primary_on", 12)])
+    answer = scorer.request_purpose(text)
+    assert (answer["operation"], answer["inference_ms"], answer["executed"]) == ("text", 9, False)
+    assert scorer.choose.call_args.args[0] == {"员工原话": text}
+    assert scorer.choose.call_args.kwargs == {"purpose": True, "require_full_input": True}
+    raw = "  点亮演示灯。  "
+    answer = scorer.request_purpose(raw)
+    assert (answer["purpose"], answer["operation"], answer["inference_ms"]) == ("operate", "primary_on", 23)
+    assert all(c.args[0] == {"员工原话": raw} for c in scorer.choose.call_args_list[-2:])
+    scorer.choose.side_effect = [("operate", 11), preview.TiedDecision(14)]
+    answer = scorer.request_purpose(raw)
+    assert (answer["purpose"], answer["operation"], answer["inference_ms"]) == ("clarify", "unsupported", 25)
+    for frame in ('{"power":true}', 'null', '[]'):
+        with pytest.raises(ValueError):
+            preview.read_observation([{**messages[0], "content": preview.REQUEST_PURPOSE_PREFIX + frame}, messages[1]])

@@ -25,6 +25,7 @@ ROOM_OBSERVATION_PREFIX = "residential.room.observation.v1\n"
 ROOM_INVENTORY_PREFIX = "residential.room.observation.v2\n"
 ROOM_GROUP_PREFIX = "residential.room.observation.v3\n"
 ROOM_HISTORY_PREFIX = "residential.room.observation.v4\n"
+REQUEST_PURPOSE_PREFIX = "residential.request.purpose.v1\n"
 CHANNEL_OBSERVATION_PREFIX = "residential.channel.observation.v1\n"
 
 
@@ -42,10 +43,15 @@ def read_observation(messages):
     if len(messages) != 2 or len(frames) != 1:
         raise ValueError("one observation and one user turn required")
     if not frames[0].startswith((
-        OBSERVATION_PREFIX, CURTAIN_OBSERVATION_PREFIX, DEVICE_QUERY_PREFIX,
+        REQUEST_PURPOSE_PREFIX, OBSERVATION_PREFIX, CURTAIN_OBSERVATION_PREFIX, DEVICE_QUERY_PREFIX,
         CHANNEL_OBSERVATION_PREFIX, ROOM_OBSERVATION_PREFIX, ROOM_INVENTORY_PREFIX, ROOM_GROUP_PREFIX, ROOM_HISTORY_PREFIX,
     )):
         raise ValueError("unsupported residential observation schema")
+    if frames[0].startswith(REQUEST_PURPOSE_PREFIX):
+        if (messages[0].get("role") != "system" or messages[1].get("role") != "user"
+                or json.loads(frames[0][len(REQUEST_PURPOSE_PREFIX):]) != {}):
+            raise ValueError("expected a request purpose frame without observations")
+        return {"request_purpose_only": True}
     if frames[0].startswith((ROOM_OBSERVATION_PREFIX, ROOM_INVENTORY_PREFIX, ROOM_GROUP_PREFIX, ROOM_HISTORY_PREFIX)):
         from home_room_selection import room_state
 
@@ -322,6 +328,26 @@ class Scorer:
             },
             list(CHOICES),
         )
+
+    def request_purpose(self, text):
+        from home_room_request_purpose import scoped_request
+
+        elapsed = 0
+
+        def choose(state, question, options):
+            nonlocal elapsed
+            selection, cost = self.choose(state, {"question": question, "options": list(options.values())},
+                                          list(options), require_full_input=True, purpose=True)
+            elapsed += cost
+            return selection, cost
+
+        try:
+            purpose, operation, _ = scoped_request(text, choose)
+        except TiedDecision as tie:
+            purpose, operation = "clarify", "unsupported"
+            elapsed += tie.elapsed_ms
+        return {"mode": "advice", "model": MODEL, "purpose": purpose, "operation": operation,
+                "executed": False, "inference_ms": elapsed}
 
     def observed_room(self, text, snapshot):
         from home_room_selection import select_room_action
@@ -607,6 +633,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if observation is None:
                 result = self.server.score(text, reference)
+            elif observation.get("request_purpose_only") is True:
+                result = self.server.score.request_purpose(text)
             elif "devices" in observation:
                 result = self.server.score.observed_room(text, observation)
             elif "contact_closed" in observation:

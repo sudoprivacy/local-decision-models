@@ -22,6 +22,47 @@ def purpose_question(text):
     return {"员工原话": text}, "这一轮交付什么才算完成员工的原话？", PURPOSES
 
 
+# This contract is used before there is a device observation. It can select
+# an observation/operation, but cannot attest a device, state or permission.
+SCOPED_ACTIONS = {
+    "read": {
+        "primary_state": "查看登记的演示灯当前状态",
+        "inventory": "列出这处现场的设备清单或状态总览",
+        "sensor_or_channel": "读指定传感器的照度或移动情况，或指定接点的通断",
+        "curtain_read": "查询窗帘位置、运动情况或可用状态",
+        "unsupported": "其他对象、指代不明或没有对应的读取操作",
+    },
+    "operate": {
+        "primary_on": "立即点亮登记的演示灯",
+        "named_power": "开关一盏按其他名字指定的灯",
+        "channel_write": "改变指定面板或继电器的一路触点",
+        "curtain_move": "立即把窗帘移动到所要求的位置",
+        "other_device": "操作其余类别的设备，例如调节冷暖或启动家电",
+        "unsupported": "涉及多个对象，或操作和目标不明确",
+    },
+    "undo_named": {
+        "primary_restore": "登记角色是演示灯，要求恢复这盏演示灯",
+        "named_restore": "点名了另一盏灯，要求根据那盏灯自己的记录恢复",
+        "unsupported": "没有点名一个可确定的灯，或要恢复的并非电源",
+    },
+}
+
+
+def scoped_request(text, choose):
+    purpose, elapsed = choose(*purpose_question(text))
+    if purpose not in PURPOSES:
+        raise ValueError("Unrecognized request purpose")
+    options = SCOPED_ACTIONS.get(purpose)
+    if options is None:
+        return purpose, purpose, elapsed
+    operation, cost = choose({"员工原话": text}, "员工指的是哪项具体操作？", options)
+    if operation not in options:
+        raise ValueError("Unrecognized scoped request")
+    if operation in ("other_device", "named_restore"):
+        operation = "unsupported"
+    return purpose, operation, elapsed + cost
+
+
 def help_question(text):
     return {"员工原话": text}, "说明哪个操作才回答了这条提问？", {
         "recovery": "撤销灯具已完成的开关操作，按回执恢复",
