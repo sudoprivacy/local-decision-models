@@ -5,6 +5,8 @@ import hmac
 import json
 import re
 import time
+import unicodedata
+from decimal import Decimal
 from pathlib import Path
 
 
@@ -17,7 +19,10 @@ NAMED_LAMP = b"residential.named-lamp.score.v1\0"
 CURTAIN = b"residential.curtain.score.v1\0"
 ROOM_CURTAIN = b"residential.room-curtain.score.v1\0"
 CHANNEL = b"residential.channel.score.v1\0"
+ROOM_CHANNEL = b"residential.room-channel.score.v1\0"
 PROPERTY = b"residential.property.score.v1\0"
+ROOM_KELVIN = b"residential.room-kelvin.score.v1\0"
+ROOM_BACKLIGHT = b"residential.room-backlight.score.v1\0"
 
 
 def valid_property_value(prop, value):
@@ -170,13 +175,11 @@ def verify_room_curtain(key_file, advice, context, label):
 
 
 def verify_channel(key_file, advice, context):
-    _verify(
-        key_file,
-        advice,
-        context,
-        {"device_kind", "device_index", "channel", "online", "contact_closed"},
-        CHANNEL,
-    )
+    fields = {"device_kind", "device_index", "channel", "online", "contact_closed"}
+    from_room = isinstance(advice, dict) and "goal_closed" in advice
+    if from_room:
+        fields.add("goal_closed")
+    _verify(key_file, advice, context, fields, ROOM_CHANNEL if from_room else CHANNEL)
     limit = {"relay_channel": 2, "panel_channel": 6}.get(advice["device_kind"], 0)
     if (
         type(advice["device_index"]) is not int
@@ -187,14 +190,48 @@ def verify_channel(key_file, advice, context):
         or type(advice["contact_closed"]) is not bool
     ):
         raise ValueError("Invalid channel observation")
+    if from_room and (
+        type(advice["goal_closed"]) is not bool or advice["goal_closed"] == advice["contact_closed"]
+        or advice["model_action"] != ("close_contact" if advice["goal_closed"] else "open_contact")
+    ):
+        raise ValueError("Contact goal differs from the room model action")
     return advice
 
 
 def verify_property(key_file, advice, context, text):
+    if isinstance(advice, dict) and "room_backlight" in advice:
+        _verify(key_file, advice, context, {"target", "name", "property", "before", "goal", "room_backlight"},
+                ROOM_BACKLIGHT)
+        if (advice["room_backlight"] is not True or advice["property"] != "backlight_on"
+                or not isinstance(advice["target"], str) or not 1 <= len(advice["target"]) <= 50
+                or advice["name"] != advice["target"] or type(advice["before"]) is not bool
+                or type(advice["goal"]) is not bool or advice["before"] == advice["goal"]
+                or advice["model_action"] != ("backlight_on" if advice["goal"] else "backlight_off")):
+            raise ValueError("Invalid room indicator target or state")
+        return advice
+    if isinstance(advice, dict) and "kelvin_literal" in advice:
+        return verify_room_kelvin(key_file, advice, context, text)
     _verify(key_file, advice, context, {"target", "name", "property", "before", "goal"}, PROPERTY)
     command = property_command(text)
     if (not command or (advice["name"], advice["property"], advice["goal"]) != command
             or not isinstance(advice["target"], str) or not 1 <= len(advice["target"]) <= 50
             or advice["model_action"] != property_action(advice["property"], advice["before"], advice["goal"])):
         raise ValueError("Property score differs from the request or current value")
+    return advice
+
+
+def verify_room_kelvin(key_file, advice, context, text):
+    _verify(key_file, advice, context, {"target", "name", "property", "before", "goal", "kelvin_literal"}, ROOM_KELVIN)
+    literal = advice["kelvin_literal"]
+    if (advice["property"] != "color_temperature_kelvin"
+            or any(not isinstance(advice[k], str) or not 1 <= len(advice[k]) <= 50 for k in ("target", "name"))
+            or not isinstance(literal, str) or not 1 <= len(literal) <= 48 or literal not in text
+            or advice["model_action"] != property_action(advice["property"], advice["before"], advice["goal"])):
+        raise ValueError("Invalid grounded room color temperature")
+    token = unicodedata.normalize("NFKC", literal).replace("−", "-")
+    match = re.fullmatch(r"([+\-]?(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?)\s*(?:[Kk]|开尔文)", token)
+    raw = unicodedata.normalize("NFKC", text).replace("−", "-")
+    whole_amount = re.search(r"(?<![0-9a-zA-Z.,+负\-])" + re.escape(token) + r"(?![A-Za-z0-9])", raw)
+    if not match or not whole_amount or Decimal(match[1].replace(",", "")) != advice["goal"]:
+        raise ValueError("Selected Kelvin literal differs from the signed goal")
     return advice

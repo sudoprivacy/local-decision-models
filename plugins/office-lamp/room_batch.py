@@ -1,6 +1,7 @@
 """Employee review and durable receipts for a model-selected group in one room."""
 
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -8,6 +9,37 @@ import secrets
 import sqlite3
 import time
 from pathlib import Path
+
+
+def lamp_reference(row, binding, policy):
+    """Pin an additional handle or the local status service's primary hardware identity."""
+    if not isinstance(binding, dict) or binding.get("bound") is not True:
+        raise ValueError("Unenrolled lamp")
+    handle = binding.get("target_handle")
+    if isinstance(handle, str) and re.fullmatch("[0-9a-f]{64}", handle):
+        return handle
+    if handle is not None or row.get("demo_lamp") is not True:
+        raise ValueError("Missing additional lamp handle")
+    # The original field protocol deliberately omits target_handle for its primary.
+    # Bind that role to the installed local reader used by this employee's request.
+    cfg = policy["status"]
+    if cfg["host"] not in ("localhost", "127.0.0.1"):
+        raise ValueError("Primary is not served by a local installation")
+    base = Path(os.environ["LOCALAPPDATA"]) / "LocalDecisionModels" / "OfficeGateway"
+    site = json.loads((base / "status.json").read_bytes())
+    if (any(site[k] != policy[k] for k in ("actor", "thread")) or site["port"] != cfg["port"]
+            or site["product_type"] != 3):
+        raise ValueError("Primary registration differs from this employee's reader")
+    key = cfg["service_key"].encode()
+    if not hmac.compare_digest(Path(site["status_key_file"]).read_bytes().strip(), key):
+        raise ValueError("Different employee status service")
+    if (not isinstance(site["gateway_identity"], str) or not site["gateway_identity"]
+            or type(site["room_id"]) is not int or type(site["node_id"]) is not int
+            or site["room_id"] < 0 or site["node_id"] <= 0):
+        raise ValueError("Incomplete primary registration")
+    identity = [site["gateway_identity"], site["room_id"], site["node_id"]]
+    data = json.dumps(identity, ensure_ascii=False, separators=(",", ":")).encode()
+    return "primary:" + hmac.digest(key, data, "sha256").hex()
 
 
 def members(decision, snapshot, policy):
@@ -22,7 +54,7 @@ def members(decision, snapshot, policy):
     if not isinstance(group, str) or not 1 <= len(group) <= 55 or not group.isprintable():
         raise ValueError("Invalid group")
     labels = decision["members"]
-    if not isinstance(labels, list) or not 2 <= len(labels) <= 13 or len(set(labels)) != len(labels):
+    if not isinstance(labels, list) or not 1 <= len(labels) <= 13 or len(set(labels)) != len(labels):
         raise ValueError("No complete group")
     rows = {r["label"]: r for r in snapshot["devices"]}
     kinds = {"全部灯具": 3, "全部开关面板": 13, "全部双路继电器": 7}
@@ -31,7 +63,20 @@ def members(decision, snapshot, policy):
     elif group.startswith("全部") and lights:
         family = group[2:]
         expected = {r["label"] for r in rows.values() if r["product_type"] == 3 and family and
-                    re.fullmatch(re.escape(family) + r"[\s_-]*[0-9]+", r.get("display_name", ""))}
+                    re.sub(r"[\s_-]*[0-9]+$", "", r.get("display_name", "")).strip() == family}
+    elif group.startswith("保留") and lights:
+        excluded = group[2:]
+        lamps = [r for r in rows.values() if r["product_type"] == 3]
+        if not excluded or sum(r.get("display_name") == excluded for r in lamps) != 1:
+            raise ValueError("Excluded lamp is missing or ambiguous")
+        expected = {r["label"] for r in lamps if r.get("display_name") != excluded}
+    elif group.startswith("灯具保留：") and lights:
+        family = group.removeprefix("灯具保留：")
+        lamps = {r["label"]: re.sub(r"[\s_-]*[0-9]+$", "", r.get("display_name", "")).strip()
+                 for r in rows.values() if r["product_type"] == 3}
+        if not family or family not in lamps.values():
+            raise ValueError("Preserved lamp family is no longer registered")
+        expected = {label for label, name in lamps.items() if name != family}
     else:
         raise ValueError("Unknown device group")
     if set(labels) != expected:
@@ -72,30 +117,36 @@ def database():
     return db
 
 
-def propose(db, policy, message, text, decision, targets):
-    plan = {"text": text, "action": decision["action"], "group": decision["group"], "members": targets}
+def start_confirmed(db, policy, source, plan):
+    """Only called after the employee's native confirmation is atomically claimed."""
+    code = secrets.token_hex(8)
     with db:
-        db.execute("INSERT INTO batches VALUES (?,?,?,?,?,?,?) ON CONFLICT(actor,thread,source) DO NOTHING",
-                   (secrets.token_hex(8), policy["actor"], policy["thread"], message, time.time(),
-                    json.dumps(plan, ensure_ascii=False), "pending"))
-        row = db.execute("SELECT * FROM batches WHERE actor=? AND thread=? AND source=?",
-                         (policy["actor"], policy["thread"], message)).fetchone()
-    if row["state"] != "pending" or json.loads(row["plan"]) != plan or time.time() - row["created"] > 300:
-        return "这份批量预览已结束，请重新说明要操作的设备。"
+        n = db.execute("INSERT INTO batches VALUES (?,?,?,?,?,?,?) ON CONFLICT(actor,thread,source) DO NOTHING",
+                       (code, policy["actor"], policy["thread"], source, time.time(),
+                        json.dumps(plan, ensure_ascii=False), "running")).rowcount
+    return code if n == 1 else None
+
+
+def describe(plan):
+    targets = plan["members"]
     names = [m["name"] if "name" in m else f'{m["label"]}第{m["channel"]}路' for m in targets]
     verb = {"turn_on": "开灯", "turn_off": "关灯", "close_contact": "闭合触点", "open_contact": "断开触点"}[plan["action"]]
-    return (f'批量预览 · {verb} · {len(targets)} 项\n' + "、".join(names)
-            + f'。\n如需现在执行，请发送「确认批量 {row["code"]}」。本次尚未操作设备。')
+    return f"{verb} · {len(targets)} 项", "、".join(names)
 
 
-def claim(db, policy, code):
-    with db:
-        updated = db.execute("UPDATE batches SET state='running' WHERE code=? AND actor=? AND thread=? "
-                             "AND state='pending' AND created BETWEEN ? AND ?",
-                             (code, policy["actor"], policy["thread"], time.time() - 300, time.time())).rowcount
-        if updated != 1:
-            return None
-        return json.loads(db.execute("SELECT plan FROM batches WHERE code=?", (code,)).fetchone()[0])
+def preview(code, plan):
+    """Reproduce the already delivered text of pre-0.8.24 confirmations."""
+    heading, names = describe(plan)
+    return (f'待确认 · 批量预览 · {heading}：{names}'
+            + f'。\n请核对设备后直接回复「确认执行」；也可以发送「确认批量 {code}」。确认前设备保持原状。')
+
+
+def reviewed_code(db, policy, source, rendered):
+    row = db.execute("SELECT code,plan FROM batches WHERE actor=? AND thread=? AND source=?",
+                     (policy["actor"], policy["thread"], source)).fetchone()
+    if row and rendered == preview(row["code"], json.loads(row["plan"])):
+        return row["code"]
+
 
 
 def child_id(code, ordinal):
@@ -127,7 +178,7 @@ def latest_item(db, policy, name, handle, code=None):
     for (data,) in rows:
         receipt = json.loads(data)
         if receipt.get("lamp_name") == name and receipt.get("target_handle") == handle:
-            if receipt.get("status") in ("applied", "restored") and receipt.get("gateway_ack") is True:
+            if receipt.get("status") in ("applied", "restored", "power_observed") and receipt.get("gateway_ack") is True:
                 return receipt
     return None
 

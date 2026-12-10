@@ -103,6 +103,7 @@ def employee_room(tmp_path, monkeypatch):
         config[prefix + "_file"] = str(path)
         policy[field + "_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
     monkeypatch.setenv("PROGRAMDATA", str(tmp_path))
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
     approved = tmp_path / "LocalDecisionModels/properties/policy.private.json"
     approved.parent.mkdir(parents=True)
     approved.write_text(json.dumps(policy))
@@ -160,19 +161,24 @@ def employee_room(tmp_path, monkeypatch):
                    "status": {"host": "127.0.0.1", "port": readers.server_port, "service_key": read_key.decode()}}
         monkeypatch.setattr(web, "registered_model", lambda req, policy: True)
         frames = []
-        def post(text, target, action, ident, history=()):
+        def post(text, target, action, ident, history=(), **model_fields):
             def invoke(messages, *, config):
                 assert config["tags"] == ["nostream"]
                 room = json.loads(messages[0].content.split("\n", 1)[1])
                 if "devices" not in room:
-                    opening = messages[1].content == "打开办公室阅读灯"
-                    assert opening or messages[1].content == "关闭办公室阅读灯"
+                    assert messages[1].content == text
+                    opening = text.startswith("打开办公室阅读灯")
+                    assert opening or text == "关闭办公室阅读灯"
                     return SimpleNamespace(text=json.dumps(dict(model="home-decision-9b", mode="advice",
                         executed=False, inference_ms=1, lamp_name=room["lamp_name"], power_before=room["power"],
                         model_action="turn_on" if opening else "turn_off")))
                 assert len(room["devices"]) == 3 and messages[1].content == text
+                if "room_backlight" in model_fields:
+                    assert messages[0].content.startswith("residential.room.observation.v4\n")
+                    assert room["completed_power_changes"] == [] and room["latest_change"] is None
                 return SimpleNamespace(text=json.dumps(dict(model="home-decision-9b", mode="advice",
-                    executed=False, observed_at=room["observed_at"], inference_ms=1, target=target, action=action)))
+                    executed=False, observed_at=room["observed_at"], inference_ms=1, target=target, action=action,
+                    **model_fields)))
             req = SimpleNamespace(model=SimpleNamespace(invoke=invoke))
             return web.route_room(req, binding, text, ident, history).result[0].content
         # Replay the very same HTTP body through the field handler after both site reads change.
@@ -201,6 +207,26 @@ def test_property_write_holds_if_second_gateway_verification_fails(employee_room
     answer = room.post("把阅读灯亮度调到50%", "灯1", "brighten", "changed-network")
     assert "verification_failed" in answer
     assert checked == [101, 101] and not room.dispatches
+
+
+@pytest.mark.parametrize("label", ["开关面板1", "双路继电器1"])
+def test_model_selected_indicator_uses_raw_message_and_only_writes_the_indicator(employee_room, label):
+    site = employee_room
+    assert site.binding["property_control"] and not site.binding.get("room_lamp_control")
+    for index, (raw, action, before, goal) in enumerate([
+        (f"  让{label}自己的定位小灯亮一下。 ", "backlight_on", False, True),
+        (f"{label}上面那颗指示灯帮我熄掉", "backlight_off", True, False),
+    ]):
+        reply = site.post(raw, label, action, f"indicator-{index}", room_backlight={"before": before, "goal": goal})
+        recorded = json.loads(reply.split("\n\n")[1])
+        assert recorded["executed"] and recorded["gateway_ack"] and recorded["other_properties_unchanged"]
+        frame = json.loads(site.frames[-1])
+        assert frame["text"] == raw and frame["advice"]["room_backlight"] is True
+        assert site_property_turn.property_turn(site.config, frame, lambda: True) == recorded
+        assert len(site.dispatches) == index + 1
+        with pytest.raises(PermissionError):
+            site_property_turn.property_turn(site.config, {**frame, "text": raw + "改动"}, lambda: True)
+    assert site.mock.nodes == site.original
 
 
 def test_employee_property_handler_change_restore_and_replay(employee_room):
@@ -250,7 +276,8 @@ def test_combined_kelvin_uses_enrolled_legs_and_restores(employee_room, initial_
     assert transitions == ([{"ct": 2700}] if initial_power else [{"p": True}, {"ct": 2700}])
     assert room.mock.nodes[0]["params"] == {"p": True, "ct": 2700, "l": 40}
     assert room.mock.nodes[1:] == original[1:]
-    assert "登记过" in room.post(text, "灯1", "keep", "compound")
+    replay_notice = "登记过" if initial_power else "已受理，请核对原回执"
+    assert replay_notice in room.post(text, "灯1", "keep", "compound")
     assert len(room.dispatches) == len(transitions)
     room.post("把阅读灯色温调到4000K", "灯1", "cooler", "restore-ct")
     if not initial_power:
@@ -259,7 +286,7 @@ def test_combined_kelvin_uses_enrolled_legs_and_restores(employee_room, initial_
         closed = room.post("关闭办公室阅读灯", "灯1", "turn_off", "restore-power", history)
         assert '"status": "restored"' in closed, closed
     assert room.mock.nodes == original
-    assert "登记过" in room.post(text, "灯1", "warmer", "compound")
+    assert replay_notice in room.post(text, "灯1", "warmer", "compound")
     assert len(room.dispatches) == 2 * len(transitions)
 
 
@@ -297,7 +324,7 @@ def test_power_succeeded_but_kelvin_unconfirmed_keeps_recovery_receipt(employee_
     assert "网关已读回开启" in answer and "尚无可核对的属性回执" in answer
     observed_ct = 2700 if setting_delivered else 4000
     assert room.mock.nodes[0]["params"] == {"p": True, "l": 40, "ct": observed_ct}
-    assert "登记过" in room.post(text, "灯1", "keep" if setting_delivered else "warmer", "partial")
+    assert "已受理，请核对原回执" in room.post(text, "灯1", "keep" if setting_delivered else "warmer", "partial")
     monkeypatch.setattr(room.web.http.client.HTTPConnection, "request", actual)
     if setting_delivered:
         restored_ct = room.post("把阅读灯色温调到4000K", "灯1", "cooler", "recover-temperature")
@@ -351,3 +378,30 @@ def test_employee_kelvin_revision_changes_only_reviewed_values(employee_room, tm
         assert receipt["gateway_ack"] and receipt["executed"] and room.mock.nodes[0]["params"]["ct"] == expected
     assert "有效登记" in room.post("把阅读灯色温调到5000K", "灯1", "cooler", "outside")
     assert len(room.dispatches) == 2 and room.mock.nodes == room.original and base.read_bytes() == original_bytes
+
+
+@pytest.mark.parametrize(("raw", "literal", "goal", "accepted"), [
+    ("请把壁灯调到３０００Ｋ", "３０００Ｋ", 3000, True),
+    ("请把壁灯调到3,000 K", "3,000 K", 3000, True),
+    ("请把壁灯调到13000K", "3000K", 3000, False),
+    ("请把壁灯调到3000K", "3000K", 3200, False),
+    ("请把壁灯调到负3000K", "3000K", 3000, False),
+])
+def test_grounded_kelvin_receipt_binds_complete_amount_and_turn(tmp_path, raw, literal, goal, accepted):
+    key = tmp_path / "score.key"
+    key.write_bytes(b"x" * 32)
+    context = scores.policy_context("employee", "room", "message", raw, "a" * 64)
+    advice = dict(mode="advice", model="home-decision-9b", executed=False, inference_ms=30,
+                  target="灯2", name="壁灯", property="color_temperature_kelvin", before=4500,
+                  goal=goal, kelvin_literal=literal, model_action="warmer")
+    signed = scores.sign(key, advice, context, scores.ROOM_KELVIN)
+    if accepted:
+        assert scores.verify_property(key, signed, context, raw) == signed
+    else:
+        with pytest.raises(ValueError):
+            scores.verify_property(key, signed, context, raw)
+    other = scores.policy_context("employee", "room", "another-message", raw, "a" * 64)
+    with pytest.raises(ValueError):
+        scores.verify_property(key, signed, other, raw)
+    with pytest.raises(ValueError):
+        scores.verify_property(key, scores.sign(key, advice, context, scores.PROPERTY), context, raw)

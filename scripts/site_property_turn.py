@@ -180,7 +180,7 @@ def property_turn(config, request, still_enrolled, *, connect=registered_reader,
     result = dict(environment=config["environment"], message=request["message"], label=row["label"],
                   property=prop, requested_value=goal, executed=False, model_action=advice["model_action"],
                   model_ms=advice["inference_ms"])
-    compound = open_kelvin_command(request["text"])
+    compound = open_kelvin_command(request["text"]) if prop == "color_temperature_kelvin" else None
     initial = None
     if prepare_kelvin:
         if not compound:

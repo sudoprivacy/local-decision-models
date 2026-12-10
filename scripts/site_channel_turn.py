@@ -164,13 +164,18 @@ def channel_turn(config, request, still_enrolled, *, connect=registered_reader, 
     row = next(
         (item for item in policy["contacts"] if (item["label"], item["channel"]) == (label, number)), None
     )
-    match = re.fullmatch(
-        rf"(?:请)?(闭合|断开)办公室(?:的)?{re.escape(label)}(?:的)?第{number}路(?:的)?(?:触点|接点)?[。！!]?",
-        request["text"].strip(),
-    )
-    if not row or not match:
-        raise PermissionError("Request does not name a commissioned contact")
-    goal = match[1] == "闭合"
+    if not row:
+        raise PermissionError("No commissioned contact at the selected address")
+    if "goal_closed" in advice:
+        goal = advice["goal_closed"]
+    else:
+        match = re.fullmatch(
+            rf"(?:请)?(闭合|断开)办公室(?:的)?{re.escape(label)}(?:的)?第{number}路(?:的)?(?:触点|接点)?[。！!]?",
+            request["text"].strip(),
+        )
+        if not match:
+            raise PermissionError("Legacy request does not name a commissioned contact")
+        goal = match[1] == "闭合"
     wire = f"{number}-{TYPES[pt][1]}"
     result = dict(
         environment=config["environment"],
