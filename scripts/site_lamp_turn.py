@@ -352,6 +352,9 @@ def run_turn(config, request, call_device=device, score=model_advice, still_enro
     ):
         raise PermissionError("actor or conversation outside grant")
     text = request.get("text")
+    employee_text = request.get("employee_text", text)
+    if not isinstance(employee_text, str) or not 1 <= len(employee_text.strip()) <= 512:
+        raise PermissionError("missing original employee request")
     turn = request.get("message")
     if (
         not isinstance(text, str)
@@ -431,7 +434,7 @@ def run_turn(config, request, call_device=device, score=model_advice, still_enro
                 prepare_ms=round((time.perf_counter() - start) * 1000),
             )
             scoring = time.perf_counter()
-            advice = score(config, text, power)
+            advice = score(config, employee_text, power)
             action = advice["model_action"]
             result.update(
                 model_action=action,
@@ -697,7 +700,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         self.connection.settimeout(5)
-        if self.path not in ("/lamp-turn", "/scored-lamp-turn", "/named-lamp-turn", "/absolute-lamp-turn", "/curtain-turn",
+        if self.path not in ("/request-purpose", "/lamp-turn", "/scored-lamp-turn", "/named-lamp-turn", "/absolute-lamp-turn", "/curtain-turn",
                              "/room-curtain-turn", "/channel-turn", "/property-turn", "/property-prepare-kelvin") or not hmac.compare_digest(
             self.headers.get("Authorization", "").encode(), self.server.auth
         ):
@@ -723,7 +726,18 @@ class Handler(BaseHTTPRequestHandler):
 
             request = json.loads(self.rfile.read(size))
             connect_node = getattr(self.server, "connect_node", registered_reader)
-            if self.path in ("/property-turn", "/property-prepare-kelvin"):
+            if self.path == "/request-purpose":
+                if (not isinstance(request, dict) or set(request) != {"actor", "thread", "message", "text"}
+                        or any(request[k] != config[k] for k in ("actor", "thread")) or not still_enrolled()):
+                    return self.send_error(403)
+                if (not isinstance(request["message"], str) or not 1 <= len(request["message"]) <= 200
+                        or not isinstance(request["text"], str) or not 1 <= len(request["text"].strip()) <= 512):
+                    return self.send_error(400)
+                advice = model_decision(config, request["text"], "residential.request.purpose.v1", {})
+                if not still_enrolled():
+                    return self.send_error(403)
+                result = {"message": request["message"], "advice": advice}
+            elif self.path in ("/property-turn", "/property-prepare-kelvin"):
                 if not config.get("property_policy_sha256"):
                     return self.send_error(403)
                 from site_property_turn import property_turn

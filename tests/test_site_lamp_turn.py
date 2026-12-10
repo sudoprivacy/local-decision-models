@@ -1,4 +1,5 @@
 import importlib.util
+import http.client
 import json
 import sqlite3
 import subprocess
@@ -19,6 +20,57 @@ spec = importlib.util.spec_from_file_location(
 )
 site = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(site)
+
+
+def test_purpose_relay_checks_enrollment_before_and_after_scoring(tmp_path, monkeypatch):
+    from http.server import ThreadingHTTPServer
+    from unittest.mock import Mock
+
+    config = dict(actor="employee", thread="room", environment="fixture", expires_at=time.time() + 300)
+    path = tmp_path / "site.json"
+    path.write_text(json.dumps(config))
+    scope = dict(actor="employee", thread="room", message="m1", text="  帮我解释一下怎么开灯  ")
+    receipt = dict(mode="advice", model=site.MODEL, purpose="help", operation="help",
+                   inference_ms=3, executed=False)
+    scorer = Mock(return_value=receipt)
+    monkeypatch.setattr(site, "model_decision", scorer)
+    with ThreadingHTTPServer(("127.0.0.1", 0), site.Handler) as server:
+        server.config_path, server.enrollment, server.environment = path, config, "fixture"
+        server.auth, server.stop_directory = b"Bearer fixture", None
+        server.call_device = Mock(side_effect=AssertionError("purpose must not access devices"))
+        worker = threading.Thread(target=server.serve_forever)
+        worker.start()
+
+        def query(body, token="fixture"):
+            conn = http.client.HTTPConnection(*server.server_address, timeout=4)
+            try:
+                conn.request("POST", "/request-purpose", json.dumps(body),
+                             {"Content-Type": "application/json", "Authorization": "Bearer " + token})
+                response = conn.getresponse()
+                return response.status, response.read()
+            finally:
+                conn.close()
+
+        try:
+            assert query(scope, "unregistered")[0] == 403
+            assert query({**scope, "actor": "different"})[0] == 403
+            assert query({**scope, "text": " "})[0] == 400
+            scorer.assert_not_called()
+            status, data = query(scope)
+            assert status == 200 and json.loads(data) == {"message": "m1", "advice": receipt}
+            scorer.assert_called_once_with(config, scope["text"], "residential.request.purpose.v1", {})
+
+            def revoke(*_):
+                path.write_text(json.dumps({**config, "expires_at": time.time() - 1}))
+                return receipt
+
+            scorer.side_effect = revoke
+            assert query(scope)[0] == 403
+            assert query(scope)[0] == 403 and scorer.call_count == 2
+            server.call_device.assert_not_called()
+        finally:
+            server.shutdown()
+            worker.join()
 
 
 def test_named_commands_reuse_the_bound_trial_and_never_select_a_different_lamp(tmp_path):
@@ -821,3 +873,18 @@ def test_long_lived_registration_rechecks_both_authorities(tmp_path, reason):
     result = site.run_turn(cfg, dict(actor="a", thread="t", text="打开办公室演示灯", message="one"), device, score)
     assert result["executed"] is False and result["status"] == "approval_expired"
     assert calls == ["prepare"]
+
+
+def test_legacy_field_scores_employee_words_against_independently_prepared_power(tmp_path):
+    from unittest.mock import Mock
+    cfg = dict(actor="u", thread="t", grant="g", ledger=tmp_path / "ledger.sqlite",
+               expires_at=time.time()+100, environment="fixture")
+    req = dict(actor="u", thread="t", message="m", text="打开办公室演示灯", employee_text="  劳驾把展示灯点亮吧。  ")
+    device = Mock(return_value={"status": "prepared", "restore_power": "off", "requested_power": "on",
+                                "trial_id": "test-trial", "write_attempts_upper_bound": 0,
+                                "confirmation_expires_at_unix": time.time()+60})
+    score = Mock(return_value={"model_action": "keep", "inference_ms": 23})
+    result = site.run_turn(cfg, req, device, score)
+    assert result["status"] == "action_held" and result["executed"] is False
+    score.assert_called_once_with(cfg, req["employee_text"], False)
+    device.assert_called_once_with(cfg, "prepare", "on")
