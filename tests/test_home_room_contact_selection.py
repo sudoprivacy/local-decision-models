@@ -172,3 +172,29 @@ def test_numeric_lamp_decision_keeps_whole_room_and_compares_one_property(
         assert len(options) == 4
     else:
         assert "当前数值" not in context and context["用户原话"] == raw
+
+
+def test_group_write_requires_model_to_choose_immediate_execution(monkeypatch):
+    from pathlib import Path
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    from home_room_selection import select_power_group
+
+    room = {"devices": [
+        {"label": "灯一", "display_name": "灯带1", "product_type": 3},
+        {"label": "灯二", "display_name": "灯带2", "product_type": 3},
+    ]}
+    for purpose in ("operate", "help", "rule", "hold"):
+        raw = "合成的员工完整原话"
+        responses = iter([3, "全部灯具", "turn_on", purpose])
+        def choose(state, question, options):
+            assert raw in state.values()
+            selected = next(responses)
+            assert selected in options
+            return selected, 7
+        result = select_power_group(raw, room, choose)
+        assert result["inference_ms"] == 28
+        if purpose == "operate":
+            assert result["members"] == ["灯一", "灯二"] and result["action"] == "turn_on"
+        else:
+            assert result["request_purpose"] == purpose and "members" not in result
+            assert result["action"] == ("future_rule" if purpose == "rule" else "clarify")

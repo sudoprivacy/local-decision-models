@@ -648,6 +648,63 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
                 finally:
                     db.close()
 
+    def test_confirmed_room_power_checks_new_score_and_skips_satisfied_members(self):
+        from datetime import datetime, timezone
+        from unittest.mock import Mock
+        from langchain_core.messages import AIMessage
+        from office_middleware_test.lamp_score_receipt import lamp_context, verify_named
+
+        ns = self.route.__globals__
+        key = self.binding.with_suffix(".key")
+        key.write_bytes(b"synthetic field scoring key" * 2)
+        model = Mock(model_name="home-decision-9b", openai_api_base="http://127.0.0.1:18769/v1")
+        policy = dict(actor="employee", thread="room", room_batch_control=True, room_named_lamp_control=True,
+                      web_score_key_file=str(key))
+        raw = "请把这两盏灯一起点亮"
+        rows = [dict(label=f"灯{i}", display_name=f"壁灯{i}", product_type=3, online=True, state={"power": i == 2})
+                for i in (1, 2)]
+        targets = [dict(label=row["label"], name=row["display_name"]) for row in rows]
+        handles = {m["name"]: str(i) * 64 for i, m in enumerate(targets)}
+        room = dict(devices=rows, observed_at=datetime.now(timezone.utc).isoformat(),
+                    lamp_bindings={n: dict(target_handle=h, bound=True) for n, h in handles.items()})
+        plan = dict(text=raw, group="全部灯具", action="turn_on", members=targets, lamp_handles=handles,
+                    decision_source="room")
+        result = dict(mode="advice", model="home-decision-9b", executed=False, inference_ms=41,
+                      observed_at=room["observed_at"], group=plan["group"], target="group", action=plan["action"],
+                      members=[m["label"] for m in reversed(targets)])
+
+        def device(_request, _policy, child, history, cmd, **kw):
+            self.assertEqual(kw["employee_text"], raw)
+            target = kw["room_named"]
+            self.assertEqual(target["name"], "壁灯1")
+            signed = verify_named(key, kw["prepared_score"],
+                                  lamp_context("employee", "room", child, cmd, target["target_handle"]), target["name"])
+            self.assertEqual((signed["power_before"], signed["model_action"], signed["inference_ms"]),
+                             (False, "turn_on", 41))
+            return ns["chat_reply"](json.dumps(dict(message=child, status="applied", executed=True, gateway_ack=True)))
+
+        field = Mock(side_effect=device)
+        with patch.dict(ns, read_status=Mock(return_value=room), request_lamp=field):
+            for case, changed in (("opposite", {"action": "turn_off"}), ("fewer", {"members": ["灯1"]}),
+                                  ("different-sample", {"observed_at": "other"}), ("valid", {})):
+                with self.subTest(case=case):
+                    model.invoke.return_value = AIMessage(content=json.dumps({**result, **changed}))
+                    reply = ns["execute_room_batch"](SimpleNamespace(model=model), policy, case, [],
+                                                     reviewed_plan=plan).result[0].content
+                    system, user = model.invoke.call_args.args[0]
+                    self.assertEqual(user.content, raw)
+                    self.assertEqual(json.loads(system.content.split("\n", 1)[1])["devices"], rows)
+                    if case == "valid":
+                        self.assertIn("壁灯1 · 网关已确认并读回", reply)
+                        self.assertIn("壁灯2 · 已是目标状态", reply)
+                        field.assert_called_once()
+                    else:
+                        self.assertIn("整批未发送", reply)
+                        field.assert_not_called()
+            ns["execute_room_batch"](SimpleNamespace(model=model), policy, "valid", [], reviewed_plan=plan)
+            self.assertEqual(model.invoke.call_count, 4)
+            field.assert_called_once()
+
     def test_group_scores_legacy_confirmation_text_and_preserves_historical_restore_references(self):
         from contextlib import closing
         from datetime import datetime, timezone
@@ -764,8 +821,10 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
         from office_middleware_test import lamp_review
 
         ns = self.route.__globals__
+        score_key = self.binding.with_suffix(".score-key")
+        score_key.write_bytes(b"synthetic batch validation key" * 2)
         policy = dict(actor="test-user", thread="test-thread", room_advice=True, room_batch_control=True,
-                      room_named_lamp_control=True, web_score_key_file="fixture",
+                      room_named_lamp_control=True, web_score_key_file=str(score_key),
                       status=dict(host="127.0.0.1", port=12345, service_key="synthetic"))
         rows = [dict(label=f"灯{i}", display_name=f"灯带{i}", product_type=3, state={"power": False}, online=True)
                 for i in (1, 2)]
@@ -836,7 +895,7 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
                         decision = {"type": "respond", "message": "本次批量操作: 取消"}
                     outcome = app.invoke(Command(resume={"decisions": [decision]}), cfg)
                     self.assertIn(expected, outcome["messages"][-1].content)
-                    self.assertEqual(model.invoke.call_count, scores)
+                    self.assertEqual(model.invoke.call_count, scores + (1 if sends else 0))
                     self.assertEqual(field.call_count, count + sends)
                     self.route(SimpleNamespace(model=model, state={"messages": [msg]}))
                     self.assertEqual(field.call_count, count + sends)

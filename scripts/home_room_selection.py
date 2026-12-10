@@ -60,6 +60,21 @@ def room_power_groups(snapshot):
     return groups
 
 
+PURPOSES = {
+    "operate": "现在按话中的要求实际操作设备，可以是单件或整组",
+    "undo_named": "现在还原指定灯具之前做过的开关操作，以该灯的回执为准",
+    "undo_latest": "现在撤销最后完成的开关操作，以操作顺序为准",
+    "read": "取得现场的实际读数、设备清单或当前状态",
+    "help": "解释操作办法、含义、可行性或效果，为提问者提供说明",
+    "text": "只处理一段文字，例如抄写、翻译、记录、润色或编写示例",
+    "hold": "维持现状、取消意向或等待以后另行指示",
+    "rule": "登记一个今后才在约定条件下触发的动作",
+}
+
+def purpose_question(text):
+    return {"员工原话": text}, "这一轮交付什么才算完成员工的原话？", PURPOSES
+
+
 def select_power_group(text, snapshot, choose):
     groups = room_power_groups(snapshot)
     classes = {3: "灯", 13: "开关", 7: "继电器"}
@@ -108,8 +123,13 @@ def select_power_group(text, snapshot, choose):
                         {**operations, "clarify": "查询、否定、转述、将来执行或需要进一步说明"})
     if action == "clarify":
         return {"target": "clarify", "action": "clarify", "inference_ms": elapsed + ms}
+    purpose, purpose_ms = choose(*purpose_question(text))
+    elapsed += ms + purpose_ms
+    if purpose != "operate":
+        fallback = "future_rule" if purpose == "rule" else "clarify"
+        return {"target": fallback, "action": fallback, "request_purpose": purpose, "inference_ms": elapsed}
     return {"target": "group", "action": action, "group": selected,
-            "members": [r["label"] for r in rows], "inference_ms": elapsed + ms}
+            "members": [r["label"] for r in rows], "inference_ms": elapsed}
 
 
 def room_state(snapshot):
