@@ -1262,6 +1262,24 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
                 or type(result.get("inference_ms")) is not int or result["inference_ms"] < 0):
             raise ValueError("unmatched room decision")
         target, action = result["target"], result["action"]
+        if with_history and target is None and action == "help_request":
+            topics = {
+                "recovery": ("可以点名要恢复的灯，也可以说「撤销上一步的开关操作」。"
+                             + ("我会按本对话的开关回执核对灯的当前状态。" if events else
+                                "当前对话还没有可供恢复的开关记录。")),
+                "lamp": "请告诉我是哪盏灯，以及希望的开关状态、亮度或色温。",
+                "curtain": "可以指定窗帘和目标开度，例如「把窗帘调到一半」。",
+                "contact": "请指明面板或继电器、通道编号，以及希望的开合状态。调背光时可以直接点名背光。",
+                "other": "你想了解哪台设备的哪项操作？",
+            }
+            return chat_reply(topics[result["topic"]], history_read=True)
+        if with_history and target is None and action in ("text_request", "hold", "future_rule"):
+            replies = {
+                "text_request": "我理解你在处理文字。这个设备助手支持查询和控制，本次没有改动设备。",
+                "hold": "已保持设备现状。",
+                "future_rule": "你要求设置以后的自动操作。当前助手尚未支持创建这条规则。",
+            }
+            return chat_reply(replies[action], history_read=True)
         if with_history and target is None and action in ("question", "clarify", "unavailable"):
             return chat_reply("本次没有匹配到需要立即执行的操作。如果要恢复设备，请指定有已完成回执的操作。", history_read=True)
         if with_history and action == "review_restore":

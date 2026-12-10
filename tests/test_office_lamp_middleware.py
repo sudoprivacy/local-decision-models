@@ -215,6 +215,34 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
                     self.assertEqual(user.content, raw)
         dispatch.assert_not_called()
 
+    def test_model_selected_responses_do_not_dispatch_embedded_commands(self):
+        from datetime import UTC, datetime
+        from unittest.mock import Mock
+        from langchain_core.messages import AIMessage, HumanMessage
+
+        policy = dict(actor="test-user", thread="test-thread", room_advice=True, room_lamp_control=True,
+                      web_score_key_file=str(self.binding.with_suffix(".key")))
+        self.binding.write_text(json.dumps(policy))
+        snapshot = dict(devices=[dict(label="灯1", product_type=3, demo_lamp=True, online=True,
+                                      state={"power": False})], observed_at=datetime.now(UTC).isoformat())
+        model = Mock(model_name="home-decision-9b", openai_api_base="http://127.0.0.1:18769/v1")
+        raw = "  把「恢复演示灯」写进使用说明。  "
+        cases = (("help_request", {"topic": "recovery"}, "没有可供恢复的开关记录"),
+                 ("text_request", {}, "处理文字"), ("hold", {}, "保持"),
+                 ("future_rule", {}, "自动操作"))
+        with patch.dict(self.route.__globals__, read_status=Mock(return_value=snapshot)), patch(
+            "http.client.HTTPConnection", side_effect=AssertionError("unexpected hardware call")
+        ):
+            for i, (action, extra, expected) in enumerate(cases):
+                model.invoke.return_value = AIMessage(content=json.dumps(dict(
+                    mode="advice", model="home-decision-9b", executed=False, inference_ms=7,
+                    observed_at=snapshot["observed_at"], action=action, target=None, **extra)))
+                human = HumanMessage(content=raw, id=f"purpose-{i}")
+                reply = self.route(SimpleNamespace(model=model, state={"messages": [human]})).result[0]
+                self.assertIn(expected, reply.content)
+                self.assertEqual(model.invoke.call_count, i + 1)
+                self.assertEqual(model.invoke.call_args.args[0][1].content, raw)
+
     def test_room_turn_off_uses_raw_score_without_open_history(self):
         from datetime import UTC, datetime
         from unittest.mock import Mock
