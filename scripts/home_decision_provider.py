@@ -228,6 +228,8 @@ class Scorer:
             from home_prefill_graph import enable_prefill_graph
 
             enable_prefill_graph(engine.model)
+        if getattr(self.args, "batch_kelvin_roles", False):
+            engine.max_batch_size = 2
         self.engine = engine
         self.last_use = time.monotonic()
         logging.info("Checkpoint load completed in %.0f ms", (time.perf_counter() - start) * 1000)
@@ -247,17 +249,40 @@ class Scorer:
                 template.truncation_strategy = previous
         else:
             score = score_options(self.engine, state, question)
-        probabilities = score["probabilities"]
+        elapsed = round(score["latency_ms"])
+        return self.winning_action(score["probabilities"], actions, elapsed), elapsed
+
+    @staticmethod
+    def winning_action(probabilities, actions, elapsed):
         if (
             len(probabilities) != len(actions)
             or not all(math.isfinite(p) and 0 <= p <= 1 for p in probabilities)
             or abs(sum(probabilities) - 1) > 1e-4
         ):
             raise ValueError("invalid scores")
-        elapsed = round(score["latency_ms"])
         if probabilities.count(max(probabilities)) != 1:
             raise TiedDecision(elapsed)
-        return actions[probabilities.index(max(probabilities))], elapsed
+        return actions[probabilities.index(max(probabilities))]
+
+    def kelvin_votes(self, first, second):
+        from home_target_score import option_probabilities, score_option_rows
+
+        self.ensure_loaded()
+        self.last_use = time.monotonic()
+        specs = (first, second)
+        rows = [(state, {"question": q, "options": list(options.values())}) for state, q, options in specs]
+        template = self.engine.template
+        previous = template.truncation_strategy
+        try:
+            template.truncation_strategy = "raise"
+            responses, elapsed = score_option_rows(self.engine, rows)
+        finally:
+            template.truncation_strategy = previous
+        # Read the speculative second vote only if the first vote requires it.
+        # Its GPU cost is already counted, including when a consumed row ties.
+        votes = (self.winning_action(option_probabilities(response), list(spec[2]), 0)
+                 for spec, response in zip(specs, responses, strict=True))
+        return votes, round(elapsed)
 
     def brightness_choice(self, text, step, override):
         from home_brightness_preview import CHOICES
@@ -298,6 +323,12 @@ class Scorer:
             elapsed += latency
             return choice, latency
 
+        def paired(first, second):
+            nonlocal elapsed
+            votes, cost = self.kelvin_votes(first, second)
+            elapsed += cost
+            return votes, cost
+
         room = {"observed_at": snapshot["observed_at"], "devices": snapshot["devices"]}
         review_adjustments = getattr(getattr(self, "args", None), "review_room_adjustments", False)
         try:
@@ -308,7 +339,10 @@ class Scorer:
                 history = (text, room, snapshot["completed_power_changes"], snapshot["latest_change"], choose)
                 if getattr(args, "score_request_purpose", False):
                     from home_room_request_purpose import select_purpose_action
-                    selected = select_purpose_action(*history, ground_kelvin=getattr(args, "ground_room_kelvin", False))
+                    selected = select_purpose_action(
+                        *history, ground_kelvin=getattr(args, "ground_room_kelvin", False),
+                        choose_pair=paired if getattr(args, "batch_kelvin_roles", False) else None,
+                    )
                 elif review_adjustments:
                     from home_room_write_intent import select_adjustment_aware_action
                     selected = select_adjustment_aware_action(*history)
@@ -628,7 +662,11 @@ def main():
                         help="Score the employee's requested deliverable before selecting V4 room actions.")
     parser.add_argument("--ground-room-kelvin", action="store_true",
                         help="Let the room scorer select an absolute Kelvin value and direction from the original text.")
+    parser.add_argument("--batch-kelvin-roles", action="store_true",
+                        help="Score the two independent Kelvin questions in one model forward.")
     args = parser.parse_args()
+    if args.batch_kelvin_roles and not args.ground_room_kelvin:
+        parser.error("--batch-kelvin-roles requires --ground-room-kelvin")
     if args.ground_room_kelvin and not args.score_request_purpose:
         parser.error("--ground-room-kelvin requires --score-request-purpose")
     if args.idle_seconds < 0:

@@ -49,3 +49,27 @@ def test_contradictory_quantity_cannot_increase_kelvin(second):
     device = {"在线": True, "power": True, "color_temperature_kelvin": 2700}
     plan, _ = select_room_kelvin("把壁灯降到3000K", "灯2", device, lambda *_: (next(votes), 8))
     assert plan == {"target": "灯2", "action": "clarify"}
+
+
+def test_paired_questions_preserve_a_conditional_second_vote_and_raw_text():
+    text = "  帮我把壁灯降到3000K  "
+    lamp = {"在线": True, "power": True, "color_temperature_kelvin": 4000}
+    def only_first():
+        yield "passive"
+        pytest.fail("a passive request must ignore the speculative row")
+
+    def paired(first, second):
+        assert first[0]["员工原话"] == second[0]["员工原话"] == text
+        assert first[1] != second[1]
+        return only_first(), 13
+
+    decision, elapsed = select_room_kelvin(text, "壁灯", lamp, None, choose_pair=paired)
+    assert (decision, elapsed) == ({"target": "壁灯", "action": "clarify"}, 13)
+
+
+def test_paired_votes_select_an_ordinary_endpoint_and_count_the_forward_once():
+    lamp = {"在线": True, "power": True, "color_temperature_kelvin": 4000}
+    plan, elapsed = select_room_kelvin("降到3000K", "壁灯", lamp, None,
+                                      choose_pair=lambda *specs: (iter(("lower", "set")), 13))
+    assert plan["action"] == "warmer" and plan["room_kelvin"]["goal"] == 3000
+    assert elapsed == 13

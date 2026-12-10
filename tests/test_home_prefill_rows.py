@@ -33,6 +33,20 @@ class PrefillRowsTest(unittest.TestCase):
                     self.rows(actual)
                     self.assertTrue(torch.equal(expected, actual))
 
+    def test_two_rows_match_stock_prefill(self):
+        torch = self.torch
+        generator = torch.Generator(device="cuda").manual_seed(558609)
+        with torch.inference_mode():
+            for length in (42, 64, 65, 149, 321):
+                with self.subTest(length=length):
+                    q, k, v = (torch.randn((2, length, 32, 128), device="cuda", dtype=torch.bfloat16,
+                                           generator=generator) for _ in range(3))
+                    decay = -torch.randn(q.shape[:-1], device="cuda", dtype=q.dtype, generator=generator).abs()
+                    args = (q, k, v, decay, decay.sigmoid())
+                    stock, _ = self.prefill.torch_chunk_gated_delta_rule(*args, use_qk_l2norm_in_kernel=True)
+                    actual, _ = self.prefill._graph_prefill(self.rows, *args, use_qk_l2norm_in_kernel=True)
+                    self.assertTrue(torch.equal(stock, actual))
+
     def test_chunk_boundaries_and_recurrent_state(self):
         torch = self.torch
         generator = torch.Generator(device="cuda").manual_seed(10851)

@@ -316,3 +316,29 @@ def test_v3_employee_turn_grounds_curtain_goal_without_power_history(monkeypatch
     result = scorer.observed_room(raw, obs)
     assert result["action"] == "position" and result["curtain_position"] == {"before": 10, "goal": 5}
     assert result["inference_ms"] == 23 and result["executed"] is False
+
+
+def test_paired_scoring_restores_template_and_reports_a_tie_only_when_consumed(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    import home_target_score
+
+    scorer = object.__new__(preview.Scorer)
+    scorer.engine = SimpleNamespace(template=SimpleNamespace(truncation_strategy="left"))
+    scorer.ensure_loaded = Mock()
+    raw = {"员工原话": " 调到4200K "}
+    first = (raw, "direction", {"set": "absolute", "hold": "passive"})
+    second = (raw, "meaning", {"delta": "relative", "set": "absolute"})
+    def forward(engine, rows):
+        assert engine.template.truncation_strategy == "raise"
+        assert rows == [(raw, {"question": spec[1], "options": list(spec[2].values())})
+                        for spec in (first, second)]
+        return [[1, 0], [.5, .5]], 12.4
+
+    monkeypatch.setattr(home_target_score, "score_option_rows", forward)
+    monkeypatch.setattr(home_target_score, "option_probabilities", lambda row: row)
+    votes, latency = scorer.kelvin_votes(first, second)
+    assert scorer.engine.template.truncation_strategy == "left" and latency == 12
+    assert next(votes) == "set"
+    with pytest.raises(preview.TiedDecision):
+        next(votes)

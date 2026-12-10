@@ -169,7 +169,7 @@ def _graph_prefill(
 ):
     if (
         torch.is_grad_enabled() or initial_state is not None or output_final_state or chunk_size != 64
-        or not query.is_cuda or query.dtype != torch.bfloat16 or query.shape[0] != 1
+        or not query.is_cuda or query.dtype != torch.bfloat16 or query.shape[0] not in (1, 2)
         or not 1 <= query.shape[1] <= 2048
     ):
         return torch_chunk_gated_delta_rule(

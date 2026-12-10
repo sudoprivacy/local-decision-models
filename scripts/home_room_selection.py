@@ -277,7 +277,7 @@ def power_history_scope(text, groups_available):
 
 
 def select_room_action(text, snapshot, choose, *, include_inventory=True, include_groups=False,
-                       completed_power_changes=None, latest_change=None, ground_kelvin=False):
+                       completed_power_changes=None, latest_change=None, ground_kelvin=False, choose_pair=None):
     state, kinds = room_state(snapshot)
     backlight = "背光" in text
     if backlight:
@@ -346,7 +346,7 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
             if ground_kelvin and not OPEN_KELVIN.fullmatch(text.strip()):
                 from home_room_kelvin import select_room_kelvin
 
-                decision, cost = select_room_kelvin(text, target, device, choose)
+                decision, cost = select_room_kelvin(text, target, device, choose, choose_pair=choose_pair)
                 elapsed += cost
                 if decision is not None:
                     declined_kelvin = decision["action"] == "other"

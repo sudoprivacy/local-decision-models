@@ -50,29 +50,38 @@ def kelvin_meaning_question(text, name):
     }
 
 
-def select_room_kelvin(text, target, device, choose):
+def select_room_kelvin(text, target, device, choose, *, choose_pair=None):
     mentions = kelvin_mentions(text)
     if not mentions:
         return None, 0
     if len(mentions) > 4:
         return {"target": target, "action": "clarify"}, 0
     before = device.get("color_temperature_kelvin")
-    state, question, modes = kelvin_mode_question(text, device.get("网关名称") or target)
-    mode, elapsed = choose(state, question, modes)
+    name = device.get("网关名称") or target
+    first = kelvin_mode_question(text, name)
+    second = kelvin_meaning_question(text, name)
+    if choose_pair is None:
+        mode, elapsed = choose(*first)
+    else:
+        votes, elapsed = choose_pair(first, second)
+        mode = next(votes)
     if mode == "other":
         return {"target": target, "action": "other"}, elapsed
     result = {"target": target, "action": "clarify"}
     if mode not in ("set", "lower", "raise"):
         return result, elapsed
-    meaning, cost = choose(*kelvin_meaning_question(text, device.get("网关名称") or target))
-    elapsed += cost
+    if choose_pair is None:
+        meaning, cost = choose(*second)
+        elapsed += cost
+    else:
+        meaning = next(votes)
     if meaning not in ("set", "lower", "raise") or {mode, meaning} == {"lower", "raise"}:
         return result, elapsed
     index = 0
     if len(mentions) > 1:
         options = {i: f"最终调到「{span}」" for i, (span, _) in enumerate(mentions)}
         options[None] = "没有指定唯一终点"
-        index, cost = choose(state, "原话里哪一项才是所需的最终读数？", options)
+        index, cost = choose(first[0], "原话里哪一项才是所需的最终读数？", options)
         elapsed += cost
         if type(index) is not int or index not in options:
             return result, elapsed
