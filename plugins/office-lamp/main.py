@@ -1076,8 +1076,15 @@ def execute_room_batch(request, policy, reference, history, *, reviewed_plan):
                 successful = False
                 break
         batch.finish(db, code, "complete" if successful else "requires_review")
-        return chat_reply("批量操作回执\n" + "\n".join(summaries) +
-                          (f"\n其余 {len(steps)-len(summaries)} 项未发送。" if len(summaries) < len(steps) else ""))
+        reply = chat_reply("批量操作回执\n" + "\n".join(summaries) +
+                           (f"\n其余 {len(steps)-len(summaries)} 项未发送。" if len(summaries) < len(steps) else ""))
+        if group_score is not None:
+            reply.result[0].response_metadata["office_batch_score"] = {
+                "source": "reviewed_room", "model": group_score["model"],
+                "inference_ms": group_score["inference_ms"], "observed_at": group_score["observed_at"],
+                "selected_members": len(targets),
+            }
+        return reply
 
 
 def finish_review(request, policy, message, text, history, saved):

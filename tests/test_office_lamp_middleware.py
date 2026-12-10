@@ -689,14 +689,18 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
                                   ("different-sample", {"observed_at": "other"}), ("valid", {})):
                 with self.subTest(case=case):
                     model.invoke.return_value = AIMessage(content=json.dumps({**result, **changed}))
-                    reply = ns["execute_room_batch"](SimpleNamespace(model=model), policy, case, [],
-                                                     reviewed_plan=plan).result[0].content
+                    message = ns["execute_room_batch"](SimpleNamespace(model=model), policy, case, [],
+                                                       reviewed_plan=plan).result[0]
+                    reply = message.content
                     system, user = model.invoke.call_args.args[0]
                     self.assertEqual(user.content, raw)
                     self.assertEqual(json.loads(system.content.split("\n", 1)[1])["devices"], rows)
                     if case == "valid":
                         self.assertIn("壁灯1 · 网关已确认并读回", reply)
                         self.assertIn("壁灯2 · 已是目标状态", reply)
+                        self.assertEqual(message.response_metadata["office_batch_score"], {
+                            "source": "reviewed_room", "model": "home-decision-9b", "inference_ms": 41,
+                            "observed_at": room["observed_at"], "selected_members": 2})
                         field.assert_called_once()
                     else:
                         self.assertIn("整批未发送", reply)
