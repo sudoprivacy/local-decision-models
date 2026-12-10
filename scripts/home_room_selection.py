@@ -61,55 +61,52 @@ def room_power_groups(snapshot):
 
 
 def select_power_group(text, snapshot, choose):
+    """Score all registered scopes, then score the requested action on that scope."""
     groups = room_power_groups(snapshot)
-    classes = {3: "灯", 13: "开关", 7: "继电器"}
-    present = {kind: name for kind, name in classes.items()
-               if any(rows[0]["product_type"] == kind for rows in groups.values())}
-    category, class_ms = choose({"用户原话": text}, "用户点名的是哪种设备？", present)
-    groups = {name: rows for name, rows in groups.items() if rows[0]["product_type"] == category}
-    # A singleton family has no second alias to establish it as a category.
-    # Offer it when the utterance names that family, alongside the whole class.
-    groups = {key: rows for key, rows in groups.items() if len(rows) > 1 or key[2:] in text}
     if not groups:
-        return {"target": "clarify", "action": "clarify", "inference_ms": class_ms}
-    names = {g: [r.get("display_name", r["label"]) for r in rows] for g, rows in groups.items()}
-    inputs = {"用户原话": text, "每组包含的设备": names,
-              "房间设备分类": {"开关": "开关面板的各路触点，含单开和双键面板",
-                               "继电器": "独立的双路控制器", "灯具": "照明设备，包括灯带和其他灯"}}
-    choices = {g: g for g in names}
-    if "全部开关面板" in choices:
-        choices["全部开关面板"] = "所有开关或全部开关面板的触点"
-    if "全部灯具" in choices:
-        choices["全部灯具"] = "办公室所有的灯，不限灯具种类"
-    choices["clarify"] = "点名的设备组合不在这些分组中"
-    if len(groups) == 1:
-        selected, = groups
-        elapsed = 0
-    else:
-        selected, elapsed = choose(inputs, "按用户点名的类别，选择操作对象。开关指开关面板，灯具指灯。", choices)
-    elapsed += class_ms
+        return {"target": "clarify", "action": "clarify", "inference_ms": 0}
+    names = {group: [row.get("display_name", row["label"]) for row in members]
+             for group, members in groups.items()}
+    descriptions = {
+        "全部灯具": "全屋所有灯具，含各款灯和灯带",
+        "全部开关面板": "所有墙面开关面板的输出触点",
+        "全部双路继电器": "所有双路继电器的输出触点",
+    }
+    options = {group: descriptions.get(group, group) for group in groups}
+    options["clarify"] = "没有哪一组的成员恰好符合原话，包括只点一台、排除部分成员或未登记的类型"
+    selected, elapsed = choose({"员工原话": text, "登记分组及每组完整成员": names},
+                               "原话要操作的完整设备集合对应哪个分组？", options)
     if selected == "clarify":
         return {"target": "clarify", "action": "clarify", "inference_ms": elapsed}
-    rows = groups[selected]
-    if len(rows) == 1:
-        intent, intent_ms = choose({"用户原话": text}, "用户是在询问如何操作，还是明确要求现在改变设备状态？",
-                                   {"question": "询问操作方法、状态或可能性，或没有要求现在执行",
-                                    "command": "要求现在执行一次具体的设备控制"})
-        elapsed += intent_ms
-        if intent != "command":
-            return {"target": "clarify", "action": "clarify", "inference_ms": elapsed}
-    lamps = rows[0]["product_type"] == 3
-    operations = ({"turn_on": "现在打开这一组灯", "turn_off": "现在关闭这一组灯"} if lamps else
-                  {"close_contact": "打开这组开关或继电器，即闭合触点",
-                   "open_contact": "关闭这组开关或继电器，即断开触点"})
-    if category == 7:
-        operations = {"close_contact": "现在闭合这一组设备的触点", "open_contact": "现在断开这一组设备的触点"}
-    action, ms = choose({"用户原话": text, "选中的组": selected}, "是否要现在操作这一整组？",
-                        {**operations, "clarify": "查询、否定、转述、将来执行或需要进一步说明"})
+    if selected not in groups:
+        raise ValueError("unknown model-selected group")
+    kinds = {3: "灯具", 7: "继电器", 13: "开关面板"}
+    members = groups[selected]
+    inventory = [row.get("display_name", row["label"]) for row in members]
+    choices = {
+        "exact": "确实要求全部列出的成员同做一项立即操作，清单没有漏选或多选",
+        "different": "所选设备种类、子类或所在范围与原话不同，或遗漏或多选了成员",
+        "except": "原话另有排除、分别操作的目标，或只指名一部分成员",
+        "unknown": "原话没有明确指定这些成员，或没有要求现在一起操作",
+    }
+    verification, cost = choose({"员工原话": text, "待核对设备类别": kinds[members[0]["product_type"]],
+                                 "选中的组": selected, "将被操作的全部设备": inventory},
+                                "逐项核对。只操作这个清单的每一个成员，会完整且准确地执行原话吗？", choices)
+    elapsed += cost
+    if verification != "exact":
+        return {"target": "clarify", "action": "clarify", "inference_ms": elapsed}
+    lamp = members[0]["product_type"] == 3
+    operations = ({"turn_on": "现在打开这一组灯具", "turn_off": "现在关闭这一组灯具"} if lamp else
+                  {"close_contact": "现在把这组设备的触点都闭合接通", "open_contact": "现在把这组设备的触点都断开"})
+    operations["clarify"] = "只查询、讨论、将来执行或要求保持；或没有要求对这整组执行同一个动作"
+    action, cost = choose({"员工原话": text, "选中的分组": selected, "组内全部成员": names[selected]},
+                          "现在需要对这个集合的每个成员都做什么？", operations)
+    if action not in operations:
+        raise ValueError("unknown model-selected group action")
     if action == "clarify":
-        return {"target": "clarify", "action": "clarify", "inference_ms": elapsed + ms}
+        return {"target": "clarify", "action": "clarify", "inference_ms": elapsed + cost}
     return {"target": "group", "action": action, "group": selected,
-            "members": [r["label"] for r in rows], "inference_ms": elapsed + ms}
+            "members": [row["label"] for row in members], "inference_ms": elapsed + cost}
 
 
 def room_state(snapshot):
