@@ -387,6 +387,7 @@ class Scorer:
                         choose_pair=paired if getattr(args, "batch_kelvin_roles", False) else None,
                         ground_panel=getattr(args, "ground_room_panel", False),
                         lamp_members=getattr(args, "score_lamp_members", False),
+                        review_inventory=getattr(args, "review_room_inventory", False),
                     )
                 elif review_adjustments:
                     from home_room_write_intent import select_adjustment_aware_action
@@ -720,7 +721,11 @@ def main():
                         help="Let the room scorer select an absolute Kelvin value and direction from the original text.")
     parser.add_argument("--batch-kelvin-roles", action="store_true",
                         help="Score the two independent Kelvin questions in one model forward.")
+    parser.add_argument("--review-room-inventory", action="store_true",
+                        help="Corroborate a possible inventory read when a V4 purpose vote selects help or hold.")
     args = parser.parse_args()
+    if args.review_room_inventory and not args.score_request_purpose:
+        parser.error("--review-room-inventory needs --score-request-purpose")
     if args.ground_room_panel and not args.score_request_purpose:
         parser.error("--ground-room-panel requires --score-request-purpose")
     if args.purpose_adapter and not args.score_request_purpose:
