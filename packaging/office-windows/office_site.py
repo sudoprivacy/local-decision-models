@@ -275,11 +275,12 @@ def add_curtain_config(configs, doc, profile):
     if "interface" in status:
         turn["interface"] = status["interface"]
     policy = curtain_policy(turn)
-    if policy["gateway_identity"] != status["gateway_identity"] or not any(
-        all(row[k] == policy[k] for k in ("room_id", "node_id", "product_type"))
-        for row in status.get("read_nodes", [])
-    ):
+    matches = [row for row in status.get("read_nodes", [])
+               if all(row[k] == policy[k] for k in ("room_id", "node_id", "product_type"))]
+    if policy["gateway_identity"] != status["gateway_identity"] or len(matches) != 1:
         raise ValueError("Curtain write policy differs from the registered site inventory")
+    if "curtain_web_score_key_file" in turn:
+        turn["curtain_room_label"] = matches[0]["label"]
     configs["turn"] = turn
 
 

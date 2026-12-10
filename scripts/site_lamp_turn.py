@@ -698,7 +698,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         self.connection.settimeout(5)
         if self.path not in ("/lamp-turn", "/scored-lamp-turn", "/named-lamp-turn", "/absolute-lamp-turn", "/curtain-turn",
-                             "/channel-turn", "/property-turn", "/property-prepare-kelvin") or not hmac.compare_digest(
+                             "/room-curtain-turn", "/channel-turn", "/property-turn", "/property-prepare-kelvin") or not hmac.compare_digest(
             self.headers.get("Authorization", "").encode(), self.server.auth
         ):
             return self.send_error(403)
@@ -736,15 +736,19 @@ class Handler(BaseHTTPRequestHandler):
                 from site_channel_turn import channel_turn
 
                 result = channel_turn(config, request, still_enrolled, connect=connect_node)
-            elif self.path == "/curtain-turn":
+            elif self.path in ("/curtain-turn", "/room-curtain-turn"):
                 if not config.get("curtain_policy_sha256"):
                     return self.send_error(403)
                 from site_curtain_turn import curtain_turn
 
                 score = model_decision
                 current_grant = still_enrolled
+                signed_goal = None
+                room_score = self.path == "/room-curtain-turn"
+                if room_score and not config.get("curtain_web_score_key_file"):
+                    return self.send_error(403)
                 if config.get("curtain_web_score_key_file"):
-                    from lamp_score_receipt import curtain_context, verify_curtain
+                    from lamp_score_receipt import curtain_context, verify_curtain, verify_room_curtain
 
                     if not isinstance(request, dict) or set(request) != {"actor", "thread", "message", "text", "advice"}:
                         return self.send_error(403)
@@ -753,25 +757,33 @@ class Handler(BaseHTTPRequestHandler):
                         request["actor"], request["thread"], request["message"], request["text"], config["curtain_policy_sha256"]
                     )
                     key = config["curtain_web_score_key_file"]
+
+                    def verify_score():
+                        if room_score:
+                            return verify_room_curtain(key, advice, context, config.get("curtain_room_label"))
+                        return verify_curtain(key, advice, context)
+
                     try:
-                        verify_curtain(key, advice, context)
+                        verified = verify_score()
+                        if room_score:
+                            signed_goal = verified["proposed_position"]
                     except (ValueError, TypeError):
                         return self.send_error(403)
 
                     def score(_cfg, _text, _schema, observation):
-                        verified = verify_curtain(key, advice, context)
+                        verified = verify_score()
                         if verified["position_before"] != observation["position"]:
                             raise ValueError("Curtain moved since the web score")
                         return verified
 
                     def current_grant():
                         try:
-                            verify_curtain(key, advice, context)
+                            verify_score()
                         except (ValueError, OSError):
                             return False
                         return still_enrolled()
 
-                result = curtain_turn(config, request, score, current_grant, connect=connect_node)
+                result = curtain_turn(config, request, score, current_grant, connect=connect_node, signed_goal=signed_goal)
             else:
                 if self.server.environment == "office" and not config.get("lamp_cli"):
                     return self.send_error(403)

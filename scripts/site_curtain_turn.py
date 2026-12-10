@@ -150,6 +150,7 @@ def curtain_turn(
     connect=registered_reader,
     send=set_position,
     settle_seconds=25,
+    signed_goal=None,
 ):
     if (
         not isinstance(request, dict)
@@ -161,13 +162,18 @@ def curtain_turn(
         or len(request["text"]) > 256
     ):
         raise PermissionError("Request outside curtain grant")
-    match = re.fullmatch(
-        r"(?:请)?(?:把|将)?办公室(?:的)?窗帘(?:的)?(?:目标位置|位置)?(?:设置到|设置为|设为|设到|调到|调至|移到)([0-9]{1,3})[%％][。！]?",
-        request["text"].strip(),
-    )
-    if not match:
-        raise PermissionError("Request must specify an absolute curtain position")
-    goal = int(match[1])
+    if signed_goal is None:
+        match = re.fullmatch(
+            r"(?:请)?(?:把|将)?办公室(?:的)?窗帘(?:的)?(?:目标位置|位置)?(?:设置到|设置为|设为|设到|调到|调至|移到)([0-9]{1,3})[%％][。！]?",
+            request["text"].strip(),
+        )
+        if not match:
+            raise PermissionError("Request must specify an absolute curtain position")
+        goal = int(match[1])
+    elif percent(signed_goal):
+        goal = signed_goal
+    else:
+        raise PermissionError("Invalid signed absolute curtain position")
     grant = policy(config)
     if not still_enrolled() or goal not in grant["positions"]:
         raise PermissionError("Position outside current grant")

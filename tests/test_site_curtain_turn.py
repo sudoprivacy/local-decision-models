@@ -286,7 +286,9 @@ def test_installer_enrolls_curtain_independently_of_the_lamp(field, tmp_path, mo
     grant = json.loads(field[1].read_bytes())
     grant["web_score_key_sha256"] = hashlib.sha256(score_key.read_bytes()).hexdigest()
     field[1].write_text(json.dumps(grant))
-    assert installer.validated_configs(profile)["turn"]["curtain_web_score_key_file"] == str(score_key)
+    turn = installer.validated_configs(profile)["turn"]
+    assert turn["curtain_web_score_key_file"] == str(score_key)
+    assert turn["curtain_room_label"] == "motor"
     site_profile["read_nodes"][0]["room_id"] = 200
     profile.write_text(json.dumps(site_profile))
     with pytest.raises(ValueError, match="differs"):
@@ -320,8 +322,8 @@ def test_held_moves_do_not_transmit(demo, case):
     assert not motor.sent
 
 
-@pytest.mark.parametrize("web_scored", [False, True])
-def test_control_http_uses_bound_gateway_and_preserves_status_only_enrollment(field, tmp_path, monkeypatch, web_scored):
+@pytest.mark.parametrize(("web_scored", "room_score"), [(False, False), (True, False), (True, True)])
+def test_control_http_uses_bound_gateway_and_preserves_status_only_enrollment(field, tmp_path, monkeypatch, web_scored, room_score):
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
     cfg, policy_file = field
@@ -354,6 +356,9 @@ def test_control_http_uses_bound_gateway_and_preserves_status_only_enrollment(fi
             self.wfile.write(json.dumps({"choices": [{"message": {"content": json.dumps(advice)}}]}).encode())
 
     body = dict(actor="owner", thread="demo", message="http-turn", text="把办公室窗帘调到5%")
+    if room_score:
+        cfg["curtain_room_label"] = "motor"
+        body["text"] = "现在让办公室窗帘停在二十分之一的位置。"
     with (
         MockGateway() as gateway,
         ThreadingHTTPServer(("127.0.0.1", 0), Model) as model,
@@ -388,7 +393,7 @@ def test_control_http_uses_bound_gateway_and_preserves_status_only_enrollment(fi
             try:
                 conn.request(
                     "POST",
-                    "/curtain-turn",
+                    "/room-curtain-turn" if room_score else "/curtain-turn",
                     json.dumps(body),
                     {"Content-Type": "application/json", "Authorization": auth},
                 )
@@ -404,24 +409,29 @@ def test_control_http_uses_bound_gateway_and_preserves_status_only_enrollment(fi
             assert not sent and not model_calls
             policy_path.write_text(json.dumps(cfg))
             if web_scored:
-                from lamp_score_receipt import CURTAIN, curtain_context, sign
+                from lamp_score_receipt import CURTAIN, ROOM_CURTAIN, curtain_context, sign
                 assert post(service.auth.decode())[0] == 403
                 context = curtain_context(body["actor"], body["thread"], body["message"], body["text"], cfg["curtain_policy_sha256"])
                 advice = dict(mode="advice", model="home-decision-9b", position_before=0, proposed_position=5,
                               model_action="set_position", executed=False, inference_ms=12)
+                domain = ROOM_CURTAIN if room_score else CURTAIN
+                if room_score:
+                    advice["target_label"] = "motor"
+                    body["advice"] = sign(score_key, {**advice, "target_label": "other"}, context, domain)
+                    assert post(service.auth.decode())[0] == 403
                 body["advice"] = sign(score_key, advice, context)  # Wrong device domain.
                 assert post(service.auth.decode())[0] == 403
-                body["advice"] = sign(score_key, advice, context, CURTAIN)
+                body["advice"] = sign(score_key, advice, context, domain)
                 body["advice"]["proposed_position"] = 25
                 assert post(service.auth.decode())[0] == 403
-                body["advice"] = sign(score_key, advice, context, CURTAIN)
+                body["advice"] = sign(score_key, advice, context, domain)
                 body["message"] = "different-turn"
                 assert post(service.auth.decode())[0] == 403
                 other_turn = curtain_context(body["actor"], body["thread"], body["message"], body["text"], cfg["curtain_policy_sha256"])
-                body["advice"] = sign(score_key, {**advice, "position_before": 25}, other_turn, CURTAIN)
+                body["advice"] = sign(score_key, {**advice, "position_before": 25}, other_turn, domain)
                 assert json.loads(post(service.auth.decode())[1])["status"] == "scoring_failed"
                 body["message"] = "http-turn"
-                body["advice"] = sign(score_key, advice, context, CURTAIN)
+                body["advice"] = sign(score_key, advice, context, domain)
                 assert not sent and not model_calls
             status, raw = post(service.auth.decode())
             assert status == 200
