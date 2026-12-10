@@ -264,7 +264,8 @@ def contact_observation(text, target, kind, device):
     }
 
 
-def select_room_action(text, snapshot, choose, *, include_inventory=True, include_groups=False):
+def select_room_action(text, snapshot, choose, *, include_inventory=True, include_groups=False,
+                       joint_target=False):
     state, kinds = room_state(snapshot)
     backlight = "背光" in text
     if backlight:
@@ -291,7 +292,20 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
             batch = select_power_group(text, snapshot, choose)
             batch["inference_ms"] += scope_ms
             return batch
-    if include_inventory:
+    targets = {**devices, **SPECIAL}
+    if include_inventory and joint_target:
+        # The 16-way head fits 13 devices, clarification, a future rule, and
+        # a room-wide answer. Only that last choice needs another question.
+        targets.pop("unsupported")
+        targets[ROOM_INVENTORY] = "整个房间的设备清单，或这间房没有能满足要求的设备"
+        target, elapsed = choose(inputs, question, targets)
+        if target == ROOM_INVENTORY:
+            answers = {ROOM_INVENTORY: "列出房间内已登记的设备清单", **SPECIAL}
+            target, cost = choose(inputs, "根据原话，房间层面要给员工哪种答复？", answers)
+            elapsed += cost
+            if target == ROOM_INVENTORY:
+                return {"target": "room", "action": "list_devices", "inference_ms": scope_ms + elapsed}
+    elif include_inventory:
         # The head has 16 slots. Score room scope against visible devices,
         # then use the original target distribution for all device requests.
         scopes = {**devices, ROOM_INVENTORY: "列出房间内已登记的设备清单",
@@ -302,7 +316,9 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
             return {"target": "room", "action": "list_devices", "inference_ms": scope_ms}
         if scope not in scopes:
             raise ValueError("unknown room scope")
-    target, elapsed = choose(inputs, question, {**devices, **SPECIAL})
+        target, elapsed = choose(inputs, question, targets)
+    else:
+        target, elapsed = choose(inputs, question, targets)
     action = target
     if target in kinds:
         options = {**OPERATIONS[kinds[target]], "keep": "保持当前状态", **SPECIAL}

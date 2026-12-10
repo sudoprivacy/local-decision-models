@@ -51,6 +51,41 @@ def test_room_inventory_scores_original_request_once_in_a_full_room(monkeypatch)
     assert len(calls) == 1
 
 
+@pytest.mark.parametrize("first,second,target,action", [
+    ("lamp", "read", "lamp", "read"),
+    ("clarify", None, "clarify", "clarify"),
+    ("future_rule", None, "future_rule", "future_rule"),
+    ("room_option", "room_option", "room", "list_devices"),
+    ("room_option", "unsupported", "unsupported", "unsupported"),
+])
+def test_joint_target_keeps_special_choices_and_original_input(monkeypatch, first, second, target, action):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    from home_room_selection import ROOM_INVENTORY, select_room_action
+
+    labels = ["lamp", *(f"lamp{i}" for i in range(12))]
+    room = {"observed_at": "2026-01-01T00:00:00Z", "devices": [
+        {"label": name, "product_type": 3, "online": True, "state": {"power": False}} for name in labels
+    ]}
+    raw = "  告诉我这里有什么？  "
+    choices = []
+
+    def choose(state, question, options):
+        assert state["用户原话"] == raw
+        if not choices:
+            assert set(options) == {*labels, "clarify", "future_rule", ROOM_INVENTORY}
+        elif first == "room_option":
+            assert set(options) == {ROOM_INVENTORY, "clarify", "future_rule", "unsupported"}
+        value = first if not choices else second
+        key = ROOM_INVENTORY if value == "room_option" else value
+        assert key in options
+        choices.append(key)
+        return key, 2
+
+    result = select_room_action(raw, room, choose, joint_target=True)
+    assert len(choices) == (1 if second is None else 2)
+    assert result == {"target": target, "action": action, "inference_ms": 2 * len(choices)}
+
+
 @pytest.mark.parametrize(
     "text,target,online,channels,focused",
     [
