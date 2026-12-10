@@ -182,6 +182,39 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
             db.execute("INSERT INTO absolute_closures VALUES('field-trial')")
         self.assertEqual(log.observed(scope, "turn", ("old",), labels), ({}, None))
 
+    def test_primary_restore_wording_reaches_the_room_model_even_without_a_receipt(self):
+        from datetime import UTC, datetime
+        from unittest.mock import Mock
+        from langchain_core.messages import AIMessage, HumanMessage
+
+        policy = dict(actor="test-user", thread="test-thread", room_advice=True, room_lamp_control=True,
+                      web_score_key_file=str(self.binding.with_suffix(".key")))
+        self.binding.write_text(json.dumps(policy))
+        row = dict(label="灯2", display_name="筒灯", product_type=3, demo_lamp=True,
+                   online=True, state={"power": True})
+        snapshot = dict(devices=[row], observed_at=datetime.now(UTC).isoformat())
+        model = Mock(model_name="home-decision-9b", openai_api_base="http://127.0.0.1:18769/v1")
+        model.invoke.return_value = AIMessage(content=json.dumps(dict(
+            mode="advice", model="home-decision-9b", executed=False, inference_ms=15,
+            observed_at=snapshot["observed_at"], action="clarify", target=None)))
+        dispatch = Mock(side_effect=AssertionError("unexpected field command"))
+        with patch.dict(self.route.__globals__, read_status=Mock(return_value=snapshot), request_lamp=dispatch):
+            for i, raw in enumerate(("恢复办公室演示灯", "请把演示灯恢复到刚才操作之前。")):
+                with self.subTest(raw=raw):
+                    human = HumanMessage(content=raw, id=f"restore-{i}")
+                    request = SimpleNamespace(model=model, state={"messages": [human]})
+                    self.route(request)
+                    self.assertEqual(model.invoke.call_count, i + 1)
+                    system, user = model.invoke.call_args.args[0]
+                    schema, payload = system.content.split("\n", 1)
+                    self.assertEqual(schema, "residential.room.observation.v4")
+                    observation = json.loads(payload)
+                    self.assertEqual(observation["devices"], [row])
+                    self.assertEqual(observation["completed_power_changes"], [])
+                    self.assertIsNone(observation["latest_change"])
+                    self.assertEqual(user.content, raw)
+        dispatch.assert_not_called()
+
     def test_room_turn_off_uses_raw_score_without_open_history(self):
         from datetime import UTC, datetime
         from unittest.mock import Mock
