@@ -122,6 +122,39 @@ def resolve_confirmed_reference(text, room, completed, latest, choose):
     return {"target": None, "action": "clarify", "inference_ms": elapsed}
 
 
+
+def catalog_scope_question(text, mentions):
+    state = {"员工原话": text, "原话中出现的灯名": list(dict.fromkeys(mentions.values()))}
+    choices = {index: "仅查这盏灯的开关历史：" + name for index, name in mentions.items()}
+    choices["previous"] = "查全屋的操作历史，按时间取最后一笔，不限灯名"
+    choices["unresolved"] = "没有指明唯一可立即恢复的对象"
+    return state, "应该在哪个范围内找要撤回的那笔操作？", choices
+
+
+def resolve_catalog_reference(text, room, completed, latest, choose):
+    """Ask which history to use when a proposed undo conflicts with a named lamp."""
+    plan = resolve_requested_response(text, room, completed, latest, choose, check_power_writes=True)
+    if plan["action"] != "review_restore":
+        return plan
+
+    lamps = [row for row in room["devices"] if row["product_type"] == 3]
+    mentions = {}
+    for index, lamp in enumerate(lamps):
+        names = [lamp.get("display_name") or lamp["label"]]
+        if lamp.get("demo_lamp"):
+            names.extend(["办公室演示灯", "演示灯"])
+        matches = [name for name in names if name in text]
+        if matches:
+            mentions[index] = max(matches, key=len)
+    if not mentions or (len(mentions) == 1 and lamps[next(iter(mentions))]["label"] == plan["target"]):
+        return plan
+
+    state, question, choices = catalog_scope_question(text, mentions)
+    reference, elapsed = choose(state, question, choices)
+    devices, receipts = indexed_power_changes(room["devices"], completed, latest)
+    return _resolve(devices, receipts, latest, choices, reference, plan["inference_ms"] + elapsed)
+
+
 def _resolve(devices, receipts, latest, choices, reference, elapsed):
     lamps = [row for row in devices.values() if row["product_type"] == 3]
     if reference == "previous":

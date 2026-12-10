@@ -194,3 +194,56 @@ def test_only_a_valid_undo_proposal_needs_a_response_decision():
     missing = Mock(return_value=("previous", 5))
     assert resolve_requested_response(raw, room(), [], None, missing)["action"] == "clarify"
     missing.assert_called_once()
+
+
+def test_catalog_reference_rechecks_a_conflict_with_the_raw_request_and_real_receipts():
+    from home_power_reference import resolve_catalog_reference
+
+    data = room()
+    data["devices"][0]["display_name"] = "苔灯"
+    data["devices"][1]["display_name"] = "麦灯"
+    data["devices"][0]["demo_lamp"] = True
+    receipts = [dict(label="A", before=False, after=True), dict(label="B", before=True, after=False)]
+    plan = dict(action="review_restore", target="B", target_power=True, inference_ms=5)
+    with patch("home_power_reference.resolve_requested_response", return_value=plan):
+        for raw, vote, expected in [
+            (" 麦灯照旧，把苔灯的开关退回去。 ", 0, "A"),
+            ("我只是以苔灯为例，请撤掉全房的最后一次。", "previous", "B"),
+            ("恢复演示灯最近那次开关", 0, "A"),
+            ("苔灯和麦灯还没选定", "unresolved", None),
+            ("苔灯和麦灯还没选定", True, None),
+        ]:
+            scorer = Mock(return_value=(vote, 8))
+            result = resolve_catalog_reference(raw, data, receipts, "B", scorer)
+            assert (result["target"], result["inference_ms"]) == (expected, 13)
+            if expected:
+                assert result["target_power"] is (expected == "B")
+            assert scorer.call_args.args[0]["员工原话"] == raw
+        for raw in ("撤掉全房最后那次", "还原麦灯的开关"):
+            scorer = Mock()
+            assert resolve_catalog_reference(raw, data, receipts, "B", scorer) == plan
+            scorer.assert_not_called()
+        data["devices"][0]["online"] = False
+        assert resolve_catalog_reference("还原苔灯", data, receipts, "B", Mock(return_value=(0, 8)))["action"] == "unavailable"
+        data["devices"][0]["display_name"] = "麦灯"
+        assert resolve_catalog_reference("还原麦灯", data, receipts, "B", Mock(return_value=(0, 8)))["action"] == "clarify"
+
+
+def test_scope_training_keeps_names_in_the_prompt_and_rejects_overlap():
+    import json
+    import pytest
+    from home_undo_catalog_training import build
+
+    previous = [{"state": json.dumps({"员工原话": f"旧请求{i}"})} for i in range(128)]
+    rows, unique = build(previous, set())
+    assert unique > 128
+    assert (rows, unique) == build(previous, set())
+    grounded = [r for r in rows if "原话中出现的灯名" in json.loads(r["state"])]
+    assert len(grounded) == 192
+    for row in grounded:
+        state = json.loads(row["state"])
+        assert all(name in state["员工原话"] for name in state["原话中出现的灯名"])
+        prompt, = row["questions"]
+        assert 0 <= prompt["gold"] < len(prompt["options"])
+    with pytest.raises(ValueError, match="overlap"):
+        build(previous, {json.loads(grounded[0]["state"])["员工原话"]})
