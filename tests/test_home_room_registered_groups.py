@@ -71,6 +71,30 @@ def test_unavailable_device_class_cannot_fall_through_to_the_only_room_group(abs
     assert select_power_group(raw, room, choose) == {"action": "clarify", "target": "clarify", "inference_ms": 2}
 
 
+@pytest.mark.parametrize(("votes", "expected"), [
+    (["lamp", "whole", "exact", "turn_off"], ["灯甲", "灯乙", "灯丙"]),
+    (["lamp", "other", "全部灯带", "exact", "turn_off"], ["灯甲", "灯乙"]),
+    (["lamp", "whole", "except"], []),
+])
+def test_whole_room_proposal_requires_exact_members(votes, expected):
+    raw = "  请按我说的范围操作。  "
+    room = {"devices": [device("灯甲", 3, "灯带1"), device("灯乙", 3, "灯带2"), device("灯丙", 3, "壁灯")]}
+    stages = iter(votes)
+
+    def choose(state, question, options):
+        assert state["员工原话"] == raw
+        if "whole" in options:
+            assert state["房间内的灯"] == ["灯带1", "灯带2", "壁灯"]
+        answer = next(stages)
+        assert answer in options
+        return answer, 1
+
+    result = select_power_group(raw, room, choose, review_all_lamps=True)
+    assert result.get("members", []) == expected
+    assert result["action"] == ("turn_off" if expected else "clarify")
+    assert result["inference_ms"] == len(votes)
+
+
 def test_model_can_select_registered_lamps_outside_a_preserved_family():
     raw = "让画灯照旧，别的灯都关了"
     room = {"devices": [device("灯甲", 3, "画灯1"), device("灯乙", 3, "画灯2"),

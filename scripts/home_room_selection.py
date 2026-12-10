@@ -102,7 +102,7 @@ def lamp_group_by_member(text, snapshot, groups, choose):
     return "clarify", None, elapsed
 
 
-def select_power_group(text, snapshot, choose, *, lamp_members=False):
+def select_power_group(text, snapshot, choose, *, lamp_members=False, review_all_lamps=False):
     """Score all registered scopes, then score the requested action on that scope."""
     groups = room_power_groups(snapshot)
     if not groups:
@@ -143,8 +143,19 @@ def select_power_group(text, snapshot, choose, *, lamp_members=False):
         options = {group: ("只改变其余灯具，保持" + group.removeprefix("灯具保留：") + "原状"
                            if group.startswith("灯具保留：") else descriptions.get(group, group)) for group in groups}
         options["clarify"] = "没有哪一组的成员恰好符合原话，包括只点一台、排除部分成员或未登记的类型"
-        selected, elapsed = choose({"员工原话": text, "登记分组及每组完整成员": names},
-                                   "原话要操作的完整设备集合对应哪个分组？", options)
+        extent, elapsed = None, 0
+        if review_all_lamps and "全部灯具" in names and len(names) > 1:
+            extent, elapsed = choose(
+                {"员工原话": text, "房间内的灯": names["全部灯具"]},
+                "把房间里的每一盏灯都设成同一个开关状态，是否恰好符合原话的完整范围？",
+                {"whole": "是，所有种类的每一盏都包括在内", "other": "否，有指定灯、有排除、范围不清或没有整房操作"},
+            )
+        if extent == "whole":
+            selected = "全部灯具"
+        else:
+            selected, cost = choose({"员工原话": text, "登记分组及每组完整成员": names},
+                                    "原话要操作的完整设备集合对应哪个分组？", options)
+            elapsed += cost
     elapsed += class_ms
     if selected == "clarify":
         return {"target": "clarify", "action": "clarify", "inference_ms": elapsed}
@@ -387,7 +398,8 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
             answer["inference_ms"] += scope_ms
             return answer
         if scope == "group" and groups_available:
-            answer = select_power_group(text, snapshot, choose, lamp_members=lamp_members)
+            answer = select_power_group(text, snapshot, choose, lamp_members=lamp_members,
+                                        review_all_lamps=panel_purpose == "operate")
             answer["inference_ms"] += scope_ms
             return answer
         if scope != "ordinary":
@@ -399,7 +411,8 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
         # Keep target and action scoring on the original utterance for that address.
         exact_contact = panel_purpose is None and CONTACT_REQUEST.fullmatch(text.strip())
         if batch_scope is True and not exact_contact:
-            batch = select_power_group(text, snapshot, choose, lamp_members=lamp_members)
+            batch = select_power_group(text, snapshot, choose, lamp_members=lamp_members,
+                                       review_all_lamps=panel_purpose == "operate")
             batch["inference_ms"] += scope_ms
             return batch
     if include_inventory:
