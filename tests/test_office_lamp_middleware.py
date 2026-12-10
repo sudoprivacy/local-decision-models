@@ -54,6 +54,36 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
         curtain = dict(product_type=6, label="窗帘1", online=True, state={"position_percent": 0})
         self.assertIn("窗帘1当前停在 0%", help_text(curtain, "position"))
 
+    def test_room_motor_uses_a_single_scored_target_and_does_not_fall_back_to_text(self):
+        from datetime import UTC, datetime
+        from unittest.mock import Mock
+
+        g = self.route.__globals__
+        run = g["execute_room_curtain"]
+        row = dict(product_type=6, label="motor", online=True,
+                   state=dict(position_percent=10, target_position_percent=10, travel_calibrated=True))
+        snapshot = dict(devices=[row], observed_at=datetime.now(UTC).isoformat())
+        signing_key = self.binding.parent / "curtain.key"
+        signing_key.write_bytes(b"x" * 40)
+        policy = dict(curtain_control=True, actor="u", thread="t", curtain_positions=[0, 5, 10],
+                      curtain_web_score_key_file=str(signing_key), curtain_policy_sha256="d" * 64)
+        decision = dict(mode="advice", executed=False, inference_ms=42, model="home-decision-9b",
+                        target="motor", action="position", curtain_position=dict(before=10, goal=5))
+        raw = "将帘子停在二十分之一处。"
+        call = Mock()
+        with patch.dict(g, request_curtain_position=call):
+            run(policy, "msg", raw, snapshot, row, decision)
+            args, kwargs = call.call_args
+            self.assertEqual(args[:4], (policy, "msg", raw, 5))
+            self.assertEqual(args[4]["target_label"], "motor")
+            self.assertEqual(kwargs, {"room_score": True})
+            call.reset_mock()
+            for pair in ({"before": 12, "goal": 5}, {"before": 10, "goal": 105}, {"before": 10, "goal": False},
+                         {"before": 10, "goal": 25}, {"before": 10, "goal": 10}, {}):
+                run(policy, "msg", raw, snapshot, row, {**decision, "curtain_position": pair})
+            run(policy, "msg", raw, {**snapshot, "devices": [row, row]}, row, decision)
+            call.assert_not_called()
+
     def turn(self, port):
         from langchain_core.messages import HumanMessage
 

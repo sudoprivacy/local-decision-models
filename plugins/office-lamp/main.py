@@ -650,6 +650,38 @@ def chat_reply(content, *, history_read=False):
     return ModelResponse(result=[AIMessage(content=content, additional_kwargs={"room_power_event": "read"} if history_read else {})])
 
 
+def execute_room_curtain(policy, message, text, snapshot, row, result):
+    from .lamp_score_receipt import ROOM_CURTAIN, curtain_context, sign, verify_room_curtain
+
+    if policy.get("curtain_control") is not True:
+        return chat_reply("当前员工会话尚未登记窗帘控制。")
+    curtains = [r for r in snapshot["devices"] if r["product_type"] == 6]
+    pair = result["curtain_position"]
+    if (len(curtains) != 1 or curtains[0] is not row or row.get("online") is not True
+            or row["state"].get("travel_calibrated") is not True or not room_sample_current(snapshot)
+            or not isinstance(pair, dict) or set(pair) != {"before", "goal"}):
+        return chat_reply("未能核实目标窗帘及当前行程。")
+    before, goal = pair["before"], pair["goal"]
+    observed = row["state"].get("position_percent"), row["state"].get("target_position_percent")
+    if (type(before) is not int or type(goal) is not int or not 0 <= before <= 100
+            or not 0 <= goal <= 100 or before == goal
+            or any(type(v) is not int or v != before for v in observed)):
+        return chat_reply("模型提议与窗帘当前读数不符。")
+    positions = policy.get("curtain_positions")
+    if not isinstance(positions, list) or not any(type(v) is int and v == goal for v in positions):
+        return chat_reply(f"目标位置 {goal}% 不在这幅窗帘的登记范围内。")
+    try:
+        context = curtain_context(policy["actor"], policy["thread"], message, text, policy["curtain_policy_sha256"])
+        key = policy["curtain_web_score_key_file"]
+        advice = {k: result[k] for k in ("mode", "model", "inference_ms", "executed")}
+        advice.update(model_action="set_position", target_label=result["target"],
+                      position_before=before, proposed_position=goal)
+        signed = verify_room_curtain(key, sign(key, advice, context, ROOM_CURTAIN), context, row["label"])
+    except (KeyError, OSError, ValueError, TypeError):
+        return chat_reply("未能验证本次窗帘位置回执。")
+    return request_curtain_position(policy, message, text, goal, signed, room_score=True)
+
+
 def move_curtain(request, policy, message, text, position):
     if position > 100:
         return chat_reply("窗帘位置应在 0% 到 100% 之间。")
@@ -1247,6 +1279,10 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
         if target in special and action == target:
             return chat_reply(special[target], history_read=True)
         row, = (r for r in snapshot["devices"] if r["label"] == target)
+        if action == "position" and "curtain_position" in result:
+            return execute_room_curtain(policy, message, text, snapshot, row, result)
+        if row["product_type"] == 6 and action == "unavailable":
+            return chat_reply("请先核对窗帘是否在线、已校准并停止移动。", history_read=True)
         if action == "hold":
             return chat_reply(f"已暂缓本次对{row.get('display_name') or target}的调整。", history_read=True)
         if action == "explain":
@@ -1671,7 +1707,7 @@ def request_lamp(request, policy, message, history, text, *, recheck_open=False,
     return ModelResponse(result=[AIMessage(content=model_summary + reply, additional_kwargs=metadata)])
 
 
-def request_curtain_position(policy, message, text, goal, advice=None):
+def request_curtain_position(policy, message, text, goal, advice=None, *, room_score=False):
     if policy["host"] not in LOCAL_HOSTS:
         raise ValueError("Curtain service must use the registered local control bridge")
     body = {"actor": policy["actor"], "thread": policy["thread"], "message": message, "text": text}
@@ -1687,7 +1723,7 @@ def request_curtain_position(policy, message, text, goal, advice=None):
         conn.sock.settimeout(200)
         conn.request(
             "POST",
-            "/curtain-turn",
+            "/room-curtain-turn" if room_score else "/curtain-turn",
             json.dumps(body).encode(),
             {
                 "Authorization": "Bearer " + policy["service_key"],

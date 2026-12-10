@@ -15,6 +15,7 @@ def request_digest(actor, thread, message, text):
 LAMP = b"residential.lamp.score.v1\0"
 NAMED_LAMP = b"residential.named-lamp.score.v1\0"
 CURTAIN = b"residential.curtain.score.v1\0"
+ROOM_CURTAIN = b"residential.room-curtain.score.v1\0"
 CHANNEL = b"residential.channel.score.v1\0"
 PROPERTY = b"residential.property.score.v1\0"
 
@@ -154,6 +155,17 @@ def verify_curtain(key_file, advice, context):
         raise ValueError("Invalid observed curtain position")
     if proposed is not None and (type(proposed) is not int or not 0 <= proposed <= 100):
         raise ValueError("Invalid proposed curtain position")
+    return advice
+
+
+def verify_room_curtain(key_file, advice, context, label):
+    _verify(key_file, advice, context, {"target_label", "position_before", "proposed_position"}, ROOM_CURTAIN)
+    before, goal = advice["position_before"], advice["proposed_position"]
+    if (not isinstance(label, str) or not label or advice["target_label"] != label
+            or advice["model_action"] != "set_position"
+            or type(before) is not int or type(goal) is not int
+            or not 0 <= before <= 100 or not 0 <= goal <= 100 or before == goal):
+        raise ValueError("Room curtain decision differs from the registered motor or position")
     return advice
 
 
