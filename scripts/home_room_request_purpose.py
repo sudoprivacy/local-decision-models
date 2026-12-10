@@ -22,6 +22,13 @@ def purpose_question(text):
     return {"员工原话": text}, "这一轮交付什么才算完成员工的原话？", PURPOSES
 
 
+def inventory_question(text):
+    return {"员工原话": text}, "员工希望现在收到这里实际登记的设备清单吗？", {
+        True: "需要查看本房间实际有哪些设备、可用设备或设备种类",
+        False: "这次要的是说明、文字处理、延后、其他操作或其他读数",
+    }
+
+
 # This contract is used before there is a device observation. It can select
 # an observation/operation, but cannot attest a device, state or permission.
 SCOPED_ACTIONS = {
@@ -74,7 +81,7 @@ def help_question(text):
 
 
 def select_purpose_action(text, room, completed, latest, choose, *, choose_purpose=None, ground_kelvin=False, choose_pair=None,
-                          ground_panel=False, lamp_members=False):
+                          ground_panel=False, lamp_members=False, review_inventory=False):
     room_state(room)
     devices, receipts = indexed_power_changes(room["devices"], completed, latest)
     intent = choose_purpose or choose
@@ -85,6 +92,14 @@ def select_purpose_action(text, room, completed, latest, choose, *, choose_purpo
         return _resolve(devices, receipts, latest, options, index, elapsed + cost)
     if purpose == "undo_latest":
         return _resolve(devices, receipts, latest, {}, "previous", elapsed)
+    if review_inventory and purpose in ("help", "hold"):
+        wants_inventory, cost = intent(*inventory_question(text))
+        elapsed += cost
+        if wants_inventory is True:
+            plan = select_room_action(text, room, choose, include_inventory=True, include_groups=True)
+            elapsed += plan["inference_ms"]
+            if (plan.get("target"), plan["action"]) == ("room", "list_devices"):
+                return {**plan, "inference_ms": elapsed}
     if purpose == "help":
         topic, cost = intent(*help_question(text))
         return {"target": None, "action": "help_request", "topic": topic, "inference_ms": elapsed + cost}
