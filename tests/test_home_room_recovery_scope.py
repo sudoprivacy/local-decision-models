@@ -138,3 +138,22 @@ def test_two_orders_must_agree_on_which_receipt_to_use():
                                   "B", choose, check_order=True)
     assert result == dict(target=None, action="clarify", inference_ms=14)
     assert list(choose.call_args_list[0].args[2]) == list(reversed(choose.call_args_list[1].args[2]))
+
+
+def test_only_a_valid_undo_proposal_needs_a_response_decision():
+    from home_power_reference import resolve_requested_response
+
+    raw = " 如果用回上次的开关状态，具体怎么办？ "
+    events = [dict(label="B", before=True, after=False)]
+    for response, expected in (("explain", "question"), ("hold", "clarify"), (None, "clarify"), ("act", "review_restore")):
+        choose = Mock(side_effect=[("previous", 5), (response, 7)])
+        plan = resolve_requested_response(raw, room(), events, "B", choose)
+        assert plan["action"] == expected and plan["inference_ms"] == 12
+        assert all(call.args[0] == {"员工原话": raw} for call in choose.call_args_list)
+        if response == "act":
+            assert plan["target"] == "B" and plan["target_power"] is True
+        else:
+            assert plan["target"] is None and "target_power" not in plan
+    missing = Mock(return_value=("previous", 5))
+    assert resolve_requested_response(raw, room(), [], None, missing)["action"] == "clarify"
+    missing.assert_called_once()
