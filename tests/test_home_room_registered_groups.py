@@ -137,3 +137,33 @@ def test_lamp_members_conserve_the_original_request_and_direction(votes, group_a
                        "members": ["灯0", "灯1", "灯3"], "inference_ms": 7}
     else:
         assert out["action"] == "clarify" and "members" not in out
+
+
+@pytest.mark.parametrize(("verdict", "expected"), [("single", "turn_on"), ("unclear", "clarify"), ("group", "turn_on")])
+def test_power_scope_checked_against_current_lamp_members(verdict, expected):
+    from home_room_selection import select_room_action
+
+    raw = "  该亮的都亮起来。 "
+    lamps = [dict(device("甲灯", 3, "壁灯"), online=True, state={"power": False}),
+             dict(device("乙灯", 3, "射灯"), online=True, state={"power": False})]
+    snapshot = {"devices": lamps, "observed_at": "2026-12-10T00:00:00+00:00"}
+    def choose(state, question, options):
+        if True in options:
+            return False, 1
+        if "甲灯" in options:
+            return "甲灯", 1
+        if "single" in options:
+            assert state == {"员工原话":raw, "只准备操作这一盏":"壁灯", "房间里的灯":["壁灯","射灯"]}
+            return verdict, 1
+        if "lamp" in options:
+            return "lamp", 1
+        if "exact" in options:
+            return "exact", 1
+        assert "turn_on" in options
+        return "turn_on", 1
+    r = select_room_action(raw, snapshot, choose, include_inventory=False, include_groups=True, lamp_members=True)
+    assert r["action"] == expected
+    if verdict == "group":
+        assert r["target"] == "group" and r["members"] == ["甲灯", "乙灯"]
+    if verdict == "single":
+        assert r["target"] == "甲灯"

@@ -486,4 +486,24 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
         if declined_kelvin and action in ("warmer", "cooler"):
             action = "clarify"
         elapsed += t
+        if (lamp_members and groups_available and kinds[target] == 3 and action in ("turn_on", "turn_off")
+                and sum(kind == 3 for kind in kinds.values()) > 1):
+            name = state["设备"][target].get("网关名称", target)
+            lamps = [device.get("display_name", device["label"]) for device in snapshot["devices"]
+                     if device["product_type"] == 3]
+            verdict, cost = choose({"员工原话": text, "只准备操作这一盏": name, "房间里的灯": lamps},
+                                   "如果只改变这盏灯的电源，其余每一盏灯都不动，能完整满足本次要求吗？", {
+                                       "single": "可以，员工只要操作点名的这一盏，其余都应保持",
+                                       "group": "不可以，原话要求多盏灯一起变化",
+                                       "unclear": "这盏灯不是正确目标，或没有明确的即时开关要求",
+                                   })
+            elapsed += cost
+            if verdict == "group":
+                group = select_power_group(text, snapshot, choose, lamp_members=True)
+                elapsed += group["inference_ms"]
+                if (group["target"] == "group" and group["action"] == action and len(group["members"]) > 1
+                        and all(kinds.get(label) == 3 for label in group["members"])):
+                    return {**group, "inference_ms": scope_ms + elapsed}
+            if verdict != "single":
+                return {"target": "clarify", "action": "clarify", "inference_ms": scope_ms + elapsed}
     return {"target": target, "action": action, "inference_ms": scope_ms + elapsed}
