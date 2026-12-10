@@ -102,6 +102,7 @@ def employee_room(tmp_path, monkeypatch):
         config[prefix + "_file"] = str(path)
         policy[field + "_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
     monkeypatch.setenv("PROGRAMDATA", str(tmp_path))
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
     approved = tmp_path / "LocalDecisionModels/properties/policy.private.json"
     approved.parent.mkdir(parents=True)
     approved.write_text(json.dumps(policy))
@@ -231,7 +232,8 @@ def test_combined_kelvin_uses_enrolled_legs_and_restores(employee_room, initial_
     assert transitions == ([{"ct": 2700}] if initial_power else [{"p": True}, {"ct": 2700}])
     assert room.mock.nodes[0]["params"] == {"p": True, "ct": 2700, "l": 40}
     assert room.mock.nodes[1:] == original[1:]
-    assert "登记过" in room.post(text, "灯1", "keep", "compound")
+    replay_notice = "登记过" if initial_power else "已受理，请核对原回执"
+    assert replay_notice in room.post(text, "灯1", "keep", "compound")
     assert len(room.dispatches) == len(transitions)
     room.post("把阅读灯色温调到4000K", "灯1", "cooler", "restore-ct")
     if not initial_power:
@@ -240,7 +242,7 @@ def test_combined_kelvin_uses_enrolled_legs_and_restores(employee_room, initial_
         closed = room.post("关闭办公室阅读灯", "灯1", "turn_off", "restore-power", history)
         assert '"status": "restored"' in closed, closed
     assert room.mock.nodes == original
-    assert "登记过" in room.post(text, "灯1", "warmer", "compound")
+    assert replay_notice in room.post(text, "灯1", "warmer", "compound")
     assert len(room.dispatches) == 2 * len(transitions)
 
 
@@ -278,7 +280,7 @@ def test_power_succeeded_but_kelvin_unconfirmed_keeps_recovery_receipt(employee_
     assert "网关已读回开启" in answer and "尚无可核对的属性回执" in answer
     observed_ct = 2700 if setting_delivered else 4000
     assert room.mock.nodes[0]["params"] == {"p": True, "l": 40, "ct": observed_ct}
-    assert "登记过" in room.post(text, "灯1", "keep" if setting_delivered else "warmer", "partial")
+    assert "已受理，请核对原回执" in room.post(text, "灯1", "keep" if setting_delivered else "warmer", "partial")
     monkeypatch.setattr(room.web.http.client.HTTPConnection, "request", actual)
     if setting_delivered:
         restored_ct = room.post("把阅读灯色温调到4000K", "灯1", "cooler", "recover-temperature")
