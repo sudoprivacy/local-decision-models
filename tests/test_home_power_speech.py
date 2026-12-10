@@ -25,3 +25,18 @@ def test_pairs_hold_out_whole_new_utterances():
     new = cases()
     assert len(new) == len({text for text, _ in new}) == 32
     assert all(new[index][1] != new[index + 1][1] for index in range(0, len(new), 2))
+
+
+def test_direct_training_is_reproducible_and_disjoint_from_frozen_requests():
+    import json
+    from home_undo_direct_intent_training import build
+    from home_undo_proposal_training import frozen_examples
+
+    prior = [{"state": json.dumps({"员工原话": f"rehearsal {i}"})} for i in range(128)]
+    held = {text for text, _ in cases() + frozen_examples()}
+    rows, unique = build(prior, held)
+    assert build(prior, held) == (rows, unique)
+    assert len(rows) == 704
+    assert all(json.loads(r["state"])["员工原话"] not in held for r in rows)
+    assert all(len(q["options"]) == 5 and 0 <= q["gold"] < 5
+               for r in rows for q in r.get("questions", []))
