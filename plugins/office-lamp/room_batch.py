@@ -64,6 +64,13 @@ def members(decision, snapshot, policy):
         family = group[2:]
         expected = {r["label"] for r in rows.values() if r["product_type"] == 3 and family and
                     re.sub(r"[\s_-]*[0-9]+$", "", r.get("display_name", "")).strip() == family}
+    elif group.startswith("灯具保留：") and lights:
+        family = group.removeprefix("灯具保留：")
+        lamps = {r["label"]: re.sub(r"[\s_-]*[0-9]+$", "", r.get("display_name", "")).strip()
+                 for r in rows.values() if r["product_type"] == 3}
+        if not family or family not in lamps.values():
+            raise ValueError("Preserved lamp family is no longer registered")
+        expected = {label for label, name in lamps.items() if name != family}
     else:
         raise ValueError("Unknown device group")
     if set(labels) != expected:
