@@ -1613,6 +1613,14 @@ def route(request):
     if policy.get("room_advice") is True:
         return route_room(request, policy, text, last.id, messages[:-1])
 
+    legacy_read = None
+    if "room_advice" not in policy and policy.get("status"):
+        legacy_read = {key: policy[key] for key in ("actor", "thread", "status", "model_endpoint_sha256")
+                       if key in policy}
+        # A legacy reader without a control endpoint cannot dispatch a device action.
+        if not (policy.get("host") and policy.get("port") and policy.get("service_key")):
+            return route_room(request, legacy_read, text, last.id, messages[:-1])
+
     # Existing single-device bindings can still submit their original, scoped operations.
     if text.strip() in DEMO_OPEN_REQUESTS or text.strip() == DEMO_RESTORE:
         return request_lamp(request, policy, last.id, messages[:-1], text)
@@ -1627,12 +1635,8 @@ def route(request):
         if named_command(text):
             return request_lamp(request, policy, last.id, messages[:-1], text)
 
-    # Older bindings lack room_advice. The field service enforces actor/thread,
-    # read_nodes and expiry before returning any room data. Pass only read grants.
-    if "room_advice" not in policy and policy.get("status") and text.strip() not in STATUS_REQUESTS:
-        read_policy = {key: policy[key] for key in ("actor", "thread", "status", "model_endpoint_sha256")
-                       if key in policy}
-        return route_room(request, read_policy, text, last.id, messages[:-1])
+    if legacy_read is not None:
+        return route_room(request, legacy_read, text, last.id, messages[:-1])
     if text.strip() in STATUS_REQUESTS:
         return chat_reply(read_status(policy))
     if text.strip() == "查看办公室设备状态":

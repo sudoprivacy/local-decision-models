@@ -515,6 +515,14 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
                 system, user = model.invoke.call_args.args[0]
                 self.assertEqual(user.content, question)
                 self.assertEqual(json.loads(system.content.split("\n",1)[1]), snapshot)
+            # Both previous status shortcuts and a control-shaped utterance use the same model path.
+            model.invoke.return_value = AIMessage(content=json.dumps({**answer, "target": "测试灯", "action": "read"}))
+            for raw in (" 查看办公室演示灯状态 ", "查看办公室设备状态", "打开办公室演示灯"):
+                with self.subTest(raw=raw):
+                    self.assertIn("网关读取时间", ask(raw))
+                    self.assertEqual(model.invoke.call_args.args[0][-1].content, raw)
+                    scoped = read.call_args.args[0]
+                    self.assertEqual(set(scoped), {"actor", "thread", "status"})
             model.invoke.return_value = AIMessage(content=json.dumps({**answer, "target": "group", "action": "turn_on"}))
             self.assertIn("未启用批量控制", ask("把所有的灯都点亮"))
             read.return_value = "现场拒绝整房读取"
