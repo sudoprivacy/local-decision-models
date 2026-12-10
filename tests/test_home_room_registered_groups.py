@@ -100,3 +100,40 @@ def test_maximum_inventory_stays_within_model_candidate_limit():
         return answer, 1
     result = select_power_group("灯辛不动，其他灯都亮着", room, choose)
     assert result["members"] == [f"灯-{c}" for c in suffixes if c != "辛"]
+
+
+@pytest.mark.parametrize(("votes", "group_action", "expected"), [
+    (["turn_off", "turn_off", "preserve", "turn_off"], "turn_off", "灯具保留：壁灯"),
+    (["turn_off", "turn_on", "preserve", "turn_off"], None, None),
+    (["unclear"], None, None),
+    (["preserve"] * 4, None, None),
+    (["turn_off", "turn_off", "preserve", "turn_off"], "turn_on", None),
+])
+def test_lamp_members_conserve_the_original_request_and_direction(votes, group_action, expected):
+    from collections import deque
+
+    raw = "  留下壁灯，其他照明都关了。 "
+    aliases = ["灯带1", "灯带2", "壁灯", "射灯"]
+    room = {"devices": [device("灯" + str(i), 3, name) for i, name in enumerate(aliases)]}
+    todo = deque(votes)
+    seen = []
+    def choose(state, question, options):
+        assert state["员工原话"] == raw
+        if "lamp" in options:
+            return "lamp", 1
+        if "preserve" in options:
+            seen.append(state["正在核对的这一盏灯"])
+            assert state["房间灯具名称"] == aliases
+            return todo.popleft(), 1
+        assert group_action is not None
+        if "exact" in options:
+            return "exact", 1
+        return group_action, 1
+
+    out = select_power_group(raw, room, choose, lamp_members=True)
+    assert not todo and seen == aliases[:len(votes)]
+    if expected:
+        assert out == {"target": "group", "action": group_action, "group": expected,
+                       "members": ["灯0", "灯1", "灯3"], "inference_ms": 7}
+    else:
+        assert out["action"] == "clarify" and "members" not in out

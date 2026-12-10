@@ -343,6 +343,7 @@ class Scorer:
                         *history, ground_kelvin=getattr(args, "ground_room_kelvin", False),
                         choose_pair=paired if getattr(args, "batch_kelvin_roles", False) else None,
                         ground_panel=getattr(args, "ground_room_panel", False),
+                        lamp_members=getattr(args, "score_lamp_members", False),
                     )
                 elif review_adjustments:
                     from home_room_write_intent import select_adjustment_aware_action
@@ -351,7 +352,8 @@ class Scorer:
                     selected = state_source_proposal(*history)
             else:
                 selected = select_room_action(text, room, choose, include_inventory=snapshot.get("include_inventory", False),
-                                              include_groups=snapshot.get("include_groups", False))
+                                              include_groups=snapshot.get("include_groups", False),
+                                              lamp_members=getattr(getattr(self, "args", None), "score_lamp_members", False))
                 if review_adjustments and snapshot.get("include_groups") and selected["action"] == "position":
                     from home_room_write_intent import check_adjustment_request, ground_curtain_position
                     selected = ground_curtain_position(check_adjustment_request(selected, text, choose), text, room, choose)
@@ -661,6 +663,8 @@ def main():
                         help="Use experimental adjustment review for v4 employee turns and grounded curtain positions for v3/v4.")
     parser.add_argument("--score-request-purpose", action="store_true",
                         help="Score the employee's requested deliverable before selecting V4 room actions.")
+    parser.add_argument("--score-lamp-members", action="store_true",
+                        help="Score each registered lamp before accepting an exact power group.")
     parser.add_argument("--ground-room-panel", action="store_true",
                         help="score the addressed panel part and desired state from the employee utterance")
     parser.add_argument("--ground-room-kelvin", action="store_true",

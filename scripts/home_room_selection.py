@@ -73,7 +73,36 @@ def room_power_groups(snapshot):
     return groups
 
 
-def select_power_group(text, snapshot, choose):
+def lamp_group_by_member(text, snapshot, groups, choose):
+    lamps = {row["label"]: row.get("display_name", row["label"])
+             for row in snapshot["devices"] if row["product_type"] == 3}
+    choices = {
+        "turn_on": "原话要求本次打开正在核对的这盏灯",
+        "turn_off": "原话要求本次关闭正在核对的这盏灯",
+        "preserve": "这盏灯不在本次要改变的范围，应保留现状",
+        "unclear": "无法确定，或原话没有要求现在实施开关操作",
+    }
+    selected = {}
+    elapsed = 0
+    for label, name in lamps.items():
+        inputs = {"员工原话": text, "房间灯具名称": list(lamps.values()), "正在核对的这一盏灯": name}
+        response, cost = choose(inputs, "逐灯核对：员工这一次对这一盏灯要求什么？", choices)
+        elapsed += cost
+        if response not in choices:
+            raise ValueError("unknown model-selected lamp membership")
+        if response == "unclear":
+            return "clarify", None, elapsed
+        if response != "preserve":
+            selected[label] = response
+    actions = set(selected.values())
+    if len(actions) == 1:
+        for group, rows in groups.items():
+            if selected.keys() == {row["label"] for row in rows}:
+                return group, next(iter(actions)), elapsed
+    return "clarify", None, elapsed
+
+
+def select_power_group(text, snapshot, choose, *, lamp_members=False):
     """Score all registered scopes, then score the requested action on that scope."""
     groups = room_power_groups(snapshot)
     if not groups:
@@ -90,28 +119,32 @@ def select_power_group(text, snapshot, choose):
     groups = {name: rows for name, rows in groups.items() if rows[0]["product_type"] == types.get(requested)}
     if not groups:
         return {"target": "clarify", "action": "clarify", "inference_ms": class_ms}
-    # The scoring head accepts 16 alternatives including clarification.
-    # Larger inventories are split by model-selected scope, never by matching the user's words.
-    if len(groups) > 15:
-        pools = {"direct": "一类指定灯具或全体灯具一起操作", "exclude": "保留一类灯具，只操作其余灯具",
-                 "unknown": "不能确定完整操作范围"}
-        pool, cost = choose({"员工原话": text}, "这次要操作的灯具怎样构成一个集合？", pools)
-        class_ms += cost
-        if pool not in ("direct", "exclude"):
-            return {"target": "clarify", "action": "clarify", "inference_ms": class_ms}
-        groups = {name: rows for name, rows in groups.items() if name.startswith("灯具保留：") == (pool == "exclude")}
-    names = {group: [row.get("display_name", row["label"]) for row in members]
-             for group, members in groups.items()}
-    descriptions = {
-        "全部灯具": "全屋所有灯具，含各款灯和灯带",
-        "全部开关面板": "所有墙面开关面板的输出触点",
-        "全部双路继电器": "所有双路继电器的输出触点",
-    }
-    options = {group: ("只改变其余灯具，保持" + group.removeprefix("灯具保留：") + "原状"
-                       if group.startswith("灯具保留：") else descriptions.get(group, group)) for group in groups}
-    options["clarify"] = "没有哪一组的成员恰好符合原话，包括只点一台、排除部分成员或未登记的类型"
-    selected, elapsed = choose({"员工原话": text, "登记分组及每组完整成员": names},
-                               "原话要操作的完整设备集合对应哪个分组？", options)
+    member_action = None
+    if lamp_members and requested == "lamp":
+        selected, member_action, elapsed = lamp_group_by_member(text, snapshot, groups, choose)
+    else:
+        # The scoring head accepts 16 alternatives including clarification.
+        # Larger inventories are split by model-selected scope, never by matching the user's words.
+        if len(groups) > 15:
+            pools = {"direct": "一类指定灯具或全体灯具一起操作", "exclude": "保留一类灯具，只操作其余灯具",
+                     "unknown": "不能确定完整操作范围"}
+            pool, cost = choose({"员工原话": text}, "这次要操作的灯具怎样构成一个集合？", pools)
+            class_ms += cost
+            if pool not in ("direct", "exclude"):
+                return {"target": "clarify", "action": "clarify", "inference_ms": class_ms}
+            groups = {name: rows for name, rows in groups.items() if name.startswith("灯具保留：") == (pool == "exclude")}
+        names = {group: [row.get("display_name", row["label"]) for row in members]
+                 for group, members in groups.items()}
+        descriptions = {
+            "全部灯具": "全屋所有灯具，含各款灯和灯带",
+            "全部开关面板": "所有墙面开关面板的输出触点",
+            "全部双路继电器": "所有双路继电器的输出触点",
+        }
+        options = {group: ("只改变其余灯具，保持" + group.removeprefix("灯具保留：") + "原状"
+                           if group.startswith("灯具保留：") else descriptions.get(group, group)) for group in groups}
+        options["clarify"] = "没有哪一组的成员恰好符合原话，包括只点一台、排除部分成员或未登记的类型"
+        selected, elapsed = choose({"员工原话": text, "登记分组及每组完整成员": names},
+                                   "原话要操作的完整设备集合对应哪个分组？", options)
     elapsed += class_ms
     if selected == "clarify":
         return {"target": "clarify", "action": "clarify", "inference_ms": elapsed}
@@ -136,11 +169,11 @@ def select_power_group(text, snapshot, choose):
     operations = ({"turn_on": "现在打开这一组灯具", "turn_off": "现在关闭这一组灯具"} if lamp else
                   {"close_contact": "现在把这组设备的触点都闭合接通", "open_contact": "现在把这组设备的触点都断开"})
     operations["clarify"] = "只查询、讨论、将来执行或要求保持；或没有要求对这整组执行同一个动作"
-    action, cost = choose({"员工原话": text, "选中的分组": selected, "组内全部成员": names[selected]},
+    action, cost = choose({"员工原话": text, "选中的分组": selected, "组内全部成员": inventory},
                           "现在需要对这个集合的每个成员都做什么？", operations)
     if action not in operations:
         raise ValueError("unknown model-selected group action")
-    if action == "clarify":
+    if action == "clarify" or (member_action is not None and member_action != action):
         return {"target": "clarify", "action": "clarify", "inference_ms": elapsed + cost}
     return {"target": "group", "action": action, "group": selected,
             "members": [row["label"] for row in members], "inference_ms": elapsed + cost}
@@ -324,7 +357,7 @@ def group_scope_question(text, ground_panel):
 
 def select_room_action(text, snapshot, choose, *, include_inventory=True, include_groups=False,
                        completed_power_changes=None, latest_change=None, ground_kelvin=False, choose_pair=None,
-                       panel_purpose=None):
+                       panel_purpose=None, lamp_members=False):
     state, kinds = room_state(snapshot)
     backlight = panel_purpose is None and "背光" in text
     if backlight or panel_purpose is not None:
@@ -354,7 +387,7 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
             answer["inference_ms"] += scope_ms
             return answer
         if scope == "group" and groups_available:
-            answer = select_power_group(text, snapshot, choose)
+            answer = select_power_group(text, snapshot, choose, lamp_members=lamp_members)
             answer["inference_ms"] += scope_ms
             return answer
         if scope != "ordinary":
@@ -365,7 +398,7 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
         # Keep target and action scoring on the original utterance for that address.
         exact_contact = panel_purpose is None and CONTACT_REQUEST.fullmatch(text.strip())
         if batch_scope is True and not exact_contact:
-            batch = select_power_group(text, snapshot, choose)
+            batch = select_power_group(text, snapshot, choose, lamp_members=lamp_members)
             batch["inference_ms"] += scope_ms
             return batch
     if include_inventory:

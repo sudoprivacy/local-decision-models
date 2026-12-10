@@ -33,7 +33,7 @@ def help_question(text):
 
 
 def select_purpose_action(text, room, completed, latest, choose, *, ground_kelvin=False, choose_pair=None,
-                          ground_panel=False):
+                          ground_panel=False, lamp_members=False):
     room_state(room)
     devices, receipts = indexed_power_changes(room["devices"], completed, latest)
     purpose, elapsed = choose(*purpose_question(text))
@@ -53,7 +53,7 @@ def select_purpose_action(text, room, completed, latest, choose, *, ground_kelvi
         raise ValueError("Unknown model-selected room purpose")
     plan = select_room_action(text, room, choose, include_inventory=purpose == "read", include_groups=True,
                               ground_kelvin=ground_kelvin and purpose == "operate", choose_pair=choose_pair,
-                              panel_purpose=purpose if ground_panel else None)
+                              panel_purpose=purpose if ground_panel else None, lamp_members=lamp_members)
     plan = {**plan, "inference_ms": elapsed + plan["inference_ms"]}
     if purpose == "read" and plan["action"] not in READ_ACTIONS:
         return {"target": None, "action": "clarify", "inference_ms": plan["inference_ms"]}
