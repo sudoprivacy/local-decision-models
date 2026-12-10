@@ -1608,7 +1608,14 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
                         requests.clear()
                         modes["/room-property-observation"] = code
                         with self.subTest(status=code):
-                            self.assertIn(expected, self.route(request).result[0].content)
+                            reply = self.route(request).result[0]
+                            self.assertIn(expected, reply.content)
+                            timing = reply.response_metadata["office_room_timing"]
+                            keys = {"entered_at_ms", "total_ms", "before_room_read", "room_read"}
+                            if code != 403:
+                                keys.add("room_model")
+                            self.assertEqual(set(timing), keys)
+                            self.assertTrue(all(type(value) is int and value >= 0 for value in timing.values()))
                             self.assertEqual(requests, paths)
                             writer.assert_not_called()
                     self.assertEqual(model.invoke.call_count, 2)

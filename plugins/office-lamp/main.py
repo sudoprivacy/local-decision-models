@@ -1091,12 +1091,24 @@ def history_bindings(policy, snapshot):
 
 
 def route_room(request, policy, text, message, history):
+    started = time.perf_counter()
+    phases = {"entered_at_ms": time.time_ns() // 1_000_000}
+    timings = {}
+    reply = _route_room_with_receipt(request, policy, text, message, history, timings, phases, started)
+    if isinstance(reply, ModelResponse) and reply.result and isinstance(reply.result[0], AIMessage):
+        phases.update(timings)
+        phases["total_ms"] = round((time.perf_counter() - started) * 1000)
+        reply.result[0].response_metadata["office_room_timing"] = phases
+    return reply
+
+
+def _route_room_with_receipt(request, policy, text, message, history, timings, phases, started):
     from . import lamp_review, room_power_history
 
     controlled = bool(policy.get("web_score_key_file")) and (
         policy.get("room_lamp_control") is True or policy.get("room_named_lamp_control") is True)
     if not controlled:
-        return _route_room(request, policy, text, message, history, False)
+        return _route_room(request, policy, text, message, history, False, timings, phases, started)
     try:
         previous = room_power_history.begin(policy, message, text)
         if previous in ("power", "restored"):
@@ -1107,7 +1119,7 @@ def route_room(request, policy, text, message, history):
             return chat_reply("这条员工消息已受理，请核对原回执。")
     except (OSError, ValueError, sqlite3.Error):
         return chat_reply("无法匹配本次员工消息与现场回执记录。")
-    reply = _route_room(request, policy, text, message, history, True)
+    reply = _route_room(request, policy, text, message, history, True, timings, phases, started)
     msg = reply.result[0]
     extra = dict(msg.additional_kwargs)
     event = extra.pop("room_power_event", None)
@@ -1120,7 +1132,7 @@ def route_room(request, policy, text, message, history):
     return reply
 
 
-def _route_room(request, policy, text, message, history, with_history):
+def _route_room(request, policy, text, message, history, with_history, timings, phases, started):
     from . import lamp_review
     from . import room_power_history
 
@@ -1130,7 +1142,7 @@ def _route_room(request, policy, text, message, history, with_history):
     groups_enabled = policy.get("room_batch_control") is True
     if not registered_model(request, policy):
         return chat_reply("此会话尚未连接登记的住宅模型。")
-    timings = {}
+    phases["before_room_read"] = round((time.perf_counter() - started) * 1000)
     snapshot = timed_call(timings, "room_read", read_status, policy, room=True, room_properties=True)
     if not isinstance(snapshot, dict):
         return chat_reply(snapshot)
@@ -1152,7 +1164,8 @@ def _route_room(request, policy, text, message, history, with_history):
             if with_history or groups_enabled or detail.get("message") != "unsupported residential observation schema":
                 raise
             answer = score_advice(request, "residential.room.observation.v2\n" + payload, text)
-        timings["room_model"] = round((time.perf_counter() - room_started) * 1000)
+        finally:
+            timings["room_model"] = round((time.perf_counter() - room_started) * 1000)
         result = json.loads(answer.text)
         if (not isinstance(result, dict) or result.get("mode") != "advice" or result.get("executed") is not False
                 or result.get("model") != "home-decision-9b" or result.get("observed_at") != snapshot["observed_at"]
