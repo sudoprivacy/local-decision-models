@@ -73,22 +73,36 @@ def room_power_groups(snapshot):
     return groups
 
 
-def lamp_group_by_member(text, snapshot, groups, choose):
-    lamps = {row["label"]: row.get("display_name", row["label"])
-             for row in snapshot["devices"] if row["product_type"] == 3}
+def lamp_member_question(text, names, name):
     choices = {
         "turn_on": "原话要求本次打开正在核对的这盏灯",
         "turn_off": "原话要求本次关闭正在核对的这盏灯",
         "preserve": "这盏灯不在本次要改变的范围，应保留现状",
         "unclear": "无法确定，或原话没有要求现在实施开关操作",
     }
+    inputs = {"员工原话": text, "房间灯具名称": names, "正在核对的这一盏灯": name}
+    return inputs, "逐灯核对：员工这一次对这一盏灯要求什么？", choices
+
+
+def lamp_group_by_member(text, snapshot, groups, choose, member_batch=None):
+    lamps = {row["label"]: row.get("display_name", row["label"])
+             for row in snapshot["devices"] if row["product_type"] == 3}
     selected = {}
     elapsed = 0
-    for label, name in lamps.items():
-        inputs = {"员工原话": text, "房间灯具名称": list(lamps.values()), "正在核对的这一盏灯": name}
-        response, cost = choose(inputs, "逐灯核对：员工这一次对这一盏灯要求什么？", choices)
-        elapsed += cost
-        if response not in choices:
+    names = list(lamps.values())
+    questions = [lamp_member_question(text, names, name) for name in names]
+    if member_batch:
+        votes, elapsed = member_batch(questions)
+    else:
+        votes = []
+        for question in questions:
+            response, cost = choose(*question)
+            elapsed += cost
+            if response == "unclear":
+                return "clarify", None, elapsed
+            votes.append(response)
+    for label, question, response in zip(lamps, questions, votes, strict=True):
+        if response not in question[2]:
             raise ValueError("unknown model-selected lamp membership")
         if response == "unclear":
             return "clarify", None, elapsed
@@ -102,7 +116,7 @@ def lamp_group_by_member(text, snapshot, groups, choose):
     return "clarify", None, elapsed
 
 
-def select_power_group(text, snapshot, choose, *, lamp_members=False, review_all_lamps=False):
+def select_power_group(text, snapshot, choose, *, lamp_members=False, review_all_lamps=False, member_batch=None):
     """Score all registered scopes, then score the requested action on that scope."""
     groups = room_power_groups(snapshot)
     if not groups:
@@ -120,8 +134,8 @@ def select_power_group(text, snapshot, choose, *, lamp_members=False, review_all
     if not groups:
         return {"target": "clarify", "action": "clarify", "inference_ms": class_ms}
     member_action = None
-    if lamp_members and requested == "lamp":
-        selected, member_action, elapsed = lamp_group_by_member(text, snapshot, groups, choose)
+    if (lamp_members or member_batch) and requested == "lamp":
+        selected, member_action, elapsed = lamp_group_by_member(text, snapshot, groups, choose, member_batch)
     else:
         # The scoring head accepts 16 alternatives including clarification.
         # Larger inventories are split by model-selected scope, never by matching the user's words.
@@ -368,7 +382,7 @@ def group_scope_question(text, ground_panel):
 
 def select_room_action(text, snapshot, choose, *, include_inventory=True, include_groups=False,
                        completed_power_changes=None, latest_change=None, ground_kelvin=False, choose_pair=None,
-                       panel_purpose=None, lamp_members=False):
+                       panel_purpose=None, lamp_members=False, member_batch=None):
     state, kinds = room_state(snapshot)
     backlight = panel_purpose is None and "背光" in text
     if backlight or panel_purpose is not None:
@@ -399,7 +413,7 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
             return answer
         if scope == "group" and groups_available:
             answer = select_power_group(text, snapshot, choose, lamp_members=lamp_members,
-                                        review_all_lamps=panel_purpose == "operate")
+                                        review_all_lamps=panel_purpose == "operate", member_batch=member_batch)
             answer["inference_ms"] += scope_ms
             return answer
         if scope != "ordinary":
@@ -412,7 +426,7 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
         exact_contact = panel_purpose is None and CONTACT_REQUEST.fullmatch(text.strip())
         if batch_scope is True and not exact_contact:
             batch = select_power_group(text, snapshot, choose, lamp_members=lamp_members,
-                                       review_all_lamps=panel_purpose == "operate")
+                                       review_all_lamps=panel_purpose == "operate", member_batch=member_batch)
             batch["inference_ms"] += scope_ms
             return batch
     if include_inventory:

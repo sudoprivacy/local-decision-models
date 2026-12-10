@@ -7,6 +7,38 @@ def device(label, kind, alias=None):
     return {"label": label, "product_type": kind, **({"display_name": alias} if alias else {})}
 
 
+@pytest.mark.parametrize(("member_votes", "verification", "expected"), [
+    (["turn_off", "turn_off", "preserve"], "exact", ["甲", "乙"]),
+    (["turn_off", "turn_off", "preserve"], "different", []),
+    (["turn_off", "turn_on", "preserve"], None, []),
+    (["turn_off", "unclear", "preserve"], None, []),
+])
+def test_member_batch_keeps_original_request_and_requires_exact_set(member_votes, verification, expected):
+    text = "  麻烦只关墙上这对。  "
+    names = ["壁灯1", "壁灯2", "桌灯"]
+    room = {"devices": [device(label, 3, name) for label, name in zip(["甲", "乙", "丙"], names)]}
+    stages = ["lamp"] + ([verification] if verification else []) + (["turn_off"] if expected else [])
+    observed = []
+
+    def choose(state, question, options):
+        assert state["员工原话"] == text
+        value = stages.pop(0)
+        assert value in options
+        return value, 3
+
+    def batch(questions):
+        for state, question, options in questions:
+            assert state["员工原话"] == text and state["房间灯具名称"] == names
+            observed.append(state["正在核对的这一盏灯"])
+        return iter(member_votes), 11
+
+    decision = select_power_group(text, room, choose, member_batch=batch)
+    assert not stages and observed == names
+    assert decision.get("members", []) == expected
+    assert decision["action"] == ("turn_off" if expected else "clarify")
+    assert decision["inference_ms"] == 14 + 3 * bool(verification) + 3 * bool(expected)
+
+
 def test_single_registered_group_still_requires_a_model_scope_decision():
     raw = "  走廊那几只都切断。  "
     room = {"devices": [device("面板一", 13), device("面板二", 13)]}

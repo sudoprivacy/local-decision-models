@@ -243,7 +243,10 @@ class Scorer:
         if getattr(self.args, "purpose_adapter", None) is not None:
             from home_room_adapters import RoomAdapters
 
-            self.room_adapters = RoomAdapters(engine.model, self.args.purpose_adapter)
+            member_path = getattr(self.args, "member_adapter", None)
+            self.room_adapters = RoomAdapters(engine.model, self.args.purpose_adapter, member_path)
+            if member_path:
+                engine.max_batch_size = 4
         if getattr(self.args, "choice_readout", False):
             from home_jev_choice_readout import enable_choice_readout
 
@@ -285,13 +288,15 @@ class Scorer:
         return actions[probabilities.index(max(probabilities))]
 
     def kelvin_votes(self, first, second):
+        return self.option_votes((first, second), "default")
+
+    def option_votes(self, specs, role):
         from home_target_score import option_probabilities, score_option_rows
 
         self.ensure_loaded()
         if self.room_adapters is not None:
-            self.room_adapters.select("default")
+            self.room_adapters.select(role)
         self.last_use = time.monotonic()
-        specs = (first, second)
         rows = [(state, {"question": q, "options": list(options.values())}) for state, q, options in specs]
         template = self.engine.template
         previous = template.truncation_strategy
@@ -371,6 +376,12 @@ class Scorer:
             elapsed += cost
             return votes, cost
 
+        def members(questions):
+            nonlocal elapsed
+            votes, cost = self.option_votes(questions, "member")
+            elapsed += cost
+            return votes, cost
+
         room = {"observed_at": snapshot["observed_at"], "devices": snapshot["devices"]}
         review_adjustments = getattr(getattr(self, "args", None), "review_room_adjustments", False)
         try:
@@ -388,6 +399,7 @@ class Scorer:
                         ground_panel=getattr(args, "ground_room_panel", False),
                         lamp_members=getattr(args, "score_lamp_members", False),
                         review_inventory=getattr(args, "review_room_inventory", False),
+                        member_batch=members if getattr(args, "member_adapter", None) else None,
                     )
                 elif review_adjustments:
                     from home_room_write_intent import select_adjustment_aware_action
@@ -715,6 +727,8 @@ def main():
                         help="Use a separate LoRA and JEV head on the resident base for V4 intent and receipt selection.")
     parser.add_argument("--score-lamp-members", action="store_true",
                         help="Score each registered lamp before accepting an exact power group.")
+    parser.add_argument("--member-adapter", type=Path,
+                        help="Score V4 lamp group members together with a dedicated LoRA and JEV head.")
     parser.add_argument("--ground-room-panel", action="store_true",
                         help="score the addressed panel part and desired state from the employee utterance")
     parser.add_argument("--ground-room-kelvin", action="store_true",
@@ -730,6 +744,8 @@ def main():
         parser.error("--ground-room-panel requires --score-request-purpose")
     if args.purpose_adapter and not args.score_request_purpose:
         parser.error("--purpose-adapter requires --score-request-purpose")
+    if args.member_adapter and (not args.purpose_adapter or args.score_lamp_members):
+        parser.error("--member-adapter requires --purpose-adapter and replaces --score-lamp-members")
     if args.batch_kelvin_roles and not args.ground_room_kelvin:
         parser.error("--batch-kelvin-roles requires --ground-room-kelvin")
     if args.ground_room_kelvin and not args.score_request_purpose:
