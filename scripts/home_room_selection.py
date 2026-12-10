@@ -95,16 +95,19 @@ def select_power_group(text, snapshot, choose):
         raise ValueError("unknown model-selected group")
     kinds = {3: "灯具", 7: "继电器", 13: "开关面板"}
     members = groups[selected]
-    inventory = [row.get("display_name", row["label"]) for row in members]
+    selected_labels = {row["label"] for row in members}
+    untouched = [row.get("display_name", row["label"]) for row in snapshot["devices"]
+                 if row["product_type"] == types[requested] and row["label"] not in selected_labels]
     choices = {
-        "exact": "确实要求全部列出的成员同做一项立即操作，清单没有漏选或多选",
-        "different": "所选设备种类、子类或所在范围与原话不同，或遗漏或多选了成员",
-        "except": "原话另有排除、分别操作的目标，或只指名一部分成员",
-        "unknown": "原话没有明确指定这些成员，或没有要求现在一起操作",
+        "exact": "应该改变的每一台都在操作清单内。应该保留的每一台都在不改变的清单内。",
+        "different": "操作清单漏掉了需要一起操作的设备，包括原话说的其余设备。",
+        "except": "操作清单包含了本该保持、排除或另外处理的设备。",
+        "unknown": "原话不足以确定要改变哪些设备，或没有立即操作要求。",
     }
     verification, cost = choose({"员工原话": text, "待核对设备类别": kinds[members[0]["product_type"]],
-                                 "选中的组": selected, "将被操作的全部设备": inventory},
-                                "逐项核对。只操作这个清单的每一个成员，会完整且准确地执行原话吗？", choices)
+                                 "选中的组": selected, "将被操作的全部设备": names[selected],
+                                 "同类中不会改变的设备": untouched},
+                                "对照两份清单核实范围。执行后会恰好实现原话指定的所有改变与保留吗？", choices)
     elapsed += cost
     if verification != "exact":
         return {"target": "clarify", "action": "clarify", "inference_ms": elapsed}

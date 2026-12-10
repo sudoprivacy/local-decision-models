@@ -37,6 +37,10 @@ def test_model_can_select_any_registered_group_from_unchanged_input(group, targe
             assert set(options) == {"全部灯具", "全部灯带", "全部壁灯", "clarify"}
             return group, 4
         if len(calls) == 2:
+            changed = set(state["将被操作的全部设备"])
+            untouched = set(state["同类中不会改变的设备"])
+            assert changed.isdisjoint(untouched)
+            assert changed | untouched == {"灯带1", "灯带2", "壁灯"}
             assert "different" in options and "except" in options
             return "exact", 2
         return "turn_off", 5

@@ -6,7 +6,7 @@ import random
 from collections import defaultdict
 from pathlib import Path
 
-from home_room_selection import group_scope_question, select_power_group
+from home_room_selection import group_scope_question, room_power_groups, select_power_group
 
 
 FAMILIES = (
@@ -52,6 +52,8 @@ def prepare(root):
             (f"{location}的风机全部停止。", "other", None, None),
             (f"{location}所有紫外线灯都熄掉。", "lamp", "clarify", None),
         ]
+        members_by_name = {name: {row["label"] for row in members}
+                           for name, members in room_power_groups(room).items()}
         for raw, category, group, action in operations:
             record("scope", group_scope_question(raw, True), True)
             # Also present a plausible but inexact selection to the independent verifier.
@@ -65,7 +67,14 @@ def prepare(root):
                         stage = "kind"
                     elif "exact" in options:
                         stage = "members"
-                        label = "exact" if proposed == group else "different"
+                        if proposed == group:
+                            label = "exact"
+                        elif group not in members_by_name:
+                            label = "unknown"
+                        elif members_by_name[proposed] - members_by_name[group]:
+                            label = "except"
+                        else:
+                            label = "different"
                     elif "turn_on" in options or "close_contact" in options:
                         stage, label = "operation", action
                     else:
