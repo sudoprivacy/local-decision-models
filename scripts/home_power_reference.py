@@ -77,16 +77,20 @@ def resolve_split_reference(text, room, completed, latest, choose):
 
 
 
+def requested_response_question(text):
+    return {"员工原话": text}, "员工希望这一次得到什么结果？", {
+        "explain": "得到文字答复：了解做法、询问是否可行或会有什么效果",
+        "act": "让设备现在发生实际变化，完成所要求的操作",
+        "hold": "维持原样：取消、留下以后做，或现在并未要求改变",
+    }
+
+
 def resolve_requested_response(text, room, completed, latest, choose):
     """Check the requested response before applying a historical power transition."""
     plan = resolve_split_reference(text, room, completed, latest, choose)
     if plan["action"] != "review_restore":
         return plan
-    response, cost = choose({"员工原话": text}, "员工希望这一次得到什么结果？", {
-        "explain": "得到文字答复：了解做法、询问是否可行或会有什么效果",
-        "act": "让设备现在发生实际变化，完成所要求的操作",
-        "hold": "维持原样：取消、留下以后做，或现在并未要求改变",
-    })
+    response, cost = choose(*requested_response_question(text))
     elapsed = plan["inference_ms"] + cost
     if response == "act":
         return {**plan, "inference_ms": elapsed}
