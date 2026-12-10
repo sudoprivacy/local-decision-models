@@ -714,6 +714,22 @@ def execute_room_curtain(policy, message, text, snapshot, row, result):
     return request_curtain_position(policy, message, text, goal, signed, room_score=True)
 
 
+# Only fixed diagnostic codes enter a group reply. Never render unknown field
+# text, model output, or a receipt belonging to a different child.
+BATCH_STOP_REASONS = {
+    "action_held": "单项模型动作与清单不一致",
+    "scoring_failed": "单项评分未通过核验",
+    "observation_failed": "现场未核实该设备的状态",
+    "approval_expired": "该项现场登记已到期",
+    "field_forbidden": "现场服务拒绝了该项请求（HTTP 403）",
+    "control_unreachable": "未连上现场控制服务，该项未发送",
+    "restore_required": "该设备上一笔操作仍待恢复",
+    "restore_unmatched": "现场未匹配到可恢复的操作",
+    "pending_reconciliation": "该项执行结果待现场核对",
+    "unverified": "未取得与该项匹配的现场回执",
+}
+
+
 def move_curtain(request, policy, message, text, position):
     if position > 100:
         return chat_reply("窗帘位置应在 0% 到 100% 之间。")
@@ -983,7 +999,8 @@ def execute_room_batch(request, policy, reference, history, *, reviewed_plan):
         code = batch.start_confirmed(db, policy, reference, plan)
         if code is None:
             return chat_reply("这份批量指令已处理、已过期或属于另一会话。请核对原回执。")
-        snapshot = read_status(policy, room=True)
+        use_room_score = plan.get("decision_source") == "room" and plan["action"] in ("turn_on", "turn_off")
+        snapshot = read_status(policy, room=True, room_properties=True) if use_room_score else read_status(policy, room=True)
         if not isinstance(snapshot, dict):
             batch.finish(db, code, "held")
             return chat_reply("确认时未取得新的房间读数，整批未发送。")
@@ -1026,7 +1043,7 @@ def execute_room_batch(request, policy, reference, history, *, reviewed_plan):
                     restore = named_restore_ref(history, db, batch, policy, name, handle) if not (goal or absolute) else None
                     if not goal and not absolute and observed["power"] and not restore:
                         raise ValueError("No opening receipt for one of the lamps")
-                    steps.append((name, cmd, restore, observed if binding is not None else None))
+                    steps.append((name, cmd, restore, observed if binding is not None or use_room_score else None))
                 else:
                     name = item["label"] + "第" + item["channel"] + "路"
                     cmd = ("闭合办公室" if goal else "断开办公室") + name + "触点"
@@ -1036,6 +1053,26 @@ def execute_room_batch(request, policy, reference, history, *, reviewed_plan):
         except (OSError, KeyError, TypeError, ValueError):
             batch.finish(db, code, "held")
             return chat_reply("有成员的绑定、当前读数或恢复回执不匹配，整批未发送。")
+        group_score = None
+        if use_room_score:
+            try:
+                if not registered_model(request, policy) or not room_sample_current(snapshot):
+                    raise ValueError("Group score needs the registered model and a fresh snapshot")
+                score_options = {}
+                if plan.get("room_history") is True:
+                    events, latest = current_room_history(policy, snapshot, reference, history)
+                    score_options = {"events": events, "latest": latest}
+                group_score = score_room(request, snapshot, employee_text, require_groups=True, **score_options)
+                if (group_score.get("target") != "group" or group_score.get("action") != plan["action"]
+                        or group_score.get("group") != plan["group"]):
+                    raise ValueError("Current room decision differs from employee review")
+                selected = batch.members(group_score, snapshot, policy)
+                if {m["label"]: m["name"] for m in selected} != {m["label"]: m["name"] for m in targets}:
+                    raise ValueError("Current room targets differ from employee review")
+            except (APIError, OSError, KeyError, TypeError, ValueError):
+                batch.finish(db, code, "held")
+                return chat_reply("复核整组时未取得与已确认清单一致的房间评分，整批未发送。")
+
         summaries = []
         successful = True
         pending_scores = {}
@@ -1057,12 +1094,38 @@ def execute_room_batch(request, policy, reference, history, *, reviewed_plan):
 
         for index, (name, cmd, restore, room_observation) in enumerate(steps):
             child = batch.child_id(code, index)
+            missing_status = "unverified"
             batch.start_item(db, code, index, child)
             observed = room_observation if room_observation is not None and room_sample_current(snapshot) else None
             if lights:
                 # Score one member ahead after the current POST. Only this loop can send
                 # another POST, after storing and checking the previous field receipt.
-                next_score = partial(score_next_lamp, index + 1) if index + 1 < len(steps) else None
+                next_score = None
+                prepared = None
+                if group_score is not None:
+                    if observed is None:
+                        batch.record(db, code, index, {"message": child, "status": "observation_failed"})
+                        summaries.append(name + " · 房间读数已过期，停止后续项目")
+                        successful = False
+                        break
+                    if observed["power"] is goal:
+                        batch.record(db, code, index, {"message": child, "status": "already_at_state", "executed": False,
+                                                      "lamp_name": name, "power_after": goal,
+                                                      "observed_at": snapshot["observed_at"]})
+                        summaries.append(name + " · 已是目标状态")
+                        continue
+                    # Bind the genuine group decision to this reviewed member. The field
+                    # executor still verifies the child, current power, and gateway receipt.
+                    try:
+                        prepared = sign_named_room_power(policy, child, employee_text if absolute else cmd,
+                                                         observed, group_score)
+                    except (OSError, KeyError, TypeError, ValueError):
+                        batch.record(db, code, index, {"message": child, "status": "scoring_failed"})
+                        summaries.append(name + " · 单项签名未通过，停止后续项目")
+                        successful = False
+                        break
+                elif index + 1 < len(steps):
+                    next_score = partial(score_next_lamp, index + 1)
                 if absolute and observed is None:
                     observed = read_status(policy, named_lamp=name)
                     try:
@@ -1074,21 +1137,27 @@ def execute_room_batch(request, policy, reference, history, *, reviewed_plan):
                         summaries.append(name + " · 现场绑定已变化，未发送")
                         successful = False
                         break
+                if group_score is None and observed is not None:
+                    prepared = pending_scores.pop(child, None)
                 response = request_lamp(request, policy, child, history, cmd, room_named=observed,
                                         **({"absolute_off": True} if absolute else {}),
                                         restore_reference=restore, employee_text=employee_text,
-                                        prepared_score=pending_scores.pop(child, None) if observed is not None else None,
+                                        prepared_score=prepared,
                                         after_submit=next_score)
                 output = response.result[0].content
+                reason = getattr(response.result[0], "response_metadata", {}).get("office_batch_failure")
+                if isinstance(reason, str) and reason in BATCH_STOP_REASONS:
+                    missing_status = reason
             else:
                 output = channel_advice(request, policy, cmd, CHANNEL_COMMAND.fullmatch(cmd), child,
                                         closed=observed, employee_text=employee_text)
             try:
                 receipt = json.loads(output.rsplit("\n\n", 1)[-1])
-                if not isinstance(receipt, dict) or receipt.get("message") != child:
+                if (not isinstance(receipt, dict) or receipt.get("message") != child
+                        or not isinstance(receipt.get("status"), str)):
                     raise ValueError("Different child receipt")
             except (AttributeError, KeyError, IndexError, TypeError, ValueError):
-                receipt = {"message": child, "status": "unverified"}
+                receipt = {"message": child, "status": missing_status}
             batch.record(db, code, index, receipt)
             expected = ("power_observed" if absolute else ("applied" if goal else "restored")) if lights else "contact_observed"
             if receipt.get("status") == expected and receipt.get("gateway_ack") is True and receipt.get("executed") is True:
@@ -1096,12 +1165,20 @@ def execute_room_batch(request, policy, reference, history, *, reviewed_plan):
             elif receipt.get("status") in ("already_at_state", "already_on") and receipt.get("executed") is False:
                 summaries.append(name + " · 已是目标状态")
             else:
-                summaries.append(name + " · 未确认改变或执行受限，停止后续项目")
+                reason = BATCH_STOP_REASONS.get(receipt.get("status"), BATCH_STOP_REASONS["unverified"])
+                summaries.append(f"{name} · {reason}，停止后续项目")
                 successful = False
                 break
         batch.finish(db, code, "complete" if successful else "requires_review")
-        return chat_reply("批量操作回执\n" + "\n".join(summaries) +
-                          (f"\n其余 {len(steps)-len(summaries)} 项未发送。" if len(summaries) < len(steps) else ""))
+        reply = chat_reply("批量操作回执\n" + "\n".join(summaries) +
+                           (f"\n其余 {len(steps)-len(summaries)} 项未发送。" if len(summaries) < len(steps) else ""))
+        if group_score is not None:
+            reply.result[0].response_metadata["office_batch_score"] = {
+                "source": "reviewed_room", "model": group_score["model"],
+                "inference_ms": group_score["inference_ms"], "observed_at": group_score["observed_at"],
+                "selected_members": len(targets),
+            }
+        return reply
 
 
 def finish_review(request, policy, message, text, history, saved):
@@ -1193,6 +1270,35 @@ def adjustment_help(row, about):
     return f"请说明想了解{name}的哪项操作。"
 
 
+def current_room_history(policy, snapshot, message, history):
+    from . import room_power_history
+
+    history_ids = dict.fromkeys(m.id for m in history if isinstance(m, HumanMessage) and m.id)
+    return room_power_history.observed(policy, message, history_ids, history_bindings(policy, snapshot))
+
+
+def score_room(request, snapshot, text, *, require_groups, events=None, latest=None):
+    model_room = {"devices": snapshot["devices"], "observed_at": snapshot["observed_at"]}
+    version = "v3"
+    if events is not None:
+        model_room.update(completed_power_changes=[event for _, event in events.values()], latest_change=latest)
+        version = "v4"
+    payload = json.dumps(model_room, ensure_ascii=False)
+    try:
+        answer = score_advice(request, f"residential.room.observation.{version}\n" + payload, text)
+    except BadRequestError as exc:
+        detail = exc.body if isinstance(exc.body, dict) else {}
+        if events is not None or require_groups or detail.get("message") != "unsupported residential observation schema":
+            raise
+        answer = score_advice(request, "residential.room.observation.v2\n" + payload, text)
+    result = json.loads(answer.text)
+    if (not isinstance(result, dict) or result.get("mode") != "advice" or result.get("executed") is not False
+            or result.get("model") != "home-decision-9b" or result.get("observed_at") != snapshot["observed_at"]
+            or type(result.get("inference_ms")) is not int or result["inference_ms"] < 0):
+        raise ValueError("unmatched room decision")
+    return result
+
+
 def route_room(request, policy, text, message, history):
     started = time.perf_counter()
     phases = {"entered_at_ms": time.time_ns() // 1_000_000}
@@ -1237,7 +1343,6 @@ def _route_room_with_receipt(request, policy, text, message, history, timings, p
 
 def _route_room(request, policy, text, message, history, with_history, timings, phases, started):
     from . import lamp_review
-    from . import room_power_history
 
     saved = lamp_review.lookup(policy, message)
     if saved is not None:
@@ -1249,31 +1354,10 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
     snapshot = timed_call(timings, "room_read", read_status, policy, room=True, room_properties=True)
     if not isinstance(snapshot, dict):
         return chat_reply(snapshot)
-    model_room = {"devices": snapshot["devices"], "observed_at": snapshot["observed_at"]}
     try:
-        if with_history:
-            bindings = history_bindings(policy, snapshot)
-            history_ids = dict.fromkeys(m.id for m in history if isinstance(m, HumanMessage) and m.id)
-            events, latest = room_power_history.observed(policy, message, history_ids, bindings)
-            model_room.update(completed_power_changes=[event for _, event in events.values()], latest_change=latest)
-        payload = json.dumps(model_room, ensure_ascii=False)
-        room_started = time.perf_counter()
-        try:
-            version = "v4" if with_history else "v3"
-            answer = score_advice(request, f"residential.room.observation.{version}\n" + payload, text)
-        except BadRequestError as exc:
-            # Older registered scorers explicitly reject v3 before any inference.
-            detail = exc.body if isinstance(exc.body, dict) else {}
-            if with_history or groups_enabled or detail.get("message") != "unsupported residential observation schema":
-                raise
-            answer = score_advice(request, "residential.room.observation.v2\n" + payload, text)
-        finally:
-            timings["room_model"] = round((time.perf_counter() - room_started) * 1000)
-        result = json.loads(answer.text)
-        if (not isinstance(result, dict) or result.get("mode") != "advice" or result.get("executed") is not False
-                or result.get("model") != "home-decision-9b" or result.get("observed_at") != snapshot["observed_at"]
-                or type(result.get("inference_ms")) is not int or result["inference_ms"] < 0):
-            raise ValueError("unmatched room decision")
+        events, latest = current_room_history(policy, snapshot, message, history) if with_history else (None, None)
+        result = timed_call(timings, "room_model", score_room, request, snapshot, text, require_groups=groups_enabled,
+                            events=events, latest=latest)
         target, action = result["target"], result["action"]
         if with_history and target is None and action == "help_request":
             topics = {
@@ -1296,7 +1380,7 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
         if with_history and target is None and action in ("question", "clarify", "unavailable"):
             return chat_reply("本次没有匹配到需要立即执行的操作。如果要恢复设备，请指定有已完成回执的操作。", history_read=True)
         if with_history and action == "review_restore":
-            current, current_latest = room_power_history.observed(policy, message, history_ids, bindings)
+            current, current_latest = current_room_history(policy, snapshot, message, history)
             entry = events.get(target)
             row = next((r for r in snapshot["devices"] if r["label"] == target), None)
             if (entry is None or current.get(target) != entry or current_latest != latest or row is None
@@ -1329,6 +1413,9 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
                     except (OSError, KeyError, TypeError, ValueError):
                         return chat_reply("这组灯的现场绑定尚未全部核实，整批未发送。")
                 plan["lamp_handles"] = handles
+                plan["decision_source"] = "room"
+                if with_history:
+                    plan["room_history"] = True
             offer = {"batch": plan, "raw_digest": lamp_review.raw_digest(text)}
             saved = lamp_review.lookup(policy, message, offer=offer)
             return finish_review(request, policy, message, text, history, saved)
@@ -1343,6 +1430,8 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
                               + f"。\n网关读取时间 {snapshot['observed_at']}。", history_read=True)
         special = {"clarify": "请说明想调整的设备或位置。", "future_rule": "这是一条未来规则，创建规则的功能尚未启用。",
                    "unsupported": "此房间尚无对应的已登记设备或能力。"}
+        if target == action == "clarify" and result.get("request_purpose") == "help":
+            return chat_reply("同时开关多盏灯时，先说明要操作哪些灯以及要开还是关。网页会列出设备，核对清单后确认即可。", history_read=True)
         if target in special and action == target:
             return chat_reply(special[target], history_read=True)
         row, = (r for r in snapshot["devices"] if r["label"] == target)
@@ -1689,7 +1778,7 @@ def request_lamp(request, policy, message, history, text, *, recheck_open=False,
             except (OSError, ValueError):
                 return chat_reply("下一盏灯的评分与本次成员或读数不符，未发送设备指令。")
         if not isinstance(advice, dict):
-            return ModelResponse(result=[AIMessage(content=advice)])
+            return ModelResponse(result=[AIMessage(content=advice, response_metadata={"office_batch_failure": "scoring_failed"})])
         if absolute:
             expected = "keep" if named["power"] is absolute_goal else ("turn_on" if absolute_goal else "turn_off")
             if advice.get("model_action") != expected:
@@ -1716,7 +1805,8 @@ def request_lamp(request, policy, message, history, text, *, recheck_open=False,
             conn.sock.settimeout(200)  # The established bridge can wait for a slow field read or model turn.
         except OSError:
             return ModelResponse(
-                result=[AIMessage(content=model_summary + "网页未能连接现场控制通道，本条指令未发送到办公室。")]
+                result=[AIMessage(content=model_summary + "网页未能连接现场控制通道，本条指令未发送到办公室。",
+                                  response_metadata={"office_batch_failure": "control_unreachable"})]
             )
         control_started = time.perf_counter()
         timings["lamp_to_submit"] = round((control_started - lamp_started) * 1000)
@@ -1733,6 +1823,8 @@ def request_lamp(request, policy, message, history, text, *, recheck_open=False,
         timings["control_request"] = round((time.perf_counter() - control_started) * 1000)
         if response.status == 403:
             reply = "本次会话或操作没有可用的现场授权。"
+            return ModelResponse(result=[AIMessage(content=model_summary + reply,
+                                                  response_metadata={"office_batch_failure": "field_forbidden"})])
         elif response.status == 200 and len(raw) <= 4096:
             receipt = json.loads(raw)
             if not isinstance(receipt, dict):

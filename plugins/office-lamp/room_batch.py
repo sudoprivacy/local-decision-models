@@ -64,6 +64,12 @@ def members(decision, snapshot, policy):
         family = group[2:]
         expected = {r["label"] for r in rows.values() if r["product_type"] == 3 and family and
                     re.sub(r"[\s_-]*[0-9]+$", "", r.get("display_name", "")).strip() == family}
+    elif group.startswith("保留") and lights:
+        excluded = group[2:]
+        lamps = [r for r in rows.values() if r["product_type"] == 3]
+        if not excluded or sum(r.get("display_name") == excluded for r in lamps) != 1:
+            raise ValueError("Excluded lamp is missing or ambiguous")
+        expected = {r["label"] for r in lamps if r.get("display_name") != excluded}
     else:
         raise ValueError("Unknown device group")
     if set(labels) != expected:
