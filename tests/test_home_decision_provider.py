@@ -265,3 +265,32 @@ def test_room_with_tied_model_scores_requests_clarification(monkeypatch):
     assert reply["target"] == reply["action"] == "clarify"
     assert reply["reason"] == "tied_model_scores" and reply["inference_ms"] == 10
     assert reply["executed"] is False
+
+
+
+def test_v3_employee_turn_grounds_curtain_goal_without_power_history(monkeypatch):
+    from types import SimpleNamespace
+    import home_room_selection
+
+    raw = "  窗帘停到二十分之一的位置  "
+    row = {"label": "窗帘1", "online": True, "product_type": 6, "state": {
+        "position_percent": 10, "target_position_percent": 10, "travel_calibrated": True}}
+    snapshot = {"observed_at": "2026-12-10T08:00:00Z", "devices": [row]}
+    obs = preview.read_observation([{"role": "system", "content": preview.ROOM_GROUP_PREFIX + json.dumps(snapshot)},
+                                    {"role": "user", "content": raw}])
+    def select(text, room, choose, **options):
+        assert text == raw and options["include_groups"] and room["devices"] == [row]
+        return {"target": row["label"], "action": "position", "inference_ms": 11}
+    monkeypatch.setattr(home_room_selection, "select_room_action", select)
+    scorer = object.__new__(preview.Scorer)
+    scorer.args = SimpleNamespace(review_room_adjustments=True)
+    votes = iter(["act", 0, "move", "move"])
+    def choose(state, question, keys, *, require_full_input):
+        assert require_full_input and raw in state.values()
+        vote = next(votes)
+        assert vote in keys
+        return vote, 3
+    scorer.choose = choose
+    result = scorer.observed_room(raw, obs)
+    assert result["action"] == "position" and result["curtain_position"] == {"before": 10, "goal": 5}
+    assert result["inference_ms"] == 23 and result["executed"] is False

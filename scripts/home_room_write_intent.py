@@ -31,4 +31,36 @@ def select_adjustment_aware_action(text, room, completed, latest, choose):
     """Rank the room action and verify the requested response on the same checkpoint."""
     plan = resolve_catalog_reference(text, room, completed, latest, choose)
     plan = proposed_power_matches(plan, text, choose, verify_order=True)
-    return check_adjustment_request(plan, text, choose)
+    return ground_curtain_position(check_adjustment_request(plan, text, choose), text, room, choose)
+
+
+def ground_curtain_position(plan, text, room, choose):
+    if plan["action"] != "position":
+        return plan
+
+    from home_room_curtain_position import confirm_curtain_move, extract_curtain_request
+
+    row = next((d for d in room["devices"] if d["label"] == plan["target"]), None)
+    if row is None or row["product_type"] != 6:
+        return {**plan, "action": "clarify"}
+    state = row["state"]
+    before = state.get("position_percent")
+    if (row.get("online") is not True or state.get("travel_calibrated") is not True
+            or type(before) is not int or not 0 <= before <= 100
+            or type(state.get("target_position_percent")) is not int or state["target_position_percent"] != before):
+        return {**plan, "action": "unavailable"}
+
+    value, cost = extract_curtain_request(choose, text)
+    plan = {**plan, "inference_ms": plan["inference_ms"] + cost}
+    if value is None or value.denominator != 1 or not 0 <= value <= 100:
+        return {**plan, "action": "clarify"}
+    if value == before:
+        return {**plan, "action": "keep"}
+    goal = int(value)
+    decision, cost = confirm_curtain_move(text, goal, choose)
+    plan = {**plan, "action": decision, "inference_ms": plan["inference_ms"] + cost}
+    if decision == "explain":
+        return {**plan, "about_action": "position"}
+    if decision != "position":
+        return plan
+    return {**plan, "curtain_position": {"before": before, "goal": goal}}

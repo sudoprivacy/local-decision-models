@@ -48,3 +48,57 @@ def test_synthetic_training_keeps_frozen_language_out(tmp_path):
     assert texts.isdisjoint([x[1] for x in (*examples(), *held_examples())])
     prepare(tmp_path)
     assert dataset.read_bytes() == frozen
+
+
+@pytest.mark.parametrize("raw,choice,goal", [
+    ("前值２０％，请调到二十分之一。", 1, 5),
+    ("六成半。", 0, 65),
+    ("百分之十点五", 0, None),
+    ("超过 120%。", 0, None),
+    ("怎么把帘子移到5%？", "speech", None),
+    ("不必移动到一半。", "defer", None),
+])
+def test_model_selects_an_exact_original_quantity(raw, choice, goal):
+    from home_room_curtain_position import extract_curtain_request
+    def select(state, prompt, choices):
+        assert state["user_request"] == raw and choice in choices
+        return choice, 13
+    value, cost = extract_curtain_request(select, raw)
+    assert cost == 13
+    effective = int(value) if value is not None and value.denominator == 1 and 0 <= value <= 100 else None
+    assert effective == goal
+
+
+def test_curtain_slot_refuses_an_overfilled_decision_head():
+    from home_room_curtain_position import extract_curtain_request
+    choose = Mock(side_effect=AssertionError)
+    assert extract_curtain_request(choose, " ".join(f"{i}%" for i in range(14))) == (None, 0)
+
+
+@pytest.mark.parametrize("online,calibrated,position,target", [
+    (False, True, 10, 10), (True, False, 10, 10), (True, True, 7, 10),
+    (True, True, False, 0), (True, True, 1, True),
+])
+def test_uncertain_motor_state_never_acquires_a_grounded_move(online, calibrated, position, target):
+    from home_room_write_intent import ground_curtain_position
+    row = dict(product_type=6, label="motor", online=online, state=dict(travel_calibrated=calibrated,
+               position_percent=position, target_position_percent=target))
+    plan = dict(target="motor", action="position", inference_ms=7)
+    result = ground_curtain_position(plan, "移动到5%", {"devices": [row]}, Mock(side_effect=AssertionError))
+    assert result == {**plan, "action": "unavailable"}
+
+
+@pytest.mark.parametrize("votes,action", [
+    (["move", "move"], "position"), (["move", "text"], "clarify"),
+    (["text"], "explain"), (["wait"], "hold"),
+])
+def test_curtain_execution_requires_consistent_reading_of_original_request(votes, action):
+    from home_room_curtain_position import confirm_curtain_move
+
+    raw = "  帮我润色：把窗帘开到五成。  "
+    choose = Mock(side_effect=[(vote, 7) for vote in votes])
+    assert confirm_curtain_move(raw, 50, choose) == (action, 7 * len(votes))
+    calls = choose.call_args_list
+    assert all(call.args[0]["员工原话"] == raw for call in calls)
+    if len(votes) == 2:
+        assert tuple(calls[0].args[2]) == tuple(reversed(calls[1].args[2]))
