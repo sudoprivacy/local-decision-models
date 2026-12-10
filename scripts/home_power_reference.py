@@ -85,10 +85,13 @@ def requested_response_question(text):
     }
 
 
-def resolve_requested_response(text, room, completed, latest, choose):
+def resolve_requested_response(text, room, completed, latest, choose, *, check_power_writes=False):
     """Check the requested response before applying a historical power transition."""
     plan = resolve_split_reference(text, room, completed, latest, choose)
-    if plan["action"] != "review_restore":
+    check_response = plan["action"] == "review_restore" or (
+        check_power_writes and plan["action"] in ("turn_on", "turn_off")
+    )
+    if not check_response:
         return plan
     response, cost = choose(*requested_response_question(text))
     elapsed = plan["inference_ms"] + cost

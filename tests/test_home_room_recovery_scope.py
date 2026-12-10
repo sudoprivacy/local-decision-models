@@ -2,7 +2,7 @@ from unittest.mock import Mock
 from unittest.mock import patch
 
 from home_power_reference import historical_reference, resolve_power_reference
-from home_power_reference import resolve_confirmed_reference
+from home_power_reference import resolve_confirmed_reference, resolve_requested_response
 from home_recovery_review import state_source_proposal
 from home_room_selection import ROOM_INVENTORY, select_room_action
 
@@ -11,6 +11,18 @@ def room():
     devices = [{"label": "A", "product_type": 3, "online": True, "state": {"power": True}},
                {"label": "B", "product_type": 3, "online": True, "state": {"power": False}}]
     return {"observed_at": "2026-12-10T00:00:00+00:00", "devices": devices}
+
+
+def test_power_plan_can_still_be_a_request_for_an_explanation():
+    text = "我在读一个例句"
+    plan = {"action": "turn_on", "target": "B", "inference_ms": 9}
+    with patch("home_power_reference.resolve_split_reference", return_value=plan):
+        choose = Mock(return_value=("explain", 5))
+        assert resolve_requested_response(text, room(), [], None, choose) == plan
+        choose.assert_not_called()
+        checked = resolve_requested_response(text, room(), [], None, choose, check_power_writes=True)
+        assert checked == {"action": "question", "target": None, "inference_ms": 14}
+        assert choose.call_args.args[0] == {"员工原话": text}
 
 
 def test_undo_target_cross_check_obeys_name_or_recency_and_preserves_a_question():
