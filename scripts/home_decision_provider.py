@@ -228,7 +228,7 @@ class Scorer:
             from home_prefill_graph import enable_prefill_graph
 
             enable_prefill_graph(engine.model)
-        if getattr(self.args, "batch_kelvin_roles", False):
+        if getattr(self.args, "batch_kelvin_roles", False) or getattr(self.args, "batch_room_routing", False):
             engine.max_batch_size = 2
         self.engine = engine
         self.last_use = time.monotonic()
@@ -264,7 +264,7 @@ class Scorer:
             raise TiedDecision(elapsed)
         return actions[probabilities.index(max(probabilities))]
 
-    def kelvin_votes(self, first, second):
+    def paired_votes(self, first, second):
         from home_target_score import option_probabilities, score_option_rows
 
         self.ensure_loaded()
@@ -325,7 +325,7 @@ class Scorer:
 
         def paired(first, second):
             nonlocal elapsed
-            votes, cost = self.kelvin_votes(first, second)
+            votes, cost = self.paired_votes(first, second)
             elapsed += cost
             return votes, cost
 
@@ -343,6 +343,7 @@ class Scorer:
                         *history, ground_kelvin=getattr(args, "ground_room_kelvin", False),
                         choose_pair=paired if getattr(args, "batch_kelvin_roles", False) else None,
                         ground_panel=getattr(args, "ground_room_panel", False),
+                        route_pair=paired if getattr(args, "batch_room_routing", False) else None,
                     )
                 elif review_adjustments:
                     from home_room_write_intent import select_adjustment_aware_action
@@ -667,7 +668,11 @@ def main():
                         help="Let the room scorer select an absolute Kelvin value and direction from the original text.")
     parser.add_argument("--batch-kelvin-roles", action="store_true",
                         help="Score the two independent Kelvin questions in one model forward.")
+    parser.add_argument("--batch-room-routing", action="store_true",
+                        help="Score V4 request purpose and group scope together when the room has groups.")
     args = parser.parse_args()
+    if args.batch_room_routing and not args.score_request_purpose:
+        parser.error("--batch-room-routing requires --score-request-purpose")
     if args.ground_room_panel and not args.score_request_purpose:
         parser.error("--ground-room-panel requires --score-request-purpose")
     if args.batch_kelvin_roles and not args.ground_room_kelvin:

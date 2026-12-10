@@ -2,7 +2,7 @@
 
 from home_power_reference import _resolve, named_reference_question
 from home_recovery_review import indexed_power_changes
-from home_room_selection import room_state, select_room_action
+from home_room_selection import group_scope_question, room_power_groups, room_state, select_room_action
 from home_room_write_intent import ground_curtain_position
 
 PURPOSES = {
@@ -33,10 +33,15 @@ def help_question(text):
 
 
 def select_purpose_action(text, room, completed, latest, choose, *, ground_kelvin=False, choose_pair=None,
-                          ground_panel=False):
+                          ground_panel=False, route_pair=None):
     room_state(room)
     devices, receipts = indexed_power_changes(room["devices"], completed, latest)
-    purpose, elapsed = choose(*purpose_question(text))
+    routing_votes = None
+    if route_pair is not None and room_power_groups(room):
+        routing_votes, elapsed = route_pair(purpose_question(text), group_scope_question(text, ground_panel))
+        purpose = next(routing_votes)
+    else:
+        purpose, elapsed = choose(*purpose_question(text))
     if purpose == "undo_named":
         inputs, question, options = named_reference_question(text, room["devices"])
         index, cost = choose(inputs, question, options)
@@ -53,7 +58,8 @@ def select_purpose_action(text, room, completed, latest, choose, *, ground_kelvi
         raise ValueError("Unknown model-selected room purpose")
     plan = select_room_action(text, room, choose, include_inventory=purpose == "read", include_groups=True,
                               ground_kelvin=ground_kelvin and purpose == "operate", choose_pair=choose_pair,
-                              panel_purpose=purpose if ground_panel else None)
+                              panel_purpose=purpose if ground_panel else None,
+                              prefetched_group=next(routing_votes) if routing_votes is not None else None)
     plan = {**plan, "inference_ms": elapsed + plan["inference_ms"]}
     if purpose == "read" and plan["action"] not in READ_ACTIONS:
         return {"target": None, "action": "clarify", "inference_ms": plan["inference_ms"]}

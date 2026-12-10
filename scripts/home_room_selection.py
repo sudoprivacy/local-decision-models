@@ -276,9 +276,21 @@ def power_history_scope(text, groups_available):
     return {"用户原话": text}, "按这句话，用户希望从哪里确定这次的目标状态？", options
 
 
+def group_scope_question(text, ground_panel):
+    if ground_panel:
+        scope_question = "用户要同时操作一整组设备吗？设备编号和设备内部的通道号都指向单个设备。"
+        scopes = {False: "单台设备或其中一路输出、一个指示灯，或查询、保持",
+                  True: "明确要求整组设备一起变化，例如所有灯或所有面板"}
+    else:
+        scope_question = "请求属于哪一种操作范围？"
+        scopes = {True: "批量操作：开关全部同类灯具；闭合或断开多个面板或继电器的触点",
+                  False: "其他请求：单个设备、查询、否定、将来执行或没有要求立即操作"}
+    return {"用户原话": text}, scope_question, scopes
+
+
 def select_room_action(text, snapshot, choose, *, include_inventory=True, include_groups=False,
                        completed_power_changes=None, latest_change=None, ground_kelvin=False, choose_pair=None,
-                       panel_purpose=None):
+                       panel_purpose=None, prefetched_group=None):
     state, kinds = room_state(snapshot)
     backlight = panel_purpose is None and "背光" in text
     if backlight or panel_purpose is not None:
@@ -314,15 +326,10 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
         if scope != "ordinary":
             return {"target": None, "action": "clarify", "inference_ms": scope_ms}
     elif groups_available:
-        if panel_purpose is not None:
-            scope_question = "用户要同时操作一整组设备吗？设备编号和设备内部的通道号都指向单个设备。"
-            scopes = {False: "单台设备或其中一路输出、一个指示灯，或查询、保持",
-                      True: "明确要求整组设备一起变化，例如所有灯或所有面板"}
+        if prefetched_group is None:
+            batch_scope, scope_ms = choose(*group_scope_question(text, panel_purpose is not None))
         else:
-            scope_question = "请求属于哪一种操作范围？"
-            scopes = {True: "批量操作：开关全部同类灯具；闭合或断开多个面板或继电器的触点",
-                      False: "其他请求：单个设备、查询、否定、将来执行或没有要求立即操作"}
-        batch_scope, scope_ms = choose({"用户原话": text}, scope_question, scopes)
+            batch_scope = prefetched_group
         # A fully qualified contact address bounds the request to one channel.
         # Keep target and action scoring on the original utterance for that address.
         exact_contact = panel_purpose is None and CONTACT_REQUEST.fullmatch(text.strip())

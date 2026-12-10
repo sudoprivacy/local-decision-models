@@ -337,7 +337,7 @@ def test_paired_scoring_restores_template_and_reports_a_tie_only_when_consumed(m
 
     monkeypatch.setattr(home_target_score, "score_option_rows", forward)
     monkeypatch.setattr(home_target_score, "option_probabilities", lambda row: row)
-    votes, latency = scorer.kelvin_votes(first, second)
+    votes, latency = scorer.paired_votes(first, second)
     assert scorer.engine.template.truncation_strategy == "left" and latency == 12
     assert next(votes) == "set"
     with pytest.raises(preview.TiedDecision):

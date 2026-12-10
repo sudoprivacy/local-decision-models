@@ -41,7 +41,7 @@ def test_query_purpose_rejects_a_conflicting_write_suggestion(monkeypatch):
     monkeypatch.setattr(purpose, "select_room_action", selector)
     assert purpose.select_purpose_action(RAW, ROOM, [], None, choose) == {
         "target": None, "action": "clarify", "inference_ms": 18}
-    selector.assert_called_once_with(RAW, ROOM, choose, include_inventory=True, include_groups=True, ground_kelvin=False, choose_pair=None, panel_purpose=None)
+    selector.assert_called_once_with(RAW, ROOM, choose, include_inventory=True, include_groups=True, ground_kelvin=False, choose_pair=None, panel_purpose=None, prefetched_group=None)
 
 
 def test_operate_skips_inventory_scoring_and_keeps_group_selection(monkeypatch):
@@ -50,7 +50,7 @@ def test_operate_skips_inventory_scoring_and_keeps_group_selection(monkeypatch):
     choose = Mock(return_value=("operate", 6))
     result = purpose.select_purpose_action(RAW, ROOM, [], None, choose, ground_kelvin=True)
     assert result["inference_ms"] == 14
-    selector.assert_called_once_with(RAW, ROOM, choose, include_inventory=False, include_groups=True, ground_kelvin=True, choose_pair=None, panel_purpose=None)
+    selector.assert_called_once_with(RAW, ROOM, choose, include_inventory=False, include_groups=True, ground_kelvin=True, choose_pair=None, panel_purpose=None, prefetched_group=None)
 
 
 def test_training_is_reproducible_and_rejects_holdout_overlap(tmp_path):
@@ -70,3 +70,24 @@ def test_training_is_reproducible_and_rejects_holdout_overlap(tmp_path):
     with pytest.raises(ValueError, match="overlaps"):
         prepare(tmp_path)
     assert training.read_bytes() == payload
+
+def test_batched_routing_uses_identical_prompts_and_never_consumes_a_passive_scope():
+    room = {**ROOM, "devices": ROOM["devices"] + [{**ROOM["devices"][0], "label": "灯2"}]}
+    def votes():
+        yield "hold"
+        raise AssertionError("unneeded scope verdict consumed")
+    pair = Mock(return_value=(votes(), 11))
+    choose = Mock(side_effect=AssertionError("unexpected single vote"))
+    answer = purpose.select_purpose_action(RAW, room, [], None, choose, ground_panel=True, route_pair=pair)
+    assert answer["action"] == "hold" and answer["inference_ms"] == 11
+    pair.assert_called_once_with(purpose.purpose_question(RAW), purpose.group_scope_question(RAW, True))
+
+
+def test_batched_routing_skips_the_duplicate_scope_vote_and_counts_gpu_time_once():
+    room = {**ROOM, "devices": ROOM["devices"] + [{**ROOM["devices"][0], "label": "灯2"}]}
+    pair = Mock(return_value=(iter(["read", False]), 9))
+    from home_room_selection import ROOM_INVENTORY
+    choose = Mock(return_value=(ROOM_INVENTORY, 3))
+    answer = purpose.select_purpose_action(RAW, room, [], None, choose, route_pair=pair)
+    assert answer == {"target": "room", "action": "list_devices", "inference_ms": 12}
+    assert choose.call_count == 1
