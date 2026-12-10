@@ -342,6 +342,7 @@ class Scorer:
                     selected = select_purpose_action(
                         *history, ground_kelvin=getattr(args, "ground_room_kelvin", False),
                         choose_pair=paired if getattr(args, "batch_kelvin_roles", False) else None,
+                        ground_panel=getattr(args, "ground_room_panel", False),
                     )
                 elif review_adjustments:
                     from home_room_write_intent import select_adjustment_aware_action
@@ -660,11 +661,15 @@ def main():
                         help="Use experimental adjustment review for v4 employee turns and grounded curtain positions for v3/v4.")
     parser.add_argument("--score-request-purpose", action="store_true",
                         help="Score the employee's requested deliverable before selecting V4 room actions.")
+    parser.add_argument("--ground-room-panel", action="store_true",
+                        help="score the addressed panel part and desired state from the employee utterance")
     parser.add_argument("--ground-room-kelvin", action="store_true",
                         help="Let the room scorer select an absolute Kelvin value and direction from the original text.")
     parser.add_argument("--batch-kelvin-roles", action="store_true",
                         help="Score the two independent Kelvin questions in one model forward.")
     args = parser.parse_args()
+    if args.ground_room_panel and not args.score_request_purpose:
+        parser.error("--ground-room-panel requires --score-request-purpose")
     if args.batch_kelvin_roles and not args.ground_room_kelvin:
         parser.error("--batch-kelvin-roles requires --ground-room-kelvin")
     if args.ground_room_kelvin and not args.score_request_purpose:

@@ -277,10 +277,11 @@ def power_history_scope(text, groups_available):
 
 
 def select_room_action(text, snapshot, choose, *, include_inventory=True, include_groups=False,
-                       completed_power_changes=None, latest_change=None, ground_kelvin=False, choose_pair=None):
+                       completed_power_changes=None, latest_change=None, ground_kelvin=False, choose_pair=None,
+                       panel_purpose=None):
     state, kinds = room_state(snapshot)
-    backlight = "背光" in text
-    if backlight:
+    backlight = panel_purpose is None and "背光" in text
+    if backlight or panel_purpose is not None:
         for kind in (7, 13):
             if any(pt == kind and type(state["设备"][name].get("backlight_on")) is bool
                    for name, pt in kinds.items()):
@@ -313,12 +314,18 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
         if scope != "ordinary":
             return {"target": None, "action": "clarify", "inference_ms": scope_ms}
     elif groups_available:
-        batch_scope, scope_ms = choose({"用户原话": text}, "请求属于哪一种操作范围？",
-                                       {True: "批量操作：开关全部同类灯具；闭合或断开多个面板或继电器的触点",
-                                        False: "其他请求：单个设备、查询、否定、将来执行或没有要求立即操作"})
+        if panel_purpose is not None:
+            scope_question = "用户要同时操作一整组设备吗？设备编号和设备内部的通道号都指向单个设备。"
+            scopes = {False: "单台设备或其中一路输出、一个指示灯，或查询、保持",
+                      True: "明确要求整组设备一起变化，例如所有灯或所有面板"}
+        else:
+            scope_question = "请求属于哪一种操作范围？"
+            scopes = {True: "批量操作：开关全部同类灯具；闭合或断开多个面板或继电器的触点",
+                      False: "其他请求：单个设备、查询、否定、将来执行或没有要求立即操作"}
+        batch_scope, scope_ms = choose({"用户原话": text}, scope_question, scopes)
         # A fully qualified contact address bounds the request to one channel.
         # Keep target and action scoring on the original utterance for that address.
-        exact_contact = CONTACT_REQUEST.fullmatch(text.strip())
+        exact_contact = panel_purpose is None and CONTACT_REQUEST.fullmatch(text.strip())
         if batch_scope is True and not exact_contact:
             batch = select_power_group(text, snapshot, choose)
             batch["inference_ms"] += scope_ms
@@ -338,6 +345,13 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
     action = target
     declined_kelvin = False
     if target in kinds:
+        if panel_purpose is not None and kinds[target] in (7, 13):
+            from home_room_contact import select_panel_part
+
+            selected = select_panel_part(text, target, state["设备"][target], choose,
+                                         read_only=panel_purpose == "read")
+            selected["inference_ms"] += elapsed + scope_ms
+            return selected
         options = {**OPERATIONS[kinds[target]], "keep": "保持当前状态", **SPECIAL}
         context = {**inputs, "选中的设备": target}
         question = "接下来应做什么？"
