@@ -726,9 +726,18 @@ def move_curtain(request, policy, message, text, position):
 
 
 def request_property(policy, message, text, rows, row, decision, *, prepare_kelvin=False, prepared_advice=None):
-    from .lamp_score_receipt import PROPERTY, policy_context, property_command, sign, verify_property
+    from .lamp_score_receipt import PROPERTY, ROOM_KELVIN, policy_context, property_command, sign, verify_property
 
-    command = property_command(text)
+    selected = decision.get("room_kelvin")
+    if "room_kelvin" in decision:
+        if (not isinstance(selected, dict) or set(selected) != {"before", "goal", "literal"}
+                or prepare_kelvin or prepared_advice is not None or row["product_type"] != 3
+                or decision.get("target") != row["label"]
+                or type(selected["before"]) is not int or selected["before"] != row["state"].get("color_temperature_kelvin")):
+            return "模型的色温建议与本次灯具读数不一致。"
+        command = (row.get("display_name"), "color_temperature_kelvin", selected["goal"])
+    else:
+        command = property_command(text)
     if command is None:
         return None
     name, prop, goal = command
@@ -750,7 +759,11 @@ def request_property(policy, message, text, rows, row, decision, *, prepare_kelv
     try:
         key = policy["property_web_score_key_file"]
         ctx = policy_context(**body, policy_digest=policy["property_policy_sha256"])
-        signed = prepared_advice if prepared_advice is not None else sign(key, advice, ctx, PROPERTY)
+        domain = PROPERTY
+        if selected is not None:
+            domain = ROOM_KELVIN
+            advice["kelvin_literal"] = selected["literal"]
+        signed = prepared_advice if prepared_advice is not None else sign(key, advice, ctx, domain)
         body["advice"] = verify_property(key, signed, ctx, text)
     except (KeyError, OSError, ValueError, TypeError):
         return "属性读数、DGX 建议与登记的目标值未能同时核实。"
@@ -1350,6 +1363,8 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
                 return open_with_kelvin(request, policy, message, text, snapshot["devices"], row, result, history,
                                         compound[0])
             return chat_reply("请指定一盏灯和一个 2700–6500 K 的目标色温，例如「打开阅读灯 色温调到3800K」。")
+        if "room_kelvin" in result and not room_sample_current(snapshot):
+            return chat_reply("灯具色温读数已过期，请重新读取。")
         if policy.get("property_control") is True:
             property_reply = request_property(policy, message, text, snapshot["devices"], row, result)
             if property_reply is not None:
