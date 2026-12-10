@@ -45,6 +45,15 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
         cfg = {"configurable": {"thread_id": "test-thread", "user": "test-user"}}
         self.enterContext(patch.dict(self.route.__globals__, {"runtime_config": lambda _: cfg}))
 
+    def test_adjustment_help_uses_only_the_selected_online_device_state(self):
+        help_text = self.route.__globals__["adjustment_help"]
+        lamp = dict(product_type=3, label="light", display_name="壁灯", online=True,
+                    state={"brightness_percent": 55})
+        self.assertIn("壁灯当前亮度为 55%", help_text(lamp, "dim"))
+        self.assertNotIn("55%", help_text({**lamp, "online": False}, "dim"))
+        curtain = dict(product_type=6, label="窗帘1", online=True, state={"position_percent": 0})
+        self.assertIn("窗帘1当前停在 0%", help_text(curtain, "position"))
+
     def turn(self, port):
         from langchain_core.messages import HumanMessage
 

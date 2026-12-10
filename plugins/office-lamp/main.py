@@ -1090,6 +1090,28 @@ def history_bindings(policy, snapshot):
     return bindings
 
 
+def adjustment_help(row, about):
+    name = row.get("display_name") or row["label"]
+    state = row["state"] if row.get("online") is True else {}
+    if row["product_type"] == 3 and about in ("dim", "brighten"):
+        current = state.get("brightness_percent")
+        prefix = f"{name}当前亮度为 {current}%。" if type(current) is int else ""
+        return prefix + f"要调整亮度，请说要把{name}的亮度调到百分之多少。"
+    if row["product_type"] == 3 and about in ("warmer", "cooler"):
+        current = state.get("color_temperature_kelvin")
+        prefix = f"{name}当前色温为 {current} K。" if type(current) is int else ""
+        return prefix + f"要调整色温，请说出{name}的目标色温，单位为 K。"
+    if row["product_type"] == 6 and about in ("position", "open", "close"):
+        current = state.get("position_percent")
+        prefix = f"{name}当前停在 {current}%。" if type(current) is int else ""
+        return prefix + "要移动窗帘，请说出要停在哪个百分比位置。"
+    if row["product_type"] in (7, 13) and about in ("close_contact", "open_contact"):
+        return f"要操作{name}的触点，请指明第几路，以及要闭合还是断开。"
+    if row["product_type"] in (7, 13) and about in ("backlight_on", "backlight_off"):
+        return f"要调整{name}自身的背光，请指明要打开还是关闭背光。"
+    return f"请说明想了解{name}的哪项操作。"
+
+
 def route_room(request, policy, text, message, history):
     started = time.perf_counter()
     phases = {"entered_at_ms": time.time_ns() // 1_000_000}
@@ -1173,7 +1195,7 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
             raise ValueError("unmatched room decision")
         target, action = result["target"], result["action"]
         if with_history and target is None and action in ("question", "clarify", "unavailable"):
-            return chat_reply("没有匹配到现在可以执行的操作。恢复需要一条与设备现状一致的已完成回执。", history_read=True)
+            return chat_reply("本次没有匹配到需要立即执行的操作。如果要恢复设备，请指定有已完成回执的操作。", history_read=True)
         if with_history and action == "review_restore":
             current, current_latest = room_power_history.observed(policy, message, history_ids, bindings)
             entry = events.get(target)
@@ -1225,6 +1247,10 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
         if target in special and action == target:
             return chat_reply(special[target], history_read=True)
         row, = (r for r in snapshot["devices"] if r["label"] == target)
+        if action == "hold":
+            return chat_reply(f"已暂缓本次对{row.get('display_name') or target}的调整。", history_read=True)
+        if action == "explain":
+            return chat_reply(adjustment_help(row, result.get("about_action")), history_read=True)
         if action in special:
             return chat_reply(special[action], history_read=True)
         if re.match(r"(?:请)?打开", text.strip()) and re.search(r"色温(?:调|设)", text):
