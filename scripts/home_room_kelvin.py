@@ -35,6 +35,21 @@ def kelvin_mode_question(text, name):
     return state, "只按原句的用词，员工给的数字表示哪种操作？", modes
 
 
+def kelvin_meaning_question(text, name):
+    state = {"员工原话": text, "灯": name, "数量释义": {
+        "终点": "调到某个数值，完成后仪表就显示这个数。调低到或升高到分别保留方向。",
+        "差额": "调高或调低若干度，数值是本次加减量。必须先知道原有读数才能算出结果。",
+    }}
+    return state, "只读员工原文，这个要求中的数值与最终读数是什么关系？", {
+        "delta": "要在原读数上加或减这个数。数值是差额，终点还要算。",
+        "lower": "最终等于给定数，且原文指定往低调。",
+        "raise": "最终等于给定数，且原文指定往高调。",
+        "set": "最终等于给定数，升降方向由原有读数决定。",
+        "other": "温度是背景；原文真正要操作的是另一项。",
+        "passive": "没有当前要执行的唯一目标。",
+    }
+
+
 def select_room_kelvin(text, target, device, choose):
     mentions = kelvin_mentions(text)
     if not mentions:
@@ -49,6 +64,10 @@ def select_room_kelvin(text, target, device, choose):
     result = {"target": target, "action": "clarify"}
     if mode not in ("set", "lower", "raise"):
         return result, elapsed
+    meaning, cost = choose(*kelvin_meaning_question(text, device.get("网关名称") or target))
+    elapsed += cost
+    if meaning not in ("set", "lower", "raise") or {mode, meaning} == {"lower", "raise"}:
+        return result, elapsed
     index = 0
     if len(mentions) > 1:
         options = {i: f"最终调到「{span}」" for i, (span, _) in enumerate(mentions)}
@@ -62,7 +81,7 @@ def select_room_kelvin(text, target, device, choose):
         return result, elapsed
     if device.get("在线") is not True or device.get("power") is not True:
         return result, elapsed
-    if (mode == "lower" and goal > before) or (mode == "raise" and goal < before):
+    if ("lower" in (mode, meaning) and goal > before) or ("raise" in (mode, meaning) and goal < before):
         return result, elapsed
     action = "keep" if goal == before else "warmer" if goal < before else "cooler"
     result.update(action=action, room_kelvin={"before": before, "goal": goal, "literal": mentions[index][0]})

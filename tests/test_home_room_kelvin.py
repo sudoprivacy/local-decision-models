@@ -31,7 +31,7 @@ def test_model_selected_endpoint_and_current_reading(before, vote, expected):
         return vote, 15
 
     plan, ms = select_room_kelvin(text, "灯2", device, choose)
-    assert plan["action"] == expected and ms in (15, 30)
+    assert plan["action"] == expected and ms in (15, 45)
     if expected != "clarify":
         assert plan["room_kelvin"] == {"before": before, "goal": 3000, "literal": "3000K"}
 
@@ -41,3 +41,11 @@ def test_power_off_or_offline_stays_unmodified():
         device = {"在线": online, "power": power, "color_temperature_kelvin": 4500}
         plan, _ = select_room_kelvin("调到3000K", "灯2", device, lambda *_: ("set", 10))
         assert plan == {"target": "灯2", "action": "clarify"}
+
+
+@pytest.mark.parametrize("second", ["delta", "lower", "passive"])
+def test_contradictory_quantity_cannot_increase_kelvin(second):
+    votes = iter(["set", second])
+    device = {"在线": True, "power": True, "color_temperature_kelvin": 2700}
+    plan, _ = select_room_kelvin("把壁灯降到3000K", "灯2", device, lambda *_: (next(votes), 8))
+    assert plan == {"target": "灯2", "action": "clarify"}
