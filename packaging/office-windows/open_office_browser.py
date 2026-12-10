@@ -23,6 +23,19 @@ READY_PATH = "/api/health/ready"
 logger = logging.getLogger("office_browser")
 
 
+def cached_browser_arguments(alias):
+    # The optional cache is installed beside this per-user launcher. The executable
+    # verifies every asset and opens dynamic connections using the enrolled SSH alias.
+    folder = Path(__file__).with_name("verified-dashboard")
+    if not ((folder / "manifest.json").is_file() and (folder / "assets").is_dir()
+            and (folder / "office-web-primary.exe").is_file()):
+        return None
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}", alias):
+        raise ValueError("Use the previously enrolled DGX SSH host alias.")
+    return [str(folder / "office-web-primary.exe"), "-assets", str(folder / "assets"),
+            "-manifest", str(folder / "manifest.json"), "-ssh-host", alias, "-primary"]
+
+
 def listener(alias, ssh):
     # Check the listening process before inviting the user to enter a password.
     script = (
@@ -40,6 +53,10 @@ def listener(alias, ssh):
     if proc is None:
         return False
     line = (proc["CommandLine"] or "").rstrip()
+    cached = cached_browser_arguments(alias)
+    if (cached and os.path.normcase(proc["ExecutablePath"] or "") == os.path.normcase(cached[0])
+            and line.endswith(" " + subprocess.list2cmdline(cached[1:]))):
+        return True
     if (
         os.path.normcase(proc["ExecutablePath"] or "") != os.path.normcase(str(ssh))
         or not line.endswith(f" -L {FORWARD} {alias}")
@@ -158,9 +175,13 @@ def serve(alias):
             time.sleep(10)
             continue
         start = time.monotonic()
-        process = start_ssh(args)
-        maintain_forward(process, args[0], alias)
-        logger.info("SSH process exited with code %s after %.1f seconds", process.returncode, time.monotonic() - start)
+        cached = cached_browser_arguments(alias)
+        process = start_ssh(cached or args)
+        if cached:
+            process.wait()
+        else:
+            maintain_forward(process, args[0], alias)
+        logger.info("Browser connection exited with code %s after %.1f seconds", process.returncode, time.monotonic() - start)
         delay = 2 if time.monotonic() - start >= 60 else min(30, delay * 2)
         time.sleep(delay)
 
@@ -169,7 +190,7 @@ def connect(alias):
     args = ssh_arguments(alias)
     ssh = args[0]
     if not listener(alias, ssh):
-        start_ssh(args)
+        start_ssh(cached_browser_arguments(alias) or args)
     http = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     deadline = time.monotonic() + 40
     while time.monotonic() < deadline:

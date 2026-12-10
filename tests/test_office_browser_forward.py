@@ -11,6 +11,19 @@ forward = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(forward)
 
 
+def test_canonical_cache_requires_complete_installation_and_pinned_alias(tmp_path, monkeypatch):
+    monkeypatch.setattr(forward, "__file__", str(tmp_path / "launcher.py"))
+    root = tmp_path / "verified-dashboard"
+    (root / "assets").mkdir(parents=True)
+    (root / "manifest.json").write_text("{}")
+    assert forward.cached_browser_arguments("test-host") is None
+    (root / "office-web-primary.exe").touch()
+    args = forward.cached_browser_arguments("test-host")
+    assert args[-3:] == ["-ssh-host", "test-host", "-primary"]
+    with pytest.raises(ValueError):
+        forward.cached_browser_arguments("-oHostName=elsewhere")
+
+
 @pytest.mark.parametrize(("local", "fresh", "terminated"), [
     ([False, False, False, False], True, True),
     ([False, False, False, True], True, False),
