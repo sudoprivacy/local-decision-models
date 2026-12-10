@@ -244,6 +244,10 @@ class Scorer:
             from home_room_adapters import RoomAdapters
 
             self.room_adapters = RoomAdapters(engine.model, self.args.purpose_adapter)
+        if getattr(self.args, "choice_readout", False):
+            from home_jev_choice_readout import enable_choice_readout
+
+            enable_choice_readout(engine.model)
         self.engine = engine
         self.last_use = time.monotonic()
         logging.info("Checkpoint load completed in %.0f ms", (time.perf_counter() - start) * 1000)
@@ -696,6 +700,8 @@ def main():
                         help="Seconds before releasing the checkpoint. Zero loads it at startup and keeps it resident.")
     parser.add_argument("--expand-nf4", action="store_true",
                         help="Expand the loaded NF4 weights to bfloat16 in GPU memory once per load.")
+    parser.add_argument("--choice-readout", action="store_true",
+                        help="Project only the active JEV verbalizer tokens for left-padded decision inference.")
     parser.add_argument("--last-token-readout", action="store_true",
                         help="Project just the last token for left-padded JEV inference of 900 tokens or more.")
     parser.add_argument("--prefill-graph", action="store_true",
