@@ -73,20 +73,35 @@ def room_power_groups(snapshot):
     return groups
 
 
-def lamp_group_by_member(text, snapshot, groups, choose):
-    lamps = {row["label"]: row.get("display_name", row["label"])
-             for row in snapshot["devices"] if row["product_type"] == 3}
-    choices = {
+def lamp_member_question(text, names, name):
+    state = {"员工原话": text, "房间灯具名称": names, "正在核对的这一盏灯": name}
+    options = {
         "turn_on": "原话要求本次打开正在核对的这盏灯",
         "turn_off": "原话要求本次关闭正在核对的这盏灯",
         "preserve": "这盏灯不在本次要改变的范围，应保留现状",
         "unclear": "无法确定，或原话没有要求现在实施开关操作",
     }
+    return state, "逐灯核对：员工这一次对这一盏灯要求什么？", options
+
+
+def single_lamp_question(text, names, name):
+    state = {"员工原话": text, "只准备操作这一盏": name, "房间里的灯": names}
+    options = {
+        "single": "可以，员工只要操作点名的这一盏，其余都应保持",
+        "group": "不可以，原话要求多盏灯一起变化",
+        "unclear": "这盏灯不是正确目标，或没有明确的即时开关要求",
+    }
+    return state, "如果只改变这盏灯的电源，其余每一盏灯都不动，能完整满足本次要求吗？", options
+
+
+def lamp_group_by_member(text, snapshot, groups, choose):
+    lamps = {row["label"]: row.get("display_name", row["label"])
+             for row in snapshot["devices"] if row["product_type"] == 3}
     selected = {}
     elapsed = 0
     for label, name in lamps.items():
-        inputs = {"员工原话": text, "房间灯具名称": list(lamps.values()), "正在核对的这一盏灯": name}
-        response, cost = choose(inputs, "逐灯核对：员工这一次对这一盏灯要求什么？", choices)
+        inputs, question, choices = lamp_member_question(text, list(lamps.values()), name)
+        response, cost = choose(inputs, question, choices)
         elapsed += cost
         if response not in choices:
             raise ValueError("unknown model-selected lamp membership")
@@ -491,12 +506,7 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
             name = state["设备"][target].get("网关名称", target)
             lamps = [device.get("display_name", device["label"]) for device in snapshot["devices"]
                      if device["product_type"] == 3]
-            verdict, cost = choose({"员工原话": text, "只准备操作这一盏": name, "房间里的灯": lamps},
-                                   "如果只改变这盏灯的电源，其余每一盏灯都不动，能完整满足本次要求吗？", {
-                                       "single": "可以，员工只要操作点名的这一盏，其余都应保持",
-                                       "group": "不可以，原话要求多盏灯一起变化",
-                                       "unclear": "这盏灯不是正确目标，或没有明确的即时开关要求",
-                                   })
+            verdict, cost = choose(*single_lamp_question(text, lamps, name))
             elapsed += cost
             if verdict == "group":
                 group = select_power_group(text, snapshot, choose, lamp_members=True)
