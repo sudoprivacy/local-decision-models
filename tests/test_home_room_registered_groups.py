@@ -23,6 +23,9 @@ def test_member_batch_keeps_original_request_and_requires_exact_set(member_votes
     def choose(state, question, options):
         assert state["员工原话"] == text
         value = stages.pop(0)
+        if value == verification:
+            assert state["将被操作的全部设备"] == names[:2]
+            assert state["其余会保持原状的灯"] == names[2:]
         assert value in options
         return value, 3
 
