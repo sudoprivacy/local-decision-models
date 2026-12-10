@@ -241,6 +241,28 @@ def test_unknown_room_schema_does_not_fall_back_to_the_synthetic_preview():
     assert preview.read_observation(messages[1:]) is None
 
 
+def test_room_request_purpose_enabled_on_employee_history_frame():
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    raw = "  只把「撤回上次操作」译成英文。  "
+    payload = dict(observed_at="2026-12-10T08:00:00Z", devices=[
+        dict(label="灯1", product_type=3, online=True, state={"power": True})],
+        completed_power_changes=[dict(label="灯1", before=False, after=True)], latest_change="灯1")
+    obs = preview.read_observation([
+        {"role": "system", "content": preview.ROOM_HISTORY_PREFIX + json.dumps(payload)},
+        {"role": "user", "content": raw}])
+    scorer = object.__new__(preview.Scorer)
+    scorer.args = SimpleNamespace(score_request_purpose=True)
+    scorer.choose = Mock(return_value=("text", 12))
+    result = scorer.observed_room(raw, obs)
+    assert result["action"] == "text_request" and result["target"] is None
+    assert result["inference_ms"] == 12 and result["executed"] is False
+    scorer.choose.assert_called_once()
+    assert scorer.choose.call_args.args[0]["员工原话"] == raw
+    assert scorer.choose.call_args.kwargs["require_full_input"] is True
+
+
 
 def test_room_with_tied_model_scores_requests_clarification(monkeypatch):
     import sys

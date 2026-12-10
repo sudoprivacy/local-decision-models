@@ -305,7 +305,10 @@ class Scorer:
                 from home_recovery_review import state_source_proposal
 
                 select = state_source_proposal
-                if review_adjustments:
+                if getattr(getattr(self, "args", None), "score_request_purpose", False):
+                    from home_room_request_purpose import select_purpose_action
+                    select = select_purpose_action
+                elif review_adjustments:
                     from home_room_write_intent import select_adjustment_aware_action
                     select = select_adjustment_aware_action
                 selected = select(text, room, snapshot["completed_power_changes"], snapshot["latest_change"], choose)
@@ -619,6 +622,8 @@ def main():
                         help="Use the pinned CUDA graph of the PyTorch row updates for single-request Qwen3.5 prefill.")
     parser.add_argument("--review-room-adjustments", action="store_true",
                         help="Use experimental adjustment review for v4 employee turns and grounded curtain positions for v3/v4.")
+    parser.add_argument("--score-request-purpose", action="store_true",
+                        help="Score the employee's requested deliverable before selecting V4 room actions.")
     args = parser.parse_args()
     if args.idle_seconds < 0:
         parser.error("idle-seconds cannot be negative")
