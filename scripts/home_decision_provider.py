@@ -303,8 +303,11 @@ class Scorer:
             if "completed_power_changes" in snapshot:
                 from home_recovery_review import state_source_proposal
 
-                selected = state_source_proposal(text, room, snapshot["completed_power_changes"],
-                                                 snapshot["latest_change"], choose)
+                select = state_source_proposal
+                if getattr(getattr(self, "args", None), "review_room_adjustments", False):
+                    from home_room_write_intent import select_adjustment_aware_action
+                    select = select_adjustment_aware_action
+                selected = select(text, room, snapshot["completed_power_changes"], snapshot["latest_change"], choose)
             else:
                 selected = select_room_action(text, room, choose, include_inventory=snapshot.get("include_inventory", False),
                                               include_groups=snapshot.get("include_groups", False))
@@ -610,6 +613,8 @@ def main():
                         help="Project just the last token for left-padded JEV inference of 900 tokens or more.")
     parser.add_argument("--prefill-graph", action="store_true",
                         help="Use the pinned CUDA graph of the PyTorch row updates for single-request Qwen3.5 prefill.")
+    parser.add_argument("--review-room-adjustments", action="store_true",
+                        help="Use the experimental adjustment and power review for v4 employee turns.")
     args = parser.parse_args()
     if args.idle_seconds < 0:
         parser.error("idle-seconds cannot be negative")

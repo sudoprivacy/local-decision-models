@@ -60,3 +60,24 @@ def test_messages_and_time_survive_http_request_with_no_device_executor():
     assert advice["executed"] is False and advice["inference_ms"] == 17
     assert advice["observed_at"] == observation()["observed_at"]
     assert model.choose.call_args_list[0].args[0]["用户原话"] == raw
+
+
+def test_v4_adjustment_review_preserves_raw_text_and_remains_advisory(monkeypatch):
+    from types import SimpleNamespace
+    import home_room_write_intent as adjustment
+
+    raw = "  怎么把窗帘移到指定位置？  "
+    model = object.__new__(provider.Scorer)
+    model.args = SimpleNamespace(review_room_adjustments=True)
+    incoming = observation()
+
+    def select(text, room, completed, latest, choose):
+        assert text == raw
+        assert room["devices"] == incoming["devices"]
+        assert completed == incoming["completed_power_changes"] and latest == "A"
+        return {"target": "A", "action": "explain", "about_action": "position", "inference_ms": 4}
+
+    monkeypatch.setattr(adjustment, "select_adjustment_aware_action", select)
+    advice = model.observed_room(raw, incoming)
+    assert advice["action"] == "explain" and advice["about_action"] == "position"
+    assert advice["executed"] is False and advice["observed_at"] == incoming["observed_at"]
