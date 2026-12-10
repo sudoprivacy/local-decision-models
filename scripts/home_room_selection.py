@@ -277,7 +277,7 @@ def power_history_scope(text, groups_available):
 
 
 def select_room_action(text, snapshot, choose, *, include_inventory=True, include_groups=False,
-                       completed_power_changes=None, latest_change=None):
+                       completed_power_changes=None, latest_change=None, ground_kelvin=False):
     state, kinds = room_state(snapshot)
     backlight = "背光" in text
     if backlight:
@@ -336,12 +336,22 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
             raise ValueError("unknown room scope")
     target, elapsed = choose(inputs, question, {**devices, **SPECIAL})
     action = target
+    declined_kelvin = False
     if target in kinds:
         options = {**OPERATIONS[kinds[target]], "keep": "保持当前状态", **SPECIAL}
         context = {**inputs, "选中的设备": target}
         question = "接下来应做什么？"
         if kinds[target] == 3:
             device = state["设备"][target]
+            if ground_kelvin and not OPEN_KELVIN.fullmatch(text.strip()):
+                from home_room_kelvin import select_room_kelvin
+
+                decision, cost = select_room_kelvin(text, target, device, choose)
+                elapsed += cost
+                if decision is not None:
+                    declined_kelvin = decision["action"] == "other"
+                    if not declined_kelvin:
+                        return {**decision, "inference_ms": elapsed + scope_ms}
             lamp = named_lamp_power_observation(text, target, state["设备"])
             power = device.get("power")
             can_compare = power is True or (power is False and OPEN_KELVIN.fullmatch(text.strip()))
@@ -388,5 +398,7 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
                     keep="当前触点已处于要求的状态，保持不变",
                 )
         action, t = choose(context, question, options)
+        if declined_kelvin and action in ("warmer", "cooler"):
+            action = "clarify"
         elapsed += t
     return {"target": target, "action": action, "inference_ms": scope_ms + elapsed}

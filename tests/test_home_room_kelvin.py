@@ -1,0 +1,43 @@
+import pytest
+from home_room_kelvin import kelvin_mentions, select_room_kelvin
+
+
+@pytest.mark.parametrize(("raw", "items"), [
+    ("从4,500 K调到３０００Ｋ", [("4,500 K", 4500), ("３０００Ｋ", 3000)]),
+    ("设为3000.6K", [("3000.6K", None)]),
+    ("13000K和1e4K", [("13000K", None), ("1e4K", None)]),
+    ("+3500开尔文", [("+3500开尔文", 3500)]),
+    ("负3000K", []),
+    ("错误分组 13,00K", []),
+    ("亮度到50%", []),
+])
+def test_quantity_spans(raw, items):
+    assert kelvin_mentions(raw) == items
+
+
+@pytest.mark.parametrize(("before", "vote", "expected"), [
+    (4500, (1, "lower"), "warmer"), (2700, (1, "lower"), "clarify"),
+    (3000, (1, "set"), "keep"), (2700, (1, "set"), "cooler"),
+    (None, (1, "set"), "clarify"), (4500, "passive", "clarify"),
+])
+def test_model_selected_endpoint_and_current_reading(before, vote, expected):
+    text = "原先4500K，请把壁灯色温调到3000K。"
+    device = {"在线": True, "power": True, "color_temperature_kelvin": before}
+
+    def choose(inputs, question, options):
+        assert inputs["员工原话"] == text
+        if isinstance(vote, tuple):
+            return (vote[1] if "lower" in options else vote[0]), 15
+        return vote, 15
+
+    plan, ms = select_room_kelvin(text, "灯2", device, choose)
+    assert plan["action"] == expected and ms in (15, 30)
+    if expected != "clarify":
+        assert plan["room_kelvin"] == {"before": before, "goal": 3000, "literal": "3000K"}
+
+
+def test_power_off_or_offline_stays_unmodified():
+    for online, power in [(False, True), (True, False)]:
+        device = {"在线": online, "power": power, "color_temperature_kelvin": 4500}
+        plan, _ = select_room_kelvin("调到3000K", "灯2", device, lambda *_: ("set", 10))
+        assert plan == {"target": "灯2", "action": "clarify"}

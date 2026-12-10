@@ -304,14 +304,16 @@ class Scorer:
             if "completed_power_changes" in snapshot:
                 from home_recovery_review import state_source_proposal
 
-                select = state_source_proposal
-                if getattr(getattr(self, "args", None), "score_request_purpose", False):
+                args = getattr(self, "args", None)
+                history = (text, room, snapshot["completed_power_changes"], snapshot["latest_change"], choose)
+                if getattr(args, "score_request_purpose", False):
                     from home_room_request_purpose import select_purpose_action
-                    select = select_purpose_action
+                    selected = select_purpose_action(*history, ground_kelvin=getattr(args, "ground_room_kelvin", False))
                 elif review_adjustments:
                     from home_room_write_intent import select_adjustment_aware_action
-                    select = select_adjustment_aware_action
-                selected = select(text, room, snapshot["completed_power_changes"], snapshot["latest_change"], choose)
+                    selected = select_adjustment_aware_action(*history)
+                else:
+                    selected = state_source_proposal(*history)
             else:
                 selected = select_room_action(text, room, choose, include_inventory=snapshot.get("include_inventory", False),
                                               include_groups=snapshot.get("include_groups", False))
@@ -624,7 +626,11 @@ def main():
                         help="Use experimental adjustment review for v4 employee turns and grounded curtain positions for v3/v4.")
     parser.add_argument("--score-request-purpose", action="store_true",
                         help="Score the employee's requested deliverable before selecting V4 room actions.")
+    parser.add_argument("--ground-room-kelvin", action="store_true",
+                        help="Let the room scorer select an absolute Kelvin value and direction from the original text.")
     args = parser.parse_args()
+    if args.ground_room_kelvin and not args.score_request_purpose:
+        parser.error("--ground-room-kelvin requires --score-request-purpose")
     if args.idle_seconds < 0:
         parser.error("idle-seconds cannot be negative")
     secret = args.key_file.read_bytes().strip()
