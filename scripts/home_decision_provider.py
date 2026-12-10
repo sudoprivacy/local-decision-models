@@ -12,6 +12,7 @@ import re
 import socketserver
 import time
 import uuid
+from functools import partial
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 
@@ -162,6 +163,8 @@ def last_token_readout(model, args, kwargs):
 
 
 class Scorer:
+    room_adapters = None
+
     def __init__(self, args):
         from home_brightness_preview import BrightnessPreview
         from home_target_score import digest
@@ -198,6 +201,7 @@ class Scorer:
                 and time.monotonic() - self.last_use >= self.args.idle_seconds):
             import torch
 
+            self.room_adapters = None
             self.engine = None
             gc.collect()
             torch.cuda.empty_cache()
@@ -230,14 +234,20 @@ class Scorer:
             enable_prefill_graph(engine.model)
         if getattr(self.args, "batch_kelvin_roles", False):
             engine.max_batch_size = 2
+        if getattr(self.args, "purpose_adapter", None) is not None:
+            from home_room_adapters import RoomAdapters
+
+            self.room_adapters = RoomAdapters(engine.model, self.args.purpose_adapter)
         self.engine = engine
         self.last_use = time.monotonic()
         logging.info("Checkpoint load completed in %.0f ms", (time.perf_counter() - start) * 1000)
 
-    def choose(self, state, question, actions, *, require_full_input=False):
+    def choose(self, state, question, actions, *, require_full_input=False, purpose=False):
         from home_target_score import score_options
 
         self.ensure_loaded()
+        if self.room_adapters is not None:
+            self.room_adapters.select("purpose" if purpose else "default")
         self.last_use = time.monotonic()
         if require_full_input:
             template = self.engine.template
@@ -268,6 +278,8 @@ class Scorer:
         from home_target_score import option_probabilities, score_option_rows
 
         self.ensure_loaded()
+        if self.room_adapters is not None:
+            self.room_adapters.select("default")
         self.last_use = time.monotonic()
         specs = (first, second)
         rows = [(state, {"question": q, "options": list(options.values())}) for state, q, options in specs]
@@ -316,10 +328,10 @@ class Scorer:
 
         elapsed = 0
 
-        def choose(inputs, question, options):
+        def choose(inputs, question, options, **role):
             nonlocal elapsed
             choice, latency = self.choose(inputs, {"question": question, "options": list(options.values())},
-                                          list(options), require_full_input=True)
+                                          list(options), require_full_input=True, **role)
             elapsed += latency
             return choice, latency
 
@@ -341,6 +353,7 @@ class Scorer:
                     from home_room_request_purpose import select_purpose_action
                     selected = select_purpose_action(
                         *history, ground_kelvin=getattr(args, "ground_room_kelvin", False),
+                        choose_purpose=partial(choose, purpose=True) if getattr(args, "purpose_adapter", None) else None,
                         choose_pair=paired if getattr(args, "batch_kelvin_roles", False) else None,
                         ground_panel=getattr(args, "ground_room_panel", False),
                         lamp_members=getattr(args, "score_lamp_members", False),
@@ -663,6 +676,8 @@ def main():
                         help="Use experimental adjustment review for v4 employee turns and grounded curtain positions for v3/v4.")
     parser.add_argument("--score-request-purpose", action="store_true",
                         help="Score the employee's requested deliverable before selecting V4 room actions.")
+    parser.add_argument("--purpose-adapter", type=Path,
+                        help="Use a separate LoRA and JEV head on the resident base for V4 intent and receipt selection.")
     parser.add_argument("--score-lamp-members", action="store_true",
                         help="Score each registered lamp before accepting an exact power group.")
     parser.add_argument("--ground-room-panel", action="store_true",
@@ -674,6 +689,8 @@ def main():
     args = parser.parse_args()
     if args.ground_room_panel and not args.score_request_purpose:
         parser.error("--ground-room-panel requires --score-request-purpose")
+    if args.purpose_adapter and not args.score_request_purpose:
+        parser.error("--purpose-adapter requires --score-request-purpose")
     if args.batch_kelvin_roles and not args.ground_room_kelvin:
         parser.error("--batch-kelvin-roles requires --ground-room-kelvin")
     if args.ground_room_kelvin and not args.score_request_purpose:

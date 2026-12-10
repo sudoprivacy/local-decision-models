@@ -32,19 +32,20 @@ def help_question(text):
     }
 
 
-def select_purpose_action(text, room, completed, latest, choose, *, ground_kelvin=False, choose_pair=None,
+def select_purpose_action(text, room, completed, latest, choose, *, choose_purpose=None, ground_kelvin=False, choose_pair=None,
                           ground_panel=False, lamp_members=False):
     room_state(room)
     devices, receipts = indexed_power_changes(room["devices"], completed, latest)
-    purpose, elapsed = choose(*purpose_question(text))
+    intent = choose_purpose or choose
+    purpose, elapsed = intent(*purpose_question(text))
     if purpose == "undo_named":
         inputs, question, options = named_reference_question(text, room["devices"])
-        index, cost = choose(inputs, question, options)
+        index, cost = intent(inputs, question, options)
         return _resolve(devices, receipts, latest, options, index, elapsed + cost)
     if purpose == "undo_latest":
         return _resolve(devices, receipts, latest, {}, "previous", elapsed)
     if purpose == "help":
-        topic, cost = choose(*help_question(text))
+        topic, cost = intent(*help_question(text))
         return {"target": None, "action": "help_request", "topic": topic, "inference_ms": elapsed + cost}
     passive = {"text": "text_request", "hold": "hold", "rule": "future_rule"}
     if purpose in passive:
@@ -57,4 +58,4 @@ def select_purpose_action(text, room, completed, latest, choose, *, ground_kelvi
     plan = {**plan, "inference_ms": elapsed + plan["inference_ms"]}
     if purpose == "read" and plan["action"] not in READ_ACTIONS:
         return {"target": None, "action": "clarify", "inference_ms": plan["inference_ms"]}
-    return ground_curtain_position(plan, text, room, choose)
+    return ground_curtain_position(plan, text, room, intent)

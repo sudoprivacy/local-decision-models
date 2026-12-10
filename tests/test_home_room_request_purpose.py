@@ -35,6 +35,25 @@ def test_latest_undo_requires_a_receipt_and_matching_state():
     assert purpose.select_purpose_action(RAW, ROOM, [changed], "灯1", choose)["action"] == "unavailable"
 
 
+def test_separate_purpose_adapter_handles_receipts_without_operational_votes():
+    operational = Mock(side_effect=AssertionError("unexpected operational question"))
+    intent = Mock(side_effect=[("undo_named", 6), (0, 4)])
+    result = purpose.select_purpose_action(RAW, ROOM, COMPLETED, "灯1", operational, choose_purpose=intent)
+    assert (result["action"], result["target_power"], result["inference_ms"]) == ("review_restore", False, 10)
+    assert all(RAW in call.args[0].values() for call in intent.call_args_list)
+
+
+def test_operational_questions_use_the_operational_adapter(monkeypatch):
+    operational = Mock()
+    intent = Mock(return_value=("operate", 2))
+    selector = Mock(return_value={"target": "灯1", "action": "turn_off", "inference_ms": 11})
+    monkeypatch.setattr(purpose, "select_room_action", selector)
+    result = purpose.select_purpose_action(RAW, ROOM, COMPLETED, "灯1", operational, choose_purpose=intent)
+    assert result["inference_ms"] == 13
+    assert selector.call_args.args == (RAW, ROOM, operational)
+    intent.assert_called_once_with(*purpose.purpose_question(RAW))
+
+
 def test_query_purpose_rejects_a_conflicting_write_suggestion(monkeypatch):
     choose = Mock(return_value=("read", 7))
     selector = Mock(return_value={"target": "灯1", "action": "turn_off", "inference_ms": 11})
