@@ -29,7 +29,7 @@ WRITES = {"turn_on", "turn_off", "brighten", "dim", "warmer", "cooler", "positio
 def main(root, stage):
     import home_room_selection as proposed
     import reference_room as current
-    from home_decision_provider import Scorer
+    from home_decision_provider import Scorer, TiedDecision
 
     scorer = Scorer(SimpleNamespace(base_model=Path("/work/model"), adapter=Path("/fixture/adapter"),
                                     bundle=Path("/fixture/bundle"), row_id=json.loads((root/"row.json").read_bytes()),
@@ -40,20 +40,39 @@ def main(root, stage):
                              list(choices), require_full_input=True)
 
     routes = [("sets", proposed)] if stage == "candidate" else [("current", current), ("sets", proposed)]
-    with (root / ("r20-"+stage+".private.jsonl")).open("x", encoding="utf8") as out:
+    report = root / ("r20-"+stage+".private.jsonl")
+    completed = {}
+    if report.exists():
+        for line in report.read_bytes().splitlines():
+            row = json.loads(line)
+            key = (row["route"], row["i"], row["mixed"], row["reverse"])
+            if key in completed:
+                raise ValueError("Repeated evaluation case in saved output")
+            completed[key] = row["gold"]
+    with report.open("a", encoding="utf8") as out:
         for route, module in routes:
             for idx, mixed, raw, gold, members, nodes in cases(root):
                 for rev in (False, True):
+                    key = (route, idx, mixed, rev)
+                    if key in completed:
+                        if completed.pop(key) != gold:
+                            raise ValueError("Saved output has a different expected action")
+                        continue
                     snap = dict(devices=nodes[::-1] if rev else nodes, observed_at="2026-12-11T00:00:00+00:00")
-                    result = module.select_room_action(raw, snap, choose, include_inventory=True, include_groups=True)
+                    try:
+                        result = module.select_room_action(raw, snap, choose, include_inventory=True, include_groups=True)
+                    except TiedDecision as exc:
+                        result = {"target": None, "action": "score_tie", "inference_ms": exc.elapsed_ms}
                     action = result["action"]
                     actual = result.get("members", [result["target"]])
-                    ok = (action not in WRITES if gold=="passive" else
+                    ok = (action not in WRITES and action!="score_tie" if gold=="passive" else
                           action==gold and sorted(actual)==sorted(members))
                     out.write(json.dumps(dict(route=route, i=idx, mixed=mixed, reverse=rev, gold=gold,
                                               action=action, ok=ok, wrong_write=action in WRITES and not ok,
                                               ms=result["inference_ms"]))+"\n")
                     out.flush()
+    if completed:
+        raise ValueError("Saved output contains cases outside the frozen evaluation")
 
 
 if __name__ == "__main__":
