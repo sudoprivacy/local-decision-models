@@ -17,6 +17,11 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 
+def purpose_receipt(purpose, operation):
+    return dict(mode="advice", model="home-decision-9b", executed=False, inference_ms=2,
+                purpose=purpose, operation=operation)
+
+
 def legacy_batch(db, policy, source, raw, decision, targets):
     """Seed a pending proposal exactly as released 0.8.23 stored it."""
     code = secrets.token_hex(8)
@@ -96,7 +101,8 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
         request = SimpleNamespace(
             state={"messages": [HumanMessage(content="打开办公室演示灯", id="test-turn")]}
         )
-        return self.route(request).result[0].content
+        with patch.dict(self.route.__globals__, scoped_advice=lambda *_: purpose_receipt("operate", "primary_on")):
+            return self.route(request).result[0].content
 
     def test_room_history_uses_confirmed_transitions_from_this_employee_and_thread(self):
         from importlib import import_module
@@ -494,11 +500,53 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
             read.return_value = "现场拒绝整房读取"
             count = model.invoke.call_count
             self.assertEqual(ask("办公室都有哪些设备？"), "现场拒绝整房读取")
-            self.binding.write_text(json.dumps({**policy, "room_advice": False}))
-            self.assertIn("未启用整房", ask("办公室都有哪些设备？"))
-            self.binding.write_text(json.dumps({"actor":"test-user","thread":"test-thread"}))
-            self.assertIn("未配置", ask("办公室都有哪些设备？"))
             self.assertEqual(model.invoke.call_count, count)
+            self.binding.write_text(json.dumps({**policy, "room_advice": False}))
+            model.invoke.return_value = AIMessage(content=json.dumps(purpose_receipt("read", "inventory")))
+            self.assertEqual(ask("办公室都有哪些设备？"), "现场拒绝整房读取")
+            self.assertEqual(model.invoke.call_args.args[0][0].content, "residential.request.purpose.v1\n{}")
+            self.assertEqual(read.call_args.kwargs, {"all_devices": True})
+            self.binding.write_text(json.dumps({"actor":"test-user","thread":"test-thread"}))
+            read.return_value = "现场只读查询尚未接通"
+            self.assertIn("尚未接通", ask("办公室都有哪些设备？"))
+            self.assertEqual(model.invoke.call_count, count + 2)
+
+
+    def test_individual_requests_follow_dgx_before_old_wire_commands(self):
+        from unittest.mock import Mock
+        from langchain_core.messages import AIMessage, HumanMessage
+
+        ns = self.route.__globals__
+        policy = dict(actor="test-user", thread="test-thread", host="127.0.0.1", port=18770, service_key="fixture")
+        self.binding.write_text(json.dumps(policy))
+        model = Mock(model_name="home-decision-9b", openai_api_base="http://127.0.0.1:18769/v1")
+        dispatch = Mock(return_value=ns["chat_reply"]("field result"))
+        read = Mock(return_value="synthetic inventory")
+        def ask(text, purpose, operation):
+            decision = dict(mode="advice", model="home-decision-9b", executed=False, purpose=purpose,
+                            operation=operation, inference_ms=7)
+            model.invoke.return_value = AIMessage(content=json.dumps(decision))
+            model.invoke.reset_mock()
+            req = SimpleNamespace(model=model, state={"messages": [HumanMessage(content=text, id="raw-id")]})
+            response = self.route(req).result[0].content
+            model.invoke.assert_called_once()
+            system, original = model.invoke.call_args.args[0]
+            self.assertEqual(system.content, "residential.request.purpose.v1\n{}")
+            self.assertEqual(original.content, text)
+            return response
+        with patch.dict(ns, read_status=read, request_lamp=dispatch):
+            self.assertIn("保持", ask("打开办公室演示灯", "hold", "hold"))
+            self.assertIn("请说明", ask("恢复办公室演示灯", "read", "primary_restore"))
+            self.assertIn("synthetic inventory", ask("这间屋子究竟接了啥？", "read", "inventory"))
+            self.assertIn("尚无", ask("撤回演示灯的改动", "undo_named", "primary_restore"))
+            dispatch.assert_not_called()
+            raw = "  劳驾点亮那盏展示用的灯。  "
+            self.assertEqual(ask(raw, "operate", "primary_on"), "field result")
+            self.assertEqual(dispatch.call_args.args[-1], "打开办公室演示灯")
+            self.assertEqual(dispatch.call_args.kwargs["employee_text"], raw)
+            self.binding.write_text(json.dumps({**policy, "room_lamp_control": False}))
+            self.assertIn("尚未登记", ask(raw, "operate", "primary_on"))
+            dispatch.assert_called_once()
 
     def test_legacy_reader_scores_entire_employee_message_before_any_legacy_command(self):
         from datetime import UTC, datetime
@@ -1757,6 +1805,7 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
         module = importlib.util.module_from_spec(spec)
         self.enterContext(patch.dict(sys.modules, {spec.name: module}))
         spec.loader.exec_module(module)
+        scope = self.enterContext(patch.object(module, "scoped_advice", return_value=purpose_receipt("operate", "primary_on")))
         key = self.binding.with_suffix(".key")
         key.write_bytes(b"test-authenticated-model-client-key" * 2)
         text = "打开办公室的演示灯"
@@ -1782,6 +1831,7 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
                 self.assertEqual(json.loads(frame.content.split("\n", 1)[1]), {"online": True, "power": False})
                 model.invoke.return_value = AIMessage(content=json.dumps({**advice, "power_before": True}))
                 self.assertIn("未取得可核对", module.route(request).result[0].content)
+                scope.return_value = purpose_receipt("operate", "named_power")
                 named = "走廊灯7"
                 request.state["messages"] = [HumanMessage(content="打开" + named, id="named-turn")]
                 model.invoke.return_value = AIMessage(content=json.dumps({**advice, "lamp_name": named}))
@@ -1867,6 +1917,7 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
                 worker.join()
 
     def test_curtain_control_sends_original_turn_and_requires_current_position(self):
+        self.enterContext(patch.dict(self.route.__globals__, scoped_advice=lambda *_: purpose_receipt("operate", "curtain_move")))
         from langchain_core.messages import HumanMessage
 
         received = []
@@ -1919,6 +1970,7 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
                 worker.join()
 
     def test_channel_command_keeps_target_and_checks_model_against_readback(self):
+        self.enterContext(patch.dict(self.route.__globals__, scoped_advice=lambda *_: purpose_receipt("operate", "channel_write")))
         from unittest.mock import Mock
 
         from langchain_core.messages import AIMessage, HumanMessage
@@ -1974,6 +2026,7 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
         module = importlib.util.module_from_spec(spec)
         self.enterContext(patch.dict(sys.modules, {spec.name: module}))
         spec.loader.exec_module(module)
+        self.enterContext(patch.object(module, "scoped_advice", return_value=purpose_receipt("operate", "channel_write")))
         scores = importlib.import_module(spec.name + ".lamp_score_receipt")
         key = self.binding.with_suffix(".key")
         key.write_bytes(b"private-synthetic-channel-key" * 2)

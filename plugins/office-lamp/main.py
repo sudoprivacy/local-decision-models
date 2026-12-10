@@ -27,7 +27,6 @@ from openai import APIError, BadRequestError
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "host.docker.internal"}
 DEMO_OPEN_REQUESTS = {"打开办公室演示灯", "打开办公室的演示灯"}
 DEMO_RESTORE = "恢复办公室演示灯"
-STATUS_REQUESTS = {"查看办公室演示灯状态", "查看办公室演示灯的状态"}
 SENSOR_QUERY = re.compile(
     r"(?:请)?(?:查看|查询)办公室(?:的)?(移动照度传感器[1-9][0-9]?)(?:的)?(照度|移动状态)[。？?]?"
 )
@@ -1721,44 +1720,94 @@ def route(request):
             scoped["legacy_named_control"] = policy.get("room_named_lamp_control", True) is True
         return route_room(request, scoped, text, last.id, messages[:-1])
 
-    # Existing single-device bindings can still submit their original, scoped operations.
-    if text.strip() in DEMO_OPEN_REQUESTS or text.strip() == DEMO_RESTORE:
-        return request_lamp(request, policy, last.id, messages[:-1], text)
-    command = CHANNEL_COMMAND.fullmatch(text.strip())
-    if command:
-        return ModelResponse(result=[AIMessage(content=channel_advice(request, policy, text, command, last.id))])
-    move = CURTAIN_POSITION.fullmatch(text.strip())
-    if policy.get("curtain_control") is True and move:
-        return move_curtain(request, policy, last.id, text, int(move[1]))
-    if policy.get("web_score_key_file") and "窗帘" not in text:
-        from .lamp_score_receipt import named_command
-        if named_command(text):
-            return request_lamp(request, policy, last.id, messages[:-1], text)
+    return route_individual(request, policy, text, last.id, messages[:-1])
 
-    if text.strip() in STATUS_REQUESTS:
+
+def scoped_advice(request, policy, text, message):
+    """Ask for the purpose without disclosing any room observations."""
+    schema = "residential.request.purpose.v1"
+    if registered_model(request, policy):
+        return json.loads(score_advice(request, schema + "\n{}", text).text)
+    # Early deployments registered the model on the field service only.
+    if "model_endpoint_sha256" in policy or policy.get("host") not in LOCAL_HOSTS:
+        raise ValueError("No registered model for this binding")
+    conn = http.client.HTTPConnection(policy["host"], policy["port"], timeout=25)
+    try:
+        body = {"actor": policy["actor"], "thread": policy["thread"], "message": message, "text": text}
+        conn.request("POST", "/request-purpose", json.dumps(body, ensure_ascii=False).encode("utf-8"),
+                     {"Content-Type": "application/json", "Authorization": "Bearer " + policy["service_key"]})
+        reply = conn.getresponse()
+        raw = reply.read(4097)
+        if reply.status != 200 or len(raw) > 4096:
+            raise ValueError("Field model unavailable")
+        envelope = json.loads(raw)
+        if not isinstance(envelope, dict) or envelope.get("message") != message:
+            raise ValueError("Unmatched field model reply")
+        return envelope["advice"]
+    finally:
+        conn.close()
+
+
+def route_individual(request, policy, text, message, history):
+    try:
+        result = scoped_advice(request, policy, text, message)
+        if (not isinstance(result, dict) or result.get("mode") != "advice" or result.get("executed") is not False
+                or result.get("model") != "home-decision-9b" or type(result.get("inference_ms")) is not int
+                or result["inference_ms"] < 0):
+            raise ValueError("Invalid purpose receipt")
+        decision = (result["purpose"], result["operation"])
+        if not all(isinstance(v, str) for v in decision):
+            raise ValueError("Invalid scoped operation")
+    except (APIError, http.client.HTTPException, KeyError, TypeError, ValueError, OSError):
+        return chat_reply("尚未取得当前员工会话的 DGX 单设备意图回执。请核对模型及现场服务版本。")
+
+    if decision == ("read", "primary_state"):
         return chat_reply(read_status(policy))
-    if text.strip() == "查看办公室设备状态":
+    if decision == ("read", "inventory"):
         return chat_reply(read_status(policy, all_devices=True))
-    query = device_query(text)
-    if query is not None:
-        return ModelResponse(result=[AIMessage(content=query_with_model(request, policy, text, query))])
-    if "窗帘" in text and len(text) <= 256:
+    if decision == ("read", "sensor_or_channel"):
+        query = device_query(text)
+        if query:
+            return chat_reply(query_with_model(request, policy, text, query))
+        return chat_reply("请提供要读的传感器或触点编号。")
+    if decision in (("operate", "primary_on"), ("undo_named", "primary_restore")):
+        if policy.get("room_lamp_control", True) is not True or not all(policy.get(k) for k in ("host", "port", "service_key")):
+            return chat_reply("此连接尚未登记演示灯控制。")
+        restoring = decision[0] == "undo_named"
+        ref = last_restore_ref(history, None) if restoring else None
+        if restoring and not ref:
+            return chat_reply("本对话尚无可核对的演示灯开灯回执。")
+        command = DEMO_RESTORE if restoring else "打开办公室演示灯"
+        return request_lamp(request, policy, message, history, command, employee_text=text, restore_reference=ref)
+    if decision == ("operate", "channel_write"):
+        command = CHANNEL_COMMAND.fullmatch(text.strip())
+        if command:
+            return chat_reply(channel_advice(request, policy, text, command, message))
+        return chat_reply("请说明面板或继电器的编号、通道和要改变的通断状态。")
+    if decision == ("operate", "named_power"):
+        from .lamp_score_receipt import named_command
+        if (policy.get("room_named_lamp_control", True) is True and policy.get("web_score_key_file")
+                and named_command(text) and text.strip() not in DEMO_OPEN_REQUESTS and text.strip() != DEMO_RESTORE):
+            return request_lamp(request, policy, message, history, text, employee_text=text)
+        return chat_reply("尚未核实灯具的登记名称和开关方向。")
+    if decision in (("operate", "curtain_move"), ("read", "curtain_read")):
+        move = CURTAIN_POSITION.fullmatch(text.strip()) if decision[0] == "operate" else None
+        if move and policy.get("curtain_control") is True:
+            return move_curtain(request, policy, message, text, int(move[1]))
         if not registered_model(request, policy):
-            return ModelResponse(result=[AIMessage(content="当前会话未连接本机登记的 DGX 住宅模型。")])
+            return chat_reply("当前会话未连接登记的窗帘评分服务。")
         observation = read_status(policy, all_devices=True, curtain_observation=True)
         if not isinstance(observation, dict):
-            return ModelResponse(result=[AIMessage(content=observation)])
+            return chat_reply(observation)
+        if decision[0] == "read":
+            return chat_reply(f"窗帘当前读数为 {observation['position']}%。")
         frame = "residential.curtain.observation.v1\n" + json.dumps(observation)
-        return request.override(
-            messages=[HumanMessage(content=text)],
-            system_message=SystemMessage(content=frame),
-            tools=[],
-            tool_choice=None,
-            response_format=None,
-        )
-    if "room_advice" in policy:
-        return chat_reply("当前员工会话未启用整房模型，无法回答整房设备问题。")
-    return chat_reply("当前员工会话未配置现场设备读取，无法向住宅模型提供房间状态。")
+        return curtain_reply(score_advice(request, frame, text), SystemMessage(content=frame))
+    passive = {("hold", "hold"): "已保持现场设备现状。", ("help", "help"): "可以查询已登记设备的状态，或指定设备和要执行的动作。",
+               ("text", "text"): "已识别为文字处理请求，本设备会话仅提供设备操作和查询。",
+               ("rule", "rule"): "已识别为未来规则，当前连接尚未支持自动化规则。",
+               ("undo_latest", "undo_latest"): "这条旧连接不能核对不同设备的操作顺序，请点名要恢复的灯。"}
+    return chat_reply(passive.get(decision, "请说明想查询或调整的具体设备。"))
 
 
 def request_lamp(request, policy, message, history, text, *, recheck_open=False, room_named=None,
@@ -1859,6 +1908,8 @@ def request_lamp(request, policy, message, history, text, *, recheck_open=False,
             if not absolute and named_goal is False and named["power"] and not body.get("restore_for"):
                 return ModelResponse(result=[AIMessage(content=f"{name} · " + model_summary + "当前授权只允许恢复本会话此前打开的灯，未找到对应的开灯回执。")])
     reply = "已尝试提交指令，执行结果待核对。请先查看现场账本，再决定是否重试。"
+    if path == "/lamp-turn" and employee_text is not None and employee_text != body["text"]:
+        body["employee_text"] = employee_text
     try:
         try:
             timed_call(timings, "control_connect", conn.connect)
