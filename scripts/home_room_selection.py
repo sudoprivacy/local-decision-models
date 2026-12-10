@@ -60,8 +60,10 @@ def room_power_groups(snapshot):
     return groups
 
 
-def select_power_group(text, snapshot, choose):
+def select_power_group(text, snapshot, choose, *, contacts_only=False):
     groups = room_power_groups(snapshot)
+    if contacts_only:
+        groups = {name: rows for name, rows in groups.items() if rows[0]["product_type"] in (7, 13)}
     classes = {3: "灯", 13: "开关", 7: "继电器"}
     present = {kind: name for kind, name in classes.items()
                if any(rows[0]["product_type"] == kind for rows in groups.values())}
@@ -286,6 +288,33 @@ def contact_observation(text, target, kind, device):
 
 def select_room_action(text, snapshot, choose, *, include_inventory=True, include_groups=False):
     state, kinds = room_state(snapshot)
+    group_ms = 0
+    if include_groups:
+        from home_room_lamp_sets import joint_question, lamp_scopes
+
+        lamp_rows = [row for row in snapshot["devices"] if row["product_type"] == 3]
+        lamps = {row.get("display_name", row["label"]): row["label"] for row in lamp_rows}
+        if len(lamps) == len(lamp_rows) and len(lamps) >= 2:
+            names = list(lamps)
+            scopes = lamp_scopes(names)
+            contacts = any(sum(kind == contact for kind in kinds.values()) >= 2 for contact in (7, 13))
+            frame = joint_question(text, names, scopes, contacts)
+            if frame:
+                decision, group_ms = choose(*frame)
+                if isinstance(decision, tuple):
+                    group, action = decision
+                    return {"target": "group", "group": group, "members": [lamps[n] for n in scopes[group]],
+                            "action": action, "inference_ms": group_ms}
+                if decision == "contacts":
+                    result = select_power_group(text, snapshot, choose, contacts_only=True)
+                    result["inference_ms"] += group_ms
+                    return result
+                if decision in ("help", "hold"):
+                    return {"target": "clarify", "action": "clarify", "request_purpose": decision,
+                            "inference_ms": group_ms}
+                if decision != "other":
+                    raise ValueError("Unrecognized group choice")
+                include_groups = False
     backlight = "背光" in text
     if backlight:
         for kind in (7, 13):
@@ -299,7 +328,7 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
         inputs["原话中精确点名的灯"] = {"网关名称或标签": setting[0], "设备标签": named}
     devices = {name: "选择" + name for name in kinds}
     question = "根据全室状态，应该针对哪台设备，还是需要其他处理？"
-    scope_ms = 0
+    scope_ms = group_ms
     if include_groups and room_power_groups(snapshot):
         batch_scope, scope_ms = choose({"用户原话": text}, "请求属于哪一种操作范围？",
                                        {True: "批量操作：开关全部同类灯具；闭合或断开多个面板或继电器的触点",

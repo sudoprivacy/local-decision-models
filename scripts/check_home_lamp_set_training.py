@@ -4,14 +4,18 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
-def cases(root):
-    fixture = json.loads((root / "r20-evaluation.json").read_bytes())
+def cases(root, fixture_name="r20-evaluation.json"):
+    fixture = json.loads((root / fixture_name).read_bytes())
     for family, a, b, mixed in fixture["layouts"]:
         names = [family + "1", family + "2", a, b]
         labels = ["色温灯" + str(i) for i in range(1, 5)]
         scopes = dict(all=labels, except_a=[labels[i] for i in (0, 1, 3)], except_b=labels[:3],
-                      pair=labels[:2], only_a=[labels[2]], only_b=[labels[3]], room=["room"])
+                      pair=labels[:2], only_a=[labels[2]], only_b=[labels[3]], room=["room"],
+                      relays=["双路继电器1", "双路继电器2"], panels=["开关面板1", "开关面板2"],
+                      sensor=["移动照度传感器"])
         for i, (template, action, scope) in enumerate(fixture["cases"]):
+            if not mixed and scope in ("relays", "panels", "sensor"):
+                continue
             nodes = [dict(label=label, display_name=name, product_type=3, online=True,
                           state={"power": action == "turn_off"}) for label, name in zip(labels, names)]
             if mixed:

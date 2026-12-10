@@ -1,4 +1,4 @@
-"""Candidate lamp sets and model questions for the offline R20 comparison."""
+"""Inventory-derived lamp sets and questions for room-level scoring."""
 
 
 def lamp_scopes(names):
@@ -34,3 +34,22 @@ def action_question(raw, affected, preserved):
         "different": "不能按这份清单整体执行；员工指定了例外或只想动其中一部分",
     }
     return state, "员工要求哪一项？选择执行时，范围和方向必须都与原话相符。", choices
+
+
+def joint_question(raw, names, scopes, has_contact_group):
+    """Score each feasible group and direction as one decision, including explicit exceptions."""
+    options = {}
+    for group, members in scopes.items():
+        kept = [name for name in names if name not in members]
+        subject = "、".join(members) if kept else "全屋每一盏灯"
+        detail = "。保持原状：" + ("、".join(kept) if kept else "无")
+        for action, verb in (("turn_on", "打开"), ("turn_off", "关闭")):
+            options[group, action] = verb + subject + detail
+    options["other"] = "查询现场或列清单，或对单台设备、亮度、色温、窗帘等做其他处理"
+    options["help"] = "解释用法或回答假设问题，当前不操作设备"
+    options["hold"] = "暂缓、撤回、仅处理文字或以后才执行，当前不操作设备"
+    if has_contact_group:
+        options["contacts"] = "批量操作多个开关面板或继电器的触点"
+    if len(options) > 16:
+        return None
+    return {"员工原话": raw, "本房间灯具": names}, "根据员工整句原话，应执行哪项操作？核对开关方向和保持原状的例外。", options
