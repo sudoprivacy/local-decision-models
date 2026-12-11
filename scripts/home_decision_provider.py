@@ -512,7 +512,7 @@ class Scorer:
                 selected = select_room_action(text, room, choose, include_inventory=snapshot.get("include_inventory", False),
                                               include_groups=snapshot.get("include_groups", False),
                                               lamp_members=getattr(getattr(self, "args", None), "score_lamp_members", False))
-                if review_adjustments and snapshot.get("include_groups") and selected["action"] == "position":
+                if review_adjustments and snapshot.get("include_groups") and selected["action"] in ("position", "open", "close"):
                     from home_room_write_intent import check_adjustment_request, ground_curtain_position
                     selected = ground_curtain_position(check_adjustment_request(selected, text, choose), text, room, choose)
         except TiedDecision as tie:

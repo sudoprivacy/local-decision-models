@@ -133,9 +133,29 @@ def lamp_relation_vote(text, names, batch, choose, *, demo_name=None):
     relation = next(ordered)
     if relation not in ("all", "only", "except", "none"):
         raise ValueError("Unknown lamp scope relation")
-    reference = next(ordered) if relation in ("only", "except") else ()
+    reference = next(ordered) if relation != "none" else ()
     if reference not in references:
         raise ValueError("Unknown lamp scope reference")
+    if relation == "all" and reference and len(reference) < len(names):
+        # "All" can quantify the whole room or every member of a named family.
+        # Both votes already came from this batch. Resolve a conflict against
+        # the actual inventory before the existing exact-membership review.
+        alternatives = {
+            "room": "本次操作房间内每一盏登记灯。",
+            "named": "本次只操作点名清单里的全部灯，其余灯保持原状。",
+            "unknown": "这两种划分都不准确，或现在不执行。",
+        }
+        selected, cost = choose(
+            {"员工原话": text, "点名清单": [display[n] for n in reference],
+             "其余登记灯具": [display[n] for n in names if n not in reference]},
+            "按原话，这两份清单应该怎样操作？", alternatives)
+        elapsed += cost
+        if selected not in alternatives:
+            raise ValueError("Unknown reviewed lamp scope")
+        if selected == "unknown":
+            return ["unclear"] * len(names), elapsed
+        if selected == "named":
+            relation = "only"
     members = resolve(names, relation, reference)
     if not members:
         return ["unclear"] * len(names), elapsed

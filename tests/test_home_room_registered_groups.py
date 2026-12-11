@@ -244,7 +244,7 @@ def test_scope_adapter_reuses_uniform_direction_after_full_set_review(verificati
 
 
 @pytest.mark.parametrize(("relation", "reference", "expected"), [
-    ("all", None, ["turn_off"] * 4),
+    ("all", (), ["turn_off"] * 4),
     ("only", ("地灯", "射灯"), ["preserve", "preserve", "turn_off", "turn_off"]),
     ("except", ("灯带1", "灯带2"), ["preserve", "preserve", "turn_off", "turn_off"]),
     ("except", (), ["unclear"] * 4),
@@ -349,3 +349,26 @@ def test_single_power_selection_checks_all_members_before_it_can_write(votes, ac
     assert result["inference_ms"] == (15 if accepted == "group" else 11)
     if accepted == "group":
         assert result["members"] == ["A", "B"]
+
+
+@pytest.mark.parametrize("answer,expected", [
+    ("named", ["turn_on", "preserve", "turn_on", "preserve"]),
+    ("room", ["turn_on"] * 4),
+    ("unknown", ["unclear"] * 4),
+])
+def test_all_quantifier_and_named_reference_are_resolved_together(answer, expected):
+    from home_room_selection import lamp_relation_vote
+
+    raw = "  这一排壁灯都给我点亮  "
+    names = ["壁灯2", "筒灯", "壁灯1", "床头灯"]
+    def classify(state, question, options):
+        assert state["员工原话"] == raw
+        if "named" in options:
+            assert state["点名清单"] == ["壁灯1", "壁灯2"]
+            assert state["其余登记灯具"] == ["筒灯", "床头灯"]
+            return answer, 4
+        assert answer != "unknown"
+        return "turn_on", 7
+
+    roles, elapsed = lamp_relation_vote(raw, names, lambda _: (iter(["all", ("壁灯1", "壁灯2")]), 5), classify)
+    assert roles == expected and elapsed == (9 if answer == "unknown" else 16)
