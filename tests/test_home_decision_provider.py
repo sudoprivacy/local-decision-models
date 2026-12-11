@@ -372,6 +372,35 @@ def test_scene_room_does_not_accept_nested_frames_or_device_commands():
             preview.read_observation(messages)
 
 
+def test_scene_members_use_real_votes_preserve_raw_text_and_reject_duplicate_addresses(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    catalog_entry = {"id": "s", "name": "收工", "description": "按已登记步骤处理房间"}
+    raw = "  执行收工  "
+    steps = [
+        {"label": "灯一", "property": "power", "goal": False, "before": True, "channel": None},
+        {"label": "帘一", "property": "position_percent", "goal": 50, "before": 25, "channel": None},
+        {"label": "面板一", "property": "channel_power", "goal": False, "before": True, "channel": 1},
+    ]
+    frame = {"revision": "b"*64, "scene": catalog_entry, "steps": steps, "observed_at": "2026-01-01T00:00:00Z"}
+    def parse(body):
+        return preview.read_observation([{"role": "system", "content": preview.SCENE_STEPS_PREFIX + json.dumps(body)},
+                                         {"role": "user", "content": raw}])["scene_steps"]
+    def score(specs, role):
+        assert role == "default" and len(specs) == 3
+        for (state, _, options), step in zip(specs, steps):
+            assert state["用户原话"] == raw and state["本步骤设备"] == step["label"] and "keep" in options
+        return iter(["turn_off", "position", "keep"]), 123
+    scorer = object.__new__(preview.Scorer)
+    scorer.option_votes = score
+    result = scorer.score_scene_steps(raw, parse(frame))
+    assert [s["action"] for s in result["steps"]] == ["turn_off", "position", "keep"]
+    assert result["executed"] is False and result["inference_ms"] == 123 and result["revision"] == frame["revision"]
+    for invalid in ([steps[0], steps[0]], [{**steps[1], "goal": True}], [{**steps[2], "channel": True}],
+                    [{**steps[0], "before": False}], [{**steps[0], "node_id": 12}]):
+        with pytest.raises(ValueError):
+            parse({**frame, "steps": invalid})
+
+
 def test_unknown_room_schema_does_not_fall_back_to_the_synthetic_preview():
     messages = [
         {"role": "system", "content": "residential.room.observation.v6\n{}"},

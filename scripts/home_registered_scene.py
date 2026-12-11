@@ -1,5 +1,7 @@
 """Propose an existing scene from a site-owned catalog using the residential scorer."""
 
+import re
+
 
 def scene_catalog(scenes):
     if not isinstance(scenes, list):
@@ -58,3 +60,55 @@ def scene_route(text, scenes, choose, *, choose_intent=None):
     scene_id, name_ms = choose({"用户原话": text}, "用户最终选定的是本场地哪一个现有场景？", names)
     action = "run_scene" if scene_id in catalog else "clarify_scene"
     return action, scene_id if action == "run_scene" else None, intent_ms + name_ms
+
+
+def validate_scene_steps(frame):
+    if (not isinstance(frame, dict) or set(frame) != {"revision", "scene", "observed_at", "steps"}
+            or not isinstance(frame["revision"], str) or not re.fullmatch("[0-9a-f]{64}", frame["revision"])
+            or not isinstance(frame["observed_at"], str) or not 1 <= len(frame["observed_at"]) <= 64):
+        raise ValueError("Expected registered scene steps and a room sampling time")
+    scene_catalog([frame["scene"]])
+    steps = frame["steps"]
+    if not isinstance(steps, list) or not 1 <= len(steps) <= 78:
+        raise ValueError("Expected one or more scoped device changes")
+    addresses = set()
+    for step in steps:
+        if not isinstance(step, dict) or set(step) != {"label", "property", "channel", "before", "goal"}:
+            raise ValueError("Invalid scene step")
+        label, prop, channel, before, goal = (step[k] for k in ("label", "property", "channel", "before", "goal"))
+        if not isinstance(label, str) or not 1 <= len(label) <= 50 or not label.isprintable() or label.strip() != label:
+            raise ValueError("Invalid device label")
+        if prop not in ("power", "position_percent", "channel_power") or type(before) is not type(goal) or before == goal:
+            raise ValueError("Expected an effective change")
+        if prop == "position_percent":
+            if type(goal) is not int or not 0 <= before <= 100 or not 0 <= goal <= 100:
+                raise ValueError("Invalid position")
+        elif type(goal) is not bool:
+            raise ValueError("Expected a switch state")
+        if prop == "channel_power":
+            if type(channel) is not int or not 1 <= channel <= 6:
+                raise ValueError("Invalid channel number")
+        elif channel is not None:
+            raise ValueError("Unexpected channel")
+        key = (label, prop, channel)
+        if key in addresses:
+            raise ValueError("Duplicate scene step")
+        addresses.add(key)
+
+
+def scene_step_options(text, frame):
+    """Build one scoring row per changed target, keeping the original employee turn intact."""
+    result = []
+    for step in frame["steps"]:
+        kind = step["property"]
+        options = {"turn_on": "打开这盏灯", "turn_off": "关闭这盏灯"}
+        if kind == "position_percent":
+            options = {"position": f"将窗帘移动到登记的目标开度 {step['goal']}%"}
+        elif kind == "channel_power":
+            options = {"close_contact": "闭合指定通道", "open_contact": "断开指定通道"}
+        options.update(keep="保持当前状态", clarify="原话不支持执行本场景步骤，需要澄清")
+        state = {"用户原话": text, "已选场景": frame["scene"]["name"], "场景说明": frame["scene"]["description"],
+                 "本步骤设备": step["label"], "属性": kind, "通道": step["channel"],
+                 "网关当前值": step["before"], "登记目标值": step["goal"]}
+        result.append((state, "针对这个已登记场景的当前步骤，这次应采取哪个动作？", options))
+    return result

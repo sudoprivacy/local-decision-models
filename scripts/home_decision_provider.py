@@ -29,6 +29,7 @@ ROOM_BRIGHTNESS_PREFIX = "residential.room.observation.v5\n"
 REQUEST_PURPOSE_PREFIX = "residential.request.purpose.v1\n"
 SCENE_CATALOG_PREFIX = "residential.scene.catalog.v1\n"
 ROOM_WITH_SCENES_PREFIX = "residential.room.with_scenes.v1\n"
+SCENE_STEPS_PREFIX = "residential.scene.steps.v1\n"
 CHANNEL_OBSERVATION_PREFIX = "residential.channel.observation.v1\n"
 
 
@@ -46,10 +47,19 @@ def read_observation(messages):
     if len(messages) != 2 or len(frames) != 1:
         raise ValueError("one observation and one user turn required")
     if not frames[0].startswith((
-        REQUEST_PURPOSE_PREFIX, SCENE_CATALOG_PREFIX, ROOM_WITH_SCENES_PREFIX, OBSERVATION_PREFIX, CURTAIN_OBSERVATION_PREFIX, DEVICE_QUERY_PREFIX,
+        REQUEST_PURPOSE_PREFIX, SCENE_CATALOG_PREFIX, ROOM_WITH_SCENES_PREFIX, SCENE_STEPS_PREFIX,
+        OBSERVATION_PREFIX, CURTAIN_OBSERVATION_PREFIX, DEVICE_QUERY_PREFIX,
         CHANNEL_OBSERVATION_PREFIX, ROOM_OBSERVATION_PREFIX, ROOM_INVENTORY_PREFIX, ROOM_GROUP_PREFIX, ROOM_HISTORY_PREFIX, ROOM_BRIGHTNESS_PREFIX,
     )):
         raise ValueError("unsupported residential observation schema")
+    if frames[0].startswith(SCENE_STEPS_PREFIX):
+        from home_registered_scene import validate_scene_steps
+
+        frame = json.loads(frames[0][len(SCENE_STEPS_PREFIX):])
+        if messages[0].get("role") != "system" or messages[1].get("role") != "user":
+            raise ValueError("Expected scene context followed by the employee turn")
+        validate_scene_steps(frame)
+        return {"scene_steps": frame}
     if frames[0].startswith(ROOM_WITH_SCENES_PREFIX):
         data = json.loads(frames[0][len(ROOM_WITH_SCENES_PREFIX):])
         if (messages[0].get("role") != "system" or messages[1].get("role") != "user"
@@ -348,6 +358,19 @@ class Scorer:
                     "scene_routing_ms": scene["inference_ms"]}
         return {**scene, "observed_at": room["observed_at"],
                 "target": "scene" if scene["action"] == "run_scene" else "clarify"}
+
+    def score_scene_steps(self, text, frame):
+        from home_registered_scene import scene_step_options
+
+        specs = scene_step_options(text, frame)
+        votes, elapsed = self.option_votes(specs, "default")
+        try:
+            steps = [{**step, "action": action} for step, action in zip(frame["steps"], votes, strict=True)]
+        except TiedDecision:
+            steps = []
+        return {"mode": "advice", "model": MODEL, "executed": False, "revision": frame["revision"],
+                "scene_id": frame["scene"]["id"], "observed_at": frame["observed_at"],
+                "inference_ms": elapsed, "steps": steps}
 
     def option_votes(self, specs, role):
         from home_target_score import option_probabilities, score_option_rows
@@ -736,6 +759,8 @@ class Handler(BaseHTTPRequestHandler):
                 result = self.server.score(text, reference)
             elif "scene_catalog" in observation:
                 result = self.server.score.room_with_scenes(text, observation)
+            elif "scene_steps" in observation:
+                result = self.server.score.score_scene_steps(text, observation["scene_steps"])
             elif "scenes" in observation:
                 result = self.server.score.registered_scene(text, observation)
             elif observation.get("request_purpose_only") is True:
