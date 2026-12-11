@@ -908,6 +908,39 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
                 ns["score_room"](object(), snap, raw, require_groups=True, **kwargs)
             failed.assert_called_once()
 
+    def test_brightness_negotiation_preserves_employee_text_and_history_on_v4(self):
+        import httpx
+        from openai import BadRequestError
+        from unittest.mock import Mock
+
+        ns = self.route.__globals__
+        snap = {"observed_at": "2026-12-11T01:00:00Z", "devices": []}
+        raw = "  调亮五个点。 "
+        context = {"step_pp": 10, "amounts": [{"literal": "五个点", "value": 5}]}
+        final = SimpleNamespace(text=json.dumps(dict(mode="advice", model="home-decision-9b",
+            observed_at=snap["observed_at"], executed=False, inference_ms=5, target="clarify", action="clarify")))
+        response = httpx.Response(400, request=httpx.Request("POST", "http://localhost/v1/chat/completions"))
+        for reason in ("unsupported residential observation schema", "invalid room brightness context"):
+            error = BadRequestError(reason, response=response, body={"message": reason})
+            score = Mock(side_effect=[error, final])
+            with patch.dict(ns, score_advice=score):
+                kwargs = dict(require_groups=True, events={}, latest=None, brightness=context)
+                if reason == "invalid room brightness context":
+                    with self.assertRaises(BadRequestError):
+                        ns["score_room"](object(), snap, raw, **kwargs)
+                    score.assert_called_once()
+                    continue
+                ns["score_room"](object(), snap, raw, **kwargs)
+            self.assertEqual(len(score.call_args_list), 2)
+            for call, schema in zip(score.call_args_list, ("v5", "v4")):
+                header, body = call.args[1].split("\n", 1)
+                self.assertEqual(header, "residential.room.observation." + schema)
+                expected = dict(snap, latest_change=None, completed_power_changes=[])
+                if schema == "v5":
+                    expected["brightness_request"] = context
+                self.assertEqual(json.loads(body), expected)
+                self.assertEqual(call.args[2], raw)
+
     def test_model_read_is_rendered_even_when_the_message_quotes_a_field_command(self):
         from unittest.mock import Mock
         from langchain_core.messages import HumanMessage

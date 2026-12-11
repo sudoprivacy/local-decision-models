@@ -22,6 +22,7 @@ CHANNEL = b"residential.channel.score.v1\0"
 ROOM_CHANNEL = b"residential.room-channel.score.v1\0"
 PROPERTY = b"residential.property.score.v1\0"
 ROOM_KELVIN = b"residential.room-kelvin.score.v1\0"
+ROOM_BRIGHTNESS = b"residential.room-brightness.score.v1\0"
 ROOM_BACKLIGHT = b"residential.room-backlight.score.v1\0"
 
 
@@ -31,6 +32,37 @@ def valid_property_value(prop, value):
     if prop == "brightness_percent":
         return type(value) is int and 1 <= value <= 100
     return prop == "color_temperature_kelvin" and type(value) is int and 2700 <= value <= 6500
+
+
+# Extract units and numeric spans only. The room model determines their role.
+_BRIGHTNESS_AMOUNT = re.compile(
+    r"(?<![0-9A-Za-z.,+负−一二两三四五六七八九十百千零点\-])"
+    r"([+负−\-]?(?:[0-9]+(?:[.,][0-9]+)*(?:[eE][+\-]?[0-9]+)?|[一二两三四五六七八九十百千零点]+))\s*(个百分点|个点|[%％]|成)"
+)
+_BRIGHTNESS_DIGITS = {v: i for i, v in enumerate("零一二三四五六七八九")} | {"两": 2}
+
+
+def brightness_mentions(text):
+    # Folding only these one-codepoint forms keeps offsets in the original text.
+    folded = text.translate(str.maketrans("０１２３４５６７８９％．，＋－", "0123456789%.,+-"))
+    values = []
+    for match in _BRIGHTNESS_AMOUNT.finditer(folded):
+        n, unit = match.groups()
+        value = None
+        if n.isascii() and n.isdigit() and len(n) <= 3:
+            value = int(n)
+        elif n in _BRIGHTNESS_DIGITS:
+            value = _BRIGHTNESS_DIGITS[n]
+        elif n == "一百":
+            value = 100
+        elif re.fullmatch("[一二两三四五六七八九]?十[一二三四五六七八九]?", n):
+            tens, ones = n.split("十")
+            value = _BRIGHTNESS_DIGITS.get(tens, 1) * 10 + _BRIGHTNESS_DIGITS.get(ones, 0)
+        if value is not None and unit == "成":
+            value *= 10
+        literal = text[match.start():match.end()]
+        values.append({"literal": literal, "value": value if value is not None and 1 <= value <= 100 else None})
+    return values
 
 
 def open_kelvin_command(text):
@@ -199,6 +231,29 @@ def verify_channel(key_file, advice, context):
 
 
 def verify_property(key_file, advice, context, text):
+    if isinstance(advice, dict) and "brightness_mode" in advice:
+        _verify(key_file, advice, context, {"target", "name", "property", "before", "goal",
+                                           "brightness_mode", "amount", "literal"}, ROOM_BRIGHTNESS)
+        mode, amount, literal = advice["brightness_mode"], advice["amount"], advice["literal"]
+        before, goal = advice["before"], advice["goal"]
+        if (advice["property"] != "brightness_percent"
+                or any(not isinstance(advice[k], str) or not 1 <= len(advice[k]) <= 50 for k in ("target", "name"))
+                or not valid_property_value("brightness_percent", amount)
+                or advice["model_action"] != property_action("brightness_percent", before, goal)):
+            raise ValueError("Invalid room brightness receipt")
+        if mode in ("up_default", "down_default"):
+            if literal is not None or brightness_mentions(text):
+                raise ValueError("Unexpected literal for a household brightness step")
+        elif mode in ("up_by", "down_by", "set"):
+            if {"literal": literal, "value": amount} not in brightness_mentions(text):
+                raise ValueError("Selected brightness amount differs from the employee message")
+        else:
+            raise ValueError("Unknown brightness adjustment")
+        expected = (amount if mode == "set" else min(100, before + amount) if mode in ("up_default", "up_by")
+                    else max(1, before - amount))
+        if expected != goal:
+            raise ValueError("Brightness goal differs from signed operation")
+        return advice
     if isinstance(advice, dict) and "room_backlight" in advice:
         _verify(key_file, advice, context, {"target", "name", "property", "before", "goal", "room_backlight"},
                 ROOM_BACKLIGHT)

@@ -775,10 +775,21 @@ BATCH_STOP_REASONS = {
 
 
 def request_property(policy, message, text, rows, row, decision, *, prepare_kelvin=False, prepared_advice=None):
-    from .lamp_score_receipt import PROPERTY, ROOM_BACKLIGHT, ROOM_KELVIN, policy_context, property_command, sign, verify_property
+    from .lamp_score_receipt import PROPERTY, ROOM_BACKLIGHT, ROOM_BRIGHTNESS, ROOM_KELVIN, policy_context, property_command, sign, verify_property
 
     selected = decision.get("room_kelvin")
-    if "room_backlight" in decision:
+    if "room_brightness" in decision:
+        change = decision["room_brightness"]
+        if (not isinstance(change, dict) or set(change) != {"before", "goal", "mode", "amount", "literal"}
+                or prepare_kelvin or prepared_advice is not None
+                or any(key in decision for key in ("room_kelvin", "room_backlight", "room_contact", "curtain_position"))
+                or row["product_type"] != 3 or decision.get("target") != row["label"]
+                or type(change["before"]) is not int or change["before"] != row["state"].get("brightness_percent")
+                or (change["mode"] in ("up_default", "down_default")
+                    and change["amount"] != policy.get("brightness_step_pp", 10))):
+            return "模型的亮度建议与现场读数或家庭步长不一致。"
+        command = (row.get("display_name"), "brightness_percent", change["goal"])
+    elif "room_backlight" in decision:
         flip = decision["room_backlight"]
         if (not isinstance(flip, dict) or set(flip) != {"before", "goal"} or "room_kelvin" in decision
                 or prepare_kelvin or prepared_advice is not None or row["product_type"] not in (7, 13)
@@ -818,7 +829,10 @@ def request_property(policy, message, text, rows, row, decision, *, prepare_kelv
         key = policy["property_web_score_key_file"]
         ctx = policy_context(**body, policy_digest=policy["property_policy_sha256"])
         domain = PROPERTY
-        if "room_backlight" in decision:
+        if "room_brightness" in decision:
+            domain = ROOM_BRIGHTNESS
+            advice.update(brightness_mode=change["mode"], amount=change["amount"], literal=change["literal"])
+        elif "room_backlight" in decision:
             domain = ROOM_BACKLIGHT
             advice["room_backlight"] = True
         elif selected is not None:
@@ -1322,7 +1336,7 @@ def current_room_history(policy, snapshot, message, history):
     return room_power_history.observed(policy, message, history_ids, history_bindings(policy, snapshot))
 
 
-def score_room(request, snapshot, text, *, require_groups, events=None, latest=None, legacy_writer=False):
+def score_room(request, snapshot, text, *, require_groups, events=None, latest=None, legacy_writer=False, brightness=None):
     model_room = {"devices": snapshot["devices"], "observed_at": snapshot["observed_at"]}
     versions = ["v4"]
     if events is None:
@@ -1330,11 +1344,15 @@ def score_room(request, snapshot, text, *, require_groups, events=None, latest=N
         versions = ["v3"] if legacy_writer else ["v4", "v3"]
         if not require_groups:
             versions.append("v2")
+    if brightness is not None and not legacy_writer:
+        versions.insert(0, "v5")
     for version in versions:
         observation = model_room
-        if version == "v4":
+        if version in ("v4", "v5"):
             observation = dict(model_room, completed_power_changes=[event for _, event in (events or {}).values()],
                                latest_change=latest)
+            if version == "v5":
+                observation["brightness_request"] = brightness
         try:
             answer = score_advice(request, f"residential.room.observation.{version}\n" +
                                   json.dumps(observation, ensure_ascii=False), text)
@@ -1466,8 +1484,17 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
         return chat_reply(snapshot)
     try:
         events, latest = current_room_history(policy, snapshot, message, history) if with_history else (None, None)
+        brightness_options = {}
+        if policy.get("property_control") is True and policy.get("property_web_score_key_file"):
+            from .lamp_score_receipt import brightness_mentions
+
+            step = policy.get("brightness_step_pp", 10)
+            if type(step) is not int or not 1 <= step <= 100:
+                raise ValueError("Invalid registered brightness step")
+            brightness_options["brightness"] = {"step_pp": step, "amounts": brightness_mentions(text)}
         result = timed_call(timings, "room_model", score_room, request, snapshot, text, require_groups=groups_enabled,
-                            events=events, latest=latest, legacy_writer=policy.get("legacy_field_transport") is True)
+                            events=events, latest=latest, legacy_writer=policy.get("legacy_field_transport") is True,
+                            **brightness_options)
         target, action = result["target"], result["action"]
         if target is None and action == "help_request":
             topics = {
@@ -1550,6 +1577,12 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
         row, = (r for r in snapshot["devices"] if r["label"] == target)
         if action in ("read", "read_lux", "read_motion"):
             return room_read_reply(policy, snapshot, row, result)
+        if "room_brightness" in result:
+            if policy.get("property_control") is not True or not policy.get("property_web_score_key_file"):
+                return chat_reply("当前会话尚未登记灯具亮度控制。")
+            if not room_sample_current(snapshot):
+                return chat_reply("灯具亮度读数已过期，请重新读取。")
+            return chat_reply(request_property(policy, message, text, snapshot["devices"], row, result))
         if "room_backlight" in result:
             if policy.get("property_control") is not True or not policy.get("property_web_score_key_file"):
                 return chat_reply("当前会话尚未启用整房背光控制。")

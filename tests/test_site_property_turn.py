@@ -173,8 +173,9 @@ def employee_room(tmp_path, monkeypatch):
                         executed=False, inference_ms=1, lamp_name=room["lamp_name"], power_before=room["power"],
                         model_action="turn_on" if opening else "turn_off")))
                 assert len(room["devices"]) == 3 and messages[1].content == text
-                if "room_backlight" in model_fields:
-                    assert messages[0].content.startswith("residential.room.observation.v4\n")
+                if "room_backlight" in model_fields or "room_brightness" in model_fields:
+                    assert messages[0].content.startswith("residential.room.observation.v5\n")
+                    assert room["brightness_request"] == {"step_pp": 10, "amounts": scores.brightness_mentions(text)}
                     assert room["completed_power_changes"] == [] and room["latest_change"] is None
                 return SimpleNamespace(text=json.dumps(dict(model="home-decision-9b", mode="advice",
                     executed=False, observed_at=room["observed_at"], inference_ms=1, target=target, action=action,
@@ -405,3 +406,52 @@ def test_grounded_kelvin_receipt_binds_complete_amount_and_turn(tmp_path, raw, l
         scores.verify_property(key, signed, other, raw)
     with pytest.raises(ValueError):
         scores.verify_property(key, scores.sign(key, advice, context, scores.PROPERTY), context, raw)
+
+
+def test_brightness_receipt_checks_utterance_arithmetic_and_signature(tmp_path):
+    key = tmp_path / "score.key"
+    key.write_bytes(b"b" * 32)
+    raw = "请把阅读灯再调亮十个点。"
+    ctx = scores.policy_context("employee", "room", "m1", raw, "a" * 64)
+    advice = dict(mode="advice", model="home-decision-9b", executed=False, inference_ms=10,
+                  target="灯1", name="阅读灯", property="brightness_percent", before=40, goal=50,
+                  brightness_mode="up_by", amount=10, literal="十个点", model_action="brighten")
+    signed = scores.sign(key, advice, ctx, scores.ROOM_BRIGHTNESS)
+    assert scores.verify_property(key, signed, ctx, raw) == signed
+    for change in ({"goal": 51}, {"literal": "五个点"}, {"brightness_mode": "up_default", "literal": None},
+                   {"model_action": "dim"}, {"amount": True}):
+        with pytest.raises(ValueError):
+            scores.verify_property(key, scores.sign(key, {**advice, **change}, ctx, scores.ROOM_BRIGHTNESS), ctx, raw)
+    other = scores.policy_context("employee", "room", "m2", raw, "a" * 64)
+    with pytest.raises(ValueError):
+        scores.verify_property(key, signed, other, raw)
+    with pytest.raises(ValueError):
+        scores.verify_property(key, scores.sign(key, advice, ctx, scores.PROPERTY), ctx, raw)
+
+
+def test_relative_brightness_uses_raw_message_and_restores_observed_properties(employee_room):
+    site = employee_room
+    for i, (raw, action, mode, before, goal, literal) in enumerate([
+        ("给阅读灯稍微添点光。", "brighten", "up_default", 40, 50, None),
+        ("阅读灯比现在暗十个点。", "dim", "down_by", 50, 40, "十个点"),
+    ]):
+        model = dict(before=before, goal=goal, mode=mode, amount=10, literal=literal)
+        reply = site.post(raw, "灯1", action, f"brightness-{i}", room_brightness=model)
+        result = json.loads(reply.split("\n\n")[1])
+        assert result["executed"] and result["gateway_ack"] and result["other_properties_unchanged"]
+        assert (result["property_before"], result["property_after"]) == (before, goal)
+        frame = json.loads(site.frames[-1])
+        assert frame["text"] == raw and frame["advice"]["brightness_mode"] == mode
+        assert site_property_turn.property_turn(site.config, frame, lambda: True) == result
+        assert len(site.dispatches) == i + 1
+    assert site.mock.nodes == site.original
+
+
+@pytest.mark.parametrize("text,literal,value", [
+    ("增加十五个百分点", "十五个百分点", 15), ("现在四成", "四成", 40),
+    ("调整到１０％", "１０％", 10), ("调整到105%", "105%", None),
+    ("调整到1.5%", "1.5%", None), ("增加-5个百分点", "-5个百分点", None),
+    ("调到1e2%", "1e2%", None), ("调到三十五成", "三十五成", None),
+])
+def test_brightness_mentions_preserve_whole_quantity(text, literal, value):
+    assert scores.brightness_mentions(text) == [{"literal": literal, "value": value}]
