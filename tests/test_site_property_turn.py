@@ -161,10 +161,13 @@ def employee_room(tmp_path, monkeypatch):
                    "status": {"host": "127.0.0.1", "port": readers.server_port, "service_key": read_key.decode()}}
         monkeypatch.setattr(web, "registered_model", lambda req, policy: True)
         frames = []
-        def post(text, target, action, ident, history=(), **model_fields):
+        model_calls = []
+        def post(text, target, action, ident, history=(), *, typed=False, **model_fields):
             def invoke(messages, *, config):
                 assert config["tags"] == ["nostream"]
-                if messages[0].content.startswith("residential.room.observation.v6\n") and "same_lamp_open" not in model_fields:
+                schema = messages[0].content.split("\n", 1)[0]
+                model_calls.append((schema, messages[1].content))
+                if schema == "residential.room.observation.v6" and not typed and "same_lamp_open" not in model_fields:
                     from httpx import Request, Response
                     from openai import BadRequestError
                     detail = "unsupported residential observation schema"
@@ -196,7 +199,7 @@ def employee_room(tmp_path, monkeypatch):
                 frames.append(body)
             return original_request(conn, method, url, body, headers or {}, **kwargs)
         monkeypatch.setattr(HTTPConnection, "request", capture)
-        yield SimpleNamespace(post=post, binding=binding, mock=mock, dispatches=dispatches, frames=frames,
+        yield SimpleNamespace(post=post, binding=binding, mock=mock, dispatches=dispatches, frames=frames, model_calls=model_calls,
                               config=config, original=original, web=web, turns=turns)
 
 
@@ -304,7 +307,8 @@ def test_typed_compound_binds_both_legs_and_replay(employee_room):
     raw = "先点亮阅读灯，再让它亮在２７００开尔文。"
     fields = dict(same_lamp_open=True, room_kelvin={"before": 4000, "goal": 2700, "literal": "２７００开尔文"})
     answer = room.post(raw, "灯1", "warmer", "two-actions", **fields)
-    assert '"status": "property_observed"' in answer
+    assert '"status": "property_observed"' in answer, answer
+    assert room.model_calls == [("residential.room.observation.v6", raw)]
     assert [frame["set"] for frame in room.dispatches] == [{"p": True}, {"ct": 2700}]
     recorded = json.loads(room.frames[-1])
     assert recorded["text"] == raw and recorded["advice"]["same_lamp_open"] is True
@@ -313,6 +317,33 @@ def test_typed_compound_binds_both_legs_and_replay(employee_room):
         with pytest.raises(PermissionError):
             site_property_turn.property_turn(room.config, changed, lambda: True)
     assert len(room.dispatches) == 2
+
+
+@pytest.mark.parametrize("changed_read", [{"power": True}, {"bound": False}, {"online": False}])
+def test_compound_stops_both_writes_when_named_lamp_changes(employee_room, monkeypatch, changed_read):
+    room = employee_room
+    room.mock.nodes[0]["params"]["p"] = False
+    room.binding.update(room_named_lamp_control=True, web_score_key_file=room.config["web_score_key_file"])
+    read = room.web.read_status
+    def changed_status(policy, **kwargs):
+        current = read(policy, **kwargs)
+        if kwargs.get("named_lamp"):
+            return {**current, **changed_read}
+        return current
+    monkeypatch.setattr(room.web, "read_status", changed_status)
+    raw = "阅读灯用2700K，顺便点亮它。"
+    reply = room.post(raw, "灯1", "warmer", "changed", same_lamp_open=True,
+                      room_kelvin={"before": 4000, "goal": 2700, "literal": "2700K"})
+    assert "尚未提交" in reply and not room.dispatches
+    assert room.model_calls == [("residential.room.observation.v6", raw)]
+
+
+def test_typed_response_without_kelvin_value_does_not_extract_one_from_employee_text(employee_room):
+    room = employee_room
+    raw = "把阅读灯的色温调到2700K"
+    room.post(raw, "灯1", "warmer", "missing-goal", typed=True)
+    assert room.model_calls == [("residential.room.observation.v6", raw)]
+    assert not room.frames and not room.dispatches
 
 
 def test_no_open_when_kelvin_missing_or_not_authorized(employee_room):

@@ -655,6 +655,37 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
             self.assertIn("不唯一", turn("关回去", "灯1", "turn_off", history=[old]))
             write.assert_not_called()
 
+    def test_compound_primary_power_uses_verified_room_score_after_a_fresh_read(self):
+        from datetime import UTC, datetime
+        from unittest.mock import Mock
+        ns = self.route.__globals__
+        scores = importlib.import_module("office_middleware_test.lamp_score_receipt")
+        key = self.binding.with_suffix(".key")
+        key.write_bytes(b"primary-fixture-key" * 3)
+        policy = dict(actor="employee", thread="chat", web_score_key_file=str(key))
+        row = dict(label="灯1", display_name="演示灯", demo_lamp=True)
+        snapshot = dict(observed_at=datetime.now(UTC).isoformat(), devices=[row])
+        scored = dict(mode="advice", model="home-decision-9b", action="warmer", executed=False,
+                      same_lamp_open=True, inference_ms=18)
+        command, raw = "打开办公室演示灯", "点亮演示灯，再调到2700K"
+        field, read = Mock(), Mock(return_value=dict(online=True, power=False))
+        with patch.dict(ns, request_lamp=field, read_status=read):
+            def submit():
+                return ns["open_scored_compound"](None, policy, "m", raw, [], command, snapshot, row, scored, True)
+            submit()
+            read.assert_called_once_with(policy, lamp_observation=True)
+            kwargs = field.call_args.kwargs
+            self.assertTrue(kwargs["recheck_open"])
+            self.assertIs(kwargs["room_power"], False)
+            self.assertEqual(kwargs["employee_text"], raw)
+            ctx = scores.lamp_context("employee", "chat", "m", command)
+            signed = scores.verify(key, kwargs["prepared_score"], ctx, False)
+            self.assertEqual(signed["model_action"], "turn_on")
+            field.reset_mock()
+            read.return_value = dict(online=True, power=True)
+            submit()
+            field.assert_not_called()
+
     def test_legacy_named_score_is_bound_to_the_selected_handle_and_wire_action(self):
         from datetime import UTC, datetime
         from unittest.mock import Mock

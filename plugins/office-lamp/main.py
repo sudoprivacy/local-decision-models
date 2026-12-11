@@ -806,6 +806,9 @@ def request_property(policy, message, text, rows, row, decision, *, prepare_kelv
                 or type(selected["before"]) is not int or selected["before"] != row["state"].get("color_temperature_kelvin")):
             return "模型的色温建议与本次灯具读数不一致。"
         command = (row.get("display_name"), "color_temperature_kelvin", selected["goal"])
+    elif decision.get("compound_kelvin_supported"):
+        # The typed room model supplies the selected property and value itself.
+        return None
     else:
         command = property_command(text)
     if command is None:
@@ -901,9 +904,10 @@ def request_property(policy, message, text, rows, row, decision, *, prepare_kelv
         conn.close()
 
 
-def open_with_kelvin(request, policy, message, text, rows, row, decision, history, name):
+def open_with_kelvin(request, policy, message, text, snapshot, row, decision, history, name):
     from .lamp_score_receipt import named_command
 
+    rows = snapshot["devices"]
     if policy.get("property_control") is not True:
         return chat_reply("当前员工会话尚未启用灯具色温控制。这条组合请求停在预览。")
     opening = "打开办公室" + name
@@ -922,7 +926,11 @@ def open_with_kelvin(request, policy, message, text, rows, row, decision, histor
     initial, signed = prepared
     power_reply = None
     if not initial["p"]:
-        power_reply = request_lamp(request, policy, message, history, opening, recheck_open=True, employee_text=text)
+        if decision.get("same_lamp_open") is True:
+            power_reply = open_scored_compound(request, policy, message, text, history, opening,
+                                               snapshot, row, decision, demo)
+        else:
+            power_reply = request_lamp(request, policy, message, history, opening, recheck_open=True, employee_text=text)
         reply = power_reply.result[0]
         try:
             native = json.loads(reply.content.rsplit("\n\n", 1)[-1])
@@ -965,6 +973,31 @@ def sign_named_room_power(policy, message, field_text, named, result, *, action=
     advice.update(model_action=result["action"] if action is None else action, lamp_name=named["name"], power_before=named["power"])
     context = lamp_context(policy["actor"], policy["thread"], message, field_text, named.get("target_handle"))
     return sign(policy["web_score_key_file"], advice, context, NAMED_LAMP)
+
+
+def open_scored_compound(request, policy, message, text, history, opening, snapshot, row, decision, demo):
+    """Bind the power part of an already checked V6 decision to the same field lamp."""
+    named = None
+    if demo:
+        signed = primary_room_score(policy, message, opening, snapshot, {**decision, "action": "turn_on"}, {})
+        if not isinstance(signed, dict):
+            return chat_reply(signed or "演示灯读数已过期，本次未发令。")
+    else:
+        name = row["display_name"]
+        named = read_status(policy, named_lamp=name)
+        original = snapshot.get("lamp_bindings", {}).get(name)
+        if (not isinstance(named, dict) or named.get("name") != name or named.get("bound") is not True
+                or named.get("online") is not True or named.get("power") is not False
+                or (original is not None and (original.get("bound") is not True
+                    or named.get("target_handle") != original.get("target_handle")))
+                or not room_sample_current(snapshot)):
+            return chat_reply("复读未能核实组合请求中的同一盏灯和关闭状态，本次未发令。")
+        try:
+            signed = sign_named_room_power(policy, message, opening, named, decision, action="turn_on")
+        except (OSError, ValueError):
+            return chat_reply("未能签发组合请求中目标灯的开灯回执，未发令。")
+    return request_lamp(request, policy, message, history, opening, recheck_open=True, employee_text=text,
+                        room_named=named, room_power=False, prepared_score=signed)
 
 
 def room_power_turn(request, policy, message, text, history, snapshot, row, result, goal, timings, *, restoring=False):
@@ -1590,7 +1623,7 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
                     or any(k in result for k in ("room_brightness", "room_backlight", "room_contact", "curtain_position"))
                     or not room_sample_current(snapshot)):
                 return chat_reply("本条开灯和调色温建议与现场读数不符，请重新查询。")
-            return open_with_kelvin(request, policy, message, text, snapshot["devices"], row, result,
+            return open_with_kelvin(request, policy, message, text, snapshot, row, result,
                                    history, row["display_name"])
         if "room_brightness" in result:
             if policy.get("property_control") is not True or not policy.get("property_web_score_key_file"):
@@ -1625,7 +1658,7 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
             from .lamp_score_receipt import open_kelvin_command
             compound = open_kelvin_command(text)
             if compound:
-                return open_with_kelvin(request, policy, message, text, snapshot["devices"], row, result, history,
+                return open_with_kelvin(request, policy, message, text, snapshot, row, result, history,
                                         compound[0])
             return chat_reply("请指定一盏灯和一个 2700–6500 K 的目标色温，例如「打开阅读灯 色温调到3800K」。")
         if "room_kelvin" in result and not room_sample_current(snapshot):
