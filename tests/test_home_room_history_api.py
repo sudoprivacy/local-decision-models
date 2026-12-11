@@ -81,3 +81,33 @@ def test_v4_adjustment_review_preserves_raw_text_and_remains_advisory(monkeypatc
     advice = model.observed_room(raw, incoming)
     assert advice["action"] == "explain" and advice["about_action"] == "position"
     assert advice["executed"] is False and advice["observed_at"] == incoming["observed_at"]
+
+def test_v5_keeps_the_declared_step_and_numeric_spans_from_the_original_employee_text():
+    raw = "  阅读灯从35%向上加5个百分点。  "
+    request = {"step_pp": 10, "amounts": [{"literal": "35%", "value": 35}, {"literal": "5个百分点", "value": 5}]}
+    def read(value):
+        incoming = [{"role": "system", "content": provider.ROOM_BRIGHTNESS_PREFIX + json.dumps(
+            {**observation(), "brightness_request": value})}, {"role": "user", "content": raw}]
+        return provider.read_observation(incoming)
+    assert read(request)["brightness_request"] == request
+    for invalid in (dict(request, step_pp=True), dict(request, step_pp=0),
+                    dict(request, amounts=request["amounts"][::-1]),
+                    dict(request, amounts=[{"literal": "7个百分点", "value": 7}])):
+        with pytest.raises(ValueError):
+            read(invalid)
+
+
+def test_relative_brightness_requires_room_direction_quantity_and_current_lamp():
+    from home_room_brightness import ground_brightness
+    room = {"devices": [{"label": "A", "product_type": 3, "online": True,
+                         "state": {"power": True, "brightness_percent": 40}}]}
+    plan = {"target": "A", "action": "brighten", "inference_ms": 2}
+    def ground(action, mode, amounts=(), step=10):
+        return ground_brightness({**plan, "action": action}, "员工原话", room,
+                {"step_pp": step, "amounts": list(amounts)}, lambda *args: (mode, 3))
+    assert ground("brighten", "up_default", step=5)["room_brightness"]["goal"] == 45
+    assert ground("dim", "up_default")["action"] == "clarify"
+    assert ground("brighten", "up_by")["action"] == "clarify"
+    assert ground("brighten", "up_default", [{"literal":"20%", "value":20}])["action"] == "clarify"
+    room["devices"][0]["state"]["power"] = False
+    assert ground("brighten", "up_default") == plan

@@ -25,6 +25,7 @@ ROOM_OBSERVATION_PREFIX = "residential.room.observation.v1\n"
 ROOM_INVENTORY_PREFIX = "residential.room.observation.v2\n"
 ROOM_GROUP_PREFIX = "residential.room.observation.v3\n"
 ROOM_HISTORY_PREFIX = "residential.room.observation.v4\n"
+ROOM_BRIGHTNESS_PREFIX = "residential.room.observation.v5\n"
 REQUEST_PURPOSE_PREFIX = "residential.request.purpose.v1\n"
 CHANNEL_OBSERVATION_PREFIX = "residential.channel.observation.v1\n"
 
@@ -44,7 +45,7 @@ def read_observation(messages):
         raise ValueError("one observation and one user turn required")
     if not frames[0].startswith((
         REQUEST_PURPOSE_PREFIX, OBSERVATION_PREFIX, CURTAIN_OBSERVATION_PREFIX, DEVICE_QUERY_PREFIX,
-        CHANNEL_OBSERVATION_PREFIX, ROOM_OBSERVATION_PREFIX, ROOM_INVENTORY_PREFIX, ROOM_GROUP_PREFIX, ROOM_HISTORY_PREFIX,
+        CHANNEL_OBSERVATION_PREFIX, ROOM_OBSERVATION_PREFIX, ROOM_INVENTORY_PREFIX, ROOM_GROUP_PREFIX, ROOM_HISTORY_PREFIX, ROOM_BRIGHTNESS_PREFIX,
     )):
         raise ValueError("unsupported residential observation schema")
     if frames[0].startswith(REQUEST_PURPOSE_PREFIX):
@@ -52,22 +53,27 @@ def read_observation(messages):
                 or json.loads(frames[0][len(REQUEST_PURPOSE_PREFIX):]) != {}):
             raise ValueError("expected a request purpose frame without observations")
         return {"request_purpose_only": True}
-    if frames[0].startswith((ROOM_OBSERVATION_PREFIX, ROOM_INVENTORY_PREFIX, ROOM_GROUP_PREFIX, ROOM_HISTORY_PREFIX)):
+    if frames[0].startswith((ROOM_OBSERVATION_PREFIX, ROOM_INVENTORY_PREFIX, ROOM_GROUP_PREFIX, ROOM_HISTORY_PREFIX, ROOM_BRIGHTNESS_PREFIX)):
         from home_room_selection import room_state
 
         prefix, payload = frames[0].split("\n", 1)
         obs = json.loads(payload)
-        if prefix + "\n" == ROOM_HISTORY_PREFIX:
+        if prefix + "\n" in (ROOM_HISTORY_PREFIX, ROOM_BRIGHTNESS_PREFIX):
             from home_recovery_review import indexed_power_changes
 
+            extra = {"brightness_request"} if prefix + "\n" == ROOM_BRIGHTNESS_PREFIX else set()
             if (messages[0].get("role") != "system" or messages[1].get("role") != "user"
                     or not isinstance(obs, dict)
-                    or set(obs) != {"devices", "observed_at", "completed_power_changes", "latest_change"}):
+                    or set(obs) != {"devices", "observed_at", "completed_power_changes", "latest_change"} | extra):
                 raise ValueError("expected a room observation and its completed power changes")
             changes, latest = obs.pop("completed_power_changes"), obs.pop("latest_change")
+            brightness = {}
+            if extra:
+                from home_room_brightness import validate_brightness_request
+                brightness["brightness_request"] = validate_brightness_request(obs.pop("brightness_request"), last_user_text(messages))
             room_state(obs)
             indexed_power_changes(obs["devices"], changes, latest)
-            return {**obs, "completed_power_changes": changes, "latest_change": latest,
+            return {**obs, **brightness, "completed_power_changes": changes, "latest_change": latest,
                     "include_inventory": True, "include_groups": True}
         room_state(obs)
         if prefix + "\n" in (ROOM_INVENTORY_PREFIX, ROOM_GROUP_PREFIX):
@@ -402,7 +408,8 @@ class Scorer:
                 if getattr(args, "score_request_purpose", False):
                     from home_room_request_purpose import select_purpose_action
                     selected = select_purpose_action(
-                        *history, ground_kelvin=getattr(args, "ground_room_kelvin", False),
+                        *history, brightness_request=snapshot.get("brightness_request"),
+                        ground_kelvin=getattr(args, "ground_room_kelvin", False),
                         choose_purpose=partial(choose, purpose=True) if getattr(args, "purpose_adapter", None) else None,
                         choose_pair=paired if getattr(args, "batch_kelvin_roles", False) else None,
                         ground_panel=getattr(args, "ground_room_panel", False),
