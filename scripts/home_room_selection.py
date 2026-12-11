@@ -644,6 +644,9 @@ def verify_single_lamp_scope(text, snapshot, choose, member_batch, target, actio
     elapsed += cost
     proposed = {row["label"]: role for row, role in zip(lamps, votes, strict=True) if role != "preserve"}
     if proposed == {target: action}:
+        lamp = next(row for row in lamps if row["label"] == target)
+        if lamp.get("online") is True and lamp["state"].get("power") is (action == "turn_on"):
+            action = "keep"
         return {"target": target, "action": action, "inference_ms": elapsed}
     if len(proposed) >= 2 and set(proposed.values()) == {action}:
         # The original model votes belong to this request and ordered inventory.

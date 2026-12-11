@@ -303,6 +303,18 @@ def test_bound_role_is_visible_to_the_model_but_does_not_change_member_identity(
     assert roles == ["preserve", "turn_on", "preserve"]
 
 
+@pytest.mark.parametrize(("power", "goal", "expected"), [
+    (True, "turn_on", "keep"), (False, "turn_off", "keep"),
+    (False, "turn_on", "turn_on"), (True, "turn_off", "turn_off")])
+def test_verified_single_power_uses_observed_state(power, goal, expected):
+    from home_room_selection import verify_single_lamp_scope
+
+    row = dict(device("甲", 3), online=True, state={"power": power})
+    result = verify_single_lamp_scope("原话", {"devices": [row]}, None,
+                                      lambda text, names: ([goal], 3), "甲", goal, 5)
+    assert result == {"target": "甲", "action": expected, "inference_ms": 8}
+
+
 def test_two_named_lamps_from_different_families_are_a_reviewable_subset():
     names = dict(A="灯带1", B="灯带2", C="门灯", D="桌灯")
     text = "灯带2和桌灯都关一下，其他不用跟着动。"
