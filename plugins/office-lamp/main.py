@@ -579,6 +579,20 @@ def request_channel_change(policy, message, text, label, number, goal, advice):
         conn.close()
 
 
+def registered_channels(devices, target):
+    choices = []
+    for device in devices:
+        if (device["product_type"] not in (7, 13) or device["online"] is not True
+                or target not in (None, "clarify", device["label"])):
+            continue
+        channels = device["state"].get("channel_power")
+        if channels:
+            choices.append(f"{device['label']}登记第{'、'.join(sorted(channels))}路")
+    if choices:
+        return "未能确定具体通道。" + "；".join(choices) + "。请核对名称和路号。"
+    return None
+
+
 def scoped_device_read(request, policy, text):
     if not registered_model(request, policy):
         return chat_reply("当前会话未连接登记的 DGX 住宅模型。")
@@ -595,13 +609,9 @@ def scoped_device_read(request, policy, text):
             return chat_reply("本次设备读数已过期，请重新查询。")
         target, action = result.get("target"), result["action"]
         if action == "clarify":
-            choices = []
-            for device in devices:
-                channels = device["state"].get("channel_power")
-                if device["product_type"] in (7, 13) and channels and target in (None, "clarify", device["label"]):
-                    choices.append(f"{device['label']}登记第{'、'.join(sorted(channels))}路")
+            choices = registered_channels(devices, target)
             if choices:
-                return chat_reply("未能确定所查设备或通道。" + "；".join(choices) + "。请核对名称和路号。")
+                return chat_reply(choices)
         row, = (device for device in devices if device["label"] == target)
         if ((row["product_type"] == 138 and action in ("read_motion", "read_lux"))
                 or (row["product_type"] in (7, 13) and action == "read")):
@@ -1689,6 +1699,10 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
                 and row["product_type"] == 3 and row["online"] is True and row["state"].get("power") is False):
             name = row.get("display_name") or target
             return chat_reply(f"{name}当前关着。如果要先开灯，请说「打开{name}」。", history_read=True)
+        if action == "clarify" and row["product_type"] in (7, 13) and room_sample_current(snapshot):
+            choices = registered_channels([row], target)
+            if choices:
+                return chat_reply(choices, history_read=True)
         if action in special:
             return chat_reply(special[action], history_read=True)
         if (not result.get("compound_kelvin_supported") and re.match(r"(?:请)?打开", text.strip())

@@ -2560,6 +2560,27 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
             fresh.assert_called_once_with({}, room=True, room_properties=True)
             writer.assert_not_called()
 
+    def test_room_clarification_lists_only_the_selected_online_panels_channels(self):
+        from datetime import datetime, timezone
+        from langchain_core.messages import AIMessage
+        from unittest.mock import Mock
+
+        ns = self.route.__globals__
+        stamp = datetime.now(timezone.utc).isoformat()
+        panel = dict(product_type=13, online=True, label="开关面板2", state={"channel_power": {"1": True, "2": False}})
+        other = dict(product_type=7, online=True, label="继电器1", state={"channel_power": {"1": True}})
+        receipt = dict(mode="advice", model="home-decision-9b", executed=False, target=panel["label"],
+                       action="clarify", observed_at=stamp, inference_ms=7)
+        model = SimpleNamespace(model_name="home-decision-9b", openai_api_base="http://127.0.0.1:18769/v1",
+                                invoke=Mock(return_value=AIMessage(content=json.dumps(receipt))))
+        request = SimpleNamespace(model=model)
+        for online in (True, False):
+            snapshot = {"devices": [{**panel, "online":online},other], "observed_at":stamp}
+            with patch.dict(ns, {"read_status":Mock(return_value=snapshot)}):
+                reply = ns["route_room"](request, {}, "那块面板上第六路呢？", "m", []).result[0].content
+            self.assertEqual("开关面板2登记第1、2路" in reply, online)
+            self.assertNotIn("继电器1", reply)
+
     def test_scoped_query_scores_original_words_against_registered_devices(self):
         from datetime import datetime, timezone
         from langchain_core.messages import AIMessage
