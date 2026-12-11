@@ -284,6 +284,33 @@ def test_compound_power_uses_the_same_raw_text_and_enrolled_lamp(lit, action, ex
         assert "room_power_confirmation" not in answer
 
 
+@pytest.mark.parametrize("role", ["endpoint", "difference", "other"])
+def test_amount_gate_keeps_original_utterance_and_checks_before_power(monkeypatch, role):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    import home_room_request_purpose
+    from home_room_kelvin import amount_question
+
+    raw = "  请给书桌灯通电，原来基础上增加2700K。 "
+    room = dict(observed_at="2026-12-11T01:00:00Z", devices=[
+        dict(label="灯1", product_type=3, online=True, display_name="书桌灯", state={"power": False})],
+        completed_power_changes=[], latest_change=None, compound_kelvin=True)
+    selected = dict(target="灯1", action="warmer", same_lamp_open=True, inference_ms=50,
+                    room_kelvin={"before": 4000, "goal": 2700, "literal": "2700K"})
+    monkeypatch.setattr(home_room_request_purpose, "select_purpose_action", Mock(return_value=selected))
+    scorer = object.__new__(preview.Scorer)
+    scorer.args = SimpleNamespace(score_request_purpose=True, kelvin_amount_adapter="test")
+    scorer.option_votes = Mock(return_value=(iter([role]), 17))
+    scorer.observed_power = Mock(return_value={"model_action": "turn_on", "inference_ms": 29})
+    result = scorer.observed_room(raw, room)
+    scorer.option_votes.assert_called_once_with([amount_question(raw, "2700K", 4000)], "amount")
+    if role == "endpoint":
+        assert result["room_power_confirmation"]["action"] == "turn_on" and result["inference_ms"] == 96
+    else:
+        scorer.observed_power.assert_not_called()
+        assert result["action"] == "clarify" and "room_kelvin" not in result and result["inference_ms"] == 67
+
+
 def test_unknown_room_schema_does_not_fall_back_to_the_synthetic_preview():
     messages = [
         {"role": "system", "content": "residential.room.observation.v7\n{}"},

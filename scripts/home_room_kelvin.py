@@ -22,6 +22,15 @@ def kelvin_mentions(text):
     return mentions
 
 
+def amount_question(raw, literal, before):
+    return ({"员工原话": raw, "原文里的数值": literal, "该灯原来色温K": before},
+            "员工说出的数值是什么意思？只在明确说调到该数值时选最终读数。", {
+                "endpoint": "调完后正好是这个绝对色温",
+                "difference": "比当前再增加或减少这个数",
+                "other": "没有唯一的新目标，数值是背景或尚不执行",
+            })
+
+
 def kelvin_mode_question(text, name):
     state = {"员工原话": text, "灯": name}
     modes = {

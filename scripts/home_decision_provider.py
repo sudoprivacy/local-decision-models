@@ -254,7 +254,8 @@ class Scorer:
 
             member_path = getattr(self.args, "member_adapter", None)
             self.room_adapters = RoomAdapters(engine.model, self.args.purpose_adapter, member_path,
-                                              compound_path=getattr(self.args, "compound_scope_adapter", None))
+                                              compound_path=getattr(self.args, "compound_scope_adapter", None),
+                                              amount_path=getattr(self.args, "kelvin_amount_adapter", None))
             if member_path:
                 engine.max_batch_size = 4
         if getattr(self.args, "choice_readout", False):
@@ -448,6 +449,16 @@ class Scorer:
                 if review_adjustments and snapshot.get("include_groups") and selected["action"] == "position":
                     from home_room_write_intent import check_adjustment_request, ground_curtain_position
                     selected = ground_curtain_position(check_adjustment_request(selected, text, choose), text, room, choose)
+            if (snapshot.get("compound_kelvin") and "room_kelvin" in selected
+                    and getattr(self.args, "kelvin_amount_adapter", None)):
+                from home_room_kelvin import amount_question
+
+                change = selected["room_kelvin"]
+                votes, cost = self.option_votes([amount_question(text, change["literal"], change["before"])], "amount")
+                elapsed = selected["inference_ms"] + cost
+                if next(votes) != "endpoint":
+                    selected = {"target": "clarify", "action": "clarify"}
+                selected = {**selected, "inference_ms": elapsed}
             if selected.get("same_lamp_open") is True:
                 selected = self.confirm_compound_power(text, room, selected)
         except TiedDecision as tie:
@@ -792,6 +803,7 @@ def main():
     parser.add_argument("--score-lamp-members", action="store_true",
                         help="Score each registered lamp before accepting an exact power group.")
     parser.add_argument("--compound-scope-adapter", type=Path, help="Optional V6 compound operation scope LoRA")
+    parser.add_argument("--kelvin-amount-adapter", type=Path, help="Check that a proposed V6 Kelvin value is an endpoint")
     parser.add_argument("--member-adapter", type=Path,
                         help="Score V4 lamp group members together with a dedicated LoRA and JEV head.")
     member_mode = parser.add_mutually_exclusive_group()
@@ -824,6 +836,8 @@ def main():
         args.purpose_adapter = args.curtain_adapter
     if args.compound_scope_adapter and not (args.purpose_adapter and args.ground_room_kelvin):
         parser.error("--compound-scope-adapter requires --purpose-adapter and --ground-room-kelvin")
+    if args.kelvin_amount_adapter and not (args.purpose_adapter and args.ground_room_kelvin):
+        parser.error("--kelvin-amount-adapter requires --purpose-adapter and --ground-room-kelvin")
     if args.member_adapter and (not args.purpose_adapter or args.score_lamp_members):
         parser.error("--member-adapter requires --purpose-adapter and replaces --score-lamp-members")
     if (args.scope_only_members or args.relation_members) and not args.member_adapter:
