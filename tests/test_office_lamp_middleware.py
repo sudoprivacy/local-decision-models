@@ -922,7 +922,7 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
         response = httpx.Response(400, request=httpx.Request("POST", "http://localhost/v1/chat/completions"))
         for reason in ("unsupported residential observation schema", "invalid room brightness context"):
             error = BadRequestError(reason, response=response, body={"message": reason})
-            score = Mock(side_effect=[error, final])
+            score = Mock(side_effect=[error, error, final])
             with patch.dict(ns, score_advice=score):
                 kwargs = dict(require_groups=True, events={}, latest=None, brightness=context)
                 if reason == "invalid room brightness context":
@@ -931,12 +931,12 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
                     score.assert_called_once()
                     continue
                 ns["score_room"](object(), snap, raw, **kwargs)
-            self.assertEqual(len(score.call_args_list), 2)
-            for call, schema in zip(score.call_args_list, ("v5", "v4")):
+            self.assertEqual(len(score.call_args_list), 3)
+            for call, schema in zip(score.call_args_list, ("v6", "v5", "v4")):
                 header, body = call.args[1].split("\n", 1)
                 self.assertEqual(header, "residential.room.observation." + schema)
                 expected = dict(snap, latest_change=None, completed_power_changes=[])
-                if schema == "v5":
+                if schema in ("v6", "v5"):
                     expected["brightness_request"] = context
                 self.assertEqual(json.loads(body), expected)
                 self.assertEqual(call.args[2], raw)

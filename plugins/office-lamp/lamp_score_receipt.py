@@ -22,6 +22,7 @@ CHANNEL = b"residential.channel.score.v1\0"
 ROOM_CHANNEL = b"residential.room-channel.score.v1\0"
 PROPERTY = b"residential.property.score.v1\0"
 ROOM_KELVIN = b"residential.room-kelvin.score.v1\0"
+ROOM_OPEN_KELVIN = b"residential.room-open-kelvin.score.v1\0"
 ROOM_BRIGHTNESS = b"residential.room-brightness.score.v1\0"
 ROOM_BACKLIGHT = b"residential.room-backlight.score.v1\0"
 
@@ -276,7 +277,14 @@ def verify_property(key_file, advice, context, text):
 
 
 def verify_room_kelvin(key_file, advice, context, text):
-    _verify(key_file, advice, context, {"target", "name", "property", "before", "goal", "kelvin_literal"}, ROOM_KELVIN)
+    fields = {"target", "name", "property", "before", "goal", "kelvin_literal"}
+    domain = ROOM_KELVIN
+    if "same_lamp_open" in advice:
+        if advice["same_lamp_open"] is not True:
+            raise ValueError("Invalid compound lamp power action")
+        fields.add("same_lamp_open")
+        domain = ROOM_OPEN_KELVIN
+    _verify(key_file, advice, context, fields, domain)
     literal = advice["kelvin_literal"]
     if (advice["property"] != "color_temperature_kelvin"
             or any(not isinstance(advice[k], str) or not 1 <= len(advice[k]) <= 50 for k in ("target", "name"))

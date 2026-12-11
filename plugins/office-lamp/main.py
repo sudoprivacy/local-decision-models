@@ -775,7 +775,7 @@ BATCH_STOP_REASONS = {
 
 
 def request_property(policy, message, text, rows, row, decision, *, prepare_kelvin=False, prepared_advice=None):
-    from .lamp_score_receipt import PROPERTY, ROOM_BACKLIGHT, ROOM_BRIGHTNESS, ROOM_KELVIN, policy_context, property_command, sign, verify_property
+    from .lamp_score_receipt import PROPERTY, ROOM_BACKLIGHT, ROOM_BRIGHTNESS, ROOM_KELVIN, ROOM_OPEN_KELVIN, policy_context, property_command, sign, verify_property
 
     selected = decision.get("room_kelvin")
     if "room_brightness" in decision:
@@ -800,7 +800,8 @@ def request_property(policy, message, text, rows, row, decision, *, prepare_kelv
         command = (row["label"], "backlight_on", flip["goal"])
     elif "room_kelvin" in decision:
         if (not isinstance(selected, dict) or set(selected) != {"before", "goal", "literal"}
-                or prepare_kelvin or prepared_advice is not None or row["product_type"] != 3
+                or ((prepare_kelvin or prepared_advice is not None) and decision.get("same_lamp_open") is not True)
+                or row["product_type"] != 3
                 or decision.get("target") != row["label"]
                 or type(selected["before"]) is not int or selected["before"] != row["state"].get("color_temperature_kelvin")):
             return "模型的色温建议与本次灯具读数不一致。"
@@ -838,6 +839,9 @@ def request_property(policy, message, text, rows, row, decision, *, prepare_kelv
         elif selected is not None:
             domain = ROOM_KELVIN
             advice["kelvin_literal"] = selected["literal"]
+            if decision.get("same_lamp_open") is True:
+                domain = ROOM_OPEN_KELVIN
+                advice["same_lamp_open"] = True
         signed = prepared_advice if prepared_advice is not None else sign(key, advice, ctx, domain)
         body["advice"] = verify_property(key, signed, ctx, text)
     except (KeyError, OSError, ValueError, TypeError):
@@ -1345,13 +1349,13 @@ def score_room(request, snapshot, text, *, require_groups, events=None, latest=N
         if not require_groups:
             versions.append("v2")
     if brightness is not None and not legacy_writer:
-        versions.insert(0, "v5")
+        versions[:0] = ["v6", "v5"]
     for version in versions:
         observation = model_room
-        if version in ("v4", "v5"):
+        if version in ("v4", "v5", "v6"):
             observation = dict(model_room, completed_power_changes=[event for _, event in (events or {}).values()],
                                latest_change=latest)
-            if version == "v5":
+            if version in ("v5", "v6"):
                 observation["brightness_request"] = brightness
         try:
             answer = score_advice(request, f"residential.room.observation.{version}\n" +
@@ -1366,6 +1370,7 @@ def score_room(request, snapshot, text, *, require_groups, events=None, latest=N
             or result.get("model") != "home-decision-9b" or result.get("observed_at") != snapshot["observed_at"]
             or type(result.get("inference_ms")) is not int or result["inference_ms"] < 0):
         raise ValueError("unmatched room decision")
+    result["compound_kelvin_supported"] = version == "v6"
     return result
 
 
@@ -1577,6 +1582,16 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
         row, = (r for r in snapshot["devices"] if r["label"] == target)
         if action in ("read", "read_lux", "read_motion"):
             return room_read_reply(policy, snapshot, row, result)
+        if "same_lamp_open" in result:
+            if (result.get("compound_kelvin_supported") is not True or result["same_lamp_open"] is not True
+                    or row["product_type"] != 3 or row["online"] is not True
+                    or not row.get("display_name") or not isinstance(result.get("room_kelvin"), dict)
+                    or action not in ("warmer", "cooler", "keep")
+                    or any(k in result for k in ("room_brightness", "room_backlight", "room_contact", "curtain_position"))
+                    or not room_sample_current(snapshot)):
+                return chat_reply("本条开灯和调色温建议与现场读数不符，请重新查询。")
+            return open_with_kelvin(request, policy, message, text, snapshot["devices"], row, result,
+                                   history, row["display_name"])
         if "room_brightness" in result:
             if policy.get("property_control") is not True or not policy.get("property_web_score_key_file"):
                 return chat_reply("当前会话尚未登记灯具亮度控制。")
@@ -1605,7 +1620,8 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
             return chat_reply(f"{name}当前关着。如果要先开灯，请说「打开{name}」。", history_read=True)
         if action in special:
             return chat_reply(special[action], history_read=True)
-        if re.match(r"(?:请)?打开", text.strip()) and re.search(r"色温(?:调|设)", text):
+        if (not result.get("compound_kelvin_supported") and re.match(r"(?:请)?打开", text.strip())
+                and re.search(r"色温(?:调|设)", text)):
             from .lamp_score_receipt import open_kelvin_command
             compound = open_kelvin_command(text)
             if compound:

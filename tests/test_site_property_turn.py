@@ -164,10 +164,16 @@ def employee_room(tmp_path, monkeypatch):
         def post(text, target, action, ident, history=(), **model_fields):
             def invoke(messages, *, config):
                 assert config["tags"] == ["nostream"]
+                if messages[0].content.startswith("residential.room.observation.v6\n") and "same_lamp_open" not in model_fields:
+                    from httpx import Request, Response
+                    from openai import BadRequestError
+                    detail = "unsupported residential observation schema"
+                    response = Response(400, request=Request("POST", "http://127.0.0.1/v1/chat/completions"))
+                    raise BadRequestError(detail, response=response, body={"message": detail})
                 room = json.loads(messages[0].content.split("\n", 1)[1])
                 if "devices" not in room:
                     assert messages[1].content == text
-                    opening = text.startswith("打开办公室阅读灯")
+                    opening = text.startswith("打开办公室阅读灯") or model_fields.get("same_lamp_open") is True
                     assert opening or text == "关闭办公室阅读灯"
                     return SimpleNamespace(text=json.dumps(dict(model="home-decision-9b", mode="advice",
                         executed=False, inference_ms=1, lamp_name=room["lamp_name"], power_before=room["power"],
@@ -289,6 +295,24 @@ def test_combined_kelvin_uses_enrolled_legs_and_restores(employee_room, initial_
     assert room.mock.nodes == original
     assert replay_notice in room.post(text, "灯1", "warmer", "compound")
     assert len(room.dispatches) == 2 * len(transitions)
+
+
+def test_typed_compound_binds_both_legs_and_replay(employee_room):
+    room = employee_room
+    room.mock.nodes[0]["params"]["p"] = False
+    room.binding.update(room_named_lamp_control=True, web_score_key_file=room.config["web_score_key_file"])
+    raw = "先点亮阅读灯，再让它亮在２７００开尔文。"
+    fields = dict(same_lamp_open=True, room_kelvin={"before": 4000, "goal": 2700, "literal": "２７００开尔文"})
+    answer = room.post(raw, "灯1", "warmer", "two-actions", **fields)
+    assert '"status": "property_observed"' in answer
+    assert [frame["set"] for frame in room.dispatches] == [{"p": True}, {"ct": 2700}]
+    recorded = json.loads(room.frames[-1])
+    assert recorded["text"] == raw and recorded["advice"]["same_lamp_open"] is True
+    assert site_property_turn.property_turn(room.config, recorded, lambda: True)["gateway_ack"] is True
+    for changed in (dict(recorded, text=raw+"？"), dict(recorded, advice={k: v for k, v in recorded["advice"].items() if k != "same_lamp_open"})):
+        with pytest.raises(PermissionError):
+            site_property_turn.property_turn(room.config, changed, lambda: True)
+    assert len(room.dispatches) == 2
 
 
 def test_no_open_when_kelvin_missing_or_not_authorized(employee_room):
