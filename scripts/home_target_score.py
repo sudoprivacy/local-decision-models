@@ -7,6 +7,18 @@ import time
 from pathlib import Path
 
 
+def ordered_review_votes(first, second, choose, choose_pair):
+    """Yield (choice, cost) in review order, charging a shared forward once."""
+    if choose_pair is None:
+        yield choose(*first)
+        yield choose(*second)
+    else:
+        choices, elapsed = choose_pair(first, second)
+        choices = iter(choices)
+        yield next(choices), elapsed
+        yield next(choices), 0
+
+
 def digest(path):
     with Path(path).open("rb") as source:
         return hashlib.file_digest(source, "sha256").hexdigest()

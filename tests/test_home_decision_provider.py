@@ -543,6 +543,95 @@ def test_paired_scoring_restores_template_and_reports_a_tie_only_when_consumed(m
         next(votes)
 
 
+@pytest.mark.parametrize("entry,purpose_adapter", [("employee", True), ("employee", False), ("field", True)])
+def test_batched_curtain_review_keeps_model_inputs_adapter_and_goal(monkeypatch, entry, purpose_adapter):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    import home_target_score
+
+    raw = "  窗帘停在百分之一百  "
+    row = {"label": "窗帘1", "online": True, "product_type": 6,
+           "state": {"travel_calibrated": True, "position_percent": 10, "target_position_percent": 10}}
+    room = {"observed_at": "2026-12-10T08:00:00Z", "devices": [row], "completed_power_changes": [], "latest_change": None}
+    motor = {"online": True, "calibrated": True, "position": 10, "target": 10}
+    monkeypatch.setattr(home_target_score, "option_probabilities", lambda response: response)
+
+    def run(batched):
+        scorer = object.__new__(preview.Scorer)
+        scorer.args = SimpleNamespace(score_request_purpose=True, batch_independent_reviews=batched,
+                                      purpose_adapter="test-purpose" if purpose_adapter else None)
+        scorer.engine = SimpleNamespace(template=SimpleNamespace(truncation_strategy="raise"))
+        scorer.room_adapters = Mock()
+        calls = []
+        # Chosen indices follow the existing ordered prompts, including both delivery reviews.
+        selections = iter([0, 0, 3, 0, 1, 1] if entry == "employee" else [0, 0, 1, 1])
+        def forward(engine, rows):
+            role = scorer.room_adapters.select.call_args.args[0]
+            calls.append((role, rows))
+            output = []
+            for state, question in rows:
+                assert raw in state.values()
+                winner = next(selections)
+                output.append([int(i == winner) for i in range(len(question["options"]))])
+            return output, 3
+        monkeypatch.setattr(home_target_score, "score_option_rows", forward)
+        result = scorer.observed_room(raw, room) if entry == "employee" else scorer.observed_curtain(raw, motor)
+        assert list(selections) == []
+        goal = result["curtain_position"]["goal"] if entry == "employee" else result["proposed_position"]
+        assert goal == 100 and result["executed"] is False
+        assert result.pop("inference_ms") == 3 * len(calls)
+        return result, calls
+
+    serial, separate = run(False)
+    paired, batches = run(True)
+    assert serial == paired
+    assert len(batches) == len(separate) - 1
+    assert batches[-1][0] == ("purpose" if purpose_adapter else "default")
+    assert len(batches[-1][1]) == 2
+    assert [(role, row) for role, rows in batches for row in rows] == [
+        (role, row) for role, rows in separate for row in rows]
+
+
+@pytest.mark.parametrize("scope,confirmation,action", [
+    ("named", "exact", "turn_on"), ("named", "different", "clarify"), ("unknown", None, "clarify")
+])
+def test_paired_group_review_still_checks_exact_employee_members(scope, confirmation, action):
+    from types import SimpleNamespace
+
+    raw = "  打开所有灯带  "
+    names = ("灯带1", "筒灯", "灯带2", "射灯")
+    room = {"observed_at": "2026-12-10T08:00:00Z", "completed_power_changes": [], "latest_change": None,
+            "devices": [{"label": name, "product_type": 3, "online": True, "state": {"power": False}} for name in names]}
+    scorer = object.__new__(preview.Scorer)
+    scorer.args = SimpleNamespace(score_request_purpose=True, purpose_adapter="p", member_adapter="m",
+                                  ground_room_panel=True, relation_members=True,
+                                  batch_independent_reviews=True)
+    singles = iter(["operate", True, "lamp"] + ([confirmation] if confirmation else []))
+    def single(state, question, keys, **options):
+        assert raw in state.values()
+        vote = next(singles)
+        assert vote in keys
+        if vote == confirmation:
+            assert state["将被操作的全部设备"] == ["灯带1", "灯带2"]
+            assert state["其余会保持原状的灯"] == ["筒灯", "射灯"]
+        return vote, 2
+    scorer.choose = single
+    roles = []
+    def paired(specs, role):
+        roles.append(role)
+        assert len(specs) == 2 and all(raw in spec[0].values() for spec in specs)
+        votes = (["all", ("灯带1", "灯带2")] if role == "member"
+                 else [scope] + (["turn_on"] if scope == "named" else []))
+        assert all(vote in spec[2] for vote, spec in zip(votes, specs))
+        return iter(votes), 5
+    scorer.option_votes = paired
+    result = scorer.observed_room(raw, room)
+    assert roles == ["member", "default"] and list(singles) == []
+    assert result["action"] == action and result["executed"] is False
+    assert result.get("members") == (["灯带1", "灯带2"] if action == "turn_on" else None)
+    assert result["inference_ms"] == 16 + (2 if confirmation else 0)
+
+
 def test_request_without_observations_scores_the_original_words_and_cannot_execute():
     from unittest.mock import Mock
 

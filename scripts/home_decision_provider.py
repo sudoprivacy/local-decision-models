@@ -276,7 +276,7 @@ class Scorer:
             from home_prefill_graph import enable_prefill_graph
 
             enable_prefill_graph(engine.model)
-        if getattr(self.args, "batch_kelvin_roles", False):
+        if getattr(self.args, "batch_kelvin_roles", False) or getattr(self.args, "batch_independent_reviews", False):
             engine.max_batch_size = 2
         purpose_path = getattr(self.args, "purpose_adapter", None)
         scene_path = getattr(self.args, "scene_intent_adapter", None)
@@ -444,6 +444,8 @@ class Scorer:
         from home_room_selection import select_room_action
 
         elapsed = 0
+        args = getattr(self, "args", None)
+        batch_reviews = getattr(args, "batch_independent_reviews", False)
 
         def choose(inputs, question, options, **role):
             nonlocal elapsed
@@ -452,17 +454,16 @@ class Scorer:
             elapsed += latency
             return choice, latency
 
-        def paired(first, second):
+        def counted_votes(questions, role):
             nonlocal elapsed
-            votes, cost = self.kelvin_votes(first, second)
+            votes, cost = self.option_votes(questions, role)
             elapsed += cost
             return votes, cost
 
-        def member_votes(questions):
-            nonlocal elapsed
-            votes, cost = self.option_votes(questions, "member")
-            elapsed += cost
-            return votes, cost
+        def paired(first, second, *, role="default"):
+            return counted_votes((first, second), role)
+
+        member_votes = partial(counted_votes, role="member")
 
         def members(raw, names):
             from home_room_selection import lamp_member_question, lamp_relation_vote, lamp_scope_vote
@@ -471,26 +472,28 @@ class Scorer:
                 bound = [row.get("display_name", row["label"]) for row in snapshot["devices"]
                          if row["product_type"] == 3 and row.get("demo_lamp") is True]
                 demo_name = bound[0] if len(bound) == 1 else None
-                return lamp_relation_vote(raw, names, member_votes, choose, demo_name=demo_name)
+                return lamp_relation_vote(raw, names, member_votes, choose, demo_name=demo_name,
+                                          choose_pair=paired if batch_reviews else None)
             if getattr(self.args, "scope_only_members", False):
                 return lamp_scope_vote(raw, names, member_votes, choose)
             return member_votes([lamp_member_question(raw, names, name) for name in names])
 
         room = {"observed_at": snapshot["observed_at"], "devices": snapshot["devices"]}
-        review_adjustments = getattr(getattr(self, "args", None), "review_room_adjustments", False)
+        review_adjustments = getattr(args, "review_room_adjustments", False)
         try:
             if "completed_power_changes" in snapshot:
                 from home_recovery_review import state_source_proposal
 
-                args = getattr(self, "args", None)
                 history = (text, room, snapshot["completed_power_changes"], snapshot["latest_change"], choose)
                 if getattr(args, "score_request_purpose", False):
                     from home_room_request_purpose import select_purpose_action
+                    purpose_role = "purpose" if getattr(args, "purpose_adapter", None) else "default"
                     selected = select_purpose_action(
                         *history, brightness_request=snapshot.get("brightness_request"),
                         ground_kelvin=getattr(args, "ground_room_kelvin", False),
                         choose_purpose=partial(choose, purpose=True) if getattr(args, "purpose_adapter", None) else None,
                         choose_pair=paired if getattr(args, "batch_kelvin_roles", False) else None,
+                        choose_curtain_pair=partial(paired, role=purpose_role) if batch_reviews else None,
                         ground_panel=getattr(args, "ground_room_panel", False),
                         lamp_members=getattr(args, "score_lamp_members", False),
                         review_inventory=getattr(args, "review_room_inventory", False),
@@ -501,7 +504,7 @@ class Scorer:
                     )
                 elif review_adjustments:
                     from home_room_write_intent import select_adjustment_aware_action
-                    selected = select_adjustment_aware_action(*history)
+                    selected = select_adjustment_aware_action(*history, choose_pair=paired if batch_reviews else None)
                 else:
                     selected = state_source_proposal(*history)
             elif getattr(getattr(self, "args", None), "retain_room_v3", False):
@@ -514,7 +517,8 @@ class Scorer:
                                               lamp_members=getattr(getattr(self, "args", None), "score_lamp_members", False))
                 if review_adjustments and snapshot.get("include_groups") and selected["action"] in ("position", "open", "close"):
                     from home_room_write_intent import check_adjustment_request, ground_curtain_position
-                    selected = ground_curtain_position(check_adjustment_request(selected, text, choose), text, room, choose)
+                    selected = ground_curtain_position(check_adjustment_request(selected, text, choose), text, room,
+                                                       choose, choose_pair=paired if batch_reviews else None)
         except TiedDecision as tie:
             selected = {"target": "clarify", "action": "clarify", "inference_ms": elapsed + tie.elapsed_ms,
                         "reason": "tied_model_scores"}
@@ -586,8 +590,15 @@ class Scorer:
                 elapsed += cost
                 return choice, cost
 
+            def paired(first, second):
+                nonlocal elapsed
+                votes, cost = self.option_votes((first, second), "purpose")
+                elapsed += cost
+                return votes, cost
+
             try:
-                action, position = resolve_curtain_position(text, obs, choose)
+                batch_reviews = getattr(getattr(self, "args", None), "batch_independent_reviews", False)
+                action, position = resolve_curtain_position(text, obs, choose, choose_pair=paired if batch_reviews else None)
             except TiedDecision as tie:
                 elapsed += tie.elapsed_ms
                 action = "clarify"
@@ -859,6 +870,8 @@ def main():
                         help="Let the room scorer select an absolute Kelvin value and direction from the original text.")
     parser.add_argument("--batch-kelvin-roles", action="store_true",
                         help="Score the two independent Kelvin questions in one model forward.")
+    parser.add_argument("--batch-independent-reviews", action="store_true",
+                        help="Score named-group scope and direction together, and pair curtain confirmation orders.")
     parser.add_argument("--score-room-reads-together", action="store_true",
                         help="Rank all registered read targets in a single V4 target vote after read intent.")
     parser.add_argument("--review-room-inventory", action="store_true",
