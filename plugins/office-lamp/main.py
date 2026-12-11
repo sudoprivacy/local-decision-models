@@ -27,26 +27,9 @@ from openai import APIError, BadRequestError
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "host.docker.internal"}
 DEMO_OPEN_REQUESTS = {"打开办公室演示灯", "打开办公室的演示灯"}
 DEMO_RESTORE = "恢复办公室演示灯"
-SENSOR_QUERY = re.compile(
-    r"(?:请)?(?:查看|查询)办公室(?:的)?(移动照度传感器[1-9][0-9]?)(?:的)?(照度|移动状态)[。？?]?"
-)
-CHANNEL_QUERY = re.compile(
-    r"(?:请)?(?:查看|查询)办公室(?:的)?((双路继电器|开关面板)[1-9][0-9]?)(?:的)?第([1-6])路(?:的)?开关状态[。？?]?"
-)
 CHANNEL_COMMAND = re.compile(
     r"(?:请)?(闭合|断开)办公室(?:的)?((双路继电器|开关面板)([1-9][0-9]?))(?:的)?第([1-6])路(?:的)?(?:触点|接点)?[。！!]?"
 )
-
-
-def device_query(text):
-    sensor = SENSOR_QUERY.fullmatch(text.strip())
-    if sensor:
-        action = "read_illuminance" if sensor[2] == "照度" else "read_motion"
-        return "motion_lux_sensor", sensor[1], None, action
-    channel = CHANNEL_QUERY.fullmatch(text.strip())
-    if channel:
-        kind = "relay_channel" if channel[2] == "双路继电器" else "panel_channel"
-        return kind, channel[1], channel[3], "read_channel_power"
 
 
 def device_readback(rows, query, when):
@@ -94,7 +77,7 @@ def device_readback(rows, query, when):
 
 def read_status(
     policy, *, all_devices=False, curtain_observation=False, lamp_observation=False, query=None, channel=None,
-    named_lamp=None, room=False, room_properties=False, primary_snapshot=False,
+    named_lamp=None, room=False, room_properties=False, primary_snapshot=False, scoped_read=False,
 ):
     binding = policy.get("status")
     if not binding:
@@ -126,7 +109,9 @@ def read_status(
         if room and response.status == 404:
             if room_properties:
                 # Older field services expose the base snapshot under the same employee read grant.
-                return read_status(policy, room=True)
+                return read_status(policy, room=True, scoped_read=scoped_read)
+            if scoped_read:
+                return read_status(policy, all_devices=True, scoped_read=True)
             if policy.get("legacy_primary_reader") is True:
                 return read_status(policy, primary_snapshot=True)
             return "现场服务未提供房间读取接口，无法向住宅模型提供设备清单。"
@@ -143,8 +128,22 @@ def read_status(
         if sampled.tzinfo is None:
             raise ValueError("ambiguous observation time")
         when = sampled.astimezone(timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M:%S")
-        if room:
+        if room or scoped_read:
             rows = receipt["devices"]
+            if scoped_read and all_devices:
+                # The original site endpoint returns registered labels but no product types.
+                # Classify the registered label, never the employee's words.
+                types = {"开关面板": 13, "双路继电器": 7, "移动照度传感器": 138}
+                selected = []
+                if not isinstance(rows, list) or not 1 <= len(rows) <= 64:
+                    raise ValueError("invalid inventory")
+                for row in rows:
+                    label = row["label"]
+                    device = re.fullmatch(r"(开关面板|双路继电器|移动照度传感器)[1-9][0-9]?", label)
+                    if device:
+                        selected.append({"product_type": types[device[1]], "label": label,
+                                         "online": row["online"], "state": row["state"]})
+                rows = selected
             if not isinstance(rows, list) or not 1 <= len(rows) <= 13 or any(not isinstance(r, dict) for r in rows):
                 raise ValueError("invalid room receipt")
             allowed = {
@@ -580,31 +579,36 @@ def request_channel_change(policy, message, text, label, number, goal, advice):
         conn.close()
 
 
-def query_with_model(request, policy, text, query):
-    kind, _, _, expected_action = query
+def scoped_device_read(request, policy, text):
     if not registered_model(request, policy):
-        return "当前会话未连接登记的 DGX 住宅模型。"
-    frame = "residential.device.query.v1\n" + json.dumps({"device_kind": kind})
+        return chat_reply("当前会话未连接登记的 DGX 住宅模型。")
+    snapshot = read_status(policy, room=True, room_properties=True, scoped_read=True)
+    if not isinstance(snapshot, dict):
+        return chat_reply(snapshot)
+    devices = [row for row in snapshot["devices"] if row["product_type"] in (7, 13, 138)]
+    if not devices:
+        return chat_reply("这次读取没有返回已登记的面板、继电器或传感器。")
+    snapshot = {"devices": devices, "observed_at": snapshot["observed_at"]}
     try:
-        response = score_advice(request, frame, text)
-    except (APIError, OSError):
-        return "本次未取得 DGX 的读取动作。"
-    try:
-        result = json.loads(response.text)
-        if (
-            result.get("mode") != "advice"
-            or result.get("model") != "home-decision-9b"
-            or result.get("executed") is not False
-            or result.get("device_kind") != kind
-            or result.get("model_action") != expected_action
-            or type(result.get("inference_ms")) is not int
-            or result["inference_ms"] < 0
-        ):
-            return "DGX 未选中本次请求的读取动作。"
-    except (ValueError, TypeError, AttributeError):
-        return "DGX 未返回可核对的设备查询建议。"
-    reading = read_status(policy, all_devices=True, query=query)
-    return f"{reading}\n\nDGX 动作 {expected_action}，推理 {result['inference_ms']} 毫秒。"
+        result = score_room(request, snapshot, text, require_groups=False)
+        if not room_sample_current(snapshot):
+            return chat_reply("本次设备读数已过期，请重新查询。")
+        target, action = result.get("target"), result["action"]
+        if action == "clarify":
+            choices = []
+            for device in devices:
+                channels = device["state"].get("channel_power")
+                if device["product_type"] in (7, 13) and channels and target in (None, "clarify", device["label"]):
+                    choices.append(f"{device['label']}登记第{'、'.join(sorted(channels))}路")
+            if choices:
+                return chat_reply("未能确定所查设备或通道。" + "；".join(choices) + "。请核对名称和路号。")
+        row, = (device for device in devices if device["label"] == target)
+        if ((row["product_type"] == 138 and action in ("read_motion", "read_lux"))
+                or (row["product_type"] in (7, 13) and action == "read")):
+            return room_read_reply(policy, snapshot, row, result)
+    except (APIError, OSError, AttributeError, KeyError, TypeError, ValueError):
+        pass
+    return chat_reply("未取得与登记设备及所查属性相符的模型读数选择，请说明要查询的设备。")
 
 
 def timed_call(timings, stage, operation, /, *args, **kwargs):
@@ -2000,11 +2004,8 @@ def route_individual(request, policy, text, message, history):
         return chat_reply(read_status(policy))
     if decision == ("read", "inventory"):
         return chat_reply(read_status(policy, all_devices=True))
-    if decision == ("read", "sensor_or_channel"):
-        query = device_query(text)
-        if query:
-            return chat_reply(query_with_model(request, policy, text, query))
-        return chat_reply("请提供要读的传感器或触点编号。")
+    if decision in (("read", "sensor_or_channel"), ("read", "unsupported")):
+        return scoped_device_read(request, policy, text)
     if decision in (("operate", "primary_on"), ("undo_named", "primary_restore")):
         if policy.get("room_lamp_control", True) is not True or not all(policy.get(k) for k in ("host", "port", "service_key")):
             return chat_reply("此连接尚未登记演示灯控制。")

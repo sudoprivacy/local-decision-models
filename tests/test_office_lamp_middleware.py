@@ -2560,49 +2560,89 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
             fresh.assert_called_once_with({}, room=True, room_properties=True)
             writer.assert_not_called()
 
-    def test_scored_query_reads_only_matching_device_and_requested_property(self):
+    def test_scoped_query_scores_original_words_against_registered_devices(self):
+        from datetime import datetime, timezone
         from langchain_core.messages import AIMessage
-
-        functions = self.route.__globals__
-        texts = ["查看办公室移动照度传感器1的照度", "查询办公室开关面板2第2路的开关状态"]
-        sensor, panel = [functions["device_query"](value) for value in texts]
-        self.assertIsNone(functions["device_query"]("打开办公室开关面板2第2路"))
-        self.assertIsNone(functions["device_query"]("不要查询办公室移动照度传感器1的照度"))
-        rows = [
-            dict(label=sensor[1], online=True, state={"illuminance_lux": 0, "motion_detected": False}),
-            dict(label=panel[1], online=True, state={"channel_power": {"1": True, "2": False}}),
-        ]
-
-        def read(policy, *, all_devices, query):
-            self.assertTrue(all_devices)
-            return functions["device_readback"](rows, query, "12:00:00")
-
         from unittest.mock import Mock
 
-        model = SimpleNamespace(
-            model_name="home-decision-9b", openai_api_base="http://127.0.0.1:18769/v1", invoke=Mock()
-        )
+        functions = self.route.__globals__
+        now = datetime.now(timezone.utc).isoformat()
+        sensor = dict(label="移动照度传感器1", product_type=138, online=True,
+                      state={"illuminance_lux": 0, "motion_detected": False})
+        panel = dict(label="开关面板2", product_type=13, online=True,
+                     state={"channel_power": {"1": True, "2": False}, "backlight_on": False})
+        lamp = dict(label="阅读灯", product_type=3, online=True, state={"power": True})
+        observation = {"devices": [sensor, lamp, panel], "observed_at": now}
+        model = SimpleNamespace(model_name="home-decision-9b", openai_api_base="http://127.0.0.1:18769/v1",
+                                invoke=Mock())
         request = SimpleNamespace(model=model)
-        with patch.dict(functions, {"read_status": Mock(side_effect=read)}):
-            for text, query, expected in zip(texts, (sensor, panel), ("照度 0 lx", "第 2 路的开关读数为关")):
-                decision = dict(
-                    mode="advice",
-                    model="home-decision-9b",
-                    executed=False,
-                    model_action=query[-1],
-                    device_kind=query[0],
-                    inference_ms=3,
-                )
-                model.invoke.return_value = AIMessage(content=json.dumps(decision))
-                reply = functions["query_with_model"](request, {}, text, query)
-                self.assertIn(expected, reply)
-                self.assertEqual(model.invoke.call_args.args[0][-1].content, text)
-            model.invoke.return_value = AIMessage(content=json.dumps({**decision, "model_action": "clarify"}))
-            self.assertIn("未选中", functions["query_with_model"](request, {}, texts[1], panel))
-            self.assertEqual(functions["read_status"].call_count, 2)
-        missing = functions["device_query"]("查看办公室开关面板2第3路的开关状态")
-        self.assertIn("没有返回", functions["device_readback"](rows, missing, "12:00:00"))
-        self.assertIn("唯一", functions["device_readback"](rows + rows, sensor, "12:00:00"))
+        policy = {"room_advice": False}
+        cases = [
+            ("查看办公室移动照度传感器1的照度", sensor["label"], "read_lux", {}, "0 勒克斯"),
+            ("这儿现在有多亮呀？", sensor["label"], "read_lux", {}, "0 勒克斯"),
+            ("刚才感应到有人经过没有？", sensor["label"], "read_motion", {}, "未检测到移动"),
+            ("查询办公室开关面板2第2路的开关状态", panel["label"], "read", {"channel":2}, "第 2 路触点断开"),
+            ("第二个面板，二号接点现在合着吗", panel["label"], "read", {"panel_part":"channel","channel":2}, "第 2 路触点断开"),
+            ("墙上小指示灯现在亮吗", panel["label"], "read", {"panel_part":"backlight"}, "背光已关闭"),
+            ("另一个房间的面板呢", "未登记", "read", {}, "未取得"),
+            ("第六路呢", panel["label"], "clarify", {}, "登记第1、2路"),
+            ("再看一下", lamp["label"], "read", {}, "未取得"),
+            ("再看一下", panel["label"], "close_contact", {}, "未取得"),
+            ("再看一下", panel["label"], "read", {"channel":0}, "未取得"),
+        ]
+        get_snapshot = Mock(return_value=observation)
+        with patch.dict(functions, {"read_status":get_snapshot}):
+            for text, target, action, fields, expected in cases:
+                receipt = dict(mode="advice", model="home-decision-9b", executed=False, inference_ms=2,
+                               observed_at=now, target=target, action=action, **fields)
+                model.invoke.side_effect = [
+                    AIMessage(content=json.dumps(purpose_receipt("read", "unsupported" if text == "墙上小指示灯现在亮吗" else "sensor_or_channel"))),
+                    AIMessage(content=json.dumps(receipt))]
+                answer = functions["route_individual"](request, policy, text, "m", []).result[0].content
+                self.assertIn(expected,answer)
+                purpose, reading = model.invoke.call_args_list[-2:]
+                self.assertEqual([purpose.args[0][-1].content,reading.args[0][-1].content],[text,text])
+                frame = json.loads(reading.args[0][0].content.splitlines()[1])
+                self.assertEqual(frame["devices"], [sensor,panel])
+            get_snapshot.assert_called_with(policy,room=True,room_properties=True,scoped_read=True)
+            with patch.dict(functions, {"room_sample_current": lambda _:False}):
+                model.invoke.side_effect = [AIMessage(content=json.dumps(receipt))]
+                self.assertIn("过期",functions["scoped_device_read"](request,policy,"读一下").result[0].content)
+            get_snapshot.return_value = {"devices":[sensor,sensor],"observed_at":now}
+            model.invoke.side_effect = [AIMessage(content=json.dumps({**receipt,"target":sensor["label"],"action":"read_lux"}))]
+            self.assertIn("未取得",functions["scoped_device_read"](request,policy,"读一下").result[0].content)
+
+    def test_scoped_read_uses_existing_field_grant_for_old_snapshot_schema(self):
+        from datetime import datetime, timezone
+        from unittest.mock import Mock
+
+        functions = self.route.__globals__
+        paths = []
+        status = [404,404,200]
+        sensor = {"label":"移动照度传感器1","online":True,"state":{"illuminance_lux":0}}
+        data = [sensor, {"label":"灯3","online":True,"state":{"power":False}}]
+
+        def connection(*args, **kwargs):
+            conn = Mock()
+            def submit(method,path,body,headers):
+                body = json.loads(body)
+                self.assertEqual((body["actor"],body["thread"]), ("u","t"))
+                self.assertEqual(headers["Authorization"],"Bearer demo")
+                paths.append(path)
+                packet = dict(devices=data, observed_at=datetime.now(timezone.utc).isoformat(), request_id=body["request_id"])
+                conn.getresponse.return_value = Mock(status=status.pop(0),read=Mock(return_value=json.dumps(packet).encode()))
+            conn.request.side_effect = submit
+            return conn
+        with patch.object(functions["http"].client,"HTTPConnection",side_effect=connection):
+            policy = {"actor":"u","thread":"t","status":{"host":"localhost","port":10,"service_key":"demo"}}
+            def read():
+                return functions["read_status"](policy, room=True, room_properties=True, scoped_read=True)
+            self.assertEqual(read()["devices"], [{**sensor,"product_type":138}])
+            self.assertEqual(paths,["/room-property-observation","/room-observation","/site-observations"])
+            paths.clear()
+            status.append(403)
+            self.assertIn("授权",read())
+            self.assertEqual(paths,["/room-property-observation"])
 
 
 if __name__ == "__main__":
