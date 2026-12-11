@@ -460,21 +460,23 @@ def group_scope_question(text, ground_panel):
 
 
 def read_selected_device(text, target, state, kinds, choose, elapsed):
-    from home_room_contact import select_panel_part
+    from home_room_contact import read_selected_component, select_panel_part
 
     device = state["设备"][target]
     if kinds[target] in (7, 13):
         result = select_panel_part(text, target, device, choose, read_only=True, include_read_part=True)
         result["inference_ms"] += elapsed
-        return result
-    action = "read"
-    if kinds[target] == 138:
+    elif kinds[target] == 138:
         readouts = {"read_lux": "查照度、环境明暗或勒克斯", "read_motion": "查是否有人或检测到移动",
                     "clarify": "所需读数不明确或超出传感器能力"}
         action, cost = choose({"员工原话": text, "设备": target, "当前状态": device},
                               "员工要求读取什么？", readouts)
-        elapsed += cost
-    return {"target": target, "action": action, "inference_ms": elapsed}
+        result = {"target": target, "action": action, "inference_ms": elapsed + cost}
+    else:
+        return {"target": target, "action": "read", "inference_ms": elapsed}
+    if result["action"] == "clarify" and device["在线"] is True:
+        return read_selected_component(text, target, device, kinds[target], choose, result["inference_ms"])
+    return result
 
 
 def select_room_action(text, snapshot, choose, *, include_inventory=True, include_groups=False,

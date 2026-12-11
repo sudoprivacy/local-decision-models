@@ -149,3 +149,50 @@ def test_largest_registered_room_read_fits_the_scoring_head():
         return ("room", "list_devices"), 9
     assert select_read_action("这个房间里有哪些设备？", room, choose) == {
         "target": "room", "action": "list_devices", "inference_ms": 9}
+
+
+@pytest.mark.parametrize("kind,first,second,expected", [
+    (138, "clarify", "read_lux", {"action": "read_lux"}),
+    (138, "clarify", "clarify", {"action": "clarify"}),
+    (13, "unspecified", "2", {"action": "read", "panel_part": "channel", "channel": 2}),
+    (7, "unspecified", "3", {"action": "clarify"}),
+    (7, "unspecified", "backlight", {"action": "clarify"}),
+])
+def test_clarified_read_component_uses_original_text_and_registered_capability(kind, first, second, expected):
+    from home_room_selection import read_selected_device
+    text = "  请核对这个部件的读数。  "
+    target = "测试设备"
+    state = {"设备": {target: {"在线": True, "网关名称": "测试别名", "channel_power": {"2": False}}}}
+    votes = []
+    def choose(inputs, question, options):
+        votes.append(inputs)
+        vote = first if len(votes) == 1 else second
+        assert vote in options
+        return vote, 5
+    result = read_selected_device(text, target, state, {target: kind}, choose, 8)
+    assert result == {"target": target, "inference_ms": 18, **expected}
+    assert votes[1] == {"员工原话": text}
+
+
+def test_offline_panel_does_not_retry_read_component():
+    from home_room_selection import read_selected_device
+    choose = Mock(return_value=("unspecified", 5))
+    result = read_selected_device("请查状态", "面板", {"设备": {"面板": {"在线": False}}}, {"面板": 13}, choose, 8)
+    assert result == {"target": "面板", "action": "clarify", "inference_ms": 13}
+    assert choose.call_count == 1
+
+
+@pytest.mark.parametrize("text,part,agrees", [
+    ("看下单开２的第２路", "2", True),
+    ("单开２第０路触点的状态呢", "2", False),
+    ("通道八的状态", "1", False),
+    ("查一下第三路", "backlight", False),
+    ("查一下第一、二路", "2", False),
+    ("查一下第-1路", "1", False),
+    ("查一下1.5号输出", "1", False),
+    ("单开２的背光开着吗", "backlight", True),
+    ("查看２号输出触点", "2", True),
+])
+def test_literal_channel_is_checked_after_model_selection(text, part, agrees):
+    from home_room_contact import channel_address_matches
+    assert channel_address_matches(text, ("单开2", "面板4"), part) is agrees
