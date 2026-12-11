@@ -146,9 +146,11 @@ def checked_plan(scorer, text, reverse, names):
     return arms + [(proposed if verified == "exact" else "other", total + ms)]
 
 
-def run_review(scorer, record):
+def run_review(scorer, record, *, cohorts=None):
     names = ["书桌灯", "床头灯", "壁灯", "阅读灯"]
-    for cohort, cases in (("original", CASES), ("holdout", HOLDOUT)):
+    if cohorts is None:
+        cohorts = (("original", CASES), ("holdout", HOLDOUT))
+    for cohort, cases in cohorts:
         for idx, (kind, text, lamp, curtain) in enumerate(cases):
             expected = normalized((lamp, curtain))
             for reverse in (False, True):
