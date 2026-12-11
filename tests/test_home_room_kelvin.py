@@ -88,6 +88,9 @@ def test_compound_scope_receives_raw_and_only_same_lamp_plan_continues(role):
 
     def choose(state, question, options):
         assert role in ("both", "both_up", "both_down") and state["员工原话"] == raw
+        if "L" not in options:
+            assert state["灯"] == "书桌灯" and state["当前电源"] is False and state["目标电源"] is True
+            assert (state["当前色温K"], state["目标色温K"], state["实际色温变化K"]) == (4000, 4200, 200)
         return ("L" if "L" in options else True), 2
 
     result, elapsed = compound_choice(raw, [lamp], choose, choose_scope=scope)

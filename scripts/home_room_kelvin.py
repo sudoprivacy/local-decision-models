@@ -151,10 +151,12 @@ def compound_choice(text, devices, choose, paired=None, *, choose_scope=None):
         return {"target": None, "action": "clarify"}, elapsed
     if (role == "both_up" and goal < before) or (role == "both_down" and goal > before):
         return {"target": None, "action": "clarify"}, elapsed
-    proposal = {**context, "待执行的两个动作": [f"现在打开{names[target]}", f"把同一盏{names[target]}的色温设到{goal}K"]}
-    verdicts = {True: "原话要求现在执行这两步，灯和目标色温全部准确",
-                False: "任一步是多余的、对象或色温不对，或者现在不应执行"}
-    first = (proposal, "执行这两步是否完整符合本次原话？", verdicts)
+    proposal = {**context, "灯": names[target], "当前电源": row["state"]["power"],
+                "当前色温K": before, "目标电源": True, "目标色温K": goal,
+                "实际色温变化K": goal - before}
+    verdicts = {True: "原话现在就要这盏灯亮着，并指定这个最终色温，变化方向也符合要求。",
+                False: "开灯或设色温有一项不符合原话，或者数值、方向、对象、执行时间不对。"}
+    first = (proposal, "对照原话，这两个目标是否都应当采用？已经达到目标的属性会保持原样。", verdicts)
     second = (proposal, first[1], dict(reversed(list(verdicts.items()))))
     if paired is not None:
         votes, cost = paired(first, second)
