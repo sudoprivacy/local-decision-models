@@ -1,0 +1,66 @@
+"""Crash recovery of a reviewed group with a skipped lamp and an in-flight write."""
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+from contextlib import closing
+from pathlib import Path
+
+
+def test_existing_batch_survives_journal_upgrade_and_abrupt_worker_exit(tmp_path):
+    base = tmp_path / "LocalDecisionModels"
+    base.mkdir()
+    filename = base / "office-room-batches.sqlite3"
+    with closing(sqlite3.connect(filename)) as db, db:
+        assert db.execute("PRAGMA journal_mode").fetchone()[0] == "delete"
+        db.execute("CREATE TABLE batches (code TEXT PRIMARY KEY, actor TEXT, thread TEXT, source TEXT, "
+                   "created REAL, plan TEXT, state TEXT, UNIQUE(actor,thread,source))")
+        db.execute("CREATE TABLE batch_items (code TEXT, seq INTEGER, data TEXT, PRIMARY KEY(code,seq))")
+        db.execute("INSERT INTO batches VALUES ('old','emp','room','original',0,'{}','complete')")
+    plugin = Path(__file__).resolve().parents[1] / "plugins" / "office-lamp"
+    worker = """
+import os,sys
+sys.path.insert(0, sys.argv[1])
+import room_batch as b
+db = b.database()
+assert db.execute('PRAGMA journal_mode').fetchone()[0] == 'wal'
+assert db.execute('PRAGMA synchronous').fetchone()[0] == 2
+policy = dict(actor='emp', thread='room')
+code = b.start_confirmed(db, policy, 'new', {})
+assert code and b.start_confirmed(db, policy, 'new', {}) is None
+b.insert_item(db, code, 0, dict(message='a', status='already_at_state', executed=False))
+b.insert_item(db, code, 1, dict(message='b', status='started'))
+os._exit(0)
+"""
+    subprocess.run([sys.executable, "-c", worker, str(plugin)], check=True,
+                   env={**os.environ, "LOCALAPPDATA": str(tmp_path)}, timeout=20)
+    with closing(sqlite3.connect(filename)) as db:
+        assert db.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        assert db.execute("SELECT source,state FROM batches ORDER BY rowid").fetchall() == [
+            ("original", "complete"), ("new", "running")]
+        receipts = [json.loads(row[0]) for row in db.execute("SELECT data FROM batch_items ORDER BY seq")]
+        assert receipts == [{"message": "a", "status": "already_at_state", "executed": False},
+                            {"message": "b", "status": "started"}]
+
+
+def test_concurrent_first_use_claims_each_review_only_once(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from importlib.util import module_from_spec, spec_from_file_location
+    from threading import Barrier
+
+    path = Path(__file__).resolve().parents[1] / "plugins" / "office-lamp" / "room_batch.py"
+    spec = spec_from_file_location("group_journal", path)
+    batch = module_from_spec(spec)
+    spec.loader.exec_module(batch)
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    barrier = Barrier(4)
+
+    def claim():
+        barrier.wait(timeout=10)
+        with closing(batch.database()) as db:
+            return batch.start_confirmed(db, {"actor": "emp", "thread": "room"}, "same-message", {})
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = [pool.submit(claim) for _ in range(4)]
+        assert sum(future.result(timeout=15) is not None for future in results) == 1

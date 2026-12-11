@@ -127,10 +127,25 @@ def database():
     base = Path(os.environ.get("LOCALAPPDATA") or Path.home() / ".local" / "state") / "LocalDecisionModels"
     base.mkdir(parents=True, exist_ok=True)
     db = sqlite3.connect(base / "office-room-batches.sqlite3", timeout=5)
-    db.row_factory = sqlite3.Row
-    db.execute("CREATE TABLE IF NOT EXISTS batches (code TEXT PRIMARY KEY, actor TEXT, thread TEXT, "
-               "source TEXT, created REAL, plan TEXT, state TEXT, UNIQUE(actor,thread,source))")
-    db.execute("CREATE TABLE IF NOT EXISTS batch_items (code TEXT, seq INTEGER, data TEXT, PRIMARY KEY(code,seq))")
+    try:
+        db.row_factory = sqlite3.Row
+        # Changing journal mode needs an exclusive lock. A concurrent reader of
+        # an old batch may still be using the existing rollback journal.
+        if db.execute("PRAGMA journal_mode").fetchone()[0] == "delete":
+            try:
+                db.execute("PRAGMA journal_mode=WAL").fetchone()
+            except sqlite3.OperationalError as error:
+                if (error.sqlite_errorcode & 0xff) not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                    raise
+        db.execute("PRAGMA synchronous=FULL")
+        with db:
+            db.execute("BEGIN")
+            db.execute("CREATE TABLE IF NOT EXISTS batches (code TEXT PRIMARY KEY, actor TEXT, thread TEXT, "
+                       "source TEXT, created REAL, plan TEXT, state TEXT, UNIQUE(actor,thread,source))")
+            db.execute("CREATE TABLE IF NOT EXISTS batch_items (code TEXT, seq INTEGER, data TEXT, PRIMARY KEY(code,seq))")
+    except BaseException:
+        db.close()
+        raise
     return db
 
 
@@ -170,10 +185,10 @@ def child_id(code, ordinal):
     return "group-" + hashlib.sha256(f"{code}/{ordinal}".encode()).hexdigest()
 
 
-def start_item(db, code, index, message):
+def insert_item(db, code, index, receipt):
     with db:
         db.execute("INSERT INTO batch_items VALUES (?,?,?)",
-                   (code, index, json.dumps({"status": "started", "message": message})))
+                   (code, index, json.dumps(receipt, ensure_ascii=False)))
 
 
 def record(db, code, index, receipt):

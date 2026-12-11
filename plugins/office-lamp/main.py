@@ -1196,8 +1196,14 @@ def execute_room_batch(request, policy, reference, history, *, reviewed_plan):
         for index, (name, cmd, restore, room_observation) in enumerate(steps):
             child = batch.child_id(code, index)
             missing_status = "unverified"
-            batch.start_item(db, code, index, child)
             observed = room_observation if room_observation is not None and room_sample_current(snapshot) else None
+            if group_score is not None and observed is not None and observed["power"] is goal:
+                batch.insert_item(db, code, index, {"message": child, "status": "already_at_state", "executed": False,
+                                                    "lamp_name": name, "power_after": goal,
+                                                    "observed_at": snapshot["observed_at"]})
+                summaries.append(name + " · 已是目标状态")
+                continue
+            batch.insert_item(db, code, index, {"message": child, "status": "started"})
             if lights:
                 # Score one member ahead after the current POST. Only this loop can send
                 # another POST, after storing and checking the previous field receipt.
@@ -1209,12 +1215,6 @@ def execute_room_batch(request, policy, reference, history, *, reviewed_plan):
                         summaries.append(name + " · 房间读数已过期，停止后续项目")
                         successful = False
                         break
-                    if observed["power"] is goal:
-                        batch.record(db, code, index, {"message": child, "status": "already_at_state", "executed": False,
-                                                      "lamp_name": name, "power_after": goal,
-                                                      "observed_at": snapshot["observed_at"]})
-                        summaries.append(name + " · 已是目标状态")
-                        continue
                     # Bind the genuine group decision to this reviewed member. The field
                     # executor still verifies the child, current power, and gateway receipt.
                     try:
