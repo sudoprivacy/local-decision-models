@@ -180,8 +180,10 @@ def property_turn(config, request, still_enrolled, *, connect=registered_reader,
     result = dict(environment=config["environment"], message=request["message"], label=row["label"],
                   property=prop, requested_value=goal, executed=False, model_action=advice["model_action"],
                   model_ms=advice["inference_ms"])
-    compound = (advice.get("same_lamp_open") is True
-                or (prop == "color_temperature_kelvin" and open_kelvin_command(request["text"]) is not None))
+    compound = advice.get("same_lamp_open") is True
+    if prop == "color_temperature_kelvin" and "kelvin_literal" not in advice:
+        # Only the legacy receipt identifies its operation through the original text.
+        compound = open_kelvin_command(request["text"]) is not None
     initial = None
     if prepare_kelvin:
         if not compound:

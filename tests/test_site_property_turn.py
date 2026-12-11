@@ -300,6 +300,22 @@ def test_combined_kelvin_uses_enrolled_legs_and_restores(employee_room, initial_
     assert len(room.dispatches) == 2 * len(transitions)
 
 
+@pytest.mark.parametrize("power", [True, False])
+def test_typed_kelvin_cannot_add_a_power_leg_from_employee_wording(employee_room, power):
+    room = employee_room
+    room.mock.nodes[0]["params"]["p"] = power
+    raw = "打开办公室阅读灯 色温调到2700K"
+    answer = room.post(raw, "灯1", "warmer", "typed-kelvin-only", typed=True,
+                       room_kelvin={"before": 4000, "goal": 2700, "literal": "2700K"})
+    assert room.model_calls == [("residential.room.observation.v6", raw)]
+    assert room.mock.nodes[0]["params"]["p"] is power
+    if power:
+        assert '"status": "property_observed"' in answer, answer
+        assert [frame["set"] for frame in room.dispatches] == [{"ct": 2700}]
+    else:
+        assert not room.dispatches
+
+
 def test_typed_compound_binds_both_legs_and_replay(employee_room):
     room = employee_room
     room.mock.nodes[0]["params"]["p"] = False
