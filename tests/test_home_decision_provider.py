@@ -347,11 +347,15 @@ def test_room_with_tied_model_scores_requests_clarification(monkeypatch):
 
 
 
-def test_v3_employee_turn_grounds_curtain_goal_without_power_history(monkeypatch):
+@pytest.mark.parametrize("action,raw,goal", [
+    ("position", "  窗帘停到二十分之一的位置  ", 5),
+    ("open", "  百分之一百，帘子就开到这儿  ", 100),
+    ("close", "  合到０％就行  ", 0),
+])
+def test_v3_employee_turn_grounds_curtain_goal_without_power_history(monkeypatch, action, raw, goal):
     from types import SimpleNamespace
     import home_room_selection
 
-    raw = "  窗帘停到二十分之一的位置  "
     row = {"label": "窗帘1", "online": True, "product_type": 6, "state": {
         "position_percent": 10, "target_position_percent": 10, "travel_calibrated": True}}
     snapshot = {"observed_at": "2026-12-10T08:00:00Z", "devices": [row]}
@@ -359,7 +363,7 @@ def test_v3_employee_turn_grounds_curtain_goal_without_power_history(monkeypatch
                                     {"role": "user", "content": raw}])
     def select(text, room, choose, **options):
         assert text == raw and options["include_groups"] and room["devices"] == [row]
-        return {"target": row["label"], "action": "position", "inference_ms": 11}
+        return {"target": row["label"], "action": action, "inference_ms": 11}
     monkeypatch.setattr(home_room_selection, "select_room_action", select)
     scorer = object.__new__(preview.Scorer)
     scorer.args = SimpleNamespace(review_room_adjustments=True)
@@ -371,7 +375,7 @@ def test_v3_employee_turn_grounds_curtain_goal_without_power_history(monkeypatch
         return vote, 3
     scorer.choose = choose
     result = scorer.observed_room(raw, obs)
-    assert result["action"] == "position" and result["curtain_position"] == {"before": 10, "goal": 5}
+    assert result["action"] == "position" and result["curtain_position"] == {"before": 10, "goal": goal}
     assert result["inference_ms"] == 23 and result["executed"] is False
 
 

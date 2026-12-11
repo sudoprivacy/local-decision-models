@@ -35,10 +35,13 @@ def select_adjustment_aware_action(text, room, completed, latest, choose):
 
 
 def ground_curtain_position(plan, text, room, choose):
-    if plan["action"] != "position":
+    if plan["action"] not in ("open", "close", "position"):
         return plan
 
-    from home_room_curtain_position import confirm_curtain_move, extract_curtain_request
+    from home_room_curtain_position import confirm_curtain_move, curtain_quantities, extract_curtain_request
+
+    if plan["action"] != "position" and not curtain_quantities(text):
+        return plan
 
     row = next((d for d in room["devices"] if d["label"] == plan["target"]), None)
     if row is None or row["product_type"] != 6:

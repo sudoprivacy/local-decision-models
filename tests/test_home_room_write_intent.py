@@ -32,6 +32,20 @@ def test_reads_are_not_rescored_and_inconsistent_votes_never_authorize_movement(
     assert tuple(forward.args[2]) == tuple(reversed(reverse.args[2]))
 
 
+@pytest.mark.parametrize("raw,response", [("请解释如何把窗帘开到100%", "speech"),
+                                        ("明天再开到一半", "defer"), ("再开百分之十", "other")])
+def test_direction_word_does_not_turn_any_percentage_into_a_device_goal(raw, response):
+    from home_room_write_intent import ground_curtain_position
+    room = {"devices": [dict(product_type=6, label="motor", online=True, state=dict(
+        travel_calibrated=True, position_percent=20, target_position_percent=20))]}
+    action = dict(target="motor", action="open", inference_ms=4)
+    choose = Mock(return_value=(response, 2))
+    result = ground_curtain_position(action, raw, room, choose)
+    assert result == {**action, "action": "clarify", "inference_ms": 6}
+    choose.assert_called_once()
+    assert ground_curtain_position(action, "开一下帘子", room, Mock(side_effect=AssertionError)) == action
+
+
 def test_synthetic_training_keeps_frozen_language_out(tmp_path):
     import json
 
