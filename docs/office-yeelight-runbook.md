@@ -13,7 +13,11 @@
 - 重新读取办公室网关的 13 个节点后再次实测，13 个设备目标及动作全部正确，HTTP 中位数 810.6 毫秒。十路触点的目标和通道全部正确，两条运动查询均正确。六条使用新表述的背光查询返回五条正确部件、一条澄清。整组关灯识别出全部四盏，881.6 毫秒。两次网关查询分别用时 35.6 和 26.9 毫秒，前后 11 台执行器状态一致，本轮设备写入为零。
 - 员工插件 0.8.41 按模型给出的部件显示对应通道或背光，56 项 MossWork 运行时测试通过，安装包已逐文件核验。办公室电脑到 DGX 的网页转发暂时中断，维护 Windows 网页返回 502，DGX 回环 28775 无监听。仍需在原员工网页部署并测量提交到显示和实物动作的完整时延。
 
-[评分器](https://github.com/sudoprivacy/local-decision-models/commit/9aed29a) · [运行配置](https://github.com/sudoprivacy/sudoedge/commit/6420eb4) · [员工插件](https://github.com/sudoprivacy/local-decision-models/commit/d92b00f)
+插件 0.8.42 让只读登记的房间也优先发送 V4 和员工原话。服务明确回复不支持该版本时，按原有能力协商旧版本。老式单灯写入继续按已有现场回执恢复；已有电源历史的请求不能降级丢失历史。首次 56 项测试有四项因旧断言限定原观测形状失败。修正旧写入兼容路径，按各版本逐项核对原话、真实设备字段、空历史和降级条件后，56 项全部通过。正式 ZIP 已与源码逐字节比对。
+
+在维护 Windows 的原生 MossWork 运行时，分别从工作树与 0.8.42 发布 ZIP 发出同一组 24 条。每条通过测试用只读转接取得办公室网关当次观测，通过正式 DGX HTTP 评分；逐条核对原话、观测时间、目标和答复内的读数。两轮均 24/24，包括清单、4 盏灯、1 台窗帘、10 路触点、6 项背光和 2 个传感器。每次新开读取进程时，插件入口到生成回复中位数 1658 毫秒；复用读取进程、每条仍重新查询网关后为 1169.5 毫秒，房间读取中位数从 665 降到 209.5 毫秒。后者模型调用耗时 960.5 毫秒，其中模型报告 799 毫秒。各阶段中位数分别计算。两轮使用工程账号和测试用转接，没有员工浏览器点击或硬件写入。办公室私网节点可以 ping 通，管理员 SSH 在交换版本串前超时。
+
+[评分器](https://github.com/sudoprivacy/local-decision-models/commit/9aed29a) · [运行配置](https://github.com/sudoprivacy/sudoedge/commit/6420eb4) · [员工插件](https://github.com/sudoprivacy/local-decision-models/commit/d92b00f) · [只读插件](https://github.com/sudoprivacy/local-decision-models/commit/73deb4c)
 
 ### 12 月 11 日 · 员工评分入口接受整房操作历史
 
