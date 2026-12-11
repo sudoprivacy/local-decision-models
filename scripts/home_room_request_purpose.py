@@ -81,7 +81,8 @@ def help_question(text):
 
 
 def select_purpose_action(text, room, completed, latest, choose, *, choose_purpose=None, ground_kelvin=False, choose_pair=None,
-                          ground_panel=False, lamp_members=False, review_inventory=False, member_batch=None):
+                          ground_panel=False, lamp_members=False, review_inventory=False, member_batch=None,
+                          use_member_direction=False):
     room_state(room)
     devices, receipts = indexed_power_changes(room["devices"], completed, latest)
     intent = choose_purpose or choose
@@ -111,7 +112,8 @@ def select_purpose_action(text, room, completed, latest, choose, *, choose_purpo
     plan = select_room_action(text, room, choose, include_inventory=purpose == "read", include_groups=True,
                               ground_kelvin=ground_kelvin and purpose == "operate", choose_pair=choose_pair,
                               panel_purpose=purpose if ground_panel else None, lamp_members=lamp_members,
-                              member_batch=member_batch if purpose == "operate" else None)
+                              member_batch=member_batch if purpose == "operate" else None,
+                              use_member_direction=use_member_direction)
     plan = {**plan, "inference_ms": elapsed + plan["inference_ms"]}
     if purpose == "read" and plan["action"] not in READ_ACTIONS:
         return {"target": None, "action": "clarify", "inference_ms": plan["inference_ms"]}

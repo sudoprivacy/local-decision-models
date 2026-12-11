@@ -218,3 +218,66 @@ def test_lamp_members_conserve_the_original_request_and_direction(votes, group_a
                        "members": ["灯0", "灯1", "灯3"], "inference_ms": 7}
     else:
         assert out["action"] == "clarify" and "members" not in out
+
+
+@pytest.mark.parametrize(("verification", "action"), [("exact", "turn_on"), ("different", "clarify")])
+def test_scope_adapter_reuses_uniform_direction_after_full_set_review(verification, action):
+    text = "两盏壁灯都打开，其他不动。"
+    names = ["壁灯1", "壁灯2", "门灯"]
+    room = {"devices": [device(label, 3, name) for label, name in zip("甲乙丙", names)]}
+    answers = iter(["lamp", verification])
+
+    def choose(state, question, choices):
+        assert state["员工原话"] == text
+        answer = next(answers)
+        if "exact" in choices:
+            assert state["将被操作的全部设备"] == names[:2]
+            assert state["其余会保持原状的灯"] == names[2:]
+        assert answer in choices
+        return answer, 2
+
+    decision = select_power_group(text, room, choose, use_member_direction=True,
+                                  member_batch=lambda *_: (["turn_on", "turn_on", "preserve"], 7))
+    assert decision["action"] == action
+    assert decision.get("members", []) == (["甲", "乙"] if verification == "exact" else [])
+    assert decision["inference_ms"] == 11
+
+
+@pytest.mark.parametrize(("relation", "reference", "expected"), [
+    ("all", None, ["turn_off"] * 4),
+    ("only", ("地灯", "射灯"), ["preserve", "preserve", "turn_off", "turn_off"]),
+    ("except", ("灯带1", "灯带2"), ["preserve", "preserve", "turn_off", "turn_off"]),
+    ("except", (), ["unclear"] * 4),
+    ("none", None, ["unclear"] * 4),
+])
+def test_relation_vote_uses_inventory_and_consumes_only_needed_answers(relation, reference, expected):
+    from home_room_selection import lamp_relation_vote
+
+    text = "原样保留的员工输入"
+    names = ["灯带1", "灯带2", "地灯", "射灯"]
+
+    def batch(specs):
+        first, second = specs
+        assert first[0] == second[0] == {"员工原话": text, "已登记灯具": names}
+        def votes():
+            yield relation
+            assert reference in second[2]
+            yield reference
+        return votes(), 5
+
+    def direction(state, question, options):
+        assert state == {"员工原话": text}
+        return "turn_off", 3
+
+    roles, elapsed = lamp_relation_vote(text, names, batch, direction)
+    assert roles == expected
+    assert elapsed == (8 if "turn_off" in roles else 5)
+
+
+def test_relation_options_preserve_registered_names_and_head_capacity():
+    from home_lamp_relation import reference_options
+
+    assert reference_options(["灯", "灯"]) is None
+    assert reference_options([str(i) for i in range(7)]) is None
+    assert len(reference_options(list("甲乙丙丁戊"))) == 16
+    assert reference_options(["壁灯1", "壁灯2", "壁灯3", "桌灯", "顶灯"]) is None

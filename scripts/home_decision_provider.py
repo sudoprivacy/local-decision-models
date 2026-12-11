@@ -383,8 +383,10 @@ class Scorer:
             return votes, cost
 
         def members(raw, names):
-            from home_room_selection import lamp_member_question, lamp_scope_vote
+            from home_room_selection import lamp_member_question, lamp_relation_vote, lamp_scope_vote
 
+            if getattr(self.args, "relation_members", False):
+                return lamp_relation_vote(raw, names, member_votes, choose)
             if getattr(self.args, "scope_only_members", False):
                 return lamp_scope_vote(raw, names, member_votes, choose)
             return member_votes([lamp_member_question(raw, names, name) for name in names])
@@ -407,6 +409,8 @@ class Scorer:
                         lamp_members=getattr(args, "score_lamp_members", False),
                         review_inventory=getattr(args, "review_room_inventory", False),
                         member_batch=members if getattr(args, "member_adapter", None) else None,
+                        use_member_direction=(getattr(args, "scope_only_members", False)
+                                              or getattr(args, "relation_members", False)),
                     )
                 elif review_adjustments:
                     from home_room_write_intent import select_adjustment_aware_action
@@ -736,7 +740,10 @@ def main():
                         help="Score each registered lamp before accepting an exact power group.")
     parser.add_argument("--member-adapter", type=Path,
                         help="Score V4 lamp group members together with a dedicated LoRA and JEV head.")
-    parser.add_argument("--scope-only-members", action="store_true",
+    member_mode = parser.add_mutually_exclusive_group()
+    member_mode.add_argument("--relation-members", action="store_true",
+                             help="Score selection rule and registered references together before power direction.")
+    member_mode.add_argument("--scope-only-members", action="store_true",
                         help="Score lamp inclusion with the scope adapter and power direction with the operational model.")
     parser.add_argument("--ground-room-panel", action="store_true",
                         help="score the addressed panel part and desired state from the employee utterance")
@@ -755,8 +762,8 @@ def main():
         parser.error("--purpose-adapter requires --score-request-purpose")
     if args.member_adapter and (not args.purpose_adapter or args.score_lamp_members):
         parser.error("--member-adapter requires --purpose-adapter and replaces --score-lamp-members")
-    if args.scope_only_members and not args.member_adapter:
-        parser.error("--scope-only-members requires --member-adapter")
+    if (args.scope_only_members or args.relation_members) and not args.member_adapter:
+        parser.error("Lamp scope scoring requires --member-adapter")
     if args.batch_kelvin_roles and not args.ground_room_kelvin:
         parser.error("--batch-kelvin-roles requires --ground-room-kelvin")
     if args.ground_room_kelvin and not args.score_request_purpose:
