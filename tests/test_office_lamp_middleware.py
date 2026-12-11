@@ -526,7 +526,8 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
             read.return_value = "现场拒绝整房读取"
             count = model.invoke.call_count
             self.assertEqual(ask("办公室都有哪些设备？"), "现场拒绝整房读取")
-            self.assertEqual(model.invoke.call_count, count)
+            self.assertEqual(model.invoke.call_count, count + 1)
+            self.assertEqual(model.invoke.call_args.args[0][0].content, "residential.request.purpose.v1\n{}")
             self.binding.write_text(json.dumps({**policy, "room_advice": False}))
             model.invoke.return_value = AIMessage(content=json.dumps(purpose_receipt("read", "inventory")))
             self.assertEqual(ask("办公室都有哪些设备？"), "现场拒绝整房读取")
@@ -535,7 +536,7 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
             self.binding.write_text(json.dumps({"actor":"test-user","thread":"test-thread"}))
             read.return_value = "现场只读查询尚未接通"
             self.assertIn("尚未接通", ask("办公室都有哪些设备？"))
-            self.assertEqual(model.invoke.call_count, count + 2)
+            self.assertEqual(model.invoke.call_count, count + 3)
 
 
     def test_individual_requests_follow_dgx_before_old_wire_commands(self):
@@ -778,11 +779,43 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
             self.assertIn(snapshot["observed_at"], reply)
             self.assertNotIn("虚构设备", reply)
             self.assertEqual(self.route(request).result[0].content, "现场拒绝查询")
-        self.assertEqual(model.invoke.call_count, 1)
-        system, user = model.invoke.call_args.args[0]
+        self.assertEqual(model.invoke.call_count, 2)
+        self.assertEqual(model.invoke.call_args_list[1].args[0][0].content, "residential.request.purpose.v1\n{}")
+        system, user = model.invoke.call_args_list[0].args[0]
         self.assertEqual(system.content.split("\n", 1)[0], "residential.room.observation.v4")
         self.assertEqual(user.content, text)
         write.assert_not_called()
+
+    def test_unavailable_room_still_scores_raw_text_without_device_state_or_dispatch(self):
+        from unittest.mock import Mock
+        from langchain_core.messages import AIMessage
+        from types import SimpleNamespace
+
+        g = self.route.__globals__
+        unavailable = "现场读取暂不可用。"
+        model = Mock(model_name="home-decision-9b", openai_api_base="http://127.0.0.1:18769/v1")
+        read = Mock(return_value=unavailable)
+        write = Mock(side_effect=AssertionError("No field command is possible without a snapshot"))
+        cases = [
+            ("先等等，别动它。", "hold", "hold", "暂缓"),
+            ("这种设备怎么用？", "help", "help", unavailable),
+            ("改写这句话。", "text", "text", "文字"),
+            ("明天再执行。", "rule", "rule", "未来规则"),
+            ("开灯。", "operate", "primary_on", unavailable),
+            ("现在有哪些设备？", "read", "inventory", unavailable),
+        ]
+        with patch.dict(g, read_status=read, request_lamp=write, request_property=write, move_curtain=write):
+            for raw, purpose, operation, expected in cases:
+                with self.subTest(raw=raw):
+                    model.invoke.reset_mock()
+                    model.invoke.return_value = AIMessage(content=json.dumps(purpose_receipt(purpose, operation)))
+                    reply = g["route_room"](SimpleNamespace(model=model), {}, raw, "unavailable", []).result[0]
+                    self.assertIn(expected, reply.content)
+                    model.invoke.assert_called_once()
+                    system, user = model.invoke.call_args.args[0]
+                    self.assertEqual((system.content, user.content), ("residential.request.purpose.v1\n{}", raw))
+            self.assertEqual(read.call_count, len(cases))
+            write.assert_not_called()
 
     def test_group_scoring_is_available_without_write_enrollment(self):
         from unittest.mock import Mock
@@ -2224,6 +2257,9 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
                 def decide(messages, *, config):
                     self.assertIn(self.route.__globals__["TAG_NOSTREAM"], config["tags"])
                     self.assertEqual(messages[-1].content, text)
+                    if modes["/room-property-observation"] == 403:
+                        self.assertEqual(messages[0].content, "residential.request.purpose.v1\n{}")
+                        return AIMessage(content=json.dumps(purpose_receipt("operate", "channel_write")))
                     snapshot = json.loads(messages[0].content.split("\n", 1)[1])
                     state = snapshot["devices"][0]["state"]
                     self.assertEqual(state, {"backlight_on": True} if modes["/room-property-observation"] == 200 else {})
@@ -2248,13 +2284,12 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
                             self.assertIn(expected, reply.content)
                             timing = reply.response_metadata["office_room_timing"]
                             keys = {"entered_at_ms", "total_ms", "before_room_read", "room_read"}
-                            if code != 403:
-                                keys.add("room_model")
+                            keys.add("purpose_model" if code == 403 else "room_model")
                             self.assertEqual(set(timing), keys)
                             self.assertTrue(all(type(value) is int and value >= 0 for value in timing.values()))
                             self.assertEqual(requests, paths)
                             writer.assert_not_called()
-                    self.assertEqual(model.invoke.call_count, 2)
+                    self.assertEqual(model.invoke.call_count, 3)
             finally:
                 server.shutdown()
                 worker.join()

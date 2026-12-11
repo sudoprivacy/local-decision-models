@@ -1405,6 +1405,23 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
     phases["before_room_read"] = round((time.perf_counter() - started) * 1000)
     snapshot = timed_call(timings, "room_read", read_status, policy, room=True, room_properties=True)
     if not isinstance(snapshot, dict):
+        if not isinstance(snapshot, str):
+            snapshot = "现场尚未返回有效设备观测。"
+        # The employee can still ask for help or put a request on hold without a device snapshot.
+        # The purpose frame contains only their original words. It cannot reach a field write.
+        try:
+            advice = timed_call(timings, "purpose_model", scoped_advice, request, policy, text, message)
+            purpose = scoped_operation(advice)
+        except (APIError, http.client.HTTPException, KeyError, TypeError, ValueError, OSError):
+            return chat_reply(snapshot)
+        if purpose == ("hold", "hold"):
+            return chat_reply("已收到暂缓请求，本次没有发送设备指令。", history_read=True)
+        if purpose == ("help", "help"):
+            return chat_reply("可以询问设备状态，或点名设备并说明希望的变化。" + snapshot, history_read=True)
+        if purpose == ("text", "text"):
+            return chat_reply("已识别为文字处理请求，本次没有发送设备指令。", history_read=True)
+        if purpose == ("rule", "rule"):
+            return chat_reply("已识别为未来规则，当前连接尚未支持自动化规则。", history_read=True)
         return chat_reply(snapshot)
     try:
         events, latest = current_room_history(policy, snapshot, message, history) if with_history else (None, None)
@@ -1834,16 +1851,20 @@ def scoped_advice(request, policy, text, message):
         conn.close()
 
 
+def scoped_operation(result):
+    if (not isinstance(result, dict) or result.get("mode") != "advice" or result.get("executed") is not False
+            or result.get("model") != "home-decision-9b" or type(result.get("inference_ms")) is not int
+            or result["inference_ms"] < 0):
+        raise ValueError("Invalid purpose receipt")
+    decision = (result["purpose"], result["operation"])
+    if not all(isinstance(v, str) for v in decision):
+        raise ValueError("Invalid scoped operation")
+    return decision
+
+
 def route_individual(request, policy, text, message, history):
     try:
-        result = scoped_advice(request, policy, text, message)
-        if (not isinstance(result, dict) or result.get("mode") != "advice" or result.get("executed") is not False
-                or result.get("model") != "home-decision-9b" or type(result.get("inference_ms")) is not int
-                or result["inference_ms"] < 0):
-            raise ValueError("Invalid purpose receipt")
-        decision = (result["purpose"], result["operation"])
-        if not all(isinstance(v, str) for v in decision):
-            raise ValueError("Invalid scoped operation")
+        decision = scoped_operation(scoped_advice(request, policy, text, message))
     except (APIError, http.client.HTTPException, KeyError, TypeError, ValueError, OSError):
         return chat_reply("尚未取得当前员工会话的 DGX 单设备意图回执。请核对模型及现场服务版本。")
 
