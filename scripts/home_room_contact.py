@@ -1,7 +1,7 @@
 """Select a panel part and requested state from the original employee utterance."""
 
 
-def select_panel_part(text, target, device, choose, *, read_only):
+def select_panel_part(text, target, device, choose, *, read_only, include_read_part=False):
     channels = device.get("channel_power") or {}
     parts = {key: f"第 {key} 路输出触点" for key in sorted(channels)}
     if type(device.get("backlight_on")) is bool:
@@ -29,6 +29,8 @@ def select_panel_part(text, target, device, choose, *, read_only):
             return decision
     if read_only:
         decision["action"] = "read"
+        if include_read_part:
+            decision["panel_part"] = "channel" if part in channels else part
         if part in channels:
             decision["channel"] = int(part)
         return decision

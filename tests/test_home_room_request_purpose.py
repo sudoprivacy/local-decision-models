@@ -136,7 +136,7 @@ def test_compact_reads_keep_actor_text_device_state_and_panel_channel():
         return vote, 5
     out = select_read_action(text, room, choose)
     assert out["target"] == "面板" and out["action"] == "read" and out["channel"] == 2
-    assert out["inference_ms"] == 10
+    assert out["inference_ms"] == 10 and out["panel_part"] == "channel"
 
 
 def test_largest_registered_room_read_fits_the_scoring_head():

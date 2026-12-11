@@ -102,7 +102,7 @@ def select_read_action(text, room, choose):
         return {"target": None, "action": "clarify", "inference_ms": elapsed}
     device = state["设备"][target]
     if kinds[target] in (7, 13):
-        result = select_panel_part(text, target, device, choose, read_only=True)
+        result = select_panel_part(text, target, device, choose, read_only=True, include_read_part=True)
         result["inference_ms"] += elapsed
         return result
     action = "read"
