@@ -1233,6 +1233,10 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
             with self.subTest(status=status), patch.dict(ns, read_status=Mock(return_value=snapshot), request_lamp=call):
                 reply = ns["execute_room_batch"](object(), policy, status, [], reviewed_plan=plan)
                 self.assertIn(expected, reply.result[0].content)
+                timing = reply.result[0].response_metadata["office_batch_timing"]
+                self.assertEqual(timing["verified_writes"], 0)
+                self.assertNotIn("first_verified_write_ms", timing)
+                self.assertNotIn("last_verified_write_ms", timing)
                 self.assertIn("其余 1 项未发送", reply.result[0].content)
                 call.assert_called_once()
                 db = room_batch.database()
@@ -1293,6 +1297,11 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
                     if case == "valid":
                         self.assertIn("壁灯1 · 网关已确认并读回", reply)
                         self.assertIn("壁灯2 · 已是目标状态", reply)
+                        timing = message.response_metadata["office_batch_timing"]
+                        self.assertEqual(timing["verified_writes"], 1)
+                        self.assertEqual(timing["first_verified_write_ms"], timing["last_verified_write_ms"])
+                        self.assertLessEqual(timing["room_score_ms"], timing["first_verified_write_ms"])
+                        self.assertLessEqual(timing["last_verified_write_ms"], timing["total_ms"])
                         self.assertEqual(message.response_metadata["office_batch_score"], {
                             "source": "reviewed_room", "model": "home-decision-9b", "inference_ms": 41,
                             "observed_at": room["observed_at"], "selected_members": 2})
@@ -1418,8 +1427,12 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
 
             # A real native card is exercised in the following graph test. Here check its
             # execution receipts through both the current and the historical chat formats.
-            out = mod.execute_room_batch(request, policy, "native-open", [], reviewed_plan=plan).result[0].content
-            self.assertEqual(out.count("网关已确认并读回"), 2)
+            message = mod.execute_room_batch(request, policy, "native-open", [], reviewed_plan=plan).result[0]
+            self.assertEqual(message.content.count("网关已确认并读回"), 2)
+            timing = message.response_metadata["office_batch_timing"]
+            self.assertEqual(timing["verified_writes"], 2)
+            self.assertLessEqual(timing["first_verified_write_ms"], timing["last_verified_write_ms"])
+            self.assertLessEqual(timing["last_verified_write_ms"], timing["total_ms"])
             original = {name: child for name, child, _ in calls}
             with closing(batch.database()) as db:
                 batch_code = db.execute("SELECT code FROM batches WHERE source='native-open'").fetchone()[0]

@@ -1091,17 +1091,26 @@ def room_sample_current(snapshot):
 
 
 def execute_room_batch(request, policy, reference, history, *, reviewed_plan):
+    started = time.perf_counter()
+    timing = {"entered_at_ms": time.time_ns() // 1_000_000, "verified_writes": 0}
+    reply = _execute_room_batch(request, policy, reference, history, reviewed_plan, timing, started)
+    timing["total_ms"] = round((time.perf_counter() - started) * 1000)
+    reply.result[0].response_metadata["office_batch_timing"] = timing
+    return reply
+
+
+def _execute_room_batch(request, policy, reference, history, plan, timing, started):
     from contextlib import closing
     from . import room_batch as batch
     from .lamp_score_receipt import named_command
 
     with closing(batch.database()) as db:
-        plan = reviewed_plan
         code = batch.start_confirmed(db, policy, reference, plan)
         if code is None:
             return chat_reply("这份批量指令已处理、已过期或属于另一会话。请核对原回执。")
         use_room_score = plan.get("decision_source") == "room" and plan["action"] in ("turn_on", "turn_off")
-        snapshot = read_status(policy, room=True, room_properties=True) if use_room_score else read_status(policy, room=True)
+        read_options = {"room_properties": True} if use_room_score else {}
+        snapshot = timed_call(timing, "room_read_ms", read_status, policy, room=True, **read_options)
         if not isinstance(snapshot, dict):
             batch.finish(db, code, "held")
             return chat_reply("确认时未取得新的房间读数，整批未发送。")
@@ -1163,7 +1172,8 @@ def execute_room_batch(request, policy, reference, history, *, reviewed_plan):
                 if plan.get("room_history") is True:
                     events, latest = current_room_history(policy, snapshot, reference, history)
                     score_options = {"events": events, "latest": latest}
-                group_score = score_room(request, snapshot, employee_text, require_groups=True, **score_options)
+                group_score = timed_call(timing, "room_score_ms", score_room, request, snapshot, employee_text,
+                                         require_groups=True, **score_options)
                 if (group_score.get("target") != "group" or group_score.get("action") != plan["action"]
                         or group_score.get("group") != plan["group"]):
                     raise ValueError("Current room decision differs from employee review")
@@ -1259,9 +1269,18 @@ def execute_room_batch(request, policy, reference, history, *, reviewed_plan):
                     raise ValueError("Different child receipt")
             except (AttributeError, KeyError, IndexError, TypeError, ValueError):
                 receipt = {"message": child, "status": missing_status}
-            batch.record(db, code, index, receipt)
             expected = ("power_observed" if absolute else ("applied" if goal else "restored")) if lights else "contact_observed"
-            if receipt.get("status") == expected and receipt.get("gateway_ack") is True and receipt.get("executed") is True:
+            verified = (receipt.get("status") == expected and receipt.get("gateway_ack") is True
+                        and receipt.get("executed") is True)
+            if verified:
+                # The field client has already validated the acknowledgement and target readback.
+                # Timestamp its return before local SQLite persistence and UI rendering.
+                elapsed = round((time.perf_counter() - started) * 1000)
+                timing.setdefault("first_verified_write_ms", elapsed)
+                timing["last_verified_write_ms"] = elapsed
+                timing["verified_writes"] += 1
+            batch.record(db, code, index, receipt)
+            if verified:
                 summaries.append(name + " · 网关已确认并读回")
             elif receipt.get("status") in ("already_at_state", "already_on") and receipt.get("executed") is False:
                 summaries.append(name + " · 已是目标状态")
