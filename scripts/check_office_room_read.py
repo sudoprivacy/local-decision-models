@@ -32,14 +32,15 @@ def check_registration(profile, status, employee, key):
     }
 
 
-def probe(employee, status):
+def probe(employee, status, scene=None):
     # Use only the registered, owner-checked loopback status listener. No redirects.
     request_id = uuid.uuid4().hex
     body = {"actor": employee["actor"], "thread": employee["thread"], "request_id": request_id}
     connection = http.client.HTTPConnection("127.0.0.1", status["port"], timeout=25)
     started = time.time()
     try:
-        connection.request("POST", "/room-observation", json.dumps(body).encode(), {
+        endpoint = "/room-observation" if scene is None else "/room-property-observation"
+        connection.request("POST", endpoint, json.dumps(body).encode(), {
             "Content-Type": "application/json", "Authorization": "Bearer " + employee["status"]["service_key"],
         })
         response = connection.getresponse()
@@ -58,12 +59,22 @@ def probe(employee, status):
                 and len(devices) == len(expected) == len(status["read_nodes"])
                 and {(row["label"], row["product_type"]) for row in devices} == expected):
             result.update(fresh_registered_room=True, read_targets=len(devices), observed_at=stamp.isoformat())
+            if scene is not None:
+                from office_scene_plan import prepare
+
+                plan = prepare(scene, status, employee, receipt)
+                counts = {}
+                for member, current in zip(plan["members"], plan["observations"], strict=True):
+                    family = counts.setdefault(member["property"], {"targets": 0, "needs_change": 0})
+                    family["targets"] += 1
+                    family["needs_change"] += int(member["goal"] != current)
+                result.update(scene_revision=plan["revision"], scene_members=counts)
         return result
     finally:
         connection.close()
 
 
-def diagnose(binding_path, report):
+def diagnose(binding_path, report, scene=None):
     # Import the installed service's process matching and private-file validators.
     import office_site as site
     from provision_office_lamp_credentials import require_private_paths
@@ -104,19 +115,26 @@ def diagnose(binding_path, report):
         report["config_or_key_newer_than_process"] = newest > proc.create_time()
     if all(checks.values()):
         report["stage"] = "live_room_read"
-        report.update(probe(employee, status))
+        report.update(probe(employee, status, scene))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binding", type=Path, required=True, help="The active native employee binding")
+    parser.add_argument("--scene-file", type=Path, help="Resolve a site-authored scene against a fresh room read")
+    args = parser.parse_args()
     report = {"device_commands_sent": 0}
     try:
-        diagnose(parser.parse_args().binding.absolute(), report)
+        scene = None
+        if args.scene_file:
+            scene = json.loads(args.scene_file.read_text(encoding="utf-8-sig"))
+            if not isinstance(scene, dict):
+                raise ValueError("Expected a scene object")
+        diagnose(args.binding.absolute(), report, scene)
     except (KeyError, ValueError, TypeError, OSError, AttributeError, ImportError, http.client.HTTPException) as exc:
         report["error_type"] = type(exc).__name__
     print(json.dumps(report))
-    return 0 if report.get("fresh_registered_room") else 1
+    return 0 if report.get("fresh_registered_room") and (not args.scene_file or report.get("scene_revision")) else 1
 
 
 if __name__ == "__main__":

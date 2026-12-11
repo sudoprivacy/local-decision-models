@@ -93,3 +93,30 @@ def test_live_read_checks_the_loaded_status_server(registered, monkeypatch, resu
     assert result["read_http"] == code and result["fresh_registered_room"] is ok
     assert reads == ([] if code == 403 else [{"for_model": True, "include_backlight": False}])
     assert "fixture" not in json.dumps(result)
+
+
+def test_scene_resolves_after_authenticated_fresh_room_read(registered, monkeypatch):
+    _, status, employee, key = registered
+    employee.update(room_named_lamp_control=True, room_lamp_control=True, room_batch_control=True)
+    scene = {"id": "test", "name": "test", "steps": [{"targets": "room_lamps", "goal": False}]}
+
+    def observe(config, **options):
+        assert options == {"for_model": True, "include_backlight": True}
+        row = dict(label="synthetic", product_type=3, online=True, demo_lamp=True, display_name="test", state={"power": True})
+        return {"devices": [row], "observed_at": datetime.now(UTC).isoformat(),
+                "lamp_bindings": {"test": {"bound": True}}, "absolute_lamp_power": True}
+
+    monkeypatch.setattr(site_lamp_status, "observe_devices", observe)
+    with ThreadingHTTPServer(("127.0.0.1", 0), site_lamp_status.Handler) as server:
+        status["port"] = server.server_port
+        server.config, server.auth = status, b"Bearer " + key
+        worker = Thread(target=server.serve_forever)
+        worker.start()
+        try:
+            report = diagnostic.probe(employee, status, scene)
+        finally:
+            server.shutdown()
+            worker.join()
+    assert report["read_http"] == 200 and report["fresh_registered_room"]
+    assert report["scene_members"] == {"power": {"targets": 1, "needs_change": 1}}
+    assert len(report["scene_revision"]) == 64

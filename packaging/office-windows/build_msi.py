@@ -68,6 +68,8 @@ def prepare(cache, app):
                 "site_lamp_status.py",
                 "site_lamp_turn.py",
                 "probe_office_model.py",
+                "check_office_room_read.py",
+                "office_scene_plan.py",
                 "site_curtain_turn.py",
                 "site_channel_turn.py",
                 "site_property_turn.py",
