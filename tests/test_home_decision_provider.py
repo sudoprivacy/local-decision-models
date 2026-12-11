@@ -120,10 +120,32 @@ def test_decision_uses_current_text_verbatim():
     )
 
 
+def test_curtain_observation_key_order_does_not_change_model_input():
+    from itertools import permutations
+
+    obs = {"online": True, "calibrated": True, "position": 5, "target": 5}
+    frames = []
+    scorer = object.__new__(preview.Scorer)
+
+    def capture(state, question, actions):
+        frames.append(json.dumps(state, ensure_ascii=False))
+        return "clarify", 1
+
+    scorer.choose = capture
+    for ordered in permutations(obs):
+        state = {k: obs[k] for k in ordered}
+        scorer.observed_curtain("怎么让帘子停在一半？", state)
+    assert len(frames) == 24 and len(set(frames)) == 1
+
+
 @pytest.mark.parametrize(
     ("text", "extra", "suggested"),
     [
         ("把办公室窗帘调到5%", {}, 5),
+        ("  劳驾，帘子停在八成半就行。  ", {}, 85),
+        ("留在原处，不要移到一半。", {}, None),
+        ("请解释窗帘停在四分之一是什么意思。", {}, None),
+        ("先前说的10%作废，改停在25%。", {}, 25),
         ("把办公室窗帘调到105%", {}, None),
         ("不要把办公室窗帘调到5%", {}, None),
         ("把办公室窗帘调到5%", {"target": 15}, None),
@@ -139,10 +161,20 @@ def test_curtain_suggestion_uses_current_observation_and_valid_absolute_request(
     ]
     scorer = object.__new__(preview.Scorer)
 
-    def choose(observation, question, actions):
-        assert observation["user_request"] == text
-        assert observation["devices"][0]["target"] == state["target"]
-        return "set_position", 7
+    def choose(observation, question, actions, **kwargs):
+        assert observation.get("user_request", observation.get("员工原话")) == text
+        if "devices" in observation:
+            assert observation["devices"][0]["target"] == state["target"]
+            return "set_position", 7
+        assert kwargs == {"require_full_input": True, "purpose": True}
+        if "speech" in actions:
+            if text in ("不要把办公室窗帘调到5%", "留在原处，不要移到一半。"):
+                return "defer", 2
+            if text == "请解释窗帘停在四分之一是什么意思。":
+                return "speech", 2
+            return (1 if text == "先前说的10%作废，改停在25%。" else 0), 2
+        assert "move" in actions
+        return "move", 3
 
     scorer.choose = choose
     result = scorer.observed_curtain(text, preview.read_observation(messages))
@@ -262,6 +294,31 @@ def test_room_request_purpose_enabled_on_employee_history_frame():
     assert scorer.choose.call_args.args[0]["员工原话"] == raw
     assert scorer.choose.call_args.kwargs["require_full_input"] is True
 
+
+
+def test_retained_room_uses_existing_contract_only_for_clients_without_history(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    import home_room_selection_v3
+
+    scorer = object.__new__(preview.Scorer)
+    scorer.args = SimpleNamespace(retain_room_v3=True, score_request_purpose=True, review_room_adjustments=True)
+    scorer.choose = Mock(return_value=("text", 3))
+    raw = "  请介绍一下办公室的设备。  "
+    stamp = "2026-12-10T08:00:00Z"
+    devices = [{"label": "灯1", "product_type": 3, "online": True, "state": {"power": False}}]
+    room = {"observed_at": stamp, "devices": devices}
+    retained = Mock(return_value={"target": "room", "action": "list_devices", "inference_ms": 2})
+    monkeypatch.setattr(home_room_selection_v3, "select_room_action", retained)
+    def observed(prefix, state):
+        messages = [{"role": "system", "content": prefix + json.dumps(state)}, {"role": "user", "content": raw}]
+        return scorer.observed_room(raw, preview.read_observation(messages))
+    assert observed(preview.ROOM_GROUP_PREFIX, room)["action"] == "list_devices"
+    assert retained.call_args.args[:2] == (raw, room)
+    assert retained.call_args.kwargs == {"include_inventory": True, "include_groups": True}
+    assert observed(preview.ROOM_HISTORY_PREFIX, {**room, "completed_power_changes": [], "latest_change": None})["action"] == "text_request"
+    assert retained.call_count == 1 and scorer.choose.call_count == 1
+    assert scorer.choose.call_args.args[0]["员工原话"] == raw
 
 
 def test_room_with_tied_model_scores_requests_clarification(monkeypatch):

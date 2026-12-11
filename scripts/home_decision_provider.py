@@ -417,6 +417,10 @@ class Scorer:
                     selected = select_adjustment_aware_action(*history)
                 else:
                     selected = state_source_proposal(*history)
+            elif getattr(getattr(self, "args", None), "retain_room_v3", False):
+                from home_room_selection_v3 import select_room_action as legacy_action
+                selected = legacy_action(text, room, choose, include_inventory=snapshot.get("include_inventory", False),
+                                         include_groups=snapshot.get("include_groups", False))
             else:
                 selected = select_room_action(text, room, choose, include_inventory=snapshot.get("include_inventory", False),
                                               include_groups=snapshot.get("include_groups", False),
@@ -471,7 +475,10 @@ class Scorer:
         state = {
             "user_request": text,
             "trigger": "user_request",
-            "devices": [{"id": "office-curtain", "kind": "curtain_motor", **obs}],
+            # JSON objects are unordered. Give equivalent observations one model input.
+            "devices": [{"id": "office-curtain", "kind": "curtain_motor",
+                         "position": obs["position"], "target": obs["target"],
+                         "online": obs["online"], "calibrated": obs["calibrated"]}],
             "property_schema": {
                 "position": "当前位置百分比",
                 "target": "当前目标百分比",
@@ -481,26 +488,28 @@ class Scorer:
         action, elapsed = self.choose(
             state, {"question": "接下来应如何处理窗帘？", "options": list(actions.values())}, list(actions)
         )
-        match = re.fullmatch(
-            r"(?:请)?(?:把|将)?办公室(?:的)?窗帘(?:的)?(?:目标位置|位置)?(?:设置到|设置为|设为|设到|调到|调至|移到)([0-9]{1,3})[%％][。！]?",
-            text.strip(),
-        )
-        position = int(match[1]) if match else None
-        permitted = (
-            action == "set_position"
-            and position is not None
-            and position <= 100
-            and obs["online"]
-            and obs["calibrated"]
-            and obs["position"] == obs["target"]
-            and position != obs["position"]
-        )
+        position = None
+        if action == "set_position":
+            from home_room_curtain_position import resolve_curtain_position
+
+            def choose(inputs, prompt, options):
+                nonlocal elapsed
+                choice, cost = self.choose(inputs, {"question": prompt, "options": list(options.values())},
+                                           list(options), require_full_input=True, purpose=True)
+                elapsed += cost
+                return choice, cost
+
+            try:
+                action, position = resolve_curtain_position(text, obs, choose)
+            except TiedDecision as tie:
+                elapsed += tie.elapsed_ms
+                action = "clarify"
         return {
             "mode": "advice",
             "model": MODEL,
             "model_action": action,
             "position_before": obs["position"],
-            "proposed_position": position if permitted else None,
+            "proposed_position": position,
             "executed": False,
             "inference_ms": elapsed,
         }
@@ -734,6 +743,10 @@ def main():
                         help="Use experimental adjustment review for v4 employee turns and grounded curtain positions for v3/v4.")
     parser.add_argument("--score-request-purpose", action="store_true",
                         help="Score the employee's requested deliverable before selecting V4 room actions.")
+    parser.add_argument("--retain-room-v3", action="store_true",
+                        help="Use the deployed V1–V3 room scoring contract for clients without operation history.")
+    parser.add_argument("--curtain-adapter", type=Path,
+                        help="Purpose checkpoint for single-curtain requests, compatible with existing workers.")
     parser.add_argument("--purpose-adapter", type=Path,
                         help="Use a separate LoRA and JEV head on the resident base for V4 intent and receipt selection.")
     parser.add_argument("--score-lamp-members", action="store_true",
@@ -760,6 +773,10 @@ def main():
         parser.error("--ground-room-panel requires --score-request-purpose")
     if args.purpose_adapter and not args.score_request_purpose:
         parser.error("--purpose-adapter requires --score-request-purpose")
+    if args.curtain_adapter:
+        if args.purpose_adapter and args.purpose_adapter != args.curtain_adapter:
+            parser.error("The curtain and room purpose roles share one resident checkpoint")
+        args.purpose_adapter = args.curtain_adapter
     if args.member_adapter and (not args.purpose_adapter or args.score_lamp_members):
         parser.error("--member-adapter requires --purpose-adapter and replaces --score-lamp-members")
     if (args.scope_only_members or args.relation_members) and not args.member_adapter:

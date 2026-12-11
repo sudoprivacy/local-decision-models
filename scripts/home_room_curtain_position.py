@@ -116,3 +116,19 @@ def confirm_curtain_move(text, goal, choose):
         if decision != "move":
             return "clarify", elapsed
     return {"text": "explain", "wait": "hold", "move": "position"}.get(decision, "clarify"), elapsed
+
+
+def resolve_curtain_position(text, obs, choose):
+    """Resolve a current-state curtain proposal using the model and the observed travel."""
+    if not obs["online"] or not obs["calibrated"] or obs["position"] != obs["target"]:
+        return "refresh_state", None
+    value, _ = extract_curtain_request(choose, text)
+    if value is None or value.denominator != 1 or not 0 <= value <= 100:
+        return "clarify", None
+    if value == obs["position"]:
+        return "keep", None
+    goal = int(value)
+    decision, _ = confirm_curtain_move(text, goal, choose)
+    if decision == "position":
+        return "set_position", goal
+    return "clarify", None
