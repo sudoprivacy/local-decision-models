@@ -1351,6 +1351,47 @@ def score_room(request, snapshot, text, *, require_groups, events=None, latest=N
     return result
 
 
+def room_read_reply(policy, snapshot, row, result):
+    """Render the observation selected by the room model."""
+    target, action = row["label"], result["action"]
+    panel = row["product_type"] in (7, 13)
+    values = row["state"]
+    decision = "住宅模型选择保持当前状态。\n" if action == "keep" else ""
+    if row["online"] is not True:
+        return chat_reply(decision + f"{target} 的在线状态未确认，当前读数未知。")
+    if panel and action in ("read", "keep"):
+        query = ("panel", target, None, "read_panel_state")
+        sampled = type(values.get("backlight_on")) is bool
+        if action == "read":
+            part, number = result.get("panel_part"), result.get("channel")
+            if part not in (None, "overview", "channel", "backlight"):
+                raise ValueError("unknown read target")
+            if part == "channel" or number is not None:
+                if (part not in (None, "channel") or type(number) is not int
+                        or not 1 <= number <= (2 if row["product_type"] == 7 else 6)):
+                    raise ValueError("invalid contact read target")
+                query = ("panel", target, str(number), "read_contact_state")
+                channels = values.get("channel_power")
+                sampled = isinstance(channels, dict) and type(channels.get(str(number))) is bool
+            elif part == "backlight":
+                query = ("panel", target, None, "read_backlight")
+        if action == "keep" or sampled:
+            when = datetime.fromisoformat(snapshot["observed_at"]).astimezone(
+                timezone(timedelta(hours=8))
+            ).strftime("%Y-%m-%d %H:%M:%S")
+            return chat_reply(decision + device_readback([row], query, when), history_read=True)
+        # Legacy room snapshots omit the indicator. Fetch the same registered device's full reading.
+        return chat_reply(read_status(policy, all_devices=True, query=query), history_read=True)
+    if action == "read_lux":
+        value = values.get("illuminance_lux")
+        value = f"{value} 勒克斯" if type(value) in (int, float) else "未知"
+    elif action == "read_motion":
+        value = {True: "检测到移动", False: "未检测到移动", None: "未知"}[values.get("motion_detected")]
+    else:
+        value = json.dumps(values, ensure_ascii=False)
+    return chat_reply(f"{target} · {value}（网关读取时间 {snapshot['observed_at']}）", history_read=True)
+
+
 def route_room(request, policy, text, message, history):
     started = time.perf_counter()
     phases = {"entered_at_ms": time.time_ns() // 1_000_000}
@@ -1507,6 +1548,8 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
         if target in special and action == target:
             return chat_reply(special[target], history_read=True)
         row, = (r for r in snapshot["devices"] if r["label"] == target)
+        if action in ("read", "read_lux", "read_motion"):
+            return room_read_reply(policy, snapshot, row, result)
         if "room_backlight" in result:
             if policy.get("property_control") is not True or not policy.get("property_web_score_key_file"):
                 return chat_reply("当前会话尚未启用整房背光控制。")
@@ -1547,43 +1590,8 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
                  "position": "设置位置", "close_contact": "闭合触点", "open_contact": "断开触点",
                  "backlight_on": "开启背光", "backlight_off": "关闭背光",
                  "read_lux": "查询照度", "read_motion": "查询移动情况", "keep": "保持当前状态"}
-        panel = row["product_type"] in (7, 13)
-        if action in ("read", "read_lux", "read_motion") or (panel and action == "keep"):
-            values = row["state"]
-            decision = "住宅模型选择保持当前状态。\n" if action == "keep" else ""
-            if row["online"] is not True:
-                return chat_reply(decision + f"{target} 的在线状态未确认，当前读数未知。")
-            if panel and action in ("read", "keep"):
-                query = ("panel", target, None, "read_panel_state")
-                sampled = type(values.get("backlight_on")) is bool
-                if action == "read":
-                    part, number = result.get("panel_part"), result.get("channel")
-                    if part not in (None, "overview", "channel", "backlight"):
-                        raise ValueError("unknown read target")
-                    if part == "channel" or number is not None:
-                        if (part not in (None, "channel") or type(number) is not int
-                                or not 1 <= number <= (2 if row["product_type"] == 7 else 6)):
-                            raise ValueError("invalid contact read target")
-                        query = ("panel", target, str(number), "read_contact_state")
-                        channels = values.get("channel_power")
-                        sampled = isinstance(channels, dict) and type(channels.get(str(number))) is bool
-                    elif part == "backlight":
-                        query = ("panel", target, None, "read_backlight")
-                if action == "keep" or sampled:
-                    when = datetime.fromisoformat(snapshot["observed_at"]).astimezone(
-                        timezone(timedelta(hours=8))
-                    ).strftime("%Y-%m-%d %H:%M:%S")
-                    return chat_reply(decision + device_readback([row], query, when), history_read=True)
-                # Legacy room snapshots omit the indicator. Fetch the same registered device's full reading.
-                return chat_reply(read_status(policy, all_devices=True, query=query), history_read=True)
-            if action == "read_lux":
-                value = values.get("illuminance_lux")
-                value = f"{value} 勒克斯" if type(value) in (int, float) else "未知"
-            elif action == "read_motion":
-                value = {True: "检测到移动", False: "未检测到移动", None: "未知"}[values.get("motion_detected")]
-            else:
-                value = json.dumps(values, ensure_ascii=False)
-            return chat_reply(f"{target} · {value}（网关读取时间 {snapshot['observed_at']}）", history_read=True)
+        if row["product_type"] in (7, 13) and action == "keep":
+            return room_read_reply(policy, snapshot, row, result)
         if policy.get("legacy_field_transport") and row["product_type"] == 3 and action in ("turn_on", "turn_off"):
             return legacy_lamp_turn(request, policy, message, text, history, snapshot, row, result, timings)
         if with_history and row["product_type"] == 3 and action in ("turn_on", "turn_off") and snapshot.get("absolute_lamp_power") is True:

@@ -908,6 +908,31 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
                 ns["score_room"](object(), snap, raw, require_groups=True, **kwargs)
             failed.assert_called_once()
 
+    def test_model_read_is_rendered_even_when_the_message_quotes_a_field_command(self):
+        from unittest.mock import Mock
+        from langchain_core.messages import HumanMessage
+
+        ns = self.route.__globals__
+        row = dict(label="合成灯1", display_name="阅读灯", product_type=3, online=True,
+                   state={"power": False, "color_temperature_kelvin": 4100})
+        snap = dict(observed_at="2026-01-01T00:00:00+00:00", devices=[row])
+        policy = dict(actor="test-user", thread="test-thread", room_advice=True, property_control=True)
+        self.binding.write_text(json.dumps(policy))
+        score = Mock(return_value=dict(target=row["label"], action="read"))
+        field = Mock(side_effect=AssertionError("A read must not enter the field write branch"))
+        for raw in ("打开阅读灯并将色温设为4500K之前，能先查一下这盏灯吗？",
+                    "请把阅读灯的色温调到4500K"):
+            with self.subTest(raw=raw), patch.dict(ns, registered_model=lambda *args: True,
+                    read_status=Mock(return_value=snap), score_room=score,
+                    request_property=field, open_with_kelvin=field, request_lamp=field):
+                request = SimpleNamespace(state={"messages": [HumanMessage(content=raw, id="read")]})
+                reply = self.route(request).result[0].content
+                self.assertEqual(score.call_args.args[2], raw)
+                self.assertIn(row["label"], reply)
+                self.assertIn("4100", reply)
+                self.assertIn(snap["observed_at"], reply)
+                field.assert_not_called()
+
     def test_room_open_requires_the_bound_lamp_to_be_online_and_off(self):
         from unittest.mock import ANY, Mock
         from langchain_core.messages import AIMessage, HumanMessage
