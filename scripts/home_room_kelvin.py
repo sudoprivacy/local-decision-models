@@ -98,7 +98,9 @@ def select_room_kelvin(text, target, device, choose, *, choose_pair=None):
 
 
 COMPOUND_SCOPES = {
-    "both": "现在打开同一盏灯，并把它的最终色温设到指定值",
+    "both": "现在打开同一盏灯，色温直接设定到给出的终点；原话没有要求往高或往低",
+    "both_up": "现在开同一盏灯，并明确要求往高调到给定的最终色温",
+    "both_down": "现在开同一盏灯，并明确要求往低调到给定的最终色温",
     "scalar": "现在只设一盏灯的最终色温，保持电源原样",
     "power": "现在只改变灯的电源，温度只是说明或原有设置",
     "delta": "温度数字是增减量，不能当作设定后的读数",
@@ -125,7 +127,7 @@ def compound_choice(text, devices, choose, paired=None, *, choose_scope=None):
     role, elapsed = (choose_scope or choose)(*scope_question(text, list(names.values())))
     if role in ("scalar", "power"):
         return None, elapsed
-    if role != "both":
+    if role not in ("both", "both_up", "both_down"):
         return {"target": None, "action": "clarify"}, elapsed
     options = {**names, None: "没有一盏灯同时符合这两项要求"}
     target, cost = choose(context, "员工现在既要开电源又要设色温的是哪一盏灯？", options)
@@ -146,6 +148,8 @@ def compound_choice(text, devices, choose, paired=None, *, choose_scope=None):
     row = next(row for row in lamps if row["label"] == target)
     before = row["state"].get("color_temperature_kelvin")
     if row.get("online") is not True or type(row["state"].get("power")) is not bool or type(before) is not int or not 2700 <= before <= 6500:
+        return {"target": None, "action": "clarify"}, elapsed
+    if (role == "both_up" and goal < before) or (role == "both_down" and goal > before):
         return {"target": None, "action": "clarify"}, elapsed
     proposal = {**context, "待执行的两个动作": [f"现在打开{names[target]}", f"把同一盏{names[target]}的色温设到{goal}K"]}
     verdicts = {True: "原话要求现在执行这两步，灯和目标色温全部准确",

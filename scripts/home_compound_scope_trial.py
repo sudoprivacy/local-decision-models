@@ -11,6 +11,10 @@ from home_room_kelvin import scope_question
 
 # Match names, room order and Kelvin values across the alternatives.
 TRAIN = {
+    "both_up": ("开{a}，色温往高调到{k}K", "给{a}接电，色温在原来基础上升至{k}K",
+                "{a}要点亮，升高到{k}K为止", "把{a}打开，调高色温，终点{k}K"),
+    "both_down": ("开{a}，色温往低调到{k}K", "给{a}接电，色温在原来基础上降至{k}K",
+                  "{a}要点亮，降低到{k}K为止", "把{a}打开，调低色温，终点{k}K"),
     "both": ("给{a}供电，同时让灯光停在{k}K", "{a}要亮，把色温也定到{k}K",
              "色温用{k}K，顺手点亮{a}", "把{a}从关变开，开好后调成{k}K"),
     "scalar": ("只把{a}的色温选成{k}K", "{a}的开关照旧，色温请用{k}K",
@@ -18,7 +22,7 @@ TRAIN = {
     "power": ("把{a}通上电，色温沿用当前的{k}K", "开启那盏{k}K的{a}，温度照旧",
               "{a}现在的{k}K很合适，只替我开电源", "不管温度是不是{k}K，请只打开{a}"),
     "delta": ("开一下{a}，让色温再增加{k}K", "{a}相比原数少{k}K，再把灯打开",
-              "给{a}加上{k}K，注意是增量", "点亮{a}后把它当前的色温减去{k}K"),
+              "打开{a}，把色温升高{k}K", "点亮{a}，把色温降低{k}K"),
     "mixed": ("{a}打开，{b}改为{k}K", "让{a}和{b}一起亮，都设{k}K",
               "点亮{a}，色温要不要用{k}K还没定", "先开{b}，色温{k}K说的是{a}"),
     "passive": ("明早再给{a}通电调到{k}K", "把‘点亮{a}同时选{k}K’抄在纸上",
@@ -27,6 +31,8 @@ TRAIN = {
 
 # Wording families, fixture names and numerical values are held out together.
 TRANSFER = {
+    "both_up": ("把{a}点上，光色升到{k}K就别再升了", "{a}通电，往上推到{k}K"),
+    "both_down": ("把{a}点上，光色降到{k}K就别再降了", "{a}通电，往下推到{k}K"),
     "both": ("{a}帮忙亮起来吧，光色我选{k}K", "我要亮着的{a}，最后读数{k}K"),
     "scalar": ("电门维持现状，{a}改到{k}K就行", "{a}光色换成{k}K，其余别碰"),
     "power": ("{a}的{k}K不用重新设，只给它送电", "给那盏叫{a}的点上，{k}K原封不动"),
