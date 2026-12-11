@@ -492,7 +492,7 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
         self.assertIn("请说明",reply.result[0].content)
         frame, user = request.model.invoke.call_args.args[0]
         self.assertEqual(user.content,text)
-        self.assertEqual(json.loads(frame.content.split("\n",1)[1]),snap)
+        self.assertEqual(json.loads(frame.content.split("\n", 1)[1]), dict(snap, completed_power_changes=[], latest_change=None))
 
     def test_unconnected_socket_reports_nothing_sent(self):
         with socket.socket() as reserved:
@@ -520,7 +520,7 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
                 self.assertIn("1 台已登记设备", ask(question))
                 system, user = model.invoke.call_args.args[0]
                 self.assertEqual(user.content, question)
-                self.assertEqual(json.loads(system.content.split("\n",1)[1]), snapshot)
+                self.assertEqual(json.loads(system.content.split("\n", 1)[1]), dict(snapshot, completed_power_changes=[], latest_change=None))
             model.invoke.return_value = AIMessage(content=json.dumps({**answer, "target": "group", "action": "turn_on"}))
             self.assertIn("未启用批量控制", ask("把所有的灯都点亮"))
             read.return_value = "现场拒绝整房读取"
@@ -598,7 +598,7 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
                 self.assertEqual(model.invoke.call_count, i + 1)
                 system, employee = model.invoke.call_args.args[0]
                 self.assertEqual(employee.content, raw)
-                self.assertEqual(json.loads(system.content.split("\n", 1)[1]), snap)
+                self.assertEqual(json.loads(system.content.split("\n", 1)[1]), dict(snap, completed_power_changes=[], latest_change=None))
 
     def test_legacy_writer_scores_raw_before_dispatch_and_preserves_device_scope(self):
         from datetime import UTC, datetime
@@ -622,6 +622,7 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
             model.invoke.assert_called_once()
             frame, original = model.invoke.call_args.args[0]
             self.assertEqual(original.content, raw)
+            self.assertEqual(frame.content.split("\n", 1)[0], "residential.room.observation.v3")
             self.assertEqual(json.loads(frame.content.split("\n", 1)[1]), snapshot)
             return response.content
 
@@ -779,7 +780,7 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
             self.assertEqual(self.route(request).result[0].content, "现场拒绝查询")
         self.assertEqual(model.invoke.call_count, 1)
         system, user = model.invoke.call_args.args[0]
-        self.assertEqual(system.content.split("\n", 1)[0], "residential.room.observation.v3")
+        self.assertEqual(system.content.split("\n", 1)[0], "residential.room.observation.v4")
         self.assertEqual(user.content, text)
         write.assert_not_called()
 
@@ -801,7 +802,7 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
                              "score_advice": score, "execute_room_batch": dispatch, "request_lamp": dispatch}):
             reply = ns["route_room"](object(), {}, text, "group-request", []).result[0].content
             self.assertEqual(score.call_args.args[2], text)
-            self.assertTrue(score.call_args.args[1].startswith("residential.room.observation.v3\n"))
+            self.assertTrue(score.call_args.args[1].startswith("residential.room.observation.v4\n"))
             self.assertIn("未启用批量控制", reply)
             self.assertNotIn("确认执行", reply)
             for confirm in ("确认执行", "确认批量 0123456789abcdef"):
@@ -822,23 +823,28 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
         final = AIMessage(content=json.dumps({"mode": "advice", "model": "home-decision-9b",
             "observed_at": snap["observed_at"], "executed": False, "inference_ms": 5,
             "target": "room", "action": "list_devices"}))
-        for detail, enrolled, expected_calls in [(legacy, False, 2), (legacy, True, 1),
-                                                  ("invalid room receipt", False, 1)]:
+        cases = [
+            (legacy, False, ["v4", "v3", "v2"], True),
+            (legacy, True, ["v4", "v3"], False),
+            ("invalid room receipt", False, ["v4"], False),
+        ]
+        for detail, enrolled, versions, supported in cases:
             with self.subTest(detail=detail, enrolled=enrolled):
                 response = httpx.Response(400, request=httpx.Request("POST", "http://localhost/v1/chat/completions"))
                 error = BadRequestError(detail, response=response, body={"message": detail})
-                score = Mock(side_effect=[error, final])
+                replies = [error] * (len(versions) - 1) + [final if supported else error]
+                score = Mock(side_effect=replies)
                 with patch.dict(ns, {"registered_model": lambda *_: True, "read_status": Mock(return_value=snap),
                                      "score_advice": score}):
                     reply = ns["route_room"](object(), {"room_batch_control": enrolled}, "查设备", "m", []).result[0]
-                self.assertEqual(score.call_count, expected_calls)
-                if expected_calls == 2:
-                    first, second = [c.args[1].split("\n", 1) for c in score.call_args_list]
-                    self.assertEqual(first, ["residential.room.observation.v3", second[1]])
-                    self.assertEqual(second[0], "residential.room.observation.v2")
-                    self.assertIn("本次查到", reply.content)
-                else:
-                    self.assertIn("未取得", reply.content)
+                self.assertEqual(len(score.call_args_list), len(versions))
+                for version, call in zip(versions, score.call_args_list):
+                    schema, frame = call.args[1].split("\n", 1)
+                    self.assertEqual(schema, "residential.room.observation." + version)
+                    expected = dict(snap, latest_change=None, completed_power_changes=[]) if version == "v4" else snap
+                    self.assertEqual(json.loads(frame), expected)
+                    self.assertEqual(call.args[2], "查设备")
+                self.assertIn("本次查到" if supported else "未取得", reply.content)
 
     def test_component_model_negotiates_empty_history_without_downgrading_a_power_receipt(self):
         import httpx
@@ -855,14 +861,14 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
         error = BadRequestError(detail, response=response, body={"message": detail})
         score = Mock(side_effect=[error, final])
         with patch.dict(ns, score_advice=score):
-            ns["score_room"](object(), snap, raw, require_groups=True, component_control=True)
+            ns["score_room"](object(), snap, raw, require_groups=True)
         first, second = [c.args[1].split("\n", 1) for c in score.call_args_list]
         self.assertEqual(first[0], "residential.room.observation.v4")
         self.assertEqual(json.loads(first[1]), dict(snap, completed_power_changes=[], latest_change=None))
         self.assertEqual(second[0], "residential.room.observation.v3")
         self.assertEqual(json.loads(second[1]), snap)
         self.assertEqual([c.args[2] for c in score.call_args_list], [raw, raw])
-        for kwargs, rejected in [({"events": {}}, error), ({"component_control": True},
+        for kwargs, rejected in [({"events": {}}, error), ({},
                 BadRequestError("invalid observation", response=response, body={"message": "invalid observation"}))]:
             failed = Mock(side_effect=rejected)
             with patch.dict(ns, score_advice=failed), self.assertRaises(BadRequestError):

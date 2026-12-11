@@ -1322,12 +1322,12 @@ def current_room_history(policy, snapshot, message, history):
     return room_power_history.observed(policy, message, history_ids, history_bindings(policy, snapshot))
 
 
-def score_room(request, snapshot, text, *, require_groups, events=None, latest=None, component_control=False):
+def score_room(request, snapshot, text, *, require_groups, events=None, latest=None, legacy_writer=False):
     model_room = {"devices": snapshot["devices"], "observed_at": snapshot["observed_at"]}
-    if events is not None:
-        versions = ["v4"]
-    else:
-        versions = ["v4", "v3"] if component_control else ["v3"]
+    versions = ["v4"]
+    if events is None:
+        # Legacy writers use their original field receipt to identify the action to restore.
+        versions = ["v3"] if legacy_writer else ["v4", "v3"]
         if not require_groups:
             versions.append("v2")
     for version in versions:
@@ -1408,12 +1408,8 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
         return chat_reply(snapshot)
     try:
         events, latest = current_room_history(policy, snapshot, message, history) if with_history else (None, None)
-        component_control = policy.get("room_advice") is True and any(
-            policy.get(f"{family}_control") is True and policy.get(f"{family}_web_score_key_file")
-            for family in ("channel", "property")
-        )
         result = timed_call(timings, "room_model", score_room, request, snapshot, text, require_groups=groups_enabled,
-                            events=events, latest=latest, component_control=component_control)
+                            events=events, latest=latest, legacy_writer=policy.get("legacy_field_transport") is True)
         target, action = result["target"], result["action"]
         if target is None and action == "help_request":
             topics = {
