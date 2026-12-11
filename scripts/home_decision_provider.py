@@ -28,6 +28,7 @@ ROOM_HISTORY_PREFIX = "residential.room.observation.v4\n"
 ROOM_BRIGHTNESS_PREFIX = "residential.room.observation.v5\n"
 REQUEST_PURPOSE_PREFIX = "residential.request.purpose.v1\n"
 SCENE_CATALOG_PREFIX = "residential.scene.catalog.v1\n"
+ROOM_WITH_SCENES_PREFIX = "residential.room.with_scenes.v1\n"
 CHANNEL_OBSERVATION_PREFIX = "residential.channel.observation.v1\n"
 
 
@@ -45,10 +46,20 @@ def read_observation(messages):
     if len(messages) != 2 or len(frames) != 1:
         raise ValueError("one observation and one user turn required")
     if not frames[0].startswith((
-        REQUEST_PURPOSE_PREFIX, SCENE_CATALOG_PREFIX, OBSERVATION_PREFIX, CURTAIN_OBSERVATION_PREFIX, DEVICE_QUERY_PREFIX,
+        REQUEST_PURPOSE_PREFIX, SCENE_CATALOG_PREFIX, ROOM_WITH_SCENES_PREFIX, OBSERVATION_PREFIX, CURTAIN_OBSERVATION_PREFIX, DEVICE_QUERY_PREFIX,
         CHANNEL_OBSERVATION_PREFIX, ROOM_OBSERVATION_PREFIX, ROOM_INVENTORY_PREFIX, ROOM_GROUP_PREFIX, ROOM_HISTORY_PREFIX, ROOM_BRIGHTNESS_PREFIX,
     )):
         raise ValueError("unsupported residential observation schema")
+    if frames[0].startswith(ROOM_WITH_SCENES_PREFIX):
+        data = json.loads(frames[0][len(ROOM_WITH_SCENES_PREFIX):])
+        if (messages[0].get("role") != "system" or messages[1].get("role") != "user"
+                or not isinstance(data, dict) or set(data) != {"room_schema", "room", "catalog"}
+                or data["room_schema"] not in ("v3", "v4", "v5")):
+            raise ValueError("expected a room observation and site scene catalog")
+        def parse(prefix, value):
+            return read_observation([{"role": "system", "content": prefix + json.dumps(value)}, messages[1]])
+        return {"room": parse(f"residential.room.observation.{data['room_schema']}\n", data["room"]),
+                "scene_catalog": parse(SCENE_CATALOG_PREFIX, data["catalog"])}
     if frames[0].startswith(SCENE_CATALOG_PREFIX):
         from home_registered_scene import scene_catalog
 
@@ -311,7 +322,7 @@ class Scorer:
         return self.option_votes((first, second), "default")
 
     def registered_scene(self, text, catalog):
-        from home_registered_scene import select_scene_by_intent_then_name
+        from home_registered_scene import scene_route
 
         def choose(role, state, question, options):
             votes, elapsed = self.option_votes(((state, question, options),), role)
@@ -321,12 +332,22 @@ class Scorer:
                 return None, elapsed
 
         intent_role = "scene_intent" if getattr(self.args, "scene_intent_adapter", None) is not None else "default"
-        scene_id, elapsed = select_scene_by_intent_then_name(
+        action, scene_id, elapsed = scene_route(
             text, catalog["scenes"], partial(choose, "default"), choose_intent=partial(choose, intent_role),
         )
         return {"mode": "advice", "model": MODEL, "revision": catalog["revision"], "scene_id": scene_id,
-                "action": "run_scene" if scene_id is not None else "delegate",
+                "action": action,
                 "inference_ms": elapsed, "executed": False}
+
+    def room_with_scenes(self, text, observation):
+        room = observation["room"]
+        scene = self.registered_scene(text, observation["scene_catalog"])
+        if scene["action"] == "delegate":
+            result = self.observed_room(text, room)
+            return {**result, "inference_ms": result["inference_ms"] + scene["inference_ms"],
+                    "scene_routing_ms": scene["inference_ms"]}
+        return {**scene, "observed_at": room["observed_at"],
+                "target": "scene" if scene["action"] == "run_scene" else "clarify"}
 
     def option_votes(self, specs, role):
         from home_target_score import option_probabilities, score_option_rows
@@ -713,6 +734,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if observation is None:
                 result = self.server.score(text, reference)
+            elif "scene_catalog" in observation:
+                result = self.server.score.room_with_scenes(text, observation)
             elif "scenes" in observation:
                 result = self.server.score.registered_scene(text, observation)
             elif observation.get("request_purpose_only") is True:

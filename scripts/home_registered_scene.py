@@ -33,10 +33,16 @@ def select_registered_scene(text, scenes, choose):
 
 
 def select_scene_by_intent_then_name(text, scenes, choose, *, choose_intent=None):
-    """Score intent first. Score the registered name only on affirmative intent."""
+    """ID-only view used by the paired offline evaluations."""
+    _, scene_id, elapsed = scene_route(text, scenes, choose, choose_intent=choose_intent)
+    return scene_id, elapsed
+
+
+def scene_route(text, scenes, choose, *, choose_intent=None):
+    """Delegate ordinary requests. An ambiguous scene remains a clarification."""
     catalog = scene_catalog(scenes)
     if not catalog:
-        return None, 0
+        return "delegate", None, 0
     names = {key: name for key, (name, _) in catalog.items()}
     intent = choose if choose_intent is None else choose_intent
     run, intent_ms = intent(
@@ -44,8 +50,11 @@ def select_scene_by_intent_then_name(text, scenes, choose, *, choose_intent=None
         "这句话是否要求立即运行一个现有的完整场景？",
         {True: "现在运行某一个现有场景的全部动作。", False: "其他请求，如问问题、普通设备命令、修改设置或以后再做。"},
     )
-    if not run:
-        return None, intent_ms
+    if run is False:
+        return "delegate", None, intent_ms
+    if run is not True:
+        return "clarify_scene", None, intent_ms
     names[None] = "没有唯一匹配的登记名称"
     scene_id, name_ms = choose({"用户原话": text}, "用户最终选定的是本场地哪一个现有场景？", names)
-    return scene_id, intent_ms + name_ms
+    action = "run_scene" if scene_id in catalog else "clarify_scene"
+    return action, scene_id if action == "run_scene" else None, intent_ms + name_ms

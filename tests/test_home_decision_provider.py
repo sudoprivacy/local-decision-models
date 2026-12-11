@@ -51,7 +51,7 @@ def test_scene_request_keeps_original_text_revision_and_role_boundaries(monkeypa
     scorer.option_votes = lambda specs, role: (tied(), 44)
     assert scorer.registered_scene(raw, observed) == {
         "mode": "advice", "model": preview.MODEL, "revision": frame["revision"],
-        "scene_id": None, "action": "delegate", "inference_ms": 44, "executed": False,
+        "scene_id": None, "action": "clarify_scene", "inference_ms": 44, "executed": False,
     }
 
 
@@ -305,6 +305,71 @@ def test_room_model_keeps_all_observations_and_original_turn(monkeypatch):
         preview.read_observation(frame({**obs, "devices": [{**obs["devices"][0], "node_id": 123}]}))
     with pytest.raises(ValueError):
         preview.read_observation(frame({**obs, "devices": [obs["devices"][0], obs["devices"][0]]}))
+
+
+@pytest.mark.parametrize("intent,name,expected,room_calls", [
+    (False, None, "read_power", 1), (None, None, "clarify_scene", 0),
+    (True, None, "clarify_scene", 0), (True, "r1", "run_scene", 0),
+])
+def test_one_http_turn_routes_registered_scenes_and_ordinary_requests(
+    monkeypatch, intent, name, expected, room_calls,
+):
+    import http.client
+    from http.server import HTTPServer
+    from threading import Thread
+    from types import SimpleNamespace
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    text = "  这是收到的原话  "
+    room = {"observed_at": "2026-01-01T00:00:00+00:00", "devices": [
+        {"label": "桌灯", "online": True, "product_type": 3, "state": {"power": True}}]}
+    catalog = {"revision": "9" * 64, "scenes": [{"id": "r1", "name": "迎宾", "description": "点亮桌灯"}]}
+    envelope = {"room_schema": "v3", "room": room, "catalog": catalog}
+    messages = [{"role": "system", "content": preview.ROOM_WITH_SCENES_PREFIX + json.dumps(envelope)},
+                {"role": "user", "content": text}]
+    scorer = object.__new__(preview.Scorer)
+    scorer.args = SimpleNamespace(scene_intent_adapter="test")
+    stages = []
+
+    def votes(specs, role):
+        assert specs[0][0]["用户原话"] == text
+        stages.append(role)
+        return iter([intent if role == "scene_intent" else name]), 6
+
+    def ordinary(raw, snapshot):
+        assert raw == text and snapshot["devices"] == room["devices"]
+        stages.append("ordinary_room")
+        return dict(target="桌灯", action="read_power", inference_ms=10, executed=False, observed_at=room["observed_at"])
+
+    scorer.option_votes, scorer.observed_room = votes, ordinary
+    with HTTPServer(("127.0.0.1", 0), preview.Handler) as server:
+        server.authorization, server.score = b"Bearer test", scorer
+        worker = Thread(target=server.handle_request)
+        worker.start()
+        conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+        try:
+            conn.request("POST", "/v1/chat/completions", json.dumps({"model": preview.MODEL, "messages": messages}),
+                         {"Authorization": "Bearer test", "Content-Type": "application/json"})
+            response = conn.getresponse()
+            body = json.loads(response.read())
+            assert response.status == 200, body
+        finally:
+            conn.close()
+            worker.join(5)
+    advice = json.loads(body["choices"][0]["message"]["content"])
+    assert stages.count("default") == int(intent is True) and stages.count("ordinary_room") == room_calls
+    assert advice["action"] == expected and advice["executed"] is False
+    assert advice["inference_ms"] == 6 + 6 * int(intent is True) + 10 * room_calls
+
+
+def test_scene_room_does_not_accept_nested_frames_or_device_commands():
+    envelope = {"room_schema": "v3", "room": {"devices": [], "observed_at": "2026-01-01T00:00:00+00:00"},
+                "catalog": {"revision": "9" * 64, "scenes": []}}
+    for invalid in ({**envelope, "room_schema": "with_scenes.v1"}, {**envelope, "execute": True}):
+        messages = [{"role": "system", "content": preview.ROOM_WITH_SCENES_PREFIX + json.dumps(invalid)},
+                    {"role": "user", "content": "开始"}]
+        with pytest.raises(ValueError):
+            preview.read_observation(messages)
 
 
 def test_unknown_room_schema_does_not_fall_back_to_the_synthetic_preview():
