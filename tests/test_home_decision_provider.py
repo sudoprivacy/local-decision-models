@@ -11,6 +11,50 @@ preview = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(preview)
 
 
+def test_scene_request_keeps_original_text_revision_and_role_boundaries(monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    raw = "请让我进入接待模式"
+    frame = {"revision": "a" * 64, "scenes": [{"id": "s1", "name": "接待", "description": "点亮灯具"}]}
+    system = {"role": "system", "content": preview.SCENE_CATALOG_PREFIX + json.dumps(frame)}
+    user = {"role": "user", "content": raw}
+    scorer = object.__new__(preview.Scorer)
+    scorer.args = SimpleNamespace(scene_intent_adapter="isolated-adapter")
+    stages = []
+
+    def score(specs, role):
+        (state, _, options), = specs
+        assert state["用户原话"] == raw
+        stages.append(role)
+        selected = True if role == "scene_intent" else "s1"
+        assert selected in options
+        return iter([selected]), 30
+
+    scorer.option_votes = score
+    observed = preview.read_observation([system, user])
+    assert scorer.registered_scene(raw, observed) == {
+        "mode": "advice", "model": preview.MODEL, "revision": frame["revision"],
+        "scene_id": "s1", "action": "run_scene", "inference_ms": 60, "executed": False,
+    }
+    assert stages == ["scene_intent", "default"]
+    with pytest.raises(ValueError):
+        preview.read_observation([user, system])
+    bad = {**frame, "scenes": [{**frame["scenes"][0], "nodes": [12]}]}
+    with pytest.raises(ValueError):
+        preview.read_observation([{**system, "content": preview.SCENE_CATALOG_PREFIX + json.dumps(bad)}, user])
+
+    def tied():
+        raise preview.TiedDecision(0)
+        yield
+
+    scorer.option_votes = lambda specs, role: (tied(), 44)
+    assert scorer.registered_scene(raw, observed) == {
+        "mode": "advice", "model": preview.MODEL, "revision": frame["revision"],
+        "scene_id": None, "action": "delegate", "inference_ms": 44, "executed": False,
+    }
+
+
 @pytest.mark.parametrize(("length", "left_padding", "training", "extra", "optimized"), [
     (900, True, False, {}, True),
     (899, True, False, {}, False),

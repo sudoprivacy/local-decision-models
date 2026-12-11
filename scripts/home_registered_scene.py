@@ -2,11 +2,16 @@
 
 
 def scene_catalog(scenes):
+    if not isinstance(scenes, list):
+        raise ValueError("expected a registered scene list")
     catalog = {}
     names = set()
     for scene in scenes:
+        if not isinstance(scene, dict) or set(scene) != {"id", "name", "description"}:
+            raise ValueError("expected only registered scene metadata")
         scene_id, name, description = (scene[key] for key in ("id", "name", "description"))
-        if not all(isinstance(value, str) and value.strip() for value in (scene_id, name, description)):
+        if not all(isinstance(v, str) and v and v.strip() == v and v.isprintable()
+                   for v in (scene_id, name, description)):
             raise ValueError("incomplete registered scene")
         if scene_id in catalog or name.strip() in names:
             raise ValueError("duplicate registered scene")
@@ -27,13 +32,14 @@ def select_registered_scene(text, scenes, choose):
     return choose(state, "依照用户原话，这一次应该启动哪套场景？", choices)
 
 
-def select_scene_by_intent_then_name(text, scenes, choose):
+def select_scene_by_intent_then_name(text, scenes, choose, *, choose_intent=None):
     """Score intent first. Score the registered name only on affirmative intent."""
     catalog = scene_catalog(scenes)
     if not catalog:
         return None, 0
     names = {key: name for key, (name, _) in catalog.items()}
-    run, intent_ms = choose(
+    intent = choose if choose_intent is None else choose_intent
+    run, intent_ms = intent(
         {"用户原话": text, "可用场景名称": list(names.values())},
         "这句话是否要求立即运行一个现有的完整场景？",
         {True: "现在运行某一个现有场景的全部动作。", False: "其他请求，如问问题、普通设备命令、修改设置或以后再做。"},

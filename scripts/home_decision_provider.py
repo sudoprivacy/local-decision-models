@@ -27,6 +27,7 @@ ROOM_GROUP_PREFIX = "residential.room.observation.v3\n"
 ROOM_HISTORY_PREFIX = "residential.room.observation.v4\n"
 ROOM_BRIGHTNESS_PREFIX = "residential.room.observation.v5\n"
 REQUEST_PURPOSE_PREFIX = "residential.request.purpose.v1\n"
+SCENE_CATALOG_PREFIX = "residential.scene.catalog.v1\n"
 CHANNEL_OBSERVATION_PREFIX = "residential.channel.observation.v1\n"
 
 
@@ -44,10 +45,20 @@ def read_observation(messages):
     if len(messages) != 2 or len(frames) != 1:
         raise ValueError("one observation and one user turn required")
     if not frames[0].startswith((
-        REQUEST_PURPOSE_PREFIX, OBSERVATION_PREFIX, CURTAIN_OBSERVATION_PREFIX, DEVICE_QUERY_PREFIX,
+        REQUEST_PURPOSE_PREFIX, SCENE_CATALOG_PREFIX, OBSERVATION_PREFIX, CURTAIN_OBSERVATION_PREFIX, DEVICE_QUERY_PREFIX,
         CHANNEL_OBSERVATION_PREFIX, ROOM_OBSERVATION_PREFIX, ROOM_INVENTORY_PREFIX, ROOM_GROUP_PREFIX, ROOM_HISTORY_PREFIX, ROOM_BRIGHTNESS_PREFIX,
     )):
         raise ValueError("unsupported residential observation schema")
+    if frames[0].startswith(SCENE_CATALOG_PREFIX):
+        from home_registered_scene import scene_catalog
+
+        catalog = json.loads(frames[0][len(SCENE_CATALOG_PREFIX):])
+        if (messages[0].get("role") != "system" or messages[1].get("role") != "user"
+                or not isinstance(catalog, dict) or set(catalog) != {"revision", "scenes"}
+                or not isinstance(catalog["revision"], str) or not re.fullmatch("[0-9a-f]{64}", catalog["revision"])):
+            raise ValueError("expected a versioned site scene catalog")
+        scene_catalog(catalog["scenes"])
+        return catalog
     if frames[0].startswith(REQUEST_PURPOSE_PREFIX):
         if (messages[0].get("role") != "system" or messages[1].get("role") != "user"
                 or json.loads(frames[0][len(REQUEST_PURPOSE_PREFIX):]) != {}):
@@ -246,11 +257,14 @@ class Scorer:
             enable_prefill_graph(engine.model)
         if getattr(self.args, "batch_kelvin_roles", False):
             engine.max_batch_size = 2
-        if getattr(self.args, "purpose_adapter", None) is not None:
+        purpose_path = getattr(self.args, "purpose_adapter", None)
+        scene_path = getattr(self.args, "scene_intent_adapter", None)
+        if purpose_path is not None or scene_path is not None:
             from home_room_adapters import RoomAdapters
 
             member_path = getattr(self.args, "member_adapter", None)
-            self.room_adapters = RoomAdapters(engine.model, self.args.purpose_adapter, member_path)
+            extra = {"scene_intent_path": scene_path} if scene_path is not None else {}
+            self.room_adapters = RoomAdapters(engine.model, purpose_path, member_path, **extra)
             if member_path:
                 engine.max_batch_size = 4
         if getattr(self.args, "choice_readout", False):
@@ -266,7 +280,7 @@ class Scorer:
 
         self.ensure_loaded()
         if self.room_adapters is not None:
-            self.room_adapters.select("purpose" if purpose else "default")
+            self.room_adapters.select("purpose" if purpose and getattr(self.args, "purpose_adapter", None) else "default")
         self.last_use = time.monotonic()
         if require_full_input:
             template = self.engine.template
@@ -295,6 +309,24 @@ class Scorer:
 
     def kelvin_votes(self, first, second):
         return self.option_votes((first, second), "default")
+
+    def registered_scene(self, text, catalog):
+        from home_registered_scene import select_scene_by_intent_then_name
+
+        def choose(role, state, question, options):
+            votes, elapsed = self.option_votes(((state, question, options),), role)
+            try:
+                return next(votes), elapsed
+            except TiedDecision:
+                return None, elapsed
+
+        intent_role = "scene_intent" if getattr(self.args, "scene_intent_adapter", None) is not None else "default"
+        scene_id, elapsed = select_scene_by_intent_then_name(
+            text, catalog["scenes"], partial(choose, "default"), choose_intent=partial(choose, intent_role),
+        )
+        return {"mode": "advice", "model": MODEL, "revision": catalog["revision"], "scene_id": scene_id,
+                "action": "run_scene" if scene_id is not None else "delegate",
+                "inference_ms": elapsed, "executed": False}
 
     def option_votes(self, specs, role):
         from home_target_score import option_probabilities, score_option_rows
@@ -681,6 +713,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if observation is None:
                 result = self.server.score(text, reference)
+            elif "scenes" in observation:
+                result = self.server.score.registered_scene(text, observation)
             elif observation.get("request_purpose_only") is True:
                 result = self.server.score.request_purpose(text)
             elif "devices" in observation:
@@ -760,6 +794,8 @@ def main():
                         help="Purpose checkpoint for single-curtain requests, compatible with existing workers.")
     parser.add_argument("--purpose-adapter", type=Path,
                         help="Use a separate LoRA and JEV head on the resident base for V4 intent and receipt selection.")
+    parser.add_argument("--scene-intent-adapter", type=Path,
+                        help="Use a separate LoRA and JEV head to recognize requests to run a registered scene.")
     parser.add_argument("--score-lamp-members", action="store_true",
                         help="Score each registered lamp before accepting an exact power group.")
     parser.add_argument("--member-adapter", type=Path,
