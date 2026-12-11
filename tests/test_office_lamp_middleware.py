@@ -2253,6 +2253,35 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
                 server.shutdown()
                 worker.join()
 
+    def test_room_reports_only_the_contact_or_indicator_selected_by_the_model(self):
+        from datetime import UTC, datetime
+        from unittest.mock import Mock
+        from langchain_core.messages import AIMessage
+
+        g = self.route.__globals__
+        stamp = datetime.now(UTC).isoformat()
+        row = dict(label="面板", product_type=13, online=True,
+                   state={"channel_power": {"1": True, "2": False}, "backlight_on": True})
+        room = dict(devices=[row], observed_at=stamp)
+        req = SimpleNamespace(model=SimpleNamespace(model_name="home-decision-9b",
+            openai_api_base="http://127.0.0.1:18769/v1"))
+        for fields, raw, expected, excluded in (
+            ({"channel": 2}, "那第二个接点怎样？", "第 2 路触点断开", "背光"),
+            ({"panel_part": "backlight"}, "面板的定位小灯亮着吗？", "背光已开启", "第 1 路"),
+            ({"channel": True}, "查询通道", "未取得", "闭合"),
+        ):
+            with self.subTest(raw=raw):
+                result = dict(mode="advice", model="home-decision-9b", target="面板", action="read",
+                              observed_at=stamp, inference_ms=9, executed=False, **fields)
+                req.model.invoke = Mock(return_value=AIMessage(content=json.dumps(result)))
+                read = Mock(return_value=room)
+                with patch.dict(g, read_status=read):
+                    reply = g["route_room"](req, {}, raw, "test-read", []).result[0]
+                self.assertIn(expected, reply.content)
+                self.assertNotIn(excluded, reply.content)
+                self.assertEqual(req.model.invoke.call_args.args[0][-1].content, raw)
+                read.assert_called_once()
+
     def test_backlight_query_reads_again_after_model_selects_the_panel(self):
         from langchain_core.messages import AIMessage
         from unittest.mock import Mock

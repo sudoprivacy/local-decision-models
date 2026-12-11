@@ -60,6 +60,14 @@ def device_readback(rows, query, when):
         if type(value) not in (int, float) or not 0 <= value <= 65536:
             return "该设备尚无有效的照度读数。"
         reading = f"照度 {value:g} lx"
+    elif action == "read_backlight":
+        value = state.get("backlight_on")
+        reading = ("背光已开启" if value else "背光已关闭") if type(value) is bool else "尚无有效的背光读数"
+    elif action == "read_contact_state":
+        contacts = state.get("channel_power")
+        value = contacts.get(channel) if isinstance(contacts, dict) else None
+        reading = (f"第 {channel} 路触点" + ("闭合" if value else "断开")
+                   if type(value) is bool else f"尚无第 {channel} 路的有效触点读数")
     elif action == "read_panel_state":
         value = state.get("backlight_on")
         readings = ["背光已开启" if value else "背光已关闭"] if type(value) is bool else ["尚无有效的背光读数"]
@@ -1534,7 +1542,21 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
                 return chat_reply(decision + f"{target} 的在线状态未确认，当前读数未知。")
             if panel and action in ("read", "keep"):
                 query = ("panel", target, None, "read_panel_state")
-                if action == "keep" or type(values.get("backlight_on")) is bool:
+                sampled = type(values.get("backlight_on")) is bool
+                if action == "read":
+                    part, number = result.get("panel_part"), result.get("channel")
+                    if part not in (None, "overview", "channel", "backlight"):
+                        raise ValueError("unknown read target")
+                    if part == "channel" or number is not None:
+                        if (part not in (None, "channel") or type(number) is not int
+                                or not 1 <= number <= (2 if row["product_type"] == 7 else 6)):
+                            raise ValueError("invalid contact read target")
+                        query = ("panel", target, str(number), "read_contact_state")
+                        channels = values.get("channel_power")
+                        sampled = isinstance(channels, dict) and type(channels.get(str(number))) is bool
+                    elif part == "backlight":
+                        query = ("panel", target, None, "read_backlight")
+                if action == "keep" or sampled:
                     when = datetime.fromisoformat(snapshot["observed_at"]).astimezone(
                         timezone(timedelta(hours=8))
                     ).strftime("%Y-%m-%d %H:%M:%S")
