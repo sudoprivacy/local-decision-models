@@ -283,6 +283,26 @@ def test_relation_options_preserve_registered_names_and_head_capacity():
     assert reference_options(["壁灯1", "壁灯2", "壁灯3", "桌灯", "顶灯"]) is None
 
 
+def test_bound_role_is_visible_to_the_model_but_does_not_change_member_identity():
+    from home_room_selection import lamp_relation_vote
+
+    names = ["壁灯10", "壁灯1", "主灯"]
+    text = "把做演示用的灯打开"
+
+    def batch(specs):
+        scope, reference = specs
+        assert scope[0] == reference[0] == {
+            "员工原话": text, "已登记灯具": ["壁灯10", "壁灯1（办公室演示灯）", "主灯"]}
+        choices = reference[2]
+        assert choices[("壁灯1",)] == "壁灯1（办公室演示灯）"
+        assert choices[("壁灯10",)] == "壁灯10"
+        assert choices[("壁灯1", "壁灯10")] == "壁灯这一类（壁灯1（办公室演示灯）、壁灯10）"
+        return iter(["only", ("壁灯1",)]), 5
+
+    roles, _ = lamp_relation_vote(text, names, batch, lambda *args: ("turn_on", 4), demo_name="壁灯1")
+    assert roles == ["preserve", "turn_on", "preserve"]
+
+
 def test_two_named_lamps_from_different_families_are_a_reviewable_subset():
     names = dict(A="灯带1", B="灯带2", C="门灯", D="桌灯")
     text = "灯带2和桌灯都关一下，其他不用跟着动。"

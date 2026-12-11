@@ -14,14 +14,16 @@ RELATIONS = {
 }
 
 
-def reference_options(names):
+def reference_options(names, *, display=None):
     """Index possible references from the inventory independently of the command."""
     if not names or len(set(names)) != len(names) or any(not name for name in names):
         return None
     # Reject before expanding O(n²) pairs when they cannot fit the scoring head.
     if 1 + len(names) + len(names) * (len(names) - 1) // 2 > 16:
         return None
-    options = {(name,): name for name in names}
+    if display is None:
+        display = {name: name for name in names}
+    options = {(name,): display[name] for name in names}
     families = {}
     for name in names:
         family = re.sub(r"[\s_-]*[0-9]+$", "", name).strip()
@@ -30,10 +32,10 @@ def reference_options(names):
     for family, members in families.items():
         if len(members) > 1:
             key = tuple(sorted(members))
-            options[key] = family + "这一类（" + "、".join(key) + "）"
+            options[key] = family + "这一类（" + "、".join(display[n] for n in key) + "）"
     for pair in itertools.combinations(names, 2):
         key = tuple(sorted(pair))
-        options.setdefault(key, "、".join(key))
+        options.setdefault(key, "、".join(display[n] for n in key))
     options[()] = "没有单独点名或指向不明确"
     return options if len(options) <= 16 else None
 

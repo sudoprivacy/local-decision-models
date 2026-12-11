@@ -118,13 +118,17 @@ def lamp_direction_vote(text, roles, elapsed, choose):
     return [direction if role == "included" else "preserve" for role in roles], elapsed + cost
 
 
-def lamp_relation_vote(text, names, batch, choose):
+def lamp_relation_vote(text, names, batch, choose, *, demo_name=None):
     from home_lamp_relation import reference_options, relation_questions, resolve
 
-    references = reference_options(names)
+    # Keep canonical binding names for resolution; expose the registered role
+    # in the two model questions that have no access to the full room snapshot.
+    display = {name: (f"{name}（办公室演示灯）" if name == demo_name else name) for name in names}
+    descriptions = [display[name] for name in names]
+    references = reference_options(names, display=display)
     if references is None:
-        return lamp_scope_vote(text, names, batch, choose)
-    votes, elapsed = batch(relation_questions(text, names, references))
+        return lamp_scope_vote(text, descriptions, batch, choose)
+    votes, elapsed = batch(relation_questions(text, descriptions, references))
     ordered = iter(votes)
     relation = next(ordered)
     if relation not in ("all", "only", "except", "none"):

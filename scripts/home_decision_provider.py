@@ -392,7 +392,10 @@ class Scorer:
             from home_room_selection import lamp_member_question, lamp_relation_vote, lamp_scope_vote
 
             if getattr(self.args, "relation_members", False):
-                return lamp_relation_vote(raw, names, member_votes, choose)
+                bound = [row.get("display_name", row["label"]) for row in snapshot["devices"]
+                         if row["product_type"] == 3 and row.get("demo_lamp") is True]
+                demo_name = bound[0] if len(bound) == 1 else None
+                return lamp_relation_vote(raw, names, member_votes, choose, demo_name=demo_name)
             if getattr(self.args, "scope_only_members", False):
                 return lamp_scope_vote(raw, names, member_votes, choose)
             return member_votes([lamp_member_question(raw, names, name) for name in names])
