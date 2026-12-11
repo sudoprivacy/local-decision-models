@@ -348,7 +348,10 @@ class Scorer:
         state = {
             "user_request": text,
             "trigger": "user_request",
-            "devices": [{"id": "office-curtain", "kind": "curtain_motor", **obs}],
+            # JSON objects are unordered. Give equivalent observations one model input.
+            "devices": [{"id": "office-curtain", "kind": "curtain_motor",
+                         "position": obs["position"], "target": obs["target"],
+                         "online": obs["online"], "calibrated": obs["calibrated"]}],
             "property_schema": {
                 "position": "当前位置百分比",
                 "target": "当前目标百分比",

@@ -120,6 +120,24 @@ def test_decision_uses_current_text_verbatim():
     )
 
 
+def test_curtain_observation_key_order_does_not_change_model_input():
+    from itertools import permutations
+
+    obs = {"online": True, "calibrated": True, "position": 5, "target": 5}
+    frames = []
+    scorer = object.__new__(preview.Scorer)
+
+    def capture(state, question, actions):
+        frames.append(json.dumps(state, ensure_ascii=False))
+        return "clarify", 1
+
+    scorer.choose = capture
+    for ordered in permutations(obs):
+        state = {k: obs[k] for k in ordered}
+        scorer.observed_curtain("怎么让帘子停在一半？", state)
+    assert len(frames) == 24 and len(set(frames)) == 1
+
+
 @pytest.mark.parametrize(
     ("text", "extra", "suggested"),
     [
