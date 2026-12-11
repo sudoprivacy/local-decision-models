@@ -17,7 +17,11 @@
 
 在维护 Windows 的原生 MossWork 运行时，分别从工作树与 0.8.42 发布 ZIP 发出同一组 24 条。每条通过测试用只读转接取得办公室网关当次观测，通过正式 DGX HTTP 评分；逐条核对原话、观测时间、目标和答复内的读数。两轮均 24/24，包括清单、4 盏灯、1 台窗帘、10 路触点、6 项背光和 2 个传感器。每次新开读取进程时，插件入口到生成回复中位数 1658 毫秒；复用读取进程、每条仍重新查询网关后为 1169.5 毫秒，房间读取中位数从 665 降到 209.5 毫秒。后者模型调用耗时 960.5 毫秒，其中模型报告 799 毫秒。各阶段中位数分别计算。两轮使用工程账号和测试用转接，没有员工浏览器点击或硬件写入。办公室私网节点可以 ping 通，管理员 SSH 在交换版本串前超时。
 
-[评分器](https://github.com/sudoprivacy/local-decision-models/commit/9aed29a) · [运行配置](https://github.com/sudoprivacy/sudoedge/commit/6420eb4) · [员工插件](https://github.com/sudoprivacy/local-decision-models/commit/d92b00f) · [只读插件](https://github.com/sudoprivacy/local-decision-models/commit/73deb4c)
+员工插件 0.8.43 修复了已认证房间读取失败时跳过模型的问题。现场读取失败后，插件将员工原话与空设备上下文送到正式 DGX。用发布 ZIP 在原生 MossWork 中模拟现场返回 503，七条原话的模型意图和操作均正确。两条查询和一条开灯请求如实返回读数不可用，其余四条分别识别为暂缓、教程、文字处理和未来规则。模型用时 144–259 毫秒，设备写入为零。57 项运行时测试全部通过，办公室网页尚待部署。
+
+另做了 125 条查询对照，包含相似设备、否定和指代。正式版本答对 113 条，加一道同类型设备识别后答对 89 条，原先答对的 26 条变错，原先答错的 2 条变对。保留正式版本。下一次优先检验背光和双传感器的目标选择，并保留负例。
+
+[现场读取失败时的插件](https://github.com/sudoprivacy/local-decision-models/commit/9eb5f12) · [评分器](https://github.com/sudoprivacy/local-decision-models/commit/9aed29a) · [运行配置](https://github.com/sudoprivacy/sudoedge/commit/6420eb4) · [员工插件](https://github.com/sudoprivacy/local-decision-models/commit/d92b00f) · [只读插件](https://github.com/sudoprivacy/local-decision-models/commit/73deb4c)
 
 ### 12 月 11 日 · 员工评分入口接受整房操作历史
 
