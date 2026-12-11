@@ -1599,6 +1599,10 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
             return chat_reply(f"已暂缓本次对{row.get('display_name') or target}的调整。", history_read=True)
         if action == "explain":
             return chat_reply(adjustment_help(row, result.get("about_action")), history_read=True)
+        if (action == "clarify" and result.get("power_confirmation_required") is True
+                and row["product_type"] == 3 and row["online"] is True and row["state"].get("power") is False):
+            name = row.get("display_name") or target
+            return chat_reply(f"{name}当前关着。如果要先开灯，请说「打开{name}」。", history_read=True)
         if action in special:
             return chat_reply(special[action], history_read=True)
         if re.match(r"(?:请)?打开", text.strip()) and re.search(r"色温(?:调|设)", text):

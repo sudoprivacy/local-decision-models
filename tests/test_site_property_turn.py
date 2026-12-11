@@ -455,3 +455,9 @@ def test_relative_brightness_uses_raw_message_and_restores_observed_properties(e
 ])
 def test_brightness_mentions_preserve_whole_quantity(text, literal, value):
     assert scores.brightness_mentions(text) == [{"literal": literal, "value": value}]
+
+def test_dark_lamp_power_clarification_is_displayed_without_writing(employee_room):
+    site = employee_room
+    site.mock.nodes[0]["params"]["p"] = False
+    reply = site.post("把阅读灯调亮一点。", "灯1", "clarify", "dark-brightness", power_confirmation_required=True)
+    assert "阅读灯当前关着" in reply and len(site.dispatches) == 0
