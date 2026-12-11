@@ -301,3 +301,31 @@ def test_two_named_lamps_from_different_families_are_a_reviewable_subset():
     result = select_power_group(text, room, choose, member_batch=batch, use_member_direction=True)
     assert result == {"target": "group", "group": "选定灯具/4c3afdc27f366e9cd14e48b4/a",
                       "members": ["D", "B"], "action": "turn_off", "inference_ms": 12}
+
+
+@pytest.mark.parametrize(("votes", "accepted"), [
+    (["turn_off", "preserve", "preserve"], "A"),
+    (["preserve", "turn_off", "preserve"], "clarify"),
+    (["turn_on", "preserve", "preserve"], "clarify"),
+    (["turn_off", "turn_off", "preserve"], "group"),
+    (["turn_off", "unclear", "preserve"], "clarify"),
+])
+def test_single_power_selection_checks_all_members_before_it_can_write(votes, accepted):
+    from home_room_selection import verify_single_lamp_scope
+
+    raw = "员工点名的灯具"
+    room = {"devices": [device(k, 3, n) for k,n in zip("ABC", ["灯带1", "灯带2", "门灯"])]}
+    calls = []
+    def member_batch(text, names):
+        assert text == raw and names == ["灯带1", "灯带2", "门灯"]
+        calls.append(text)
+        return votes, 4
+    def choose(state, question, choices):
+        assert state["员工原话"] == raw
+        return ("lamp" if "lamp" in choices else "exact"), 2
+    result = verify_single_lamp_scope(raw, room, choose, member_batch, "A", "turn_off", 7)
+    assert calls == [raw] and result["target"] == accepted
+    assert result["action"] == ("clarify" if accepted == "clarify" else "turn_off")
+    assert result["inference_ms"] == (15 if accepted == "group" else 11)
+    if accepted == "group":
+        assert result["members"] == ["A", "B"]

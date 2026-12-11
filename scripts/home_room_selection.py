@@ -493,7 +493,7 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
         if scope == "group" and groups_available:
             answer = select_power_group(text, snapshot, choose, lamp_members=lamp_members,
                                         review_all_lamps=panel_purpose == "operate", member_batch=member_batch,
-                                        use_member_direction=use_member_direction)
+                                       use_member_direction=use_member_direction)
             answer["inference_ms"] += scope_ms
             return answer
         if scope != "ordinary":
@@ -507,7 +507,7 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
         if batch_scope is True and not exact_contact:
             batch = select_power_group(text, snapshot, choose, lamp_members=lamp_members,
                                        review_all_lamps=panel_purpose == "operate", member_batch=member_batch,
-                                        use_member_direction=use_member_direction)
+                                       use_member_direction=use_member_direction)
             batch["inference_ms"] += scope_ms
             return batch
     if include_inventory:
@@ -595,4 +595,31 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
         if declined_kelvin and action in ("warmer", "cooler"):
             action = "clarify"
         elapsed += t
+    if (use_member_direction and member_batch and groups_available and kinds.get(target) == 3
+            and action in ("turn_on", "turn_off")):
+        # A missed group at the initial routing stage must not become a partial single write.
+        return verify_single_lamp_scope(text, snapshot, choose, member_batch, target, action, scope_ms + elapsed)
     return {"target": target, "action": action, "inference_ms": scope_ms + elapsed}
+
+
+def verify_single_lamp_scope(text, snapshot, choose, member_batch, target, action, elapsed):
+    lamps = [row for row in snapshot["devices"] if row["product_type"] == 3]
+    names = [row.get("display_name", row["label"]) for row in lamps]
+    votes, cost = member_batch(text, names)
+    votes = list(votes)
+    elapsed += cost
+    proposed = {row["label"]: role for row, role in zip(lamps, votes, strict=True) if role != "preserve"}
+    if proposed == {target: action}:
+        return {"target": target, "action": action, "inference_ms": elapsed}
+    if len(proposed) >= 2 and set(proposed.values()) == {action}:
+        # The original model votes belong to this request and ordered inventory.
+        # Reuse them and go through the same exact-membership review as other group requests.
+        def reviewed_members(raw, ordered_names):
+            if raw != text or ordered_names != names:
+                raise ValueError("Lamp scope review does not match this inventory")
+            return votes, 0
+
+        group = select_power_group(text, snapshot, choose, member_batch=reviewed_members, use_member_direction=True)
+        group["inference_ms"] += elapsed
+        return group
+    return {"target": "clarify", "action": "clarify", "inference_ms": elapsed}
