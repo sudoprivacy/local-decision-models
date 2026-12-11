@@ -124,6 +124,10 @@ def test_decision_uses_current_text_verbatim():
     ("text", "extra", "suggested"),
     [
         ("把办公室窗帘调到5%", {}, 5),
+        ("  劳驾，帘子停在八成半就行。  ", {}, 85),
+        ("留在原处，不要移到一半。", {}, None),
+        ("请解释窗帘停在四分之一是什么意思。", {}, None),
+        ("先前说的10%作废，改停在25%。", {}, 25),
         ("把办公室窗帘调到105%", {}, None),
         ("不要把办公室窗帘调到5%", {}, None),
         ("把办公室窗帘调到5%", {"target": 15}, None),
@@ -139,10 +143,20 @@ def test_curtain_suggestion_uses_current_observation_and_valid_absolute_request(
     ]
     scorer = object.__new__(preview.Scorer)
 
-    def choose(observation, question, actions):
-        assert observation["user_request"] == text
-        assert observation["devices"][0]["target"] == state["target"]
-        return "set_position", 7
+    def choose(observation, question, actions, **kwargs):
+        assert observation.get("user_request", observation.get("员工原话")) == text
+        if "devices" in observation:
+            assert observation["devices"][0]["target"] == state["target"]
+            return "set_position", 7
+        assert kwargs == {"require_full_input": True, "curtain_intent": True}
+        if "speech" in actions:
+            if text in ("不要把办公室窗帘调到5%", "留在原处，不要移到一半。"):
+                return "defer", 2
+            if text == "请解释窗帘停在四分之一是什么意思。":
+                return "speech", 2
+            return (1 if text == "先前说的10%作废，改停在25%。" else 0), 2
+        assert "move" in actions
+        return "move", 3
 
     scorer.choose = choose
     result = scorer.observed_curtain(text, preview.read_observation(messages))
@@ -250,6 +264,7 @@ def test_room_with_tied_model_scores_requests_clarification(monkeypatch):
     import home_room_selection
 
     scorer = object.__new__(preview.Scorer)
+    scorer.room_adapters = None
     scorer.engine = SimpleNamespace(template=SimpleNamespace(truncation_strategy="raise"))
     scores = iter([{"probabilities": [0.9, 0.1], "latency_ms": 3},
                    {"probabilities": [0.5, 0.5], "latency_ms": 7}])

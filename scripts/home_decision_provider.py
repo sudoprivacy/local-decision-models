@@ -154,6 +154,7 @@ class Scorer:
         from home_target_score import digest
 
         self.args = args
+        self.room_adapters = None
         self.engine = None
         self.last_use = 0
         self.brightness = BrightnessPreview(args.demo_database)
@@ -185,6 +186,7 @@ class Scorer:
                 and time.monotonic() - self.last_use >= self.args.idle_seconds):
             import torch
 
+            self.room_adapters = None
             self.engine = None
             gc.collect()
             torch.cuda.empty_cache()
@@ -215,6 +217,10 @@ class Scorer:
             from home_prefill_graph import enable_prefill_graph
 
             enable_prefill_graph(engine.model)
+        if getattr(self.args, "curtain_adapter", None) is not None:
+            from home_room_adapters import RoomAdapters
+
+            self.room_adapters = RoomAdapters(engine.model, self.args.curtain_adapter)
         if getattr(self.args, "choice_readout", False):
             from home_jev_choice_readout import enable_choice_readout
 
@@ -223,10 +229,12 @@ class Scorer:
         self.last_use = time.monotonic()
         logging.info("Checkpoint load completed in %.0f ms", (time.perf_counter() - start) * 1000)
 
-    def choose(self, state, question, actions, *, require_full_input=False):
+    def choose(self, state, question, actions, *, require_full_input=False, curtain_intent=False):
         from home_target_score import score_options
 
         self.ensure_loaded()
+        if self.room_adapters is not None:
+            self.room_adapters.select("purpose" if curtain_intent else "default")
         self.last_use = time.monotonic()
         if require_full_input:
             template = self.engine.template
@@ -350,26 +358,28 @@ class Scorer:
         action, elapsed = self.choose(
             state, {"question": "接下来应如何处理窗帘？", "options": list(actions.values())}, list(actions)
         )
-        match = re.fullmatch(
-            r"(?:请)?(?:把|将)?办公室(?:的)?窗帘(?:的)?(?:目标位置|位置)?(?:设置到|设置为|设为|设到|调到|调至|移到)([0-9]{1,3})[%％][。！]?",
-            text.strip(),
-        )
-        position = int(match[1]) if match else None
-        permitted = (
-            action == "set_position"
-            and position is not None
-            and position <= 100
-            and obs["online"]
-            and obs["calibrated"]
-            and obs["position"] == obs["target"]
-            and position != obs["position"]
-        )
+        position = None
+        if action == "set_position":
+            from home_room_curtain_position import resolve_curtain_position
+
+            def choose(inputs, prompt, options):
+                nonlocal elapsed
+                choice, cost = self.choose(inputs, {"question": prompt, "options": list(options.values())},
+                                           list(options), require_full_input=True, curtain_intent=True)
+                elapsed += cost
+                return choice, cost
+
+            try:
+                action, position = resolve_curtain_position(text, obs, choose)
+            except TiedDecision as tie:
+                elapsed += tie.elapsed_ms
+                action = "clarify"
         return {
             "mode": "advice",
             "model": MODEL,
             "model_action": action,
             "position_before": obs["position"],
-            "proposed_position": position if permitted else None,
+            "proposed_position": position,
             "executed": False,
             "inference_ms": elapsed,
         }
@@ -585,6 +595,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for flag in ("base-model", "adapter", "bundle", "socket", "key-file"):
         parser.add_argument("--" + flag, required=True, type=Path)
+    parser.add_argument("--curtain-adapter", type=Path, help="Trained curtain intent LoRA and matching JEV head")
     parser.add_argument("--row-id", required=True)
     parser.add_argument("--demo-database", type=Path, default=Path("/cache/brightness-preview.sqlite3"))
     parser.add_argument("--idle-seconds", type=int, default=900,
