@@ -128,5 +128,5 @@ def select_purpose_action(text, room, completed, latest, choose, *, choose_purpo
         return {"target": None, "action": "clarify", "inference_ms": plan["inference_ms"]}
     if purpose == "operate" and brightness_request is not None:
         from home_room_brightness import ground_brightness
-        plan = ground_brightness(plan, text, room, brightness_request, choose)
+        plan = ground_brightness(plan, text, room, brightness_request, choose, choose_pair)
     return ground_curtain_position(plan, text, room, intent)

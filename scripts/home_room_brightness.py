@@ -29,14 +29,42 @@ def validate_brightness_request(request, text):
     return request
 
 
-def ground_brightness(plan, text, room, request, choose):
+def confirm_power_on(plan, text, choose, choose_pair):
+    state = {"员工原话": text, "设备当前电源": "关"}
+    question = "这句话现在是否要求改变灯的电源状态？"
+    choices = {"power": "现在明确要求打开这盏灯的电源，把关闭状态改为点亮",
+               "other": "本次只调亮度、提问、暂缓或谈及开灯，没有要求现在接通电源"}
+    first = (state, question, choices)
+    second = (state, question, dict(reversed(list(choices.items()))))
+    if choose_pair is not None:
+        votes, elapsed = choose_pair(first, second)
+        first_vote, second_vote = votes
+        confirmed = first_vote == second_vote == "power"
+    else:
+        vote, elapsed = choose(*first)
+        confirmed = vote == "power"
+        if confirmed:
+            vote, extra = choose(*second)
+            confirmed = vote == "power"
+            elapsed += extra
+    result = {**plan, "inference_ms": plan["inference_ms"] + elapsed}
+    if not confirmed:
+        result.update(action="clarify", power_confirmation_required=True)
+    return result
+
+
+def ground_brightness(plan, text, room, request, choose, choose_pair=None):
     action = plan["action"]
-    if action not in ("brighten", "dim", "keep") or any(k in plan for k in ("room_kelvin", "room_backlight", "room_contact")):
+    if action not in ("turn_on", "brighten", "dim", "keep") or any(k in plan for k in ("room_kelvin", "room_backlight", "room_contact")):
         return plan
     row = next((r for r in room["devices"] if r["label"] == plan["target"] and r["product_type"] == 3), None)
     if row is None:
         return plan
     state = row["state"]
+    if action == "turn_on":
+        if row["online"] is True and state.get("power") is False:
+            return confirm_power_on(plan, text, choose, choose_pair)
+        return plan
     before = state.get("brightness_percent")
     if row["online"] is not True or state.get("power") is not True or type(before) is not int or not 1 <= before <= 100:
         return plan

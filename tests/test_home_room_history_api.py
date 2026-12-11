@@ -111,3 +111,21 @@ def test_relative_brightness_requires_room_direction_quantity_and_current_lamp()
     assert ground("brighten", "up_default", [{"literal":"20%", "value":20}])["action"] == "clarify"
     room["devices"][0]["state"]["power"] = False
     assert ground("brighten", "up_default") == plan
+
+@pytest.mark.parametrize("votes,expected", [(("power", "power"), "turn_on"), (("power", "other"), "clarify"),
+                                            (("other", "power"), "clarify")])
+def test_switching_on_a_dark_lamp_requires_agreement_about_power(votes, expected):
+    from home_room_brightness import ground_brightness
+
+    room = {"devices": [{"label": "A", "product_type": 3, "online": True, "state": {"power": False}}]}
+    raw = "  员工原话  "
+    plan = {"target": "A", "action": "turn_on", "inference_ms": 9}
+
+    def pair(first, second):
+        assert first[0]["员工原话"] == second[0]["员工原话"] == raw
+        assert list(first[2]) == list(reversed(second[2]))
+        return iter(votes), 4
+
+    result = ground_brightness(plan, raw, room, {}, None, pair)
+    assert result["action"] == expected and result["inference_ms"] == 13
+    assert bool(result.get("power_confirmation_required")) == (expected == "clarify")
