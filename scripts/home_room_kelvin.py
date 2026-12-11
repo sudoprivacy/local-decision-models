@@ -97,7 +97,22 @@ def select_room_kelvin(text, target, device, choose, *, choose_pair=None):
     return result, elapsed
 
 
-def compound_choice(text, devices, choose, paired=None):
+COMPOUND_SCOPES = {
+    "both": "现在打开同一盏灯，并把它的最终色温设到指定值",
+    "scalar": "现在只设一盏灯的最终色温，保持电源原样",
+    "power": "现在只改变灯的电源，温度只是说明或原有设置",
+    "delta": "温度数字是增减量，不能当作设定后的读数",
+    "mixed": "设备不是同一盏、要操作多盏灯，或最终目标尚未确定",
+    "passive": "查状态、问用法、转述、撤销、以后执行或暂缓操作",
+}
+
+
+def scope_question(raw, lamps):
+    return ({"员工原话": raw, "本次房间灯具": list(lamps)},
+            "看完整句，员工对电源和色温分别要求怎么处理？", COMPOUND_SCOPES)
+
+
+def compound_choice(text, devices, choose, paired=None, *, choose_scope=None):
     """Return a proposal for two explicit actions on the same lamp, or no proposal."""
     mentions = kelvin_mentions(text)
     if not mentions or len(mentions) > 4:
@@ -107,34 +122,15 @@ def compound_choice(text, devices, choose, paired=None):
         return None, 0
     names = {row["label"]: row.get("display_name") or row["label"] for row in lamps}
     context = {"员工原话": text, "房间灯具": list(names.values())}
-    choices = {"both": "同一盏灯：现在要求打开电源，并把它的色温设到一个指定的最终值",
-               "one": "只改开关或只调色温；其余保持原样",
-               "different": "要求的两个步骤涉及不同灯、多个目标，或要另作确认",
-               "passive": "只询问、举例、转述、暂缓或设置以后才运行的规则"}
-    intent, elapsed = choose(context, "整句话明确要求现在做哪些动作？", choices)
-    if intent != "both":
+    role, elapsed = (choose_scope or choose)(*scope_question(text, list(names.values())))
+    if role in ("scalar", "power"):
         return None, elapsed
+    if role != "both":
+        return {"target": None, "action": "clarify"}, elapsed
     options = {**names, None: "没有一盏灯同时符合这两项要求"}
     target, cost = choose(context, "员工现在既要开电源又要设色温的是哪一盏灯？", options)
     elapsed += cost
     if target not in names:
-        return {"target": None, "action": "clarify"}, elapsed
-    name = names[target]
-    power_question = ({"员工原话": text, "灯具": name}, "单看电源，原话是否明确要求现在打开这盏灯？",
-                      {True: "要求现在接通这盏灯的电源",
-                       False: "没有要求开电源；只调灯光属性、谈及开灯或暂不操作"})
-    amount_question = kelvin_meaning_question(text, name)
-    if paired is not None:
-        votes, cost = paired(power_question, amount_question)
-        open_requested, meaning = votes
-    else:
-        open_requested, power_ms = choose(*power_question)
-        meaning, amount_ms = choose(*amount_question)
-        cost = power_ms + amount_ms
-    elapsed += cost
-    if open_requested is not True:
-        return None, elapsed
-    if meaning not in ("lower", "raise", "set"):
         return {"target": None, "action": "clarify"}, elapsed
     values = {i: f"最终色温为「{literal}」" for i, (literal, _) in enumerate(mentions)}
     if len(values) == 1:
@@ -150,8 +146,6 @@ def compound_choice(text, devices, choose, paired=None):
     row = next(row for row in lamps if row["label"] == target)
     before = row["state"].get("color_temperature_kelvin")
     if row.get("online") is not True or type(row["state"].get("power")) is not bool or type(before) is not int or not 2700 <= before <= 6500:
-        return {"target": None, "action": "clarify"}, elapsed
-    if (meaning == "lower" and goal > before) or (meaning == "raise" and goal < before):
         return {"target": None, "action": "clarify"}, elapsed
     proposal = {**context, "待执行的两个动作": [f"现在打开{names[target]}", f"把同一盏{names[target]}的色温设到{goal}K"]}
     verdicts = {True: "原话要求现在执行这两步，灯和目标色温全部准确",

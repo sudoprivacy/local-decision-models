@@ -73,3 +73,28 @@ def test_paired_votes_select_an_ordinary_endpoint_and_count_the_forward_once():
                                       choose_pair=lambda *specs: (iter(("lower", "set")), 13))
     assert plan["action"] == "warmer" and plan["room_kelvin"]["goal"] == 3000
     assert elapsed == 13
+
+@pytest.mark.parametrize("role", ["scalar", "power", "delta", "mixed", "passive", "both"])
+def test_compound_scope_receives_raw_and_only_same_lamp_plan_continues(role):
+    from home_room_kelvin import compound_choice
+
+    raw = "  灯色选 4200 K，顺便让它亮起来。  "
+    lamp = {"label": "L", "display_name": "书桌灯", "product_type": 3, "online": True,
+            "state": {"power": False, "color_temperature_kelvin": 4000}}
+    def scope(state, question, options):
+        assert state == {"员工原话": raw, "本次房间灯具": ["书桌灯"]}
+        assert role in options
+        return role, 11
+
+    def choose(state, question, options):
+        assert role == "both" and state["员工原话"] == raw
+        return ("L" if "L" in options else True), 2
+
+    result, elapsed = compound_choice(raw, [lamp], choose, choose_scope=scope)
+    if role == "both":
+        assert result["target"] == "L" and result["same_lamp_open"] is True
+        assert result["room_kelvin"] == {"before": 4000, "goal": 4200, "literal": "4200 K"}
+        assert elapsed == 17
+    else:
+        expected = None if role in ("scalar", "power") else {"target": None, "action": "clarify"}
+        assert result == expected and elapsed == 11

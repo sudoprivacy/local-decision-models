@@ -6,19 +6,7 @@ import random
 from pathlib import Path
 
 
-OPTIONS = {
-    "both": "现在打开同一盏灯，并把它的最终色温设到指定值",
-    "scalar": "现在只设一盏灯的最终色温，保持电源原样",
-    "power": "现在只改变灯的电源，温度只是说明或原有设置",
-    "delta": "温度数字是增减量，不能当作设定后的读数",
-    "mixed": "设备不是同一盏、要操作多盏灯，或最终目标尚未确定",
-    "passive": "查状态、问用法、转述、撤销、以后执行或暂缓操作",
-}
-
-
-def scope_question(raw, lamps):
-    return ({"员工原话": raw, "本次房间灯具": list(lamps)},
-            "看完整句，员工对电源和色温分别要求怎么处理？", OPTIONS)
+from home_room_kelvin import scope_question
 
 
 # Match names, room order and Kelvin values across the alternatives.

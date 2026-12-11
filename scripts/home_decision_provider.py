@@ -253,7 +253,8 @@ class Scorer:
             from home_room_adapters import RoomAdapters
 
             member_path = getattr(self.args, "member_adapter", None)
-            self.room_adapters = RoomAdapters(engine.model, self.args.purpose_adapter, member_path)
+            self.room_adapters = RoomAdapters(engine.model, self.args.purpose_adapter, member_path,
+                                              compound_path=getattr(self.args, "compound_scope_adapter", None))
             if member_path:
                 engine.max_batch_size = 4
         if getattr(self.args, "choice_readout", False):
@@ -385,6 +386,12 @@ class Scorer:
             elapsed += cost
             return votes, cost
 
+        def compound_scope(inputs, question, options):
+            nonlocal elapsed
+            votes, cost = self.option_votes([(inputs, question, options)], "compound")
+            elapsed += cost
+            return next(votes), cost
+
         def member_votes(questions):
             nonlocal elapsed
             votes, cost = self.option_votes(questions, "member")
@@ -416,6 +423,7 @@ class Scorer:
                         ground_kelvin=getattr(args, "ground_room_kelvin", False),
                         choose_purpose=partial(choose, purpose=True) if getattr(args, "purpose_adapter", None) else None,
                         choose_pair=paired if getattr(args, "batch_kelvin_roles", False) else None,
+                        choose_compound_scope=compound_scope if getattr(args, "compound_scope_adapter", None) else None,
                         ground_panel=getattr(args, "ground_room_panel", False),
                         lamp_members=getattr(args, "score_lamp_members", False),
                         review_inventory=getattr(args, "review_room_inventory", False),
@@ -763,6 +771,7 @@ def main():
                         help="Use a separate LoRA and JEV head on the resident base for V4 intent and receipt selection.")
     parser.add_argument("--score-lamp-members", action="store_true",
                         help="Score each registered lamp before accepting an exact power group.")
+    parser.add_argument("--compound-scope-adapter", type=Path, help="Optional V6 compound operation scope LoRA")
     parser.add_argument("--member-adapter", type=Path,
                         help="Score V4 lamp group members together with a dedicated LoRA and JEV head.")
     member_mode = parser.add_mutually_exclusive_group()
@@ -793,6 +802,8 @@ def main():
         if args.purpose_adapter and args.purpose_adapter != args.curtain_adapter:
             parser.error("The curtain and room purpose roles share one resident checkpoint")
         args.purpose_adapter = args.curtain_adapter
+    if args.compound_scope_adapter and not (args.purpose_adapter and args.ground_room_kelvin):
+        parser.error("--compound-scope-adapter requires --purpose-adapter and --ground-room-kelvin")
     if args.member_adapter and (not args.purpose_adapter or args.score_lamp_members):
         parser.error("--member-adapter requires --purpose-adapter and replaces --score-lamp-members")
     if (args.scope_only_members or args.relation_members) and not args.member_adapter:
