@@ -764,6 +764,13 @@ def execute_room_curtain(policy, message, text, snapshot, row, result, *, reques
         # This field version accepts its original wire command. Use the actual
         # employee text when the bound scorer verifies the selected position.
         return move_curtain(request, policy, message, text, room_goal=goal)
+    extra = {} if receipt_out is None else {"receipt_out": receipt_out}
+    if "curtain_web_score_key_file" not in policy:
+        if not re.fullmatch(r"[0-9a-f]{64}", policy.get("curtain_policy_sha256") or ""):
+            return chat_reply("未取得已登记的窗帘控制配置。")
+        # The field service validates the original words with its own DGX
+        # credential and compares both selected positions before reserving a write.
+        return request_curtain_position(policy, message, text, goal, raw_request=True, **extra)
     try:
         context = curtain_context(policy["actor"], policy["thread"], message, text, policy["curtain_policy_sha256"])
         key = policy["curtain_web_score_key_file"]
@@ -773,7 +780,6 @@ def execute_room_curtain(policy, message, text, snapshot, row, result, *, reques
         signed = verify_room_curtain(key, sign(key, advice, context, ROOM_CURTAIN), context, row["label"])
     except (KeyError, OSError, ValueError, TypeError):
         return chat_reply("未能验证本次窗帘位置回执。")
-    extra = {} if receipt_out is None else {"receipt_out": receipt_out}
     return request_curtain_position(policy, message, text, goal, signed, room_score=True, **extra)
 
 
@@ -1654,6 +1660,7 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
         try:
             advice = timed_call(timings, "purpose_model", scoped_advice, request, policy, text, message)
             purpose = scoped_operation(advice)
+            phases["purpose_model_inference_ms"] = advice["inference_ms"]
         except (APIError, http.client.HTTPException, KeyError, TypeError, ValueError, OSError):
             return chat_reply(snapshot)
         if purpose == ("hold", "hold"):
@@ -1681,6 +1688,8 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
         result = timed_call(timings, "room_model", score_room, request, snapshot, text, require_groups=groups_enabled,
                             events=events, latest=latest, legacy_writer=policy.get("legacy_field_transport") is True,
                             **brightness_options)
+        # Nested measurement from the provider; room_model is the full client round trip.
+        phases["room_model_inference_ms"] = result["inference_ms"]
         target, action = result["target"], result["action"]
         if action == "clarify_scene":
             return chat_reply("你想现在运行哪个已登记的场景？", history_read=True)

@@ -1039,7 +1039,7 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
         snap = dict(observed_at="2026-01-01T00:00:00+00:00", devices=[row])
         policy = dict(actor="test-user", thread="test-thread", room_advice=True, property_control=True)
         self.binding.write_text(json.dumps(policy))
-        score = Mock(return_value=dict(target=row["label"], action="read"))
+        score = Mock(return_value=dict(target=row["label"], action="read", inference_ms=3))
         field = Mock(side_effect=AssertionError("A read must not enter the field write branch"))
         for raw in ("打开阅读灯并将色温设为4500K之前，能先查一下这盏灯吗？",
                     "请把阅读灯的色温调到4500K"):
@@ -1775,6 +1775,27 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
                 if case == "model_failure":
                     saved = db.execute("SELECT data FROM batch_items WHERE code=? AND seq=0", (code,)).fetchone()
                     self.assertIs(json.loads(saved[0])["gateway_ack"], True)
+
+    def test_room_curtain_without_employee_signer_uses_original_words_and_expected_goal(self):
+        from datetime import datetime, timezone
+        from unittest.mock import Mock
+
+        mod = self.route.__globals__
+        policy = dict(curtain_control=True, curtain_positions=[0, 50, 100],
+                      curtain_policy_sha256="1" * 64)
+        row = dict(product_type=6, label="窗帘1", online=True, state=dict(
+            position_percent=50, target_position_percent=50, travel_calibrated=True))
+        room = dict(observed_at=datetime.now(timezone.utc).isoformat(), devices=[row])
+        raw = "  百分之一百，帘子就开到这儿  "
+        decision = dict(curtain_position=dict(before=50, goal=100))
+        post = Mock(return_value="field receipt")
+        with patch.dict(mod, request_curtain_position=post):
+            self.assertEqual(mod["execute_room_curtain"](policy, "msg", raw, room, row, decision), "field receipt")
+            post.assert_called_once_with(policy, "msg", raw, 100, raw_request=True)
+            post.reset_mock()
+            bad_policy = {**policy, "curtain_web_score_key_file": ""}
+            mod["execute_room_curtain"](bad_policy, "msg2", raw, room, row, decision)
+            post.assert_not_called()
 
     def test_model_selected_open_curtain_shows_enrolled_positions(self):
         from datetime import datetime, timezone
@@ -2523,8 +2544,10 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
                             self.assertIn(expected, reply.content)
                             timing = reply.response_metadata["office_room_timing"]
                             keys = {"entered_at_ms", "total_ms", "before_room_read", "room_read"}
-                            keys.add("purpose_model" if code == 403 else "room_model")
+                            model_stage = "purpose_model" if code == 403 else "room_model"
+                            keys.update({model_stage, model_stage + "_inference_ms"})
                             self.assertEqual(set(timing), keys)
+                            self.assertEqual(timing[model_stage + "_inference_ms"], 2)
                             self.assertTrue(all(type(value) is int and value >= 0 for value in timing.values()))
                             self.assertEqual(requests, paths)
                             writer.assert_not_called()
