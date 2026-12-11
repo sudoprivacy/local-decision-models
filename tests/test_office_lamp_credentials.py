@@ -234,6 +234,7 @@ def test_employee_room_activates_reviewed_families_together_and_rolls_back(site,
     for key in ("curtain_policy_sha256", "channel_policy_sha256", "channel_web_score_key_file"):
         assert active[key] == turn[key]
     assert active["curtain_positions"] == [0, 5]
+    assert active["curtain_raw_request"] is True
     if site_scored_curtain:
         assert "curtain_web_score_key_file" not in active and "curtain_web_score_key_file" not in turn
     else:
@@ -241,6 +242,12 @@ def test_employee_room_activates_reviewed_families_together_and_rolls_back(site,
     assert original.items() <= active.items()
     stops_before_retry = len(stopped)
     assert actuator.activate(binding, candidate) == result and len(stopped) == stops_before_retry
+    previous_version = dict(active)
+    previous_version.pop("curtain_raw_request")
+    runtime.store(binding, previous_version)
+    assert actuator.activate(binding, candidate) == result
+    assert stopped[stops_before_retry:] == [["turn"]]
+    assert json.loads(binding.read_bytes()) == active
 
 
 def test_review_issue_activate_kelvin_and_preserve_running_grant(site, monkeypatch):

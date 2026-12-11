@@ -13,7 +13,7 @@ import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-VERSION = "0.3.63"
+VERSION = "0.3.64"
 UPGRADE = uuid.UUID("9758f762-14a1-41b8-94f6-5ed5e1184786")
 PYTHON = (
     "https://www.python.org/ftp/python/3.13.17/python-3.13.17-embed-amd64.zip",

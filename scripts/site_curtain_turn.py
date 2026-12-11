@@ -151,6 +151,7 @@ def curtain_turn(
     send=set_position,
     settle_seconds=25,
     signed_goal=None,
+    raw_request=False,
 ):
     if (
         not isinstance(request, dict)
@@ -159,10 +160,13 @@ def curtain_turn(
         or not isinstance(request["message"], str)
         or not 0 < len(request["message"]) <= 200
         or not isinstance(request["text"], str)
-        or len(request["text"]) > 256
+        or not request["text"].strip() or len(request["text"]) > (512 if raw_request else 256)
     ):
         raise PermissionError("Request outside curtain grant")
-    if signed_goal is None:
+    digest = hashlib.sha256(request["text"].encode()).hexdigest() if raw_request else None
+    if raw_request and signed_goal is None:
+        goal = None
+    elif signed_goal is None:
         match = re.fullmatch(
             r"(?:请)?(?:把|将)?办公室(?:的)?窗帘(?:的)?(?:目标位置|位置)?(?:设置到|设置为|设为|设到|调到|调至|移到)([0-9]{1,3})[%％][。！]?",
             request["text"].strip(),
@@ -174,8 +178,9 @@ def curtain_turn(
         goal = signed_goal
     else:
         raise PermissionError("Invalid signed absolute curtain position")
+    expected_goal = goal
     grant = policy(config)
-    if not still_enrolled() or goal not in grant["positions"]:
+    if not still_enrolled() or (goal is not None and goal not in grant["positions"]):
         raise PermissionError("Position outside current grant")
     target = json.dumps([grant["gateway_identity"], grant["room_id"], grant["node_id"]])
     message = json.dumps([request["actor"], request["thread"], request["message"]])
@@ -209,7 +214,7 @@ def curtain_turn(
                     target,
                     message,
                     goal,
-                    json.dumps(result),
+                    json.dumps({**result, "_source_digest": digest} if raw_request else result),
                     int(result["status"] == "pending_reconciliation"),
                 ),
             )
@@ -220,9 +225,10 @@ def curtain_turn(
                 (target, message),
             ).fetchone()
             if row:
-                if row[0] != goal:
-                    raise PermissionError("Message reused for another position")
-                return json.loads(row[1])
+                saved = json.loads(row[1])
+                if saved.pop("_source_digest", None) != digest or (expected_goal is not None and row[0] != expected_goal):
+                    raise PermissionError("Message reused for another position or request")
+                return saved
             if db.execute("SELECT 1 FROM curtain_turns WHERE target=? AND pending=1", (target,)).fetchone():
                 return {**result, "status": "previous_turn_unresolved"}
             return None
@@ -232,6 +238,7 @@ def curtain_turn(
             cached = previous()
         if cached is not None:
             if cached["status"] == "pending_reconciliation":
+                goal = cached["requested_position"]
                 # Only reconcile an uncertain send. A duplicate must never transmit again.
                 try:
                     now = observation(reader(), node)
@@ -263,6 +270,12 @@ def curtain_turn(
                 if not percent(advice["position_before"]) or advice["position_before"] != before["position"]:
                     raise ValueError("Model observation mismatch")
                 result.update(model_action=advice["model_action"], model_ms=advice["inference_ms"])
+                if raw_request and signed_goal is None:
+                    if advice["model_action"] == "keep":
+                        goal = before["position"]
+                    elif advice["model_action"] == "set_position" and percent(advice["proposed_position"]):
+                        goal = advice["proposed_position"]
+                    result["requested_position"] = goal
                 if goal == before["position"] and advice["model_action"] == "keep":
                     result.update(status="already_at_position", position_after=goal)
                 elif (
@@ -274,6 +287,8 @@ def curtain_turn(
                     result["status"] = "action_held"
         except errors:
             result["status"] = phase
+        if goal is not None and goal not in grant["positions"]:
+            raise PermissionError("Position outside current grant")
 
         with db:
             db.execute("BEGIN IMMEDIATE")

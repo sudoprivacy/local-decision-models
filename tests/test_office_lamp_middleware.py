@@ -685,7 +685,7 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
                 submit()
             field.assert_not_called()
 
-    def test_legacy_curtain_translates_model_position_on_older_transport(self):
+    def test_legacy_curtain_preserves_raw_text_for_site_scoring(self):
         from datetime import UTC, datetime
         from unittest.mock import Mock
         ns = self.route.__globals__
@@ -698,7 +698,7 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
         raw = "把帘子移到百分之五吧"
         with patch.dict(ns, request_curtain_position=field):
             ns["execute_room_curtain"](policy, "abc", raw, snapshot, row, decision)
-            field.assert_called_once_with(policy, "abc", "把办公室窗帘调到5%", 5, None)
+            field.assert_called_once_with(policy, "abc", raw, 5, None)
             field.reset_mock()
             ns["execute_room_curtain"]({**policy, "curtain_positions": [10]}, "abc", raw, snapshot, row, decision)
             ns["execute_room_curtain"](policy, "abc", raw, snapshot, row, dict(curtain_position=dict(before=3, goal=5)))
@@ -1698,9 +1698,11 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
             dict(label="双路继电器1", product_type=7, online=True, state={"channel_power": {"1": True}}),
         ]
         snapshot = dict(observed_at="2026-01-01T00:00:00+00:00", devices=devices)
-        self.enterContext(patch.object(module, "read_status", return_value=snapshot))
+        observation = dict(online=True, calibrated=True, target=10, position=10)
+        self.enterContext(patch.object(module, "read_status", side_effect=lambda *args, **kw:
+                                      observation if kw.get("curtain_observation") else snapshot))
         lamp = self.enterContext(patch.object(module, "request_lamp", return_value=module.chat_reply("lamp")))
-        curtain = self.enterContext(patch.object(module, "move_curtain", return_value=module.chat_reply("curtain")))
+        curtain = self.enterContext(patch.object(module, "request_curtain_position", return_value=module.chat_reply("curtain")))
         channel = self.enterContext(patch.object(module, "channel_advice", return_value="channel"))
         model = Mock(model_name="home-decision-9b", openai_api_base="http://127.0.0.1:18769/v1")
         policy = dict(actor="test-user", thread="test-thread", room_advice=True, web_score_key_file="fixture")
@@ -1720,15 +1722,27 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
                     for dispatch in (lamp, curtain, channel):
                         dispatch.reset_mock()
                     self.binding.write_text(json.dumps({**policy, flag: enabled}))
-                    model.invoke.return_value = AIMessage(content=json.dumps(dict(
+                    room_reply = AIMessage(content=json.dumps(dict(
                         model="home-decision-9b", mode="advice", observed_at=snapshot["observed_at"],
                         target=selected, action=action, inference_ms=3, executed=False)))
+                    def scored(messages, **kwargs):
+                        if not messages[0].content.startswith("residential.curtain.observation.v1\n"):
+                            return room_reply
+                        self.assertEqual(messages[-1].content, utterance)
+                        immediate = utterance == text
+                        return AIMessage(content=json.dumps(dict(mode="advice", model="home-decision-9b",
+                            executed=False, inference_ms=3, position_before=10,
+                            model_action="set_position" if immediate else "clarify",
+                            proposed_position=35 if immediate else None)))
+                    model.invoke.side_effect = scored
                     req = SimpleNamespace(model=model, state={"messages": [HumanMessage(content=utterance, id=secrets.token_hex(12))]})
                     result = module.route(req)
                     self.assertEqual(model.invoke.call_args.args[0][-1].content, utterance)
                     self.assertEqual(handler.called, accepted)
                     self.assertEqual(sum(h.call_count for h in (lamp, curtain, channel)), int(accepted))
-                    if not accepted:
+                    if not accepted and target == "窗帘1" and utterance != text:
+                        self.assertIn("未选择", result.result[0].content)
+                    elif not accepted:
                         self.assertIn("预览", result.result[0].content)
 
         settings = {**policy, "room_named_lamp_control": True}
@@ -1971,9 +1985,10 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
                 server.shutdown()
                 worker.join()
 
-    def test_curtain_control_sends_original_turn_and_requires_current_position(self):
+    def test_curtain_control_scores_original_turn_and_requires_current_position(self):
         self.enterContext(patch.dict(self.route.__globals__, scoped_advice=lambda *_: purpose_receipt("operate", "curtain_move")))
-        from langchain_core.messages import HumanMessage
+        from langchain_core.messages import AIMessage, HumanMessage
+        from unittest.mock import Mock
 
         received = []
 
@@ -2012,14 +2027,20 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
                         )
                     )
                 )
-                text = "把办公室窗帘调到5%"
-                req = SimpleNamespace(state={"messages": [HumanMessage(content=text, id="m1")]})
+                text = "  帘子留百分之五的开度就好。"
+                observation = dict(online=True, calibrated=True, position=0, target=0)
+                self.enterContext(patch.dict(self.route.__globals__, read_status=lambda *a, **kw: observation))
+                model = Mock(model_name="home-decision-9b", openai_api_base="http://127.0.0.1:18769/v1")
+                model.invoke.return_value = AIMessage(content=json.dumps(dict(mode="advice", model="home-decision-9b",
+                    executed=False, inference_ms=3, model_action="set_position", position_before=0, proposed_position=5)))
+                req = SimpleNamespace(model=model, state={"messages": [HumanMessage(content=text, id="m1")]})
                 self.assertIn("待核对", self.route(req).result[0].content)
                 self.assertIn("网关读回当前位置 5%", self.route(req).result[0].content)
                 self.assertEqual(
                     received[0],
                     ("/curtain-turn", dict(actor="test-user", thread="test-thread", text=text, message="m1")),
                 )
+                self.assertEqual(model.invoke.call_args.args[0][-1].content, text)
             finally:
                 server.shutdown()
                 worker.join()

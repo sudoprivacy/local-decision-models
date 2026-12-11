@@ -90,7 +90,8 @@ def activate(binding_path, candidate):
         raise ValueError("Activation can only add device families to the current employee profile")
     configs = site.validated_configs(candidate)
     turn = configs["turn"]
-    binding = json.loads(binding_bytes)
+    previous_binding = json.loads(binding_bytes)
+    binding = dict(previous_binding)
     for section, family in families.items():
         if section in pending:
             binding[section] = True
@@ -100,6 +101,7 @@ def activate(binding_path, candidate):
                 from site_curtain_turn import curtain_policy
 
                 binding["curtain_positions"] = sorted(set(curtain_policy(turn)["positions"]))
+                binding["curtain_raw_request"] = True
             if family == "channel":
                 from site_channel_turn import channel_policy
 
@@ -114,17 +116,22 @@ def activate(binding_path, candidate):
                 binding[score_key] = turn[score_key]
     if "curtain_control" not in pending:
         binding.pop("curtain_positions", None)
+        binding.pop("curtain_raw_request", None)
     changed = [kind for kind, config in configs.items() if previous.get(kind) != config]
+    # A package upgrade can leave the previous Python worker running with an
+    # identical enrollment. Load the new handler before advertising its route.
+    if binding.get("curtain_raw_request") and not previous_binding.get("curtain_raw_request") and "turn" not in changed:
+        changed.append("turn")
     try:
         if changed:
             site.stop(changed)
         site.start(candidate)
         if binding_path.read_bytes() != binding_bytes:
             raise ValueError("The employee binding changed during activation")
-        if binding != json.loads(binding_bytes):
+        if binding != previous_binding:
             site.store(binding_path, binding)
     except Exception:
-        if candidate != current:
+        if candidate != current or changed:
             if changed:
                 site.stop(changed)
             site.start(current)

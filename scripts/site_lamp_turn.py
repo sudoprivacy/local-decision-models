@@ -701,7 +701,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         self.connection.settimeout(5)
         if self.path not in ("/request-purpose", "/lamp-turn", "/scored-lamp-turn", "/named-lamp-turn", "/absolute-lamp-turn", "/curtain-turn",
-                             "/room-curtain-turn", "/channel-turn", "/property-turn", "/property-prepare-kelvin") or not hmac.compare_digest(
+                             "/room-curtain-turn", "/curtain-request", "/channel-turn", "/property-turn", "/property-prepare-kelvin") or not hmac.compare_digest(
             self.headers.get("Authorization", "").encode(), self.server.auth
         ):
             return self.send_error(403)
@@ -750,7 +750,7 @@ class Handler(BaseHTTPRequestHandler):
                 from site_channel_turn import channel_turn
 
                 result = channel_turn(config, request, still_enrolled, connect=connect_node)
-            elif self.path in ("/curtain-turn", "/room-curtain-turn"):
+            elif self.path in ("/curtain-turn", "/room-curtain-turn", "/curtain-request"):
                 if not config.get("curtain_policy_sha256"):
                     return self.send_error(403)
                 from site_curtain_turn import curtain_turn
@@ -759,6 +759,11 @@ class Handler(BaseHTTPRequestHandler):
                 current_grant = still_enrolled
                 signed_goal = None
                 room_score = self.path == "/room-curtain-turn"
+                raw_request = self.path == "/curtain-request"
+                if raw_request and isinstance(request, dict) and "expected_position" in request:
+                    signed_goal = request.pop("expected_position")
+                    if type(signed_goal) is not int or not 0 <= signed_goal <= 100:
+                        return self.send_error(400)
                 if room_score and not config.get("curtain_web_score_key_file"):
                     return self.send_error(403)
                 if config.get("curtain_web_score_key_file"):
@@ -781,6 +786,12 @@ class Handler(BaseHTTPRequestHandler):
                         verified = verify_score()
                         if room_score:
                             signed_goal = verified["proposed_position"]
+                        elif raw_request:
+                            proposal = verified["proposed_position"]
+                            if verified["model_action"] != "set_position" or type(proposal) is not int or (
+                                    signed_goal is not None and signed_goal != proposal):
+                                return self.send_error(403)
+                            signed_goal = proposal
                     except (ValueError, TypeError):
                         return self.send_error(403)
 
@@ -797,7 +808,8 @@ class Handler(BaseHTTPRequestHandler):
                             return False
                         return still_enrolled()
 
-                result = curtain_turn(config, request, score, current_grant, connect=connect_node, signed_goal=signed_goal)
+                result = curtain_turn(config, request, score, current_grant, connect=connect_node,
+                                      signed_goal=signed_goal, raw_request=raw_request)
             else:
                 if self.server.environment == "office" and not config.get("lamp_cli"):
                     return self.send_error(403)

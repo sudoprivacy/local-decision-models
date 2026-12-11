@@ -153,6 +153,39 @@ def demo(field, monkeypatch):
     return call, motor
 
 
+@pytest.mark.parametrize(("action", "proposal", "expected", "status"), [
+    ("clarify", None, None, "action_held"),
+    ("set_position", True, None, "action_held"),
+    ("set_position", 25, 5, "action_held"),
+    ("keep", None, None, "already_at_position"),
+    ("set_position", 37, None, "forbidden"),
+])
+def test_raw_curtain_turn_validates_model_and_preserves_initial_state(field, action, proposal, expected, status):
+    cfg, _ = field
+    motor = Curtain()
+    body = {"actor": "owner", "thread": "demo", "message": "raw-request", "text": "请处理这幅帘子的开度。"}
+    scored = []
+
+    def score(_config, text, _schema, observation):
+        scored.append(text)
+        return dict(position_before=observation["position"], proposed_position=proposal,
+                    model_action=action, inference_ms=3)
+
+    def call():
+        return site.curtain_turn(cfg, body, score, lambda: True, raw_request=True, signed_goal=expected,
+                                 connect=lambda _: motor, send=lambda *_: pytest.fail("unexpected movement"))
+
+    if status == "forbidden":
+        with pytest.raises(PermissionError):
+            call()
+    else:
+        receipt = call()
+        assert receipt["status"] == status and receipt["executed"] is False
+        assert call() == receipt
+    assert scored == [body["text"]]
+    assert motor.params["cp"] == motor.params["tp"] == 0
+
+
 def test_move_duplicate_and_explicit_return_to_baseline(demo):
     call, motor = demo
     moved = call()
@@ -322,8 +355,12 @@ def test_held_moves_do_not_transmit(demo, case):
     assert not motor.sent
 
 
-@pytest.mark.parametrize(("web_scored", "room_score"), [(False, False), (True, False), (True, True)])
-def test_control_http_uses_bound_gateway_and_preserves_status_only_enrollment(field, tmp_path, monkeypatch, web_scored, room_score):
+@pytest.mark.parametrize(("web_scored", "room_score", "raw_request"), [
+    (False, False, False), (True, False, False), (True, True, False),
+    (False, False, True), (True, False, True),
+])
+def test_control_http_uses_bound_gateway_and_preserves_status_only_enrollment(
+        field, tmp_path, monkeypatch, web_scored, room_score, raw_request):
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
     cfg, policy_file = field
@@ -356,6 +393,8 @@ def test_control_http_uses_bound_gateway_and_preserves_status_only_enrollment(fi
             self.wfile.write(json.dumps({"choices": [{"message": {"content": json.dumps(advice)}}]}).encode())
 
     body = dict(actor="owner", thread="demo", message="http-turn", text="把办公室窗帘调到5%")
+    if raw_request:
+        body["text"] = "  帘子留百分之五的开度就好。"
     if room_score:
         cfg["curtain_room_label"] = "motor"
         body["text"] = "现在让办公室窗帘停在二十分之一的位置。"
@@ -393,7 +432,7 @@ def test_control_http_uses_bound_gateway_and_preserves_status_only_enrollment(fi
             try:
                 conn.request(
                     "POST",
-                    "/room-curtain-turn" if room_score else "/curtain-turn",
+                    "/curtain-request" if raw_request else "/room-curtain-turn" if room_score else "/curtain-turn",
                     json.dumps(body),
                     {"Content-Type": "application/json", "Authorization": auth},
                 )
@@ -439,6 +478,11 @@ def test_control_http_uses_bound_gateway_and_preserves_status_only_enrollment(fi
             assert receipt["gateway_ack"] and receipt["position_after"] == 5
             assert json.loads(post(service.auth.decode())[1]) == receipt
             assert len(sent) == 1
+            if raw_request:
+                body["text"] += "另一条"
+                assert post(service.auth.decode())[0] == 403
+                body["text"] = body["text"].removesuffix("另一条")
+                assert len(sent) == 1
             if web_scored:
                 assert not model_calls and receipt["model_ms"] == advice["inference_ms"]
             else:

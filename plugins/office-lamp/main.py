@@ -33,9 +33,6 @@ SENSOR_QUERY = re.compile(
 CHANNEL_QUERY = re.compile(
     r"(?:请)?(?:查看|查询)办公室(?:的)?((双路继电器|开关面板)[1-9][0-9]?)(?:的)?第([1-6])路(?:的)?开关状态[。？?]?"
 )
-CURTAIN_POSITION = re.compile(
-    r"(?:请)?(?:把|将)?办公室(?:的)?窗帘(?:的)?(?:目标位置|位置)?(?:设置到|设置为|设为|设到|调到|调至|移到)([0-9]{1,3})[%％][。！]?"
-)
 CHANNEL_COMMAND = re.compile(
     r"(?:请)?(闭合|断开)办公室(?:的)?((双路继电器|开关面板)([1-9][0-9]?))(?:的)?第([1-6])路(?:的)?(?:触点|接点)?[。！!]?"
 )
@@ -659,28 +656,56 @@ def web_lamp_score(request, policy, message, text, named=None, *, room_power=Non
         return "本次未取得可核对的 DGX 开灯决策回执。"
 
 
-def web_curtain_score(request, policy, message, text, *, employee_text=None):
+def move_curtain(request, policy, message, text, *, room_goal=None):
     from .lamp_score_receipt import CURTAIN, curtain_context, sign, verify_curtain
 
+    # A field-scored installation must see the employee's words even when the
+    # upstream room model has already selected a position.
+    key = policy.get("curtain_web_score_key_file")
+    raw_request = policy.get("curtain_raw_request") is True
+    if raw_request and "curtain_web_score_key_file" not in policy:
+        return request_curtain_position(policy, message, text, room_goal, raw_request=True)
+    if room_goal is not None and "curtain_web_score_key_file" not in policy:
+        return request_curtain_position(policy, message, text, room_goal, None)
     if not registered_model(request, policy):
-        return "当前会话未连接登记的 DGX 住宅模型。"
+        if "curtain_web_score_key_file" not in policy:
+            # Field-scored legacy installations validate the original turn and
+            # return their selected position along with the hardware readback.
+            return request_curtain_position(policy, message, text, room_goal)
+        return chat_reply("当前会话未连接登记的 DGX 住宅模型。")
     obs = read_status(policy, all_devices=True, curtain_observation=True)
     if not isinstance(obs, dict):
-        return obs
-    if obs["calibrated"] is not True or obs["target"] != obs["position"]:
-        return "请等待窗帘完成行程校准并停止移动。"
-    key = policy["curtain_web_score_key_file"]
+        return chat_reply(obs)
+    if obs["online"] is not True or obs["calibrated"] is not True or obs["target"] != obs["position"]:
+        return chat_reply("请等待窗帘在线、完成行程校准并停止移动。")
     try:
-        context = curtain_context(policy["actor"], policy["thread"], message, text, policy["curtain_policy_sha256"])
         frame = "residential.curtain.observation.v1\n" + json.dumps(obs)
-        reply = score_advice(request, frame, text if employee_text is None else employee_text)
+        reply = score_advice(request, frame, text)
         advice = json.loads(reply.text)
-        if not isinstance(advice, dict) or advice.get("position_before") != obs["position"]:
+        if (not isinstance(advice, dict) or advice.get("mode") != "advice" or advice.get("model") != "home-decision-9b"
+                or advice.get("executed") is not False or type(advice.get("inference_ms")) is not int
+                or advice["inference_ms"] < 0 or type(advice.get("position_before")) is not int
+                or advice["position_before"] != obs["position"]):
             raise ValueError("Mismatched curtain observation")
-        signed = sign(key, advice, context, CURTAIN)
-        return verify_curtain(key, signed, context)
+        if advice.get("model_action") != "set_position":
+            return chat_reply("决策模型未选择本次移动窗帘。")
+        goal = advice.get("proposed_position")
+        if type(goal) is not int or not 0 <= goal <= 100 or (room_goal is not None and room_goal != goal):
+            return chat_reply("未取得一致且有效的目标开度。")
+        if goal == obs["position"]:
+            return chat_reply(f"窗帘当前已在 {goal}%。")
+        if "curtain_positions" in policy and not any(type(v) is int and v == goal for v in policy["curtain_positions"]):
+            return chat_reply(f"目标位置 {goal}% 不在这幅窗帘的登记范围内。")
+        command = f"把办公室窗帘调到{goal}%" if key and not raw_request else text
+        signed = None
+        if "curtain_web_score_key_file" in policy:
+            context = curtain_context(policy["actor"], policy["thread"], message, command, policy["curtain_policy_sha256"])
+            signed = verify_curtain(key, sign(key, advice, context, CURTAIN), context)
     except (APIError, OSError, ValueError, KeyError, TypeError):
-        return "本次未取得与现场位置匹配的 DGX 窗帘评分。"
+        return chat_reply("本次未取得与现场位置匹配的 DGX 窗帘评分。")
+    if raw_request:
+        return request_curtain_position(policy, message, command, goal, signed, raw_request=True)
+    return request_curtain_position(policy, message, command, goal, signed)
 
 
 def chat_reply(content, *, history_read=False):
@@ -712,8 +737,7 @@ def execute_room_curtain(policy, message, text, snapshot, row, result, *, reques
     if legacy:
         # This field version accepts its original wire command. Use the actual
         # employee text when the bound scorer verifies the selected position.
-        command = f"把办公室窗帘调到{goal}%"
-        return move_curtain(request, policy, message, command, goal, employee_text=text)
+        return move_curtain(request, policy, message, text, room_goal=goal)
     try:
         context = curtain_context(policy["actor"], policy["thread"], message, text, policy["curtain_policy_sha256"])
         key = policy["curtain_web_score_key_file"]
@@ -740,19 +764,6 @@ BATCH_STOP_REASONS = {
     "pending_reconciliation": "该项执行结果待现场核对",
     "unverified": "未取得与该项匹配的现场回执",
 }
-
-
-def move_curtain(request, policy, message, text, position, *, employee_text=None):
-    if position > 100:
-        return chat_reply("窗帘位置应在 0% 到 100% 之间。")
-    advice = None
-    if "curtain_web_score_key_file" in policy:
-        advice = web_curtain_score(request, policy, message, text, employee_text=employee_text)
-        if not isinstance(advice, dict):
-            return chat_reply(advice)
-        if employee_text is not None and (advice.get("model_action") != "set_position" or advice.get("proposed_position") != position):
-            return chat_reply("两次评分选择的窗帘操作或开度不同，本次未发令。")
-    return request_curtain_position(policy, message, text, position, advice)
 
 
 def request_property(policy, message, text, rows, row, decision, *, prepare_kelvin=False, prepared_advice=None):
@@ -1630,9 +1641,8 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
                 return chat_reply(f"当前窗帘可选位置为 {allowed}。请选择目标位置，例如「把办公室窗帘调到{example}%」。")
             return chat_reply("当前窗帘按登记的位置操作。请用百分比指定本次目标位置。")
         if product == 6 and policy.get("curtain_control") is True and action == "position":
-            move = CURTAIN_POSITION.fullmatch(text.strip())
-            if move and sum(device["product_type"] == 6 for device in snapshot["devices"]) == 1:
-                return move_curtain(request, policy, message, text, int(move[1]))
+            if sum(device["product_type"] == 6 for device in snapshot["devices"]) == 1:
+                return move_curtain(request, policy, message, text)
         if product in (7, 13) and policy.get("channel_control") is True:
             command = CHANNEL_COMMAND.fullmatch(text.strip())
             powers = row["state"].get("channel_power")
@@ -1768,7 +1778,7 @@ def route(request):
             # Retain only operations supported by those old field bindings.
             # A control transport alone does not add group or property grants.
             keys.extend(("host", "port", "service_key", "web_score_key_file", "curtain_control",
-                         "curtain_positions", "curtain_web_score_key_file", "curtain_policy_sha256",
+                         "curtain_positions", "curtain_raw_request", "curtain_web_score_key_file", "curtain_policy_sha256",
                          "channel_control", "channel_web_score_key_file", "channel_policy_sha256"))
         scoped = {key: policy[key] for key in keys if key in policy}
         scoped["legacy_primary_reader"] = True
@@ -1849,9 +1859,8 @@ def route_individual(request, policy, text, message, history):
             return request_lamp(request, policy, message, history, text, employee_text=text)
         return chat_reply("尚未核实灯具的登记名称和开关方向。")
     if decision in (("operate", "curtain_move"), ("read", "curtain_read")):
-        move = CURTAIN_POSITION.fullmatch(text.strip()) if decision[0] == "operate" else None
-        if move and policy.get("curtain_control") is True:
-            return move_curtain(request, policy, message, text, int(move[1]))
+        if decision[0] == "operate" and policy.get("curtain_control") is True:
+            return move_curtain(request, policy, message, text)
         if not registered_model(request, policy):
             return chat_reply("当前会话未连接登记的窗帘评分服务。")
         observation = read_status(policy, all_devices=True, curtain_observation=True)
@@ -2072,12 +2081,14 @@ def request_lamp(request, policy, message, history, text, *, recheck_open=False,
     return ModelResponse(result=[AIMessage(content=model_summary + reply, additional_kwargs=metadata)])
 
 
-def request_curtain_position(policy, message, text, goal, advice=None, *, room_score=False):
+def request_curtain_position(policy, message, text, goal, advice=None, *, room_score=False, raw_request=False):
     if policy["host"] not in LOCAL_HOSTS:
         raise ValueError("Curtain service must use the registered local control bridge")
     body = {"actor": policy["actor"], "thread": policy["thread"], "message": message, "text": text}
     if advice is not None:
         body["advice"] = advice
+    if raw_request and goal is not None:
+        body["expected_position"] = goal
     conn = http.client.HTTPConnection(policy["host"], policy["port"], timeout=10)
     reply = "窗帘执行结果待核对，请先查询设备状态。"
     try:
@@ -2088,7 +2099,7 @@ def request_curtain_position(policy, message, text, goal, advice=None, *, room_s
         conn.sock.settimeout(200)
         conn.request(
             "POST",
-            "/room-curtain-turn" if room_score else "/curtain-turn",
+            "/curtain-request" if raw_request else "/room-curtain-turn" if room_score else "/curtain-turn",
             json.dumps(body).encode(),
             {
                 "Authorization": "Bearer " + policy["service_key"],
@@ -2103,14 +2114,17 @@ def request_curtain_position(policy, message, text, goal, advice=None, *, room_s
             if len(raw) > 4096:
                 raise ValueError("Oversized site receipt")
             receipt = json.loads(raw)
+            status = receipt["status"]
+            observed_goal = receipt["requested_position"]
             if (
                 receipt["message"] != message
                 or receipt["environment"] not in ("fixture", "office")
-                or type(receipt["requested_position"]) is not int
-                or receipt["requested_position"] != goal
+                or (observed_goal is not None and (type(observed_goal) is not int or not 0 <= observed_goal <= 100))
+                or (observed_goal is None and status in ("position_observed", "already_at_position"))
+                or (goal is not None and observed_goal != goal)
             ):
                 raise ValueError("Mismatched curtain receipt")
-            status = receipt["status"]
+            goal = observed_goal
             if status == "position_observed":
                 if (
                     not all(
