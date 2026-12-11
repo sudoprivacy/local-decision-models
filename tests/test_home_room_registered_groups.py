@@ -1,3 +1,5 @@
+from unittest.mock import Mock
+
 import pytest
 
 from home_room_selection import lamp_scope_vote, select_power_group
@@ -370,5 +372,19 @@ def test_all_quantifier_and_named_reference_are_resolved_together(answer, expect
         assert answer != "unknown"
         return "turn_on", 7
 
-    roles, elapsed = lamp_relation_vote(raw, names, lambda _: (iter(["all", ("壁灯1", "壁灯2")]), 5), classify)
+    def members(_):
+        return iter(["all", ("壁灯1", "壁灯2")]), 5
+
+    scalar = Mock(side_effect=classify)
+    roles, elapsed = lamp_relation_vote(raw, names, members, scalar)
     assert roles == expected and elapsed == (9 if answer == "unknown" else 16)
+
+    pairs = []
+    def paired(scope, direction):
+        pairs.append((scope, direction))
+        return (classify(*row)[0] for row in (scope, direction)), 8
+
+    outputs, elapsed = lamp_relation_vote(raw, names, members, Mock(side_effect=AssertionError), choose_pair=paired)
+    assert outputs == expected and elapsed == 13
+    assert len(pairs) == 1
+    assert [call.args for call in scalar.call_args_list] == list(pairs[0][:scalar.call_count])

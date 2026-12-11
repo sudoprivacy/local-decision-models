@@ -107,18 +107,22 @@ def curtain_delivery_question(text, goal):
     return state, prompt, choices
 
 
-def confirm_curtain_move(text, goal, choose):
+def confirm_curtain_move(text, goal, choose, *, choose_pair=None):
+    from home_target_score import ordered_review_votes
+
     state, prompt, choices = curtain_delivery_question(text, goal)
-    decision, elapsed = choose(state, prompt, choices)
+    reviews = ordered_review_votes((state, prompt, choices), (state, prompt, dict(reversed(choices.items()))),
+                                   choose, choose_pair)
+    decision, elapsed = next(reviews)
     if decision == "move":
-        decision, repeated = choose(state, prompt, dict(reversed(list(choices.items()))))
+        decision, repeated = next(reviews)
         elapsed += repeated
         if decision != "move":
             return "clarify", elapsed
     return {"text": "explain", "wait": "hold", "move": "position"}.get(decision, "clarify"), elapsed
 
 
-def resolve_curtain_position(text, obs, choose):
+def resolve_curtain_position(text, obs, choose, *, choose_pair=None):
     """Resolve a current-state curtain proposal using the model and the observed travel."""
     if not obs["online"] or not obs["calibrated"] or obs["position"] != obs["target"]:
         return "refresh_state", None
@@ -128,7 +132,7 @@ def resolve_curtain_position(text, obs, choose):
     if value == obs["position"]:
         return "keep", None
     goal = int(value)
-    decision, _ = confirm_curtain_move(text, goal, choose)
+    decision, _ = confirm_curtain_move(text, goal, choose, choose_pair=choose_pair)
     if decision == "position":
         return "set_position", goal
     return "clarify", None

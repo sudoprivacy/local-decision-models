@@ -117,6 +117,15 @@ def test_curtain_execution_requires_consistent_reading_of_original_request(votes
     if len(votes) == 2:
         assert tuple(calls[0].args[2]) == tuple(reversed(calls[1].args[2]))
 
+    def pair(first, second):
+        assert first[:2] == second[:2]
+        assert list(first[2].items()) == list(reversed(second[2].items()))
+        assert first == calls[0].args
+        if len(votes) == 2:
+            assert second == calls[1].args
+        return iter(votes), 9  # An unused reversed vote must never be consumed.
+    assert confirm_curtain_move(raw, 50, Mock(side_effect=AssertionError), choose_pair=pair) == (action, 9)
+
 
 def test_curtain_training_uses_runtime_questions_and_refuses_held_rehearsal(tmp_path):
     import json

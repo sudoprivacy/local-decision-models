@@ -107,19 +107,28 @@ def lamp_scope_vote(text, names, batch, choose):
     return lamp_direction_vote(text, roles, elapsed, choose)
 
 
-def lamp_direction_vote(text, roles, elapsed, choose):
-    direction, cost = choose(
+def lamp_direction_question(text):
+    return (
         {"员工原话": text},
         "对这次明确要求操作的灯具，员工想怎样改变电源？只选本次统一要求的方向。",
         {"turn_on": "现在开灯", "turn_off": "现在关灯", "unclear": "方向不明确、各灯不同或没有即时开关请求"},
     )
+
+
+def lamp_direction_vote(text, roles, elapsed, choose):
+    direction, cost = choose(*lamp_direction_question(text))
+    return apply_lamp_direction(direction, roles), elapsed + cost
+
+
+def apply_lamp_direction(direction, roles):
     if direction not in {"turn_on", "turn_off", "unclear"}:
         raise ValueError("Unknown power direction")
-    return [direction if role == "included" else "preserve" for role in roles], elapsed + cost
+    return [direction if role == "included" else "preserve" for role in roles]
 
 
-def lamp_relation_vote(text, names, batch, choose, *, demo_name=None):
+def lamp_relation_vote(text, names, batch, choose, *, demo_name=None, choose_pair=None):
     from home_lamp_relation import reference_options, relation_questions, resolve
+    from home_target_score import ordered_review_votes
 
     # Keep canonical binding names for resolution; expose the registered role
     # in the two model questions that have no access to the full room snapshot.
@@ -136,6 +145,7 @@ def lamp_relation_vote(text, names, batch, choose, *, demo_name=None):
     reference = next(ordered) if relation != "none" else ()
     if reference not in references:
         raise ValueError("Unknown lamp scope reference")
+    reviewed = None
     if relation == "all" and reference and len(reference) < len(names):
         # "All" can quantify the whole room or every member of a named family.
         # Both votes already came from this batch. Resolve a conflict against
@@ -145,10 +155,12 @@ def lamp_relation_vote(text, names, batch, choose, *, demo_name=None):
             "named": "本次只操作点名清单里的全部灯，其余灯保持原状。",
             "unknown": "这两种划分都不准确，或现在不执行。",
         }
-        selected, cost = choose(
+        scope_question = (
             {"员工原话": text, "点名清单": [display[n] for n in reference],
              "其余登记灯具": [display[n] for n in names if n not in reference]},
             "按原话，这两份清单应该怎样操作？", alternatives)
+        reviewed = ordered_review_votes(scope_question, lamp_direction_question(text), choose, choose_pair)
+        selected, cost = next(reviewed)
         elapsed += cost
         if selected not in alternatives:
             raise ValueError("Unknown reviewed lamp scope")
@@ -160,6 +172,9 @@ def lamp_relation_vote(text, names, batch, choose, *, demo_name=None):
     if not members:
         return ["unclear"] * len(names), elapsed
     roles = ["included" if name in members else "unchanged" for name in names]
+    if reviewed is not None:
+        direction, cost = next(reviewed)
+        return apply_lamp_direction(direction, roles), elapsed + cost
     return lamp_direction_vote(text, roles, elapsed, choose)
 
 

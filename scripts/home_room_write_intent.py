@@ -27,14 +27,15 @@ def check_adjustment_request(plan, text, choose, *, verify_order=False):
     return {"target": None, "action": "clarify", "inference_ms": elapsed}
 
 
-def select_adjustment_aware_action(text, room, completed, latest, choose):
+def select_adjustment_aware_action(text, room, completed, latest, choose, *, choose_pair=None):
     """Rank the room action and verify the requested response on the same checkpoint."""
     plan = resolve_catalog_reference(text, room, completed, latest, choose)
     plan = proposed_power_matches(plan, text, choose, verify_order=True)
-    return ground_curtain_position(check_adjustment_request(plan, text, choose), text, room, choose)
+    return ground_curtain_position(check_adjustment_request(plan, text, choose), text, room, choose,
+                                 choose_pair=choose_pair)
 
 
-def ground_curtain_position(plan, text, room, choose):
+def ground_curtain_position(plan, text, room, choose, *, choose_pair=None):
     if plan["action"] not in ("open", "close", "position"):
         return plan
 
@@ -60,7 +61,7 @@ def ground_curtain_position(plan, text, room, choose):
     if value == before:
         return {**plan, "action": "keep"}
     goal = int(value)
-    decision, cost = confirm_curtain_move(text, goal, choose)
+    decision, cost = confirm_curtain_move(text, goal, choose, choose_pair=choose_pair)
     plan = {**plan, "action": decision, "inference_ms": plan["inference_ms"] + cost}
     if decision == "explain":
         return {**plan, "about_action": "position"}
