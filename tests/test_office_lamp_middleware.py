@@ -1327,6 +1327,86 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
             self.assertEqual(json.loads(body)["completed_power_changes"], [event])
             self.assertEqual(json.loads(body)["latest_change"], "灯2")
 
+    def test_room_batch_rechecks_once_if_first_score_expires_before_any_write(self):
+        from datetime import datetime, timedelta, timezone
+        from unittest.mock import Mock
+        from langchain_core.messages import AIMessage
+
+        ns = self.route.__globals__
+        base = datetime.now(timezone.utc)
+        clock = Mock(wraps=datetime)
+        model = Mock(model_name="home-decision-9b", openai_api_base="http://127.0.0.1:18769/v1")
+        key = self.binding.with_suffix(".key")
+        key.write_bytes(b"synthetic field scoring key" * 2)
+        policy = dict(actor="employee", thread="room", room_named_lamp_control=True, web_score_key_file=str(key))
+        targets = [dict(label=f"灯{i}", name=f"壁灯{i}") for i in (1, 2)]
+        handles = {row["name"]: str(i) * 64 for i, row in enumerate(targets)}
+        raw = "请把两盏壁灯都打开。"
+        plan = dict(text=raw, action="turn_on", group="全部灯具", members=targets, lamp_handles=handles,
+                    decision_source="room")
+
+        for case, expected_reads, expected_scores, expected_writes in (
+            ("changed_state", 2, 2, ["壁灯2"]), ("new_binding", 2, 1, []),
+            ("new_decision", 2, 2, []), ("still_slow", 2, 2, []),
+            ("stale_after_write", 1, 1, ["壁灯1"]),
+        ):
+            with self.subTest(case=case):
+                now = base
+                reads, scores, sent = [], [], []
+
+                def read(policy, **options):
+                    self.assertEqual(options, {"room": True, "room_properties": True})
+                    second = bool(reads)
+                    stamp = now.isoformat()
+                    bindings = {name: dict(bound=True, target_handle=h) for name, h in handles.items()}
+                    if second and case == "new_binding":
+                        bindings["壁灯1"]["target_handle"] = "b" * 64
+                    rows = [dict(label=m["label"], display_name=m["name"], product_type=3, online=True,
+                                 state={"power": second and case == "changed_state" and i == 0})
+                            for i, m in enumerate(targets)]
+                    reads.append(stamp)
+                    return dict(observed_at=stamp, devices=rows, lamp_bindings=bindings)
+
+                def score(messages, **kwargs):
+                    nonlocal now
+                    frame, user = messages
+                    data = json.loads(frame.content.split("\n", 1)[1])
+                    self.assertEqual(user.content, raw)
+                    self.assertEqual(data["observed_at"], reads[-1])
+                    second = bool(scores)
+                    action = "turn_off" if second and case == "new_decision" else "turn_on"
+                    scores.append(data["observed_at"])
+                    if (not second and case != "stale_after_write") or case == "still_slow":
+                        now += timedelta(seconds=31)
+                    result = dict(mode="advice", model="home-decision-9b", executed=False, inference_ms=1,
+                                  observed_at=data["observed_at"], target="group", group="全部灯具",
+                                  action=action, members=[m["label"] for m in targets])
+                    return AIMessage(content=json.dumps(result))
+
+                def send(_request, _policy, child, history, cmd, **kw):
+                    nonlocal now
+                    sent.append(kw["room_named"]["name"])
+                    if case == "stale_after_write":
+                        now += timedelta(seconds=31)
+                    return ns["chat_reply"](json.dumps(dict(message=child, status="applied",
+                                                            executed=True, gateway_ack=True)))
+
+                clock.now.side_effect = lambda tz: now
+                model.invoke.side_effect = score
+                with patch.dict(ns, datetime=clock, read_status=read, request_lamp=send):
+                    args = (SimpleNamespace(model=model), policy, case, [])
+                    reply = ns["execute_room_batch"](*args, reviewed_plan=plan).result[0]
+                    repeated = ns["execute_room_batch"](*args, reviewed_plan=plan).result[0]
+                self.assertEqual((len(reads), len(scores), sent), (expected_reads, expected_scores, expected_writes))
+                self.assertEqual(reply.response_metadata["office_batch_timing"]["verified_writes"], len(sent))
+                self.assertIn("已处理", repeated.content)
+                if expected_reads == 2:
+                    self.assertGreater(reads[1], reads[0])
+                if case == "changed_state":
+                    self.assertIn("壁灯1 · 已是目标状态", reply.content)
+                if case == "stale_after_write":
+                    self.assertIn("停止后续项目", reply.content)
+
     def test_excluded_lamp_cannot_reappear_as_a_selected_group_member(self):
         from office_middleware_test.room_batch import members
 

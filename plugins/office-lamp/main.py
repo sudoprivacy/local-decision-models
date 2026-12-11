@@ -1110,10 +1110,6 @@ def _execute_room_batch(request, policy, reference, history, plan, timing, start
             return chat_reply("这份批量指令已处理、已过期或属于另一会话。请核对原回执。")
         use_room_score = plan.get("decision_source") == "room" and plan["action"] in ("turn_on", "turn_off")
         read_options = {"room_properties": True} if use_room_score else {}
-        snapshot = timed_call(timing, "room_read_ms", read_status, policy, room=True, **read_options)
-        if not isinstance(snapshot, dict):
-            batch.finish(db, code, "held")
-            return chat_reply("确认时未取得新的房间读数，整批未发送。")
         # Use the original request from the employee's reviewed plan for every member score.
         # The field service separately validates the member command and its signed child ID.
         employee_text = plan.get("text")
@@ -1122,67 +1118,81 @@ def _execute_room_batch(request, policy, reference, history, plan, timing, start
             return chat_reply("未能核对这份清单的员工原话，整批未发送。")
         targets = plan["members"]
         labels = list(dict.fromkeys(m["label"] for m in targets))
-        try:
-            refreshed = batch.members({**plan, "members": labels}, snapshot, policy)
-            if refreshed != targets:
-                raise ValueError("Group membership changed")
-            lights = plan["action"] in ("turn_on", "turn_off")
-            goal = plan["action"] in ("turn_on", "close_contact")
-            current = {r["label"]: r for r in snapshot["devices"]}
-            steps = []
-            for item in targets:
-                row = current[item["label"]]
-                if lights:
-                    name = item["name"]
-                    cmd = ("打开办公室" if goal else "关闭办公室") + name
-                    binding = snapshot.get("lamp_bindings", {}).get(name)
-                    if binding is not None:
-                        observed = {**binding, "name": name, "power": row["state"]["power"], "online": True}
-                    else:
-                        observed = read_status(policy, named_lamp=name)
-                    if (not isinstance(observed, dict) or observed.get("bound") is not True or
-                            observed.get("power") is not row["state"]["power"] or named_command(cmd) != (name, goal)
-                            or cmd in DEMO_OPEN_REQUESTS):
-                        raise ValueError("Unenrolled or ambiguous lamp")
-                    handle = observed.get("target_handle")
-                    if plan["lamp_handles"].get(name) != batch.lamp_reference(row, observed, policy):
-                        raise ValueError("Different lamp than the reviewed binding")
-                    absolute = not goal and snapshot.get("absolute_lamp_power") is True
-                    if absolute and absolute_binding(policy, snapshot, row) is None:
-                        raise ValueError("Absolute power scope changed")
-                    restore = named_restore_ref(history, db, batch, policy, name, handle) if not (goal or absolute) else None
-                    if not goal and not absolute and observed["power"] and not restore:
-                        raise ValueError("No opening receipt for one of the lamps")
-                    steps.append((name, cmd, restore, observed if binding is not None or use_room_score else None))
-                else:
-                    name = item["label"] + "第" + item["channel"] + "路"
-                    cmd = ("闭合办公室" if goal else "断开办公室") + name + "触点"
-                    if not CHANNEL_COMMAND.fullmatch(cmd):
-                        raise ValueError("Invalid channel")
-                    steps.append((name, cmd, None, row["state"]["channel_power"][item["channel"]]))
-        except (OSError, KeyError, TypeError, ValueError):
-            batch.finish(db, code, "held")
-            return chat_reply("有成员的绑定、当前读数或恢复回执不匹配，整批未发送。")
-        group_score = None
-        if use_room_score:
-            try:
-                if not registered_model(request, policy) or not room_sample_current(snapshot):
-                    raise ValueError("Group score needs the registered model and a fresh snapshot")
-                score_options = {}
-                if plan.get("room_history") is True:
-                    events, latest = current_room_history(policy, snapshot, reference, history)
-                    score_options = {"events": events, "latest": latest}
-                group_score = timed_call(timing, "room_score_ms", score_room, request, snapshot, employee_text,
-                                         require_groups=True, **score_options)
-                if (group_score.get("target") != "group" or group_score.get("action") != plan["action"]
-                        or group_score.get("group") != plan["group"]):
-                    raise ValueError("Current room decision differs from employee review")
-                selected = batch.members(group_score, snapshot, policy)
-                if {m["label"]: m["name"] for m in selected} != {m["label"]: m["name"] for m in targets}:
-                    raise ValueError("Current room targets differ from employee review")
-            except (APIError, OSError, KeyError, TypeError, ValueError):
+        for attempt in range(2):
+            read_stage = "room_read_ms" if attempt == 0 else "retry_room_read_ms"
+            score_stage = "room_score_ms" if attempt == 0 else "retry_room_score_ms"
+            snapshot = timed_call(timing, read_stage, read_status, policy, room=True, **read_options)
+            if not isinstance(snapshot, dict):
                 batch.finish(db, code, "held")
-                return chat_reply("复核整组时未取得与已确认清单一致的房间评分，整批未发送。")
+                return chat_reply("确认时未取得新的房间读数，整批未发送。")
+            try:
+                refreshed = batch.members({**plan, "members": labels}, snapshot, policy)
+                if refreshed != targets:
+                    raise ValueError("Group membership changed")
+                lights = plan["action"] in ("turn_on", "turn_off")
+                goal = plan["action"] in ("turn_on", "close_contact")
+                current = {r["label"]: r for r in snapshot["devices"]}
+                steps = []
+                for item in targets:
+                    row = current[item["label"]]
+                    if lights:
+                        name = item["name"]
+                        cmd = ("打开办公室" if goal else "关闭办公室") + name
+                        binding = snapshot.get("lamp_bindings", {}).get(name)
+                        if binding is not None:
+                            observed = {**binding, "name": name, "power": row["state"]["power"], "online": True}
+                        else:
+                            observed = read_status(policy, named_lamp=name)
+                        if (not isinstance(observed, dict) or observed.get("bound") is not True or
+                                observed.get("power") is not row["state"]["power"] or named_command(cmd) != (name, goal)
+                                or cmd in DEMO_OPEN_REQUESTS):
+                            raise ValueError("Unenrolled or ambiguous lamp")
+                        handle = observed.get("target_handle")
+                        if plan["lamp_handles"].get(name) != batch.lamp_reference(row, observed, policy):
+                            raise ValueError("Different lamp than the reviewed binding")
+                        absolute = not goal and snapshot.get("absolute_lamp_power") is True
+                        if absolute and absolute_binding(policy, snapshot, row) is None:
+                            raise ValueError("Absolute power scope changed")
+                        restore = named_restore_ref(history, db, batch, policy, name, handle) if not (goal or absolute) else None
+                        if not goal and not absolute and observed["power"] and not restore:
+                            raise ValueError("No opening receipt for one of the lamps")
+                        steps.append((name, cmd, restore, observed if binding is not None or use_room_score else None))
+                    else:
+                        name = item["label"] + "第" + item["channel"] + "路"
+                        cmd = ("闭合办公室" if goal else "断开办公室") + name + "触点"
+                        if not CHANNEL_COMMAND.fullmatch(cmd):
+                            raise ValueError("Invalid channel")
+                        steps.append((name, cmd, None, row["state"]["channel_power"][item["channel"]]))
+            except (OSError, KeyError, TypeError, ValueError):
+                batch.finish(db, code, "held")
+                return chat_reply("有成员的绑定、当前读数或恢复回执不匹配，整批未发送。")
+            group_score = None
+            if use_room_score:
+                try:
+                    if not registered_model(request, policy) or not room_sample_current(snapshot):
+                        raise ValueError("Group score needs the registered model and a fresh snapshot")
+                    score_options = {}
+                    if plan.get("room_history") is True:
+                        events, latest = current_room_history(policy, snapshot, reference, history)
+                        score_options = {"events": events, "latest": latest}
+                    group_score = timed_call(timing, score_stage, score_room, request, snapshot, employee_text,
+                                             require_groups=True, **score_options)
+                    if (group_score.get("target") != "group" or group_score.get("action") != plan["action"]
+                            or group_score.get("group") != plan["group"]):
+                        raise ValueError("Current room decision differs from employee review")
+                    selected = batch.members(group_score, snapshot, policy)
+                    if {m["label"]: m["name"] for m in selected} != {m["label"]: m["name"] for m in targets}:
+                        raise ValueError("Current room targets differ from employee review")
+                except (APIError, OSError, KeyError, TypeError, ValueError):
+                    batch.finish(db, code, "held")
+                    return chat_reply("复核整组时未取得与已确认清单一致的房间评分，整批未发送。")
+            if not use_room_score or room_sample_current(snapshot):
+                break
+            # Only a slow, successful rescore can reach here. No field item has started.
+            # Re-read all bindings and re-evaluate the original request once.
+            if attempt == 1:
+                batch.finish(db, code, "held")
+                return chat_reply("两次整房评分结束后读数均已过期，整批未发送。")
 
         summaries = []
         successful = True
