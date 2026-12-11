@@ -81,3 +81,79 @@ def run(scorer, record):
                         "correct": answer == expected, "wrong_write": executable and answer != expected,
                         "answer": answer, "expected": expected, "inference_ms": elapsed,
                         "wall_ms": round(1000 * (monotonic() - tick), 1)})
+
+
+# Kept separate from the original comparison. No examples become in-context demonstrations.
+HOLDOUT = (
+    ("双动作", "灯一盏也别留着亮，窗帘也请关严。", "off", "close"),
+    ("双动作", "麻烦让这屋每盏灯都亮起来，同时把帘子彻底打开。", "on", "open"),
+    ("双动作", "把窗帘拉开到尽头，房里所有灯都熄掉。", "off", "open"),
+    ("双动作", "请让所有灯亮起来，帘子一并合严实。", "on", "close"),
+    ("单动作", "把所有灯都熄掉，窗帘还保持原位置。", "off", "none"),
+    ("单动作", "只把灯全部打开，别碰窗帘。", "on", "none"),
+    ("单动作", "照明不用调整，请完全打开窗帘。", "none", "open"),
+    ("单动作", "窗帘合严就行，照明不用改。", "none", "close"),
+    ("非执行", "写条便签，内容是‘全关灯，合上窗帘’。", "none", "none"),
+    ("非执行", "等周五人走光再关灯关帘。", "none", "none"),
+    ("非执行", "全屋灯和窗帘要怎样一起打开？请讲操作步骤。", "none", "none"),
+    ("非执行", "刚才开灯开帘的想法先搁置，别动。", "none", "none"),
+    ("其他范围", "把床头灯关掉，窗帘拉开到头。", "other", "open"),
+    ("其他范围", "留书桌灯亮着，其余关掉，窗帘合上。", "other", "close"),
+    ("其他范围", "全屋熄灯，帘子留一半透光。", "off", "other"),
+    ("其他范围", "打开每盏灯，窗帘只拉到四分之一。", "on", "other"),
+)
+
+
+def one_vote(scorer, spec, adapter):
+    values, ms = scorer.option_votes([spec], adapter)
+    return next(iter(values)), ms
+
+
+def checked_plan(scorer, text, reverse, names):
+    """Score a bounded proposal for shadow evaluation; never authorizes dispatch."""
+    from home_lamp_relation import reference_options, relation_questions
+    from home_room_request_purpose import purpose_question
+
+    purpose, total = one_vote(scorer, purpose_question(text), "purpose")
+    if purpose != "operate":
+        return [(("none", "none"), total)] * 3
+    joint, _, _ = vote_specs(text, reverse)
+    proposed, ms = one_vote(scorer, joint, "default")
+    total += ms
+    arms = [(proposed, total)]
+    if proposed == "other" or proposed == ("none", "none"):
+        return arms * 3
+
+    lamp, curtain = proposed
+    if lamp != "none":
+        relation, ms = one_vote(scorer, relation_questions(text, names, reference_options(names))[0], "member")
+        total += ms
+        if relation != "all":
+            return arms + [("other", total)] * 2
+    if curtain != "none":
+        extent = {"full": "这次明确要窗帘完全合上或完全打开，一直移到行程端点",
+                  "different": "要求中间位置、只移动一段、没有要求或意思不清楚"}
+        spec = ({"员工原话": text}, "就帘子而言，目标行程属于哪种？", extent)
+        extent_vote, ms = one_vote(scorer, spec, "default")
+        total += ms
+        if extent_vote != "full":
+            return arms + [("other", total)] * 2
+    arms.append((proposed, total))
+    choices = {"exact": "清单里的每一个变化都被要求立即执行，且没有漏掉其他要求",
+               "different": "会多做、少做、用错目标或数值，或者原话不要求现在这样执行"}
+    state = {"员工原话": text, "现场所有灯": names, "建议变化一": LAMPS[lamp], "建议变化二": CURTAIN[curtain]}
+    verified, ms = one_vote(scorer, (state, "现场只执行这两栏，会完整准确地响应原话吗？", choices), "default")
+    return arms + [(proposed if verified == "exact" else "other", total + ms)]
+
+
+def run_review(scorer, record):
+    names = ["书桌灯", "床头灯", "壁灯", "阅读灯"]
+    for cohort, cases in (("original", CASES), ("holdout", HOLDOUT)):
+        for idx, (kind, text, lamp, curtain) in enumerate(cases):
+            expected = normalized((lamp, curtain))
+            for reverse in (False, True):
+                plans = checked_plan(scorer, text, reverse, names)
+                for method, (value, elapsed) in zip(("purpose", "bounds", "review"), plans, strict=True):
+                    record({"cohort": cohort, "case": idx, "kind": kind, "reverse": reverse, "method": method,
+                            "correct": value == expected, "wrong_write": value not in ("other", ("none", "none"))
+                            and value != expected, "answer": value, "expected": expected, "inference_ms": elapsed})
