@@ -701,7 +701,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         self.connection.settimeout(5)
         if self.path not in ("/request-purpose", "/lamp-turn", "/scored-lamp-turn", "/named-lamp-turn", "/absolute-lamp-turn", "/curtain-turn",
-                             "/room-curtain-turn", "/curtain-request", "/channel-turn", "/property-turn", "/property-prepare-kelvin") or not hmac.compare_digest(
+                             "/room-curtain-turn", "/scene-curtain-request", "/curtain-request", "/channel-turn", "/property-turn", "/property-prepare-kelvin") or not hmac.compare_digest(
             self.headers.get("Authorization", "").encode(), self.server.auth
         ):
             return self.send_error(403)
@@ -750,6 +750,9 @@ class Handler(BaseHTTPRequestHandler):
                 from site_channel_turn import channel_turn
 
                 result = channel_turn(config, request, still_enrolled, connect=connect_node)
+            elif self.path == "/scene-curtain-request":
+                from site_scene_curtain import run
+                result = run(config, request, still_enrolled, model_decision, connect=connect_node)
             elif self.path in ("/curtain-turn", "/room-curtain-turn", "/curtain-request"):
                 if not config.get("curtain_policy_sha256"):
                     return self.send_error(403)

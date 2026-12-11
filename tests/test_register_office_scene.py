@@ -58,6 +58,42 @@ def test_preflight_apply_and_idempotent_reenrollment(registration):
     assert len(json.loads(path.read_bytes())["registered_scenes"]) == 1
 
 
+def test_site_scored_motor_registration_and_repair(registration, monkeypatch):
+    cli, path, scene = registration
+    import site_scene_curtain as motor
+
+    _, profile, configs, original = cli.current_room(path)
+    binding = json.loads(original)
+    del binding["curtain_web_score_key_file"]
+    binding.update(actor="employee", thread="room")
+    path.write_text(json.dumps(binding))
+    writer = configs["turn"]
+    del writer["curtain_web_score_key_file"]
+    writer.update(actor="employee", thread="room", ledger=str(path.parent / "test.sqlite"))
+    monkeypatch.setattr(cli, "current_room", lambda p: (None, profile, configs, p.read_bytes()))
+    monkeypatch.setattr(motor, "curtain_policy", lambda _: dict(
+        node_id=5, room_id=2, gateway_identity="fixture", positions=[50]))
+
+    before = path.read_bytes()
+    checked = cli.register(path, scene)
+    target = motor.registration_path(writer, scene["id"], checked["scene_revision"])
+    assert checked["curtain_scoring"] == "site" and not checked["registered"]
+    assert path.read_bytes() == before and not target.exists()
+    applied = cli.register(path, scene, apply=True)
+    assert applied["field_registration_created"] and applied["binding_updated"] and target.is_file()
+    assert cli.register(path, scene)["registered"]
+    assert not cli.register(path, scene, apply=True)["field_registration_created"]
+    active = path.read_bytes()
+    target.unlink()
+    assert not cli.register(path, scene)["registered"]
+    repaired = cli.register(path, scene, apply=True)
+    assert repaired["field_registration_created"] and not repaired["binding_updated"] and path.read_bytes() == active
+    target.write_text("{}")
+    with pytest.raises(ValueError, match="persisted field scene"):
+        cli.register(path, scene, apply=True)
+    assert path.read_bytes() == active and target.read_text() == "{}"
+
+
 @pytest.mark.parametrize("reason", ["name_collision", "changed_binding", "no_fresh_read", "inactive", "wrong_field_key"])
 def test_failed_enrollment_preserves_employee_binding(registration, monkeypatch, reason):
     cli, path, scene = registration

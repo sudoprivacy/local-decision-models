@@ -152,6 +152,7 @@ def curtain_turn(
     settle_seconds=25,
     signed_goal=None,
     raw_request=False,
+    source_scope=None,
 ):
     if (
         not isinstance(request, dict)
@@ -164,6 +165,8 @@ def curtain_turn(
     ):
         raise PermissionError("Request outside curtain grant")
     digest = hashlib.sha256(request["text"].encode()).hexdigest() if raw_request else None
+    if source_scope is not None:
+        digest = hashlib.sha256(json.dumps([request["text"], source_scope], sort_keys=True).encode()).hexdigest()
     if raw_request and signed_goal is None:
         goal = None
     elif signed_goal is None:

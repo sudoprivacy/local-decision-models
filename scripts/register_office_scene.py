@@ -25,17 +25,24 @@ def register(binding_path, scene, *, apply=False):
     if not measured["fresh_registered_room"] or not measured.get("scene_revision"):
         raise ValueError("No fresh read from the registered gateway")
     turn = configs["turn"]
+    entry = {**scene, "revision": measured["scene_revision"]}
+    motor_record = None
     for prop, family in (("position_percent", "curtain"), ("channel_power", "channel")):
         if prop not in measured["scene_members"]:
             continue
         digest, key = family + "_policy_sha256", family + "_web_score_key_file"
+        if (family == "curtain" and not turn.get(key) and not binding.get(key)
+                and turn.get(digest) and binding.get(digest) == turn[digest]):
+            from site_scene_curtain import registration, registration_path
+            motor_record = registration(binding_path, turn, status, entry)
+            motor_file = registration_path(turn, entry["id"], entry["revision"])
+            continue
         if not turn.get(digest) or binding.get(digest) != turn[digest] or not turn.get(key) or not binding.get(key):
             raise ValueError("Scene member lacks a matching signed field-control registration")
         keys = [Path(binding[key]), Path(turn[key])]
         require_private_paths(keys)
         if not hmac.compare_digest(keys[0].read_bytes().strip(), keys[1].read_bytes().strip()):
             raise ValueError("The site writer and employee use different signing keys")
-    entry = {**scene, "revision": measured["scene_revision"]}
     entries = list(binding.get("registered_scenes", []))
     catalog(binding)
     for i, old in enumerate(entries):
@@ -49,11 +56,24 @@ def register(binding_path, scene, *, apply=False):
     if binding_path.read_bytes() != original:
         raise ValueError("Employee binding changed during registration")
     changed = updated != binding
+    motor_ready = True
+    if motor_record is not None:
+        encoded = json.dumps(motor_record, sort_keys=True).encode()
+        motor_ready = motor_file.exists()
+        if motor_ready:
+            require_private_paths([motor_file])
+            if motor_file.read_bytes() != encoded:
+                raise ValueError("Different motor or employee in the persisted field scene")
+        elif apply:
+            site.write_immutable(motor_file, encoded)
+            require_private_paths([motor_file])
     if apply and changed:
         site.store(binding_path, updated)
-    return {"registered": bool(apply or not changed), "binding_updated": bool(apply and changed),
+    return {"registered": bool(apply or (not changed and motor_ready)), "binding_updated": bool(apply and changed),
+            "field_registration_created": bool(apply and not motor_ready),
             "catalog_revision": revision, "scene_revision": entry["revision"],
-            "members": measured["scene_members"], "device_commands_sent": 0}
+            "members": measured["scene_members"], "curtain_scoring": "site" if motor_record is not None else (
+                "employee" if "position_percent" in measured["scene_members"] else None), "device_commands_sent": 0}
 
 
 def main():

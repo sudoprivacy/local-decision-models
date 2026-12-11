@@ -4,6 +4,7 @@ import importlib.util
 import json
 import os
 import sys
+import time
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -99,6 +100,8 @@ def employee_room(site, tmp_path, monkeypatch):
             return dict(snapshot, observed_at=datetime.now(UTC).isoformat(), request_id=body["request_id"])
         assert body["text"] == raw
         control.writes.append(path)
+        if path == "/scene-curtain-request":
+            return control.field_curtain(body)
         args = [body[k] for k in ("actor", "thread", "message", "text")]
         advice = body["advice"]
         receipt = dict(message=body["message"], environment="fixture", executed=True, gateway_ack=True,
@@ -152,6 +155,55 @@ def employee_room(site, tmp_path, monkeypatch):
         revision = planner.prepare(recipe, status, policy, snapshot)["revision"]
         policy["registered_scenes"] = [dict(recipe, description="Synthetic shift change", revision=revision)]
         binding.write_text(json.dumps(policy))
+
+        def use_field_curtain(origin):
+            from hashlib import sha256
+            root = source.parents[2]
+            for path in (root / "scripts", root / "src", source.parent):
+                monkeypatch.syspath_prepend(str(path))
+            import site_curtain_turn
+            import site_scene_curtain
+            from site_lamp_turn import model_decision
+
+            monkeypatch.setenv("PROGRAMDATA", str(tmp_path))
+            expires = time.time() + 300
+            cfg = dict(actor=policy["actor"], thread=policy["thread"], environment="fixture", expires_at=expires,
+                       model_origin=origin, ledger=str(tmp_path / "field.sqlite"))
+            grant = dict(actor=cfg["actor"], thread=cfg["thread"], product_type=6, property="tp", positions=[50],
+                         room_id=2, node_id=5, gateway_identity="fixture", physical_target_confirmed=True,
+                         manual_control="wall", expires_at=expires)
+            for name in ("web_key", "owner_token", "model_key"):
+                path = tmp_path / name
+                path.write_bytes(b"test" if name == "model_key" else name.encode() * 16)
+                cfg[name + "_file"] = str(path)
+                grant[name + "_sha256"] = sha256(path.read_bytes()).hexdigest()
+            doc = tmp_path / "LocalDecisionModels/curtain/policy.private.json"
+            doc.parent.mkdir()
+            doc.write_bytes(json.dumps(grant).encode())
+            policy["curtain_policy_sha256"] = cfg["curtain_policy_sha256"] = sha256(doc.read_bytes()).hexdigest()
+            del policy["curtain_web_score_key_file"]
+            binding.write_text(json.dumps(policy))
+            entry = policy["registered_scenes"][0]
+            record = site_scene_curtain.registration(binding, cfg, status, entry)
+            site_scene_curtain.registration_path(cfg, entry["id"], revision).write_text(json.dumps(record))
+            state = rows["device-5"]["state"]
+
+            def query(method, node):
+                assert method == "gateway_get.node" and node == 5
+                return [{"id": 5, "nt": 2, "pt": 6, "o": True,
+                         "params": {"cp": state["position_percent"], "tp": state["target_position_percent"], "rs": 1}}]
+
+            def change(host, port, command, timeout):
+                assert command["method"] == "gateway_set.prop" and command["nodes"] == [{"id": 5, "nt": 2, "set": {"tp": 50}}]
+                state.update(position_percent=50, target_position_percent=50)
+                return {"result": "ok"}
+
+            monkeypatch.setattr(site_curtain_turn, "exchange", change)
+            reader = SimpleNamespace(host="127.0.0.1", port=port, timeout=2, query=query)
+            control.field_curtain = lambda body: site_scene_curtain.run(cfg, body, lambda: True, model_decision,
+                                                                        connect=lambda _: reader)
+
+        control.use_field_curtain = use_field_curtain
         worker = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})
         worker.start()
         try:
@@ -165,11 +217,12 @@ def employee_room(site, tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("case,expected,verified,complete", [
     ("all_families", 12, 12, True), ("only_motor", 1, 1, True), ("all_satisfied", 0, 0, True),
-    ("bad_last_vote", 0, 0, False), ("missing_ack", 1, 0, False), ("unrelated_drift", 12, 12, False),
+    ("bad_last_vote", 0, 0, False), ("missing_ack", 1, 0, False), ("motor_ack_lost", 1, 0, False),
+    ("unrelated_drift", 12, 12, False),
 ])
 def test_native_employee_scene_and_same_message_replay(employee_room, case, expected, verified, complete):
     room = employee_room
-    if case in ("only_motor", "all_satisfied"):
+    if case in ("only_motor", "motor_ack_lost", "all_satisfied"):
         for row in room.rows.values():
             state = row["state"]
             if "power" in state:
@@ -178,7 +231,9 @@ def test_native_employee_scene_and_same_message_replay(employee_room, case, expe
                 state["channel_power"] = dict.fromkeys(state["channel_power"], False)
         if case == "all_satisfied":
             room.rows["device-5"]["state"].update(position_percent=50, target_position_percent=50)
-    room.bad_vote, room.no_ack, room.drift = case == "bad_last_vote", case == "missing_ack", case == "unrelated_drift"
+    room.bad_vote = case == "bad_last_vote"
+    room.no_ack = case in ("missing_ack", "motor_ack_lost")
+    room.drift = case == "unrelated_drift"
     first = room.submit()
     report = first.response_metadata["office_scene"]
     assert report["complete"] is complete and report["verified_writes"] == verified
@@ -187,8 +242,10 @@ def test_native_employee_scene_and_same_message_replay(employee_room, case, expe
         assert report["at_goal"] == 15 and report["other_properties_unchanged"]
     if case == "unrelated_drift":
         assert report["at_goal"] == 15 and not report["other_properties_unchanged"]
-    if case == "only_motor":
+    if case in ("only_motor", "motor_ack_lost"):
         assert room.writes == ["/room-curtain-turn"]
+    if room.no_ack:
+        assert report["status"] == "requires_review" and report["at_goal"] == (15 if case == "motor_ack_lost" else 4)
     assert [p for p, _ in room.frames] == ["residential.room.with_scenes.v1"] + (
         [] if case == "all_satisfied" else ["residential.scene.steps.v1"])
     assert len(room.questions) == 1
@@ -196,7 +253,8 @@ def test_native_employee_scene_and_same_message_replay(employee_room, case, expe
     assert len(room.writes) == expected and len(room.questions) == 1
 
 
-def test_native_room_through_provider_http(employee_room, monkeypatch):
+@pytest.mark.parametrize("field_scored", [False, True])
+def test_native_room_through_provider_http(employee_room, monkeypatch, field_scored):
     """Point LDM_SCENE_PROVIDER_ROOT at the paired scoring checkout when testing separate releases."""
     root = Path(os.environ.get("LDM_SCENE_PROVIDER_ROOT", Path(__file__).resolve().parents[1]))
     monkeypatch.syspath_prepend(str(root / "scripts"))
@@ -231,6 +289,8 @@ def test_native_room_through_provider_http(employee_room, monkeypatch):
         worker.start()
         errors = []
         try:
+            if field_scored:
+                room.use_field_curtain(f"http://127.0.0.1:{server.server_port}")
             with httpx.Client(trust_env=False, timeout=5) as client:
                 sdk = ChatOpenAI(model=provider.MODEL, base_url=f"http://127.0.0.1:{server.server_port}/v1",
                                  api_key="test", timeout=5, max_retries=0, http_client=client)
@@ -250,4 +310,7 @@ def test_native_room_through_provider_http(employee_room, monkeypatch):
     assert not errors, errors
     assert reply.response_metadata.get("office_scene", {}).get("verified_writes") == 12, (calls, reply.content)
     assert reply.response_metadata["office_scene"]["complete"]
-    assert calls == [("scene_intent", 1), ("default", 1), ("default", 12)]
+    expected = [("scene_intent", 1), ("default", 1), ("default", 12)]
+    if field_scored:
+        expected += [("scene_intent", 1), ("default", 1), ("default", 1)]
+    assert calls == expected

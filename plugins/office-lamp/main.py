@@ -1400,7 +1400,12 @@ def execute_scene(request, policy, message, text, history, proposal):
             room_power_turn(request, policy, child, text, history, snapshot, row, decision, member["goal"], {},
                             receipt_out=receipt)
         elif member["property"] == "position_percent":
-            execute_room_curtain(policy, child, text, snapshot, row, decision, request=request, receipt_out=receipt)
+            if policy.get("curtain_web_score_key_file"):
+                execute_room_curtain(policy, child, text, snapshot, row, decision, request=request, receipt_out=receipt)
+            else:
+                reference = {"scene_id": proposal["scene_id"], "revision": proposal["plan_revision"],
+                             "catalog_revision": proposal["catalog_revision"]}
+                request_curtain_position(policy, child, text, member["goal"], field_scene=reference, receipt_out=receipt)
         else:
             execute_room_contact(policy, child, text, snapshot, row, decision, receipt_out=receipt)
         return receipt
@@ -2371,7 +2376,8 @@ def request_lamp(request, policy, message, history, text, *, recheck_open=False,
     return ModelResponse(result=[AIMessage(content=model_summary + reply, additional_kwargs=metadata)])
 
 
-def request_curtain_position(policy, message, text, goal, advice=None, *, room_score=False, raw_request=False, receipt_out=None):
+def request_curtain_position(policy, message, text, goal, advice=None, *, room_score=False, raw_request=False, receipt_out=None,
+                             field_scene=None):
     if policy["host"] not in LOCAL_HOSTS:
         raise ValueError("Curtain service must use the registered local control bridge")
     body = {"actor": policy["actor"], "thread": policy["thread"], "message": message, "text": text}
@@ -2379,6 +2385,10 @@ def request_curtain_position(policy, message, text, goal, advice=None, *, room_s
         body["advice"] = advice
     if raw_request and goal is not None:
         body["expected_position"] = goal
+    endpoint = "/curtain-request" if raw_request else "/room-curtain-turn" if room_score else "/curtain-turn"
+    if field_scene is not None:
+        body["scene"] = field_scene
+        endpoint = "/scene-curtain-request"
     conn = http.client.HTTPConnection(policy["host"], policy["port"], timeout=10)
     reply = "窗帘执行结果待核对，请先查询设备状态。"
     try:
@@ -2389,7 +2399,7 @@ def request_curtain_position(policy, message, text, goal, advice=None, *, room_s
         conn.sock.settimeout(200)
         conn.request(
             "POST",
-            "/curtain-request" if raw_request else "/room-curtain-turn" if room_score else "/curtain-turn",
+            endpoint,
             json.dumps(body).encode(),
             {
                 "Authorization": "Bearer " + policy["service_key"],

@@ -78,6 +78,12 @@ def run(policy, message, approved, *, read, fresh, score, write):
                 raise ValueError("Physical membership changed after review")
             return sample, plan
 
+        def readback(baseline):
+            sample, observed = observe()
+            report["at_goal"] = sum(member["goal"] == value for member, value in
+                                    zip(observed["members"], observed["observations"], strict=True))
+            report["other_properties_unchanged"] = other_properties(sample, observed["members"]) == baseline
+
         try:
             directory = planner.catalog(policy)
             meta, = (s for s in directory["scenes"] if s["id"] == approved["scene_id"])
@@ -120,24 +126,28 @@ def run(policy, message, approved, *, read, fresh, score, write):
                 receipt = write(child, snapshot, member, decisions[key])
                 statuses = {"power": "power_observed", "position_percent": "position_observed",
                             "channel_power": "contact_observed"}
-                readback = {"power": "power_after", "position_percent": "position_after",
-                            "channel_power": "contact_after"}[member["property"]]
+                after_field = {"power": "power_after", "position_percent": "position_after",
+                               "channel_power": "contact_after"}[member["property"]]
                 if (not isinstance(receipt, dict) or receipt.get("message") != child
                         or receipt.get("status") != statuses[member["property"]]
-                        or type(receipt.get(readback)) is not type(goal) or receipt[readback] != goal
+                        or type(receipt.get(after_field)) is not type(goal) or receipt[after_field] != goal
                         or receipt.get("gateway_ack") is not True or receipt.get("executed") is not True):
                     room_batch.record(db, code, i, {"message": child, "status": "unverified"})
                     raise ValueError("Child receipt not confirmed")
                 room_batch.record(db, code, i, receipt)
                 report["verified_writes"] += 1
                 del report["unverified_member"]
-            snapshot, final = observe()
-            report["at_goal"] = sum(m["goal"] == v for m, v in zip(final["members"], final["observations"], strict=True))
-            report["other_properties_unchanged"] = other_properties(snapshot, final["members"]) == baseline
+            readback(baseline)
             report["complete"] = report["at_goal"] == report["targets"] and report["other_properties_unchanged"]
             report["status"] = "verified" if report["complete"] else "readback_mismatch"
         except errors:
             report["status"] = "requires_review" if submitted else "held"
+            # An uncertain write can have reached the device. Observe once without resubmitting.
+            if submitted:
+                try:
+                    readback(baseline)
+                except errors:
+                    pass
         with db:
             db.execute("UPDATE batches SET state=?,plan=? WHERE code=? AND state='running'",
                        (report["status"], json.dumps({"scene": approved, "report": report}), code))

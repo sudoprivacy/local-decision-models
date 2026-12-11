@@ -107,6 +107,68 @@ def test_room_read_staging_cannot_carry_a_control_enrollment(tmp_path, monkeypat
     assert office_inventory.stage(tmp_path, cfg, []).startswith("room-read-")
 
 
+@pytest.mark.parametrize("case", ["execute", "wrong_scene", "wrong_vote", "withdrawn", "revoked_during_score",
+                                  "changed_identity", "unregistered", "untrusted_goal"])
+def test_field_owned_scene_uses_existing_motor_grant_and_original_words(field, tmp_path, monkeypatch, case):
+    import office_scene_plan as planner
+    import site_scene_curtain as scenes
+
+    cfg, _ = field
+    entry = {"id": "s1", "name": "Evening", "description": "Synthetic scene", "revision": "e" * 64,
+             "steps": [{"targets": "room_curtains", "goal": 5}]}
+    active = dict(actor=cfg["actor"], thread=cfg["thread"], room_batch_control=True, curtain_control=True,
+                  curtain_policy_sha256=cfg["curtain_policy_sha256"], registered_scenes=[entry])
+    binding = tmp_path / "bound.json"
+    binding.write_text(json.dumps(active))
+    status = {"gateway_identity": "synthetic", "read_nodes": [
+        {"product_type": 6, "room_id": 100, "node_id": 10, "label": "test motor"}]}
+    record = scenes.registration(binding, cfg, status, entry)
+    if case == "changed_identity":
+        record["node_id"] += 1
+    if case != "unregistered":
+        scenes.registration_path(cfg, entry["id"], entry["revision"]).write_text(json.dumps(record))
+    catalog = planner.catalog(active)
+    proof = dict(scene_id=entry["id"], catalog_revision=catalog["revision"], revision=entry["revision"])
+    body = dict(actor=cfg["actor"], thread=cfg["thread"], message="scene-message", text="  运行登记好的晚间场景  ", scene=proof)
+    motor = Curtain()
+    monkeypatch.setattr(site, "exchange", motor.exchange)
+    phases = []
+
+    def score(config, text, schema, frame):
+        assert text == body["text"] and config is cfg
+        phases.append(schema)
+        advice = dict(mode="advice", model="home-decision-9b", executed=False, inference_ms=3, revision=frame["revision"])
+        if schema == "residential.scene.catalog.v1":
+            assert frame == catalog
+            return dict(advice, action="delegate" if case == "wrong_scene" else "run_scene", scene_id="s1")
+        assert schema == "residential.scene.steps.v1"
+        step, = frame["steps"]
+        assert step == dict(label="test motor", property="position_percent", channel=None, before=0, goal=5)
+        if case == "revoked_during_score":
+            binding.write_text(json.dumps({**active, "registered_scenes": []}))
+        return dict(advice, scene_id="s1", observed_at=frame["observed_at"],
+                    steps=[dict(step, action="keep" if case == "wrong_vote" else "position")])
+
+    def submit():
+        return scenes.run(cfg, body, lambda: True, score, connect=lambda _: motor)
+
+    if case == "withdrawn":
+        binding.write_text(json.dumps({**active, "registered_scenes": []}))
+    if case == "untrusted_goal":
+        proof["goal"] = 25
+    if case in ("withdrawn", "unregistered", "revoked_during_score", "changed_identity", "untrusted_goal"):
+        with pytest.raises((PermissionError, ValueError)):
+            submit()
+        assert motor.sent == []
+    elif case != "execute":
+        assert submit()["executed"] is False and motor.sent == []
+    else:
+        first = submit()
+        assert first["gateway_ack"] is first["executed"] is True and first["position_after"] == first["target_after"] == 5
+        assert submit() == first and len(motor.sent) == 1
+        assert phases == ["residential.scene.catalog.v1", "residential.scene.steps.v1"]
+
+
 def test_room_staging_preserves_existing_names_and_scope():
     from office_inventory import read_targets
 
