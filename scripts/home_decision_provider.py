@@ -448,11 +448,31 @@ class Scorer:
                 if review_adjustments and snapshot.get("include_groups") and selected["action"] == "position":
                     from home_room_write_intent import check_adjustment_request, ground_curtain_position
                     selected = ground_curtain_position(check_adjustment_request(selected, text, choose), text, room, choose)
+            if selected.get("same_lamp_open") is True:
+                selected = self.confirm_compound_power(text, room, selected)
         except TiedDecision as tie:
             selected = {"target": "clarify", "action": "clarify", "inference_ms": elapsed + tie.elapsed_ms,
                         "reason": "tied_model_scores"}
         return {"mode": "advice", "model": MODEL, "observed_at": snapshot["observed_at"],
                 **selected, "executed": False}
+
+    def confirm_compound_power(self, text, room, selected):
+        """Run the existing single-lamp power decision within the same room request."""
+        elapsed = selected["inference_ms"]
+        target = selected["target"]
+        matches = [row for row in room["devices"] if row["label"] == target and row["product_type"] == 3]
+        if len(matches) == 1 and matches[0]["online"] is True:
+            row = matches[0]
+            power = row["state"].get("power")
+            if power is True:
+                return selected
+            if power is False and row.get("display_name"):
+                check = self.observed_power(text, {"lamp_name": row["display_name"], "online": True, "power": False})
+                elapsed += check["inference_ms"]
+                if check["model_action"] == "turn_on":
+                    return {**selected, "inference_ms": elapsed,
+                            "room_power_confirmation": {"target": target, "before": False, "action": "turn_on"}}
+        return {"target": "clarify", "action": "clarify", "inference_ms": elapsed}
 
     def observed_power(self, text, obs):
         # For this advice interface, the caller has just queried the bound gateway.

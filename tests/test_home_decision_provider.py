@@ -263,6 +263,27 @@ def test_room_model_keeps_all_observations_and_original_turn(monkeypatch):
         preview.read_observation(frame({**obs, "devices": [obs["devices"][0], obs["devices"][0]]}))
 
 
+@pytest.mark.parametrize("lit, action, expected", [
+    (False, "unsupported", "clarify"), (False, "turn_on", "warmer"), (True, None, "warmer")])
+def test_compound_power_uses_the_same_raw_text_and_enrolled_lamp(lit, action, expected):
+    from unittest.mock import Mock
+    scorer = object.__new__(preview.Scorer)
+    scorer.observed_power = Mock(return_value={"model_action": action, "inference_ms": 20})
+    raw = "  给它点亮并设到2700K。 "
+    room = {"devices": [dict(label="灯2", product_type=3, online=True, display_name="阅读灯", state={"power": lit})]}
+    selected = dict(target="灯2", action="warmer", same_lamp_open=True, inference_ms=40)
+    answer = scorer.confirm_compound_power(raw, room, selected)
+    assert answer["action"] == expected and answer["inference_ms"] == (40 if lit else 60)
+    if lit:
+        scorer.observed_power.assert_not_called()
+    else:
+        scorer.observed_power.assert_called_once_with(raw, {"lamp_name": "阅读灯", "online": True, "power": False})
+    if action == "turn_on":
+        assert answer["room_power_confirmation"] == {"target": "灯2", "before": False, "action": "turn_on"}
+    else:
+        assert "room_power_confirmation" not in answer
+
+
 def test_unknown_room_schema_does_not_fall_back_to_the_synthetic_preview():
     messages = [
         {"role": "system", "content": "residential.room.observation.v7\n{}"},
