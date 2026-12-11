@@ -84,25 +84,54 @@ def lamp_member_question(text, names, name):
     return inputs, "逐灯核对：员工这一次对这一盏灯要求什么？", choices
 
 
+# The inclusion contrast asks the same question for every registered member.
+def membership_question(text, names, name):
+    state = {"员工原话": text, "本房间登记的所有灯": names, "只核对这一盏": name}
+    question = "先只判断范围。员工这次是否把这盏灯列入要实际操作的对象？"
+    return state, question, {
+        "included": "本次需要按员工要求设置该灯的电源。",
+        "unchanged": "这次要操作其他灯，员工要给这盏灯保留原先的状态。",
+        "no_instruction": "本次只是询问、推迟或没有明确要求操作灯具。",
+    }
+
+
+def lamp_scope_vote(text, names, batch, choose):
+    if len(set(names)) != len(names):
+        return ["unclear"] * len(names), 0
+    votes, elapsed = batch([membership_question(text, names, name) for name in names])
+    roles = list(votes)
+    if len(roles) != len(names) or not set(roles) <= {"included", "unchanged", "no_instruction"}:
+        raise ValueError("Unexpected lamp membership result")
+    if "no_instruction" in roles or "included" not in roles:
+        return ["unclear"] * len(names), elapsed
+    direction, cost = choose(
+        {"员工原话": text},
+        "对这次明确要求操作的灯具，员工想怎样改变电源？只选本次统一要求的方向。",
+        {"turn_on": "现在开灯", "turn_off": "现在关灯", "unclear": "方向不明确、各灯不同或没有即时开关请求"},
+    )
+    if direction not in {"turn_on", "turn_off", "unclear"}:
+        raise ValueError("Unknown power direction")
+    return [direction if role == "included" else "preserve" for role in roles], elapsed + cost
+
+
 def lamp_group_by_member(text, snapshot, groups, choose, member_batch=None):
     lamps = {row["label"]: row.get("display_name", row["label"])
              for row in snapshot["devices"] if row["product_type"] == 3}
     selected = {}
     elapsed = 0
     names = list(lamps.values())
-    questions = [lamp_member_question(text, names, name) for name in names]
     if member_batch:
-        votes, elapsed = member_batch(questions)
+        votes, elapsed = member_batch(text, names)
     else:
         votes = []
-        for question in questions:
-            response, cost = choose(*question)
+        for name in names:
+            response, cost = choose(*lamp_member_question(text, names, name))
             elapsed += cost
             if response == "unclear":
                 return "clarify", None, elapsed
             votes.append(response)
-    for label, question, response in zip(lamps, questions, votes, strict=True):
-        if response not in question[2]:
+    for label, response in zip(lamps, votes, strict=True):
+        if response not in {"turn_on", "turn_off", "preserve", "unclear"}:
             raise ValueError("unknown model-selected lamp membership")
         if response == "unclear":
             return "clarify", None, elapsed

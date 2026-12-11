@@ -376,11 +376,18 @@ class Scorer:
             elapsed += cost
             return votes, cost
 
-        def members(questions):
+        def member_votes(questions):
             nonlocal elapsed
             votes, cost = self.option_votes(questions, "member")
             elapsed += cost
             return votes, cost
+
+        def members(raw, names):
+            from home_room_selection import lamp_member_question, lamp_scope_vote
+
+            if getattr(self.args, "scope_only_members", False):
+                return lamp_scope_vote(raw, names, member_votes, choose)
+            return member_votes([lamp_member_question(raw, names, name) for name in names])
 
         room = {"observed_at": snapshot["observed_at"], "devices": snapshot["devices"]}
         review_adjustments = getattr(getattr(self, "args", None), "review_room_adjustments", False)
@@ -729,6 +736,8 @@ def main():
                         help="Score each registered lamp before accepting an exact power group.")
     parser.add_argument("--member-adapter", type=Path,
                         help="Score V4 lamp group members together with a dedicated LoRA and JEV head.")
+    parser.add_argument("--scope-only-members", action="store_true",
+                        help="Score lamp inclusion with the scope adapter and power direction with the operational model.")
     parser.add_argument("--ground-room-panel", action="store_true",
                         help="score the addressed panel part and desired state from the employee utterance")
     parser.add_argument("--ground-room-kelvin", action="store_true",
@@ -746,6 +755,8 @@ def main():
         parser.error("--purpose-adapter requires --score-request-purpose")
     if args.member_adapter and (not args.purpose_adapter or args.score_lamp_members):
         parser.error("--member-adapter requires --purpose-adapter and replaces --score-lamp-members")
+    if args.scope_only_members and not args.member_adapter:
+        parser.error("--scope-only-members requires --member-adapter")
     if args.batch_kelvin_roles and not args.ground_room_kelvin:
         parser.error("--batch-kelvin-roles requires --ground-room-kelvin")
     if args.ground_room_kelvin and not args.score_request_purpose:

@@ -1,6 +1,6 @@
 import pytest
 
-from home_room_selection import select_power_group
+from home_room_selection import lamp_scope_vote, select_power_group
 
 
 def device(label, kind, alias=None):
@@ -29,10 +29,9 @@ def test_member_batch_keeps_original_request_and_requires_exact_set(member_votes
         assert value in options
         return value, 3
 
-    def batch(questions):
-        for state, question, options in questions:
-            assert state["员工原话"] == text and state["房间灯具名称"] == names
-            observed.append(state["正在核对的这一盏灯"])
+    def batch(raw, registered_names):
+        assert raw == text
+        observed.extend(registered_names)
         return iter(member_votes), 11
 
     decision = select_power_group(text, room, choose, member_batch=batch)
@@ -40,6 +39,29 @@ def test_member_batch_keeps_original_request_and_requires_exact_set(member_votes
     assert decision.get("members", []) == expected
     assert decision["action"] == ("turn_off" if expected else "clarify")
     assert decision["inference_ms"] == 14 + 3 * bool(verification) + 3 * bool(expected)
+
+
+@pytest.mark.parametrize(("roles", "direction", "expected"), [
+    (["included", "unchanged"], "turn_off", ["turn_off", "preserve"]),
+    (["unchanged", "included"], "turn_on", ["preserve", "turn_on"]),
+    (["included", "unchanged"], "unclear", ["unclear", "preserve"]),
+    (["no_instruction", "included"], None, ["unclear", "unclear"]),
+    (["unchanged", "unchanged"], None, ["unclear", "unclear"]),
+])
+def test_scope_and_power_votes_use_original_request(roles, direction, expected):
+    raw = "  给这对灯留一盏。  "
+    names = ["甲灯", "乙灯"]
+
+    def batch(questions):
+        assert [state["只核对这一盏"] for state, _, _ in questions] == names
+        assert all(state["员工原话"] == raw and state["本房间登记的所有灯"] == names for state, _, _ in questions)
+        return iter(roles), 7
+
+    def choose(state, question, options):
+        assert state["员工原话"] == raw and direction in options
+        return direction, 3
+
+    assert lamp_scope_vote(raw, names, batch, choose) == (expected, 10 if direction else 7)
 
 
 def test_single_registered_group_still_requires_a_model_scope_decision():
