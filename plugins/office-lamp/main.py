@@ -468,7 +468,7 @@ def channel_advice(request, policy, text, command, message, *, closed=None, empl
     return prefix + f"DGX 建议{decision}，推理 {result['inference_ms']} 毫秒。通道操作仅供预览，未向网关发令。"
 
 
-def execute_room_contact(policy, message, text, snapshot, row, result):
+def execute_room_contact(policy, message, text, snapshot, row, result, *, receipt_out=None):
     if policy.get("channel_control") is not True:
         return chat_reply("当前员工会话尚未启用触点控制。")
     if not room_sample_current(snapshot):
@@ -491,10 +491,11 @@ def execute_room_contact(policy, message, text, snapshot, row, result):
     advice = {k: result[k] for k in ("mode", "model", "inference_ms", "executed")}
     advice.update(model_action=result["action"], device_kind="relay_channel" if product == 7 else "panel_channel",
                   device_index=int(address[1]), channel=number, online=True, contact_closed=before, goal_closed=goal)
-    return chat_reply(request_channel_change(policy, message, text, label, number, goal, advice))
+    extra = {} if receipt_out is None else {"receipt_out": receipt_out}
+    return chat_reply(request_channel_change(policy, message, text, label, number, goal, advice, **extra))
 
 
-def request_channel_change(policy, message, text, label, number, goal, advice):
+def request_channel_change(policy, message, text, label, number, goal, advice, *, receipt_out=None):
     from .lamp_score_receipt import CHANNEL, ROOM_CHANNEL, policy_context, sign, verify_channel
 
     if policy.get("host") not in LOCAL_HOSTS:
@@ -573,6 +574,8 @@ def request_channel_change(policy, message, text, label, number, goal, advice):
                 "pending_reconciliation": "通道写入尚待核对。请先查看现场读数和回执。",
             }[status]
         site = "模拟网关" if receipt["environment"] == "fixture" else "办公室"
+        if receipt_out is not None:
+            receipt_out.update(receipt)
         return f"{site}{label}第 {number} 路 · " + summary + "\n\n" + json.dumps(receipt, ensure_ascii=False)
     except (OSError, ValueError, TypeError, KeyError, http.client.HTTPException):
         return "尚未取得可核对的通道回执。请先查状态及现场账本。"
@@ -735,7 +738,7 @@ def chat_reply(content, *, history_read=False):
     return ModelResponse(result=[AIMessage(content=content, additional_kwargs={"room_power_event": "read"} if history_read else {})])
 
 
-def execute_room_curtain(policy, message, text, snapshot, row, result, *, request=None):
+def execute_room_curtain(policy, message, text, snapshot, row, result, *, request=None, receipt_out=None):
     from .lamp_score_receipt import ROOM_CURTAIN, curtain_context, sign, verify_room_curtain
 
     if policy.get("curtain_control") is not True:
@@ -770,7 +773,8 @@ def execute_room_curtain(policy, message, text, snapshot, row, result, *, reques
         signed = verify_room_curtain(key, sign(key, advice, context, ROOM_CURTAIN), context, row["label"])
     except (KeyError, OSError, ValueError, TypeError):
         return chat_reply("未能验证本次窗帘位置回执。")
-    return request_curtain_position(policy, message, text, goal, signed, room_score=True)
+    extra = {} if receipt_out is None else {"receipt_out": receipt_out}
+    return request_curtain_position(policy, message, text, goal, signed, room_score=True, **extra)
 
 
 # Only fixed diagnostic codes enter a group reply. Never render unknown field
@@ -1020,7 +1024,7 @@ def open_scored_compound(request, policy, message, text, history, opening, snaps
                         room_named=named, room_power=False, prepared_score=signed)
 
 
-def room_power_turn(request, policy, message, text, history, snapshot, row, result, goal, timings, *, restoring=False):
+def room_power_turn(request, policy, message, text, history, snapshot, row, result, goal, timings, *, restoring=False, receipt_out=None):
     bound = absolute_binding(policy, snapshot, row)
     if not bound or not room_sample_current(snapshot):
         return chat_reply("未取得目标灯的有效绑定及新鲜读数。", history_read=True)
@@ -1028,8 +1032,9 @@ def room_power_turn(request, policy, message, text, history, snapshot, row, resu
     if named["power"] is goal:
         return chat_reply("目标灯已处于请求的状态。", history_read=True)
     signed = sign_named_room_power(policy, message, text, named, result, action="turn_on" if goal else "turn_off")
+    extra = {} if receipt_out is None else {"receipt_out": receipt_out}
     return request_lamp(request, policy, message, history, text, room_named=named, absolute_goal=goal,
-                        history_binding=identity, restoring=restoring, prepared_score=signed, timings=timings)
+                        history_binding=identity, restoring=restoring, prepared_score=signed, timings=timings, **extra)
 
 
 def lamp_preview_command(policy, row, devices, action, history):
@@ -1331,10 +1336,19 @@ def finish_review(request, policy, message, text, history, saved):
 
     if not registered_model(request, policy):
         return chat_reply("当前会话未连接登记的住宅模型。")
+    plan = json.loads(saved["offer"])
+    if "scene" in plan and saved["status"] == "claimed" and plan["raw_digest"] == lamp_review.raw_digest(text):
+        from contextlib import closing
+        from . import room_batch, room_scene
+
+        with closing(room_batch.database()) as db:
+            report = room_scene.previous(db, policy, message, plan["scene"])
+        return scene_reply(plan["scene"], report) if report else chat_reply("这条场景请求已受理，现场结果待核对。")
     approved, status = lamp_review.decide(policy, message, saved, text)
     if not approved:
         return chat_reply(status)
-    plan = json.loads(saved["offer"])
+    if "scene" in plan:
+        return execute_scene(request, policy, message, text, history, plan["scene"])
     if "batch" in plan:
         if policy.get("room_batch_control") is not True:
             return chat_reply("当前会话的批量控制授权已变更，整批未发送。")
@@ -1370,6 +1384,47 @@ def finish_review(request, policy, message, text, history, saved):
         return chat_reply("现场单灯绑定或开关读数已变化，未发令。")
     return request_lamp(request, policy, message, history, cmd, room_named=named, employee_text=text,
                         restore_reference=plan["restore_ref"])
+
+
+def execute_scene(request, policy, message, text, history, proposal):
+    from . import room_scene
+
+    def score(frame):
+        response = score_advice(request, "residential.scene.steps.v1\n" + json.dumps(frame, ensure_ascii=False), text)
+        return json.loads(response.text)
+
+    def write(child, snapshot, member, decision):
+        row, = (r for r in snapshot["devices"] if r["label"] == member["label"])
+        receipt = {}
+        if member["property"] == "power":
+            room_power_turn(request, policy, child, text, history, snapshot, row, decision, member["goal"], {},
+                            receipt_out=receipt)
+        elif member["property"] == "position_percent":
+            execute_room_curtain(policy, child, text, snapshot, row, decision, request=request, receipt_out=receipt)
+        else:
+            execute_room_contact(policy, child, text, snapshot, row, decision, receipt_out=receipt)
+        return receipt
+
+    report = room_scene.run(policy, message, proposal, read=lambda: read_status(policy, room=True, room_properties=True),
+                            fresh=room_sample_current, score=score, write=write)
+    return scene_reply(proposal, report)
+
+
+def scene_reply(proposal, report):
+    if report["complete"]:
+        body = (f"「{proposal['name']}」已完成。房间复读 {report['at_goal']}/{report['targets']} 项到位，"
+                f"其中 {report['verified_writes']} 项有本次写入的网关确认。")
+    else:
+        body = f"「{proposal['name']}」尚未完成。有 {report['verified_writes']} 项取得网关写入确认。"
+        if report.get("unverified_member"):
+            member = report["unverified_member"]
+            ch = f"第 {member['channel']} 路" if member["channel"] is not None else ""
+            body += f"请核对{member['label']}{ch}的状态。"
+        if report.get("at_goal") is not None:
+            body += f"房间复读 {report['at_goal']}/{report['targets']} 项到位。"
+    reply = chat_reply(body)
+    reply.result[0].response_metadata["office_scene"] = report
+    return reply
 
 
 def history_bindings(policy, snapshot):
@@ -1450,7 +1505,7 @@ def remember_room_protocol(key, version):
         _ROOM_PROTOCOLS[key] = (version, time.monotonic() + 60)
 
 
-def score_room(request, snapshot, text, *, require_groups, events=None, latest=None, legacy_writer=False, brightness=None):
+def score_room(request, snapshot, text, *, require_groups, events=None, latest=None, legacy_writer=False, brightness=None, catalog=None):
     model_room = {"devices": snapshot["devices"], "observed_at": snapshot["observed_at"]}
     versions = ["v4"]
     if events is None:
@@ -1460,6 +1515,8 @@ def score_room(request, snapshot, text, *, require_groups, events=None, latest=N
             versions.append("v2")
     if brightness is not None and not legacy_writer:
         versions[:0] = ["v6", "v5"]
+    if catalog is not None:
+        versions = ["v5" if brightness is not None else "v4"]
     cache_key, versions = room_protocol_order(request, versions)
     for version in versions:
         observation = model_room
@@ -1469,8 +1526,11 @@ def score_room(request, snapshot, text, *, require_groups, events=None, latest=N
             if version in ("v5", "v6"):
                 observation["brightness_request"] = brightness
         try:
-            answer = score_advice(request, f"residential.room.observation.{version}\n" +
-                                  json.dumps(observation, ensure_ascii=False), text)
+            prefix = f"residential.room.observation.{version}"
+            if catalog is not None:
+                prefix = "residential.room.with_scenes.v1"
+                observation = {"room_schema": version, "room": observation, "catalog": catalog}
+            answer = score_advice(request, prefix + "\n" + json.dumps(observation, ensure_ascii=False), text)
             break
         except BadRequestError as exc:
             detail = exc.body if isinstance(exc.body, dict) else {}
@@ -1603,6 +1663,9 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
     try:
         events, latest = current_room_history(policy, snapshot, message, history) if with_history else (None, None)
         brightness_options = {}
+        if policy.get("registered_scenes"):
+            from . import office_scene_plan
+            brightness_options["catalog"] = office_scene_plan.catalog(policy)
         if policy.get("property_control") is True and policy.get("property_web_score_key_file"):
             from .lamp_score_receipt import brightness_mentions
 
@@ -1614,6 +1677,17 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
                             events=events, latest=latest, legacy_writer=policy.get("legacy_field_transport") is True,
                             **brightness_options)
         target, action = result["target"], result["action"]
+        if action == "clarify_scene":
+            return chat_reply("你想现在运行哪个已登记的场景？", history_read=True)
+        if target == "scene" and action == "run_scene":
+            from . import room_scene
+            if not with_history or not groups_enabled or not room_sample_current(snapshot):
+                return chat_reply("当前会话无法核对这套场景的设备和批量控制登记。", history_read=True)
+            proposal = room_scene.offer(policy, snapshot, result)
+            if not lamp_review.interactive():
+                return chat_reply(f"请在员工对话中核对「{proposal['name']}」的{proposal['display']}。", history_read=True)
+            saved = lamp_review.lookup(policy, message, offer={"scene": proposal, "raw_digest": lamp_review.raw_digest(text)})
+            return finish_review(request, policy, message, text, history, saved)
         if target is None and action == "help_request":
             topics = {
                 "recovery": ("可以点名要恢复的灯，也可以说「撤销上一步的开关操作」。"
@@ -2093,7 +2167,7 @@ def route_individual(request, policy, text, message, history):
 
 def request_lamp(request, policy, message, history, text, *, recheck_open=False, room_named=None,
                  restore_reference=None, room_power=None, employee_text=None, prepared_score=None, after_submit=None,
-                 timings=None, absolute_off=False, absolute_goal=None, history_binding=None, restoring=False):
+                 timings=None, absolute_off=False, absolute_goal=None, history_binding=None, restoring=False, receipt_out=None):
     lamp_started = time.perf_counter()
     timings = {} if timings is None else timings
     named = None
@@ -2285,6 +2359,8 @@ def request_lamp(request, policy, message, history, text, *, recheck_open=False,
                     metadata["office_lamp_target"] = receipt["target_handle"]
             # These web intervals describe this submission. They may overlap and never enter the signed score.
             receipt["web_timing_ms"] = timings
+            if receipt_out is not None:
+                receipt_out.update(receipt)
             reply = (
                 label + " · " + summary[receipt["status"]] + "\n\n" + json.dumps(receipt, ensure_ascii=False)
             )
@@ -2295,7 +2371,7 @@ def request_lamp(request, policy, message, history, text, *, recheck_open=False,
     return ModelResponse(result=[AIMessage(content=model_summary + reply, additional_kwargs=metadata)])
 
 
-def request_curtain_position(policy, message, text, goal, advice=None, *, room_score=False, raw_request=False):
+def request_curtain_position(policy, message, text, goal, advice=None, *, room_score=False, raw_request=False, receipt_out=None):
     if policy["host"] not in LOCAL_HOSTS:
         raise ValueError("Curtain service must use the registered local control bridge")
     body = {"actor": policy["actor"], "thread": policy["thread"], "message": message, "text": text}
@@ -2366,6 +2442,8 @@ def request_curtain_position(policy, message, text, goal, advice=None, *, room_s
                     "pending_reconciliation": "尚未确认窗帘到位",
                 }[status]
             label = "办公室窗帘" if receipt["environment"] == "office" else "模拟窗帘"
+            if receipt_out is not None:
+                receipt_out.update(receipt)
             reply = label + " · " + summary + "\n\n" + json.dumps(receipt, ensure_ascii=False)
     except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError):
         pass

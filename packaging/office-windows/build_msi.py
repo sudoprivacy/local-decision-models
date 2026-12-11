@@ -13,7 +13,7 @@ import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-VERSION = "0.3.66"
+VERSION = "0.3.68"
 UPGRADE = uuid.UUID("9758f762-14a1-41b8-94f6-5ed5e1184786")
 PYTHON = (
     "https://www.python.org/ftp/python/3.13.17/python-3.13.17-embed-amd64.zip",
@@ -69,7 +69,7 @@ def prepare(cache, app):
                 "site_lamp_turn.py",
                 "probe_office_model.py",
                 "check_office_room_read.py",
-                "office_scene_plan.py",
+                "register_office_scene.py",
                 "site_curtain_turn.py",
                 "site_channel_turn.py",
                 "site_property_turn.py",
@@ -97,6 +97,7 @@ def prepare(cache, app):
     for name in ("office_site.py", "field_cli.py", "absolute_lamp.py", "office_link.py"):
         shutil.copyfile(Path(__file__).with_name(name), app / "scripts" / name)
     shutil.copyfile(ROOT / "plugins/office-lamp/lamp_score_receipt.py", app / "scripts/lamp_score_receipt.py")
+    shutil.copyfile(ROOT / "plugins/office-lamp/office_scene_plan.py", app / "scripts/office_scene_plan.py")
     shutil.copyfile(Path(__file__).with_name("site-profile.example.json"), app / "site-profile.example.json")
 
 

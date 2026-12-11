@@ -49,14 +49,18 @@ def decide(policy, message, saved, text):
     """A graph resume always reviews the original offer, even if the room has since changed."""
     offer = json.loads(saved["offer"])
     group = offer.get("batch")
-    kind = "批量" if group else "单灯"
+    scene = offer.get("scene")
+    kind = "场景" if scene else ("批量" if group else "单灯")
     if saved["status"] != "pending" or offer["raw_digest"] != raw_digest(text):
         return False, f"这份{kind}确认已处理或与本条消息不符。请查设备状态和现场回执。"
     if not 0 <= time.time() - saved["created"] <= 300:
         return False, f"这份{kind}确认已过期，请重新说明要操作的设备。"
     if not interactive():
         return False, f"请回到员工对话核对这份{kind}操作。"
-    if group:
+    if scene:
+        prompt = f"运行「{scene['name']}」？{scene['description']}。涉及{scene['display']}。"
+        selected = f"运行「{scene['name']}」"
+    elif group:
         from .room_batch import describe
         heading, names = describe(group)
         prompt = f"{heading}：{names}。是否执行？"

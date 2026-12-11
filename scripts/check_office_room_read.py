@@ -4,12 +4,15 @@ import argparse
 import hmac
 import http.client
 import json
+import sys
 import time
 import uuid
 from datetime import datetime
 from pathlib import Path
 
 from ldm.site_approval import approval_active
+
+sys.path.append(str(Path(__file__).resolve().parents[1] / "plugins" / "office-lamp"))
 
 
 def check_registration(profile, status, employee, key):

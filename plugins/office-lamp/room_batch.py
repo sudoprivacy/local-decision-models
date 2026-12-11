@@ -176,8 +176,10 @@ def preview(code, plan):
 def reviewed_code(db, policy, source, rendered):
     row = db.execute("SELECT code,plan FROM batches WHERE actor=? AND thread=? AND source=?",
                      (policy["actor"], policy["thread"], source)).fetchone()
-    if row and rendered == preview(row["code"], json.loads(row["plan"])):
-        return row["code"]
+    if row:
+        plan = json.loads(row["plan"])
+        if "members" in plan and rendered == preview(row["code"], plan):
+            return row["code"]
 
 
 

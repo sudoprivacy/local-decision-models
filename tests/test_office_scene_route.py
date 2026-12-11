@@ -1,0 +1,253 @@
+"""Native employee middleware and signed field HTTP with an isolated, stateful room."""
+
+import importlib.util
+import json
+import os
+import sys
+from datetime import UTC, datetime
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from threading import Thread
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from test_office_scene_plan import site
+
+
+@pytest.fixture
+def employee_room(site, tmp_path, monkeypatch):
+    pytest.importorskip("moss_harness")
+    from langchain_core.messages import AIMessage, HumanMessage
+
+    source = Path(__file__).resolve().parents[1] / "plugins/office-lamp/main.py"
+    spec = importlib.util.spec_from_file_location("employee_scene_plugin", source,
+                                                  submodule_search_locations=[str(source.parent)])
+    app = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, app)
+    spec.loader.exec_module(app)
+    from employee_scene_plugin import lamp_review, lamp_score_receipt as sig, office_scene_plan as planner
+
+    recipe, status, policy, snapshot = site
+    key = tmp_path / "fixture.key"
+    key.write_bytes(b"scene fixture key material for an isolated local test")
+    token = key.read_text()
+    digest = "e" * 64
+    policy.update(actor="test-user", thread="test-thread", room_advice=True, host="127.0.0.1",
+                  service_key=token, web_score_key_file=str(key), curtain_web_score_key_file=str(key),
+                  channel_web_score_key_file=str(key), curtain_policy_sha256=digest, channel_policy_sha256=digest)
+    counts = {}
+    for row, enrollment in zip(snapshot["devices"], status["read_nodes"], strict=True):
+        kind = row["product_type"]
+        counts[kind] = counts.get(kind, 0) + 1
+        if kind in (7, 13):
+            label = {7: "双路继电器", 13: "开关面板"}[kind] + str(counts[kind])
+            for address in policy["room_batch_contacts"]:
+                if address[0] == row["label"]:
+                    address[0] = label
+            row["label"] = enrollment["label"] = label
+            row["state"]["backlight_on"] = False
+        if kind == 129:
+            row["product_type"] = enrollment["product_type"] = 138
+        if kind == 3:
+            if not row["demo_lamp"]:
+                del row["demo_lamp"]
+            row["state"]["brightness_percent"] = 80
+    rows = {row["label"]: row for row in snapshot["devices"]}
+    control = SimpleNamespace(bad_vote=False, no_ack=False, drift=False, writes=[], frames=[], questions=[])
+    raw = "  按之前存的收工场景办吧  "
+    user = HumanMessage(content=raw, id="fixture-turn")
+    model = Mock(model_name="home-decision-9b", openai_api_base="http://127.0.0.1:18769/v1")
+    control.model = model
+
+    def invoke(messages, **kwargs):
+        system, original = messages
+        assert original.content == raw
+        protocol, data = system.content.split("\n", 1)
+        frame = json.loads(data)
+        control.frames.append((protocol, frame))
+        answer = dict(mode="advice", model="home-decision-9b", executed=False, inference_ms=8)
+        if protocol == "residential.room.with_scenes.v1":
+            answer.update(target="scene", action="run_scene", scene_id=recipe["id"],
+                          revision=frame["catalog"]["revision"], observed_at=frame["room"]["observed_at"])
+        else:
+            assert protocol == "residential.scene.steps.v1"
+            actions = {"power": "turn_off", "position_percent": "position", "channel_power": "open_contact"}
+            votes = [dict(s, action=actions[s["property"]]) for s in frame["steps"]]
+            if control.bad_vote:
+                votes[-1]["action"] = "keep"
+            answer.update(scene_id=recipe["id"], revision=frame["revision"], observed_at=frame["observed_at"],
+                          steps=votes)
+        return AIMessage(content=json.dumps(answer))
+
+    def decide(envelope):
+        question, = envelope["action_requests"][0]["args"]["questions"]
+        control.questions.append(question)
+        return {"decisions": [{"type": "respond", "message": question["header"] + ": " + question["options"][0]["label"]}]}
+
+    model.invoke.side_effect = invoke
+    monkeypatch.setattr(lamp_review, "interactive", lambda: True)
+    monkeypatch.setattr(lamp_review, "interrupt", decide)
+    monkeypatch.setattr(app, "runtime_config", lambda _: {"configurable": {"thread_id": "test-thread", "user": "test-user"}})
+
+    def field(path, body):
+        assert body["actor"] == policy["actor"] and body["thread"] == policy["thread"]
+        if path == "/room-property-observation":
+            if control.drift and control.writes:
+                snapshot["devices"][0]["state"]["brightness_percent"] = 55
+            return dict(snapshot, observed_at=datetime.now(UTC).isoformat(), request_id=body["request_id"])
+        assert body["text"] == raw
+        control.writes.append(path)
+        args = [body[k] for k in ("actor", "thread", "message", "text")]
+        advice = body["advice"]
+        receipt = dict(message=body["message"], environment="fixture", executed=True, gateway_ack=True,
+                       model_action=advice["model_action"])
+        if path == "/absolute-lamp-turn":
+            label = advice["lamp_name"]
+            sig.verify_named(key, advice, sig.lamp_context(*args, body.get("target_handle")), label)
+            rows[label]["state"]["power"] = False
+            receipt.update(status="power_observed", requested_power=False, power_after=False,
+                           lamp_name=label, target_handle=body.get("target_handle"))
+        elif path == "/room-curtain-turn":
+            sig.verify_room_curtain(key, advice, sig.curtain_context(*args, digest), "device-5")
+            rows["device-5"]["state"].update(position_percent=50, target_position_percent=50)
+            receipt.update(status="position_observed", requested_position=50, position_after=50, target_after=50,
+                           position_before=advice["position_before"])
+        else:
+            assert path == "/channel-turn"
+            sig.verify_channel(key, advice, sig.policy_context(*args, digest))
+            kind = {"panel_channel": "开关面板", "relay_channel": "双路继电器"}[advice["device_kind"]]
+            label, channel = kind + str(advice["device_index"]), advice["channel"]
+            rows[label]["state"]["channel_power"][str(channel)] = False
+            receipt.update(status="contact_observed", label=label, channel=channel, requested_closed=False,
+                           contact_before=True, contact_after=False, other_contacts_unchanged=True)
+        if control.no_ack:
+            receipt.update(gateway_ack=None, executed=None)
+        return receipt
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_POST(self):
+            assert self.headers["Authorization"] == "Bearer " + token
+            reply = field(self.path, json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+            encoded = json.dumps(reply).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(encoded)))
+            self.end_headers()
+            self.wfile.write(encoded)
+
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    binding = tmp_path / "binding.json"
+    monkeypatch.setenv("MOSSWORK_LAMP_BINDING", str(binding))
+    with HTTPServer(("127.0.0.1", 0), Handler) as server:
+        port = server.server_port
+        policy.update(port=port, status=dict(host="127.0.0.1", port=port, service_key=token))
+        status.update(port=port, actor=policy["actor"], thread=policy["thread"], product_type=3, status_key_file=str(key))
+        directory = tmp_path / "LocalDecisionModels" / "OfficeGateway"
+        directory.mkdir(parents=True)
+        (directory / "status.json").write_text(json.dumps(status))
+        revision = planner.prepare(recipe, status, policy, snapshot)["revision"]
+        policy["registered_scenes"] = [dict(recipe, description="Synthetic shift change", revision=revision)]
+        binding.write_text(json.dumps(policy))
+        worker = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})
+        worker.start()
+        try:
+            control.submit = lambda: app.route(SimpleNamespace(model=model, state={"messages": [user]})).result[0]
+            control.rows = rows
+            yield control
+        finally:
+            server.shutdown()
+            worker.join()
+
+
+@pytest.mark.parametrize("case,expected,verified,complete", [
+    ("all_families", 12, 12, True), ("only_motor", 1, 1, True), ("all_satisfied", 0, 0, True),
+    ("bad_last_vote", 0, 0, False), ("missing_ack", 1, 0, False), ("unrelated_drift", 12, 12, False),
+])
+def test_native_employee_scene_and_same_message_replay(employee_room, case, expected, verified, complete):
+    room = employee_room
+    if case in ("only_motor", "all_satisfied"):
+        for row in room.rows.values():
+            state = row["state"]
+            if "power" in state:
+                state["power"] = False
+            if "channel_power" in state:
+                state["channel_power"] = dict.fromkeys(state["channel_power"], False)
+        if case == "all_satisfied":
+            room.rows["device-5"]["state"].update(position_percent=50, target_position_percent=50)
+    room.bad_vote, room.no_ack, room.drift = case == "bad_last_vote", case == "missing_ack", case == "unrelated_drift"
+    first = room.submit()
+    report = first.response_metadata["office_scene"]
+    assert report["complete"] is complete and report["verified_writes"] == verified
+    assert report["targets"] == 15 and len(room.writes) == expected
+    if complete:
+        assert report["at_goal"] == 15 and report["other_properties_unchanged"]
+    if case == "unrelated_drift":
+        assert report["at_goal"] == 15 and not report["other_properties_unchanged"]
+    if case == "only_motor":
+        assert room.writes == ["/room-curtain-turn"]
+    assert [p for p, _ in room.frames] == ["residential.room.with_scenes.v1"] + (
+        [] if case == "all_satisfied" else ["residential.scene.steps.v1"])
+    assert len(room.questions) == 1
+    assert room.submit().response_metadata["office_scene"] == report
+    assert len(room.writes) == expected and len(room.questions) == 1
+
+
+def test_native_room_through_provider_http(employee_room, monkeypatch):
+    """Point LDM_SCENE_PROVIDER_ROOT at the paired scoring checkout when testing separate releases."""
+    root = Path(os.environ.get("LDM_SCENE_PROVIDER_ROOT", Path(__file__).resolve().parents[1]))
+    monkeypatch.syspath_prepend(str(root / "scripts"))
+    import home_decision_provider as provider
+    import httpx
+    from langchain_openai import ChatOpenAI
+
+    if not hasattr(provider.Scorer, "score_scene_steps") and "LDM_SCENE_PROVIDER_ROOT" not in os.environ:
+        pytest.skip("Paired scene provider required for cross-release HTTP verification")
+    scorer = provider.Scorer.__new__(provider.Scorer)
+    scorer.args = SimpleNamespace(scene_intent_adapter="fixture")
+    calls = []
+
+    def vote(specs, role):
+        calls.append((role, len(specs)))
+        assert all(state["用户原话"] == "  按之前存的收工场景办吧  " for state, _, _ in specs)
+        if role == "scene_intent":
+            choices = [True]
+        elif "s1" in specs[0][2]:
+            choices = ["s1"]
+        else:
+            actions = {"power": "turn_off", "position_percent": "position", "channel_power": "open_contact"}
+            choices = [actions[state["属性"]] for state, _, _ in specs]
+        assert all(choice in options for choice, (_, _, options) in zip(choices, specs, strict=True))
+        return iter(choices), 4
+
+    scorer.option_votes = vote
+    room = employee_room
+    with HTTPServer(("127.0.0.1", 0), provider.Handler) as server:
+        server.score, server.authorization = scorer, b"Bearer test"
+        worker = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})
+        worker.start()
+        errors = []
+        try:
+            with httpx.Client(trust_env=False, timeout=5) as client:
+                sdk = ChatOpenAI(model=provider.MODEL, base_url=f"http://127.0.0.1:{server.server_port}/v1",
+                                 api_key="test", timeout=5, max_retries=0, http_client=client)
+
+                def call(*args, **kwargs):
+                    try:
+                        return sdk.invoke(*args, **kwargs)
+                    except Exception as error:
+                        errors.append((type(error).__name__, str(error)))
+                        raise
+
+                room.model.invoke.side_effect = call
+                reply = room.submit()
+        finally:
+            server.shutdown()
+            worker.join()
+    assert not errors, errors
+    assert reply.response_metadata.get("office_scene", {}).get("verified_writes") == 12, (calls, reply.content)
+    assert reply.response_metadata["office_scene"]["complete"]
+    assert calls == [("scene_intent", 1), ("default", 1), ("default", 12)]

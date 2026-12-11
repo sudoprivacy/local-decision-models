@@ -1,8 +1,85 @@
 """Resolve a site-authored scene against the employee's live, registered room."""
 
 import hashlib
+import hmac
 import json
+import os
 import re
+from pathlib import Path
+
+
+def catalog(policy):
+    """Return only model-visible metadata and a version pinning the registered plans."""
+    entries = policy.get("registered_scenes", [])
+    if not isinstance(entries, list):
+        raise ValueError("Invalid site scene catalog")
+    visible, revisions, identities, names = [], [], set(), set()
+    for entry in entries:
+        if (not isinstance(entry, dict) or set(entry) != {"id", "name", "description", "steps", "revision"}
+                or not all(isinstance(entry[k], str) and entry[k] and entry[k].isprintable()
+                           and entry[k].strip() == entry[k] for k in ("id", "name", "description", "revision"))
+                or not re.fullmatch("[0-9a-f]{64}", entry["revision"])
+                or entry["id"] in identities or entry["name"] in names):
+            raise ValueError("Invalid or ambiguous registered scene")
+        identities.add(entry["id"])
+        names.add(entry["name"])
+        visible.append({k: entry[k] for k in ("id", "name", "description")})
+        revisions.append(entry["revision"])
+    wire = json.dumps([visible, revisions], sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
+    return {"revision": hashlib.sha256(wire).hexdigest(), "scenes": visible}
+
+
+def registered_plan(policy, scene_id, snapshot):
+    entry, = (r for r in policy["registered_scenes"] if r["id"] == scene_id)
+    cfg = policy["status"]
+    if (cfg["host"] not in ("localhost", "127.0.0.1") or policy.get("room_advice") is not True
+            or policy.get("legacy_field_transport") is True):
+        raise ValueError("Expected the native employee status service")
+    base = Path(os.environ["LOCALAPPDATA"]) / "LocalDecisionModels" / "OfficeGateway"
+    status = json.loads((base / "status.json").read_bytes())
+    if (any(status[k] != policy[k] for k in ("actor", "thread")) or cfg["port"] != status["port"]
+            or not hmac.compare_digest(Path(status["status_key_file"]).read_bytes().strip(), cfg["service_key"].encode())):
+        raise ValueError("Different site registration")
+    recipe = {k: entry[k] for k in ("id", "name", "steps")}
+    plan = prepare(recipe, status, policy, snapshot)
+    if plan["revision"] != entry["revision"]:
+        raise ValueError("Scene targets changed after registration")
+    return plan
+
+
+def step_frame(meta, revision, plan, timestamp):
+    steps = []
+    for member, before in zip(plan["members"], plan["observations"], strict=True):
+        if before != member["goal"]:
+            steps.append({k: member[k] for k in ("label", "property", "channel", "goal")} | {"before": before})
+    return {"scene": meta, "revision": revision, "observed_at": timestamp, "steps": steps}
+
+
+def verified_actions(frame, advice):
+    if (not isinstance(advice, dict) or advice.get("mode") != "advice" or advice.get("model") != "home-decision-9b"
+            or advice.get("executed") is not False or advice.get("revision") != frame["revision"]
+            or advice.get("scene_id") != frame["scene"]["id"] or advice.get("observed_at") != frame["observed_at"]
+            or type(advice.get("inference_ms")) is not int or advice["inference_ms"] < 0
+            or not isinstance(advice.get("steps"), list) or len(advice["steps"]) != len(frame["steps"])):
+        raise ValueError("Unmatched scene score")
+    results = {}
+    for step, vote in zip(frame["steps"], advice["steps"], strict=True):
+        if not isinstance(vote, dict) or set(vote) != set(step) | {"action"} or any(
+                type(vote[k]) is not type(v) or vote[k] != v for k, v in step.items()):
+            raise ValueError("Unmatched device or observation")
+        label, prop, ch, goal = (step[k] for k in ("label", "property", "channel", "goal"))
+        expected = {"power": "turn_on" if goal else "turn_off", "position_percent": "position",
+                    "channel_power": "close_contact" if goal else "open_contact"}[prop]
+        if vote["action"] != expected:
+            raise ValueError("Model did not select the registered change")
+        decision = {k: advice[k] for k in ("mode", "model", "executed", "inference_ms", "observed_at")}
+        decision.update(target=label, action=vote["action"])
+        if prop == "position_percent":
+            decision["curtain_position"] = {"before": vote["before"], "goal": vote["goal"]}
+        elif prop == "channel_power":
+            decision["room_contact"] = {"channel": ch, "before": vote["before"], "goal": vote["goal"]}
+        results[(label, prop, ch)] = decision
+    return results
 
 
 def prepare(recipe, status, employee, snapshot):
@@ -53,7 +130,7 @@ def prepare(recipe, status, employee, snapshot):
                 primary = row.get("demo_lamp") is True and enrolled[label]["node_id"] == status["node_id"]
                 if (type(goal) is not bool or not name or grant.get("bound") is not True
                         or sum(r.get("display_name") == name for r in devices) != 1
-                        or (not goal and snapshot.get("absolute_lamp_power") is not True)
+                        or snapshot.get("absolute_lamp_power") is not True
                         or employee.get("room_named_lamp_control") is not True
                         or (primary and (employee.get("room_lamp_control") is not True or handle is not None))
                         or (not primary and (not isinstance(handle, str) or not re.fullmatch("[a-f0-9]{64}", handle)))):
