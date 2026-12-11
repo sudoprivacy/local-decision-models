@@ -42,6 +42,21 @@ def lamp_reference(row, binding, policy):
     return "primary:" + hmac.digest(key, data, "sha256").hex()
 
 
+def selected_lamps(group, rows):
+    match = re.fullmatch(r"选定灯具/([0-9a-f]{24})/([1-9a-f][0-9a-f]{0,3})", group)
+    if not match:
+        raise ValueError("Invalid selected lamp group")
+    inventory = sorted((row["label"], row.get("display_name", row["label"]))
+                       for row in rows.values() if row["product_type"] == 3)
+    wire = json.dumps(inventory, ensure_ascii=False, separators=(",", ":")).encode()
+    bits = int(match[2], 16)
+    if (not 2 <= bits.bit_count() < len(inventory) <= 13 or bits >> len(inventory)
+            or len({name for _, name in inventory}) != len(inventory)
+            or hashlib.sha256(wire).hexdigest()[:24] != match[1]):
+        raise ValueError("Selected lamp inventory changed or selection is invalid")
+    return {label for i, (label, _) in enumerate(inventory) if bits & (1 << i)}
+
+
 def members(decision, snapshot, policy):
     """Resolve every selected label or reject the whole group before suggesting it."""
     action = decision["action"]
@@ -60,6 +75,8 @@ def members(decision, snapshot, policy):
     kinds = {"全部灯具": 3, "全部开关面板": 13, "全部双路继电器": 7}
     if group in kinds:
         expected = {r["label"] for r in rows.values() if r["product_type"] == kinds[group]}
+    elif lights and group.startswith("选定灯具/"):
+        expected = selected_lamps(group, rows)
     elif group.startswith("全部") and lights:
         family = group[2:]
         expected = {r["label"] for r in rows.values() if r["product_type"] == 3 and family and
