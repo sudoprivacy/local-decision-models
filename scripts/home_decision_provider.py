@@ -408,6 +408,7 @@ class Scorer:
                         ground_panel=getattr(args, "ground_room_panel", False),
                         lamp_members=getattr(args, "score_lamp_members", False),
                         review_inventory=getattr(args, "review_room_inventory", False),
+                        score_reads_together=getattr(args, "score_room_reads_together", False),
                         member_batch=members if getattr(args, "member_adapter", None) else None,
                         use_member_direction=(getattr(args, "scope_only_members", False)
                                               or getattr(args, "relation_members", False)),
@@ -764,9 +765,13 @@ def main():
                         help="Let the room scorer select an absolute Kelvin value and direction from the original text.")
     parser.add_argument("--batch-kelvin-roles", action="store_true",
                         help="Score the two independent Kelvin questions in one model forward.")
+    parser.add_argument("--score-room-reads-together", action="store_true",
+                        help="Rank all registered read targets in a single V4 target vote after read intent.")
     parser.add_argument("--review-room-inventory", action="store_true",
                         help="Corroborate a possible inventory read when a V4 purpose vote selects help or hold.")
     args = parser.parse_args()
+    if args.score_room_reads_together and not args.score_request_purpose:
+        parser.error("--score-room-reads-together needs --score-request-purpose")
     if args.review_room_inventory and not args.score_request_purpose:
         parser.error("--review-room-inventory needs --score-request-purpose")
     if args.ground_room_panel and not args.score_request_purpose:

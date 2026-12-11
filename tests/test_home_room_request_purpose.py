@@ -117,3 +117,35 @@ def test_training_is_reproducible_and_rejects_holdout_overlap(tmp_path):
     with pytest.raises(ValueError, match="overlaps"):
         prepare(tmp_path)
     assert training.read_bytes() == payload
+
+
+def test_compact_reads_keep_actor_text_device_state_and_panel_channel():
+    from home_room_request_purpose import select_read_action
+    text = "  想知道面板的第二路现在是什么状态。  "
+    room = {"observed_at": "2026-12-11T00:00:00Z", "devices": [
+        {"label": "面板", "product_type": 13, "online": True, "state": {"channel_power": {"2": True}}},
+        {"label": "灯", "product_type": 3, "online": True, "state": {"power": False}},
+    ]}
+    votes = iter(["面板", "2"])
+    def choose(state, prompt, options):
+        assert state["员工原话"] == text
+        if "各设备现态" in state:
+            assert state["各设备现态"]["灯"]["power"] is False and ("room", "list_devices") in options
+        vote = next(votes)
+        assert vote in options
+        return vote, 5
+    out = select_read_action(text, room, choose)
+    assert out["target"] == "面板" and out["action"] == "read" and out["channel"] == 2
+    assert out["inference_ms"] == 10
+
+
+def test_largest_registered_room_read_fits_the_scoring_head():
+    from home_room_request_purpose import select_read_action
+    room = {"observed_at": "2026-12-11T00:00:00Z", "devices": [
+        {"label": f"灯{i}", "product_type": 3, "online": False, "state": {"power": False}} for i in range(13)
+    ]}
+    def choose(state, prompt, options):
+        assert len(options) == 15
+        return ("room", "list_devices"), 9
+    assert select_read_action("这个房间里有哪些设备？", room, choose) == {
+        "target": "room", "action": "list_devices", "inference_ms": 9}
