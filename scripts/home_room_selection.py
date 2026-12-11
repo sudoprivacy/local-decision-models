@@ -139,7 +139,7 @@ def lamp_relation_vote(text, names, batch, choose):
     return lamp_direction_vote(text, roles, elapsed, choose)
 
 
-def lamp_group_by_member(text, snapshot, groups, choose, member_batch=None):
+def lamp_group_by_member(text, snapshot, groups, choose, member_batch=None, *, allow_subsets=False):
     lamps = {row["label"]: row.get("display_name", row["label"])
              for row in snapshot["devices"] if row["product_type"] == 3}
     selected = {}
@@ -167,6 +167,12 @@ def lamp_group_by_member(text, snapshot, groups, choose, member_batch=None):
         for group, rows in groups.items():
             if selected.keys() == {row["label"] for row in rows}:
                 return group, next(iter(actions)), elapsed
+        if allow_subsets and 2 <= len(selected) < len(lamps) and len(set(names)) == len(names):
+            from home_lamp_relation import subset_key
+
+            group = subset_key(lamps, set(selected))
+            groups[group] = [row for row in snapshot["devices"] if row["label"] in selected]
+            return group, next(iter(actions)), elapsed
     return "clarify", None, elapsed
 
 
@@ -190,7 +196,9 @@ def select_power_group(text, snapshot, choose, *, lamp_members=False, review_all
         return {"target": "clarify", "action": "clarify", "inference_ms": class_ms}
     member_action = None
     if (lamp_members or member_batch) and requested == "lamp":
-        selected, member_action, elapsed = lamp_group_by_member(text, snapshot, groups, choose, member_batch)
+        selected, member_action, elapsed = lamp_group_by_member(
+            text, snapshot, groups, choose, member_batch, allow_subsets=use_member_direction
+        )
     else:
         # The scoring head accepts 16 alternatives including clarification.
         # Larger inventories are split by model-selected scope, never by matching the user's words.
@@ -239,8 +247,9 @@ def select_power_group(text, snapshot, choose, *, lamp_members=False, review_all
         "except": "原话另有排除、分别操作的目标，或只指名一部分成员",
         "unknown": "原话没有明确指定这些成员，或没有要求现在一起操作",
     }
+    group_description = "本次选定的灯具" if selected.startswith("选定灯具/") else selected
     verification_state = {"员工原话": text, "待核对设备类别": kinds[members[0]["product_type"]],
-                          "选中的组": selected, "将被操作的全部设备": inventory}
+                          "选中的组": group_description, "将被操作的全部设备": inventory}
     question = "逐项核对。只操作这个清单的每一个成员，会完整且准确地执行原话吗？"
     if member_batch and selected != "全部灯具" and members[0]["product_type"] == 3:
         included = {row["label"] for row in members}

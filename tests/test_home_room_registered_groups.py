@@ -281,3 +281,23 @@ def test_relation_options_preserve_registered_names_and_head_capacity():
     assert reference_options([str(i) for i in range(7)]) is None
     assert len(reference_options(list("甲乙丙丁戊"))) == 16
     assert reference_options(["壁灯1", "壁灯2", "壁灯3", "桌灯", "顶灯"]) is None
+
+
+def test_two_named_lamps_from_different_families_are_a_reviewable_subset():
+    names = dict(A="灯带1", B="灯带2", C="门灯", D="桌灯")
+    text = "灯带2和桌灯都关一下，其他不用跟着动。"
+    room = {"devices": [device(k, 3, v) for k, v in reversed(names.items())]}
+    def choose(state, question, choices):
+        assert state["员工原话"] == text
+        if "lamp" in choices:
+            return "lamp", 2
+        assert "exact" in choices
+        assert state["选中的组"] == "本次选定的灯具"
+        assert set(state["将被操作的全部设备"]) == {"灯带2", "桌灯"}
+        assert set(state["其余会保持原状的灯"]) == {"灯带1", "门灯"}
+        return "exact", 3
+    def batch(raw, ordered):
+        return ["turn_off" if n in ("灯带2", "桌灯") else "preserve" for n in ordered], 7
+    result = select_power_group(text, room, choose, member_batch=batch, use_member_direction=True)
+    assert result == {"target": "group", "group": "选定灯具/4c3afdc27f366e9cd14e48b4/a",
+                      "members": ["D", "B"], "action": "turn_off", "inference_ms": 12}

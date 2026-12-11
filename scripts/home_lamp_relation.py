@@ -1,6 +1,8 @@
 """Model questions for selecting registered lamps by inclusion or exclusion."""
 
+import hashlib
 import itertools
+import json
 import re
 
 
@@ -52,3 +54,16 @@ def resolve(names, relation, reference):
     if relation == "except" and reference:
         return set(names).difference(reference)
     return set()
+
+
+def subset_key(lamps, selected_labels):
+    """Describe an exact subset by positions in the sorted, identified lamp inventory."""
+    inventory = sorted(lamps.items())
+    if not 2 <= len(selected_labels) < len(inventory) <= 13 or not selected_labels <= lamps.keys():
+        raise ValueError("Expected a proper multi-lamp selection")
+    if len(set(lamps.values())) != len(lamps):
+        raise ValueError("Duplicated lamp name")
+    wire = json.dumps(inventory, ensure_ascii=False, separators=(",", ":")).encode()
+    digest = hashlib.sha256(wire).hexdigest()[:24]
+    bits = sum(1 << index for index, (label, _) in enumerate(inventory) if label in selected_labels)
+    return f"选定灯具/{digest}/{bits:x}"
