@@ -972,6 +972,63 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
                 self.assertEqual(json.loads(body), expected)
                 self.assertEqual(call.args[2], raw)
 
+    def test_room_protocol_reuse_preserves_raw_and_snapshot_and_rediscovers_upgrades(self):
+        import httpx
+        from openai import BadRequestError
+        from unittest.mock import Mock
+
+        ns = self.route.__globals__
+        root = SimpleNamespace(base_url="http://localhost:18769/v1", api_key="synthetic")
+        request = SimpleNamespace(model=SimpleNamespace(root_client=root, model_name="home-decision-9b"))
+        snap = {"devices": [], "observed_at": "2026-12-11T01:00:00Z"}
+        clock = Mock(return_value=100)
+        response = httpx.Response(400, request=httpx.Request("POST", "http://localhost/v1/chat/completions"))
+        refused = "unsupported residential observation schema"
+        supported = {"v5"}
+        seen = []
+
+        def invoke(req, frame, raw):
+            schema, observation = frame.split("\n", 1)
+            version = schema.rsplit(".", 1)[1]
+            self.assertIs(req, request)
+            self.assertEqual(json.loads(observation)["observed_at"], snap["observed_at"])
+            seen.append((version, raw))
+            if version not in supported:
+                raise BadRequestError(refused, response=response, body={"message": refused})
+            return SimpleNamespace(text=json.dumps(dict(mode="advice", model="home-decision-9b", executed=False,
+                inference_ms=3, target="room", action="list_devices", observed_at=snap["observed_at"])))
+
+        def turn(raw, expected, **options):
+            seen.clear()
+            result = ns["score_room"](request, snap, raw, require_groups=True,
+                brightness={"step_pp": 10, "amounts": []}, **options)
+            self.assertEqual(seen, [(v, raw) for v in expected])
+            self.assertEqual(result["compound_kelvin_supported"], expected[-1] == "v6")
+
+        with patch.dict(ns, _ROOM_PROTOCOLS={}, score_advice=invoke), patch.object(ns["time"], "monotonic", clock):
+            turn(" 第一条 ", ["v6", "v5"])
+            snap["observed_at"] = "2026-12-11T01:00:09Z"
+            turn(" 第二条 ", ["v5"])
+            turn("带已执行动作的输入", ["v6", "v5"], events={})
+            root.api_key = "another-test-tenant"
+            turn("另一个租户", ["v6", "v5"])
+            supported.add("v6")
+            clock.return_value = 161
+            turn("服务升级", ["v6"])
+            # A provider can remove an old version even before the minute expires.
+            supported.remove("v6")
+            turn("重新协商", ["v6", "v5"])
+            supported.clear()
+            supported.add("v6")
+            turn("热切换", ["v5", "v6"])
+            seen.clear()
+            error = BadRequestError("invalid snapshot", response=response, body={"message": "invalid snapshot"})
+            invalid = Mock(side_effect=error)
+            with patch.dict(ns, score_advice=invalid), self.assertRaises(BadRequestError):
+                ns["score_room"](request, snap, " malformed ", require_groups=True,
+                    brightness={"step_pp": 10, "amounts": []})
+            invalid.assert_called_once()
+
     def test_model_read_is_rendered_even_when_the_message_quotes_a_field_command(self):
         from unittest.mock import Mock
         from langchain_core.messages import HumanMessage

@@ -9,6 +9,7 @@ import os
 import re
 import socket
 import sqlite3
+import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -1421,6 +1422,34 @@ def current_room_history(policy, snapshot, message, history):
     return room_power_history.observed(policy, message, history_ids, history_bindings(policy, snapshot))
 
 
+# Remember only wire compatibility. Every request still gets a fresh score.
+_ROOM_PROTOCOLS = {}
+_ROOM_PROTOCOL_LOCK = threading.Lock()
+
+
+def room_protocol_order(request, versions):
+    model = getattr(request, "model", None)
+    client = getattr(model, "root_client", None)
+    url = getattr(client, "base_url", None)
+    credential = getattr(client, "api_key", None)
+    if not url or not isinstance(credential, str) or not credential:
+        return None, versions
+    key = (str(url), model.model_name, hashlib.sha256(credential.encode()).digest(), tuple(versions))
+    with _ROOM_PROTOCOL_LOCK:
+        saved = _ROOM_PROTOCOLS.get(key)
+    if saved and time.monotonic() < saved[1]:
+        preferred = saved[0]
+        return key, [preferred] + [version for version in versions if version != preferred]
+    return key, versions
+
+
+def remember_room_protocol(key, version):
+    with _ROOM_PROTOCOL_LOCK:
+        if key not in _ROOM_PROTOCOLS and len(_ROOM_PROTOCOLS) >= 32:
+            del _ROOM_PROTOCOLS[next(iter(_ROOM_PROTOCOLS))]
+        _ROOM_PROTOCOLS[key] = (version, time.monotonic() + 60)
+
+
 def score_room(request, snapshot, text, *, require_groups, events=None, latest=None, legacy_writer=False, brightness=None):
     model_room = {"devices": snapshot["devices"], "observed_at": snapshot["observed_at"]}
     versions = ["v4"]
@@ -1431,6 +1460,7 @@ def score_room(request, snapshot, text, *, require_groups, events=None, latest=N
             versions.append("v2")
     if brightness is not None and not legacy_writer:
         versions[:0] = ["v6", "v5"]
+    cache_key, versions = room_protocol_order(request, versions)
     for version in versions:
         observation = model_room
         if version in ("v4", "v5", "v6"):
@@ -1452,6 +1482,8 @@ def score_room(request, snapshot, text, *, require_groups, events=None, latest=N
             or type(result.get("inference_ms")) is not int or result["inference_ms"] < 0):
         raise ValueError("unmatched room decision")
     result["compound_kelvin_supported"] = version == "v6"
+    if cache_key is not None and version != versions[0]:
+        remember_room_protocol(cache_key, version)
     return result
 
 
