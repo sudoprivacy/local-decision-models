@@ -459,9 +459,28 @@ def group_scope_question(text, ground_panel):
     return {"用户原话": text}, scope_question, scopes
 
 
+def read_selected_device(text, target, state, kinds, choose, elapsed):
+    from home_room_contact import select_panel_part
+
+    device = state["设备"][target]
+    if kinds[target] in (7, 13):
+        result = select_panel_part(text, target, device, choose, read_only=True, include_read_part=True)
+        result["inference_ms"] += elapsed
+        return result
+    action = "read"
+    if kinds[target] == 138:
+        readouts = {"read_lux": "查照度、环境明暗或勒克斯", "read_motion": "查是否有人或检测到移动",
+                    "clarify": "所需读数不明确或超出传感器能力"}
+        action, cost = choose({"员工原话": text, "设备": target, "当前状态": device},
+                              "员工要求读取什么？", readouts)
+        elapsed += cost
+    return {"target": target, "action": action, "inference_ms": elapsed}
+
+
 def select_room_action(text, snapshot, choose, *, include_inventory=True, include_groups=False,
                        completed_power_changes=None, latest_change=None, ground_kelvin=False, choose_pair=None,
-                       panel_purpose=None, lamp_members=False, member_batch=None, use_member_direction=False):
+                       panel_purpose=None, lamp_members=False, member_batch=None, use_member_direction=False,
+                       direct_read_target=False):
     state, kinds = room_state(snapshot)
     backlight = panel_purpose is None and "背光" in text
     if backlight or panel_purpose is not None:
@@ -519,6 +538,11 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
         scope_ms += elapsed_scope
         if scope == ROOM_INVENTORY:
             return {"target": "room", "action": "list_devices", "inference_ms": scope_ms}
+        if direct_read_target and panel_purpose == "read":
+            if scope is None:
+                return {"target": None, "action": "clarify", "inference_ms": scope_ms}
+            if scope in kinds:
+                return read_selected_device(text, scope, state, kinds, choose, scope_ms)
         if scope not in scopes:
             raise ValueError("unknown room scope")
     target, elapsed = choose(inputs, question, {**devices, **SPECIAL})

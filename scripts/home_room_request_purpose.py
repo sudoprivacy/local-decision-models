@@ -81,38 +81,9 @@ def help_question(text):
 
 
 def select_read_action(text, room, choose):
-    """The purpose head selected a read. Rank room inventory and devices in one vote."""
-    from home_room_contact import select_panel_part
-
-    state, kinds = room_state(room)
-    options = {}
-    for label, device in state["设备"].items():
-        alias = device.get("网关名称", label)
-        name = label if alias == label else f"{alias}（{label}）"
-        options[label] = f"读取{name}的状态"
-    # Thirteen devices, inventory, and clarification fit the sixteen JEV slots.
-    inventory = ("room", "list_devices")
-    options[inventory] = "列出房间里有哪些设备、设备类型或有哪些灯"
-    options[None] = "所指设备或可读的属性不明确，需要追问"
-    target, elapsed = choose({"员工原话": text, "各设备现态": state["设备"]},
-                             "员工现在想查看哪台设备，还是要整个房间的清单？", options)
-    if target == inventory:
-        return {"target": "room", "action": "list_devices", "inference_ms": elapsed}
-    if target is None:
-        return {"target": None, "action": "clarify", "inference_ms": elapsed}
-    device = state["设备"][target]
-    if kinds[target] in (7, 13):
-        result = select_panel_part(text, target, device, choose, read_only=True, include_read_part=True)
-        result["inference_ms"] += elapsed
-        return result
-    action = "read"
-    if kinds[target] == 138:
-        readouts = {"read_lux": "查照度、环境明暗或勒克斯", "read_motion": "查是否有人或检测到移动",
-                    "clarify": "所需读数不明确或超出传感器能力"}
-        action, cost = choose({"员工原话": text, "设备": target, "当前状态": device},
-                              "员工要求读取什么？", readouts)
-        elapsed += cost
-    return {"target": target, "action": action, "inference_ms": elapsed}
+    """Reuse the trained inventory target vote, then resolve only this device's readout."""
+    return select_room_action(text, room, choose, include_inventory=True, panel_purpose="read",
+                              direct_read_target=True)
 
 
 def select_purpose_action(text, room, completed, latest, choose, *, choose_purpose=None, ground_kelvin=False, choose_pair=None,

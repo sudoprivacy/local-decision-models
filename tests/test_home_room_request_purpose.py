@@ -128,9 +128,9 @@ def test_compact_reads_keep_actor_text_device_state_and_panel_channel():
     ]}
     votes = iter(["面板", "2"])
     def choose(state, prompt, options):
-        assert state["员工原话"] == text
-        if "各设备现态" in state:
-            assert state["各设备现态"]["灯"]["power"] is False and ("room", "list_devices") in options
+        assert state.get("员工原话", state.get("用户原话")) == text
+        if "设备" in state and isinstance(state["设备"], dict):
+            assert state["设备"]["灯"]["power"] is False and ("room", "list_devices") in options
         vote = next(votes)
         assert vote in options
         return vote, 5
