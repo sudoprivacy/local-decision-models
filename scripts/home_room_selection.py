@@ -460,12 +460,16 @@ def group_scope_question(text, ground_panel):
 
 
 def read_selected_device(text, target, state, kinds, choose, elapsed):
-    from home_room_contact import read_selected_component, select_panel_part
+    from home_room_contact import channel_address_matches, read_selected_component, select_panel_part
 
     device = state["设备"][target]
     if kinds[target] in (7, 13):
         result = select_panel_part(text, target, device, choose, read_only=True, include_read_part=True)
         result["inference_ms"] += elapsed
+        if result["action"] == "read":
+            part = str(result.get("channel", result["panel_part"]))
+            if not channel_address_matches(text, (target, device.get("网关名称", target)), part):
+                return {"target": target, "action": "clarify", "inference_ms": result["inference_ms"]}
     elif kinds[target] == 138:
         readouts = {"read_lux": "查照度、环境明暗或勒克斯", "read_motion": "查是否有人或检测到移动",
                     "clarify": "所需读数不明确或超出传感器能力"}

@@ -196,3 +196,13 @@ def test_offline_panel_does_not_retry_read_component():
 def test_literal_channel_is_checked_after_model_selection(text, part, agrees):
     from home_room_contact import channel_address_matches
     assert channel_address_matches(text, ("单开2", "面板4"), part) is agrees
+
+
+def test_first_model_choice_cannot_report_channel_two_for_explicit_channel_eight():
+    from home_room_selection import read_selected_device
+    target = "双路测试面板"
+    state = {"设备": {target: {"在线": True, "网关名称": "面板1", "channel_power": {"1": False, "2": True}}}}
+    choose = Mock(return_value=("2", 4))
+    result = read_selected_device("查查面板1第8路触点现在是通还是断。", target, state, {target: 13}, choose, 12)
+    assert result == {"target": target, "action": "clarify", "inference_ms": 16}
+    assert choose.call_count == 1
