@@ -6,7 +6,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
-from home_registered_scene import select_registered_scene
+from home_registered_scene import select_registered_scene, select_scene_by_intent_then_name
 
 
 class RegisteredSceneTest(unittest.TestCase):
@@ -28,6 +28,20 @@ class RegisteredSceneTest(unittest.TestCase):
 
     def test_no_scene_is_a_model_outcome_even_when_the_name_matches(self):
         self.assertEqual(select_registered_scene("会客", self.catalog, lambda *_: (None, 91)), (None, 91))
+
+    def test_two_stages_keep_the_text_and_skip_name_scoring_for_a_negative_vote(self):
+        def decline(state, question, options):
+            self.assertEqual(set(options), {True, False})
+            return False, 71
+        self.assertEqual(select_scene_by_intent_then_name("会客吗", self.catalog, decline), (None, 71))
+
+        def accept(state, question, options):
+            self.assertEqual(state["用户原话"], "现在会客")
+            if True in options:
+                return True, 71
+            self.assertEqual(options["r15"], "会客")
+            return "r15", 80
+        self.assertEqual(select_scene_by_intent_then_name("现在会客", self.catalog, accept), ("r15", 151))
 
     def test_empty_catalog_and_ambiguous_registration(self):
         def unexpected(*_):
