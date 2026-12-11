@@ -100,6 +100,19 @@ def test_operate_skips_inventory_scoring_and_keeps_group_selection(monkeypatch):
                                     lamp_members=False, member_batch=member_batch, use_member_direction=False)
 
 
+@pytest.mark.parametrize(("power", "action"), [(True, "turn_on"), (False, "turn_off")])
+def test_satisfied_scored_power_goal_does_not_reopen_brightness_selection(monkeypatch, power, action):
+    room = {"observed_at": ROOM["observed_at"], "devices": [{"label": "床头灯", "product_type": 3, "online": True,
+                         "state": {"power": power, "brightness_percent": 80}}]}
+    monkeypatch.setattr(purpose, "select_room_action", Mock(return_value={
+        "target": "床头灯", "action": action, "inference_ms": 5}))
+    intent = Mock(return_value=("operate", 2))
+    other_scores = Mock(side_effect=AssertionError("Requested power is already satisfied"))
+    plan = purpose.select_purpose_action("我的要求", room, [], None, other_scores, choose_purpose=intent,
+                                         use_member_direction=True, brightness_request={"step_pp": 10, "amounts": []})
+    assert plan == {"target": "床头灯", "action": "keep", "inference_ms": 7}
+
+
 def test_training_is_reproducible_and_rejects_holdout_overlap(tmp_path):
     from home_request_purpose_training import prepare
 

@@ -126,6 +126,13 @@ def select_purpose_action(text, room, completed, latest, choose, *, choose_purpo
     plan = {**plan, "inference_ms": elapsed + plan["inference_ms"]}
     if purpose == "read" and plan["action"] not in READ_ACTIONS:
         return {"target": None, "action": "clarify", "inference_ms": plan["inference_ms"]}
+    if use_member_direction and plan["action"] in ("turn_on", "turn_off"):
+        lamp = devices.get(plan["target"])
+        if (lamp and lamp["product_type"] == 3 and lamp["online"] is True
+                and lamp["state"].get("power") is (plan["action"] == "turn_on")):
+            # The requested power goal is already satisfied. Feeding a generic
+            # keep into brightness selection would discard that known intent.
+            return {**plan, "action": "keep"}
     if purpose == "operate" and brightness_request is not None:
         from home_room_brightness import ground_brightness
         plan = ground_brightness(plan, text, room, brightness_request, choose, choose_pair)
