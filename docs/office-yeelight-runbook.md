@@ -21,7 +21,9 @@
 
 另做了 125 条查询对照，包含相似设备、否定和指代。正式版本答对 113 条，加一道同类型设备识别后答对 89 条，原先答对的 26 条变错，原先答错的 2 条变对。保留正式版本。下一次优先检验背光和双传感器的目标选择，并保留负例。
 
-[现场读取失败时的插件](https://github.com/sudoprivacy/local-decision-models/commit/9eb5f12) · [评分器](https://github.com/sudoprivacy/local-decision-models/commit/9aed29a) · [运行配置](https://github.com/sudoprivacy/sudoedge/commit/6420eb4) · [员工插件](https://github.com/sudoprivacy/local-decision-models/commit/d92b00f) · [只读插件](https://github.com/sudoprivacy/local-decision-models/commit/73deb4c)
+在办公室网关取得 13 台设备的同一份新观测后，把八条原话送入正式 DGX，再把一致的模型回执逐条送入两版原生员工插件。两条「先开灯调色」的引用句实际在问当前灯态。9B 均判为查询，旧插件的措辞匹配抢先返回色温提示。0.8.44 优先显示模型选定的读数，四条查询全部显示目标、真实值和采样时间，且没有进入任何属性写入处理。八条对照的最终答复从 6/8 提高至 8/8，覆盖教程、暂缓、文字处理及只给出澄清的调色请求。完整运行时测试 58 项通过。首次对照回放少还原了模型耗时字段，两版均正确拒收，已用同次评分的完整原始回执重测。办公室员工网页尚未安装该版本，本轮实物写入为零。
+
+[查询优先的员工插件](https://github.com/sudoprivacy/local-decision-models/commit/302d66b) · [现场读取失败时的插件](https://github.com/sudoprivacy/local-decision-models/commit/9eb5f12) · [评分器](https://github.com/sudoprivacy/local-decision-models/commit/9aed29a) · [运行配置](https://github.com/sudoprivacy/sudoedge/commit/6420eb4) · [员工插件](https://github.com/sudoprivacy/local-decision-models/commit/d92b00f) · [只读插件](https://github.com/sudoprivacy/local-decision-models/commit/73deb4c)
 
 ### 12 月 11 日 · 员工评分入口接受整房操作历史
 
