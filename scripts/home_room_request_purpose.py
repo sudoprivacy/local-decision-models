@@ -88,7 +88,8 @@ def select_read_action(text, room, choose):
 
 def select_purpose_action(text, room, completed, latest, choose, *, choose_purpose=None, ground_kelvin=False, choose_pair=None,
                           ground_panel=False, lamp_members=False, review_inventory=False, member_batch=None,
-                          use_member_direction=False, score_reads_together=False, brightness_request=None):
+                          use_member_direction=False, score_reads_together=False, brightness_request=None,
+                          compound_kelvin=False):
     room_state(room)
     devices, receipts = indexed_power_changes(room["devices"], completed, latest)
     intent = choose_purpose or choose
@@ -118,11 +119,18 @@ def select_purpose_action(text, room, completed, latest, choose, *, choose_purpo
     if purpose == "read" and score_reads_together:
         plan = select_read_action(text, room, choose)
         return {**plan, "inference_ms": elapsed + plan["inference_ms"]}
+    if purpose == "operate" and compound_kelvin:
+        from home_room_kelvin import compound_choice
+
+        proposal, cost = compound_choice(text, room["devices"], choose, choose_pair)
+        elapsed += cost
+        if proposal is not None:
+            return {**proposal, "inference_ms": elapsed}
     plan = select_room_action(text, room, choose, include_inventory=purpose == "read", include_groups=True,
                               ground_kelvin=ground_kelvin and purpose == "operate", choose_pair=choose_pair,
                               panel_purpose=purpose if ground_panel else None, lamp_members=lamp_members,
                               member_batch=member_batch if purpose == "operate" else None,
-                              use_member_direction=use_member_direction)
+                              use_member_direction=use_member_direction, legacy_compound=not compound_kelvin)
     plan = {**plan, "inference_ms": elapsed + plan["inference_ms"]}
     if purpose == "read" and plan["action"] not in READ_ACTIONS:
         return {"target": None, "action": "clarify", "inference_ms": plan["inference_ms"]}

@@ -95,3 +95,62 @@ def select_room_kelvin(text, target, device, choose, *, choose_pair=None):
     action = "keep" if goal == before else "warmer" if goal < before else "cooler"
     result.update(action=action, room_kelvin={"before": before, "goal": goal, "literal": mentions[index][0]})
     return result, elapsed
+
+
+def compound_choice(text, devices, choose, paired=None):
+    """Return a proposal for two explicit actions on the same lamp, or no proposal."""
+    mentions = kelvin_mentions(text)
+    if not mentions or len(mentions) > 4:
+        return None, 0
+    lamps = [row for row in devices if row["product_type"] == 3]
+    if not lamps:
+        return None, 0
+    names = {row["label"]: row.get("display_name") or row["label"] for row in lamps}
+    context = {"员工原话": text, "房间灯具": list(names.values())}
+    choices = {"both": "同一盏灯：现在要求打开电源，并把它的色温设到一个指定的最终值",
+               "one": "只改开关或只调色温；其余保持原样",
+               "different": "要求的两个步骤涉及不同灯、多个目标，或要另作确认",
+               "passive": "只询问、举例、转述、暂缓或设置以后才运行的规则"}
+    intent, elapsed = choose(context, "整句话明确要求现在做哪些动作？", choices)
+    if intent in ("different", "passive"):
+        return {"target": None, "action": "clarify"}, elapsed
+    if intent != "both":
+        return None, elapsed
+    options = {**names, None: "没有一盏灯同时符合这两项要求"}
+    target, cost = choose(context, "员工现在既要开电源又要设色温的是哪一盏灯？", options)
+    elapsed += cost
+    if target not in names:
+        return {"target": None, "action": "clarify"}, elapsed
+    values = {i: f"最终色温为「{literal}」" for i, (literal, _) in enumerate(mentions)}
+    if len(values) == 1:
+        literal, goal = mentions[0]
+    else:
+        i, cost = choose(context, "原话明确指定的最终数值是哪项？", {**values, None: "没有唯一终点"})
+        elapsed += cost
+        if type(i) is not int or i not in values:
+            return {"target": None, "action": "clarify"}, elapsed
+        literal, goal = mentions[i]
+    if goal is None:
+        return {"target": None, "action": "clarify"}, elapsed
+    row = next(row for row in lamps if row["label"] == target)
+    before = row["state"].get("color_temperature_kelvin")
+    if row.get("online") is not True or type(row["state"].get("power")) is not bool or type(before) is not int or not 2700 <= before <= 6500:
+        return {"target": None, "action": "clarify"}, elapsed
+    proposal = {**context, "待执行的两个动作": [f"现在打开{names[target]}", f"把同一盏{names[target]}的色温设到{goal}K"]}
+    verdicts = {True: "原话要求现在执行这两步，灯和目标色温全部准确",
+                False: "任一步是多余的、对象或色温不对，或者现在不应执行"}
+    first = (proposal, "执行这两步是否完整符合本次原话？", verdicts)
+    second = (proposal, first[1], dict(reversed(list(verdicts.items()))))
+    if paired is not None:
+        votes, cost = paired(first, second)
+        votes = list(votes)
+    else:
+        a, ca = choose(*first)
+        b, cb = choose(*second)
+        votes, cost = [a, b], ca + cb
+    elapsed += cost
+    if votes != [True, True]:
+        return {"target": None, "action": "clarify"}, elapsed
+    action = "warmer" if goal < before else "cooler" if goal > before else "keep"
+    return {"target": target, "action": action, "room_kelvin": {"goal": goal, "before": before, "literal": literal},
+            "same_lamp_open": True}, elapsed

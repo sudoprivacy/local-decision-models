@@ -82,14 +82,16 @@ def test_v4_adjustment_review_preserves_raw_text_and_remains_advisory(monkeypatc
     assert advice["action"] == "explain" and advice["about_action"] == "position"
     assert advice["executed"] is False and advice["observed_at"] == incoming["observed_at"]
 
-def test_v5_keeps_the_declared_step_and_numeric_spans_from_the_original_employee_text():
+@pytest.mark.parametrize("prefix,compound", [(provider.ROOM_BRIGHTNESS_PREFIX, False), (provider.ROOM_COMPOUND_PREFIX, True)])
+def test_room_frame_keeps_the_declared_step_and_numeric_spans_from_the_original_employee_text(prefix, compound):
     raw = "  阅读灯从35%向上加5个百分点。  "
     request = {"step_pp": 10, "amounts": [{"literal": "35%", "value": 35}, {"literal": "5个百分点", "value": 5}]}
     def read(value):
-        incoming = [{"role": "system", "content": provider.ROOM_BRIGHTNESS_PREFIX + json.dumps(
+        incoming = [{"role": "system", "content": prefix + json.dumps(
             {**observation(), "brightness_request": value})}, {"role": "user", "content": raw}]
         return provider.read_observation(incoming)
     assert read(request)["brightness_request"] == request
+    assert read(request).get("compound_kelvin", False) is compound
     for invalid in (dict(request, step_pp=True), dict(request, step_pp=0),
                     dict(request, amounts=request["amounts"][::-1]),
                     dict(request, amounts=[{"literal": "7个百分点", "value": 7}])):

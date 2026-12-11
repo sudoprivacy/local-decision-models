@@ -380,8 +380,8 @@ OPEN_KELVIN = re.compile(
 )
 
 
-def lamp_setting(text):
-    compound = OPEN_KELVIN.fullmatch(text.strip())
+def lamp_setting(text, *, legacy_compound=True):
+    compound = OPEN_KELVIN.fullmatch(text.strip()) if legacy_compound else None
     if compound and compound[1] == compound[1].strip() and 2700 <= int(compound[2]) <= 6500:
         return compound[1], "color_temperature_kelvin", int(compound[2])
     match = LAMP_SETTING.fullmatch(text.strip())
@@ -480,7 +480,7 @@ def read_selected_device(text, target, state, kinds, choose, elapsed):
 def select_room_action(text, snapshot, choose, *, include_inventory=True, include_groups=False,
                        completed_power_changes=None, latest_change=None, ground_kelvin=False, choose_pair=None,
                        panel_purpose=None, lamp_members=False, member_batch=None, use_member_direction=False,
-                       direct_read_target=False):
+                       direct_read_target=False, legacy_compound=True):
     state, kinds = room_state(snapshot)
     backlight = panel_purpose is None and "背光" in text
     if backlight or panel_purpose is not None:
@@ -489,7 +489,7 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
                    for name, pt in kinds.items()):
                 state["各类型能力"][KINDS[kind]] += list(BACKLIGHT_OPERATIONS.values())
     inputs = {**state, "用户原话": text}
-    setting = lamp_setting(text)
+    setting = lamp_setting(text, legacy_compound=legacy_compound)
     named = unique_lamp(setting[0], state["设备"]) if setting else None
     if named:
         inputs["原话中精确点名的灯"] = {"网关名称或标签": setting[0], "设备标签": named}
@@ -561,7 +561,8 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
         question = "接下来应做什么？"
         if kinds[target] == 3:
             device = state["设备"][target]
-            if ground_kelvin and not OPEN_KELVIN.fullmatch(text.strip()):
+            legacy_open_kelvin = legacy_compound and OPEN_KELVIN.fullmatch(text.strip())
+            if ground_kelvin and not legacy_open_kelvin:
                 from home_room_kelvin import select_room_kelvin
 
                 decision, cost = select_room_kelvin(text, target, device, choose, choose_pair=choose_pair)
@@ -572,7 +573,7 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
                         return {**decision, "inference_ms": elapsed + scope_ms}
             lamp = named_lamp_power_observation(text, target, state["设备"])
             power = device.get("power")
-            can_compare = power is True or (power is False and OPEN_KELVIN.fullmatch(text.strip()))
+            can_compare = power is True or (power is False and legacy_open_kelvin)
             if setting and target == named and device["在线"] is True and can_compare:
                 name, prop, goal = setting
                 current = device.get(prop)
