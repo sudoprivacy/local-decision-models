@@ -112,14 +112,29 @@ def compound_choice(text, devices, choose, paired=None):
                "different": "要求的两个步骤涉及不同灯、多个目标，或要另作确认",
                "passive": "只询问、举例、转述、暂缓或设置以后才运行的规则"}
     intent, elapsed = choose(context, "整句话明确要求现在做哪些动作？", choices)
-    if intent in ("different", "passive"):
-        return {"target": None, "action": "clarify"}, elapsed
     if intent != "both":
         return None, elapsed
     options = {**names, None: "没有一盏灯同时符合这两项要求"}
     target, cost = choose(context, "员工现在既要开电源又要设色温的是哪一盏灯？", options)
     elapsed += cost
     if target not in names:
+        return {"target": None, "action": "clarify"}, elapsed
+    name = names[target]
+    power_question = ({"员工原话": text, "灯具": name}, "单看电源，原话是否明确要求现在打开这盏灯？",
+                      {True: "要求现在接通这盏灯的电源",
+                       False: "没有要求开电源；只调灯光属性、谈及开灯或暂不操作"})
+    amount_question = kelvin_meaning_question(text, name)
+    if paired is not None:
+        votes, cost = paired(power_question, amount_question)
+        open_requested, meaning = votes
+    else:
+        open_requested, power_ms = choose(*power_question)
+        meaning, amount_ms = choose(*amount_question)
+        cost = power_ms + amount_ms
+    elapsed += cost
+    if open_requested is not True:
+        return None, elapsed
+    if meaning not in ("lower", "raise", "set"):
         return {"target": None, "action": "clarify"}, elapsed
     values = {i: f"最终色温为「{literal}」" for i, (literal, _) in enumerate(mentions)}
     if len(values) == 1:
@@ -135,6 +150,8 @@ def compound_choice(text, devices, choose, paired=None):
     row = next(row for row in lamps if row["label"] == target)
     before = row["state"].get("color_temperature_kelvin")
     if row.get("online") is not True or type(row["state"].get("power")) is not bool or type(before) is not int or not 2700 <= before <= 6500:
+        return {"target": None, "action": "clarify"}, elapsed
+    if (meaning == "lower" and goal > before) or (meaning == "raise" and goal < before):
         return {"target": None, "action": "clarify"}, elapsed
     proposal = {**context, "待执行的两个动作": [f"现在打开{names[target]}", f"把同一盏{names[target]}的色温设到{goal}K"]}
     verdicts = {True: "原话要求现在执行这两步，灯和目标色温全部准确",
