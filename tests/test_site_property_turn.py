@@ -305,7 +305,8 @@ def test_typed_compound_binds_both_legs_and_replay(employee_room):
     room.mock.nodes[0]["params"]["p"] = False
     room.binding.update(room_named_lamp_control=True, web_score_key_file=room.config["web_score_key_file"])
     raw = "先点亮阅读灯，再让它亮在２７００开尔文。"
-    fields = dict(same_lamp_open=True, room_kelvin={"before": 4000, "goal": 2700, "literal": "２７００开尔文"})
+    fields = dict(same_lamp_open=True, room_kelvin={"before": 4000, "goal": 2700, "literal": "２７００开尔文"},
+                  room_power_confirmation={"before": False, "action": "turn_on", "target": "灯1"})
     answer = room.post(raw, "灯1", "warmer", "two-actions", **fields)
     assert '"status": "property_observed"' in answer, answer
     assert room.model_calls == [("residential.room.observation.v6", raw)]
@@ -333,9 +334,29 @@ def test_compound_stops_both_writes_when_named_lamp_changes(employee_room, monke
     monkeypatch.setattr(room.web, "read_status", changed_status)
     raw = "阅读灯用2700K，顺便点亮它。"
     reply = room.post(raw, "灯1", "warmer", "changed", same_lamp_open=True,
+                      room_power_confirmation={"before": False, "action": "turn_on", "target": "灯1"},
                       room_kelvin={"before": 4000, "goal": 2700, "literal": "2700K"})
     assert "尚未提交" in reply and not room.dispatches
     assert room.model_calls == [("residential.room.observation.v6", raw)]
+
+
+@pytest.mark.parametrize("proof", [None, {"before": False, "action": "turn_on", "target": "灯2"}])
+def test_open_requires_a_matching_power_score_even_with_typed_compound(employee_room, monkeypatch, proof):
+    room = employee_room
+    room.mock.nodes[0]["params"]["p"] = False
+    room.binding.update(room_named_lamp_control=True, web_score_key_file=room.config["web_score_key_file"])
+    from unittest.mock import Mock
+    separate = Mock(return_value="单灯模型没有确认开灯")
+    monkeypatch.setattr(room.web, "web_lamp_score", separate)
+    fields = dict(same_lamp_open=True, room_kelvin={"before": 4000, "goal": 2700, "literal": "2700K"})
+    if proof is not None:
+        fields["room_power_confirmation"] = proof
+    raw = "只把阅读灯色温设成2700K。"
+    room.post(raw, "灯1", "warmer", "crosscheck", **fields)
+    assert separate.call_count == int(proof is None)
+    if proof is None:
+        assert separate.call_args.kwargs["employee_text"] == raw
+    assert not room.dispatches
 
 
 def test_typed_response_without_kelvin_value_does_not_extract_one_from_employee_text(employee_room):

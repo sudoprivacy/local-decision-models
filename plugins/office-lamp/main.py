@@ -926,7 +926,12 @@ def open_with_kelvin(request, policy, message, text, snapshot, row, decision, hi
     initial, signed = prepared
     power_reply = None
     if not initial["p"]:
-        if decision.get("same_lamp_open") is True:
+        proof = decision.get("room_power_confirmation")
+        if proof is not None:
+            if (decision.get("same_lamp_open") is not True or not isinstance(proof, dict)
+                    or set(proof) != {"target", "before", "action"} or proof["target"] != row["label"]
+                    or proof["before"] is not False or proof["action"] != "turn_on"):
+                return chat_reply("本次电源评分与目标灯不符，开灯和色温均未提交。")
             power_reply = open_scored_compound(request, policy, message, text, history, opening,
                                                snapshot, row, decision, demo)
         else:
@@ -976,7 +981,7 @@ def sign_named_room_power(policy, message, field_text, named, result, *, action=
 
 
 def open_scored_compound(request, policy, message, text, history, opening, snapshot, row, decision, demo):
-    """Bind the power part of an already checked V6 decision to the same field lamp."""
+    """Bind a corroborated power decision to the freshly checked field lamp."""
     named = None
     if demo:
         signed = primary_room_score(policy, message, opening, snapshot, {**decision, "action": "turn_on"}, {})
