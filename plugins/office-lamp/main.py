@@ -76,7 +76,7 @@ def device_readback(rows, query, when):
 
 def read_status(
     policy, *, all_devices=False, curtain_observation=False, lamp_observation=False, query=None, channel=None,
-    named_lamp=None, room=False, room_properties=False, primary_snapshot=False, scoped_read=False,
+    named_lamp=None, named_inventory=False, room=False, room_properties=False, primary_snapshot=False, scoped_read=False,
 ):
     binding = policy.get("status")
     if not binding:
@@ -94,12 +94,12 @@ def read_status(
         room_path = "/room-property-observation" if room_properties else "/room-observation"
         conn.request(
             "POST",
-            room_path if room else ("/named-lamps" if named_lamp is not None else ("/site-observations" if all_devices else "/lamp-status")),
+            room_path if room else ("/named-lamps" if named_lamp is not None or named_inventory else ("/site-observations" if all_devices else "/lamp-status")),
             json.dumps(body).encode(),
             {"Authorization": "Bearer " + binding["service_key"], "Content-Type": "application/json"},
         )
         response = conn.getresponse()
-        limit = 65536 if room or all_devices or named_lamp is not None else 4096
+        limit = 65536 if room or all_devices or named_lamp is not None or named_inventory else 4096
         raw = response.read(limit + 1)
         if response.status == 403:
             if room:
@@ -196,10 +196,12 @@ def read_status(
                 if receipt.get("absolute_lamp_power") is True:
                     result["absolute_lamp_power"] = True
             return result
-        if named_lamp is not None:
+        if named_lamp is not None or named_inventory:
             rows = receipt["lamps"]
             if not isinstance(rows, list) or len(rows) > 64:
                 raise ValueError("Invalid named lamp observation")
+            if named_inventory:
+                return named_lamp_snapshot(rows, receipt["observed_at"])
             matches = [r for r in rows if r["name"] == named_lamp]
             if len(matches) != 1:
                 return "未在现场查询清单中找到名称唯一的这盏灯。"
@@ -1978,12 +1980,10 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
             if not current:
                 return chat_reply("住宅模型选择关灯，现场未能核实该灯的绑定。")
             identity, named = current
-            from .lamp_score_receipt import named_command
-            if named_command(text) == (named["name"], False) and named["power"] and room_sample_current(snapshot):
-                # Reuse the actual room score. The field executor independently rereads this physical lamp.
+            if named["power"] and room_sample_current(snapshot):
                 signed = sign_named_room_power(policy, message, text, named, result)
-                return request_lamp(request, policy, message, history, text, room_named=named, absolute_off=True,
-                                    prepared_score=signed, timings=timings)
+                return request_lamp(request, policy, message, history, text, room_named=named, absolute_goal=False,
+                                    prepared_score=signed, history_binding=identity, timings=timings)
             if not lamp_review.interactive():
                 return chat_reply(f"住宅模型建议关闭{named['name']}，请在员工对话核对。")
             offer = {"label":target, "name":named["name"], "action":action, "absolute_off":True,
@@ -2015,24 +2015,16 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
 
     if row["online"] is True:
         product = row["product_type"]
-        if product == 3 and policy.get("room_named_lamp_control") is True and policy.get("web_score_key_file"):
-            from .lamp_score_receipt import named_command
-
-            command = named_command(text)
-            if (command and text.strip() not in DEMO_OPEN_REQUESTS and command[0] == row.get("display_name")
-                    and action == ("turn_on" if command[1] else "turn_off")
-                    and row["state"].get("power") is (not command[1])):
-                name = command[0]
-                binding = snapshot.get("lamp_bindings", {}).get(name)
-                if binding is not None and room_sample_current(snapshot):
-                    named = {**binding, "name": name, "power": row["state"]["power"], "online": True}
-                    if action == "turn_on" and binding.get("bound") is True and binding.get("target_handle"):
-                        signed = sign_named_room_power(policy, message, text.strip(), named, result)
-                        return request_lamp(request, policy, message, history, text, room_named=named,
-                                            prepared_score=signed, employee_text=text, timings=timings)
-                    return request_lamp(request, policy, message, history, text, room_named=named,
-                                        employee_text=text, timings=timings)
-                return request_lamp(request, policy, message, history, text, employee_text=text, timings=timings)
+        if (product == 3 and row.get("display_name") and row.get("demo_lamp") is not True
+                and policy.get("room_named_lamp_control") is True and policy.get("web_score_key_file")
+                and action in ("turn_on", "turn_off")):
+            if row["display_name"] in snapshot.get("lamp_bindings", {}):
+                return named_power_turn(request, policy, message, text, history, snapshot, row, result, timings)
+            if (not room_sample_current(snapshot)
+                    or sum(r.get("display_name") == row["display_name"] for r in snapshot["devices"]) != 1):
+                return chat_reply("整房间读数未能确认唯一且新鲜的目标灯，本次未发令。")
+            return score_named_power(request, policy, message, text, history,
+                                     expected=(row["display_name"], action), timings=timings)
         if product == 6 and action in ("open", "close"):
             if policy.get("curtain_control") is not True:
                 return chat_reply("当前员工会话尚未登记窗帘控制。")
@@ -2088,6 +2080,83 @@ def primary_room_score(policy, message, field_text, snapshot, result, timings):
         return sign(policy["web_score_key_file"], advice, context, LAMP)
     except (OSError, ValueError):
         return "未能签发本次演示灯的房间评分回执，未发令。"
+
+
+def named_lamp_snapshot(rows, observed_at):
+    """Expose names and power states to the scorer, keep field handles in the local binding map."""
+    devices, bindings, handles = [], {}, set()
+    if not 1 <= len(rows) <= 13:
+        raise ValueError("Unsupported named lamp inventory")
+    for row in rows:
+        name, online, power, bound = (row[k] for k in ("name", "online", "power", "bound"))
+        handle = row.get("target_handle")
+        if (not isinstance(name, str) or not 1 <= len(name) <= 50 or name.strip() != name
+                or not name.isprintable() or name in bindings or type(bound) is not bool
+                or (online is not None and type(online) is not bool)
+                or (power is not None and type(power) is not bool)
+                or (handle is not None and (not bound or not isinstance(handle, str)
+                    or not re.fullmatch(r"[0-9a-f]{64}", handle) or handle in handles))):
+            raise ValueError("Invalid named lamp binding")
+        binding = {"bound": bound}
+        if handle is not None:
+            handles.add(handle)
+            binding["target_handle"] = handle
+        bindings[name] = binding
+        devices.append(dict(label=name, display_name=name, product_type=3, online=online,
+                            state={"power": power if online is True else None}))
+    if sum(b["bound"] and "target_handle" not in b for b in bindings.values()) > 1:
+        raise ValueError("Ambiguous primary lamp binding")
+    snapshot = dict(devices=devices, observed_at=observed_at, lamp_bindings=bindings)
+    if not room_sample_current(snapshot):
+        return "灯具清单已过期，请重新读取。"
+    return snapshot
+
+
+def named_power_turn(request, policy, message, text, history, snapshot, row, result, timings):
+    from .lamp_score_receipt import named_command
+
+    name = row["display_name"]
+    action, power = result["action"], row["state"].get("power")
+    if (result.get("target") != row["label"] or action not in ("turn_on", "turn_off", "keep")
+            or row["product_type"] != 3 or row["online"] is not True or type(power) is not bool
+            or not room_sample_current(snapshot) or sum(r.get("display_name") == name for r in snapshot["devices"]) != 1
+            or result.get("request_purpose", "operate") != "operate"
+            or any(k in result for k in ("group", "members", "same_lamp_open", "room_brightness", "room_kelvin",
+                                         "room_contact", "room_backlight", "curtain_position"))):
+        return chat_reply("未取得与一盏在线灯及本次开关操作一致的模型回执。")
+    if action == "keep" or power is (action == "turn_on"):
+        return chat_reply(f"{name}当前已{'开' if power else '关'}，本次保持现状。", history_read=True)
+    binding = snapshot.get("lamp_bindings", {}).get(name)
+    if not isinstance(binding, dict) or binding.get("bound") is not True:
+        return chat_reply(f"{name} · 现场单灯执行器未绑定这盏灯，未发令。")
+    if not binding.get("target_handle") and policy.get("room_lamp_control", True) is not True:
+        return chat_reply("当前连接尚未登记演示灯控制。")
+    # The older field protocol still signs its canonical command with the actual hardware handle.
+    # Generate this command only after the model has resolved the employee's own text.
+    goal = action == "turn_on"
+    command = ("打开办公室" if goal else "关闭办公室") + name
+    if named_command(command) != (name, goal) or command in DEMO_OPEN_REQUESTS or command == DEMO_RESTORE:
+        return chat_reply("此灯的登记名称不能通过旧版单灯协议传送，本次未发令。")
+    named = {**binding, "name": name, "online": True, "power": power}
+    signed = sign_named_room_power(policy, message, command, named, result)
+    return request_lamp(request, policy, message, history, command, room_named=named, employee_text=text,
+                        prepared_score=signed, timings=timings)
+
+
+def score_named_power(request, policy, message, text, history, *, expected=None, timings=None):
+    if not registered_model(request, policy):
+        return chat_reply("当前会话未连接登记的 DGX 住宅模型。")
+    try:
+        snapshot = timed_call(timings, "named_inventory", read_status, policy, named_inventory=True)
+        if not isinstance(snapshot, dict):
+            return chat_reply(snapshot)
+        result = timed_call(timings, "named_model", score_room, request, snapshot, text, require_groups=False, events={})
+        row, = (r for r in snapshot["devices"] if r["label"] == result.get("target"))
+        if expected is not None and (row["display_name"], result["action"]) != expected:
+            return chat_reply("整房间评分与灯具清单评分的目标或动作不一致，本次未发令。")
+        return named_power_turn(request, policy, message, text, history, snapshot, row, result, timings)
+    except (APIError, OSError, http.client.HTTPException, KeyError, TypeError, ValueError, AttributeError):
+        return chat_reply("未取得可核对的单灯目标和开关动作，本次未发令。")
 
 
 def legacy_lamp_turn(request, policy, message, text, history, snapshot, row, result, timings):
@@ -2241,10 +2310,8 @@ def route_individual(request, policy, text, message, history):
     if decision == ("operate", "channel_write"):
         return score_scoped_contact(request, policy, text, message)
     if decision == ("operate", "named_power"):
-        from .lamp_score_receipt import named_command
-        if (policy.get("room_named_lamp_control", True) is True and policy.get("web_score_key_file")
-                and named_command(text) and text.strip() not in DEMO_OPEN_REQUESTS and text.strip() != DEMO_RESTORE):
-            return request_lamp(request, policy, message, history, text, employee_text=text)
+        if policy.get("room_named_lamp_control", True) is True and policy.get("web_score_key_file"):
+            return score_named_power(request, policy, message, text, history)
         return chat_reply("尚未核实灯具的登记名称和开关方向。")
     if decision in (("operate", "curtain_move"), ("read", "curtain_read")):
         if decision[0] == "operate" and policy.get("curtain_control") is True:

@@ -336,7 +336,7 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
         key.write_bytes(b"synthetic-office-score-key" * 2)
         handle = "a" * 64
         name = "合成灯"
-        raw = "  请打开办公室的合成灯！  "
+        raw = "  那盏叫合成灯的，现在让它亮起来吧。  "
         sampled = datetime.now(UTC).isoformat()
         self.binding.write_text(json.dumps(dict(actor="test-user", thread="test-thread", room_advice=True,
             room_named_lamp_control=True, web_score_key_file=str(key), host="127.0.0.1", port=18770, service_key="test")))
@@ -365,6 +365,128 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
         self.assertEqual((signed["power_before"], signed["model_action"], signed["inference_ms"]), (False, "turn_on", 23))
         self.assertEqual(reply.additional_kwargs["office_lamp_restore_ref"], "opened")
         self.assertEqual(reply.additional_kwargs["office_lamp_target"], handle)
+
+    def test_named_inventory_rejects_duplicate_names_handles_and_invalid_live_power(self):
+        build = self.route.__globals__["named_lamp_snapshot"]
+        stamp = datetime.now(timezone.utc).isoformat()
+        row = dict(name="阅读灯", bound=True, online=True, power=False)
+        handle = "a" * 64
+        for rows in ([row, row], [row, {**row, "name":"灯带"}],
+                     [{**row, "target_handle":handle}, {**row, "name":"灯带", "target_handle":handle}],
+                     [{**row, "target_handle":"unknown"}], [{**row, "power":0}],
+                     [{**row, "target_handle":handle, "bound":False}]):
+            with self.subTest(rows=rows), self.assertRaises(ValueError):
+                build(rows, stamp)
+        self.assertIn("过期", build([row], "2020-01-01T00:00:00Z"))
+        offline = build([{**row, "online":False}], stamp)
+        self.assertIsNone(offline["devices"][0]["state"]["power"])
+
+    def test_named_power_does_not_reduce_a_group_or_disagreement_to_one_lamp(self):
+        from unittest.mock import Mock
+
+        functions = self.route.__globals__
+        stamp = datetime.now(timezone.utc).isoformat()
+        snapshot = functions["named_lamp_snapshot"]([
+            dict(name="顶灯", bound=True, online=True, power=False),
+            dict(name="灯带", bound=True, online=True, power=False, target_handle="c"*64)], stamp)
+        expected = ("顶灯","turn_on")
+        request = SimpleNamespace()
+        send, model = Mock(), Mock()
+        valid = dict(mode="advice", model="home-decision-9b", observed_at=stamp, executed=False,
+                     target="顶灯", action="turn_on", inference_ms=2)
+        with patch.dict(functions, registered_model=lambda *_:True, read_status=Mock(return_value=snapshot),
+                        score_room=model, request_lamp=send):
+            variations = [dict(target="灯带"), dict(action="turn_off"), dict(target="group"), dict(members=["顶灯","灯带"]),
+                          dict(room_brightness={"goal":55}), dict(request_purpose="help"), dict(action="future_rule")]
+            for variation in variations:
+                with self.subTest(variation=variation):
+                    model.return_value = {**valid, **variation}
+                    functions["score_named_power"](request, {}, "m", "开顶灯，其他的保持原样。", [],
+                                                   expected=expected)
+            send.assert_not_called()
+
+    def test_scoped_named_power_from_original_words_through_field_and_back(self):
+        from unittest.mock import Mock
+        from langchain_core.messages import AIMessage, HumanMessage
+        from ldm.home_mock import MockGateway
+        from office_lamp_fixture import LampFixture
+        from site_lamp_turn import named_lamp_turn
+
+        # Real MossWork routing, signed HTTP and field executor. Scores and LAN are fixtures.
+        key = self.binding.with_suffix(".key")
+        key.write_bytes(b"fixture-named-grounding-key-" * 2)
+        config = dict(actor="test-user", thread="test-thread", environment="fixture", grant="named-test",
+                      grant_mode="repeatable", target={"node_id":101}, web_score_key_file=key,
+                      ledger=self.binding.with_suffix(".db"), expires_at=time.time()+300)
+        name = "走廊灯7"
+        utterances = ("  七号走廊灯，给它点亮一下。 ", " 刚才点亮的走廊七号灯，给它熄掉吧。 ")
+        field_calls, model_calls, history = [], [], []
+        model = SimpleNamespace(model_name="home-decision-9b", openai_api_base="http://127.0.0.1:18769/v1", invoke=Mock())
+        with MockGateway() as gateway:
+            device = LampFixture(gateway)
+            gateway.nodes[0]["params"]["p"] = False
+            def observed(_config):
+                return {"lamps":[dict(name=name, bound=True, online=True, power=device.read()["p"])]}
+            class Field(BaseHTTPRequestHandler):
+                def do_POST(self):
+                    body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                    if self.path == "/named-lamps":
+                        rows = observed(config)["lamps"] + [dict(name="灯带", bound=True, online=True, power=False,
+                                                               target_handle="b"*64)]
+                        if field_calls:
+                            rows.reverse()
+                        result = dict(lamps=rows, request_id=body["request_id"], observed_at=datetime.now(timezone.utc).isoformat())
+                    elif self.path == "/named-lamp-turn":
+                        field_calls.append(body)
+                        result = named_lamp_turn(config, body, device, lambda: True, observed)
+                    else:
+                        self.send_error(404)
+                        return
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(json.dumps(result).encode())
+                def log_message(self, *args):
+                    pass
+            with HTTPServer(("127.0.0.1",0), Field) as server:
+                port = server.server_port
+                self.binding.write_text(json.dumps(dict(actor=config["actor"], thread=config["thread"], room_advice=False,
+                    web_score_key_file=str(key), host="127.0.0.1", port=port, service_key="fixture",
+                    status=dict(host="127.0.0.1",port=port,service_key="fixture"))))
+                worker = threading.Thread(target=server.serve_forever)
+                worker.start()
+                try:
+                    for i, raw in enumerate(utterances):
+                        def score(messages, **options):
+                            frame, employee = messages
+                            model_calls.append((frame.content.split("\n",1)[0], employee.content))
+                            self.assertEqual(employee.content, raw)
+                            schema, data = frame.content.split("\n",1)
+                            if schema == "residential.request.purpose.v1":
+                                outcome = purpose_receipt("operate","named_power")
+                            else:
+                                self.assertEqual(schema,"residential.room.observation.v4")
+                                self.assertNotIn("target_handle",data)
+                                obs = json.loads(data)
+                                row, = [r for r in obs["devices"] if r["display_name"] == name]
+                                self.assertIs(row["state"]["power"],bool(i))
+                                outcome = dict(target=row["label"], action="turn_off" if i else "turn_on",
+                                    mode="advice", model="home-decision-9b", executed=False, inference_ms=23,
+                                    observed_at=obs["observed_at"])
+                            return AIMessage(content=json.dumps(outcome))
+                        model.invoke.side_effect = score
+                        turn = HumanMessage(content=raw, id=f"named-turn-{i}")
+                        req = SimpleNamespace(model=model, state={"messages":[*history,turn]})
+                        reply = self.route(req).result[0]
+                        self.assertEqual(len(field_calls),i+1,reply.content)
+                        history.extend((turn,reply))
+                        self.assertIs(device.read()["p"],not bool(i))
+                        self.assertEqual(gateway.mock_commands_sent,i+1)
+                    self.assertEqual(field_calls[1]["restore_for"],history[1].additional_kwargs["office_lamp_restore_ref"])
+                    self.assertEqual([p["text"] for p in field_calls],["打开办公室"+name,"关闭办公室"+name])
+                    self.assertEqual([raw for _,raw in model_calls],[s for s in utterances for _ in range(2)])
+                finally:
+                    server.shutdown()
+                    worker.join()
 
     def test_group_absolute_off_scores_original_for_each_child_and_needs_no_open_receipts(self):
         self.check_group_power(False, "两条灯带都熄了吧", ("灯带1", "灯带2"), "全部灯带")
@@ -2145,13 +2267,20 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
         ]
         snapshot = dict(observed_at=datetime.now(timezone.utc).isoformat(), devices=devices)
         observation = dict(online=True, calibrated=True, target=10, position=10)
-        self.enterContext(patch.object(module, "read_status", side_effect=lambda *args, **kw:
-                                      observation if kw.get("curtain_observation") else snapshot))
+        named_snapshot = module.named_lamp_snapshot([dict(name="台灯", bound=True, target_handle="b" * 64,
+                                                   online=True, power=False)], snapshot["observed_at"])
+        def read(*args, **options):
+            if options.get("curtain_observation"):
+                return observation
+            return named_snapshot if options.get("named_inventory") else snapshot
+        self.enterContext(patch.object(module, "read_status", side_effect=read))
         lamp = self.enterContext(patch.object(module, "request_lamp", return_value=module.chat_reply("lamp")))
         curtain = self.enterContext(patch.object(module, "request_curtain_position", return_value=module.chat_reply("curtain")))
         channel = self.enterContext(patch.object(module, "request_channel_change", return_value="channel"))
         model = Mock(model_name="home-decision-9b", openai_api_base="http://127.0.0.1:18769/v1")
-        policy = dict(actor="test-user", thread="test-thread", room_advice=True, web_score_key_file="fixture")
+        key = self.binding.with_suffix(".key")
+        key.write_bytes(b"fixture-scoped-lamp-key-" * 2)
+        policy = dict(actor="test-user", thread="test-thread", room_advice=True, web_score_key_file=str(key))
         cases = [
             ("打开办公室台灯", "灯1", "turn_on", "room_named_lamp_control", lamp),
             ("把办公室窗帘调到35%", "窗帘1", "position", "curtain_control", curtain),
@@ -2173,6 +2302,12 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
                         target=selected, action=action, inference_ms=3, executed=False)))
                     model.invoke.reset_mock()
                     def scored(messages, **kwargs):
+                        if handler is lamp and model.invoke.call_count == 2:
+                            fields = json.loads(room_reply.content)
+                            fields["target"] = "台灯"
+                            if utterance != text:
+                                fields.update(target=None, action="future_rule")
+                            return AIMessage(content=json.dumps(fields))
                         if handler is channel and model.invoke.call_count == 2:
                             self.assertEqual(messages[-1].content, utterance)
                             fields = json.loads(room_reply.content)
@@ -2198,7 +2333,7 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
                     self.assertEqual(sum(h.call_count for h in (lamp, curtain, channel)), int(accepted))
                     if not accepted and target == "窗帘1" and utterance != text:
                         self.assertIn("未选择", result.result[0].content)
-                    elif handler is channel and enabled and utterance != text:
+                    elif handler in (channel, lamp) and enabled and utterance != text:
                         self.assertIn("未发令", result.result[0].content)
                     elif not accepted:
                         self.assertIn("预览", result.result[0].content)
@@ -2360,17 +2495,22 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
                 self.assertIn("未取得可核对", module.route(request).result[0].content)
                 scope.return_value = purpose_receipt("operate", "named_power")
                 named = "走廊灯7"
-                request.state["messages"] = [HumanMessage(content="打开" + named, id="named-turn")]
-                model.invoke.return_value = AIMessage(content=json.dumps({**advice, "lamp_name": named}))
-                read.return_value = {"name": named, "online": True, "power": False, "bound": False}
+                raw = "  七号走廊灯，给它点亮一下。  "
+                request.state["messages"] = [HumanMessage(content=raw, id="named-turn")]
+                stamp = datetime.now(timezone.utc).isoformat()
+                read.return_value = module.named_lamp_snapshot([
+                    dict(name=named, online=True, power=False, bound=False)], stamp)
+                model.invoke.return_value = AIMessage(content=json.dumps(dict(
+                    mode="advice", model="home-decision-9b", executed=False, action="turn_on",
+                    target=named, observed_at=stamp, inference_ms=127)))
                 with patch.object(module.http.client, "HTTPConnection") as transport:
                     reply = module.route(request).result[0].content
                     self.assertIn("执行器未绑定这盏灯", reply)
                     transport.return_value.connect.assert_not_called()
                 frame, original = model.invoke.call_args.args[0]
-                self.assertEqual(original.content, "打开" + named)
-                self.assertEqual(json.loads(frame.content.split("\n", 1)[1])["lamp_name"], named)
-                read.return_value["bound"] = True
+                self.assertEqual(original.content, raw)
+                self.assertEqual(json.loads(frame.content.split("\n", 1)[1])["devices"][0]["display_name"], named)
+                read.return_value["lamp_bindings"][named] = {"bound": True, "target_handle":"a" * 64}
                 self.assertIn("本条指令未发送到办公室", module.route(request).result[0].content)
 
     def test_curtain_cannot_show_preview_or_a_different_position_as_current_advice(self):
