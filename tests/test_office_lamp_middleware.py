@@ -582,6 +582,30 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
                 self.assertEqual(read.call_count, 2)
                 send.assert_called_once()
 
+    def test_group_readback_requests_the_older_named_lamps_endpoint(self):
+        from datetime import UTC, datetime
+        from unittest.mock import Mock
+
+        ns = self.route.__globals__
+        policy = dict(actor="staff", thread="thread", status=dict(host="127.0.0.1", port=18774, service_key="test"))
+        stamp = datetime.now(UTC).isoformat()
+        row = dict(name="Lamp A", online=True, power=False, bound=True, target_handle="a" * 64)
+        conn = Mock()
+        reply = conn.getresponse.return_value
+        reply.status = 200
+
+        def respond(limit):
+            nonce = json.loads(conn.request.call_args.args[2])["request_id"]
+            return json.dumps(dict(request_id=nonce, observed_at=stamp, lamps=[row])).encode()
+
+        reply.read.side_effect = respond
+        with patch.object(ns["http"].client, "HTTPConnection", return_value=conn):
+            sample = ns["read_status"](policy, named_inventory=True)
+        self.assertEqual(conn.request.call_args.args[:2], ("POST", "/named-lamps"))
+        self.assertEqual(sample["observed_at"], stamp)
+        self.assertIs(sample["devices"][0]["state"]["power"], False)
+        self.assertEqual(sample["lamp_bindings"]["Lamp A"]["target_handle"], row["target_handle"])
+
     def test_old_room_reader_checks_group_bindings_against_one_live_named_inventory(self):
         from datetime import UTC, datetime, timedelta
         from unittest.mock import Mock, call

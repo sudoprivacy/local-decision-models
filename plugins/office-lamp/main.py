@@ -77,9 +77,39 @@ def device_readback(rows, query, when):
     return f"{label} · {reading}。网关读取时间为北京时间 {when}。"
 
 
+def named_lamp_snapshot(rows, observed_at):
+    """Expose names and power states to the scorer, keep field handles in the local binding map."""
+    devices, bindings, handles = [], {}, set()
+    if not 1 <= len(rows) <= 13:
+        raise ValueError("Unsupported named lamp inventory")
+    for row in rows:
+        name, online, power, bound = (row[k] for k in ("name", "online", "power", "bound"))
+        handle = row.get("target_handle")
+        if (not isinstance(name, str) or not 1 <= len(name) <= 50 or name.strip() != name
+                or not name.isprintable() or name in bindings or type(bound) is not bool
+                or (online is not None and type(online) is not bool)
+                or (power is not None and type(power) is not bool)
+                or (handle is not None and (not bound or not isinstance(handle, str)
+                    or not re.fullmatch(r"[0-9a-f]{64}", handle) or handle in handles))):
+            raise ValueError("Invalid named lamp binding")
+        binding = {"bound": bound}
+        if handle is not None:
+            handles.add(handle)
+            binding["target_handle"] = handle
+        bindings[name] = binding
+        devices.append(dict(label=name, display_name=name, product_type=3, online=online,
+                            state={"power": power if online is True else None}))
+    if sum(b["bound"] and "target_handle" not in b for b in bindings.values()) > 1:
+        raise ValueError("Ambiguous primary lamp binding")
+    snapshot = dict(devices=devices, observed_at=observed_at, lamp_bindings=bindings)
+    if not room_sample_current(snapshot):
+        return "灯具清单已过期，请重新读取。"
+    return snapshot
+
+
 def read_status(
     policy, *, all_devices=False, curtain_observation=False, lamp_observation=False, query=None, channel=None,
-    named_lamp=None, room=False, room_properties=False, primary_snapshot=False, scoped_read=False,
+    named_lamp=None, named_inventory=False, room=False, room_properties=False, primary_snapshot=False, scoped_read=False,
 ):
     binding = policy.get("status")
     if not binding:
@@ -97,12 +127,12 @@ def read_status(
         room_path = "/room-property-observation" if room_properties else "/room-observation"
         conn.request(
             "POST",
-            room_path if room else ("/named-lamps" if named_lamp is not None else ("/site-observations" if all_devices else "/lamp-status")),
+            room_path if room else ("/named-lamps" if named_lamp is not None or named_inventory else ("/site-observations" if all_devices else "/lamp-status")),
             json.dumps(body).encode(),
             {"Authorization": "Bearer " + binding["service_key"], "Content-Type": "application/json"},
         )
         response = conn.getresponse()
-        limit = 65536 if room or all_devices or named_lamp is not None else 4096
+        limit = 65536 if room or all_devices or named_lamp is not None or named_inventory else 4096
         raw = response.read(limit + 1)
         if response.status == 403:
             if room:
@@ -199,10 +229,12 @@ def read_status(
                 if receipt.get("absolute_lamp_power") is True:
                     result["absolute_lamp_power"] = True
             return result
-        if named_lamp is not None:
+        if named_lamp is not None or named_inventory:
             rows = receipt["lamps"]
             if not isinstance(rows, list) or len(rows) > 64:
                 raise ValueError("Invalid named lamp observation")
+            if named_inventory:
+                return named_lamp_snapshot(rows, receipt["observed_at"])
             matches = [r for r in rows if r["name"] == named_lamp]
             if len(matches) != 1:
                 return "未在现场查询清单中找到名称唯一的这盏灯。"
