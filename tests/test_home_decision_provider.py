@@ -137,7 +137,9 @@ def test_field_keep_requires_curtain_purpose_and_both_delivery_votes(purpose, op
     decisions = ["keep"]
     reviewed = (purpose, operation) == ("operate", "curtain_move")
     if reviewed:
-        decisions.extend(["single", 0, "move", last_review])
+        decisions.extend([0, "move", last_review])
+        if last_review == "move":
+            decisions.append("single")
     def choose(state, question, options, **role):
         assert text in state.values()
         decision = decisions.pop(0)
@@ -148,7 +150,7 @@ def test_field_keep_requires_curtain_purpose_and_both_delivery_votes(purpose, op
     reply = scorer.observed_curtain(text, obs)
     scorer.request_purpose.assert_called_once_with(text)
     assert decisions == [] and reply["proposed_position"] == expected
-    assert reply["inference_ms"] == (18 if reviewed else 10)
+    assert reply["inference_ms"] == (18 if expected else 16 if reviewed else 10)
     assert reply["executed"] is False
 
 def test_curtain_observation_key_order_does_not_change_model_input():
@@ -167,6 +169,25 @@ def test_curtain_observation_key_order_does_not_change_model_input():
         state = {k: obs[k] for k in ordered}
         scorer.observed_curtain("怎么让帘子停在一半？", state)
     assert len(frames) == 24 and len(set(frames)) == 1
+
+
+def test_field_scope_also_reviews_an_initial_move():
+    from types import SimpleNamespace
+
+    text = "窗帘开到100%吧，灯带也一起开。"
+    scorer = object.__new__(preview.Scorer)
+    scorer.args = SimpleNamespace(review_curtain_keep=True)
+    decisions = ["set_position", 0, "move", "move", "multiple"]
+    def choose(state, question, options, **role):
+        assert text in state.values()
+        decision = decisions.pop(0)
+        assert decision in options
+        return decision, 2
+    scorer.choose = choose
+    obs = {"online": True, "calibrated": True, "position": 10, "target": 10}
+    reply = scorer.observed_curtain(text, obs)
+    assert decisions == [] and reply["inference_ms"] == 10
+    assert reply["model_action"] == "clarify" and reply["proposed_position"] is None
 
 
 @pytest.mark.parametrize(

@@ -515,18 +515,7 @@ class Scorer:
                 purpose = self.request_purpose(text)
                 elapsed += purpose["inference_ms"]
                 if (purpose["purpose"], purpose["operation"]) == ("operate", "curtain_move"):
-                    from home_room_curtain_position import curtain_scope_question
-
-                    scope_state, prompt, options = curtain_scope_question(text)
-                    try:
-                        scope, cost = self.choose(
-                            scope_state, {"question": prompt, "options": list(options.values())},
-                            list(options), require_full_input=True, purpose=True)
-                        elapsed += cost
-                        if scope == "single":
-                            action = "set_position"
-                    except TiedDecision as tie:
-                        elapsed += tie.elapsed_ms
+                    action = "set_position"
         if action == "set_position":
             from home_room_curtain_position import resolve_curtain_position
 
@@ -546,6 +535,12 @@ class Scorer:
             try:
                 batch_reviews = getattr(getattr(self, "args", None), "batch_independent_reviews", False)
                 action, position = resolve_curtain_position(text, obs, choose, choose_pair=paired if batch_reviews else None)
+                if action == "set_position" and getattr(getattr(self, "args", None), "review_curtain_keep", False):
+                    from home_room_curtain_position import curtain_scope_question
+
+                    scope, _ = choose(*curtain_scope_question(text))
+                    if scope != "single":
+                        action, position = "clarify", None
             except TiedDecision as tie:
                 elapsed += tie.elapsed_ms
                 action = "clarify"
