@@ -382,11 +382,13 @@ class Scorer:
             elapsed += cost
             return votes, cost
 
-        def member_votes(questions):
+        def counted_votes(questions, role):
             nonlocal elapsed
-            votes, cost = self.option_votes(questions, "member")
+            votes, cost = self.option_votes(questions, role)
             elapsed += cost
             return votes, cost
+
+        member_votes = partial(counted_votes, role="member")
 
         def members(raw, names):
             from home_room_selection import lamp_member_question, lamp_relation_vote, lamp_scope_vote
@@ -439,6 +441,11 @@ class Scorer:
                 if review_adjustments and snapshot.get("include_groups") and selected["action"] == "position":
                     from home_room_write_intent import check_adjustment_request, ground_curtain_position
                     selected = ground_curtain_position(check_adjustment_request(selected, text, choose), text, room, choose)
+            if getattr(getattr(self, "args", None), "review_lamp_partition", False):
+                from home_lamp_relation import review_group_partition
+
+                selected = review_group_partition(text, room, selected, partial(counted_votes, role="default"),
+                                                  check_scope=getattr(self.args, "review_lamp_group_scope", False))
         except TiedDecision as tie:
             selected = {"target": "clarify", "action": "clarify", "inference_ms": elapsed + tie.elapsed_ms,
                         "reason": "tied_model_scores"}
@@ -779,7 +786,13 @@ def main():
                         help="Rank all registered read targets in a single V4 target vote after read intent.")
     parser.add_argument("--review-room-inventory", action="store_true",
                         help="Corroborate a possible inventory read when a V4 purpose vote selects help or hold.")
+    parser.add_argument("--review-lamp-partition", action="store_true",
+                        help="Cross-check which lamps are changed and retained on subset power proposals")
+    parser.add_argument("--review-lamp-group-scope", action="store_true",
+                        help="Also check that lamp power alone completes the entire request")
     args = parser.parse_args()
+    if args.review_lamp_group_scope and not args.review_lamp_partition:
+        parser.error("--review-lamp-group-scope requires --review-lamp-partition")
     if args.score_room_reads_together and not args.score_request_purpose:
         parser.error("--score-room-reads-together needs --score-request-purpose")
     if args.review_room_inventory and not args.score_request_purpose:
