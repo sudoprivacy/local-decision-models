@@ -41,10 +41,23 @@ def cross_checked_write(joint, factors):
         return action
 
 
-def summarize(run):
+def read_purposes(path, run):
+    results = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        row = json.loads(line)
+        key = row["split"], row["case"]
+        if key in results or not all(isinstance(row[k], str) for k in ("purpose", "operation")):
+            raise ValueError("invalid purpose reply")
+        results[key] = row["purpose"], row["operation"]
+    if results.keys() != run.keys():
+        raise ValueError("purpose replay does not match decision cases")
+    return results
+
+
+def summarize(run, purposes=None):
     counts = defaultdict(Counter)
     timings = defaultdict(list)
-    for (split, _), case in run.items():
+    for (split, digest), case in run.items():
         joint, factors = ([case[method, False], case[method, True]] for method in METHODS)
         expected = joint[0]["expected"]
         if any(row["expected"] != expected for row in case.values()):
@@ -58,6 +71,10 @@ def summarize(run):
             total["correct_writes"] += action is not None and action == expected
             total["wrong_writes"] += action is not None and action != expected
             total["unwanted_writes"] += action is not None and not isinstance(expected, list)
+            if purposes is not None:
+                allowed = purposes[split, digest] == ("operate", "channel_write")
+                total["purpose_then_correct_writes"] += allowed and action is not None and action == expected
+                total["purpose_then_wrong_writes"] += allowed and action is not None and action != expected
             timings[key].append(sum(row["ms"] for row in scored))
             if method == "factors" and isinstance(expected, list):
                 for i, (slot, goal) in enumerate(zip(("device", "channel", "direction", "scope"),
@@ -71,6 +88,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for group in ("baseline", "candidate"):
         parser.add_argument("--" + group, type=Path, nargs="+", required=True)
+    parser.add_argument("--purpose", type=Path, help="Matched independent model replies for request purpose")
     args = parser.parse_args()
     baseline, candidate = read_run(args.baseline), read_run(args.candidate)
     if baseline.keys() != candidate.keys():
@@ -78,7 +96,8 @@ def main():
     for key in baseline:
         if baseline[key][METHODS[0], False]["expected"] != candidate[key][METHODS[0], False]["expected"]:
             raise ValueError("baseline and candidate have different labels")
-    print(json.dumps({"baseline": summarize(baseline), "candidate": summarize(candidate)}, indent=2))
+    purposes = read_purposes(args.purpose, baseline) if args.purpose else None
+    print(json.dumps({"baseline": summarize(baseline, purposes), "candidate": summarize(candidate, purposes)}, indent=2))
 
 
 if __name__ == "__main__":

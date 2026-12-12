@@ -92,7 +92,7 @@ def test_factor_training_keeps_all_four_questions_and_separate_test_utterances(t
 
 
 def test_comparison_keeps_incomplete_scope_and_order_flips_out_of_writes(tmp_path):
-    from compare_home_contact_factors import read_run, summarize
+    from compare_home_contact_factors import read_purposes, read_run, summarize
 
     rows = []
     action = ["panel", 1, True]
@@ -111,6 +111,16 @@ def test_comparison_keeps_incomplete_scope_and_order_flips_out_of_writes(tmp_pat
     assert stats["field/cross_checked"]["correct_writes"] == 1
     assert stats["field/cross_checked"]["wrong_writes"] == 0
     assert stats["field/cross_checked"]["median_summed_scoring_ms"] == 400
+    purposes_path = tmp_path / "purpose.jsonl"
+    purpose_rows = [dict(split="field", case="clear", purpose="operate", operation="channel_write"),
+                    dict(split="field", case="compound", purpose="hold", operation="hold")]
+    purposes_path.write_text("\n".join(map(json.dumps, purpose_rows)))
+    run = read_run([path])
+    gated = summarize(run, read_purposes(purposes_path, run))["field/joint_address"]
+    assert (gated["purpose_then_correct_writes"], gated["purpose_then_wrong_writes"]) == (1, 0)
+    purposes_path.write_text(json.dumps(purpose_rows[0]))
+    with pytest.raises(ValueError, match="does not match"):
+        read_purposes(purposes_path, run)
     with pytest.raises(ValueError, match="duplicated"):
         read_run([path, path])
     path.write_text("\n".join(map(json.dumps, rows[:-1])))
