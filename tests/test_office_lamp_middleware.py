@@ -364,6 +364,18 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
         self.assertEqual(reply.additional_kwargs["office_lamp_target"], handle)
 
     def test_group_absolute_off_scores_original_for_each_child_and_needs_no_open_receipts(self):
+        self.check_group_power(False, "两条灯带都熄了吧", ("灯带1", "灯带2"), "全部灯带")
+
+    def test_group_absolute_on_accepts_registered_names_with_punctuation(self):
+        self.check_group_power(True, "  把这里的灯全点亮吧。  ", ("茶水区（A）", "展厅·北"), "全部灯具")
+
+    def test_reviewed_room_power_changes_only_the_members_that_need_it(self):
+        names = ("茶水区（A）", "展厅·北")
+        for goal, text in ((True, "  可以把这些灯都点亮了。  "), (False, "请把灯都熄了。")):
+            with self.subTest(goal=goal):
+                self.check_group_power(goal, text, names, "全部灯具", room_score=True)
+
+    def check_group_power(self, goal, text, names, group, *, room_score=False):
         from datetime import UTC, datetime
         from unittest.mock import Mock
         from langchain_core.messages import AIMessage
@@ -374,23 +386,29 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
         key.write_bytes(b"synthetic-office-score-key" * 2)
         policy = dict(actor="test-user", thread="test-thread", room_batch_control=True, room_named_lamp_control=True,
                       web_score_key_file=str(key), service_key="fixture", host="127.0.0.1", port=18770)
-        names = ("灯带1", "灯带2")
         rows = [dict(label=name, display_name=name, product_type=3, state={"power": i==0}, online=True)
                 for i,name in enumerate(names)]
         handles = {name:str(i)*64 for i,name in enumerate(names)}
         bindings = {name:{"target_handle":handle,"bound":True} for name,handle in handles.items()}
         snap = dict(devices=rows, observed_at=datetime.now(UTC).isoformat(), absolute_lamp_power=True, lamp_bindings=bindings)
-        text = "两条灯带都熄了吧"
-        plan = dict(text=text, group="全部灯带", action="turn_off", members=[dict(label=n,name=n) for n in names],
+        action = "turn_on" if goal else "turn_off"
+        plan = dict(text=text, group=group, action=action, members=[dict(label=n,name=n) for n in names],
                     lamp_handles=handles)
+        if room_score:
+            plan["decision_source"] = "room"
         model = Mock(model_name="home-decision-9b", openai_api_base="http://127.0.0.1:18769/v1")
         def score(inputs, **kwargs):
             frame, user = inputs
             self.assertEqual(user.content, text)
             obs = json.loads(frame.content.split(chr(10),1)[1])
+            if room_score:
+                self.assertEqual([row["display_name"] for row in obs["devices"]], list(names))
+                return AIMessage(content=json.dumps(dict(model="home-decision-9b", mode="advice", executed=False,
+                    target="group", group=group, members=list(names), action=action,
+                    observed_at=obs["observed_at"], inference_ms=3)))
             return AIMessage(content=json.dumps(dict(model="home-decision-9b",mode="advice",executed=False,
                 lamp_name=obs["lamp_name"], power_before=obs["power"],inference_ms=3,
-                model_action="turn_off" if obs["power"] else "keep")))
+                model_action=action if obs["power"] != goal else "keep")))
         model.invoke.side_effect = score
         seen = []
         def connection(*args, **kwargs):
@@ -405,9 +423,9 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
                 self.assertEqual(body["target_handle"],handle)
                 verify_named(key,body["advice"],lamp_context(policy["actor"],policy["thread"],body["message"],text,handle),name)
                 seen.append((name,body["message"]))
-                write=body["advice"]["power_before"]
+                write=body["advice"]["power_before"] != goal
                 response=dict(message=body["message"],lamp_name=name,environment="fixture",target_handle=handle,
-                    model_action=body["advice"]["model_action"],requested_power=False,power_after=False,
+                    model_action=body["advice"]["model_action"],requested_power=goal,power_after=goal,
                     status="power_observed" if write else "already_at_state",executed=write)
                 if write: response["gateway_ack"]=True
                 conn.getresponse.return_value.status=200
@@ -415,12 +433,17 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
             conn.request.side_effect=post
             return conn
         with patch.dict(ns,read_status=Mock(return_value=snap)), patch.object(ns["http"].client,"HTTPConnection",connection):
-            reply=ns["execute_room_batch"](SimpleNamespace(model=model),policy,"group-child-test",[],reviewed_plan=plan)
+            request = SimpleNamespace(model=model)
+            message = "group-child-" + action
+            reply=ns["execute_room_batch"](request, policy, message, [], reviewed_plan=plan)
+            repeated=ns["execute_room_batch"](request, policy, message, [], reviewed_plan=plan)
+        self.assertIn("已处理", repeated.result[0].content)
         self.assertIn("网关已确认并读回", reply.result[0].content)
         self.assertIn("已是目标状态", reply.result[0].content)
-        self.assertEqual([name for name,_ in seen],list(names))
-        self.assertEqual(len(set(child for _,child in seen)),2)
-        self.assertEqual(model.invoke.call_count,2)
+        expected = [row["display_name"] for row in rows if not room_score or row["state"]["power"] != goal]
+        self.assertEqual([name for name,_ in seen], expected)
+        self.assertEqual(len(set(child for _,child in seen)), len(expected))
+        self.assertEqual(model.invoke.call_count, 1 if room_score else len(names))
 
     def test_registered_thread_without_its_employee_cannot_fall_through_to_mock_preview(self):
         import asyncio

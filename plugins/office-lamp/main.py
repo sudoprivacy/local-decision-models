@@ -1164,26 +1164,29 @@ def _execute_room_batch(request, policy, reference, history, plan, timing, start
                     raise ValueError("Group membership changed")
                 lights = plan["action"] in ("turn_on", "turn_off")
                 goal = plan["action"] in ("turn_on", "close_contact")
+                absolute = lights and snapshot.get("absolute_lamp_power") is True
                 current = {r["label"]: r for r in snapshot["devices"]}
                 steps = []
                 for item in targets:
                     row = current[item["label"]]
                     if lights:
                         name = item["name"]
-                        cmd = ("打开办公室" if goal else "关闭办公室") + name
+                        cmd = employee_text
+                        if not absolute:
+                            cmd = ("打开办公室" if goal else "关闭办公室") + name
+                            if named_command(cmd) != (name, goal) or cmd in DEMO_OPEN_REQUESTS:
+                                raise ValueError("Lamp cannot be addressed by the legacy executor")
                         binding = snapshot.get("lamp_bindings", {}).get(name)
                         if binding is not None:
                             observed = {**binding, "name": name, "power": row["state"]["power"], "online": True}
                         else:
                             observed = read_status(policy, named_lamp=name)
-                        if (not isinstance(observed, dict) or observed.get("bound") is not True or
-                                observed.get("power") is not row["state"]["power"] or named_command(cmd) != (name, goal)
-                                or cmd in DEMO_OPEN_REQUESTS):
+                        if (not isinstance(observed, dict) or observed.get("bound") is not True
+                                or observed.get("name") != name or observed.get("power") is not row["state"]["power"]):
                             raise ValueError("Unenrolled or ambiguous lamp")
                         handle = observed.get("target_handle")
                         if plan["lamp_handles"].get(name) != batch.lamp_reference(row, observed, policy):
                             raise ValueError("Different lamp than the reviewed binding")
-                        absolute = not goal and snapshot.get("absolute_lamp_power") is True
                         if absolute and absolute_binding(policy, snapshot, row) is None:
                             raise ValueError("Absolute power scope changed")
                         restore = named_restore_ref(history, db, batch, policy, name, handle) if not (goal or absolute) else None
@@ -1233,7 +1236,6 @@ def _execute_room_batch(request, policy, reference, history, plan, timing, start
         summaries = []
         successful = True
         pending_scores = {}
-        absolute = lights and not goal and snapshot.get("absolute_lamp_power") is True
 
         def score_next_lamp(index):
             _, cmd, _, observed = steps[index]
@@ -1242,7 +1244,7 @@ def _execute_room_batch(request, policy, reference, history, plan, timing, start
             child = batch.child_id(code, index)
             try:
                 pending_scores[child] = web_lamp_score(
-                    request, policy, child, employee_text if absolute else cmd, named=observed, employee_text=employee_text
+                    request, policy, child, cmd, named=observed, employee_text=employee_text
                 )
             except Exception as exc:
                 # The previous lamp's POST is already in flight. Always collect that receipt.
@@ -1275,8 +1277,7 @@ def _execute_room_batch(request, policy, reference, history, plan, timing, start
                     # Bind the genuine group decision to this reviewed member. The field
                     # executor still verifies the child, current power, and gateway receipt.
                     try:
-                        prepared = sign_named_room_power(policy, child, employee_text if absolute else cmd,
-                                                         observed, group_score)
+                        prepared = sign_named_room_power(policy, child, cmd, observed, group_score)
                     except (OSError, KeyError, TypeError, ValueError):
                         batch.record(db, code, index, {"message": child, "status": "scoring_failed"})
                         summaries.append(name + " · 单项签名未通过，停止后续项目")
@@ -1298,7 +1299,7 @@ def _execute_room_batch(request, policy, reference, history, plan, timing, start
                 if group_score is None and observed is not None:
                     prepared = pending_scores.pop(child, None)
                 response = request_lamp(request, policy, child, history, cmd, room_named=observed,
-                                        **({"absolute_off": True} if absolute else {}),
+                                        **({"absolute_goal": goal} if absolute else {}),
                                         restore_reference=restore, employee_text=employee_text,
                                         prepared_score=prepared,
                                         after_submit=next_score)
