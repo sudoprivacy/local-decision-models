@@ -1,0 +1,74 @@
+"""Contract checks for the bounded, synthetic contact decision trial."""
+
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+
+from check_home_contact_request import cases, wide_cases, wide_room
+from check_home_contact_request import test_room as small_room
+from home_contact_request import contact_decision, contact_request_questions
+from prepare_home_contact_request_trial import prepare
+
+
+def test_choices_cover_each_registered_contact_in_both_directions():
+    raw = "  前门第一路合上，后门不要动。 "
+    rows = wide_room() + [{"label": "顶灯", "product_type": 3, "state": {"power": False}}]
+    (state, _, choices), (direction_state, _, directions) = contact_request_questions(raw, rows)
+    assert direction_state == state and set(directions) == {True, False, "undecided"}
+    assert state["员工原话"] == raw
+    assert len(state["登记触点"]) == 6
+    assert {key for key in choices if isinstance(key, tuple)} == {
+        (row["label"], int(channel)) for row in rows for channel in row["state"].get("channel_power", {})
+    }
+    assert {key for key in choices if isinstance(key, str)} == {"clarify", "multiple", "other"}
+    assert len(set(choices.values())) == len(choices) == 13
+
+
+def test_duplicate_and_oversized_choice_spaces_are_rejected():
+    first, second = small_room()
+    with pytest.raises(ValueError, match="duplicate"):
+        contact_request_questions("二路", [first, first])
+    large = [{**second, "label": f"双路继电器{i}"} for i in range(7)]
+    with pytest.raises(ValueError, match="16"):
+        contact_request_questions("二路", large)
+
+
+def test_held_intents_and_gold_addresses_match_each_layout():
+    seen = set()
+    for suite, devices in ((cases(), small_room()), (wide_cases(), wide_room())):
+        for _, raw, expected in suite:
+            assert raw not in seen
+            seen.add(raw)
+            (state, _, options), (_, _, dirs) = contact_request_questions(raw, devices)
+            addr, goal = (
+                (expected[:2], expected[2]) if isinstance(expected, tuple) else (expected, "undecided")
+            )
+            assert addr in options and goal in dirs and state["员工原话"] == raw
+            assert contact_decision(addr, goal) == expected
+    assert len(seen) == 42
+
+
+def test_synthetic_labels_are_reproducible_and_held_texts_stay_out(tmp_path):
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    design = prepare(first)
+    assert prepare(second) == design
+    assert design["rows"] == 320 and design["steps"] == 80
+    held = {raw for _, raw, _ in json.loads((first / "held.private.json").read_bytes())}
+    sizes = set()
+    for line in (first / "data/train.jsonl").read_bytes().splitlines():
+        row = json.loads(line)
+        state = json.loads(row["state"])
+        (question,) = row["questions"]
+        options = question["options"]
+        assert state["员工原话"] not in held
+        assert 0 <= question["gold"] < len(options) <= 16
+        assert len(options) == len(set(options))
+        sizes.add(len(state["登记触点"]))
+    assert sizes == {2, 3, 6}
