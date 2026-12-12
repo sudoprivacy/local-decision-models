@@ -401,6 +401,27 @@ def test_paired_scoring_restores_template_and_reports_a_tie_only_when_consumed(m
         next(votes)
 
 
+def test_contact_request_requires_the_whole_observation_and_a_model_selected_write():
+    from unittest.mock import Mock
+
+    raw = "先别把它接通。"
+    snapshot = {"observed_at": "2026-12-13T00:00:00+00:00", "devices": [
+        {"label": "开关面板1", "product_type": 13, "online": True, "state": {"channel_power": {"1": False}}}]}
+    system = {"role": "system", "content": preview.CONTACT_REQUEST_PREFIX + json.dumps(snapshot)}
+    user = {"role": "user", "content": raw}
+    parsed = preview.read_observation([system, user])
+    assert parsed == {**snapshot, "contact_request": True}
+    with pytest.raises(ValueError):
+        preview.read_observation([user, system])
+    scorer = object.__new__(preview.Scorer)
+    scorer.request_purpose = Mock(return_value={"purpose": "hold", "operation": "hold", "inference_ms": 11})
+    scorer.contact_selection = Mock()
+    result = scorer.observed_contact_request(raw, parsed)
+    assert result["action"] == "clarify" and result["executed"] is False and result["inference_ms"] == 11
+    scorer.contact_selection.assert_not_called()
+    scorer.request_purpose.assert_called_once_with(raw)
+
+
 def test_request_without_observations_scores_the_original_words_and_cannot_execute():
     from unittest.mock import Mock
 

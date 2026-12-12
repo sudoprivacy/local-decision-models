@@ -49,3 +49,75 @@ def contact_decision(address, direction):
     if type(direction) is not bool:
         return "clarify"
     return (*address, direction)
+
+
+def factor_questions(text, devices):
+    contacts = [d for d in devices if d["product_type"] in (7, 13)]
+    inventory = {
+        d["label"]: (d.get("display_name", d["label"]), sorted(map(int, d["state"]["channel_power"])))
+        for d in contacts
+    }
+    if len(inventory) != len(contacts) or not 1 <= len(contacts) <= 13:
+        raise ValueError("expected a finite set of unique registered contact devices")
+    state = {"员工原话": text, "设备编号、别名和已安装路号": inventory}
+    targets = {label: f"{name}（{label}）" for label, (name, _) in inventory.items()}
+    targets[None] = "未明确指定一台登记设备"
+    channels = {n: f"该设备的第 {n} 路输出" for n in sorted({n for _, ports in inventory.values() for n in ports})}
+    channels[None] = "没有唯一指定要动的输出路号"
+    directions = {True: "闭合触点，接通这一输出", False: "断开触点，切断这一输出", None: "没有提出明确的即时切换方向"}
+    scope = {
+        "single": "现在只执行一个明确触点动作，其余设备可以保持不变",
+        "multiple": "同时要求改变其他路或其他设备，只动一路会漏掉指令",
+        "clarify": "要动哪台、哪一路或往哪个方向还需要确认",
+        "other": "当前无需切换触点，包括查询、禁止操作、教程和未来的计划",
+    }
+    return [
+        (state, "原话中要求改变的那台设备是哪台？别名和编号指同一台。", targets),
+        (state, "员工要求改变该设备的哪个输出？注意区分要改的路和要求保持原样的路。", channels),
+        (state, "员工对该路输出明确要求的目标通断状态是什么？", directions),
+        (state, "哪种处理方式完整满足这句原话？", scope),
+    ]
+
+
+def score_contact_request(text, devices, batch):
+    """Resolve one complete request. A disagreement costs no further model calls."""
+    contacts = [row for row in devices if row["product_type"] in (7, 13)]
+    ports = [row["state"].get("channel_power") for row in contacts]
+    decision = {"target": "clarify", "action": "clarify", "inference_ms": 0}
+    # Unknown ports still belong to the room. Silently omitting them could
+    # turn an ambiguous request into a single apparent match.
+    if not contacts or not all(ports) or sum(map(len, ports)) + 3 > 16:
+        return decision
+
+    def in_both_orders(questions):
+        ordered = list(questions)
+        reverse = [(state, question, dict(reversed(list(options.items()))))
+                   for state, question, options in ordered]
+        answers, cost = batch(ordered + reverse)
+        decision["inference_ms"] += cost
+        answers = list(answers)
+        if len(answers) != len(ordered) * 2:
+            raise ValueError("Incomplete contact scores")
+        return answers[:len(ordered)], answers[len(ordered):]
+
+    first, second = in_both_orders(contact_request_questions(text, contacts))
+    address, goal = first
+    if first != second or not isinstance(address, tuple) or type(goal) is not bool:
+        return decision
+    label, channel = address
+    row = next(r for r in contacts if r["label"] == label)
+    before = row["state"]["channel_power"].get(str(channel))
+    if row["online"] is not True or type(before) is not bool:
+        return decision
+    first, second = in_both_orders(factor_questions(text, contacts))
+    scopes = (first[3], second[3])
+    if (first[:3] != [label, channel, goal] or second[:3] != first[:3]
+            or "single" not in scopes or any(scope not in ("single", "clarify") for scope in scopes)):
+        return decision
+    decision.update(target=label, request_purpose="operate")
+    if before == goal:
+        decision.update(action="keep", panel_part="channel", channel=channel)
+    else:
+        decision.update(action="close_contact" if goal else "open_contact",
+                        room_contact={"channel": channel, "before": before, "goal": goal})
+    return decision

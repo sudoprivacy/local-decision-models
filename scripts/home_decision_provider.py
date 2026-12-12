@@ -28,6 +28,7 @@ ROOM_HISTORY_PREFIX = "residential.room.observation.v4\n"
 ROOM_BRIGHTNESS_PREFIX = "residential.room.observation.v5\n"
 REQUEST_PURPOSE_PREFIX = "residential.request.purpose.v1\n"
 CHANNEL_OBSERVATION_PREFIX = "residential.channel.observation.v1\n"
+CONTACT_REQUEST_PREFIX = "residential.contact.request.v1\n"
 
 
 def read_observation(messages):
@@ -44,10 +45,18 @@ def read_observation(messages):
     if len(messages) != 2 or len(frames) != 1:
         raise ValueError("one observation and one user turn required")
     if not frames[0].startswith((
-        REQUEST_PURPOSE_PREFIX, OBSERVATION_PREFIX, CURTAIN_OBSERVATION_PREFIX, DEVICE_QUERY_PREFIX,
+        CONTACT_REQUEST_PREFIX, REQUEST_PURPOSE_PREFIX, OBSERVATION_PREFIX, CURTAIN_OBSERVATION_PREFIX, DEVICE_QUERY_PREFIX,
         CHANNEL_OBSERVATION_PREFIX, ROOM_OBSERVATION_PREFIX, ROOM_INVENTORY_PREFIX, ROOM_GROUP_PREFIX, ROOM_HISTORY_PREFIX, ROOM_BRIGHTNESS_PREFIX,
     )):
         raise ValueError("unsupported residential observation schema")
+    if frames[0].startswith(CONTACT_REQUEST_PREFIX):
+        from home_room_selection import room_state
+
+        if messages[0].get("role") != "system" or messages[1].get("role") != "user":
+            raise ValueError("expected a contact observation followed by the employee request")
+        snapshot = json.loads(frames[0][len(CONTACT_REQUEST_PREFIX):])
+        room_state(snapshot)
+        return {**snapshot, "contact_request": True}
     if frames[0].startswith(REQUEST_PURPOSE_PREFIX):
         if (messages[0].get("role") != "system" or messages[1].get("role") != "user"
                 or json.loads(frames[0][len(REQUEST_PURPOSE_PREFIX):]) != {}):
@@ -364,6 +373,30 @@ class Scorer:
         return {"mode": "advice", "model": MODEL, "purpose": purpose, "operation": operation,
                 "executed": False, "inference_ms": elapsed}
 
+    def contact_selection(self, text, room):
+        from home_contact_request import score_contact_request
+
+        elapsed = 0
+
+        def batch(questions):
+            nonlocal elapsed
+            answers, cost = self.option_votes(questions, "default")
+            elapsed += cost
+            return answers, cost
+
+        try:
+            return score_contact_request(text, room["devices"], batch)
+        except TiedDecision as tie:
+            return {"target": "clarify", "action": "clarify", "inference_ms": elapsed + tie.elapsed_ms}
+
+    def observed_contact_request(self, text, snapshot):
+        purpose = self.request_purpose(text)
+        decision = {"target": "clarify", "action": "clarify", "inference_ms": 0}
+        if (purpose["purpose"], purpose["operation"]) == ("operate", "channel_write"):
+            decision = self.contact_selection(text, snapshot)
+        return {**decision, "mode": "advice", "model": MODEL, "observed_at": snapshot["observed_at"],
+                "executed": False, "inference_ms": purpose["inference_ms"] + decision["inference_ms"]}
+
     def observed_room(self, text, snapshot):
         from home_room_selection import select_room_action
 
@@ -419,6 +452,7 @@ class Scorer:
                         lamp_members=getattr(args, "score_lamp_members", False),
                         review_inventory=getattr(args, "review_room_inventory", False),
                         score_reads_together=getattr(args, "score_room_reads_together", False),
+                        contact_review=self.contact_selection if getattr(args, "review_contact_requests", False) else None,
                         member_batch=members if getattr(args, "member_adapter", None) else None,
                         use_member_direction=(getattr(args, "scope_only_members", False)
                                               or getattr(args, "relation_members", False)),
@@ -683,6 +717,8 @@ class Handler(BaseHTTPRequestHandler):
                 result = self.server.score(text, reference)
             elif observation.get("request_purpose_only") is True:
                 result = self.server.score.request_purpose(text)
+            elif observation.get("contact_request") is True:
+                result = self.server.score.observed_contact_request(text, observation)
             elif "devices" in observation:
                 result = self.server.score.observed_room(text, observation)
             elif "contact_closed" in observation:
@@ -739,6 +775,8 @@ def main():
     for flag in ("base-model", "adapter", "bundle", "socket", "key-file"):
         parser.add_argument("--" + flag, required=True, type=Path)
     parser.add_argument("--row-id", required=True)
+    parser.add_argument("--review-contact-requests", action="store_true",
+                        help="Resolve unclear immediate contact requests from registered outputs and the complete utterance.")
     parser.add_argument("--demo-database", type=Path, default=Path("/cache/brightness-preview.sqlite3"))
     parser.add_argument("--idle-seconds", type=int, default=900,
                         help="Seconds before releasing the checkpoint. Zero loads it at startup and keeps it resident.")

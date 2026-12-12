@@ -88,7 +88,7 @@ def select_read_action(text, room, choose):
 
 def select_purpose_action(text, room, completed, latest, choose, *, choose_purpose=None, ground_kelvin=False, choose_pair=None,
                           ground_panel=False, lamp_members=False, review_inventory=False, member_batch=None,
-                          use_member_direction=False, score_reads_together=False, brightness_request=None):
+                          use_member_direction=False, score_reads_together=False, brightness_request=None, contact_review=None):
     room_state(room)
     devices, receipts = indexed_power_changes(room["devices"], completed, latest)
     intent = choose_purpose or choose
@@ -124,6 +124,19 @@ def select_purpose_action(text, room, completed, latest, choose, *, choose_purpo
                               member_batch=member_batch if purpose == "operate" else None,
                               use_member_direction=use_member_direction)
     plan = {**plan, "inference_ms": elapsed + plan["inference_ms"]}
+    if contact_review and purpose == "operate" and plan["action"] == "clarify":
+        target = plan["target"]
+        contacts = {label for label, row in devices.items() if row["product_type"] in (7, 13)}
+        if contacts and (target in (None, "clarify") or target in contacts):
+            operation, cost = intent({"员工原话": text}, "员工指的是哪项具体操作？", SCOPED_ACTIONS[purpose])
+            plan["inference_ms"] += cost
+            if operation == "channel_write":
+                reviewed = contact_review(text, room)
+                plan["inference_ms"] += reviewed["inference_ms"]
+                if (reviewed["action"] in ("open_contact", "close_contact", "keep")
+                        and reviewed["target"] in contacts
+                        and (target not in contacts or reviewed["target"] == target)):
+                    return {**reviewed, "inference_ms": plan["inference_ms"]}
     if purpose == "read" and plan["action"] not in READ_ACTIONS:
         return {"target": None, "action": "clarify", "inference_ms": plan["inference_ms"]}
     if use_member_direction and plan["action"] in ("turn_on", "turn_off"):

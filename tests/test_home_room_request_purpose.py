@@ -88,6 +88,21 @@ def test_query_purpose_rejects_a_conflicting_write_suggestion(monkeypatch):
                                     lamp_members=False, member_batch=None, use_member_direction=False)
 
 
+@pytest.mark.parametrize("initial_target,expected", [("clarify", "close_contact"), ("面板2", "clarify")])
+def test_contact_review_preserves_a_known_target_and_accounts_for_all_scores(monkeypatch, initial_target, expected):
+    room = {**ROOM, "devices": [
+        {"label": label, "product_type": 13, "online": True, "state": {"channel_power": {"1": False}}}
+        for label in ("面板1", "面板2")]}
+    selector = Mock(return_value={"target": initial_target, "action": "clarify", "inference_ms": 25})
+    monkeypatch.setattr(purpose, "select_room_action", selector)
+    review = Mock(return_value={"target": "面板1", "action": "close_contact", "inference_ms": 17,
+                                "room_contact": {"channel": 1, "before": False, "goal": True}})
+    decide = Mock(side_effect=[("operate", 5), ("channel_write", 9)])
+    plan = purpose.select_purpose_action(RAW, room, [], None, Mock(), choose_purpose=decide, contact_review=review)
+    review.assert_called_once_with(RAW, room)
+    assert plan["action"] == expected and plan["inference_ms"] == 56
+
+
 def test_operate_skips_inventory_scoring_and_keeps_group_selection(monkeypatch):
     selector = Mock(return_value={"target": "灯1", "action": "turn_on", "inference_ms": 8})
     monkeypatch.setattr(purpose, "select_room_action", selector)

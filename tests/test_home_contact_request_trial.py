@@ -28,6 +28,41 @@ def test_choices_cover_each_registered_contact_in_both_directions():
     assert len(set(choices.values())) == len(choices) == 13
 
 
+def test_review_uses_complete_request_in_both_orders_and_checks_the_full_scope():
+    from home_contact_request import score_contact_request
+
+    raw = "  只动二路，其余原样。 "
+    rows = [{**row, "online": True} for row in small_room()]
+    label = rows[0]["label"]
+    calls = []
+    factor_answers = [label, 2, True, "single", label, 2, True, "clarify"]
+
+    def batch(questions):
+        calls.append(len(questions))
+        half = len(questions) // 2
+        for (state, q, forward), (again, q2, reverse) in zip(questions[:half], questions[half:], strict=True):
+            assert state == again and state["员工原话"] == raw and q == q2
+            assert list(forward) == list(reversed(reverse))
+        answers = [(label, 2), True] * 2 if half == 2 else factor_answers
+        return iter(answers), 20
+
+    result = score_contact_request(raw, rows, batch)
+    assert calls == [4, 8]
+    assert result["target"] == label and result["inference_ms"] == 40
+    assert result["room_contact"] == {"channel": 2, "goal": True, "before": False}
+    rows[0]["state"]["channel_power"]["2"] = True
+    assert score_contact_request(raw, rows, batch)["action"] == "keep"
+    factor_answers[-1] = "multiple"
+    assert score_contact_request(raw, rows, batch)["action"] == "clarify"
+    rows[0]["online"] = False
+    calls.clear()
+    assert score_contact_request(raw, rows, batch)["action"] == "clarify"
+    assert calls == [4]
+    rows[0]["state"]["channel_power"] = None
+    calls.clear()
+    assert score_contact_request(raw, rows, batch)["action"] == "clarify" and calls == []
+
+
 def test_duplicate_and_oversized_choice_spaces_are_rejected():
     first, second = small_room()
     with pytest.raises(ValueError, match="duplicate"):
