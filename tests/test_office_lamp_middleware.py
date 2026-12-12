@@ -289,7 +289,9 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
                       web_score_key_file=str(key), service_key="fixture", host="127.0.0.1", port=18770)
         self.binding.write_text(json.dumps(policy))
         name = "合成灯"
-        words = "  请关闭办公室的合成灯！  "
+        parts = [{"type": "text", "text": "  请关闭办公室的合成灯！"},
+                 {"type": "text", "text": " 其他灯保持原状。  "}]
+        words = "  请关闭办公室的合成灯！\n 其他灯保持原状。  "
         sampled = datetime.now(UTC).isoformat()
         row = dict(label="灯1", display_name=name, product_type=3, state={"power":True}, online=True)
         snap = dict(devices=[row], observed_at=sampled, absolute_lamp_power=True,
@@ -297,7 +299,7 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
         model = Mock(model_name="home-decision-9b", openai_api_base="http://127.0.0.1:18769/v1")
         model.invoke.return_value = AIMessage(content=json.dumps(dict(mode="advice",model="home-decision-9b",
             executed=False, target="灯1",action="turn_off", observed_at=sampled, inference_ms=17)))
-        request = SimpleNamespace(model=model,state={"messages":[HumanMessage(content=words,id="fresh")]})
+        request = SimpleNamespace(model=model,state={"messages":[HumanMessage(content=parts,id="fresh")]})
         receipt = dict(environment="fixture",lamp_name=name,target_handle=identity,message="fresh",
                        model_action="turn_off",requested_power=False,power_after=False,gateway_ack=True,
                        executed=True,status="power_observed")
@@ -516,6 +518,22 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
         frame, user = request.model.invoke.call_args.args[0]
         self.assertEqual(user.content,text)
         self.assertEqual(json.loads(frame.content.split("\n", 1)[1]), dict(snap, completed_power_changes=[], latest_change=None))
+
+    def test_invalid_employee_blocks_do_not_trigger_a_partial_command(self):
+        from langchain_core.messages import HumanMessage
+        from unittest.mock import Mock
+
+        self.binding.write_text(json.dumps(dict(actor="test-user", thread="test-thread", room_advice=True)))
+        model, read = Mock(), Mock()
+        first = {"type": "text", "text": "打开办公室演示灯"}
+        with patch.dict(self.route.__globals__, read_status=read):
+            for content in ([], [{"type": "text", "text": " "}], [first, {"type": "image_url", "image_url": {}}],
+                            [first, {"type": "text"}], [first, {"type": "text", "text": "灯" * 512}]):
+                with self.subTest(content=content):
+                    request = SimpleNamespace(model=model, state={"messages": [HumanMessage(content=content, id="m")]})
+                    self.assertIn("请用简短文字", self.route(request).result[0].content)
+        model.invoke.assert_not_called()
+        read.assert_not_called()
 
     def test_unconnected_socket_reports_nothing_sent(self):
         with socket.socket() as reserved:

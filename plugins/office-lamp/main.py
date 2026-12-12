@@ -1083,6 +1083,20 @@ def lamp_preview_command(policy, row, devices, action, history):
     return command
 
 
+def employee_text(content):
+    """Match the DGX provider's text-block representation in current and saved turns."""
+    if isinstance(content, list):
+        parts = []
+        for part in content:
+            if not isinstance(part, dict) or part.get("type") != "text" or not isinstance(part.get("text"), str):
+                return None
+            parts.append(part["text"])
+        content = "\n".join(parts)
+    if isinstance(content, str) and 1 <= len(content.strip()) <= 512:
+        return content
+    return None
+
+
 def preceding_batch(db, batch, policy, history):
     if len(history) >= 2 and isinstance(history[-1], AIMessage) and isinstance(history[-2], HumanMessage):
         return batch.reviewed_code(db, policy, history[-2].id, history[-1].content)
@@ -1095,15 +1109,18 @@ def named_restore_ref(history, db, batch, policy, name, handle):
         # A new employee message cannot authorize a write through this reader.
         for index in range(len(history) - 1, -1, -1):
             turn = history[index]
-            if isinstance(turn, HumanMessage) and isinstance(turn.content, str):
-                confirmed = re.fullmatch(r"确认批量 ([a-f0-9]{16})", turn.content.strip())
+            if isinstance(turn, HumanMessage):
+                text = employee_text(turn.content)
+                if text is None:
+                    continue
+                confirmed = re.fullmatch(r"确认批量 ([a-f0-9]{16})", text.strip())
                 code = confirmed[1] if confirmed else None
-                if turn.content.strip() == "确认执行":
+                if text.strip() == "确认执行":
                     code = preceding_batch(db, batch, policy, history[:index])
                 if not code and turn.id:
                     row = db.execute("SELECT code,plan FROM batches WHERE actor=? AND thread=? AND source=?",
                                      (policy["actor"], policy["thread"], turn.id)).fetchone()
-                    if row and json.loads(row["plan"]).get("text") == turn.content:
+                    if row and json.loads(row["plan"]).get("text") == text:
                         code = row["code"]
                 if code:
                     item = batch.latest_item(db, policy, name, handle, code)
@@ -2077,15 +2094,8 @@ def route(request):
     last = messages[-1] if messages else None
     if not isinstance(last, HumanMessage) or not last.id:
         return ModelResponse(result=[AIMessage(content="本次没有可核验的单灯请求。")])
-    text = last.content
-    if (
-        isinstance(text, list)
-        and len(text) == 1
-        and isinstance(text[0], dict)
-        and text[0].get("type") == "text"
-    ):
-        text = text[0].get("text")
-    if not isinstance(text, str) or not 1 <= len(text.strip()) <= 512:
+    text = employee_text(last.content)
+    if text is None:
         return chat_reply("请用简短文字说明办公室设备请求。")
     if policy.get("room_advice") is True:
         return route_room(request, policy, text, last.id, messages[:-1])
