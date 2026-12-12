@@ -45,21 +45,27 @@ def verify_gateway_address(gateway, interface):
     lan = matches[0]
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
         sock.bind((lan.address, 0))
-        for probe in PROBES:
-            sock.sendto(probe, (gateway.host, DISCOVERY_PORT))
-        deadline = time.monotonic() + 0.3
-        while (remaining := deadline - time.monotonic()) > 0:
-            sock.settimeout(remaining)
-            try:
-                payload, source = sock.recvfrom(4097)
-            except TimeoutError:
-                break
-            if source[0] == gateway.host:
-                candidate = parse_discovery(payload, source[0], lan)
-                if candidate is not None:
-                    if candidate != gateway:
-                        raise ValueError("gateway identity changed at its registered address")
-                    return True
+        started = time.monotonic()
+        # Retry the read-only identity probes within the existing 300 ms budget.
+        # Losing one UDP exchange would otherwise start a full three-second scan.
+        for offset in (0.15, 0.3):
+            deadline = started + offset
+            if time.monotonic() >= deadline:
+                continue
+            for probe in PROBES:
+                sock.sendto(probe, (gateway.host, DISCOVERY_PORT))
+            while (remaining := deadline - time.monotonic()) > 0:
+                sock.settimeout(remaining)
+                try:
+                    payload, source = sock.recvfrom(4097)
+                except TimeoutError:
+                    break
+                if source[0] == gateway.host:
+                    candidate = parse_discovery(payload, source[0], lan)
+                    if candidate is not None:
+                        if candidate != gateway:
+                            raise ValueError("gateway identity changed at its registered address")
+                        return True
     return False
 
 

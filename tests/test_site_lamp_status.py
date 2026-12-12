@@ -202,6 +202,41 @@ def test_directed_discovery_timeout_uses_full_resolution(monkeypatch):
     assert monitor.reader() == "10.0.0.3"
 
 
+@pytest.mark.parametrize("reply,expected_rounds", [("first", 1), ("second", 2), ("missing", 2), ("changed", 1)])
+def test_directed_identity_check_recovers_one_lost_probe_round_within_budget(monkeypatch, reply, expected_rounds):
+    from unittest.mock import MagicMock
+    from ldm.lan_interfaces import LanInterface
+
+    gateway = Gateway("10.0.0.2", "00:11:22:33:44:55", "demo", "1")
+    lan = LanInterface("10.0.0.1", site.ipaddress.IPv4Network("10.0.0.0/24"))
+    sock = MagicMock()
+    clock = [0.0]
+
+    def receive(_):
+        rounds = sock.sendto.call_count // len(site.PROBES)
+        if reply == "missing" or reply == "second" and rounds == 1:
+            clock[0] += sock.settimeout.call_args.args[0]
+            raise TimeoutError
+        identity = "different" if reply == "changed" else gateway.did
+        packet = f"ip:{gateway.host}\r\nmac:{gateway.mac}\r\ndid:{identity}\r\npid:1"
+        return packet.encode(), (gateway.host, site.DISCOVERY_PORT)
+
+    sock.recvfrom.side_effect = receive
+    monkeypatch.setattr(site.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(site, "lan_interfaces", lambda _: [lan])
+    monkeypatch.setattr(site.socket, "socket", lambda *_: MagicMock(__enter__=lambda _: sock))
+    if reply == "changed":
+        with pytest.raises(ValueError, match="identity changed"):
+            site.verify_gateway_address(gateway, None)
+    else:
+        assert site.verify_gateway_address(gateway, None) is (reply != "missing")
+    assert [call.args for call in sock.sendto.call_args_list] == [
+        (probe, (gateway.host, site.DISCOVERY_PORT)) for _ in range(expected_rounds) for probe in site.PROBES
+    ]
+    if reply == "missing":
+        assert clock[0] == pytest.approx(0.3)
+
+
 def test_named_turn_checks_current_state_and_gateway_scope_on_each_read(monkeypatch):
     import pytest
 
