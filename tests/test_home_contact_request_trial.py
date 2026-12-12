@@ -63,6 +63,44 @@ def test_review_uses_complete_request_in_both_orders_and_checks_the_full_scope()
     assert score_contact_request(raw, rows, batch)["action"] == "clarify" and calls == []
 
 
+def test_specialist_checks_factor_agreement_and_an_independent_address():
+    from home_contact_request import score_contact_request
+
+    rows = [{**row, "online": True} for row in small_room()]
+    label = rows[0]["label"]
+    raw = "  现在只合上墙面面板第二路。  "
+    forward = [label, 2, True, "single"]
+    reverse = forward.copy()
+
+    def batch(questions):
+        assert len(questions) == 8
+        for (state, prompt, options), (other, repeated, reversed_options) in zip(
+                questions[:4], questions[4:], strict=True):
+            assert state == other and state["员工原话"] == raw and prompt == repeated
+            assert list(options) == list(reversed(reversed_options))
+        return forward + reverse, 19
+
+    address = (label, 2)
+
+    def address_review(questions):
+        assert len(questions) == 4
+        assert all(state["员工原话"] == raw for state, _, _ in questions)
+        return [address, True] * 2, 7
+
+    def score():
+        return score_contact_request(raw, rows, batch, address_review=address_review)
+
+    assert score()["room_contact"] == {"channel": 2, "before": False, "goal": True}
+    address = (label, 1)
+    assert score() == {"target": "clarify", "action": "clarify", "inference_ms": 26}
+    for index, alternative in enumerate((rows[1]["label"], 1, False, "clarify")):
+        reverse[index] = alternative
+        assert score() == {"target": "clarify", "action": "clarify", "inference_ms": 19}
+        reverse[:] = forward
+    forward[3] = reverse[3] = "multiple"
+    assert score()["action"] == "clarify"
+
+
 def test_duplicate_and_oversized_choice_spaces_are_rejected():
     first, second = small_room()
     with pytest.raises(ValueError, match="duplicate"):

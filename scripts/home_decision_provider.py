@@ -259,8 +259,9 @@ class Scorer:
             from home_room_adapters import RoomAdapters
 
             member_path = getattr(self.args, "member_adapter", None)
-            self.room_adapters = RoomAdapters(engine.model, self.args.purpose_adapter, member_path)
-            if member_path:
+            contact_path = getattr(self.args, "contact_adapter", None)
+            self.room_adapters = RoomAdapters(engine.model, self.args.purpose_adapter, member_path, contact_path)
+            if member_path or contact_path:
                 engine.max_batch_size = 4
         if getattr(self.args, "choice_readout", False):
             from home_jev_choice_readout import enable_choice_readout
@@ -377,14 +378,17 @@ class Scorer:
         from home_contact_request import score_contact_request
 
         elapsed = 0
+        trained = getattr(self.args, "contact_adapter", None) is not None
 
-        def batch(questions):
+        def batch(questions, role="default"):
             nonlocal elapsed
-            answers, cost = self.option_votes(questions, "default")
+            answers, cost = self.option_votes(questions, role)
             elapsed += cost
             return answers, cost
 
         try:
+            if trained:
+                return score_contact_request(text, room["devices"], lambda q: batch(q, "contact"), address_review=batch)
             return score_contact_request(text, room["devices"], batch)
         except TiedDecision as tie:
             return {"target": "clarify", "action": "clarify", "inference_ms": elapsed + tie.elapsed_ms}
@@ -802,6 +806,8 @@ def main():
                         help="Score each registered lamp before accepting an exact power group.")
     parser.add_argument("--member-adapter", type=Path,
                         help="Score V4 lamp group members together with a dedicated LoRA and JEV head.")
+    parser.add_argument("--contact-adapter", type=Path,
+                        help="Use a contact-specific LoRA and JEV head for device, channel, direction and scope.")
     member_mode = parser.add_mutually_exclusive_group()
     member_mode.add_argument("--relation-members", action="store_true",
                              help="Score selection rule and registered references together before power direction.")
@@ -832,6 +838,8 @@ def main():
         args.purpose_adapter = args.curtain_adapter
     if args.member_adapter and (not args.purpose_adapter or args.score_lamp_members):
         parser.error("--member-adapter requires --purpose-adapter and replaces --score-lamp-members")
+    if args.contact_adapter and not (args.purpose_adapter and args.review_contact_requests and args.score_request_purpose):
+        parser.error("--contact-adapter requires room contact review and a purpose adapter")
     if (args.scope_only_members or args.relation_members) and not args.member_adapter:
         parser.error("Lamp scope scoring requires --member-adapter")
     if args.batch_kelvin_roles and not args.ground_room_kelvin:

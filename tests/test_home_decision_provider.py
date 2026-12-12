@@ -11,6 +11,22 @@ preview = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(preview)
 
 
+@pytest.mark.parametrize(("adapter", "role", "batch_size"), [(None, "default", 4), ("specialist", "contact", 8)])
+def test_contact_selection_uses_configured_readout(adapter, role, batch_size):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    scorer = object.__new__(preview.Scorer)
+    scorer.args = SimpleNamespace(contact_adapter=adapter)
+    scorer.option_votes = Mock(return_value=([None] * batch_size, 17))
+    room = {"devices": [{"label": "P", "product_type": 13, "online": True, "state": {"channel_power": {"1": False}}}]}
+    assert scorer.contact_selection("P 的一路怎么操作？", room)["action"] == "clarify"
+    [(args, _)] = scorer.option_votes.call_args_list
+    questions, requested_role = args
+    assert requested_role == role and len(questions) == batch_size
+    assert all(state["员工原话"] == "P 的一路怎么操作？" for state, _, _ in questions)
+
+
 @pytest.mark.parametrize(("length", "left_padding", "training", "extra", "optimized"), [
     (900, True, False, {}, True),
     (899, True, False, {}, False),

@@ -79,7 +79,7 @@ def factor_questions(text, devices):
     ]
 
 
-def score_contact_request(text, devices, batch):
+def score_contact_request(text, devices, batch, *, address_review=None):
     """Resolve one complete request. A disagreement costs no further model calls."""
     contacts = [row for row in devices if row["product_type"] in (7, 13)]
     ports = [row["state"].get("channel_power") for row in contacts]
@@ -89,31 +89,46 @@ def score_contact_request(text, devices, batch):
     if not contacts or not all(ports) or sum(map(len, ports)) + 3 > 16:
         return decision
 
-    def in_both_orders(questions):
+    def in_both_orders(questions, score):
         ordered = list(questions)
         reverse = [(state, question, dict(reversed(list(options.items()))))
                    for state, question, options in ordered]
-        answers, cost = batch(ordered + reverse)
+        answers, cost = score(ordered + reverse)
         decision["inference_ms"] += cost
         answers = list(answers)
         if len(answers) != len(ordered) * 2:
             raise ValueError("Incomplete contact scores")
         return answers[:len(ordered)], answers[len(ordered):]
 
-    first, second = in_both_orders(contact_request_questions(text, contacts))
-    address, goal = first
-    if first != second or not isinstance(address, tuple) or type(goal) is not bool:
+    if address_review is not None:
+        first, second = in_both_orders(factor_questions(text, contacts), batch)
+        if first != second or first[3] != "single":
+            return decision
+        label, channel, goal = first[:3]
+    else:
+        first, second = in_both_orders(contact_request_questions(text, contacts), batch)
+        address, goal = first
+        if first != second or not isinstance(address, tuple):
+            return decision
+        label, channel = address
+    row = next((r for r in contacts if r["label"] == label), None)
+    if row is None or type(goal) is not bool or type(channel) is not int:
         return decision
-    label, channel = address
-    row = next(r for r in contacts if r["label"] == label)
     before = row["state"]["channel_power"].get(str(channel))
     if row["online"] is not True or type(before) is not bool:
         return decision
-    first, second = in_both_orders(factor_questions(text, contacts))
-    scopes = (first[3], second[3])
-    if (first[:3] != [label, channel, goal] or second[:3] != first[:3]
-            or "single" not in scopes or any(scope not in ("single", "clarify") for scope in scopes)):
-        return decision
+    if address_review is not None:
+        # The specialist can agree with itself on the wrong output. Ask the operational
+        # adapter to identify the whole address and direction from the original request.
+        first, second = in_both_orders(contact_request_questions(text, contacts), address_review)
+        if first != second or first != [(label, channel), goal]:
+            return decision
+    if address_review is None:
+        first, second = in_both_orders(factor_questions(text, contacts), batch)
+        scopes = (first[3], second[3])
+        if (first[:3] != [label, channel, goal] or second[:3] != first[:3]
+                or "single" not in scopes or any(scope not in ("single", "clarify") for scope in scopes)):
+            return decision
     decision.update(target=label, request_purpose="operate")
     if before == goal:
         decision.update(action="keep", panel_part="channel", channel=channel)
