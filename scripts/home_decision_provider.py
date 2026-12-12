@@ -29,6 +29,7 @@ ROOM_BRIGHTNESS_PREFIX = "residential.room.observation.v5\n"
 REQUEST_PURPOSE_PREFIX = "residential.request.purpose.v1\n"
 SCENE_CATALOG_PREFIX = "residential.scene.catalog.v1\n"
 ROOM_WITH_SCENES_PREFIX = "residential.room.with_scenes.v1\n"
+INVENTORY_PLAN_PREFIX = "residential.room.inventory_plan.v1\n"
 SCENE_STEPS_PREFIX = "residential.scene.steps.v1\n"
 CHANNEL_OBSERVATION_PREFIX = "residential.channel.observation.v1\n"
 
@@ -47,11 +48,19 @@ def read_observation(messages):
     if len(messages) != 2 or len(frames) != 1:
         raise ValueError("one observation and one user turn required")
     if not frames[0].startswith((
-        REQUEST_PURPOSE_PREFIX, SCENE_CATALOG_PREFIX, ROOM_WITH_SCENES_PREFIX, SCENE_STEPS_PREFIX,
+        REQUEST_PURPOSE_PREFIX, SCENE_CATALOG_PREFIX, ROOM_WITH_SCENES_PREFIX, SCENE_STEPS_PREFIX, INVENTORY_PLAN_PREFIX,
         OBSERVATION_PREFIX, CURTAIN_OBSERVATION_PREFIX, DEVICE_QUERY_PREFIX,
         CHANNEL_OBSERVATION_PREFIX, ROOM_OBSERVATION_PREFIX, ROOM_INVENTORY_PREFIX, ROOM_GROUP_PREFIX, ROOM_HISTORY_PREFIX, ROOM_BRIGHTNESS_PREFIX,
     )):
         raise ValueError("unsupported residential observation schema")
+    if frames[0].startswith(INVENTORY_PLAN_PREFIX):
+        from home_room_selection import room_state
+
+        if messages[0].get("role") != "system" or messages[1].get("role") != "user":
+            raise ValueError("Expected the inventory followed by the employee turn")
+        room = json.loads(frames[0][len(INVENTORY_PLAN_PREFIX):])
+        room_state(room)
+        return {"inventory_plan": room}
     if frames[0].startswith(SCENE_STEPS_PREFIX):
         from home_registered_scene import validate_scene_steps
 
@@ -280,11 +289,14 @@ class Scorer:
             engine.max_batch_size = 2
         purpose_path = getattr(self.args, "purpose_adapter", None)
         scene_path = getattr(self.args, "scene_intent_adapter", None)
-        if purpose_path is not None or scene_path is not None:
+        plan_path = getattr(self.args, "plan_adapter", None)
+        if purpose_path is not None or scene_path is not None or plan_path is not None:
             from home_room_adapters import RoomAdapters
 
             member_path = getattr(self.args, "member_adapter", None)
             extra = {"scene_intent_path": scene_path} if scene_path is not None else {}
+            if plan_path is not None:
+                extra["plan_path"] = plan_path
             self.room_adapters = RoomAdapters(engine.model, purpose_path, member_path, **extra)
             if member_path:
                 engine.max_batch_size = 4
@@ -358,6 +370,33 @@ class Scorer:
                     "scene_routing_ms": scene["inference_ms"]}
         return {**scene, "observed_at": room["observed_at"],
                 "target": "scene" if scene["action"] == "run_scene" else "clarify"}
+
+    def inventory_plan(self, text, room):
+        from home_inventory_plan import axes, consistent_plan, coverage_question, curtain_goal_question, room_targets, steps
+        from home_room_request_purpose import purpose_question
+
+        lamps, curtain = room_targets(room)
+        elapsed = 0
+        plan = None
+        try:
+            purpose, elapsed = self.option_votes([purpose_question(text)], "purpose")
+            if next(purpose) == "operate":
+                questions = axes(text, lamps, curtain, False) + axes(text, lamps, curtain, True)
+                questions.extend(curtain_goal_question(text, lamps, curtain, reverse) for reverse in (False, True))
+                questions.extend(coverage_question(text, lamps, curtain, reverse) for reverse in (False, True))
+                role = "plan" if getattr(self.args, "plan_adapter", None) else "default"
+                votes, extra = self.option_votes(questions, role)
+                elapsed += extra
+                results = tuple(votes)
+                if results[-2:] == ("supported", "supported"):
+                    plan = consistent_plan(results[:-2])
+        except TiedDecision as tie:
+            plan = None
+            elapsed += tie.elapsed_ms
+        changes = steps(plan, curtain)
+        return {"mode": "advice", "model": MODEL, "executed": False, "inference_ms": elapsed,
+                "observed_at": room["observed_at"], "target": "room" if changes else None,
+                "action": "propose_plan" if changes else "clarify", "steps": changes}
 
     def score_scene_steps(self, text, frame):
         from home_registered_scene import scene_step_options
@@ -768,6 +807,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if observation is None:
                 result = self.server.score(text, reference)
+            elif "inventory_plan" in observation:
+                result = self.server.score.inventory_plan(text, observation["inventory_plan"])
             elif "scene_catalog" in observation:
                 result = self.server.score.room_with_scenes(text, observation)
             elif "scene_steps" in observation:
@@ -855,6 +896,8 @@ def main():
                         help="Use a separate LoRA and JEV head on the resident base for V4 intent and receipt selection.")
     parser.add_argument("--scene-intent-adapter", type=Path,
                         help="Use a separate LoRA and JEV head to recognize requests to run a registered scene.")
+    parser.add_argument("--plan-adapter", type=Path,
+                        help="Use a separate LoRA and JEV head for the inventory plan scoring questions.")
     parser.add_argument("--score-lamp-members", action="store_true",
                         help="Score each registered lamp before accepting an exact power group.")
     parser.add_argument("--member-adapter", type=Path,
@@ -877,6 +920,8 @@ def main():
     parser.add_argument("--review-room-inventory", action="store_true",
                         help="Corroborate a possible inventory read when a V4 purpose vote selects help or hold.")
     args = parser.parse_args()
+    if args.plan_adapter and not args.purpose_adapter:
+        parser.error("--plan-adapter needs --purpose-adapter for the independent intent score")
     if args.score_room_reads_together and not args.score_request_purpose:
         parser.error("--score-room-reads-together needs --score-request-purpose")
     if args.review_room_inventory and not args.score_request_purpose:
