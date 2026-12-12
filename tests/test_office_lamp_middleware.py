@@ -1817,6 +1817,111 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
                     saved = db.execute("SELECT data FROM batch_items WHERE code=? AND seq=0", (code,)).fetchone()
                     self.assertIs(json.loads(saved[0])["gateway_ack"], True)
 
+    def test_group_contact_scores_overlap_readback_but_writes_require_the_prior_receipt(self):
+        from contextlib import closing
+        from datetime import UTC, datetime
+        from office_middleware_test import room_batch as batch
+        from office_middleware_test.lamp_score_receipt import policy_context, verify_channel
+
+        ns = self.route.__globals__
+        raw = "  那两路触点都请断开。  "
+        label = "双路继电器1"
+        key = self.binding.with_suffix(".key")
+        key.write_bytes(b"synthetic-batch-channel-key" * 2)
+        digest = "a" * 64
+        policy = dict(actor="test-user", thread="test-thread", host="127.0.0.1", service_key="fixture",
+                      channel_control=True, channel_web_score_key_file=str(key), channel_policy_sha256=digest,
+                      room_batch_contacts=[[label, 1], [label, 2]])
+        snapshot = dict(observed_at=datetime.now(UTC).isoformat(), devices=[
+            dict(product_type=7, label=label, online=True, state={"channel_power": {"1": True, "2": True}})])
+        plan = dict(action="open_contact", group="全部双路继电器", text=raw,
+                    members=[dict(label=label, channel=str(i)) for i in (1, 2)])
+        for case in ("complete", "no_ack", "sibling_changed", "wrong_model_channel", "model_failure", "stale"):
+            with self.subTest(case=case), closing(batch.database()) as db:
+                posts, scores, reads, errors = [], [], [], []
+                pending_readback = threading.Event()
+                second_score = threading.Event()
+                expired = threading.Event()
+
+                def read(_policy, **options):
+                    if options.get("room"):
+                        return snapshot
+                    reads.append(options["channel"])
+                    return False
+
+                def score(_request, frame, text):
+                    schema, body = frame.split("\n", 1)
+                    state = json.loads(body)
+                    number = state["channel"]
+                    self.assertEqual((text, schema), (raw, "residential.channel.observation.v1"))
+                    self.assertNotIn("goal_closed", state)
+                    scores.append((number, state["contact_closed"]))
+                    if number == 2:
+                        self.assertTrue(pending_readback.wait(3))
+                        second_score.set()
+                        if case == "model_failure":
+                            raise RuntimeError("synthetic model unavailable")
+                        if case == "wrong_model_channel":
+                            state["channel"] = 1
+                    action = "open_contact" if state["contact_closed"] else "keep"
+                    return SimpleNamespace(text=json.dumps(dict(**state, mode="advice", model="home-decision-9b",
+                        model_action=action, executed=False, inference_ms=2)))
+
+                class Field(BaseHTTPRequestHandler):
+                    def log_message(self, *_):
+                        pass
+
+                    def do_POST(self):
+                        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                        ctx = policy_context(policy["actor"], policy["thread"], body["message"], raw, digest)
+                        advice = verify_channel(key, body["advice"], ctx)
+                        number = advice["channel"]
+                        posts.append(number)
+                        if self.path != "/channel-turn" or body["text"] != raw or advice["goal_closed"] is not False:
+                            errors.append("wrong field request")
+                        if number == 1:
+                            pending_readback.set()
+                            if not second_score.wait(3):
+                                errors.append("next score did not start during readback")
+                            if case == "stale":
+                                expired.set()
+                        else:
+                            with closing(batch.database()) as field_db:
+                                row = field_db.execute("SELECT i.data FROM batch_items i JOIN batches b ON i.code=b.code "
+                                    "WHERE b.source=? AND i.seq=0", (case,)).fetchone()
+                            if not row or json.loads(row[0]).get("gateway_ack") is not True:
+                                errors.append("second write preceded the recorded first receipt")
+                        changed = advice["contact_closed"]
+                        ack = case != "no_ack"
+                        receipt = dict(environment="fixture", message=body["message"], label=label, channel=number,
+                            requested_closed=False, contact_before=changed, contact_after=False,
+                            model_action=advice["model_action"], status="contact_observed" if changed else "already_at_state",
+                            gateway_ack=ack, other_contacts_unchanged=(case != "sibling_changed"),
+                            executed=(True if ack else None) if changed else False)
+                        self.send_response(200)
+                        self.end_headers()
+                        self.wfile.write(json.dumps(receipt).encode())
+
+                with HTTPServer(("127.0.0.1", 0), Field) as server:
+                    policy["port"] = server.server_port
+                    worker = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+                    worker.start()
+                    try:
+                        with patch.dict(ns, read_status=read, score_advice=score, registered_model=lambda *_: True,
+                                        room_sample_current=lambda _: not expired.is_set()):
+                            ns["execute_room_batch"](object(), policy, case, [], reviewed_plan=plan)
+                            ns["execute_room_batch"](object(), policy, case, [], reviewed_plan=plan)
+                    finally:
+                        server.shutdown()
+                        worker.join()
+                success = case in ("complete", "stale")
+                self.assertEqual(errors, [])
+                self.assertEqual(posts, [1, 2] if success else [1])
+                self.assertEqual(scores, [(1, True), (2, True)] + ([(2, False)] if case == "stale" else []))
+                self.assertEqual(reads, [(label, "2")] if case == "stale" else [])
+                state, = db.execute("SELECT state FROM batches WHERE source=?", (case,)).fetchone()
+                self.assertEqual(state, "complete" if success else "requires_review")
+
     def test_room_curtain_without_employee_signer_uses_original_words_and_expected_goal(self):
         from datetime import datetime, timezone
         from unittest.mock import Mock

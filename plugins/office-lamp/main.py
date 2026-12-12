@@ -13,6 +13,7 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from pathlib import Path
@@ -435,8 +436,19 @@ def channel_advice(request, policy, text, command, message, *, closed=None):
                                 verb == "闭合", closed=closed)
 
 
+def channel_observation(device, index, number, closed):
+    return {"device_kind": "relay_channel" if device == "双路继电器" else "panel_channel",
+            "device_index": index, "channel": number, "online": True, "contact_closed": closed}
+
+
+def query_channel_model(request, text, observed):
+    frame = "residential.channel.observation.v1\n" + json.dumps(observed)
+    result = json.loads(score_advice(request, frame, text).text)
+    return result if isinstance(result, dict) else {}
+
+
 def score_channel_target(request, policy, text, message, label, device, index, number, goal, *,
-                         closed=None, reviewed_member=False):
+                         closed=None, reviewed_member=False, prepared=None, after_submit=None):
     if device == "双路继电器" and number > 2:
         return "双路继电器只支持第 1 或第 2 路。"
     if closed is None:
@@ -445,14 +457,9 @@ def score_channel_target(request, policy, text, message, label, device, index, n
         return closed
     if not registered_model(request, policy):
         return "当前会话未连接登记的 DGX 住宅模型。"
-    observed = {
-        "device_kind": "relay_channel" if device == "双路继电器" else "panel_channel",
-        "device_index": index, "channel": number, "online": True, "contact_closed": closed,
-    }
-    frame = "residential.channel.observation.v1\n" + json.dumps(observed)
+    observed = channel_observation(device, index, number, closed)
     try:
-        response = score_advice(request, frame, text)
-        result = json.loads(response.text)
+        result = query_channel_model(request, text, observed) if prepared is None else prepared
         if (
             not isinstance(result, dict) or result.get("mode") != "advice"
             or result.get("model") != "home-decision-9b" or result.get("executed") is not False
@@ -470,7 +477,8 @@ def score_channel_target(request, policy, text, message, label, device, index, n
     if policy.get("channel_control") is True:
         if reviewed_member:
             result = {**result, "goal_closed": goal}
-        return request_channel_change(policy, message, text, label, number, goal, result)
+        return request_channel_change(policy, message, text, label, number, goal, result,
+                                      after_submit=after_submit)
     decision = {"keep": "保持", "close_contact": "闭合", "open_contact": "断开"}[expected]
     return prefix + f"DGX 建议{decision}，推理 {result['inference_ms']} 毫秒。通道操作仅供预览，未向网关发令。"
 
@@ -502,7 +510,7 @@ def execute_room_contact(policy, message, text, snapshot, row, result, *, receip
     return chat_reply(request_channel_change(policy, message, text, label, number, goal, advice, **extra))
 
 
-def request_channel_change(policy, message, text, label, number, goal, advice, *, receipt_out=None):
+def request_channel_change(policy, message, text, label, number, goal, advice, *, receipt_out=None, after_submit=None):
     from .lamp_score_receipt import CHANNEL, ROOM_CHANNEL, policy_context, sign, verify_channel
 
     if policy.get("host") not in LOCAL_HOSTS:
@@ -528,6 +536,8 @@ def request_channel_change(policy, message, text, label, number, goal, advice, *
             json.dumps(body).encode(),
             {"Authorization": "Bearer " + policy["service_key"], "Content-Type": "application/json"},
         )
+        if after_submit is not None:
+            after_submit()
         response = conn.getresponse()
         if response.status == 403:
             return f"{label}第 {number} 路没有本次操作的有效现场授权。"
@@ -1150,11 +1160,11 @@ def execute_room_batch(request, policy, reference, history, *, reviewed_plan):
 
 
 def _execute_room_batch(request, policy, reference, history, plan, timing, started):
-    from contextlib import closing
+    from contextlib import ExitStack, closing
     from . import room_batch as batch
     from .lamp_score_receipt import named_command
 
-    with closing(batch.database()) as db:
+    with closing(batch.database()) as db, ExitStack() as resources:
         code = batch.start_confirmed(db, policy, reference, plan)
         if code is None:
             return chat_reply("这份批量指令已处理、已过期或属于另一会话。请核对原回执。")
@@ -1253,6 +1263,23 @@ def _execute_room_batch(request, policy, reference, history, plan, timing, start
         summaries = []
         successful = True
         pending_scores = {}
+        if not lights and len(steps) > 1:
+            contact_worker = ThreadPoolExecutor(max_workers=1)
+            resources.callback(contact_worker.shutdown, wait=False, cancel_futures=True)
+
+        def start_contact_score(index):
+            # Only inference runs on the worker. The main loop saves the preceding
+            # ACK and sibling readback before signing or dispatching another write.
+            try:
+                if room_sample_current(snapshot) and registered_model(request, policy):
+                    _, (_, device, device_index, number), _, closed = steps[index]
+                    observed = channel_observation(device, device_index, number, closed)
+                    child = batch.child_id(code, index)
+                    pending_scores[child] = contact_worker.submit(
+                        copy_context().run, query_channel_model, request, employee_text, observed
+                    )
+            except Exception as exc:
+                logging.getLogger(__name__).warning("Cannot start next contact score (%s)", type(exc).__name__)
 
         def score_next_lamp(index):
             _, cmd, _, observed = steps[index]
@@ -1325,8 +1352,21 @@ def _execute_room_batch(request, policy, reference, history, plan, timing, start
                 if isinstance(reason, str) and reason in BATCH_STOP_REASONS:
                     missing_status = reason
             else:
+                prepared = None
+                future = pending_scores.pop(child, None)
+                if future is not None:
+                    try:
+                        prepared = future.result()
+                    except Exception as exc:
+                        logging.getLogger(__name__).warning("Next contact score unavailable (%s)", type(exc).__name__)
+                        prepared = {}
+                    if not room_sample_current(snapshot):
+                        # Obtain a new observation and score together before signing.
+                        observed, prepared = None, None
+                next_score = partial(start_contact_score, index + 1) if index + 1 < len(steps) else None
                 output = score_channel_target(request, policy, employee_text, child, *target, goal,
-                                              closed=observed, reviewed_member=True)
+                                              closed=observed, reviewed_member=True, prepared=prepared,
+                                              after_submit=next_score)
             try:
                 receipt = json.loads(output.rsplit("\n\n", 1)[-1])
                 if (not isinstance(receipt, dict) or receipt.get("message") != child
