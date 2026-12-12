@@ -1244,18 +1244,18 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
             context = lamp_context("employee", "room", "lamp-child", lamp_cmd, named["target_handle"])
             self.assertEqual(verify_named(key, signed, context, named["name"])["model_action"], "turn_off")
 
-            cmd = "断开办公室开关面板3第2路触点"
             capture.return_value = SimpleNamespace(text=json.dumps({
                 **common, "model_action": "open_contact", "device_kind": "panel_channel",
                 "device_index": 3, "channel": 2, "online": True, "contact_closed": True,
             }))
-            reply = ns["channel_advice"](object(), policy, cmd, ns["CHANNEL_COMMAND"].fullmatch(cmd),
-                                         "panel-child", closed=True, employee_text=raw)
+            reply = ns["score_channel_target"](object(), policy, raw, "panel-child", "开关面板3",
+                                               "开关面板", 3, 2, False, closed=True, reviewed_member=True)
             self.assertEqual(reply, "模拟现场回执")
             _, frame, utterance = capture.call_args.args
             self.assertEqual(utterance, raw)
             self.assertEqual(json.loads(frame.split("\n", 1)[1])["channel"], 2)
-            self.assertEqual(field.call_args.args[1:6], ("panel-child", cmd, "开关面板3", 2, False))
+            self.assertEqual(field.call_args.args[1:6], ("panel-child", raw, "开关面板3", 2, False))
+            self.assertIs(field.call_args.args[-1]["goal_closed"], False)
 
     def test_batch_keeps_member_failure_reason_and_stops_before_second_device(self):
         from datetime import UTC, datetime

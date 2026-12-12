@@ -429,23 +429,29 @@ def score_advice(request, frame, text):
     )
 
 
-def channel_advice(request, policy, text, command, message, *, closed=None, employee_text=None):
+def channel_advice(request, policy, text, command, message, *, closed=None):
     verb, label, device, index, number = command.groups()
-    if device == "双路继电器" and int(number) > 2:
+    return score_channel_target(request, policy, text, message, label, device, int(index), int(number),
+                                verb == "闭合", closed=closed)
+
+
+def score_channel_target(request, policy, text, message, label, device, index, number, goal, *,
+                         closed=None, reviewed_member=False):
+    if device == "双路继电器" and number > 2:
         return "双路继电器只支持第 1 或第 2 路。"
     if closed is None:
-        closed = read_status(policy, all_devices=True, channel=(label, number))
+        closed = read_status(policy, all_devices=True, channel=(label, str(number)))
     if type(closed) is not bool:
         return closed
     if not registered_model(request, policy):
         return "当前会话未连接登记的 DGX 住宅模型。"
     observed = {
         "device_kind": "relay_channel" if device == "双路继电器" else "panel_channel",
-        "device_index": int(index), "channel": int(number), "online": True, "contact_closed": closed,
+        "device_index": index, "channel": number, "online": True, "contact_closed": closed,
     }
     frame = "residential.channel.observation.v1\n" + json.dumps(observed)
     try:
-        response = score_advice(request, frame, text if employee_text is None else employee_text)
+        response = score_advice(request, frame, text)
         result = json.loads(response.text)
         if (
             not isinstance(result, dict) or result.get("mode") != "advice"
@@ -456,15 +462,16 @@ def channel_advice(request, policy, text, command, message, *, closed=None, empl
             raise ValueError("Channel receipt mismatch")
     except (APIError, OSError, ValueError, AttributeError, TypeError):
         return "未取得与本次通道读数匹配的 DGX 评分。"
-    requested = verb == "闭合"
-    expected = "keep" if closed == requested else ("close_contact" if requested else "open_contact")
+    expected = "keep" if closed == goal else ("close_contact" if goal else "open_contact")
     before = "闭合" if closed else "断开"
     prefix = f"{label}第 {number} 路当前{before}。"
     if result.get("model_action") != expected:
         return prefix + "DGX 建议与原话或当前状态不一致，未发令。"
     if policy.get("channel_control") is True:
-        return request_channel_change(policy, message, text, label, int(number), requested, result)
-    decision = "保持" if expected == "keep" else verb
+        if reviewed_member:
+            result = {**result, "goal_closed": goal}
+        return request_channel_change(policy, message, text, label, number, goal, result)
+    decision = {"keep": "保持", "close_contact": "闭合", "open_contact": "断开"}[expected]
     return prefix + f"DGX 建议{decision}，推理 {result['inference_ms']} 毫秒。通道操作仅供预览，未向网关发令。"
 
 
@@ -1185,10 +1192,13 @@ def _execute_room_batch(request, policy, reference, history, plan, timing, start
                         steps.append((name, cmd, restore, observed if binding is not None or use_room_score else None))
                     else:
                         name = item["label"] + "第" + item["channel"] + "路"
-                        cmd = ("闭合办公室" if goal else "断开办公室") + name + "触点"
-                        if not CHANNEL_COMMAND.fullmatch(cmd):
-                            raise ValueError("Invalid channel")
-                        steps.append((name, cmd, None, row["state"]["channel_power"][item["channel"]]))
+                        device = {7: "双路继电器", 13: "开关面板"}[row["product_type"]]
+                        address = re.fullmatch(re.escape(device) + r"([1-9][0-9]?)", item["label"])
+                        channel = int(item["channel"])
+                        if not address or not 1 <= channel <= (2 if row["product_type"] == 7 else 6):
+                            raise ValueError("Invalid registered channel address")
+                        contact = (item["label"], device, int(address[1]), channel)
+                        steps.append((name, contact, None, row["state"]["channel_power"][item["channel"]]))
             except (OSError, KeyError, TypeError, ValueError):
                 batch.finish(db, code, "held")
                 return chat_reply("有成员的绑定、当前读数或恢复回执不匹配，整批未发送。")
@@ -1239,7 +1249,7 @@ def _execute_room_batch(request, policy, reference, history, plan, timing, start
                 logging.getLogger(__name__).warning("Next lamp score unavailable (%s)", type(exc).__name__)
                 pending_scores[child] = "本次未取得下一盏灯的 DGX 评分。"
 
-        for index, (name, cmd, restore, room_observation) in enumerate(steps):
+        for index, (name, target, restore, room_observation) in enumerate(steps):
             child = batch.child_id(code, index)
             missing_status = "unverified"
             observed = room_observation if room_observation is not None and room_sample_current(snapshot) else None
@@ -1251,6 +1261,7 @@ def _execute_room_batch(request, policy, reference, history, plan, timing, start
                 continue
             batch.insert_item(db, code, index, {"message": child, "status": "started"})
             if lights:
+                cmd = target
                 # Score one member ahead after the current POST. Only this loop can send
                 # another POST, after storing and checking the previous field receipt.
                 next_score = None
@@ -1296,8 +1307,8 @@ def _execute_room_batch(request, policy, reference, history, plan, timing, start
                 if isinstance(reason, str) and reason in BATCH_STOP_REASONS:
                     missing_status = reason
             else:
-                output = channel_advice(request, policy, cmd, CHANNEL_COMMAND.fullmatch(cmd), child,
-                                        closed=observed, employee_text=employee_text)
+                output = score_channel_target(request, policy, employee_text, child, *target, goal,
+                                              closed=observed, reviewed_member=True)
             try:
                 receipt = json.loads(output.rsplit("\n\n", 1)[-1])
                 if (not isinstance(receipt, dict) or receipt.get("message") != child

@@ -8,8 +8,10 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from datetime import UTC, datetime
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -89,8 +91,8 @@ def body(cfg, row, message, goal, before, *, number=2, room_text=None):
     return {**req, "advice": scores.sign(cfg["channel_web_score_key_file"], advice, ctx, domain)}
 
 
-@pytest.mark.parametrize("from_room", [False, True])
-def test_http_gateway_change_restore_and_scope(contact, tmp_path, monkeypatch, from_room):
+@pytest.fixture
+def contact_http(contact, tmp_path, monkeypatch):
     cfg, row, _ = contact
     suffix = site.TYPES[row["product_type"]][1]
     target, sibling = "2-" + suffix, "1-" + suffix
@@ -137,42 +139,121 @@ def test_http_gateway_change_restore_and_scope(contact, tmp_path, monkeypatch, f
                 conn.close()
 
         try:
-            close = body(cfg, row, "m1", True, False, room_text="  二号输出现在接上。 " if from_room else None)
-            assert post(close, "Bearer wrong")[0] == 403
-            for bad in (
-                {**close, "actor": "other"},
-                {**close, "text": "闭合办公室所有触点"},
-                {**close, "message": "unsigned"},
-                body(cfg, row, "other-contact", True, False, number=1, room_text="接上第一路" if from_room else None),
-            ):
-                assert post(bad)[0] == 403
-            assert not frames
-            with ThreadPoolExecutor(max_workers=3) as pool:
-                results = list(pool.map(post, [close] * 3))
-            assert all(r[0] == 200 for r in results)
-            assert len(frames) == 1
-            applied = post(close)[1]
-            assert applied["status"] == "contact_observed" and applied["gateway_ack"] is True
-            assert (
-                applied["executed"] is True
-                and applied["contact_after"]
-                and applied["other_contacts_unchanged"]
-            )
-            assert post(body(cfg, row, "held", False, False))[1]["status"] == "state_changed"
-            assert post(body(cfg, row, "keep", True, True))[1]["status"] == "already_at_state"
-            assert post(body(cfg, row, "m1", False, True))[0] == 403
-            restored = post(body(cfg, row, "restore", False, True, room_text="再分断二号输出" if from_room else None))[1]
-            assert (
-                restored["gateway_ack"]
-                and restored["contact_after"] is False
-                and restored["other_contacts_unchanged"]
-            )
-            assert gateway.nodes[0]["params"] == baseline and len(frames) == 2
-            cfg_path.write_text(json.dumps({k: v for k, v in cfg.items() if k != "channel_policy_sha256"}))
-            assert post(close)[0] == 403
+            yield cfg, row, cfg_path, gateway, frames, post, baseline, service
         finally:
             service.shutdown()
             worker.join()
+
+
+@pytest.mark.parametrize("from_room", [False, True])
+def test_http_gateway_change_restore_and_scope(contact_http, from_room):
+    cfg, row, cfg_path, gateway, frames, post, baseline, _ = contact_http
+    close = body(cfg, row, "m1", True, False, room_text="  二号输出现在接上。 " if from_room else None)
+    assert post(close, "Bearer wrong")[0] == 403
+    for bad in (
+        {**close, "actor": "other"},
+        {**close, "text": "闭合办公室所有触点"},
+        {**close, "message": "unsigned"},
+        body(cfg, row, "other-contact", True, False, number=1, room_text="接上第一路" if from_room else None),
+    ):
+        assert post(bad)[0] == 403
+    assert not frames
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        results = list(pool.map(post, [close] * 3))
+    assert all(r[0] == 200 for r in results)
+    assert len(frames) == 1
+    applied = post(close)[1]
+    assert applied["status"] == "contact_observed" and applied["gateway_ack"] is True
+    assert (
+        applied["executed"] is True
+        and applied["contact_after"]
+        and applied["other_contacts_unchanged"]
+    )
+    assert post(body(cfg, row, "held", False, False))[1]["status"] == "state_changed"
+    assert post(body(cfg, row, "keep", True, True))[1]["status"] == "already_at_state"
+    assert post(body(cfg, row, "m1", False, True))[0] == 403
+    restored = post(body(cfg, row, "restore", False, True, room_text="再分断二号输出" if from_room else None))[1]
+    assert (
+        restored["gateway_ack"]
+        and restored["contact_after"] is False
+        and restored["other_contacts_unchanged"]
+    )
+    assert gateway.nodes[0]["params"] == baseline and len(frames) == 2
+    cfg_path.write_text(json.dumps({k: v for k, v in cfg.items() if k != "channel_policy_sha256"}))
+    assert post(close)[0] == 403
+
+
+def test_employee_group_channel_scores_and_field_receive_identical_words(contact_http, tmp_path, monkeypatch):
+    pytest.importorskip("moss_harness")
+    from langchain_core.messages import HumanMessage, SystemMessage
+
+    cfg, row, cfg_path, gateway, frames, post, baseline, service = contact_http
+    source = ROOT / "plugins/office-lamp/main.py"
+    spec = importlib.util.spec_from_file_location("contact_group_plugin", source, submodule_search_locations=[str(source.parent)])
+    web = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, web)
+    spec.loader.exec_module(web)
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    registration = site.channel_policy_path(cfg)
+    doc = json.loads(registration.read_bytes())
+    doc["contacts"].append({**row, "channel": 1})
+    registration.write_text(json.dumps(doc))
+    cfg["channel_policy_sha256"] = hashlib.sha256(registration.read_bytes()).hexdigest()
+    cfg_path.write_text(json.dumps(cfg))
+    label = row["label"]
+    family, wire, _ = site.TYPES[row["product_type"]]
+    raw = "  请把这组" + family + "上的所有路都接通，已经通的维持现状。 " + "保持其他房间的设置。" * 25
+    assert 256 < len(raw) < 512
+    policy = dict(cfg, channel_control=True, room_batch_contacts=[[label, 1], [label, 2]],
+                  host="127.0.0.1", port=service.server_port, service_key=service.auth.decode().split()[1])
+    current = {"label": label, "product_type": row["product_type"], "online": True,
+               "state": {"channel_power": {"1": True, "2": False}}}
+    snapshot = {"devices": [current], "observed_at": datetime.now(UTC).isoformat()}
+    monkeypatch.setattr(web, "read_status", lambda _policy, *, room: snapshot)
+    monkeypatch.setattr(web, "registered_model", lambda *_: True)
+    scored, sent = [], []
+
+    def invoke(messages, *, config):
+        system, human = messages
+        assert isinstance(system, SystemMessage) and isinstance(human, HumanMessage)
+        schema, observation = system.content.split("\n", 1)
+        assert schema == "residential.channel.observation.v1" and human.content == raw
+        state = json.loads(observation)
+        scored.append((state["channel"], human.content))
+        return SimpleNamespace(text=json.dumps(dict(state, model="home-decision-9b", mode="advice", executed=False,
+            inference_ms=1, model_action="keep" if state["contact_closed"] else "close_contact")))
+
+    original_post = http.client.HTTPConnection.request
+    def capture(conn, method, url, body=None, headers=None, **kw):
+        if url == "/channel-turn":
+            sent.append(json.loads(body))
+        return original_post(conn, method, url, body, headers or {}, **kw)
+
+    monkeypatch.setattr(http.client.HTTPConnection, "request", capture)
+    plan = dict(group="全部" + family, action="close_contact", text=raw,
+                members=[{"label": label, "channel": str(n)} for n in (1, 2)])
+    args = (SimpleNamespace(model=SimpleNamespace(invoke=invoke)), policy, "employee-confirmed", [])
+    reply = web.execute_room_batch(*args, reviewed_plan=plan).result[0]
+    assert reply.response_metadata["office_batch_timing"]["verified_writes"] == 1, reply.content
+    assert scored == [(1, raw), (2, raw)]
+    assert [(r["text"], r["advice"]["goal_closed"], r["advice"]["channel"]) for r in sent] == [(raw, True, 1), (raw, True, 2)]
+    assert "已处理" in web.execute_room_batch(*args, reviewed_plan=plan).result[0].content
+    assert len(frames) == 1 and len(sent) == 2 and sent[0]["message"] != sent[1]["message"]
+    assert post({**sent[1], "text": raw.strip()})[0] == 403
+    assert gateway.nodes[0]["params"] == {"1-" + wire: True, "2-" + wire: True}
+    for wrong_goal, wrong_action in [(False, "keep"), (True, "close_contact")]:
+        # The first channel is already closed. Even a valid signature must
+        # not turn a contradictory decision into a no-op or an extra write.
+        forged = body(cfg, row, "inconsistent", wrong_goal, True, number=1, room_text=raw)
+        advice = dict(forged["advice"], model_action=wrong_action)
+        for field in ("issued_at", "receipt_context", "signature"):
+            del advice[field]
+        context = scores.policy_context(cfg["actor"], cfg["thread"], "inconsistent", raw, cfg["channel_policy_sha256"])
+        forged["advice"] = scores.sign(cfg["channel_web_score_key_file"], advice, context, scores.ROOM_CHANNEL)
+        assert post(forged)[0] == 403
+    assert post(body(cfg, row, "oversize", False, True, room_text="开" * 513))[0] == 403
+    assert post(body(cfg, row, "restore-group-test", False, True, room_text="把二号输出还原"))[1]["gateway_ack"]
+    assert gateway.nodes[0]["params"] == baseline and len(frames) == 2
 
 
 def test_sibling_change_ack_loss_and_read_only_reconciliation(contact):

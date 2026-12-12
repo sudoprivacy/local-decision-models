@@ -146,7 +146,7 @@ def channel_turn(config, request, still_enrolled, *, connect=registered_reader, 
         or not isinstance(request["message"], str)
         or not 0 < len(request["message"]) <= 200
         or not isinstance(request["text"], str)
-        or len(request["text"]) > 256
+        or not 1 <= len(request["text"]) <= 512
         or not still_enrolled()
     ):
         raise PermissionError("Request outside contact grant")

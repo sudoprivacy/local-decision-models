@@ -223,11 +223,11 @@ def verify_channel(key_file, advice, context):
         or type(advice["contact_closed"]) is not bool
     ):
         raise ValueError("Invalid channel observation")
-    if from_room and (
-        type(advice["goal_closed"]) is not bool or advice["goal_closed"] == advice["contact_closed"]
-        or advice["model_action"] != ("close_contact" if advice["goal_closed"] else "open_contact")
-    ):
-        raise ValueError("Contact goal differs from the room model action")
+    if from_room:
+        goal = advice["goal_closed"]
+        expected = "keep" if goal is advice["contact_closed"] else ("close_contact" if goal else "open_contact")
+        if type(goal) is not bool or advice["model_action"] != expected:
+            raise ValueError("Contact goal differs from the room model action")
     return advice
 
 
