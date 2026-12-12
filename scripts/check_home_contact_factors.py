@@ -72,16 +72,28 @@ def main():
     parser.add_argument("--model", required=True)
     parser.add_argument("--adapter", required=True)
     parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--field-fixture", type=Path, help="Private frozen device rows and scripted requests")
+    parser.add_argument("--only-field", action="store_true")
     args = parser.parse_args()
+    if args.only_field and args.field_fixture is None:
+        parser.error("--only-field requires a frozen --field-fixture")
     engine = load_engine(args.model, args.adapter)
     engine.template.truncation_strategy = "raise"
     engine.max_batch_size = 4
     suite = cases() + wide_cases() + [("additional", text, expected) for text, expected in extra_cases()]
-    if len({text for _, text, _ in suite}) != len(suite):
+    rooms = {"previous": test_room(), "new": test_room(), "wide": wide_room(), "additional": wide_room()}
+    if args.field_fixture:
+        field = json.loads(args.field_fixture.read_bytes())
+        rooms["field"] = field["devices"]
+        if args.only_field:
+            suite = []
+        suite.extend(("field", raw, tuple(wanted) if isinstance(wanted, list) else wanted)
+                     for raw, wanted in field["cases"])
+    if len({(split, text) for split, text, _ in suite}) != len(suite):
         raise ValueError("duplicate requests in the frozen evaluation")
     with args.output.open("x", encoding="utf-8") as output:
         for split, text, expected in suite:
-            devices = wide_room() if split in ("wide", "additional") else test_room()
+            devices = rooms[split]
             for method, questions in (("joint_address", contact_request_questions), ("factors", factor_questions)):
                 for reverse in (False, True):
                     specs = questions(text, devices)
