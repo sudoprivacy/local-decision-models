@@ -1150,6 +1150,57 @@ def room_sample_current(snapshot):
     return -5 <= (datetime.now(timezone.utc) - observed).total_seconds() <= 30
 
 
+def batch_readback(policy, plan, initial, read_options, verified_writes):
+    from . import room_batch as batch
+
+    targets = plan["members"]
+    labels = list(dict.fromkeys(m["label"] for m in targets))
+    report = dict(targets=len(targets), verified_writes=verified_writes, at_goal=None, status="unavailable")
+    try:
+        sample = read_status(policy, room=True, **read_options)
+        if not isinstance(sample, dict) or not room_sample_current(sample):
+            return report
+        stamp = datetime.fromisoformat(sample["observed_at"])
+        before = datetime.fromisoformat(initial["observed_at"])
+        if stamp < before or (verified_writes and stamp == before):
+            return report
+        if batch.members({**plan, "members": labels}, sample, policy) != targets:
+            return report
+        rows = {r["label"]: r for r in sample["devices"]}
+        bindings = sample.get("lamp_bindings", {})
+        # Older room readers return names and state here and bindings in /named-lamps.
+        missing = {m["name"] for m in targets if "name" in m and m["name"] not in bindings}
+        if missing:
+            catalog = read_status(policy, named_inventory=True)
+            if (not isinstance(catalog, dict) or not room_sample_current(catalog) or not room_sample_current(sample)
+                    or datetime.fromisoformat(catalog["observed_at"]) < stamp):
+                return report
+            legacy_rows = {r["display_name"]: r for r in catalog["devices"]}
+            bindings = {**catalog["lamp_bindings"], **bindings}
+        for target in targets:
+            row = rows[target["label"]]
+            if "name" in target:
+                name = target["name"]
+                if batch.lamp_reference(row, bindings[name], policy) != plan["lamp_handles"][name]:
+                    return report
+                if name in missing:
+                    other = legacy_rows[name]
+                    if other["online"] is not True or other["state"]["power"] is not row["state"]["power"]:
+                        return report
+        at_goal = batch.at_goal_count(plan, rows)
+        report.update(observed_at=sample["observed_at"], at_goal=at_goal,
+                      status="verified" if at_goal == len(targets) else "mismatch")
+    except (KeyError, TypeError, ValueError, OSError, http.client.HTTPException):
+        pass
+    return report
+
+
+def describe_batch_readback(report):
+    if report["status"] == "unavailable":
+        return f"已确认 {report['verified_writes']} 次写入，未取得可核对的整组最终读数。"
+    return f"整组最终读回：{report['at_goal']}/{report['targets']} 项处于目标状态。"
+
+
 def execute_room_batch(request, policy, reference, history, *, reviewed_plan):
     started = time.perf_counter()
     timing = {"entered_at_ms": time.time_ns() // 1_000_000, "verified_writes": 0}
@@ -1167,6 +1218,14 @@ def _execute_room_batch(request, policy, reference, history, plan, timing, start
     with closing(batch.database()) as db, ExitStack() as resources:
         code = batch.start_confirmed(db, policy, reference, plan)
         if code is None:
+            row = db.execute("SELECT plan FROM batches WHERE actor=? AND thread=? AND source=?",
+                             (policy["actor"], policy["thread"], reference)).fetchone()
+            saved = json.loads(row["plan"]) if row else {}
+            report = saved.pop("final_readback", None)
+            if report is not None and saved == plan:
+                reply = chat_reply("这份批量指令已处理。上次回执：" + describe_batch_readback(report))
+                reply.result[0].response_metadata["office_batch_readback"] = report
+                return reply
             return chat_reply("这份批量指令已处理、已过期或属于另一会话。请核对原回执。")
         use_room_score = plan.get("decision_source") == "room" and plan["action"] in ("turn_on", "turn_off")
         read_options = {"room_properties": True} if use_room_score else {}
@@ -1394,9 +1453,21 @@ def _execute_room_batch(request, policy, reference, history, plan, timing, start
                 summaries.append(f"{name} · {reason}，停止后续项目")
                 successful = False
                 break
-        batch.finish(db, code, "complete" if successful else "requires_review")
+        report = None
+        if successful:
+            report = timed_call(timing, "final_room_read_ms", batch_readback, policy, plan, snapshot,
+                                read_options, timing["verified_writes"])
+            with db:
+                db.execute("UPDATE batches SET state=?,plan=? WHERE code=? AND state='running'",
+                           ("complete" if report["status"] == "verified" else "requires_review",
+                            json.dumps({**plan, "final_readback": report}, ensure_ascii=False), code))
+        else:
+            batch.finish(db, code, "requires_review")
         reply = chat_reply("批量操作回执\n" + "\n".join(summaries) +
                            (f"\n其余 {len(steps)-len(summaries)} 项未发送。" if len(summaries) < len(steps) else ""))
+        if report is not None:
+            reply.result[0].content += "\n" + describe_batch_readback(report)
+            reply.result[0].response_metadata["office_batch_readback"] = report
         if group_score is not None:
             reply.result[0].response_metadata["office_batch_score"] = {
                 "source": "reviewed_room", "model": group_score["model"],
@@ -1814,9 +1885,9 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
             if not lamp_review.interactive():
                 heading, names = batch.describe(plan)
                 return chat_reply(f"批量预览 · {heading}：{names}。请在员工对话中核对并确认。")
+            rows = {r["label"]: r for r in snapshot["devices"]}
             if action in ("turn_on", "turn_off"):
                 handles = {}
-                rows = {r["label"]: r for r in snapshot["devices"]}
                 for item in targets:
                     name = item["name"]
                     binding = snapshot.get("lamp_bindings", {}).get(name) or read_status(policy, named_lamp=name)
@@ -1828,6 +1899,20 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
                 plan["decision_source"] = "room"
                 if with_history:
                     plan["room_history"] = True
+            if batch.at_goal_count(plan, rows) == len(targets) and room_sample_current(snapshot):
+                report = timed_call(timings, "group_readback", batch_readback, policy, plan, snapshot,
+                                    {"room_properties": True}, 0)
+                if report["status"] == "verified":
+                    state = {"turn_on": "开启", "turn_off": "关闭",
+                             "close_contact": "闭合", "open_contact": "断开"}[action]
+                    _, names = batch.describe(plan)
+                    reply = chat_reply(f"{names}均已{state}，无需写入。网关复核时间 {report['observed_at']}。",
+                                       history_read=True)
+                    reply.result[0].response_metadata["office_batch_readback"] = report
+                    return reply
+                if report["status"] == "unavailable":
+                    return chat_reply("未能复核整组设备的绑定和当前状态，本次没有写入。", history_read=True)
+                # A member changed during scoring. Keep the usual review and fresh pre-write checks.
             offer = {"batch": plan, "raw_digest": lamp_review.raw_digest(text)}
             saved = lamp_review.lookup(policy, message, offer=offer)
             return finish_review(request, policy, message, text, history, saved)

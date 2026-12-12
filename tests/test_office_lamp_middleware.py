@@ -434,18 +434,180 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
                 conn.getresponse.return_value.read.return_value=json.dumps(response).encode()
             conn.request.side_effect=post
             return conn
-        with patch.dict(ns,read_status=Mock(return_value=snap)), patch.object(ns["http"].client,"HTTPConnection",connection):
+        def read(_policy, **options):
+            live = [{**r, "state": {"power": goal if any(n == r["display_name"] for n, _ in seen)
+                                    else r["state"]["power"]}} for r in rows]
+            return dict(snap, devices=live, observed_at=datetime.now(UTC).isoformat())
+        with patch.dict(ns,read_status=read), patch.object(ns["http"].client,"HTTPConnection",connection):
             request = SimpleNamespace(model=model)
             message = "group-child-" + action
             reply=ns["execute_room_batch"](request, policy, message, [], reviewed_plan=plan)
             repeated=ns["execute_room_batch"](request, policy, message, [], reviewed_plan=plan)
         self.assertIn("已处理", repeated.result[0].content)
+        self.assertEqual(reply.result[0].response_metadata["office_batch_readback"]["at_goal"], len(names))
         self.assertIn("网关已确认并读回", reply.result[0].content)
         self.assertIn("已是目标状态", reply.result[0].content)
         expected = [row["display_name"] for row in rows if not room_score or row["state"]["power"] != goal]
         self.assertEqual([name for name,_ in seen], expected)
         self.assertEqual(len(set(child for _,child in seen)), len(expected))
         self.assertEqual(model.invoke.call_count, 1 if room_score else len(names))
+
+    def test_native_employee_group_needs_no_confirmation_when_every_member_is_already_at_goal(self):
+        from copy import deepcopy
+        from datetime import UTC, datetime, timedelta
+        from unittest.mock import Mock
+        from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
+        from langgraph.checkpoint.memory import InMemorySaver
+        from langgraph.graph import END, START, MessagesState, StateGraph
+
+        ns = self.route.__globals__
+        label = "双路继电器1"
+        names = ["壁灯一", "壁灯二", "壁灯三", "壁灯四"]
+        policy = dict(actor="test-user", thread="test-thread", room_advice=True, room_batch_control=True,
+                      room_named_lamp_control=True, channel_control=True, web_score_key_file="test-key",
+                      room_batch_contacts=[[label, 1], [label, 2]])
+        self.binding.write_text(json.dumps(policy))
+        for case in ("all_off", "all_on", "all_contacts", "mixed", "drift", "denied", "rebound", "stale", "offline"):
+            with self.subTest(case=case):
+                contacts = case == "all_contacts"
+                goal = case in ("all_on", "all_contacts")
+                raw = "  全都收灯吧。  " if not goal else ("请合上两路触点" if contacts else "都点亮")
+                action = "close_contact" if contacts else ("turn_on" if goal else "turn_off")
+                stamp = datetime.now(UTC) - timedelta(seconds=1)
+                rows = [dict(label=n, display_name=n, online=True, product_type=3, state={"power": goal}) for n in names]
+                rows.append(dict(label=label, product_type=7, online=True, state={"channel_power": {"1": True, "2": True}}))
+                if case == "mixed":
+                    rows[0]["state"]["power"] = not goal
+                if case == "offline":
+                    rows[0]["online"] = False
+                start = dict(observed_at=stamp.isoformat(), devices=rows,
+                             lamp_bindings={n: dict(bound=True, target_handle=str(i)*64) for i, n in enumerate(names)})
+                final = deepcopy(start)
+                final["observed_at"] = (stamp - timedelta(minutes=2) if case == "stale" else datetime.now(UTC)).isoformat()
+                if case == "drift":
+                    final["devices"][-2]["state"]["power"] = True
+                if case == "rebound":
+                    final["lamp_bindings"][names[0]]["target_handle"] = "d"*64
+                read = Mock(side_effect=[start, "拒绝查询" if case == "denied" else final])
+                model = Mock(model_name="home-decision-9b", openai_api_base="http://127.0.0.1:18769/v1")
+                def vote(messages, **options):
+                    system, user = messages
+                    self.assertIsInstance(system, SystemMessage)
+                    self.assertEqual(user.content, raw)
+                    frame = json.loads(system.content.split("\n", 1)[1])
+                    self.assertEqual(frame["devices"], rows)
+                    return AIMessage(content=json.dumps(dict(mode="advice", executed=False, model="home-decision-9b",
+                        observed_at=frame["observed_at"], inference_ms=1, target="group", action=action,
+                        group="全部双路继电器" if contacts else "全部灯具", members=[label] if contacts else names)))
+                model.invoke.side_effect = vote
+                graph = StateGraph(MessagesState)
+                def handler(state):
+                    return {"messages": self.route(SimpleNamespace(model=model, state=state)).result}
+                graph.add_node("room", handler)
+                graph.add_edge(START, "room")
+                graph.add_edge("room", END)
+                app = graph.compile(checkpointer=InMemorySaver())
+                write = Mock(side_effect=AssertionError("Unexpected device control"))
+                with patch.dict(ns, read_status=read, request_lamp=write, request_channel_change=write):
+                    answer = app.invoke({"messages": [HumanMessage(content=raw, id=case)]},
+                                        {"configurable": {"thread_id": case}})
+                model.invoke.assert_called_once()
+                write.assert_not_called()
+                self.assertEqual(read.call_count, 1 if case in ("mixed", "offline") else 2)
+                if case in ("mixed", "drift"):
+                    self.assertTrue(answer.get("__interrupt__"))
+                elif case.startswith("all_"):
+                    self.assertFalse(answer.get("__interrupt__"))
+                    reply = answer["messages"][-1]
+                    report = reply.response_metadata["office_batch_readback"]
+                    self.assertEqual(report["verified_writes"], 0)
+                    self.assertEqual(report["observed_at"], final["observed_at"])
+                    self.assertEqual(report["at_goal"], 2 if contacts else 4)
+                    self.assertIn("无需写入", reply.content)
+                else:
+                    self.assertFalse(answer.get("__interrupt__"))
+                    self.assertNotIn("无需写入", answer["messages"][-1].content)
+
+    def test_final_group_snapshot_catches_drift_and_duplicate_delivery_never_resends(self):
+        from contextlib import closing
+        from copy import deepcopy
+        from datetime import UTC, datetime, timedelta
+        from unittest.mock import Mock
+        from office_middleware_test import room_batch as batch
+
+        ns = self.route.__globals__
+        names = ["灯带1", "灯带2"]
+        labels = ["灯1", "灯2"]
+        handles = {n: str(i) * 64 for i, n in enumerate(names)}
+        plan = dict(text="两条灯带都熄了吧", action="turn_off", group="全部灯带", decision_source="room",
+                    members=[dict(label=l, name=n) for l, n in zip(labels, names)], lamp_handles=handles)
+        key = self.binding.with_suffix(".key")
+        key.write_bytes(b"synthetic-office-group-key" * 2)
+        policy = dict(actor="employee", thread="room", room_named_lamp_control=True, web_score_key_file=str(key))
+        stamp = datetime.now(UTC) - timedelta(seconds=1)
+        start = dict(observed_at=stamp.isoformat(), absolute_lamp_power=True,
+                     devices=[dict(label=l, display_name=n, product_type=3, online=True, state={"power": i == 1})
+                              for i, (l, n) in enumerate(zip(labels, names))],
+                     lamp_bindings={n: dict(bound=True, target_handle=h) for n, h in handles.items()})
+        decision = dict(model="home-decision-9b", action="turn_off", target="group", group="全部灯带",
+                        executed=False, mode="advice", members=labels, observed_at=start["observed_at"], inference_ms=2)
+
+        for case, expected in (("drift", "mismatch"), ("clean", "verified"), ("rebound", "unavailable"),
+                               ("denied", "unavailable"), ("repeated_sample", "unavailable")):
+            with self.subTest(case=case), closing(batch.database()) as db:
+                final = deepcopy(start)
+                final["devices"][0]["state"]["power"] = case == "drift"
+                final["devices"][1]["state"]["power"] = False
+                if case != "repeated_sample":
+                    final["observed_at"] = datetime.now(UTC).isoformat()
+                if case == "rebound":
+                    final["lamp_bindings"][names[0]]["target_handle"] = "c" * 64
+                read = Mock(side_effect=[start, "读取被拒绝" if case == "denied" else final])
+                def write(_request, _policy, child, history, cmd, **kw):
+                    self.assertEqual(kw["room_named"]["name"], names[1])
+                    return ns["chat_reply"](json.dumps(dict(message=child, status="power_observed",
+                                                            executed=True, gateway_ack=True, power_after=False)))
+                send = Mock(side_effect=write)
+                with patch.dict(ns, read_status=read, registered_model=lambda *_: True,
+                                score_room=Mock(return_value=decision), request_lamp=send):
+                    args = (object(), policy, case, [])
+                    first = ns["execute_room_batch"](*args, reviewed_plan=plan).result[0]
+                    again = ns["execute_room_batch"](*args, reviewed_plan=plan).result[0]
+                state, = db.execute("SELECT state FROM batches WHERE source=?", (case,)).fetchone()
+                self.assertEqual(state, "complete" if case == "clean" else "requires_review")
+                report = first.response_metadata["office_batch_readback"]
+                self.assertEqual((report["status"], report["verified_writes"]), (expected, 1))
+                self.assertEqual(report["at_goal"], {"clean": 2, "drift": 1}.get(case))
+                self.assertEqual(again.response_metadata["office_batch_readback"], report)
+                self.assertEqual(read.call_count, 2)
+                send.assert_called_once()
+
+    def test_old_room_reader_checks_group_bindings_against_one_live_named_inventory(self):
+        from datetime import UTC, datetime, timedelta
+        from unittest.mock import Mock, call
+
+        ns = self.route.__globals__
+        policy = {"room_named_lamp_control": True}
+        names = ["灯带1", "灯带2"]
+        plan = dict(action="turn_off", group="全部灯带", members=[dict(label=n, name=n) for n in names],
+                    lamp_handles={n: str(i) * 64 for i, n in enumerate(names)})
+        stamp = datetime.now(UTC)
+        initial = {"observed_at": (stamp - timedelta(seconds=1)).isoformat()}
+        rows = [dict(label=n, display_name=n, online=True, product_type=3, state={"power": False}) for n in names]
+        final = dict(observed_at=stamp.isoformat(), devices=rows)
+        for case in ("verified", "different_power", "expired", "different_binding"):
+            with self.subTest(case=case):
+                observed = stamp - timedelta(seconds=60) if case == "expired" else stamp
+                bindings = {n: dict(bound=True, target_handle=h) for n, h in plan["lamp_handles"].items()}
+                if case == "different_binding":
+                    bindings[names[0]]["target_handle"] = "c" * 64
+                catalog = dict(devices=[dict(rows[0], state={"power": case == "different_power"}), rows[1]],
+                               lamp_bindings=bindings, observed_at=observed.isoformat())
+                read = Mock(side_effect=[final, catalog])
+                with patch.dict(ns, read_status=read):
+                    report = ns["batch_readback"](policy, plan, initial, {}, 1)
+                self.assertEqual(report["status"], "verified" if case == "verified" else "unavailable")
+                self.assertEqual(read.call_args_list, [call(policy, room=True), call(policy, named_inventory=True)])
 
     def test_registered_thread_without_its_employee_cannot_fall_through_to_mock_preview(self):
         import asyncio
@@ -1444,7 +1606,7 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
                     decision_source="room")
 
         for case, expected_reads, expected_scores, expected_writes in (
-            ("changed_state", 2, 2, ["壁灯2"]), ("new_binding", 2, 1, []),
+            ("changed_state", 3, 2, ["壁灯2"]), ("new_binding", 2, 1, []),
             ("new_decision", 2, 2, []), ("still_slow", 2, 2, []),
             ("stale_after_write", 1, 1, ["壁灯1"]),
         ):
@@ -1460,7 +1622,7 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
                     if second and case == "new_binding":
                         bindings["壁灯1"]["target_handle"] = "b" * 64
                     rows = [dict(label=m["label"], display_name=m["name"], product_type=3, online=True,
-                                 state={"power": second and case == "changed_state" and i == 0})
+                                 state={"power": m["name"] in sent or (second and case == "changed_state" and i == 0)})
                             for i, m in enumerate(targets)]
                     reads.append(stamp)
                     return dict(observed_at=stamp, devices=rows, lamp_bindings=bindings)
@@ -1484,6 +1646,7 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
                 def send(_request, _policy, child, history, cmd, **kw):
                     nonlocal now
                     sent.append(kw["room_named"]["name"])
+                    now += timedelta(milliseconds=1)
                     if case == "stale_after_write":
                         now += timedelta(seconds=31)
                     return ns["chat_reply"](json.dumps(dict(message=child, status="applied",
@@ -1498,7 +1661,7 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
                 self.assertEqual((len(reads), len(scores), sent), (expected_reads, expected_scores, expected_writes))
                 self.assertEqual(reply.response_metadata["office_batch_timing"]["verified_writes"], len(sent))
                 self.assertIn("已处理", repeated.content)
-                if expected_reads == 2:
+                if expected_reads >= 2:
                     self.assertGreater(reads[1], reads[0])
                 if case == "changed_state":
                     self.assertIn("壁灯1 · 已是目标状态", reply.content)
@@ -1760,7 +1923,9 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
 
                 def read(_policy, *, room=False, named_lamp=None):
                     if room:
-                        return snapshot
+                        rows = [{**r, "state": {"power": r["display_name"] in posts}}
+                                for r in snapshot["devices"]]
+                        return dict(snapshot, devices=rows, observed_at=datetime.now(timezone.utc).isoformat())
                     return dict(snapshot["lamp_bindings"][named_lamp], name=named_lamp, online=True, power=False)
 
                 class Field(BaseHTTPRequestHandler):
@@ -1795,7 +1960,7 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
                 plan = {**decision, "text": raw, "members": targets,
                         "lamp_handles": {n: snapshot["lamp_bindings"][n]["target_handle"] for n in names}}
                 # A stale room snapshot after the first receipt must discard its prefetched score.
-                fresh = Mock(side_effect=[True, True, False]) if case == "stale" else Mock(return_value=True)
+                fresh = Mock(side_effect=[True, True, False, True]) if case == "stale" else Mock(return_value=True)
                 with HTTPServer(("127.0.0.1", 0), Field) as server:
                     policy["port"] = server.server_port
                     worker = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
@@ -1845,7 +2010,9 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
 
                 def read(_policy, **options):
                     if options.get("room"):
-                        return snapshot
+                        channels = {str(i): i not in posts for i in (1, 2)}
+                        row = dict(snapshot["devices"][0], state={"channel_power": channels})
+                        return dict(snapshot, devices=[row], observed_at=datetime.now(UTC).isoformat())
                     reads.append(options["channel"])
                     return False
 
@@ -1908,7 +2075,7 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
                     worker.start()
                     try:
                         with patch.dict(ns, read_status=read, score_advice=score, registered_model=lambda *_: True,
-                                        room_sample_current=lambda _: not expired.is_set()):
+                                        room_sample_current=lambda _: not expired.is_set() or len(posts) == 2):
                             ns["execute_room_batch"](object(), policy, case, [], reviewed_plan=plan)
                             ns["execute_room_batch"](object(), policy, case, [], reviewed_plan=plan)
                     finally:
