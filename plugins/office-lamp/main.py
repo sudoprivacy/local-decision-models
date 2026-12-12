@@ -1389,17 +1389,20 @@ def _execute_room_batch(request, policy, reference, history, plan, timing, start
                 logging.getLogger(__name__).warning("Next lamp score unavailable (%s)", type(exc).__name__)
                 pending_scores[child] = "本次未取得下一盏灯的 DGX 评分。"
 
+        next_started = False
         for index, (name, target, restore, room_observation) in enumerate(steps):
             child = batch.child_id(code, index)
             missing_status = "unverified"
             observed = room_observation if room_observation is not None and room_sample_current(snapshot) else None
             if group_score is not None and observed is not None and observed["power"] is goal:
-                batch.insert_item(db, code, index, {"message": child, "status": "already_at_state", "executed": False,
-                                                    "lamp_name": name, "power_after": goal,
-                                                    "observed_at": snapshot["observed_at"]})
+                save = batch.record if next_started else batch.insert_item
+                save(db, code, index, {"message": child, "status": "already_at_state", "executed": False,
+                                       "lamp_name": name, "power_after": goal, "observed_at": snapshot["observed_at"]})
+                next_started = False
                 summaries.append(name + " · 已是目标状态")
                 continue
-            batch.insert_item(db, code, index, {"message": child, "status": "started"})
+            if not next_started:
+                batch.insert_item(db, code, index, {"message": child, "status": "started"})
             if lights:
                 cmd = target
                 # Score one member ahead after the current POST. Only this loop can send
@@ -1478,7 +1481,10 @@ def _execute_room_batch(request, policy, reference, history, plan, timing, start
                 timing.setdefault("first_verified_write_ms", elapsed)
                 timing["last_verified_write_ms"] = elapsed
                 timing["verified_writes"] += 1
-            batch.record(db, code, index, receipt)
+            # Commit the preceding verified result and the next intent before any
+            # further field call. A stopped process never replays a running batch.
+            next_started = verified and index + 1 < len(steps)
+            batch.record(db, code, index, receipt, start_next=next_started)
             if verified:
                 summaries.append(name + " · 网关已确认并读回")
             elif receipt.get("status") in ("already_at_state", "already_on") and receipt.get("executed") is False:

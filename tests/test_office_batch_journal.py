@@ -44,6 +44,40 @@ os._exit(0)
                             {"message": "b", "status": "started"}]
 
 
+def test_completed_result_and_next_intent_survive_exit_and_conflict(tmp_path):
+    plugin = Path(__file__).resolve().parents[1] / "plugins" / "office-lamp"
+    worker = """
+import os,sys,sqlite3,json
+sys.path.insert(0, sys.argv[1])
+import room_batch as b
+db = b.database()
+policy = dict(actor='emp', thread='room')
+code = b.start_confirmed(db, policy, 'same', {})
+b.insert_item(db, code, 0, {'status':'started'})
+b.record(db, code, 0, {'status':'power_observed'}, start_next=True)
+with b.database() as reader:
+    visible = reader.execute("SELECT data FROM batch_items WHERE code=? ORDER BY seq", (code,)).fetchall()
+    assert [json.loads(row[0]) for row in visible] == [
+        {'status':'power_observed'}, {'status':'started', 'message':b.child_id(code,1)}]
+b.insert_item(db, code, 2, {'status':'earlier-claim'})
+try:
+    b.record(db, code, 1, {'status':'contact_observed'}, start_next=True)
+except sqlite3.IntegrityError:
+    pass
+else:
+    raise AssertionError('duplicate intent succeeded')
+assert b.start_confirmed(db, policy, 'same', {}) is None
+os._exit(0)
+"""
+    subprocess.run([sys.executable, "-c", worker, str(plugin)], check=True,
+                   env={**os.environ, "LOCALAPPDATA": str(tmp_path)}, timeout=20)
+    with closing(sqlite3.connect(tmp_path / "LocalDecisionModels" / "office-room-batches.sqlite3")) as db:
+        assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+        rows = db.execute("SELECT data FROM batch_items ORDER BY seq").fetchall()
+        assert [json.loads(raw)["status"] for raw, in rows] == [
+            "power_observed", "contact_observed", "earlier-claim"]
+
+
 def test_concurrent_first_use_claims_each_review_only_once(tmp_path, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
     from importlib.util import module_from_spec, spec_from_file_location

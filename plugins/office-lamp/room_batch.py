@@ -204,10 +204,19 @@ def insert_item(db, code, index, receipt):
                    (code, index, json.dumps(receipt, ensure_ascii=False)))
 
 
-def record(db, code, index, receipt):
+def record(db, code, index, receipt, *, start_next=False):
     with db:
-        db.execute("UPDATE batch_items SET data=? WHERE code=? AND seq=?",
-                   (json.dumps(receipt, ensure_ascii=False), code, index))
+        updated = db.execute("UPDATE batch_items SET data=? WHERE code=? AND seq=?",
+                             (json.dumps(receipt, ensure_ascii=False), code, index))
+        if updated.rowcount != 1:
+            raise sqlite3.IntegrityError("Missing batch item")
+        if start_next:
+            next_item = {"message": child_id(code, index + 1), "status": "started"}
+            inserted = db.execute("INSERT INTO batch_items VALUES (?,?,?) ON CONFLICT(code,seq) DO NOTHING",
+                                  (code, index + 1, json.dumps(next_item))).rowcount
+    if start_next and not inserted:
+        # Preserve the completed receipt even when the next slot was already claimed.
+        raise sqlite3.IntegrityError("Next batch item already exists")
 
 
 def finish(db, code, state):
