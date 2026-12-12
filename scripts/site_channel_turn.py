@@ -18,9 +18,9 @@ from ldm.site_approval import approval_active
 from ldm.yeelight import exchange
 
 TYPES = {7: ("双路继电器", "p", 2), 13: ("开关面板", "sp", 6)}
-# A fast mesh update can arrive just after the initial read. Retain the half-second
-# checks through six seconds and add two early reads.
-READBACK_OFFSETS_SECONDS = (0.1, 0.25, 0.5, 1, 1.5, 2, 2.5, 3, 3.5, 4, 4.5, 5, 5.5, 6)
+# Check every quarter second during the typical mesh reporting interval.
+# Offset zero always performs a fresh read, even if persisting the ACK took time.
+READBACK_OFFSETS_SECONDS = (0, 0.1, *(n / 4 for n in range(1, 17)), 4.5, 5, 5.5, 6)
 READ_ERRORS = (OSError, DomainError, ValueError, TypeError, KeyError)
 
 
@@ -223,6 +223,9 @@ def observed_node_turn(config, binding, request, context, wire, goal, result, co
         db.execute("""CREATE TABLE IF NOT EXISTS node_write_timing (
             message TEXT PRIMARY KEY, dispatch_unix_ms INTEGER NOT NULL,
             ack_unix_ms INTEGER, matched_unix_ms INTEGER)""")
+        db.execute("""CREATE TABLE IF NOT EXISTS node_readback_samples (
+            message TEXT NOT NULL, started_unix_ms INTEGER NOT NULL, received_unix_ms INTEGER NOT NULL,
+            target_matched INTEGER NOT NULL, all_matched INTEGER NOT NULL)""")
         scope = json.dumps(context)
 
         def finish():
@@ -236,7 +239,19 @@ def observed_node_turn(config, binding, request, context, wire, goal, result, co
             db.execute("UPDATE node_write_timing SET matched_unix_ms=? "
                        "WHERE message=? AND matched_unix_ms IS NULL", (round(time.time() * 1000), message_key))
 
-        def record_readback(now, expected):
+        def sample(reader):
+            started_ms = round(time.time() * 1000)
+            values = read_values(reader, binding)
+            return values, started_ms, round(time.time() * 1000)
+
+        def note_sample(key, reading, expected):
+            values, started_ms, received_ms = reading
+            db.execute("INSERT INTO node_readback_samples VALUES (?,?,?,?,?)",
+                       (key, started_ms, received_ms, int(values[wire] == expected[wire]), int(values == expected)))
+
+        def record_readback(reading, expected):
+            note_sample(message, reading, expected)
+            now = reading[0]
             result[after_field] = now[wire]
             result[siblings] = {k: v for k, v in now.items() if k != wire} == {
                 k: v for k, v in expected.items() if k != wire
@@ -258,7 +273,7 @@ def observed_node_turn(config, binding, request, context, wire, goal, result, co
                 result = json.loads(stored[3])
                 if stored[2]:
                     try:
-                        record_readback(read_values(connect(binding), binding), json.loads(stored[1]))
+                        record_readback(sample(connect(binding)), json.loads(stored[1]))
                         finish()
                     except READ_ERRORS:
                         pass
@@ -279,7 +294,9 @@ def observed_node_turn(config, binding, request, context, wire, goal, result, co
                 )
                 if same_contact and verify_grant():
                     try:
-                        matched = read_values(connect(binding), binding) == previous_expected
+                        reading = sample(connect(binding))
+                        note_sample(previous[0], reading, previous_expected)
+                        matched = reading[0] == previous_expected
                     except READ_ERRORS:
                         matched = False
                     if matched:
@@ -347,6 +364,7 @@ def observed_node_turn(config, binding, request, context, wire, goal, result, co
                         ack_ms = round(time.time() * 1000)
                 except READ_ERRORS:
                     pass
+                readback_start = time.monotonic()
                 db.execute("INSERT INTO node_write_timing(message, dispatch_unix_ms, ack_unix_ms) VALUES (?,?,?)",
                            (message, dispatched_ms, ack_ms))
             finish()
@@ -356,7 +374,7 @@ def observed_node_turn(config, binding, request, context, wire, goal, result, co
 
         def poll():
             nonlocal result
-            now = read_values(endpoint, binding)
+            reading = sample(endpoint)
             with db:
                 db.execute("BEGIN IMMEDIATE")
                 pending, cached = db.execute(
@@ -366,23 +384,28 @@ def observed_node_turn(config, binding, request, context, wire, goal, result, co
                 # A replay or the next command may have confirmed the old state
                 # and moved the device again while this caller was waiting.
                 if pending:
-                    record_readback(now, expected)
+                    record_readback(reading, expected)
                     finish()
 
         # Make the ACK durable before polling. Other devices can use the
         # ledger while this node remains individually reserved for readback.
-        try:
-            poll()
-            if property_turn or result.get("gateway_ack") is True:
-                started = time.monotonic()
-                for offset in READBACK_OFFSETS_SECONDS:
-                    if result["status"] != "pending_reconciliation":
-                        break
-                    delay = started + offset - time.monotonic()
-                    if delay <= 0:
-                        continue
-                    time.sleep(delay)
-                    poll()
-        except READ_ERRORS:
-            pass
+        offsets = READBACK_OFFSETS_SECONDS if property_turn or result.get("gateway_ack") is True else (0,)
+        for offset in offsets:
+            if offset:
+                delay = readback_start + offset - time.monotonic()
+                if delay <= 0:
+                    continue
+                time.sleep(delay)
+            try:
+                poll()
+            except (TimeoutError, ConnectionError):
+                continue
+            except DomainError as error:
+                if error.code in ("gateway_timeout", "gateway_connection_closed"):
+                    continue
+                break
+            except READ_ERRORS:
+                break
+            if result["status"] != "pending_reconciliation":
+                break
         return result

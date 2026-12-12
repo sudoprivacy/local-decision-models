@@ -310,7 +310,9 @@ def test_sibling_change_ack_loss_and_read_only_reconciliation(contact):
         assert ack is None and start <= matched
 
 
-@pytest.mark.parametrize("restore_delay,matched_ms", [(0, 0), (0.06, 100), (0.18, 250), (2, 2000)])
+@pytest.mark.parametrize("restore_delay,matched_ms", [
+    (0, 0), (0.06, 100), (0.18, 250), (1.65, 1750), (2, 2000), (2.6, 2750),
+])
 def test_delayed_ack_readback_and_later_restore_use_only_one_write_each(contact, monkeypatch, restore_delay, matched_ms):
     cfg, row, _ = contact
     suffix = site.TYPES[row["product_type"]][1]
@@ -354,6 +356,52 @@ def test_delayed_ack_readback_and_later_restore_use_only_one_write_each(contact,
         timings = db.execute("SELECT dispatch_unix_ms,ack_unix_ms,matched_unix_ms FROM node_write_timing "
                              "ORDER BY dispatch_unix_ms").fetchall()
     assert [(ack - start, matched - ack) for start, ack, matched in timings] == [(0, 16_000), (0, matched_ms)]
+    with closing(sqlite3.connect(cfg["ledger"])) as db:
+        key = json.dumps([cfg["actor"], cfg["thread"], "restore"])
+        samples = db.execute("SELECT started_unix_ms, received_unix_ms, target_matched, all_matched "
+                             "FROM node_readback_samples WHERE message=? ORDER BY rowid", (key,)).fetchall()
+    assert samples[-1][1] - timings[-1][1] == matched_ms
+    assert all(begin <= end for begin, end, *_ in samples)
+    assert [s[2:] for s in samples] == [(0, 0)] * (len(samples) - 1) + [(1, 1)]
+
+
+@pytest.mark.parametrize("fault,should_retry", [
+    (site.DomainError("gateway_timeout"), True),
+    (site.DomainError("gateway_connection_closed"), True),
+    (ConnectionResetError(), True),
+    (site.DomainError("gateway_request_rejected"), False),
+    (ValueError("different node"), False),
+])
+def test_only_transient_post_write_read_failure_retries(tmp_path, monkeypatch, fault, should_retry):
+    clock = [0.0]
+    monkeypatch.setattr(site, "time", SimpleNamespace(
+        time=lambda: 100 + clock[0], monotonic=lambda: clock[0],
+        sleep=lambda dt: clock.__setitem__(0, clock[0] + dt)))
+    writes, reads = [], []
+
+    def send(reader, node, wire, goal):
+        writes.append((node, wire, goal))
+        return True
+
+    def read(reader, binding):
+        if not writes:
+            return {"1-sp": False, "2-sp": False}
+        reads.append(clock[0])
+        if len(reads) == 1:
+            clock[0] += 0.08
+            raise fault
+        return {"1-sp": True, "2-sp": False}
+
+    cfg = {"ledger": str(tmp_path / "turns.sqlite")}
+    result = site.observed_node_turn(
+        cfg, {"gateway_identity": "synthetic", "node_id": 31},
+        dict(actor="worker", thread="room", message="first"), ["first"],
+        "1-sp", True, {"executed": False}, lambda row: None, send, read,
+        lambda: True, lambda _: None, property_turn=False)
+    assert writes == [(31, "1-sp", True)]
+    assert reads == ([0, 0.1] if should_retry else [0])
+    assert result["status"] == ("contact_observed" if should_retry else "pending_reconciliation")
+    assert result["executed"] is (True if should_retry else None)
 
 
 def test_mesh_wait_releases_ledger_and_preserves_a_completed_replay(tmp_path, monkeypatch):
