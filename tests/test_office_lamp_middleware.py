@@ -11,6 +11,7 @@ import tempfile
 import threading
 import time
 import unittest
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -844,7 +845,7 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
         read = Mock(side_effect=[snapshot, "现场拒绝查询"])
         write = Mock(side_effect=AssertionError("inventory must be read-only"))
         with patch.dict(self.route.__globals__, {"read_status": read, "request_lamp": write,
-                        "move_curtain": write, "channel_advice": write, "request_property": write}):
+                        "move_curtain": write, "request_channel_change": write, "request_property": write}):
             reply = self.route(request).result[0].content
             self.assertIn("2 台", reply)
             self.assertIn("台灯（灯1）、窗帘1", reply)
@@ -2142,19 +2143,19 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
             dict(label="开关面板3", product_type=13, online=True, state={"channel_power": {"2": False}}),
             dict(label="双路继电器1", product_type=7, online=True, state={"channel_power": {"1": True}}),
         ]
-        snapshot = dict(observed_at="2026-01-01T00:00:00+00:00", devices=devices)
+        snapshot = dict(observed_at=datetime.now(timezone.utc).isoformat(), devices=devices)
         observation = dict(online=True, calibrated=True, target=10, position=10)
         self.enterContext(patch.object(module, "read_status", side_effect=lambda *args, **kw:
                                       observation if kw.get("curtain_observation") else snapshot))
         lamp = self.enterContext(patch.object(module, "request_lamp", return_value=module.chat_reply("lamp")))
         curtain = self.enterContext(patch.object(module, "request_curtain_position", return_value=module.chat_reply("curtain")))
-        channel = self.enterContext(patch.object(module, "channel_advice", return_value="channel"))
+        channel = self.enterContext(patch.object(module, "request_channel_change", return_value="channel"))
         model = Mock(model_name="home-decision-9b", openai_api_base="http://127.0.0.1:18769/v1")
         policy = dict(actor="test-user", thread="test-thread", room_advice=True, web_score_key_file="fixture")
         cases = [
             ("打开办公室台灯", "灯1", "turn_on", "room_named_lamp_control", lamp),
             ("把办公室窗帘调到35%", "窗帘1", "position", "curtain_control", curtain),
-            ("闭合办公室开关面板3第2路触点", "开关面板3", "close_contact", "channel_control", channel),
+            ("面板三的第二个接点，麻烦现在给它合上。", "开关面板3", "close_contact", "channel_control", channel),
             ("断开办公室双路继电器1第1路触点", "双路继电器1", "open_contact", "channel_control", channel),
         ]
         for text, target, action, flag, handler in cases:
@@ -2170,7 +2171,17 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
                     room_reply = AIMessage(content=json.dumps(dict(
                         model="home-decision-9b", mode="advice", observed_at=snapshot["observed_at"],
                         target=selected, action=action, inference_ms=3, executed=False)))
+                    model.invoke.reset_mock()
                     def scored(messages, **kwargs):
+                        if handler is channel and model.invoke.call_count == 2:
+                            self.assertEqual(messages[-1].content, utterance)
+                            fields = json.loads(room_reply.content)
+                            if utterance == text:
+                                goal = action == "close_contact"
+                                fields["room_contact"] = dict(channel=2 if goal else 1, before=not goal, goal=goal)
+                            else:
+                                fields.update(target="future_rule", action="future_rule")
+                            return AIMessage(content=json.dumps(fields))
                         if not messages[0].content.startswith("residential.curtain.observation.v1\n"):
                             return room_reply
                         self.assertEqual(messages[-1].content, utterance)
@@ -2187,6 +2198,8 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
                     self.assertEqual(sum(h.call_count for h in (lamp, curtain, channel)), int(accepted))
                     if not accepted and target == "窗帘1" and utterance != text:
                         self.assertIn("未选择", result.result[0].content)
+                    elif handler is channel and enabled and utterance != text:
+                        self.assertIn("未发令", result.result[0].content)
                     elif not accepted:
                         self.assertIn("预览", result.result[0].content)
 
@@ -2490,51 +2503,105 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
                 server.shutdown()
                 worker.join()
 
-    def test_channel_command_keeps_target_and_checks_model_against_readback(self):
-        self.enterContext(patch.dict(self.route.__globals__, scoped_advice=lambda *_: purpose_receipt("operate", "channel_write")))
+    def test_scoped_contact_uses_raw_words_and_requires_a_matching_model_decision(self):
+        from langchain_core.messages import AIMessage, HumanMessage
         from unittest.mock import Mock
 
-        from langchain_core.messages import AIMessage, HumanMessage
-
-        text = "闭合办公室开关面板3第2路触点"
-        self.binding.write_text(json.dumps({"actor": "test-user", "thread": "test-thread"}), encoding="utf-8")
+        functions = self.route.__globals__
+        policy = {"actor": "test-user", "thread": "test-thread"}
+        self.binding.write_text(json.dumps(policy), encoding="utf-8")
+        raw = "  麻烦把三号面板上第二路接通一下  "
         model = SimpleNamespace(model_name="home-decision-9b", openai_api_base="http://127.0.0.1:18769/v1",
                                 invoke=Mock())
-        req = SimpleNamespace(model=model, state={"messages": [HumanMessage(content=text, id="channel-test")]})
-        observed = dict(device_kind="panel_channel", device_index=3, channel=2, online=True, contact_closed=False)
-        valid = dict(**observed, mode="advice", model="home-decision-9b", executed=False,
-                     inference_ms=234, model_action="close_contact")
-        functions = self.route.__globals__
-        with patch.dict(functions, {"read_status": Mock(return_value=False)}):
+        req = SimpleNamespace(model=model, state={"messages": [HumanMessage(content=raw, id="channel-test")]})
+        row = dict(label="开关面板3", product_type=13, online=True, state={"channel_power": {"2": False}})
+        lamp = dict(label="灯1", product_type=3, online=True, state={"power": True})
+        sample = dict(observed_at=datetime.now(timezone.utc).isoformat(), devices=[row, lamp])
+        valid = dict(mode="advice", model="home-decision-9b", executed=False, inference_ms=234,
+                     observed_at=sample["observed_at"], target=row["label"], action="close_contact",
+                     room_contact=dict(channel=2, before=False, goal=True))
+        read = Mock(return_value=sample)
+        send = Mock(side_effect=AssertionError("Unexpected write"))
+        with patch.dict(functions, scoped_advice=lambda *_: purpose_receipt("operate", "channel_write"),
+                        read_status=read, request_channel_change=send):
             model.invoke.return_value = AIMessage(content=json.dumps(valid))
             result = self.route(req).result[0].content
             self.assertIn("DGX 建议闭合", result)
             self.assertIn("未向网关发令", result)
             frame, original = model.invoke.call_args.args[0]
-            self.assertEqual(original.content, text)
-            self.assertEqual(json.loads(frame.content.split("\n", 1)[1]), observed)
-            functions["read_status"].assert_called_once_with(
-                {"actor": "test-user", "thread": "test-thread"}, all_devices=True, channel=("开关面板3", "2")
-            )
-            for mismatch in ({"channel": 1}, {"device_index": False}, {"contact_closed": True}):
-                model.invoke.return_value = AIMessage(content=json.dumps({**valid, **mismatch}))
-                self.assertIn("未取得", self.route(req).result[0].content)
-            model.invoke.return_value = AIMessage(content=json.dumps({**valid, "model_action": "open_contact"}))
-            self.assertIn("不一致", self.route(req).result[0].content)
-        with patch.dict(functions, {"read_status": Mock(return_value="没有返回本通道") }):
+            self.assertEqual(original.content, raw)
+            schema, encoded = frame.content.split("\n", 1)
+            self.assertEqual(schema, "residential.room.observation.v4")
+            self.assertEqual(json.loads(encoded)["devices"], [row])
+            read.assert_called_once_with(policy, room=True, room_properties=True, scoped_read=True)
+            self.binding.write_text(json.dumps({**policy, "channel_control": True}), encoding="utf-8")
+            for updates in ({"observed_at": "2020-01-01T00:00:00Z"}, {"target": "灯1"},
+                            {"action": "open_contact"}, {"action": "clarify"}, {"action": "keep"},
+                            {"action": "read"}, {"action": "future_rule"}, {"room_contact": None},
+                            {"room_backlight": {"goal": True}}, {"group": "contacts"}, {"request_purpose": "read"},
+                            {"room_contact": dict(channel=2, before=True, goal=False)},
+                            {"room_contact": dict(channel=True, before=False, goal=True)},
+                            {"room_contact": dict(channel=1, before=False, goal=True)}):
+                with self.subTest(updates=updates):
+                    model.invoke.return_value = AIMessage(content=json.dumps({**valid, **updates}))
+                    self.route(req)
+            model.invoke.return_value = AIMessage(content=json.dumps({k: v for k, v in valid.items() if k != "room_contact"}))
+            self.assertIn("尚未确认", self.route(req).result[0].content)
+            read.return_value = {**sample, "devices": [row, row]}
+            model.invoke.return_value = AIMessage(content=json.dumps(valid))
+            self.assertIn("未取得", self.route(req).result[0].content)
             model.invoke.reset_mock()
+            read.return_value = {**sample, "observed_at": "2020-01-01T00:00:00Z"}
+            self.assertIn("过期", self.route(req).result[0].content)
+            read.return_value = "没有返回本通道"
             self.assertEqual(self.route(req).result[0].content, "没有返回本通道")
             model.invoke.assert_not_called()
-            model.invoke.return_value = AIMessage(content=json.dumps(valid))
-            call = functions["channel_advice"](
-                req, {"actor": "test-user", "thread": "test-thread"}, text,
-                functions["CHANNEL_COMMAND"].fullmatch(text), "channel-test", closed=False,
-            )
-            self.assertIn("DGX 建议闭合", call)
-            functions["read_status"].assert_called_once()
-            self.assertEqual(model.invoke.call_args.args[0][-1].content, text)
-        for invalid in ("不要" + text, text + "以及其他路", "闭合办公室开关面板3全部触点"):
-            self.assertIsNone(functions["CHANNEL_COMMAND"].fullmatch(invalid))
+            send.assert_not_called()
+
+    def test_contact_rescore_holds_if_target_direction_or_available_scope_changes(self):
+        from unittest.mock import Mock
+
+        panel = dict(label="开关面板1", product_type=13, online=True, state={"channel_power": {"1": False}})
+        relay = dict(label="双路继电器1", product_type=7, online=True, state={"channel_power": {"1": False}})
+        snapshot = dict(observed_at=datetime.now(timezone.utc).isoformat(), devices=[panel, relay])
+        expected = (panel["label"], "close_contact")
+        original = "给一号面板的第一路接上"
+        contact = dict(channel=1, before=False, goal=True)
+        decision = dict(target=panel["label"], action="close_contact", room_contact=contact,
+                        mode="advice", model="home-decision-9b", inference_ms=2, executed=False)
+        scope = {"channel_control": True}
+        functions = self.route.__globals__
+        model = Mock()
+        send = Mock(return_value="ok")
+        with patch.dict(functions, registered_model=lambda *_: True, score_room=model, request_channel_change=send):
+            for change in (dict(target=relay["label"]), dict(action="open_contact"),
+                           dict(target="group", action="close_contact"), dict(action="hold")):
+                model.return_value = {**decision, **change}
+                result = functions["score_scoped_contact"](None, scope, original, "m",
+                                                           snapshot=snapshot, expected=expected)
+                self.assertIn("不一致", result.result[0].content)
+            send.assert_not_called()
+            model.return_value = decision
+            functions["score_scoped_contact"](None, scope, original, "m", snapshot=snapshot, expected=expected)
+            model.assert_called_with(None, snapshot, original, require_groups=False, events={})
+            self.assertEqual(send.call_args.args[:6], (scope, "m", original, panel["label"], 1, True))
+
+    def test_batch_channel_scores_still_require_echo_of_observed_device_channel_and_state(self):
+        from unittest.mock import Mock
+
+        functions = self.route.__globals__
+        row = functions["channel_observation"]("开关面板", 3, 2, False)
+        score = dict(**row, mode="advice", model="home-decision-9b", executed=False,
+                     inference_ms=23, model_action="close_contact")
+        send = Mock()
+        with patch.dict(functions, registered_model=lambda *_: True, request_channel_change=send):
+            for change in (dict(channel=1), dict(device_index=False), dict(contact_closed=True),
+                           dict(model_action="open_contact"), dict(executed=True)):
+                reply = functions["score_channel_target"](None, {"channel_control": True}, "让这些接点闭合",
+                    "msg", "开关面板3", "开关面板", 3, 2, True, closed=False,
+                    reviewed_member=True, prepared={**score, **change})
+                self.assertTrue("未取得" in reply or "不一致" in reply)
+            send.assert_not_called()
 
     def test_enrolled_channel_sends_a_bound_score_and_checks_sibling_readback(self):
         from unittest.mock import Mock
@@ -2552,25 +2619,18 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
         key = self.binding.with_suffix(".key")
         key.write_bytes(b"private-synthetic-channel-key" * 2)
         digest = "a" * 64
-        text = "闭合办公室开关面板3第2路触点"
+        text = "三号面板的第二路，现在帮我合上吧"
         model = SimpleNamespace(
             model_name="home-decision-9b", openai_api_base="http://127.0.0.1:18769/v1", invoke=Mock()
         )
         req = SimpleNamespace(
             model=model, state={"messages": [HumanMessage(content=text, id="test-channel-message")]}
         )
-        advice = dict(
-            mode="advice",
-            model="home-decision-9b",
-            online=True,
-            executed=False,
-            contact_closed=False,
-            model_action="close_contact",
-            device_kind="panel_channel",
-            device_index=3,
-            channel=2,
-            inference_ms=247,
-        )
+        row = dict(label="开关面板3", product_type=13, online=True, state={"channel_power": {"2": False}})
+        sample = dict(observed_at=datetime.now(timezone.utc).isoformat(), devices=[row])
+        advice = dict(mode="advice", model="home-decision-9b", executed=False, inference_ms=247,
+                      observed_at=sample["observed_at"], target=row["label"], action="close_contact",
+                      room_contact=dict(channel=2, before=False, goal=True))
         model.invoke.return_value = AIMessage(content=json.dumps(advice))
         requests = []
 
@@ -2616,7 +2676,7 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
             try:
                 with (
                     patch.object(module, "runtime_config", self.route.__globals__["runtime_config"]),
-                    patch.object(module, "read_status", return_value=False),
+                    patch.object(module, "read_status", return_value=sample),
                 ):
                     self.assertIn("网关已确认本条指令", module.route(req).result[0].content)
                     self.assertIn("尚未取得可核对", module.route(req).result[0].content)
@@ -2630,7 +2690,10 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
             posted, dict(actor="test-user", thread="test-thread", message="test-channel-message", text=text)
         )
         ctx = scores.policy_context(**posted, policy_digest=digest)
-        self.assertEqual(scores.verify_channel(key, signed, ctx)["model_action"], "close_contact")
+        verified = scores.verify_channel(key, signed, ctx)
+        self.assertEqual(verified["model_action"], "close_contact")
+        self.assertIs(verified["goal_closed"], True)
+        self.assertEqual(model.invoke.call_args.args[0][-1].content, text)
 
     def test_readable_room_properties_reach_the_model_without_a_write_grant(self):
         from datetime import datetime, timezone
