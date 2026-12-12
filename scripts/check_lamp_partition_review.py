@@ -7,21 +7,7 @@ from pathlib import Path
 
 from bench_home_independent_reviews import room, scorer_settings
 from home_decision_provider import Scorer, TiedDecision
-
-
-def partition_question(text, first, second, action, reverse):
-    def plan(changed, kept):
-        change = "打开" if action == "turn_on" else "关闭"
-        return f"{change}【{'、'.join(changed)}】，保持【{'、'.join(kept)}】原来的开关状态。"
-
-    options = {
-        "first": plan(first, second),
-        "second": plan(second, first),
-        "none": "两种方案都不完整或不准确，或现在不用操作。",
-    }
-    if reverse:
-        options = {"none": options["none"], "first": options["first"], "second": options["second"]}
-    return {"员工原话": text}, "如果实际执行，只能选哪一份完整方案？逐一核对要动和要保留的灯。", options
+from home_lamp_relation import partition_question
 
 
 def reviewed_members(scorer, text, action, proposed, lamps):

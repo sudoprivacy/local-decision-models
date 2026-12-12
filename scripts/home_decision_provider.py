@@ -443,6 +443,10 @@ class Scorer:
                     from home_room_write_intent import check_adjustment_request, ground_curtain_position
                     selected = ground_curtain_position(check_adjustment_request(selected, text, choose), text, room,
                                                        choose, choose_pair=paired if batch_reviews else None)
+            if getattr(args, "review_lamp_partition", False):
+                from home_lamp_relation import review_group_partition
+
+                selected = review_group_partition(text, room, selected, partial(counted_votes, role="default"))
         except TiedDecision as tie:
             selected = {"target": "clarify", "action": "clarify", "inference_ms": elapsed + tie.elapsed_ms,
                         "reason": "tied_model_scores"}
@@ -792,6 +796,8 @@ def main():
                         help="Rank all registered read targets in a single V4 target vote after read intent.")
     parser.add_argument("--review-room-inventory", action="store_true",
                         help="Corroborate a possible inventory read when a V4 purpose vote selects help or hold.")
+    parser.add_argument("--review-lamp-partition", action="store_true",
+                        help="Cross-check which lamps are changed and retained on subset power proposals")
     args = parser.parse_args()
     if args.score_room_reads_together and not args.score_request_purpose:
         parser.error("--score-room-reads-together needs --score-request-purpose")
