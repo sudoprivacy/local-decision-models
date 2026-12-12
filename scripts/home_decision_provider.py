@@ -387,19 +387,44 @@ class Scorer:
             return answers, cost
 
         try:
+            if getattr(self.args, "score_contact_menu", False):
+                from home_contact_menu import choose_contact_menu
+
+                return choose_contact_menu(text, room["devices"], batch)
             if trained:
                 return score_contact_request(text, room["devices"], lambda q: batch(q, "contact"), address_review=batch)
             return score_contact_request(text, room["devices"], batch)
         except TiedDecision as tie:
             return {"target": "clarify", "action": "clarify", "inference_ms": elapsed + tie.elapsed_ms}
 
+    def purpose_and_operation(self, text):
+        from home_room_request_purpose import PURPOSES, SCOPED_ACTIONS, purpose_question
+
+        operation = ({"员工原话": text}, "员工指的是哪项具体操作？", SCOPED_ACTIONS["operate"])
+        votes, cost = self.option_votes([purpose_question(text), operation], "purpose")
+        try:
+            purpose = next(votes)
+            selected = next(votes) if purpose == "operate" else None
+        except TiedDecision as tie:
+            raise TiedDecision(cost + tie.elapsed_ms) from tie
+        if purpose not in PURPOSES:
+            raise ValueError("Unknown room purpose")
+        return purpose, selected, cost
+
     def observed_contact_request(self, text, snapshot):
-        purpose = self.request_purpose(text)
+        if getattr(getattr(self, "args", None), "score_contact_menu", False):
+            try:
+                purpose, operation, cost = self.purpose_and_operation(text)
+            except TiedDecision as tie:
+                purpose, operation, cost = "clarify", None, tie.elapsed_ms
+        else:
+            result = self.request_purpose(text)
+            purpose, operation, cost = result["purpose"], result["operation"], result["inference_ms"]
         decision = {"target": "clarify", "action": "clarify", "inference_ms": 0}
-        if (purpose["purpose"], purpose["operation"]) == ("operate", "channel_write"):
+        if (purpose, operation) == ("operate", "channel_write"):
             decision = self.contact_selection(text, snapshot)
         return {**decision, "mode": "advice", "model": MODEL, "observed_at": snapshot["observed_at"],
-                "executed": False, "inference_ms": purpose["inference_ms"] + decision["inference_ms"]}
+                "executed": False, "inference_ms": cost + decision["inference_ms"]}
 
     def observed_room(self, text, snapshot):
         from home_room_selection import select_room_action
@@ -457,6 +482,7 @@ class Scorer:
                         review_inventory=getattr(args, "review_room_inventory", False),
                         score_reads_together=getattr(args, "score_room_reads_together", False),
                         contact_review=self.contact_selection if getattr(args, "review_contact_requests", False) else None,
+                        primary_contact_route=self.purpose_and_operation if getattr(args, "score_contact_menu", False) else None,
                         member_batch=members if getattr(args, "member_adapter", None) else None,
                         use_member_direction=(getattr(args, "scope_only_members", False)
                                               or getattr(args, "relation_members", False)),
@@ -779,6 +805,8 @@ def main():
     for flag in ("base-model", "adapter", "bundle", "socket", "key-file"):
         parser.add_argument("--" + flag, required=True, type=Path)
     parser.add_argument("--row-id", required=True)
+    parser.add_argument("--score-contact-menu", action="store_true",
+                        help="Route contact operations to a role trained on complete state changes.")
     parser.add_argument("--review-contact-requests", action="store_true",
                         help="Resolve unclear immediate contact requests from registered outputs and the complete utterance.")
     parser.add_argument("--demo-database", type=Path, default=Path("/cache/brightness-preview.sqlite3"))
@@ -838,6 +866,8 @@ def main():
         args.purpose_adapter = args.curtain_adapter
     if args.member_adapter and (not args.purpose_adapter or args.score_lamp_members):
         parser.error("--member-adapter requires --purpose-adapter and replaces --score-lamp-members")
+    if args.score_contact_menu and not args.contact_adapter:
+        parser.error("--score-contact-menu requires a menu-trained contact adapter")
     if args.contact_adapter and not (args.purpose_adapter and args.review_contact_requests and args.score_request_purpose):
         parser.error("--contact-adapter requires room contact review and a purpose adapter")
     if (args.scope_only_members or args.relation_members) and not args.member_adapter:

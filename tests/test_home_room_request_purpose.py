@@ -103,6 +103,24 @@ def test_contact_review_preserves_a_known_target_and_accounts_for_all_scores(mon
     assert plan["action"] == expected and plan["inference_ms"] == 56
 
 
+@pytest.mark.parametrize("purpose_name,operation,expected", [
+    ("operate", "channel_write", "close_contact"), ("operate", "named_power", "turn_on"), ("hold", None, "hold"),
+])
+def test_batched_primary_contact_route_keeps_other_room_intents(monkeypatch, purpose_name, operation, expected):
+    room = {**ROOM, "devices": ROOM["devices"] + [
+        {"label": "面板1", "product_type": 13, "online": True, "state": {"channel_power": {"1": False}}}]}
+    classifier = Mock(return_value=(purpose_name, operation, 11))
+    selector = Mock(return_value={"target": "灯1", "action": "turn_on", "inference_ms": 9})
+    reviewer = Mock(return_value={"target": "面板1", "action": "close_contact", "inference_ms": 7})
+    monkeypatch.setattr(purpose, "select_room_action", selector)
+    plan = purpose.select_purpose_action(RAW, room, [], None, Mock(), primary_contact_route=classifier, contact_review=reviewer)
+    classifier.assert_called_once_with(RAW)
+    assert plan["action"] == expected
+    assert plan["inference_ms"] == {"close_contact": 18, "turn_on": 20, "hold": 11}[expected]
+    assert reviewer.call_count == int(expected == "close_contact")
+    assert selector.call_count == int(expected == "turn_on")
+
+
 def test_operate_skips_inventory_scoring_and_keeps_group_selection(monkeypatch):
     selector = Mock(return_value={"target": "灯1", "action": "turn_on", "inference_ms": 8})
     monkeypatch.setattr(purpose, "select_room_action", selector)

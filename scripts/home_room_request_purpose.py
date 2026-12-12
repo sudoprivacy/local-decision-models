@@ -88,11 +88,18 @@ def select_read_action(text, room, choose):
 
 def select_purpose_action(text, room, completed, latest, choose, *, choose_purpose=None, ground_kelvin=False, choose_pair=None,
                           ground_panel=False, lamp_members=False, review_inventory=False, member_batch=None,
-                          use_member_direction=False, score_reads_together=False, brightness_request=None, contact_review=None):
+                          use_member_direction=False, score_reads_together=False, brightness_request=None, contact_review=None,
+                          primary_contact_route=None):
     room_state(room)
     devices, receipts = indexed_power_changes(room["devices"], completed, latest)
     intent = choose_purpose or choose
-    purpose, elapsed = intent(*purpose_question(text))
+    if primary_contact_route and contact_review and any(d["product_type"] in (7, 13) for d in devices.values()):
+        purpose, operation, elapsed = primary_contact_route(text)
+        if purpose == "operate" and operation == "channel_write":
+            plan = contact_review(text, room)
+            return {**plan, "inference_ms": elapsed + plan["inference_ms"]}
+    else:
+        purpose, elapsed = intent(*purpose_question(text))
     if purpose == "undo_named":
         inputs, question, options = named_reference_question(text, room["devices"])
         index, cost = intent(inputs, question, options)
@@ -124,7 +131,7 @@ def select_purpose_action(text, room, completed, latest, choose, *, choose_purpo
                               member_batch=member_batch if purpose == "operate" else None,
                               use_member_direction=use_member_direction)
     plan = {**plan, "inference_ms": elapsed + plan["inference_ms"]}
-    if contact_review and purpose == "operate" and plan["action"] == "clarify":
+    if contact_review and not primary_contact_route and purpose == "operate" and plan["action"] == "clarify":
         target = plan["target"]
         contacts = {label for label, row in devices.items() if row["product_type"] in (7, 13)}
         if contacts and (target in (None, "clarify") or target in contacts):
