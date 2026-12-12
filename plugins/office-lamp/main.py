@@ -1196,7 +1196,6 @@ def batch_readback(policy, plan, initial, read_options, verified_writes):
         if batch.members({**plan, "members": labels}, sample, policy) != targets:
             return report
         rows = {r["label"]: r for r in sample["devices"]}
-        goal = plan["action"] in ("turn_on", "close_contact")
         bindings = sample.get("lamp_bindings", {})
         # Older room readers return names and state here and bindings in /named-lamps.
         missing = {m["name"] for m in targets if "name" in m and m["name"] not in bindings}
@@ -1207,21 +1206,17 @@ def batch_readback(policy, plan, initial, read_options, verified_writes):
                 return report
             legacy_rows = {r["display_name"]: r for r in catalog["devices"]}
             bindings = {**catalog["lamp_bindings"], **bindings}
-        at_goal = 0
         for target in targets:
             row = rows[target["label"]]
             if "name" in target:
                 name = target["name"]
                 if batch.lamp_reference(row, bindings[name], policy) != plan["lamp_handles"][name]:
                     return report
-                value = row["state"]["power"]
                 if name in missing:
                     other = legacy_rows[name]
-                    if other["online"] is not True or other["state"]["power"] is not value:
+                    if other["online"] is not True or other["state"]["power"] is not row["state"]["power"]:
                         return report
-            else:
-                value = row["state"]["channel_power"][target["channel"]]
-            at_goal += int(value is goal)
+        at_goal = batch.at_goal_count(plan, rows)
         report.update(observed_at=sample["observed_at"], at_goal=at_goal,
                       status="verified" if at_goal == len(targets) else "mismatch")
     except (KeyError, TypeError, ValueError, OSError, http.client.HTTPException):
@@ -1919,9 +1914,9 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
             if not lamp_review.interactive():
                 heading, names = batch.describe(plan)
                 return chat_reply(f"批量预览 · {heading}：{names}。请在员工对话中核对并确认。")
+            rows = {r["label"]: r for r in snapshot["devices"]}
             if action in ("turn_on", "turn_off"):
                 handles = {}
-                rows = {r["label"]: r for r in snapshot["devices"]}
                 for item in targets:
                     name = item["name"]
                     binding = snapshot.get("lamp_bindings", {}).get(name) or read_status(policy, named_lamp=name)
@@ -1933,6 +1928,20 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
                 plan["decision_source"] = "room"
                 if with_history:
                     plan["room_history"] = True
+            if batch.at_goal_count(plan, rows) == len(targets) and room_sample_current(snapshot):
+                report = timed_call(timings, "group_readback", batch_readback, policy, plan, snapshot,
+                                    {"room_properties": True}, 0)
+                if report["status"] == "verified":
+                    state = {"turn_on": "开启", "turn_off": "关闭",
+                             "close_contact": "闭合", "open_contact": "断开"}[action]
+                    _, names = batch.describe(plan)
+                    reply = chat_reply(f"{names}均已{state}，无需写入。网关复核时间 {report['observed_at']}。",
+                                       history_read=True)
+                    reply.result[0].response_metadata["office_batch_readback"] = report
+                    return reply
+                if report["status"] == "unavailable":
+                    return chat_reply("未能复核整组设备的绑定和当前状态，本次没有写入。", history_read=True)
+                # A member changed during scoring. Keep the usual review and fresh pre-write checks.
             offer = {"batch": plan, "raw_digest": lamp_review.raw_digest(text)}
             saved = lamp_review.lookup(policy, message, offer=offer)
             return finish_review(request, policy, message, text, history, saved)

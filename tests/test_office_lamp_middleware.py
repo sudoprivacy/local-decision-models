@@ -575,6 +575,82 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
         self.assertEqual(len(set(child for _,child in seen)), len(expected))
         self.assertEqual(model.invoke.call_count, 1 if room_score else len(names))
 
+    def test_native_employee_group_needs_no_confirmation_when_every_member_is_already_at_goal(self):
+        from copy import deepcopy
+        from datetime import UTC, datetime, timedelta
+        from unittest.mock import Mock
+        from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
+        from langgraph.checkpoint.memory import InMemorySaver
+        from langgraph.graph import END, START, MessagesState, StateGraph
+
+        ns = self.route.__globals__
+        label = "双路继电器1"
+        names = ["壁灯一", "壁灯二", "壁灯三", "壁灯四"]
+        policy = dict(actor="test-user", thread="test-thread", room_advice=True, room_batch_control=True,
+                      room_named_lamp_control=True, channel_control=True, web_score_key_file="test-key",
+                      room_batch_contacts=[[label, 1], [label, 2]])
+        self.binding.write_text(json.dumps(policy))
+        for case in ("all_off", "all_on", "all_contacts", "mixed", "drift", "denied", "rebound", "stale", "offline"):
+            with self.subTest(case=case):
+                contacts = case == "all_contacts"
+                goal = case in ("all_on", "all_contacts")
+                raw = "  全都收灯吧。  " if not goal else ("请合上两路触点" if contacts else "都点亮")
+                action = "close_contact" if contacts else ("turn_on" if goal else "turn_off")
+                stamp = datetime.now(UTC) - timedelta(seconds=1)
+                rows = [dict(label=n, display_name=n, online=True, product_type=3, state={"power": goal}) for n in names]
+                rows.append(dict(label=label, product_type=7, online=True, state={"channel_power": {"1": True, "2": True}}))
+                if case == "mixed":
+                    rows[0]["state"]["power"] = not goal
+                if case == "offline":
+                    rows[0]["online"] = False
+                start = dict(observed_at=stamp.isoformat(), devices=rows,
+                             lamp_bindings={n: dict(bound=True, target_handle=str(i)*64) for i, n in enumerate(names)})
+                final = deepcopy(start)
+                final["observed_at"] = (stamp - timedelta(minutes=2) if case == "stale" else datetime.now(UTC)).isoformat()
+                if case == "drift":
+                    final["devices"][-2]["state"]["power"] = True
+                if case == "rebound":
+                    final["lamp_bindings"][names[0]]["target_handle"] = "d"*64
+                read = Mock(side_effect=[start, "拒绝查询" if case == "denied" else final])
+                model = Mock(model_name="home-decision-9b", openai_api_base="http://127.0.0.1:18769/v1")
+                def vote(messages, **options):
+                    system, user = messages
+                    self.assertIsInstance(system, SystemMessage)
+                    self.assertEqual(user.content, raw)
+                    frame = json.loads(system.content.split("\n", 1)[1])
+                    self.assertEqual(frame["devices"], rows)
+                    return AIMessage(content=json.dumps(dict(mode="advice", executed=False, model="home-decision-9b",
+                        observed_at=frame["observed_at"], inference_ms=1, target="group", action=action,
+                        group="全部双路继电器" if contacts else "全部灯具", members=[label] if contacts else names)))
+                model.invoke.side_effect = vote
+                graph = StateGraph(MessagesState)
+                def handler(state):
+                    return {"messages": self.route(SimpleNamespace(model=model, state=state)).result}
+                graph.add_node("room", handler)
+                graph.add_edge(START, "room")
+                graph.add_edge("room", END)
+                app = graph.compile(checkpointer=InMemorySaver())
+                write = Mock(side_effect=AssertionError("Unexpected device control"))
+                with patch.dict(ns, read_status=read, request_lamp=write, request_channel_change=write):
+                    answer = app.invoke({"messages": [HumanMessage(content=raw, id=case)]},
+                                        {"configurable": {"thread_id": case}})
+                model.invoke.assert_called_once()
+                write.assert_not_called()
+                self.assertEqual(read.call_count, 1 if case in ("mixed", "offline") else 2)
+                if case in ("mixed", "drift"):
+                    self.assertTrue(answer.get("__interrupt__"))
+                elif case.startswith("all_"):
+                    self.assertFalse(answer.get("__interrupt__"))
+                    reply = answer["messages"][-1]
+                    report = reply.response_metadata["office_batch_readback"]
+                    self.assertEqual(report["verified_writes"], 0)
+                    self.assertEqual(report["observed_at"], final["observed_at"])
+                    self.assertEqual(report["at_goal"], 2 if contacts else 4)
+                    self.assertIn("无需写入", reply.content)
+                else:
+                    self.assertFalse(answer.get("__interrupt__"))
+                    self.assertNotIn("无需写入", answer["messages"][-1].content)
+
     def test_final_group_snapshot_catches_drift_and_duplicate_delivery_never_resends(self):
         from contextlib import closing
         from copy import deepcopy

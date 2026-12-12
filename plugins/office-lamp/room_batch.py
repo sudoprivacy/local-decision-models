@@ -123,6 +123,17 @@ def members(decision, snapshot, policy):
     return result
 
 
+def at_goal_count(plan, rows):
+    """Count the model-selected members after members() has validated the field types."""
+    goal = plan["action"] in ("turn_on", "close_contact")
+    count = 0
+    for member in plan["members"]:
+        state = rows[member["label"]]["state"]
+        current = state["power"] if "name" in member else state["channel_power"][member["channel"]]
+        count += int(current is goal)
+    return count
+
+
 def database():
     base = Path(os.environ.get("LOCALAPPDATA") or Path.home() / ".local" / "state") / "LocalDecisionModels"
     base.mkdir(parents=True, exist_ok=True)
