@@ -1,0 +1,35 @@
+"""Shadow-score the requested power of each registered lamp and the curtain position."""
+
+from itertools import chain
+
+
+def questions(text, names, curtain, *, reverse=False):
+    if not text.strip() or not names or len(set(names)) != len(names) or curtain in names:
+        raise ValueError("Expected distinct named devices and a nonempty request")
+    room = {"员工原话": text, "灯具": list(names), "窗帘": curtain}
+    power_options = {"on": "要求打开这一盏", "off": "要求关闭这一盏", "keep": "这盏保持原样"}
+    positions = {"close": "完全合上", "half": "开到一半", "open": "完全打开",
+                 "keep": "窗帘保持原样", "other": "另一位置、相对移动或不确定"}
+    coverage = {"now": "原话要求现在执行，且所有要求都能办完",
+                "defer": "询问、描述、取消或安排将来，此刻不执行",
+                "unsupported": "有额外动作、目标或数值超出这些设备和能力"}
+    specs = [({**room, "待判断的单灯": name}, "只看点名的这一盏，包括所属组和排除项。原话要求它的电源怎么变？", power_options)
+             for name in names]
+    specs.append((room, "就这幅窗帘而言，这一次要求的最终位置是哪一个？", positions))
+    specs.append((room, "灯可分别开、关，窗帘可全开、半开、全关。对照原话，这套能力能完整执行当前请求吗？", coverage))
+    if reverse:
+        return [(state, prompt, dict(reversed(options.items()))) for state, prompt, options in specs]
+    return specs
+
+
+def decide(scorer, text, names, curtain, *, reverse=False):
+    specs = questions(text, names, curtain, reverse=reverse)
+    votes, ms = scorer.option_votes(specs, "default")
+    *lights, position, coverage = votes
+    if len(lights) != len(names):
+        raise ValueError("Missing device predictions")
+    proposed = {}
+    if coverage == "now" and position != "other":
+        proposed = {name: value for name, value in chain(zip(names, lights, strict=True), [(curtain, position)])
+                    if value != "keep"}
+    return proposed, dict(lights=lights, position=position, coverage=coverage, elapsed_ms=ms)
