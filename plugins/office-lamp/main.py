@@ -1825,6 +1825,14 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
                 return chat_reply(choices, history_read=True)
         if action in special:
             return chat_reply(special[action], history_read=True)
+        if "room_kelvin" in result:
+            # V5 can return a fully grounded Kelvin-only decision. The version
+            # identifies supported features, not additional actions to execute.
+            if policy.get("property_control") is not True or not policy.get("property_web_score_key_file"):
+                return chat_reply("当前员工会话尚未启用灯具色温控制。")
+            if not room_sample_current(snapshot):
+                return chat_reply("灯具色温读数已过期，请重新读取。")
+            return chat_reply(request_property(policy, message, text, snapshot["devices"], row, result))
         if (not result.get("compound_kelvin_supported") and re.match(r"(?:请)?打开", text.strip())
                 and re.search(r"色温(?:调|设)", text)):
             from .lamp_score_receipt import open_kelvin_command
@@ -1833,8 +1841,6 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
                 return open_with_kelvin(request, policy, message, text, snapshot, row, result, history,
                                         compound[0])
             return chat_reply("请指定一盏灯和一个 2700–6500 K 的目标色温，例如「打开阅读灯 色温调到3800K」。")
-        if "room_kelvin" in result and not room_sample_current(snapshot):
-            return chat_reply("灯具色温读数已过期，请重新读取。")
         if policy.get("property_control") is True:
             property_reply = request_property(policy, message, text, snapshot["devices"], row, result)
             if property_reply is not None:

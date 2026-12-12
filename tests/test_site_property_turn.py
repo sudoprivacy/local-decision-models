@@ -301,19 +301,30 @@ def test_combined_kelvin_uses_enrolled_legs_and_restores(employee_room, initial_
 
 
 @pytest.mark.parametrize("power", [True, False])
-def test_typed_kelvin_cannot_add_a_power_leg_from_employee_wording(employee_room, power):
+@pytest.mark.parametrize("supports_v6", [True, False])
+def test_typed_kelvin_cannot_add_a_power_leg_from_employee_wording(employee_room, power, supports_v6):
     room = employee_room
+    room.binding.update(room_named_lamp_control=True, web_score_key_file=room.config["web_score_key_file"])
     room.mock.nodes[0]["params"]["p"] = power
+    original = copy.deepcopy(room.mock.nodes)
     raw = "打开办公室阅读灯 色温调到2700K"
-    answer = room.post(raw, "灯1", "warmer", "typed-kelvin-only", typed=True,
+    answer = room.post(raw, "灯1", "warmer", "typed-kelvin-only", typed=supports_v6,
                        room_kelvin={"before": 4000, "goal": 2700, "literal": "2700K"})
-    assert room.model_calls == [("residential.room.observation.v6", raw)]
+    versions = ["v6"] if supports_v6 else ["v6", "v5"]
+    assert room.model_calls == [(f"residential.room.observation.{version}", raw) for version in versions]
     assert room.mock.nodes[0]["params"]["p"] is power
     if power:
-        assert '"status": "property_observed"' in answer, answer
+        receipt = json.loads(answer.split("\n\n")[1])
+        assert receipt["executed"] and receipt["gateway_ack"] and receipt["other_properties_unchanged"]
+        assert len(room.frames) == 1 and json.loads(room.frames[0])["text"] == raw
         assert [frame["set"] for frame in room.dispatches] == [{"ct": 2700}]
+        restored = room.post("请把阅读灯的色温恢复到4000K", "灯1", "cooler", "typed-kelvin-restore",
+                             typed=supports_v6, room_kelvin={"before": 2700, "goal": 4000, "literal": "4000K"})
+        assert json.loads(restored.split("\n\n")[1])["gateway_ack"]
+        assert [frame["set"] for frame in room.dispatches] == [{"ct": 2700}, {"ct": 4000}]
     else:
-        assert not room.dispatches
+        assert "请先打开" in answer and not room.frames and not room.dispatches
+    assert room.mock.nodes == original
 
 
 def test_typed_compound_binds_both_legs_and_replay(employee_room):
