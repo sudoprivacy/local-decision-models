@@ -8,7 +8,6 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
-from datetime import UTC, datetime
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -183,7 +182,8 @@ def test_http_gateway_change_restore_and_scope(contact_http, from_room):
     assert post(close)[0] == 403
 
 
-def test_employee_group_channel_scores_and_field_receive_identical_words(contact_http, tmp_path, monkeypatch):
+@pytest.mark.parametrize("drift", [False, True])
+def test_employee_group_channel_scores_and_field_receive_identical_words(contact_http, tmp_path, monkeypatch, drift):
     pytest.importorskip("moss_harness")
     from langchain_core.messages import HumanMessage, SystemMessage
 
@@ -206,10 +206,11 @@ def test_employee_group_channel_scores_and_field_receive_identical_words(contact
     assert 256 < len(raw) < 512
     policy = dict(cfg, channel_control=True, room_batch_contacts=[[label, 1], [label, 2]],
                   host="127.0.0.1", port=service.server_port, service_key=service.auth.decode().split()[1])
-    current = {"label": label, "product_type": row["product_type"], "online": True,
-               "state": {"channel_power": {"1": True, "2": False}}}
-    snapshot = {"devices": [current], "observed_at": datetime.now(UTC).isoformat()}
-    monkeypatch.setattr(web, "read_status", lambda _policy, *, room: snapshot)
+    gateway.topology = [dict(id=row["node_id"], roomid=row["room_id"], nt=2)]
+    status_service = ThreadingHTTPServer(("127.0.0.1", 0), site_lamp_status.Handler)
+    status_service.config = dict(cfg, node_id=-1, read_nodes=[row])
+    status_service.auth = b"Bearer fixture-read"
+    policy["status"] = dict(host="127.0.0.1", port=status_service.server_port, service_key="fixture-read")
     monkeypatch.setattr(web, "registered_model", lambda *_: True)
     scored, sent = [], []
 
@@ -224,7 +225,13 @@ def test_employee_group_channel_scores_and_field_receive_identical_words(contact
             inference_ms=1, model_action="keep" if state["contact_closed"] else "close_contact")))
 
     original_post = http.client.HTTPConnection.request
+    observations = []
     def capture(conn, method, url, body=None, headers=None, **kw):
+        if url == "/room-observation":
+            observations.append(json.loads(body)["request_id"])
+            if drift and len(observations) == 2:
+                # Independent switch changes the previously satisfied contact after the write ACK.
+                gateway.nodes[0]["params"]["1-" + wire] = False
         if url == "/channel-turn":
             sent.append(json.loads(body))
         return original_post(conn, method, url, body, headers or {}, **kw)
@@ -233,14 +240,24 @@ def test_employee_group_channel_scores_and_field_receive_identical_words(contact
     plan = dict(group="全部" + family, action="close_contact", text=raw,
                 members=[{"label": label, "channel": str(n)} for n in (1, 2)])
     args = (SimpleNamespace(model=SimpleNamespace(invoke=invoke)), policy, "employee-confirmed", [])
-    reply = web.execute_room_batch(*args, reviewed_plan=plan).result[0]
+    with status_service:
+        worker = threading.Thread(target=status_service.serve_forever, kwargs={"poll_interval": 0.01})
+        worker.start()
+        try:
+            reply = web.execute_room_batch(*args, reviewed_plan=plan).result[0]
+        finally:
+            status_service.shutdown()
+            worker.join()
+    assert len(set(observations)) == 2
+    result = reply.response_metadata["office_batch_readback"]
+    assert (result["status"], result["at_goal"]) == (("mismatch", 1) if drift else ("verified", 2))
     assert reply.response_metadata["office_batch_timing"]["verified_writes"] == 1, reply.content
     assert scored == [(1, raw), (2, raw)]
     assert [(r["text"], r["advice"]["goal_closed"], r["advice"]["channel"]) for r in sent] == [(raw, True, 1), (raw, True, 2)]
     assert "已处理" in web.execute_room_batch(*args, reviewed_plan=plan).result[0].content
     assert len(frames) == 1 and len(sent) == 2 and sent[0]["message"] != sent[1]["message"]
     assert post({**sent[1], "text": raw.strip()})[0] == 403
-    assert gateway.nodes[0]["params"] == {"1-" + wire: True, "2-" + wire: True}
+    assert gateway.nodes[0]["params"] == {"1-" + wire: not drift, "2-" + wire: True}
     for wrong_goal, wrong_action in [(False, "keep"), (True, "close_contact")]:
         # The first channel is already closed. Even a valid signature must
         # not turn a contradictory decision into a no-op or an extra write.
@@ -253,7 +270,8 @@ def test_employee_group_channel_scores_and_field_receive_identical_words(contact
         assert post(forged)[0] == 403
     assert post(body(cfg, row, "oversize", False, True, room_text="开" * 513))[0] == 403
     assert post(body(cfg, row, "restore-group-test", False, True, room_text="把二号输出还原"))[1]["gateway_ack"]
-    assert gateway.nodes[0]["params"] == baseline and len(frames) == 2
+    # The independent change on channel one persists when restoring only channel two.
+    assert gateway.nodes[0]["params"] == {**baseline, "1-" + wire: not drift} and len(frames) == 2
 
 
 def test_sibling_change_ack_loss_and_read_only_reconciliation(contact):
