@@ -82,3 +82,24 @@ def test_unresolved_member_fails_whole_plan(site, variation):
         status["read_nodes"][2]["node_id"] = status["read_nodes"][3]["node_id"]
     with pytest.raises(ValueError):
         prepare(*site)
+
+
+def test_explicit_subset_has_its_own_members_and_revision(site):
+    recipe, _, _, _ = site
+    recipe["steps"] = [{"targets": "room_lamps", "labels": ["device-3", "device-1"], "goal": True},
+                       {"targets": "room_curtains", "labels": ["device-5"], "goal": 50}]
+    original = prepare(*site)
+    assert [r["label"] for r in original["members"]] == ["device-1", "device-3", "device-5"]
+    snapshot = site[3]
+    snapshot["devices"][2]["display_name"] = "新灯名"
+    snapshot["lamp_bindings"]["新灯名"] = snapshot["lamp_bindings"]["device-3"]
+    assert prepare(*site)["revision"] != original["revision"]
+    recipe["steps"][0]["labels"] = ["device-2", "device-4"]
+    assert prepare(*site)["revision"] != original["revision"]
+
+
+@pytest.mark.parametrize("labels", [None, [], "device-1", ["device-1", "device-1"], ["missing"], ["device-5"]])
+def test_invalid_subset_cannot_expand_to_room(site, labels):
+    site[0]["steps"][0]["labels"] = labels
+    with pytest.raises(ValueError):
+        prepare(*site)

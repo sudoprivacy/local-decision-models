@@ -29,8 +29,7 @@ def catalog(policy):
     return {"revision": hashlib.sha256(wire).hexdigest(), "scenes": visible}
 
 
-def registered_plan(policy, scene_id, snapshot):
-    entry, = (r for r in policy["registered_scenes"] if r["id"] == scene_id)
+def site_status(policy):
     cfg = policy["status"]
     if (cfg["host"] not in ("localhost", "127.0.0.1") or policy.get("room_advice") is not True
             or policy.get("legacy_field_transport") is True):
@@ -40,11 +39,38 @@ def registered_plan(policy, scene_id, snapshot):
     if (any(status[k] != policy[k] for k in ("actor", "thread")) or cfg["port"] != status["port"]
             or not hmac.compare_digest(Path(status["status_key_file"]).read_bytes().strip(), cfg["service_key"].encode())):
         raise ValueError("Different site registration")
+    return status
+
+
+def registered_plan(policy, scene_id, snapshot):
+    entry, = (r for r in policy["registered_scenes"] if r["id"] == scene_id)
     recipe = {k: entry[k] for k in ("id", "name", "steps")}
-    plan = prepare(recipe, status, policy, snapshot)
+    plan = prepare(recipe, site_status(policy), policy, snapshot)
     if plan["revision"] != entry["revision"]:
         raise ValueError("Scene targets changed after registration")
     return plan
+
+
+def requested_plan(policy, steps, snapshot):
+    if (policy.get("room_inventory_plans") is not True or not isinstance(steps, list) or not 1 <= len(steps) <= 2
+            or any(not isinstance(s, dict) or set(s) != {"targets", "labels", "goal"}
+                   or s["targets"] not in ("room_lamps", "room_curtains") for s in steps)
+            or len({s["targets"] for s in steps}) != len(steps)):
+        raise ValueError("Expected explicitly identified lamp or curtain changes")
+    if not all(policy.get(k) for k in ("host", "port", "service_key")):
+        raise ValueError("The signed employee write transport is unavailable")
+    signers = []
+    if any(s["targets"] == "room_lamps" for s in steps):
+        signers.append(policy.get("web_score_key_file"))
+    if any(s["targets"] == "room_curtains" for s in steps):
+        if (not policy.get("curtain_policy_sha256") or not policy.get("curtain_web_score_key_file")
+                or sum(r["product_type"] == 6 for r in snapshot["devices"]) != 1):
+            raise ValueError("A directly scored curtain must have its own current signed control binding")
+        signers.append(policy["curtain_web_score_key_file"])
+    if any(not key or len(Path(key).read_bytes().strip()) < 32 for key in signers):
+        raise ValueError("Cannot sign all submitted steps with the active employee binding")
+    recipe = {"id": "employee-request", "name": "本次设备操作", "steps": steps}
+    return prepare(recipe, site_status(policy), policy, snapshot)
 
 
 def step_frame(meta, revision, plan, timestamp):
@@ -114,13 +140,20 @@ def prepare(recipe, status, employee, snapshot):
     if not isinstance(status["gateway_identity"], str) or not status["gateway_identity"].strip():
         raise ValueError("Missing registered gateway")
     for step in recipe["steps"]:
-        if not isinstance(step, dict) or set(step) != {"targets", "goal"}:
+        if not isinstance(step, dict) or set(step) not in ({"targets", "goal"}, {"targets", "goal", "labels"}):
             raise ValueError("Invalid scene step")
         scope, goal = step["targets"], step["goal"]
-        if scope not in ("room_lamps", "room_curtains", "room_contacts"):
+        families = {"room_lamps": (3,), "room_curtains": (6,), "room_contacts": (7, 13)}
+        if scope not in families:
             raise ValueError("Unknown scene target group")
+        labels = step.get("labels", list(live))
+        if "labels" in step and (not isinstance(labels, list) or not labels
+                or any(not isinstance(k, str) or k not in live or live[k]["product_type"] not in families[scope]
+                       for k in labels)
+                or len(set(labels)) != len(labels)):
+            raise ValueError("Scene labels must identify distinct registered members of the requested family")
         start = len(plan)
-        for label in sorted(live):
+        for label in sorted(labels):
             row = live[label]
             kind, state = row["product_type"], row["state"]
             if scope == "room_lamps" and kind == 3:
@@ -161,5 +194,12 @@ def prepare(recipe, status, employee, snapshot):
         if len(plan) == start:
             raise ValueError("A requested device group is empty")
     version = {"scene": recipe, "gateway": status["gateway_identity"], "members": plan}
+    if any("labels" in step for step in recipe["steps"]):
+        # A later name/binding change invalidates the confirmation shown to the employee.
+        version["display_bindings"] = {
+            m["label"]: [live[m["label"]].get("display_name") or m["label"],
+                         snapshot.get("lamp_bindings", {}).get(live[m["label"]].get("display_name"), {}).get("target_handle")]
+            for m in plan
+        }
     canonical = json.dumps(version, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
     return {"revision": hashlib.sha256(canonical).hexdigest(), "members": plan, "observations": observations}

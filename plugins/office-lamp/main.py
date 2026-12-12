@@ -1585,7 +1585,7 @@ def remember_room_protocol(key, version):
         _ROOM_PROTOCOLS[key] = (version, time.monotonic() + 60)
 
 
-def score_room(request, snapshot, text, *, require_groups, events=None, latest=None, legacy_writer=False, brightness=None, catalog=None):
+def score_room(request, snapshot, text, *, require_groups, events=None, latest=None, legacy_writer=False, brightness=None, catalog=None, inventory_plan=False):
     model_room = {"devices": snapshot["devices"], "observed_at": snapshot["observed_at"]}
     versions = ["v4"]
     if events is None:
@@ -1597,6 +1597,8 @@ def score_room(request, snapshot, text, *, require_groups, events=None, latest=N
         versions[:0] = ["v6", "v5"]
     if catalog is not None:
         versions = ["v5" if brightness is not None else "v4"]
+    if inventory_plan:
+        versions = ["inventory_plan.v1"]
     cache_key, versions = room_protocol_order(request, versions)
     for version in versions:
         observation = model_room
@@ -1610,6 +1612,9 @@ def score_room(request, snapshot, text, *, require_groups, events=None, latest=N
             if catalog is not None:
                 prefix = "residential.room.with_scenes.v1"
                 observation = {"room_schema": version, "room": observation, "catalog": catalog}
+            if inventory_plan:
+                prefix = "residential.room.inventory_plan.v1"
+                observation = model_room
             answer = score_advice(request, prefix + "\n" + json.dumps(observation, ensure_ascii=False), text)
             break
         except BadRequestError as exc:
@@ -1625,6 +1630,17 @@ def score_room(request, snapshot, text, *, require_groups, events=None, latest=N
     if cache_key is not None and version != versions[0]:
         remember_room_protocol(cache_key, version)
     return result
+
+
+def reviewable_room_operation(result, snapshot):
+    target, action = result["target"], result["action"]
+    if action == "position":
+        return any(row["label"] == target and row["product_type"] == 6 for row in snapshot["devices"])
+    if action in ("turn_on", "turn_off"):
+        return target == "group" or any(
+            row["label"] == target and row["product_type"] == 3 for row in snapshot["devices"]
+        )
+    return False
 
 
 def room_read_reply(policy, snapshot, row, result):
@@ -1757,12 +1773,21 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
         result = timed_call(timings, "room_model", score_room, request, snapshot, text, require_groups=groups_enabled,
                             events=events, latest=latest, legacy_writer=policy.get("legacy_field_transport") is True,
                             **brightness_options)
+        if policy.get("room_inventory_plans") is True and reviewable_room_operation(result, snapshot):
+            # Check the whole utterance before an eligible lamp or motor write. Never keep a partial
+            # first proposal if the planning model cannot give a complete action list.
+            first_ms = result["inference_ms"]
+            result = timed_call(timings, "inventory_model", score_room, request, snapshot, text,
+                                require_groups=groups_enabled, inventory_plan=True)
+            if (result["target"], result["action"]) not in (("room", "propose_plan"), (None, "clarify")):
+                raise ValueError("Unexpected result from the room planner")
+            phases["initial_room_inference_ms"] = first_ms
         # Nested measurement from the provider; room_model is the full client round trip.
         phases["room_model_inference_ms"] = result["inference_ms"]
         target, action = result["target"], result["action"]
         if action == "clarify_scene":
             return chat_reply("你想现在运行哪个已登记的场景？", history_read=True)
-        if target == "scene" and action == "run_scene":
+        if (target, action) in (("scene", "run_scene"), ("room", "propose_plan")):
             from . import room_scene
             if not with_history or not groups_enabled or not room_sample_current(snapshot):
                 return chat_reply("当前会话无法核对这套场景的设备和批量控制登记。", history_read=True)

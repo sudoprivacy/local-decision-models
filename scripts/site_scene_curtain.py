@@ -17,8 +17,15 @@ def registration_path(config, scene_id, revision):
 
 
 def registration(binding_path, config, status, scene):
-    motor, = (r for r in status["read_nodes"] if r["product_type"] == 6)
-    goal, = (s["goal"] for s in scene["steps"] if s["targets"] == "room_curtains")
+    step, = (s for s in scene["steps"] if s["targets"] == "room_curtains")
+    motors = [r for r in status["read_nodes"] if r["product_type"] == 6]
+    if "labels" in step:
+        selected = step["labels"]
+        if not isinstance(selected, list) or len(selected) != 1:
+            raise ValueError("Site-scored curtain requires a single commissioned motor")
+        motors = [r for r in motors if r["label"] == selected[0]]
+    motor, = motors
+    goal = step["goal"]
     grant = curtain_policy(config)
     if (grant["node_id"] != motor["node_id"] or grant["room_id"] != motor["room_id"]
             or grant["gateway_identity"] != status["gateway_identity"] or goal not in grant["positions"]):

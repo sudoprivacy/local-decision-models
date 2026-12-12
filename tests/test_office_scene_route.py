@@ -18,7 +18,7 @@ from test_office_scene_plan import site
 
 
 @pytest.fixture
-def employee_room(site, tmp_path, monkeypatch):
+def employee_room(site, tmp_path, monkeypatch, request):
     pytest.importorskip("moss_harness")
     from langchain_core.messages import AIMessage, HumanMessage
 
@@ -31,6 +31,7 @@ def employee_room(site, tmp_path, monkeypatch):
     from employee_scene_plugin import lamp_review, lamp_score_receipt as sig, office_scene_plan as planner
 
     recipe, status, policy, snapshot = site
+    trial = getattr(request, "param", None)
     key = tmp_path / "fixture.key"
     key.write_bytes(b"scene fixture key material for an isolated local test")
     token = key.read_text()
@@ -58,6 +59,15 @@ def employee_room(site, tmp_path, monkeypatch):
     rows = {row["label"]: row for row in snapshot["devices"]}
     control = SimpleNamespace(bad_vote=False, no_ack=False, drift=False, writes=[], frames=[], questions=[])
     raw = "  按之前存的收工场景办吧  "
+    if trial:
+        raw = trial["text"]
+        policy.update(room_inventory_plans=True, curtain_positions=[0, 50, 75, 100])
+        aliases = ("壁灯1", "阅读灯", "壁灯2", "吊灯")
+        for i, name in enumerate(aliases, 1):
+            key_label = f"device-{i}"
+            rows[key_label]["display_name"] = name
+            rows[key_label]["state"]["power"] = trial.get("initial_power", False)
+            snapshot["lamp_bindings"][name] = snapshot["lamp_bindings"].pop(key_label)
     user = HumanMessage(content=raw, id="fixture-turn")
     model = Mock(model_name="home-decision-9b", openai_api_base="http://127.0.0.1:18769/v1")
     control.model = model
@@ -69,16 +79,23 @@ def employee_room(site, tmp_path, monkeypatch):
         frame = json.loads(data)
         control.frames.append((protocol, frame))
         answer = dict(mode="advice", model="home-decision-9b", executed=False, inference_ms=8)
-        if protocol == "residential.room.with_scenes.v1":
+        if protocol == "residential.room.inventory_plan.v1":
+            assert trial is not None
+            answer.update(target="room", action="propose_plan", steps=trial["steps"], observed_at=frame["observed_at"])
+        elif protocol == "residential.room.with_scenes.v1" and trial is not None:
+            answer.update(target="device-1", action=trial.get("initial_action", "turn_on"),
+                          observed_at=frame["room"]["observed_at"])
+        elif protocol == "residential.room.with_scenes.v1":
             answer.update(target="scene", action="run_scene", scene_id=recipe["id"],
                           revision=frame["catalog"]["revision"], observed_at=frame["room"]["observed_at"])
         else:
             assert protocol == "residential.scene.steps.v1"
             actions = {"power": "turn_off", "position_percent": "position", "channel_power": "open_contact"}
-            votes = [dict(s, action=actions[s["property"]]) for s in frame["steps"]]
+            votes = [dict(s, action=("turn_on" if s["goal"] else "turn_off")
+                          if s["property"] == "power" else actions[s["property"]]) for s in frame["steps"]]
             if control.bad_vote:
                 votes[-1]["action"] = "keep"
-            answer.update(scene_id=recipe["id"], revision=frame["revision"], observed_at=frame["observed_at"],
+            answer.update(scene_id=frame["scene"]["id"], revision=frame["revision"], observed_at=frame["observed_at"],
                           steps=votes)
         return AIMessage(content=json.dumps(answer))
 
@@ -109,13 +126,16 @@ def employee_room(site, tmp_path, monkeypatch):
         if path == "/absolute-lamp-turn":
             label = advice["lamp_name"]
             sig.verify_named(key, advice, sig.lamp_context(*args, body.get("target_handle")), label)
-            rows[label]["state"]["power"] = False
-            receipt.update(status="power_observed", requested_power=False, power_after=False,
+            goal = advice["model_action"] == "turn_on"
+            row, = (r for r in rows.values() if r.get("display_name") == label)
+            row["state"]["power"] = goal
+            receipt.update(status="power_observed", requested_power=goal, power_after=goal,
                            lamp_name=label, target_handle=body.get("target_handle"))
         elif path == "/room-curtain-turn":
             sig.verify_room_curtain(key, advice, sig.curtain_context(*args, digest), "device-5")
-            rows["device-5"]["state"].update(position_percent=50, target_position_percent=50)
-            receipt.update(status="position_observed", requested_position=50, position_after=50, target_after=50,
+            goal = advice["proposed_position"]
+            rows["device-5"]["state"].update(position_percent=goal, target_position_percent=goal)
+            receipt.update(status="position_observed", requested_position=goal, position_after=goal, target_after=goal,
                            position_before=advice["position_before"])
         else:
             assert path == "/channel-turn"
@@ -314,3 +334,30 @@ def test_native_room_through_provider_http(employee_room, monkeypatch, field_sco
     if field_scored:
         expected += [("scene_intent", 1), ("default", 1), ("default", 1)]
     assert calls == expected
+
+
+WALL_LIGHTS_AND_CURTAIN = {
+    "text": "把第一道帘子合上，同时点亮这两盏壁灯。",
+    "steps": [{"targets": "room_lamps", "labels": ["device-1", "device-3"], "goal": True},
+              {"targets": "room_curtains", "labels": ["device-5"], "goal": 0}],
+}
+
+
+@pytest.mark.parametrize("employee_room", [WALL_LIGHTS_AND_CURTAIN], indirect=True)
+def test_employee_reviews_exact_lamps_and_curtain_then_executes_once(employee_room):
+    room = employee_room
+    report = room.submit().response_metadata["office_scene"]
+    assert report["complete"] and report["targets"] == report["at_goal"] == report["verified_writes"] == 3, (report, room.writes)
+    assert report["other_properties_unchanged"]
+    question, = room.questions
+    assert all(name in question["question"] for name in ["壁灯1", "壁灯2", "device-5", "0%"])
+    assert all(name not in question["question"] for name in ["阅读灯", "吊灯"])
+    assert room.submit().response_metadata["office_scene"] == report
+    assert len(room.questions) == 1 and len(room.writes) == 3
+
+
+@pytest.mark.parametrize("employee_room", [{"text": "壁灯现在什么状态？", "initial_action": "read", "steps": []}], indirect=True)
+def test_planning_enrollment_preserves_regular_read(employee_room):
+    reply = employee_room.submit()
+    assert reply.content and not employee_room.writes and not employee_room.questions
+    assert [protocol for protocol, _ in employee_room.frames] == ["residential.room.with_scenes.v1"]

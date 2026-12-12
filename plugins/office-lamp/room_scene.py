@@ -11,31 +11,48 @@ from . import office_scene_plan as planner
 from . import room_batch
 
 
-def describe(plan):
-    counts = {}
+def describe(plan, names=None):
+    grouped = {}
     for m in plan["members"]:
         key = m["property"], m["goal"]
-        counts[key] = counts.get(key, 0) + 1
+        label = (names or {}).get(m["label"], m["label"])
+        if m["channel"] is not None:
+            label += f" 第{m['channel']}路"
+        grouped.setdefault(key, []).append(label)
     parts = []
-    for (prop, goal), n in counts.items():
+    for (prop, goal), labels in grouped.items():
+        n = len(labels)
         if prop == "power":
             parts.append(f"{'打开' if goal else '关闭'} {n} 盏灯")
         elif prop == "channel_power":
             parts.append(f"{'闭合' if goal else '断开'} {n} 路触点")
         else:
             parts.append(f"{n} 幅窗帘调到 {goal}%")
+        if names is not None:
+            parts[-1] += "（" + "、".join(labels) + "）"
     return "、".join(parts)
 
 
 def offer(policy, snapshot, result):
+    if (result["target"], result["action"]) == ("room", "propose_plan"):
+        steps = result["steps"]
+        plan = planner.requested_plan(policy, steps, snapshot)
+        names = {r["label"]: r.get("display_name") or r["label"] for r in snapshot["devices"]}
+        return {"scene_id": "employee-request", "name": "本次设备操作", "description": "按这条消息操作",
+                "requested_steps": steps, "plan_revision": plan["revision"], "display": describe(plan, names),
+                "targets": len(plan["members"])}
     directory = planner.catalog(policy)
     meta, = (s for s in directory["scenes"] if s["id"] == result["scene_id"])
     if result["revision"] != directory["revision"] or result["action"] != "run_scene" or result["target"] != "scene":
         raise ValueError("Scene selection differs from the active catalog")
     plan = planner.registered_plan(policy, meta["id"], snapshot)
+    recipe, = (s for s in policy["registered_scenes"] if s["id"] == meta["id"])
+    names = None
+    if any("labels" in step for step in recipe["steps"]):
+        names = {r["label"]: r.get("display_name") or r["label"] for r in snapshot["devices"]}
     return {"scene_id": meta["id"], "name": meta["name"], "description": meta["description"],
             "catalog_revision": directory["revision"], "plan_revision": plan["revision"],
-            "display": describe(plan), "targets": len(plan["members"])}
+            "display": describe(plan, names), "targets": len(plan["members"])}
 
 
 def other_properties(snapshot, members):
@@ -73,7 +90,10 @@ def run(policy, message, approved, *, read, fresh, score, write):
             sample = read()
             if not isinstance(sample, dict) or not fresh(sample):
                 raise ValueError("Missing fresh room observation")
-            plan = planner.registered_plan(policy, approved["scene_id"], sample)
+            if "requested_steps" in approved:
+                plan = planner.requested_plan(policy, approved["requested_steps"], sample)
+            else:
+                plan = planner.registered_plan(policy, approved["scene_id"], sample)
             if plan["revision"] != approved["plan_revision"] or len(plan["members"]) != approved["targets"]:
                 raise ValueError("Physical membership changed after review")
             return sample, plan
@@ -85,10 +105,13 @@ def run(policy, message, approved, *, read, fresh, score, write):
             report["other_properties_unchanged"] = other_properties(sample, observed["members"]) == baseline
 
         try:
-            directory = planner.catalog(policy)
-            meta, = (s for s in directory["scenes"] if s["id"] == approved["scene_id"])
-            if directory["revision"] != approved["catalog_revision"]:
-                raise ValueError("Scene changed after review")
+            if "requested_steps" in approved:
+                meta = {"id": approved["scene_id"], "name": approved["name"], "description": approved["display"]}
+            else:
+                directory = planner.catalog(policy)
+                meta, = (s for s in directory["scenes"] if s["id"] == approved["scene_id"])
+                if directory["revision"] != approved["catalog_revision"]:
+                    raise ValueError("Scene changed after review")
             snapshot, plan = observe()
             current = plan
             baseline = other_properties(snapshot, plan["members"])
