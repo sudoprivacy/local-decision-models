@@ -54,7 +54,11 @@ def test_real_provider_in_native_employee_loop(employee_room, case, monkeypatch)
                              max_retries=0, timeout=35, http_client=session)
         def invoke(messages, **kwargs):
             data["frames"].append(messages[0].content.split("\n",1)[0])
-            reply = backend.invoke(messages, **kwargs)
+            try:
+                reply = backend.invoke(messages, **kwargs)
+            except Exception as exc:
+                data["model_error"] = {"type": type(exc).__name__, "status": getattr(exc, "status_code", None)}
+                raise
             obj = json.loads(reply.content)
             data["decisions"].append({k:v for k,v in obj.items() if k in ("action","steps","inference_ms")})
             return reply
@@ -68,7 +72,8 @@ def test_real_provider_in_native_employee_loop(employee_room, case, monkeypatch)
         report = first.response_metadata.get("office_scene", {})
         data.update(expected=expected, actual=actual, field_writes=submitted, complete=report.get("complete"),
                     questions=[q["question"] for q in room.questions],
-                    exact=actual==expected and (not expected or report.get("complete") is True))
+                    exact=bool(data["decisions"]) and "model_error" not in data and actual == expected
+                          and (not expected or report.get("complete") is True))
         if report.get("complete"):
             replay = room.submit()
             assert replay.response_metadata["office_scene"] == report and len(room.writes) == submitted
