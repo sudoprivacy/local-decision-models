@@ -72,3 +72,20 @@ def test_synthetic_labels_are_reproducible_and_held_texts_stay_out(tmp_path):
         assert len(options) == len(set(options))
         sizes.add(len(state["登记触点"]))
     assert sizes == {2, 3, 6}
+
+
+def test_factor_training_keeps_all_four_questions_and_separate_test_utterances(tmp_path):
+    from check_home_contact_factors import factor_questions
+
+    design = prepare(tmp_path, factors=True)
+    assert (design["rows"], design["steps"]) == (512, 128)
+    held = {text for _, text, _ in json.loads((tmp_path / "held.private.json").read_bytes())}
+    assert len(held) == 54
+    rows = [json.loads(line) for line in (tmp_path / "data/train.jsonl").read_bytes().splitlines()]
+    counts = {}
+    for row in rows:
+        assert json.loads(row["state"])["员工原话"] not in held
+        question, = row["questions"]
+        assert 0 <= question["gold"] < len(question["options"]) <= 16
+        counts[question["question"]] = counts.get(question["question"], 0) + 1
+    assert counts == {question: 128 for _, question, _ in factor_questions("test", small_room())}

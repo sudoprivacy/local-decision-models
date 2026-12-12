@@ -11,7 +11,7 @@ from check_home_contact_request import cases, wide_cases
 from home_contact_request import contact_request_questions
 
 
-def prepare(root):
+def prepare(root, *, factors=False):
     rng = random.Random(121301)
     aliases = [
         "东墙按钮",
@@ -28,6 +28,11 @@ def prepare(root):
         "窗边模块",
     ]
     frozen_cases = cases() + wide_cases()
+    if factors:
+        from check_home_contact_factors import extra_cases, factor_questions
+
+        frozen_cases += [("additional", text, expected) for text, expected in extra_cases()]
+    make_questions = factor_questions if factors else contact_request_questions
     held = {text for _, text, _ in frozen_cases}
     cells = defaultdict(list)
     for layout in range(24):
@@ -108,8 +113,10 @@ def prepare(root):
                             if isinstance(expected, tuple)
                             else (expected, "undecided")
                         )
+                        if factors:
+                            answers = (*expected, "single") if isinstance(expected, tuple) else (None, None, None, expected)
                         for stage, ((state, question, choices), answer) in enumerate(
-                            zip(contact_request_questions(raw, rows), answers, strict=True)
+                            zip(make_questions(raw, rows), answers, strict=True)
                         ):
                             keys = list(choices)
                             rng.shuffle(keys)
@@ -129,6 +136,8 @@ def prepare(root):
     result = []
     # More address rows: that question must distinguish up to ten outputs plus three non-write cases.
     budgets = [(52, 52, 34, 36, 34), (36, 36, 14, 12, 14)]
+    if factors:
+        budgets = [(40, 40, 16, 16, 16)] * 4
     for stage, counts in enumerate(budgets):
         for kind, count in zip(("on", "off", "multiple", "clarify", "other"), counts, strict=True):
             unique = {item["state"]: item for item in cells[stage, kind]}
@@ -143,7 +152,7 @@ def prepare(root):
     frozen = json.dumps(frozen_cases, ensure_ascii=False).encode()
     (root / "held.private.json").write_bytes(frozen)
     spec = {
-        "steps": 80,
+        "steps": len(result) // 4,
         "rows": len(result),
         "train": hashlib.sha256(payload).hexdigest(),
         "held": hashlib.sha256(frozen).hexdigest(),
@@ -156,4 +165,6 @@ def prepare(root):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
-    print(json.dumps(prepare(parser.parse_args().output)))
+    parser.add_argument("--factors", action="store_true")
+    args = parser.parse_args()
+    print(json.dumps(prepare(args.output, factors=args.factors)))
