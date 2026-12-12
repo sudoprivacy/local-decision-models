@@ -89,3 +89,30 @@ def test_factor_training_keeps_all_four_questions_and_separate_test_utterances(t
         assert 0 <= question["gold"] < len(question["options"]) <= 16
         counts[question["question"]] = counts.get(question["question"], 0) + 1
     assert counts == {question: 128 for _, question, _ in factor_questions("test", small_room())}
+
+
+def test_comparison_keeps_incomplete_scope_and_order_flips_out_of_writes(tmp_path):
+    from compare_home_contact_factors import read_run, summarize
+
+    rows = []
+    action = ["panel", 1, True]
+    for case, expected, scopes in (("clear", action, ("clarify", "single")),
+                                   ("compound", "multiple", ("multiple", "single"))):
+        for rev, scope in zip((False, True), scopes, strict=True):
+            for method in ("joint_address", "factors"):
+                result = action if method == "joint_address" or scope == "single" else scope
+                rows.append(dict(split="field", case=case, expected=expected, reverse=rev, method=method,
+                                 choices=[*action, scope], actual=result, ms=100))
+    path = tmp_path / "replay.jsonl"
+    path.write_text("\n".join(map(json.dumps, rows)))
+    stats = summarize(read_run([path]))
+    assert stats["field/joint_address"]["wrong_writes"] == 1
+    assert stats["field/factors"]["correct_writes"] == 0
+    assert stats["field/cross_checked"]["correct_writes"] == 1
+    assert stats["field/cross_checked"]["wrong_writes"] == 0
+    assert stats["field/cross_checked"]["median_summed_scoring_ms"] == 400
+    with pytest.raises(ValueError, match="duplicated"):
+        read_run([path, path])
+    path.write_text("\n".join(map(json.dumps, rows[:-1])))
+    with pytest.raises(ValueError, match="incomplete"):
+        read_run([path])
