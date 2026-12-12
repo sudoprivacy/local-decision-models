@@ -52,19 +52,8 @@ def scenarios():
     ]
 
 
-def main():
-    import home_target_score
-    from home_decision_provider import Scorer
-
-    parser = argparse.ArgumentParser(description=__doc__)
-    for key in ("base-model", "adapter", "purpose-adapter", "member-adapter", "bundle", "output"):
-        parser.add_argument("--" + key, required=True, type=Path)
-    parser.add_argument("--row-id", required=True)
-    parser.add_argument("--repeats", type=int, default=4, choices=range(1, 7))
-    args = parser.parse_args()
-    if args.output.exists():
-        raise FileExistsError(args.output)
-    settings = SimpleNamespace(
+def scorer_settings(args):
+    return SimpleNamespace(
         **vars(args),
         demo_database=args.output.parent / "synthetic_brightness.sqlite",
         idle_seconds=0,
@@ -81,6 +70,21 @@ def main():
         score_room_reads_together=True,
         retain_room_v3=True,
     )
+
+
+def main():
+    import home_target_score
+    from home_decision_provider import Scorer
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    for key in ("base-model", "adapter", "purpose-adapter", "member-adapter", "bundle", "output"):
+        parser.add_argument("--" + key, required=True, type=Path)
+    parser.add_argument("--row-id", required=True)
+    parser.add_argument("--repeats", type=int, default=4, choices=range(1, 7))
+    args = parser.parse_args()
+    if args.output.exists():
+        raise FileExistsError(args.output)
+    settings = scorer_settings(args)
     scorer = Scorer(settings)
     scorer.ensure_loaded()
     original = home_target_score.score_option_rows

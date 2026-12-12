@@ -504,6 +504,29 @@ class Scorer:
             state, {"question": "接下来应如何处理窗帘？", "options": list(actions.values())}, list(actions)
         )
         position = None
+        if action == "keep" and getattr(getattr(self, "args", None), "review_curtain_keep", False):
+            from home_room_curtain_position import curtain_quantities
+
+            # A matching readback needs no motion. Review only when the words
+            # contain a reachable different endpoint and the motor is stationary.
+            if (obs["online"] and obs["calibrated"] and obs["position"] == obs["target"]
+                    and any(value.denominator == 1 and 0 <= value <= 100 and value != obs["position"]
+                            for _, value in curtain_quantities(text))):
+                purpose = self.request_purpose(text)
+                elapsed += purpose["inference_ms"]
+                if (purpose["purpose"], purpose["operation"]) == ("operate", "curtain_move"):
+                    from home_room_curtain_position import curtain_scope_question
+
+                    scope_state, prompt, options = curtain_scope_question(text)
+                    try:
+                        scope, cost = self.choose(
+                            scope_state, {"question": prompt, "options": list(options.values())},
+                            list(options), require_full_input=True, purpose=True)
+                        elapsed += cost
+                        if scope == "single":
+                            action = "set_position"
+                    except TiedDecision as tie:
+                        elapsed += tie.elapsed_ms
         if action == "set_position":
             from home_room_curtain_position import resolve_curtain_position
 
@@ -788,11 +811,15 @@ def main():
                         help="Score the two independent Kelvin questions in one model forward.")
     parser.add_argument("--batch-independent-reviews", action="store_true",
                         help="Score named-group scope and direction together, and pair curtain confirmation orders.")
+    parser.add_argument("--review-curtain-keep", action="store_true",
+                        help="Review a conflicting field keep with the trained purpose and endpoint decisions.")
     parser.add_argument("--score-room-reads-together", action="store_true",
                         help="Rank all registered read targets in a single V4 target vote after read intent.")
     parser.add_argument("--review-room-inventory", action="store_true",
                         help="Corroborate a possible inventory read when a V4 purpose vote selects help or hold.")
     args = parser.parse_args()
+    if args.review_curtain_keep and not (args.purpose_adapter and args.score_request_purpose):
+        parser.error("--review-curtain-keep requires the room request purpose adapter")
     if args.score_room_reads_together and not args.score_request_purpose:
         parser.error("--score-room-reads-together needs --score-request-purpose")
     if args.review_room_inventory and not args.score_request_purpose:

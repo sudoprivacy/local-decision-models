@@ -120,6 +120,37 @@ def test_decision_uses_current_text_verbatim():
     )
 
 
+@pytest.mark.parametrize("purpose,operation,last_review,expected", [
+    ("operate", "curtain_move", "move", 100),
+    ("help", "help", "move", None),
+    ("operate", "other_device", "move", None),
+    ("operate", "curtain_move", "wait", None),
+])
+def test_field_keep_requires_curtain_purpose_and_both_delivery_votes(purpose, operation, last_review, expected):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    text = "  把办公室窗帘开到100%  "
+    scorer = object.__new__(preview.Scorer)
+    scorer.args = SimpleNamespace(review_curtain_keep=True)
+    scorer.request_purpose = Mock(return_value={"purpose": purpose, "operation": operation, "inference_ms": 8})
+    decisions = ["keep"]
+    reviewed = (purpose, operation) == ("operate", "curtain_move")
+    if reviewed:
+        decisions.extend(["single", 0, "move", last_review])
+    def choose(state, question, options, **role):
+        assert text in state.values()
+        decision = decisions.pop(0)
+        assert decision in options
+        return decision, 2
+    scorer.choose = choose
+    obs = {"online": True, "calibrated": True, "position": 10, "target": 10}
+    reply = scorer.observed_curtain(text, obs)
+    scorer.request_purpose.assert_called_once_with(text)
+    assert decisions == [] and reply["proposed_position"] == expected
+    assert reply["inference_ms"] == (18 if reviewed else 10)
+    assert reply["executed"] is False
+
 def test_curtain_observation_key_order_does_not_change_model_input():
     from itertools import permutations
 

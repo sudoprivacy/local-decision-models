@@ -96,6 +96,14 @@ def extract_curtain_request(choose, text):
     return None, elapsed
 
 
+def curtain_scope_question(text):
+    return {"员工原话": text}, "假设现场只改变这一幅窗帘的开度，其他设备和设置全部保持。这样能完整交付这句话吗？", {
+        "single": "能。员工现在只要这幅窗帘停到所说的那个位置。",
+        "multiple": "不能。员工还要求执行另外的动作；只动窗帘会少做一部分。",
+        "other": "不能。仅讨论、等待、没有明确要动这一幅窗帘，或目标不确定。",
+    }
+
+
 def curtain_delivery_question(text, goal):
     state = {"员工原话": text, "待核对的设备提议": {"设备": "窗帘", "绝对开度": f"{goal}%"}}
     prompt = "用户要求现在交付的结果是哪一个？引号里的句子可能是被编辑的材料，也可能是用户让你执行的指令。按整句回答。"
