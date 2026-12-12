@@ -126,7 +126,8 @@ def test_decision_uses_current_text_verbatim():
     ("operate", "other_device", "move", None),
     ("operate", "curtain_move", "wait", None),
 ])
-def test_field_keep_requires_curtain_purpose_and_both_delivery_votes(purpose, operation, last_review, expected):
+@pytest.mark.parametrize("initial_action", ["keep", "clarify"])
+def test_field_keep_requires_curtain_purpose_and_both_delivery_votes(purpose, operation, last_review, expected, initial_action):
     from types import SimpleNamespace
     from unittest.mock import Mock
 
@@ -134,7 +135,7 @@ def test_field_keep_requires_curtain_purpose_and_both_delivery_votes(purpose, op
     scorer = object.__new__(preview.Scorer)
     scorer.args = SimpleNamespace(review_curtain_keep=True)
     scorer.request_purpose = Mock(return_value={"purpose": purpose, "operation": operation, "inference_ms": 8})
-    decisions = ["keep"]
+    decisions = [initial_action]
     reviewed = (purpose, operation) == ("operate", "curtain_move")
     if reviewed:
         decisions.extend([0, "move", last_review])

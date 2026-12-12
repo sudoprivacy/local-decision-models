@@ -504,7 +504,7 @@ class Scorer:
             state, {"question": "接下来应如何处理窗帘？", "options": list(actions.values())}, list(actions)
         )
         position = None
-        if action == "keep" and getattr(getattr(self, "args", None), "review_curtain_keep", False):
+        if action in ("keep", "clarify") and getattr(getattr(self, "args", None), "review_curtain_keep", False):
             from home_room_curtain_position import curtain_quantities
 
             # A matching readback needs no motion. Review only when the words
@@ -806,8 +806,8 @@ def main():
                         help="Score the two independent Kelvin questions in one model forward.")
     parser.add_argument("--batch-independent-reviews", action="store_true",
                         help="Score named-group scope and direction together, and pair curtain confirmation orders.")
-    parser.add_argument("--review-curtain-keep", action="store_true",
-                        help="Review a conflicting field keep with the trained purpose and endpoint decisions.")
+    parser.add_argument("--review-curtain-position", "--review-curtain-keep", dest="review_curtain_keep",
+                        action="store_true", help="Recheck a missed explicit endpoint and verify single-move scope.")
     parser.add_argument("--score-room-reads-together", action="store_true",
                         help="Rank all registered read targets in a single V4 target vote after read intent.")
     parser.add_argument("--review-room-inventory", action="store_true",
