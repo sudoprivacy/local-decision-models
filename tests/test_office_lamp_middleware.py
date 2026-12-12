@@ -516,6 +516,9 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
                 self.assertEqual(read.call_count, 1 if case in ("mixed", "offline") else 2)
                 if case in ("mixed", "drift"):
                     self.assertTrue(answer.get("__interrupt__"))
+                    from office_middleware_test import lamp_review
+                    saved = json.loads(lamp_review.lookup(policy, case)["offer"])
+                    self.assertEqual(saved["batch"]["room_model_format"], "v4")
                 elif case.startswith("all_"):
                     self.assertFalse(answer.get("__interrupt__"))
                     reply = answer["messages"][-1]
@@ -1610,6 +1613,43 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
             self.assertEqual(user.content, raw)
             self.assertEqual(json.loads(body)["completed_power_changes"], [event])
             self.assertEqual(json.loads(body)["latest_change"], "灯2")
+
+
+        # A reviewed v5 proposal keeps its original format even when the usual
+        # protocol order would prefer v6 (or fall back to v4 on an older worker).
+        import httpx
+        from openai import BadRequestError
+
+        typed_policy = {**policy, "property_control": True, "property_web_score_key_file": str(key),
+                        "brightness_step_pp": 5}
+        typed_plan = {**plan, "room_model_format": "v5"}
+        response = httpx.Response(400, request=httpx.Request("POST", "http://localhost/v1/chat/completions"))
+        refused = "unsupported residential observation schema"
+        reject = BadRequestError(refused, response=response, body={"message": refused})
+        for stage in ("accepted", "provider_changed", "capabilities_changed"):
+            with self.subTest(stage=stage), patch.dict(ns, read_status=Mock(return_value=room), request_lamp=field):
+                model.invoke.reset_mock()
+                field.reset_mock()
+                model.invoke.side_effect = reject if stage == "provider_changed" else None
+                model.invoke.return_value = AIMessage(content=json.dumps(result))
+                selected_policy = policy if stage == "capabilities_changed" else typed_policy
+                reply = ns["execute_room_batch"](SimpleNamespace(model=model), selected_policy, stage, [],
+                                                  reviewed_plan=typed_plan).result[0]
+                if stage == "capabilities_changed":
+                    model.invoke.assert_not_called()
+                else:
+                    model.invoke.assert_called_once()
+                    system, user = model.invoke.call_args.args[0]
+                    schema, body = system.content.split("\n", 1)
+                    self.assertEqual(schema, "residential.room.observation.v5")
+                    self.assertEqual(json.loads(body)["brightness_request"], {"step_pp": 5, "amounts": []})
+                    self.assertEqual(user.content, raw)
+                if stage == "accepted":
+                    field.assert_called_once()
+                    self.assertEqual(reply.response_metadata["office_batch_timing"]["verified_writes"], 1)
+                else:
+                    field.assert_not_called()
+                    self.assertIn("整批未发送", reply.content)
 
     def test_room_batch_rechecks_once_if_first_score_expires_before_any_write(self):
         from datetime import datetime, timedelta, timezone

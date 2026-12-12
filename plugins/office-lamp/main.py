@@ -1332,6 +1332,9 @@ def _execute_room_batch(request, policy, reference, history, plan, timing, start
                     if plan.get("room_history") is True:
                         events, latest = current_room_history(policy, snapshot, reference, history)
                         score_options = {"events": events, "latest": latest}
+                    if "room_model_format" in plan:
+                        score_options.update(room_capability_context(policy, employee_text))
+                        score_options["reviewed_format"] = plan["room_model_format"]
                     group_score = timed_call(timing, score_stage, score_room, request, snapshot, employee_text,
                                              require_groups=True, **score_options)
                     if (group_score.get("target") != "group" or group_score.get("action") != plan["action"]
@@ -1688,7 +1691,21 @@ def remember_room_protocol(key, version):
         _ROOM_PROTOCOLS[key] = (version, time.monotonic() + 60)
 
 
-def score_room(request, snapshot, text, *, require_groups, events=None, latest=None, legacy_writer=False, brightness=None, catalog=None):
+def room_capability_context(policy, text):
+    context = {}
+    if policy.get("registered_scenes"):
+        from . import office_scene_plan
+        context["catalog"] = office_scene_plan.catalog(policy)
+    if policy.get("property_control") is True and policy.get("property_web_score_key_file"):
+        from .lamp_score_receipt import brightness_mentions
+        step = policy.get("brightness_step_pp", 10)
+        if type(step) is not int or not 1 <= step <= 100:
+            raise ValueError("Invalid registered brightness step")
+        context["brightness"] = {"step_pp": step, "amounts": brightness_mentions(text)}
+    return context
+
+
+def score_room(request, snapshot, text, *, require_groups, events=None, latest=None, legacy_writer=False, brightness=None, catalog=None, reviewed_format=None):
     model_room = {"devices": snapshot["devices"], "observed_at": snapshot["observed_at"]}
     versions = ["v4"]
     if events is None:
@@ -1700,7 +1717,14 @@ def score_room(request, snapshot, text, *, require_groups, events=None, latest=N
         versions[:0] = ["v6", "v5"]
     if catalog is not None:
         versions = ["v5" if brightness is not None else "v4"]
-    cache_key, versions = room_protocol_order(request, versions)
+    if reviewed_format is None:
+        cache_key, versions = room_protocol_order(request, versions)
+    else:
+        # Confirmation must interpret the original words with the same capability contract.
+        versions = [v for v in versions if reviewed_format == ("scenes/" + v if catalog is not None else v)]
+        if not versions:
+            raise ValueError("Reviewed room model format is no longer available")
+        cache_key = None
     for version in versions:
         observation = model_room
         if version in ("v4", "v5", "v6"):
@@ -1724,6 +1748,7 @@ def score_room(request, snapshot, text, *, require_groups, events=None, latest=N
             or result.get("model") != "home-decision-9b" or result.get("observed_at") != snapshot["observed_at"]
             or type(result.get("inference_ms")) is not int or result["inference_ms"] < 0):
         raise ValueError("unmatched room decision")
+    result["room_model_format"] = "scenes/" + version if catalog is not None else version
     result["compound_kelvin_supported"] = version == "v6"
     if cache_key is not None and version != versions[0]:
         remember_room_protocol(cache_key, version)
@@ -1846,20 +1871,10 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
         return chat_reply(snapshot)
     try:
         events, latest = current_room_history(policy, snapshot, message, history) if with_history else (None, None)
-        brightness_options = {}
-        if policy.get("registered_scenes"):
-            from . import office_scene_plan
-            brightness_options["catalog"] = office_scene_plan.catalog(policy)
-        if policy.get("property_control") is True and policy.get("property_web_score_key_file"):
-            from .lamp_score_receipt import brightness_mentions
-
-            step = policy.get("brightness_step_pp", 10)
-            if type(step) is not int or not 1 <= step <= 100:
-                raise ValueError("Invalid registered brightness step")
-            brightness_options["brightness"] = {"step_pp": step, "amounts": brightness_mentions(text)}
+        context = room_capability_context(policy, text)
         result = timed_call(timings, "room_model", score_room, request, snapshot, text, require_groups=groups_enabled,
                             events=events, latest=latest, legacy_writer=policy.get("legacy_field_transport") is True,
-                            **brightness_options)
+                            **context)
         # Nested measurement from the provider; room_model is the full client round trip.
         phases["room_model_inference_ms"] = result["inference_ms"]
         target, action = result["target"], result["action"]
@@ -1929,6 +1944,7 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
                         return chat_reply("这组灯的现场绑定尚未全部核实，整批未发送。")
                 plan["lamp_handles"] = handles
                 plan["decision_source"] = "room"
+                plan["room_model_format"] = result["room_model_format"]
                 if with_history:
                     plan["room_history"] = True
             if batch.at_goal_count(plan, rows) == len(targets) and room_sample_current(snapshot):
