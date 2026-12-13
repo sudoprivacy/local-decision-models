@@ -390,3 +390,40 @@ def test_single_power_selection_checks_all_members_before_it_can_write(votes, ac
     assert result["inference_ms"] == (15 if accepted == "group" else 11)
     if accepted == "group":
         assert result["members"] == ["A", "B"]
+
+
+@pytest.mark.parametrize(("device_class", "members_found", "exact", "expected"), [
+    ("lamp", True, True, "turn_off"), ("lamp", True, False, "clarify"),
+    ("lamp", False, False, "clarify"), ("other", False, False, "clarify"),
+])
+def test_direction_pair_requires_lamp_members_and_exact_review(device_class, members_found, exact, expected):
+    from home_room_selection import group_device_class_question, lamp_direction_question
+
+    raw = "  只处理这两盏。  "
+    room = {"devices": [device("甲", 3, "灯带1"), device("乙", 3, "灯带2")]}
+    consumed = []
+
+    def pair(first, second):
+        assert first == group_device_class_question(raw)
+        assert second == lamp_direction_question(raw)
+        def votes():
+            yield device_class
+            assert device_class == "lamp" and members_found
+            consumed.append("direction")
+            yield "turn_off"
+        return votes(), 7
+
+    def members(text, names, *, direction):
+        assert text == raw and names == ["灯带1", "灯带2"]
+        return ([direction()] * 2 if members_found else ["unclear"] * 2), 4
+
+    def verify(state, question, choices):
+        assert state["员工原话"] == raw and "exact" in choices
+        consumed.append("review")
+        return ("exact" if exact else "different"), 3
+
+    actual = select_power_group(raw, room, verify, member_batch=members,
+                               use_member_direction=True, direction_pair=pair)
+    assert actual["action"] == expected
+    assert consumed == (["direction", "review"] if members_found else [])
+    assert actual["inference_ms"] == (7 if device_class == "other" else 14 if members_found else 11)

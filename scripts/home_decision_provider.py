@@ -411,16 +411,17 @@ class Scorer:
             elapsed += cost
             return votes, cost
 
-        def members(raw, names):
+        def members(raw, names, *, direction=None):
             from home_room_selection import lamp_member_question, lamp_relation_vote, lamp_scope_vote
 
+            choose_direction = choose if direction is None else lambda *_: (direction(), 0)
             if getattr(self.args, "relation_members", False):
                 bound = [row.get("display_name", row["label"]) for row in snapshot["devices"]
                          if row["product_type"] == 3 and row.get("demo_lamp") is True]
                 demo_name = bound[0] if len(bound) == 1 else None
-                return lamp_relation_vote(raw, names, member_votes, choose, demo_name=demo_name)
+                return lamp_relation_vote(raw, names, member_votes, choose_direction, demo_name=demo_name)
             if getattr(self.args, "scope_only_members", False):
-                return lamp_scope_vote(raw, names, member_votes, choose)
+                return lamp_scope_vote(raw, names, member_votes, choose_direction)
             return member_votes([lamp_member_question(raw, names, name) for name in names])
 
         room = {"observed_at": snapshot["observed_at"], "devices": snapshot["devices"]}
@@ -444,6 +445,7 @@ class Scorer:
                         choose_purpose=partial(choose, purpose=True) if getattr(args, "purpose_adapter", None) else None,
                         choose_pair=paired if getattr(args, "batch_kelvin_roles", False) else None,
                         group_pair=paired if getattr(args, "batch_group_class", False) else None,
+                        direction_pair=paired if getattr(args, "batch_group_direction", False) else None,
                         ground_panel=getattr(args, "ground_room_panel", False),
                         lamp_members=getattr(args, "score_lamp_members", False),
                         review_inventory=getattr(args, "review_room_inventory", False),
@@ -830,6 +832,8 @@ def main():
                         help="Let the room scorer select an absolute Kelvin value and direction from the original text.")
     parser.add_argument("--batch-kelvin-roles", action="store_true",
                         help="Score the two independent Kelvin questions in one model forward.")
+    parser.add_argument("--batch-group-direction", action="store_true",
+                        help="Score group device class and uniform lamp power direction together")
     parser.add_argument("--batch-group-class", action="store_true",
                         help="Score group scope and device class together for immediate room operations.")
     parser.add_argument("--score-room-reads-together", action="store_true",
