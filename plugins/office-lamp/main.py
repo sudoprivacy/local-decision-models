@@ -1828,9 +1828,10 @@ def route_room(request, policy, text, message, history):
 def _route_room_with_receipt(request, policy, text, message, history, timings, phases, started):
     from . import lamp_review, room_power_history
 
-    controlled = bool(policy.get("web_score_key_file")) and (
+    power_control = bool(policy.get("web_score_key_file")) and (
         policy.get("room_lamp_control") is True or policy.get("room_named_lamp_control") is True)
-    if not controlled:
+    property_control = policy.get("property_control") is True and bool(policy.get("property_web_score_key_file"))
+    if not (power_control or property_control):
         return _route_room(request, policy, text, message, history, False, timings, phases, started)
     try:
         previous = room_power_history.begin(policy, message, text)
@@ -1842,7 +1843,7 @@ def _route_room_with_receipt(request, policy, text, message, history, timings, p
             return chat_reply("这条员工消息已受理，请核对原回执。")
     except (OSError, ValueError, sqlite3.Error):
         return chat_reply("无法匹配本次员工消息与现场回执记录。")
-    reply = _route_room(request, policy, text, message, history, True, timings, phases, started)
+    reply = _route_room(request, policy, text, message, history, power_control, timings, phases, started)
     msg = reply.result[0]
     extra = dict(msg.additional_kwargs)
     event = extra.pop("room_power_event", None)
@@ -2052,6 +2053,19 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
             if not room_sample_current(snapshot):
                 return chat_reply("灯具色温读数已过期，请重新读取。")
             return chat_reply(request_property(policy, message, text, snapshot["devices"], row, result))
+        # A bare keep carries no property or power goal for a legacy writer.
+        if row["product_type"] == 3 and action == "keep":
+            name = row.get("display_name") or target
+            power = row["state"].get("power")
+            observed = snapshot["observed_at"]
+            if row["online"] is not True or type(power) is not bool or not room_sample_current(snapshot):
+                return chat_reply(f"住宅模型选择保持{name}的状态。当前开关状态未核实，本次没有写入。"
+                                  f"网关采样时间 {observed}。", history_read=True)
+            state = "开启" if power else "关闭"
+            return chat_reply(f"网关读到{name}当前{state}。住宅模型选择保持现状，本次没有写入。"
+                              f"网关采样时间 {observed}。", history_read=True)
+        if row["product_type"] in (7, 13) and action == "keep":
+            return room_read_reply(policy, snapshot, row, result)
         if (not result.get("compound_kelvin_supported") and re.match(r"(?:请)?打开", text.strip())
                 and re.search(r"色温(?:调|设)", text)):
             from .lamp_score_receipt import open_kelvin_command
@@ -2073,18 +2087,6 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
                  "position": "设置位置", "close_contact": "闭合触点", "open_contact": "断开触点",
                  "backlight_on": "开启背光", "backlight_off": "关闭背光",
                  "read_lux": "查询照度", "read_motion": "查询移动情况", "keep": "保持当前状态"}
-        if row["product_type"] == 3 and action == "keep":
-            name = row.get("display_name") or target
-            power = row["state"].get("power")
-            observed = snapshot["observed_at"]
-            if row["online"] is not True or type(power) is not bool or not room_sample_current(snapshot):
-                return chat_reply(f"住宅模型选择保持{name}的状态。当前开关状态未核实，本次没有写入。"
-                                  f"网关采样时间 {observed}。", history_read=True)
-            state = "开启" if power else "关闭"
-            return chat_reply(f"网关读到{name}当前{state}。住宅模型选择保持现状，本次没有写入。"
-                              f"网关采样时间 {observed}。", history_read=True)
-        if row["product_type"] in (7, 13) and action == "keep":
-            return room_read_reply(policy, snapshot, row, result)
         if policy.get("legacy_field_transport") and row["product_type"] == 3 and action in ("turn_on", "turn_off"):
             return legacy_lamp_turn(request, policy, message, text, history, snapshot, row, result, timings)
         if with_history and row["product_type"] == 3 and action in ("turn_on", "turn_off") and snapshot.get("absolute_lamp_power") is True:

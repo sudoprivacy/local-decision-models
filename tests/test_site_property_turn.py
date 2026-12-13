@@ -286,8 +286,10 @@ def test_combined_kelvin_uses_enrolled_legs_and_restores(employee_room, initial_
     assert transitions == ([{"ct": 2700}] if initial_power else [{"p": True}, {"ct": 2700}])
     assert room.mock.nodes[0]["params"] == {"p": True, "ct": 2700, "l": 40}
     assert room.mock.nodes[1:] == original[1:]
-    replay_notice = "登记过" if initial_power else "已受理，请核对原回执"
+    previous_calls = list(room.model_calls)
+    replay_notice = "已受理，请核对原回执"
     assert replay_notice in room.post(text, "灯1", "keep", "compound")
+    assert room.model_calls == previous_calls
     assert len(room.dispatches) == len(transitions)
     room.post("把阅读灯色温调到4000K", "灯1", "cooler", "restore-ct")
     if not initial_power:
@@ -441,11 +443,29 @@ def test_power_succeeded_but_kelvin_unconfirmed_keeps_recovery_receipt(employee_
     assert room.mock.nodes[0]["params"] == {"p": False, "l": 40, "ct": 4000}
 
 
+@pytest.mark.parametrize("power", [False, True])
+@pytest.mark.parametrize("supports_v6", [False, True])
+def test_plain_model_keep_cannot_become_a_kelvin_or_power_write(employee_room, power, supports_v6):
+    room = employee_room
+    room.binding.update(room_named_lamp_control=True, web_score_key_file=room.config["web_score_key_file"])
+    room.mock.nodes[0]["params"]["p"] = power
+    before = copy.deepcopy(room.mock.nodes)
+    raw = "打开办公室阅读灯 色温调到4000K"
+    answer = room.post(raw, "灯1", "keep", "keep-current-room", typed=supports_v6)
+    assert "保持现状" in answer and ("当前开启" if power else "当前关闭") in answer
+    assert room.mock.nodes == before and not room.dispatches and not room.frames
+    assert all(original == raw for _, original in room.model_calls)
+    assert len(room.model_calls) == (1 if supports_v6 else 2)
+
+
 def test_open_at_requested_kelvin_writes_only_power(employee_room):
     room = employee_room
     room.binding.update(room_named_lamp_control=True, web_score_key_file=room.config["web_score_key_file"])
     room.mock.nodes[0]["params"]["p"] = False
-    answer = room.post("打开办公室阅读灯 色温调到4000K", "灯1", "keep", "only-power")
+    raw = "打开办公室阅读灯 色温调到4000K"
+    answer = room.post(raw, "灯1", "keep", "only-power", same_lamp_open=True,
+                       room_kelvin={"before": 4000, "goal": 4000, "literal": "4000K"},
+                       room_power_confirmation={"target": "灯1", "before": False, "action": "turn_on"})
     assert '"status": "already_at_state"' in answer
     assert [frame["set"] for frame in room.dispatches] == [{"p": True}]
 
