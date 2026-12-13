@@ -181,7 +181,7 @@ def employee_room(tmp_path, monkeypatch):
                     return SimpleNamespace(text=json.dumps(dict(model="home-decision-9b", mode="advice",
                         executed=False, inference_ms=1, lamp_name=room["lamp_name"], power_before=room["power"],
                         model_action="turn_on" if opening else "turn_off")))
-                assert len(room["devices"]) == 3 and messages[1].content == text
+                assert len(room["devices"]) == len(status["read_nodes"]) and messages[1].content == text
                 if "room_backlight" in model_fields or "room_brightness" in model_fields:
                     assert schema in {"residential.room.observation.v5", "residential.room.lamp_goals.v1"}
                     assert room["brightness_request"] == {"step_pp": 10, "amounts": scores.brightness_mentions(text)}
@@ -357,6 +357,120 @@ def test_typed_kelvin_cannot_add_a_power_leg_from_employee_wording(employee_room
     else:
         assert "请先打开" in answer and not room.frames and not room.dispatches
     assert room.mock.nodes == original
+
+
+def configure_compound_power_endpoint(room, tmp_path, *, primary, acknowledge=True):
+    """Use the field HTTP handler and a loopback actuator for both lamp roles."""
+    from site_field_process import NAMED_LAMP_RELEASE
+    from ldm.yeelight import exchange
+
+    cfg = room.config
+    status = cfg["target"]
+    handle = "a" * 64
+    alternate = dict(label="灯2", node_id=104, room_id=201, product_type=3)
+    reading = dict(label="灯1", node_id=101, room_id=201, product_type=3)
+    other = dict(room.original[0], id=104, n="另一盏灯", params=dict(room.original[0]["params"]))
+    room.mock.nodes.append(other)
+    status.update(reading if primary else alternate)
+    extra = alternate if primary else reading
+    status["additional_lamps"] = {str(extra["node_id"]): handle}
+    status["read_nodes"].append(alternate)
+    cfg.update(additional_lamps={handle: extra}, lamp_cli=["fixture", NAMED_LAMP_RELEASE])
+    room.turns.config_path.write_text(json.dumps(cfg))
+    directory = tmp_path / "LocalDecisionModels/OfficeGateway"
+    directory.mkdir(exist_ok=True)
+    key = tmp_path / "read.key"
+    key.write_text(room.binding["status"]["service_key"])
+    (directory / "status.json").write_text(json.dumps(dict(
+        status, port=room.binding["status"]["port"], status_key_file=str(key))))
+    room.binding.update(room_lamp_control=primary, room_named_lamp_control=not primary,
+                        web_score_key_file=cfg["web_score_key_file"])
+
+    legacy_device = room.turns.call_device
+
+    def set_power(local, operation, *args):
+        if operation != "set-power":
+            return legacy_device(local, operation, *args)
+        before, goal, request_key, scope = args
+        assert (before, goal) in (("off", "on"), ("on", "off"))
+        assert local["target"]["node_id"] == 101 and request_key and scope
+        assert room.mock.reader().query("gateway_get.node", 101)[0]["params"]["p"] is (before == "on")
+        result = exchange(*room.mock.address, {"id": 1, "method": "gateway_set.prop",
+                          "nodes": [{"id": 101, "nt": 2, "set": {"p": goal == "on"}}]})
+        assert result["result"] == "ok"
+        assert room.mock.reader().query("gateway_get.node", 101)[0]["params"]["p"] is (goal == "on")
+        return dict(status="applied", requested_power=goal, restore_power=before,
+                    write_attempts_upper_bound=1, last_write_acknowledged=acknowledge)
+
+    room.turns.call_device = set_power
+
+
+@pytest.mark.parametrize(("primary", "acknowledge"), [(True, True), (False, True), (True, False)])
+def test_compound_uses_original_words_for_absolute_power_and_kelvin(employee_room, tmp_path, monkeypatch, primary, acknowledge):
+    from http.client import HTTPConnection
+
+    room = employee_room
+    configure_compound_power_endpoint(room, tmp_path, primary=primary, acknowledge=acknowledge)
+    room.mock.nodes[0]["params"]["p"] = False
+    others = copy.deepcopy(room.mock.nodes[1:])
+    posts = []
+    original_request = HTTPConnection.request
+    def record(conn, method, url, body=None, headers=None, **kwargs):
+        if url in ("/absolute-lamp-turn", "/property-turn", "/scored-lamp-turn", "/named-lamp-turn"):
+            posts.append((url, json.loads(body)))
+        return original_request(conn, method, url, body, headers or {}, **kwargs)
+    monkeypatch.setattr(HTTPConnection, "request", record)
+    raw = "劳驾把阅读灯点亮，色温就用2700K。"
+    ident = "compound-absolute"
+    fields = dict(same_lamp_open=True,
+                  room_power_confirmation={"before": False, "action": "turn_on", "target": "灯1"},
+                  room_kelvin={"before": 4000, "goal": 2700, "literal": "2700K"})
+    answer = room.post(raw, "灯1", "warmer", ident, **fields)
+    assert [url for url, _ in posts] == (["/absolute-lamp-turn", "/property-turn"] if acknowledge else ["/absolute-lamp-turn"]), answer
+    assert all(body["text"] == raw and body["message"] == ident for _, body in posts)
+    assert ("target_handle" in posts[0][1]) == (not primary)
+    assert not acknowledge or "property_observed" in answer
+    assert acknowledge or "尚未提交" in answer
+    assert room.mock.nodes[0]["params"] == {"p": True, "l": 40, "ct": 2700 if acknowledge else 4000}
+    assert room.mock.nodes[1:] == others
+    before_replay = list(room.dispatches)
+    room.post(raw, "灯1", "warmer", ident, **fields)
+    assert room.dispatches == before_replay
+    if acknowledge:
+        restored_kelvin = room.post("请把阅读灯的色温恢复到4000K", "灯1", "cooler", "restore-ct", typed=True,
+                                    room_kelvin={"before": 2700, "goal": 4000, "literal": "4000K"})
+        assert "property_observed" in restored_kelvin
+        restore_power = room.post("请关掉阅读灯", "灯1", "turn_off", "restore-power", typed=True)
+        assert "power_observed" in restore_power
+        assert [frame["set"] for frame in room.dispatches] == [{"p": True}, {"ct": 2700}, {"ct": 4000}, {"p": False}]
+        assert room.mock.nodes[0]["params"] == {"p": False, "l": 40, "ct": 4000}
+        assert room.mock.nodes[1:] == others
+
+
+@pytest.mark.parametrize("named_enabled", [False, True])
+def test_compound_primary_uses_registered_role_under_ordinary_display_name(employee_room, named_enabled, monkeypatch):
+    room = employee_room
+    room.mock.nodes[0]["params"]["p"] = False
+    room.binding.update(room_lamp_control=True, room_named_lamp_control=named_enabled,
+                        web_score_key_file=room.config["web_score_key_file"])
+    raw = "先点亮阅读灯，再把它调到2700K。"
+    from http.client import HTTPConnection
+    original_request = HTTPConnection.request
+    endpoints = []
+    def capture(conn, method, url, body=None, headers=None, **kwargs):
+        if url in ("/scored-lamp-turn", "/named-lamp-turn", "/property-turn"):
+            endpoints.append(url)
+        return original_request(conn, method, url, body, headers or {}, **kwargs)
+    monkeypatch.setattr(HTTPConnection, "request", capture)
+    reply = room.post(raw, "灯1", "warmer", "two-steps", same_lamp_open=True,
+                      room_power_confirmation={"before": False, "action": "turn_on", "target": "灯1"},
+                      room_kelvin={"before": 4000, "goal": 2700, "literal": "2700K"})
+    assert endpoints == ["/scored-lamp-turn", "/property-turn"], reply
+    assert room.model_calls == [("residential.room.observation.v6", raw)]
+    assert [frame["set"] for frame in room.dispatches] == [{"p": True}, {"ct": 2700}]
+    assert room.mock.nodes[0]["params"] == {"p": True, "l": 40, "ct": 2700}
+    assert room.mock.nodes[1:] == room.original[1:]
+    assert "恢复办公室演示灯" in reply
 
 
 def test_typed_compound_binds_both_legs_and_replay(employee_room):

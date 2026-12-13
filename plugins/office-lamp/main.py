@@ -987,14 +987,23 @@ def open_with_kelvin(request, policy, message, text, snapshot, row, decision, hi
     rows = snapshot["devices"]
     if policy.get("property_control") is not True:
         return chat_reply("当前员工会话尚未启用灯具色温控制。这条组合请求停在预览。")
-    opening = "打开办公室" + name
-    demo = opening in DEMO_OPEN_REQUESTS
+    if (row.get("display_name") != name or row.get("product_type") != 3 or row.get("online") is not True
+            or sum(r.get("display_name") == name for r in rows) != 1):
+        return chat_reply("模型选择与现场唯一的在线灯具不匹配，组合请求已停止。")
+    primary = row.get("demo_lamp") is True
+    if primary and sum(r.get("demo_lamp") is True for r in rows) != 1:
+        return chat_reply("现场演示灯绑定不唯一，组合请求已停止。")
+    demo = primary and policy.get("room_lamp_control") is True
+    opening = "打开办公室演示灯" if demo else "打开办公室" + name
+    proof = decision.get("room_power_confirmation")
+    absolute = snapshot.get("absolute_lamp_power") is True and proof is not None and (not primary or demo)
     if row["state"].get("power") is False:
-        if demo:
-            can_open = (policy.get("room_lamp_control") is True and row.get("demo_lamp") is True
-                        and sum(r.get("demo_lamp") is True for r in rows) == 1)
+        if absolute:
+            can_open = policy.get("room_lamp_control" if primary else "room_named_lamp_control") is True
         else:
-            can_open = policy.get("room_named_lamp_control") is True and named_command(opening) == (name, True)
+            # Older executors accept a fixed command on the primary-lamp endpoint.
+            can_open = demo or (policy.get("room_named_lamp_control") is True and opening not in DEMO_OPEN_REQUESTS
+                                and named_command(opening) == (name, True))
         if not can_open or not policy.get("web_score_key_file"):
             return chat_reply("当前员工会话未启用这盏灯的开灯权限，组合请求已停止。")
     prepared = request_property(policy, message, text, rows, row, decision, prepare_kelvin=True)
@@ -1003,30 +1012,43 @@ def open_with_kelvin(request, policy, message, text, snapshot, row, decision, hi
     initial, signed = prepared
     power_reply = None
     if not initial["p"]:
-        proof = decision.get("room_power_confirmation")
+        field_receipt = {}
         if proof is not None:
             if (decision.get("same_lamp_open") is not True or not isinstance(proof, dict)
                     or set(proof) != {"target", "before", "action"} or proof["target"] != row["label"]
                     or proof["before"] is not False or proof["action"] != "turn_on"):
                 return chat_reply("本次电源评分与目标灯不符，开灯和色温均未提交。")
-            power_reply = open_scored_compound(request, policy, message, text, history, opening,
-                                               snapshot, row, decision, demo)
+            if absolute:
+                power_reply = room_power_turn(request, policy, message, text, history, snapshot, row,
+                                              decision, True, {}, receipt_out=field_receipt)
+            else:
+                power_reply = open_scored_compound(request, policy, message, text, history, opening,
+                                                   snapshot, row, decision, demo)
         else:
             power_reply = request_lamp(request, policy, message, history, opening, recheck_open=True, employee_text=text)
         reply = power_reply.result[0]
-        try:
-            native = json.loads(reply.content.rsplit("\n\n", 1)[-1])
-        except (ValueError, TypeError):
-            native = {}
-        if (not isinstance(native, dict) or reply.additional_kwargs.get("office_lamp_restore_ref") != message
-                or native.get("status") != "applied" or native.get("gateway_ack") is not True
-                or native.get("executed") is not True or native.get("power_after") is not True):
+        if absolute:
+            native = field_receipt
+            matched = native.get("status") == "power_observed" and native.get("message") == message
+        else:
+            try:
+                native = json.loads(reply.content.rsplit("\n\n", 1)[-1])
+            except (ValueError, TypeError):
+                native = {}
+            matched = (isinstance(native, dict) and native.get("status") == "applied"
+                       and reply.additional_kwargs.get("office_lamp_restore_ref") == message)
+        if (not matched or native.get("gateway_ack") is not True or native.get("executed") is not True
+                or native.get("power_after") is not True):
             return ModelResponse(result=[reply.model_copy(update={"content": reply.content + "\n\n色温步骤\n尚未提交。"})])
     setting = request_property(policy, message, text, rows, row, decision, prepared_advice=signed)
     baseline = initial["ct"]
     if power_reply is None:
         return chat_reply(f"{name}原已开启，原色温为{baseline}K。\n{setting}")
     reply = power_reply.result[0]
+    if absolute:
+        summary = (f"{reply.content}\n\n色温步骤\n{setting}\n恢复时先将{name}的色温调回{baseline}K，"
+                   f"核实后再关闭{name}。")
+        return ModelResponse(result=[reply.model_copy(update={"content": summary})])
     restore = DEMO_RESTORE if demo else "关闭办公室" + name
     summary = (f"{reply.content}\n\n色温步骤\n{setting}\n恢复时先查询色温，如有变化可发送"
                f"「把{name}的色温调到{baseline}K」。核实色温恢复后，"
