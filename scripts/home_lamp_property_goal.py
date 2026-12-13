@@ -73,8 +73,19 @@ def review_open_kelvin(scorer, text, room, prior, registered_kelvins, adapter="d
     # A signed absolute Kelvin request requires one admissible numeric span. The
     # first room model has already processed the entire message, including queries.
     amounts = kelvin_mentions(text)
-    if name in peers or len(amounts) != 1 or amounts[0][1] is None or amounts[0][1] not in registered_kelvins:
+    if name in peers or len(amounts) != 1 or amounts[0][1] is None:
         return None, 0
+    requested = amounts[0][1]
+    if registered_kelvins == "device_range":
+        # The gateway accepts the full integral Kelvin range. Keep the original
+        # literal, the observation and both boundaries as distinct model options.
+        registered_kelvins = sorted({2700, before, requested, 6500})
+    elif not registered_kelvins or requested not in registered_kelvins:
+        return None, 0
+    elif len(registered_kelvins) > 7:
+        nearby = sorted(registered_kelvins, key=lambda k: (abs(requested - k), k))
+        priority = [requested] + ([before] if before in registered_kelvins else []) + nearby
+        registered_kelvins = sorted(list(dict.fromkeys(priority))[:7])
     forward, reverse, elapsed = score(scorer, text, name, peers, registered_kelvins, adapter)
     if (not isinstance(forward, dict) or forward != reverse or set(forward) != {"power", "color_temperature_kelvin"}
             or forward["power"] is not True):

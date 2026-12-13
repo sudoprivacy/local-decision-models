@@ -49,6 +49,18 @@ class LampPropertyGoalTest(unittest.TestCase):
         self.assertNotIn("room_power_confirmation", result)
         self.assertEqual(result["room_kelvin"]["before"], 2700)
 
+    def test_device_range_uses_the_literal_and_exact_reading_in_the_options(self):
+        self.prior["action"] = "cooler"
+        for catalog in ("device_range", list(range(4000, 4501, 10))):
+            with self.subTest(catalog_type=type(catalog).__name__):
+                scorer = Votes(("on", 4380, "on", 4380))
+                result, _ = review_open_kelvin(scorer, "将阅读灯打开并设成4380K", self.room, self.prior, catalog)
+                self.assertEqual(result["room_kelvin"]["goal"], 4380)
+                options = scorer.specs[1][0]["本题可设的色温K"]
+                self.assertIn(4000, options)
+                self.assertIn(4380, options)
+                self.assertLessEqual(len(options), 7)
+
     def test_both_orders_whole_scope_and_literal_must_support_the_goal(self):
         for answers in (("same", 4000, "on", 4000), ("outside", 4000, "outside", 4000),
                         ("off", 4000, "off", 4000), ("on", "same", "on", "same")):

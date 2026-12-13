@@ -295,6 +295,39 @@ def test_room_request_purpose_enabled_on_employee_history_frame():
     assert scorer.choose.call_args.kwargs["require_full_input"] is True
 
 
+def test_kelvin_goal_frame_preserves_v5_behavior_and_reviews_the_room_selected_lamp(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    import home_room_request_purpose as purpose
+
+    text = "把阅读灯打开，色温设为4000K。"
+    payload = dict(observed_at="2026-12-13T07:00:00Z", devices=[
+        dict(label="灯1", display_name="阅读灯", product_type=3, online=True,
+             state={"power": False, "color_temperature_kelvin": 4000})],
+        completed_power_changes=[], latest_change=None, brightness_request={"step_pp": 10, "amounts": []})
+    def parse(prefix, value):
+        return preview.read_observation([{"role": "system", "content": prefix + json.dumps(value)},
+                                         {"role": "user", "content": text}])
+    first = Mock(return_value={"target": "灯1", "action": "clarify", "inference_ms": 700})
+    monkeypatch.setattr(purpose, "select_purpose_action", first)
+    scorer = object.__new__(preview.Scorer)
+    scorer.args = SimpleNamespace(score_request_purpose=True)
+    scorer.option_votes = Mock(return_value=(["on", 4000, "on", 4000], 400))
+    old = scorer.observed_room(text, parse(preview.ROOM_BRIGHTNESS_PREFIX, payload))
+    assert old["action"] == "clarify" and old["inference_ms"] == 700
+    scorer.option_votes.assert_not_called()
+    frame = parse(preview.ROOM_LAMP_GOALS_PREFIX, payload | {"lamp_kelvin_choices": {"灯1": [2700, 4000]}})
+    reviewed = scorer.observed_room(text, frame)
+    assert (reviewed["action"], reviewed["inference_ms"], reviewed["executed"]) == ("keep", 1100, False)
+    assert reviewed["room_power_confirmation"] == {"target": "灯1", "before": False, "action": "turn_on"}
+    assert reviewed["room_kelvin"] == {"before": 4000, "goal": 4000, "literal": "4000K"}
+    assert all(q[0]["员工原话"] == text for q in scorer.option_votes.call_args.args[0])
+    for choices in (None, [], {"其他灯": [4000]}, {"灯1": [4000, 4000]}, {"灯1": ["4000"]},
+                    {"灯1": [True]}, {"灯1": [2650]}, {"灯1": []}):
+        with pytest.raises(ValueError):
+            parse(preview.ROOM_LAMP_GOALS_PREFIX, payload | {"lamp_kelvin_choices": choices})
+
+
 
 def test_retained_room_uses_existing_contract_only_for_clients_without_history(monkeypatch):
     from types import SimpleNamespace
