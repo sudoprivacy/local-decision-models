@@ -2702,18 +2702,40 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
                 self.assertIn("未取得可核对", module.route(request).result[0].content)
                 scope.return_value = purpose_receipt("operate", "named_power")
                 named = "走廊灯7"
-                request.state["messages"] = [HumanMessage(content="打开" + named, id="named-turn")]
-                model.invoke.return_value = AIMessage(content=json.dumps({**advice, "lamp_name": named}))
-                read.return_value = {"name": named, "online": True, "power": False, "bound": False}
-                with patch.object(module.http.client, "HTTPConnection") as transport:
-                    reply = module.route(request).result[0].content
-                    self.assertIn("执行器未绑定这盏灯", reply)
-                    transport.return_value.connect.assert_not_called()
-                frame, original = model.invoke.call_args.args[0]
-                self.assertEqual(original.content, "打开" + named)
-                self.assertEqual(json.loads(frame.content.split("\n", 1)[1])["lamp_name"], named)
-                read.return_value["bound"] = True
+                raw = "劳驾让走廊灯7亮起来。"
+                request.state["messages"] = [HumanMessage(content=raw, id="named-turn")]
+                from datetime import UTC, datetime
+                observed = datetime.now(UTC).isoformat()
+                selection = dict(mode="advice", model="home-decision-9b", observed_at=observed,
+                                 executed=False, target="办公室" + named, action="turn_on", inference_ms=2)
+                registered = dict(name=named, bound=True, online=True, power=False, target_handle="a"*64)
+                other = dict(name="柜灯", bound=True, online=True, power=False)
+                model.invoke.return_value = AIMessage(content=json.dumps(selection))
+                def current(_policy, *, named_inventory=False, named_lamp=None):
+                    if named_inventory:
+                        return module.named_lamp_snapshot([registered, other], observed)
+                    self.assertEqual(named_lamp, named)
+                    return registered
+                read.side_effect = current
                 self.assertIn("本条指令未发送到办公室", module.route(request).result[0].content)
+                frame, original = model.invoke.call_args.args[0]
+                self.assertEqual(original.content, raw)
+                inventory = json.loads(frame.content.split("\n", 1)[1])
+                self.assertEqual([r["label"] for r in inventory["devices"]], ["办公室" + named, "办公室柜灯"])
+                self.assertEqual([r["display_name"] for r in inventory["devices"]], [named, "柜灯"])
+                self.assertNotIn("target_handle", frame.content)
+                self.assertNotIn("demo_lamp", inventory["devices"][1])
+                registered["bound"] = False
+                handle = registered.pop("target_handle")
+                with patch.object(module, "request_lamp") as field:
+                    self.assertIn("执行器未绑定这盏灯", module.route(request).result[0].content)
+                    registered.update(bound=True, target_handle=handle)
+                    for delta in (dict(target="另一盏灯"), dict(members=[named, "柜灯"]), dict(action="read"),
+                                  dict(action="clarify"), dict(same_lamp_open=True), dict(observed_at="stale")):
+                        model.invoke.return_value = AIMessage(content=json.dumps({**selection, **delta}))
+                        with self.subTest(delta=delta):
+                            module.route(request)
+                            field.assert_not_called()
 
     def test_curtain_cannot_show_preview_or_a_different_position_as_current_advice(self):
         from langchain_core.messages import AIMessage, SystemMessage

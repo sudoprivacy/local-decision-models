@@ -2297,7 +2297,7 @@ def primary_room_score(policy, message, field_text, snapshot, result, timings):
         return "未能签发本次演示灯的房间评分回执，未发令。"
 
 
-def legacy_lamp_turn(request, policy, message, text, history, snapshot, row, result, timings):
+def legacy_lamp_turn(request, policy, message, text, history, snapshot, row, result, timings, *, named_primary=False):
     """Translate a scored single-lamp decision onto the enrolled field protocol."""
     name = row.get("display_name", row["label"])
     goal = result["action"] == "turn_on"
@@ -2326,15 +2326,16 @@ def legacy_lamp_turn(request, policy, message, text, history, snapshot, row, res
                 or named_command(command) != (name, goal)
                 or command in DEMO_OPEN_REQUESTS or sum(r.get("display_name") == name for r in snapshot["devices"]) != 1):
             return chat_reply(f"住宅模型选择了{name}，当前单灯入口无法核实该目标。")
+        original = snapshot.get("lamp_bindings", {}).get(name)
         named = timed_call(timings, "lamp_read", read_status, policy, named_lamp=name)
         if (not isinstance(named, dict) or named.get("bound") is not True or named.get("online") is not True
-                or named.get("name") != name or named.get("power") is not power or not named.get("target_handle")
-                or not room_sample_current(snapshot)):
+                or named.get("name") != name or named.get("power") is not power or not room_sample_current(snapshot)):
             return chat_reply("复读未能核实原先选中的灯和状态，本次未发令。")
-        handle = named["target_handle"]
-        original = snapshot.get("lamp_bindings", {}).get(name)
+        handle = named.get("target_handle")
         if original is not None and (original.get("bound") is not True or original.get("target_handle") != handle):
             return chat_reply("评分后现场绑定发生变化，本次未发令。")
+        if not handle and not (named_primary and original == {"bound": True} and policy.get("legacy_primary_control") is True):
+            return chat_reply("现场未能核实该灯的写入绑定。")
         signed = sign_named_room_power(policy, message, command, named, result)
     restore = None if goal else last_restore_ref(history, handle)
     if not goal and not restore:
@@ -2424,6 +2425,55 @@ def scoped_operation(result):
     return decision
 
 
+def scoped_named_power(request, policy, text, message, history, *, opening_only=False):
+    """Resolve the raw request against the old connection's actual lamp inventory."""
+    if policy.get("room_named_lamp_control", True) is not True or not policy.get("web_score_key_file"):
+        return chat_reply("此连接尚未登记点名灯具控制。")
+    if not registered_model(request, policy):
+        return chat_reply("当前会话未连接登记的 DGX 住宅模型。")
+    snapshot = read_status(policy, named_inventory=True)
+    if not isinstance(snapshot, dict):
+        return chat_reply(snapshot)
+    try:
+        # Expose both the short gateway name and the qualified address used by this legacy office transport.
+        # Keep the field lookup on the registered name and never derive a target from the employee text.
+        names = set(snapshot["lamp_bindings"])
+        devices = []
+        for row in snapshot["devices"]:
+            name = row["display_name"]
+            address = "办公室" + name
+            label = address if len(address) <= 50 and address not in names and not name.startswith("办公室") else name
+            devices.append({**row, "label": label})
+        snapshot = {**snapshot, "devices": devices}
+        result = score_room(request, snapshot, text, require_groups=False)
+        # This binding can execute one plain power decision. Other plans need their own executor.
+        fields = {"mode", "model", "observed_at", "executed", "inference_ms", "target", "action",
+                  "room_model_format", "compound_kelvin_supported"}
+        allowed = ("keep", "turn_on") if opening_only else ("keep", "turn_on", "turn_off")
+        if result.keys() - fields or result["action"] not in allowed:
+            return chat_reply("模型未选出可由此连接完整执行的单灯开关动作。")
+        row, = (r for r in snapshot["devices"] if r["label"] == result["target"])
+        name = row["display_name"]
+        binding = snapshot["lamp_bindings"][name]
+        if binding.get("bound") is not True:
+            return chat_reply(f"现场单灯执行器未绑定这盏灯（{name}），未发令。")
+        if not binding.get("target_handle") and policy.get("room_lamp_control", True) is not True:
+            return chat_reply("当前员工会话未启用演示灯写入。")
+        if result["action"] == "keep":
+            return room_read_reply(policy, snapshot, row, result) if room_sample_current(snapshot) else chat_reply(
+                "本次灯具读数已过期，请重新查询。")
+        transport = {**policy, "legacy_named_control": True,
+                     "legacy_primary_control": policy.get("room_lamp_control", True) is True}
+        named_primary = not binding.get("target_handle")
+        if named_primary and "打开办公室" + name in DEMO_OPEN_REQUESTS:
+            row = {**row, "demo_lamp": True}
+            snapshot = {**snapshot, "devices": [row if r["label"] == row["label"] else r for r in devices]}
+        return legacy_lamp_turn(request, transport, message, text, history, snapshot, row, result, {},
+                                named_primary=named_primary)
+    except (APIError, http.client.HTTPException, OSError, KeyError, TypeError, ValueError):
+        return chat_reply("未能用本次灯具清单核实模型选择的设备和开关动作。")
+
+
 def route_individual(request, policy, text, message, history):
     try:
         decision = scoped_operation(scoped_advice(request, policy, text, message))
@@ -2436,6 +2486,11 @@ def route_individual(request, policy, text, message, history):
         return chat_reply(read_status(policy, all_devices=True))
     if decision in (("read", "sensor_or_channel"), ("read", "unsupported")):
         return scoped_device_read(request, policy, text)
+    if (decision == ("operate", "primary_on") and policy.get("status")
+            and policy.get("room_lamp_control", True) is not True
+            and policy.get("room_named_lamp_control") is True and policy.get("web_score_key_file")):
+        # A named-only connection has no primary write grant; resolve the target in its inventory.
+        return scoped_named_power(request, policy, text, message, history, opening_only=True)
     if decision in (("operate", "primary_on"), ("undo_named", "primary_restore")):
         if policy.get("room_lamp_control", True) is not True or not all(policy.get(k) for k in ("host", "port", "service_key")):
             return chat_reply("此连接尚未登记演示灯控制。")
@@ -2451,11 +2506,7 @@ def route_individual(request, policy, text, message, history):
             return chat_reply(channel_advice(request, policy, text, command, message))
         return chat_reply("请说明面板或继电器的编号、通道和要改变的通断状态。")
     if decision == ("operate", "named_power"):
-        from .lamp_score_receipt import named_command
-        if (policy.get("room_named_lamp_control", True) is True and policy.get("web_score_key_file")
-                and named_command(text) and text.strip() not in DEMO_OPEN_REQUESTS and text.strip() != DEMO_RESTORE):
-            return request_lamp(request, policy, message, history, text, employee_text=text)
-        return chat_reply("尚未核实灯具的登记名称和开关方向。")
+        return scoped_named_power(request, policy, text, message, history)
     if decision in (("operate", "curtain_move"), ("read", "curtain_read")):
         if decision[0] == "operate" and policy.get("curtain_control") is True:
             return move_curtain(request, policy, message, text)
