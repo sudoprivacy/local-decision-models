@@ -14,6 +14,7 @@ def test_new_intent_only_admits_an_existing_address_on_an_unresolved_room_decisi
     assert outcome(combined(base, action, False), expected) == "missed_change"
     assert outcome(combined(base, action, True), expected) == "correct_write"
     assert outcome(combined(base, action, True), None) == "unrequested_write"
+    assert outcome({"action": "open_contact", "target": "group"}, None) == "no_single_write"
     assert outcome({**action, "channel": 1}, expected) == "wrong_write"
     assert (
         outcome({**action, "room_contact": {**action["room_contact"], "before": False}}, expected) == "wrong_write"

@@ -11,10 +11,14 @@ def channel(plan):
     return plan.get("channel", detail.get("channel"))
 
 
+def single_write(plan):
+    return plan["action"] in ("close_contact", "open_contact") and plan.get("target") != "group"
+
+
 def outcome(plan, expected):
     action = plan["action"]
     if expected is None:
-        return "unrequested_write" if action in ("close_contact", "open_contact") else "no_single_write"
+        return "unrequested_write" if single_write(plan) else "no_single_write"
     initial, goal = expected["before"], expected["goal"]
     address_matches = (
         plan.get("target") == expected["label"]
@@ -57,9 +61,10 @@ def compare(intent_cases, intent_results, room_cases, room_results):
             raise ValueError("invalid intent")
         formal = (source.get("purpose"), source.get("operation")) == ("operate", "channel_write")
         gates = {"official": formal, **{key: formal or vote is True for key, vote in trained.items()}}
-        if c["text"] in by_text and by_text[c["text"]] != gates:
+        decision = gates, trained["contact_intent"]
+        if c["text"] in by_text and by_text[c["text"]] != decision:
             raise ValueError("ambiguous repeated result")
-        by_text[c["text"]] = gates
+        by_text[c["text"]] = decision
     totals = defaultdict(lambda: defaultdict(Counter))
     for i, (c, item) in enumerate(zip(room_cases, room_results, strict=True)):
         if item["i"] != i:
@@ -83,8 +88,13 @@ def compare(intent_cases, intent_results, room_cases, room_results):
             ):
                 raise ValueError("expected plan disagrees with the starting room")
         variants = {"room": baseline}
-        gates = by_text[c["text"]]
+        gates, paired_vote = by_text[c["text"]]
         variants.update({arm: combined(baseline, plan, gate) for arm, gate in gates.items()})
+        expanded = variants["contact_intent"]
+        # Secondary analysis: does a unanimous negative on the separate intent question help?
+        variants["paired_negative_veto"] = (
+            {"action": "clarify"} if single_write(expanded) and paired_vote is False else expanded
+        )
         for arm, proposal in variants.items():
             for group in ("all", c.get("group", c.get("tag"))):
                 totals[group][arm][outcome(proposal, expected)] += 1
