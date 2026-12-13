@@ -44,16 +44,19 @@ def score(scorer, text, lamp, peers, kelvins, adapter="default"):
     return plan(power, kelvin), plan(reverse_power, reverse_kelvin), elapsed
 
 
-def review_open_kelvin(scorer, text, room, prior, registered_kelvins, adapter="default"):
+def review_open_kelvin(scorer, text, room, prior, registered_kelvins, adapter="default", *,
+                       review_named_clarification=False):
     """Review the original room-selected target and return an optional typed amendment plus its cost."""
     from home_room_kelvin import kelvin_mentions
 
     if (not room.get("observed_at") or prior.get("observed_at") != room["observed_at"]
             or prior.get("mode") != "advice" or prior.get("executed") is not False
             or prior.get("model") != "home-decision-9b"
-            or prior.get("action") not in ("keep", "warmer", "cooler")
+            or (prior.get("action") not in ("keep", "warmer", "cooler")
+                and not (review_named_clarification and prior.get("action") == "clarify"))
             or any(k in prior for k in ("room_kelvin", "room_brightness", "room_backlight", "room_contact",
-                                        "room_power_confirmation", "same_lamp_open", "curtain_position", "steps"))):
+                                        "room_power_confirmation", "same_lamp_open", "curtain_position", "steps",
+                                        "power_confirmation_required", "request_purpose"))):
         return None, 0
     rows = [row for row in room["devices"] if row["label"] == prior.get("target")]
     if len(rows) != 1:
@@ -67,20 +70,22 @@ def review_open_kelvin(scorer, text, room, prior, registered_kelvins, adapter="d
         return None, 0
     name = row["display_name"]
     peers = [d.get("display_name") or d["label"] for d in room["devices"] if d is not row]
-    if name in peers or not registered_kelvins:
+    # A signed absolute Kelvin request requires one admissible numeric span. The
+    # first room model has already processed the entire message, including queries.
+    amounts = kelvin_mentions(text)
+    if name in peers or len(amounts) != 1 or amounts[0][1] is None or amounts[0][1] not in registered_kelvins:
         return None, 0
     forward, reverse, elapsed = score(scorer, text, name, peers, registered_kelvins, adapter)
     if (not isinstance(forward, dict) or forward != reverse or set(forward) != {"power", "color_temperature_kelvin"}
             or forward["power"] is not True):
         return None, elapsed
     goal = forward["color_temperature_kelvin"]
-    amounts = kelvin_mentions(text)
-    if len(amounts) != 1 or amounts[0][1] != goal:
+    if amounts[0][1] != goal:
         return None, elapsed
     action = "keep" if before == goal else "warmer" if goal < before else "cooler"
-    if action != prior["action"]:
+    if prior["action"] not in (action, "clarify"):
         return None, elapsed
-    result = dict(prior, room_kelvin={"before": before, "goal": goal, "literal": amounts[0][0]},
+    result = dict(prior, action=action, room_kelvin={"before": before, "goal": goal, "literal": amounts[0][0]},
                   same_lamp_open=True)
     if power is False:
         result["room_power_confirmation"] = {"target": row["label"], "before": False, "action": "turn_on"}
