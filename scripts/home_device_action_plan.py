@@ -60,14 +60,19 @@ def score_plan_pair(scorer, text, names, curtain, adapter, *, pack_orders=False)
     return first, second, elapsed
 
 
-def inventory_advice(scorer, text, room, adapter, *, pack_orders=False):
+def inventory_advice(scorer, text, room, adapter, *, pack_orders=False, joint_fixtures=False):
     from home_inventory_plan import room_targets
 
     lamps, curtain = room_targets(room)
     curtain_row, = (r for r in room["devices"] if r["label"] == curtain)
     curtain_name = curtain_row.get("display_name") or curtain
     names = list(lamps.values())
-    direct, reverse, elapsed = score_plan_pair(scorer, text, names, curtain_name, adapter, pack_orders=pack_orders)
+    if joint_fixtures:
+        from home_fixture_plan import score_fixtures
+
+        direct, reverse, elapsed = score_fixtures(scorer, text, names, curtain_name, adapter)
+    else:
+        direct, reverse, elapsed = score_plan_pair(scorer, text, names, curtain_name, adapter, pack_orders=pack_orders)
     steps = []
     if direct == reverse:
         for goal in ("off", "on"):

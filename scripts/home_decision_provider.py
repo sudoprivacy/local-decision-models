@@ -372,6 +372,16 @@ class Scorer:
                 "target": "scene" if scene["action"] == "run_scene" else "clarify"}
 
     def inventory_plan(self, text, room):
+        if getattr(self.args, "fixture_plans", False):
+            from home_device_action_plan import inventory_advice
+
+            role = "plan" if self.args.plan_adapter else "default"
+            try:
+                return inventory_advice(self, text, room, role, joint_fixtures=True)
+            except TiedDecision as tie:
+                return {"mode": "advice", "model": MODEL, "executed": False, "inference_ms": tie.elapsed_ms,
+                        "observed_at": room["observed_at"], "target": None, "action": "clarify", "steps": []}
+
         from home_inventory_plan import axes, consistent_plan, coverage_question, curtain_goal_question, room_targets, steps
         from home_room_request_purpose import purpose_question
 
@@ -896,6 +906,8 @@ def main():
                         help="Use a separate LoRA and JEV head on the resident base for V4 intent and receipt selection.")
     parser.add_argument("--scene-intent-adapter", type=Path,
                         help="Use a separate LoRA and JEV head to recognize requests to run a registered scene.")
+    parser.add_argument("--fixture-plans", action="store_true",
+                        help="Use inventory-grouped scoring for the inventory plan protocol.")
     parser.add_argument("--plan-adapter", type=Path,
                         help="Use a separate LoRA and JEV head for the inventory plan scoring questions.")
     parser.add_argument("--score-lamp-members", action="store_true",
