@@ -273,7 +273,8 @@ class Scorer:
             from home_room_adapters import RoomAdapters
 
             member_path = getattr(self.args, "member_adapter", None)
-            self.room_adapters = RoomAdapters(engine.model, self.args.purpose_adapter, member_path)
+            self.room_adapters = RoomAdapters(engine.model, self.args.purpose_adapter, member_path,
+                                              getattr(self.args, "lamp_target_adapter", None))
             if member_path:
                 engine.max_batch_size = 4
         if getattr(self.args, "choice_readout", False):
@@ -284,12 +285,12 @@ class Scorer:
         self.last_use = time.monotonic()
         logging.info("Checkpoint load completed in %.0f ms", (time.perf_counter() - start) * 1000)
 
-    def choose(self, state, question, actions, *, require_full_input=False, purpose=False):
+    def choose(self, state, question, actions, *, require_full_input=False, purpose=False, lamp_target=False):
         from home_target_score import score_options
 
         self.ensure_loaded()
         if self.room_adapters is not None:
-            self.room_adapters.select("purpose" if purpose else "default")
+            self.room_adapters.select("lamp_target" if lamp_target else ("purpose" if purpose else "default"))
         self.last_use = time.monotonic()
         if require_full_input:
             template = self.engine.template
@@ -419,7 +420,9 @@ class Scorer:
                          if row["product_type"] == 3 and row.get("demo_lamp") is True]
                 demo_name = bound[0] if len(bound) == 1 else None
                 return lamp_relation_vote(raw, names, member_votes, choose, demo_name=demo_name,
-                                          direct_targets=getattr(self.args, "direct_target_members", False))
+                                          direct_targets=getattr(self.args, "direct_target_members", False),
+                                          target_choose=partial(choose, lamp_target=True)
+                                          if getattr(self.args, "lamp_target_adapter", None) else None)
             if getattr(self.args, "scope_only_members", False):
                 return lamp_scope_vote(raw, names, member_votes, choose)
             return member_votes([lamp_member_question(raw, names, name) for name in names])
@@ -828,6 +831,8 @@ def main():
                         help="Score lamp inclusion with the scope adapter and power direction with the operational model.")
     parser.add_argument("--direct-target-members", action="store_true",
                         help="With --relation-members, score the complete affected set directly for up to four lamps.")
+    parser.add_argument("--lamp-target-adapter", type=Path,
+                        help="Optional LoRA and choice head used only to score the complete affected lamp set.")
     parser.add_argument("--ground-room-panel", action="store_true",
                         help="score the addressed panel part and desired state from the employee utterance")
     parser.add_argument("--ground-room-kelvin", action="store_true",
@@ -844,6 +849,8 @@ def main():
     parser.add_argument("--review-room-inventory", action="store_true",
                         help="Corroborate a possible inventory read when a V4 purpose vote selects help or hold.")
     args = parser.parse_args()
+    if args.lamp_target_adapter and not args.direct_target_members:
+        parser.error("--lamp-target-adapter requires --direct-target-members")
     if args.direct_target_members and not args.relation_members:
         parser.error("--direct-target-members requires --relation-members")
     if args.score_room_reads_together and not args.score_request_purpose:

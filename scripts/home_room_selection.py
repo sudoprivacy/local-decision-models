@@ -130,7 +130,7 @@ def affected_lamps_question(text, names, display):
     return state, "哪些灯现在要改变电源？选择完整的操作清单。员工说要留着、维持原状的灯不属于操作清单。", options
 
 
-def lamp_relation_vote(text, names, batch, choose, *, demo_name=None, direct_targets=False):
+def lamp_relation_vote(text, names, batch, choose, *, demo_name=None, direct_targets=False, target_choose=None):
     from home_lamp_relation import reference_options, relation_questions, resolve
 
     # Keep canonical binding names for resolution; expose the registered role
@@ -138,7 +138,7 @@ def lamp_relation_vote(text, names, batch, choose, *, demo_name=None, direct_tar
     display = {name: (f"{name}（办公室演示灯）" if name == demo_name else name) for name in names}
     if direct_targets and 0 < len(display) == len(names) <= 4:
         target_spec = affected_lamps_question(text, names, display)
-        targets, elapsed = choose(*target_spec)
+        targets, elapsed = (target_choose or choose)(*target_spec)
         if targets not in target_spec[2]:
             raise ValueError("Unknown lamp target set")
         if not targets:

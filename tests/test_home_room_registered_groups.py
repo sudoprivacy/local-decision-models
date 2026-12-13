@@ -33,6 +33,21 @@ def test_direct_lamp_list_scores_only_affected_members_and_preserves_inventory_o
     assert (len(calls), elapsed) == ((1, 6) if abstain else (2, 9))
 
 
+def test_dedicated_subset_vote_keeps_power_direction_on_operational_adapter():
+    from home_room_selection import lamp_relation_vote
+
+    raw = "让我指定哪两盏要开。"
+    names = ["甲灯", "乙灯", "丙灯"]
+    def targets(state, question, options):
+        assert state["员工原话"] == raw and ("乙灯", "丙灯") in options
+        return ("乙灯", "丙灯"), 13
+    def direction(state, question, options):
+        assert state == {"员工原话": raw} and set(options) == {"turn_on", "turn_off", "unclear"}
+        return "turn_on", 7
+    assert lamp_relation_vote(raw, names, None, direction, direct_targets=True, target_choose=targets) == (
+        ["preserve", "turn_on", "turn_on"], 20)
+
+
 @pytest.mark.parametrize("group", [True, False])
 def test_group_scope_pair_preserves_each_original_question_and_skips_unused_class(group):
     from home_room_selection import select_room_action

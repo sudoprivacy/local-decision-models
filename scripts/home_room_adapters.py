@@ -4,7 +4,7 @@ import copy
 
 
 class RoomAdapters:
-    def __init__(self, model, purpose_path, member_path=None):
+    def __init__(self, model, purpose_path, member_path=None, lamp_target_path=None):
         from peft import PeftModel
         from swift.model.decision_head import JevVerbalizerHead, get_scoring_head
 
@@ -23,6 +23,8 @@ class RoomAdapters:
         paths = {"purpose": purpose_path}
         if member_path is not None:
             paths["member"] = member_path
+        if lamp_target_path is not None:
+            paths["lamp_target"] = lamp_target_path
         for name, path in paths.items():
             for filename in ("adapter_model.safetensors", "scoring_head.safetensors", "scoring_head.json"):
                 if not (path / filename).is_file():
