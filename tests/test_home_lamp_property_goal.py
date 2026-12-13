@@ -18,6 +18,17 @@ class Votes:
         return iter(self.answers), 42
 
 
+class ScopeVotes(Votes):
+    def __init__(self, coverage=("single", "both", "single", "both")):
+        super().__init__()
+        self.coverage = coverage
+
+    def option_votes(self, specs, adapter):
+        if "拟执行的两项操作" in specs[0][0]:
+            self.answers = self.coverage
+        return super().option_votes(specs, adapter)
+
+
 class LampPropertyGoalTest(unittest.TestCase):
     def setUp(self):
         self.row = dict(label="lamp-2", display_name="阅读灯", product_type=3, online=True,
@@ -86,12 +97,25 @@ class LampPropertyGoalTest(unittest.TestCase):
         self.assertEqual(self.call(Votes()), (None, 0))
         self.row["state"]["color_temperature_kelvin"] = 5000
         def review():
-            return review_open_kelvin(Votes(), "打开阅读灯并设成4000K", self.room, self.prior, [4000],
+            return review_open_kelvin(ScopeVotes(), "打开阅读灯并设成4000K", self.room, self.prior, [4000],
                                       review_named_clarification=True)
         result, cost = review()
-        self.assertEqual((result["action"], cost), ("warmer", 42))
+        self.assertEqual((result["action"], cost), ("warmer", 84))
         self.prior["power_confirmation_required"] = True
         self.assertEqual(review(), (None, 0))
         del self.prior["power_confirmation_required"]
         self.prior["target"] = "clarify"
         self.assertEqual(review(), (None, 0))
+
+    def test_partial_plan_cannot_fall_through_to_one_of_its_operations(self):
+        self.prior["action"] = "warmer"
+        self.row["state"]["color_temperature_kelvin"] = 5000
+        for votes in (("another", "both", "another", "both"), ("single", "both", "single", "extra")):
+            with self.subTest(votes=votes):
+                scorer = ScopeVotes(votes)
+                text = "把阅读灯打开调到4000K，也请关掉另一盏灯"
+                result, cost = review_open_kelvin(scorer, text, self.room, self.prior, [4000],
+                                                  review_named_clarification=True)
+                self.assertEqual((result, cost), (dict(self.prior, action="clarify"), 84))
+                self.assertTrue(all(q[0]["员工原话"] == text for q in scorer.specs))
+                self.assertEqual(list(scorer.specs[1][2]), list(reversed(scorer.specs[3][2])))

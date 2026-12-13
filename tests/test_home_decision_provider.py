@@ -581,7 +581,11 @@ def test_kelvin_goal_frame_preserves_v5_behavior_and_reviews_the_room_selected_l
     monkeypatch.setattr(purpose, "select_purpose_action", first)
     scorer = object.__new__(preview.Scorer)
     scorer.args = SimpleNamespace(score_request_purpose=True)
-    scorer.option_votes = Mock(return_value=(["on", 4000, "on", 4000], 400))
+    def vote(specs, adapter):
+        if "拟执行的两项操作" in specs[0][0]:
+            return ["single", "both", "single", "both"], 80
+        return ["on", 4000, "on", 4000], 400
+    scorer.option_votes = Mock(side_effect=vote)
     old = scorer.observed_room(text, parse(preview.ROOM_BRIGHTNESS_PREFIX, payload))
     assert old["action"] == "clarify" and old["inference_ms"] == 700
     scorer.option_votes.assert_not_called()
@@ -596,7 +600,7 @@ def test_kelvin_goal_frame_preserves_v5_behavior_and_reviews_the_room_selected_l
     through = scorer.room_with_scenes(text, wrapped({"灯1": [2700, 4000]}))
     assert through["scene_routing_ms"] == 11 and through["room_kelvin"]["goal"] == 4000
     reviewed = scorer.observed_room(text, frame)
-    assert (reviewed["action"], reviewed["inference_ms"], reviewed["executed"]) == ("keep", 1100, False)
+    assert (reviewed["action"], reviewed["inference_ms"], reviewed["executed"]) == ("keep", 1180, False)
     assert reviewed["room_power_confirmation"] == {"target": "灯1", "before": False, "action": "turn_on"}
     assert reviewed["room_kelvin"] == {"before": 4000, "goal": 4000, "literal": "4000K"}
     assert all(q[0]["员工原话"] == text for q in scorer.option_votes.call_args.args[0])

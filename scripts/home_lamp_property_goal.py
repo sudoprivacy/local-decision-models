@@ -44,6 +44,23 @@ def score(scorer, text, lamp, peers, kelvins, adapter="default"):
     return plan(power, kelvin), plan(reverse_power, reverse_kelvin), elapsed
 
 
+def covers_entire_request(scorer, text, lamp, peers, goal, adapter):
+    context = {"员工原话": text, "拟执行的两项操作": {"灯具": lamp, "电源": "开", "色温K": goal},
+               "房间其他设备": list(peers)}
+    targets = {"single": "只需要操作拟定的灯，其余设备都应保持原状",
+               "another": "还有其他设备需要动作，或指定的是另一台设备",
+               "passive": "当前没有要求操作设备，或目标不清楚"}
+    settings = {"extra": "还指定了亮度、先后条件或其他效果，两项做完仍有遗漏",
+                "both": "现在要求的就是开这盏灯和设置该绝对色温，两项做完就满足原话",
+                "different": "只要求其中一项、要求不同的变化、暂不执行或在描述状态"}
+    target_question = "如果只动拟定的这盏灯，原话里的设备范围会不会有遗漏？"
+    settings_question = "逐项核对原话里的动作。拟执行的两项操作与实际要求是什么关系？"
+    first = [(context, target_question, targets), (context, settings_question, settings)]
+    reverse = [(state, question, dict(reversed(options.items()))) for state, question, options in first]
+    votes, elapsed = scorer.option_votes(first + reverse, adapter)
+    return tuple(votes) == ("single", "both", "single", "both"), elapsed
+
+
 def review_open_kelvin(scorer, text, room, prior, registered_kelvins, adapter="default", *,
                        review_named_clarification=False):
     """Review the original room-selected target and return an optional typed amendment plus its cost."""
@@ -96,6 +113,11 @@ def review_open_kelvin(scorer, text, room, prior, registered_kelvins, adapter="d
     action = "keep" if before == goal else "warmer" if goal < before else "cooler"
     if prior["action"] not in (action, "clarify"):
         return None, elapsed
+    if review_named_clarification:
+        complete, cost = covers_entire_request(scorer, text, name, peers, goal, adapter)
+        elapsed += cost
+        if not complete:
+            return dict(prior, action="clarify"), elapsed
     result = dict(prior, action=action, room_kelvin={"before": before, "goal": goal, "literal": amounts[0][0]},
                   same_lamp_open=True)
     if power is False:

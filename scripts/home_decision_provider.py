@@ -551,7 +551,7 @@ class Scorer:
                 reviewed, extra_ms = review_open_kelvin(self, text, room, advice, choices,
                                                        review_named_clarification=True)
             except TiedDecision as tie:
-                reviewed, extra_ms = None, tie.elapsed_ms
+                reviewed, extra_ms = dict(advice, action="clarify"), tie.elapsed_ms
             advice = reviewed or advice
             advice["inference_ms"] += extra_ms
         return advice
