@@ -251,7 +251,8 @@ class Scorer:
 
             member_path = getattr(self.args, "member_adapter", None)
             self.room_adapters = RoomAdapters(engine.model, self.args.purpose_adapter, member_path,
-                                              getattr(self.args, "contact_adapter", None))
+                                              getattr(self.args, "contact_adapter", None) or
+                                              getattr(self.args, "contact_plan_adapter", None))
             if member_path:
                 engine.max_batch_size = 4
         if getattr(self.args, "choice_readout", False):
@@ -366,6 +367,17 @@ class Scorer:
                 "executed": False, "inference_ms": elapsed}
 
     def observed_room(self, text, snapshot):
+        if "completed_power_changes" in snapshot and getattr(getattr(self, "args", None), "contact_plan_adapter", None):
+            from home_contact_plan import review_contact_plan
+
+            try:
+                selected = review_contact_plan(text, snapshot, self.option_votes, self._observed_room)
+            except TiedDecision as tie:
+                selected = {"target": "clarify", "action": "clarify", "inference_ms": tie.elapsed_ms}
+            return {**selected, "mode": "advice", "model": MODEL, "observed_at": snapshot["observed_at"], "executed": False}
+        return self._observed_room(text, snapshot)
+
+    def _observed_room(self, text, snapshot):
         from home_room_selection import select_room_action
 
         elapsed = 0
@@ -768,7 +780,10 @@ def main():
                         help="Purpose checkpoint for single-curtain requests, compatible with existing workers.")
     parser.add_argument("--purpose-adapter", type=Path,
                         help="Use a separate LoRA and JEV head on the resident base for V4 intent and receipt selection.")
-    parser.add_argument("--contact-adapter", type=Path,
+    contact = parser.add_mutually_exclusive_group()
+    contact.add_argument("--contact-plan-adapter", type=Path,
+                         help="Evaluate a complete immediate contact plan on the original room request.")
+    contact.add_argument("--contact-adapter", type=Path,
                         help="Score the full set of channels with its own LoRA and JEV head after room intent selection.")
     parser.add_argument("--score-lamp-members", action="store_true",
                         help="Score each registered lamp before accepting an exact power group.")
@@ -802,8 +817,8 @@ def main():
         if args.purpose_adapter and args.purpose_adapter != args.curtain_adapter:
             parser.error("The curtain and room purpose roles share one resident checkpoint")
         args.purpose_adapter = args.curtain_adapter
-    if args.contact_adapter and not (args.purpose_adapter and args.score_request_purpose):
-        parser.error("--contact-adapter requires --purpose-adapter and --score-request-purpose")
+    if (args.contact_adapter or args.contact_plan_adapter) and not (args.purpose_adapter and args.score_request_purpose):
+        parser.error("Contact scoring requires --purpose-adapter and --score-request-purpose")
     if args.member_adapter and (not args.purpose_adapter or args.score_lamp_members):
         parser.error("--member-adapter requires --purpose-adapter and replaces --score-lamp-members")
     if (args.scope_only_members or args.relation_members) and not args.member_adapter:
