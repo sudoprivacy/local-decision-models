@@ -555,7 +555,12 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
         decision = dict(model="home-decision-9b", action="turn_off", target="group", group="全部灯带",
                         executed=False, mode="advice", members=labels, observed_at=start["observed_at"], inference_ms=2)
 
+        start["devices"].append(dict(label="灯3", display_name="台灯", product_type=3, online=True,
+                                     state={"power": True}))
+        start["lamp_bindings"]["台灯"] = dict(bound=True, target_handle="f" * 64)
         for case, expected in (("drift", "mismatch"), ("clean", "verified"), ("rebound", "unavailable"),
+                               ("retained_changed", "mismatch"), ("retained_offline", "unavailable"),
+                               ("retained_missing", "unavailable"), ("retained_rebound", "unavailable"),
                                ("denied", "unavailable"), ("repeated_sample", "unavailable")):
             with self.subTest(case=case), closing(batch.database()) as db:
                 final = deepcopy(start)
@@ -565,6 +570,14 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
                     final["observed_at"] = datetime.now(UTC).isoformat()
                 if case == "rebound":
                     final["lamp_bindings"][names[0]]["target_handle"] = "c" * 64
+                if case == "retained_changed":
+                    final["devices"][-1]["state"]["power"] = False
+                if case == "retained_offline":
+                    final["devices"][-1]["online"] = False
+                if case == "retained_missing":
+                    final["devices"].pop()
+                if case == "retained_rebound":
+                    final["lamp_bindings"]["台灯"]["target_handle"] = "c" * 64
                 read = Mock(side_effect=[start, "读取被拒绝" if case == "denied" else final])
                 def write(_request, _policy, child, history, cmd, **kw):
                     self.assertEqual(kw["room_named"]["name"], names[1])
@@ -580,7 +593,12 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
                 self.assertEqual(state, "complete" if case == "clean" else "requires_review")
                 report = first.response_metadata["office_batch_readback"]
                 self.assertEqual((report["status"], report["verified_writes"]), (expected, 1))
-                self.assertEqual(report["at_goal"], {"clean": 2, "drift": 1}.get(case))
+                self.assertEqual(report["at_goal"], {"clean": 2, "drift": 1, "retained_changed": 2}.get(case))
+                if expected != "unavailable":
+                    self.assertEqual(report["retained_lamps"], 1)
+                    self.assertEqual(report["retained_lamps_changed"], int(case == "retained_changed"))
+                    self.assertIn("清单外", first.content)
+                    self.assertIn("清单外", again.content)
                 self.assertEqual(again.response_metadata["office_batch_readback"], report)
                 self.assertEqual(read.call_count, 2)
                 send.assert_called_once()
@@ -643,7 +661,7 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
         initial = {"observed_at": (stamp - timedelta(seconds=1)).isoformat()}
         rows = [dict(label=n, display_name=n, online=True, product_type=3, state={"power": False}) for n in names]
         final = dict(observed_at=stamp.isoformat(), devices=rows)
-        for case in ("verified", "different_power", "expired", "different_binding"):
+        for case in ("verified", "different_power", "expired", "different_binding", "retained_without_baseline"):
             with self.subTest(case=case):
                 observed = stamp - timedelta(seconds=60) if case == "expired" else stamp
                 bindings = {n: dict(bound=True, target_handle=h) for n, h in plan["lamp_handles"].items()}
@@ -651,7 +669,11 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
                     bindings[names[0]]["target_handle"] = "c" * 64
                 catalog = dict(devices=[dict(rows[0], state={"power": case == "different_power"}), rows[1]],
                                lamp_bindings=bindings, observed_at=observed.isoformat())
-                read = Mock(side_effect=[final, catalog])
+                observed_final = final
+                if case == "retained_without_baseline":
+                    other = dict(label="台灯", display_name="台灯", online=True, product_type=3, state={"power": True})
+                    observed_final = {**final, "devices": [*rows, other]}
+                read = Mock(side_effect=[observed_final, catalog])
                 with patch.dict(ns, read_status=read):
                     report = ns["batch_readback"](policy, plan, initial, {}, 1)
                 self.assertEqual(report["status"], "verified" if case == "verified" else "unavailable")

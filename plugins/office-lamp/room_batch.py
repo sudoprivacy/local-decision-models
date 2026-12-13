@@ -123,6 +123,36 @@ def members(decision, snapshot, policy):
     return result
 
 
+def retained_lamp_power(snapshot, selected):
+    """Compare only the power of lamps outside the reviewed group using the same room read."""
+    power = {}
+    names = set()
+    labels = set()
+    bindings = snapshot.get("lamp_bindings", {})
+    if not isinstance(bindings, dict):
+        raise ValueError("Invalid room lamp bindings")
+    for row in snapshot["devices"]:
+        if row["product_type"] != 3:
+            continue
+        label = row["label"]
+        name = row.get("display_name") or label
+        if label in labels or name in names:
+            raise ValueError("Ambiguous room lamp identity")
+        labels.add(label)
+        names.add(name)
+        if label in selected:
+            continue
+        current = row["state"].get("power")
+        if row["online"] is not True or type(current) is not bool:
+            raise ValueError("Retained lamp has no current power reading")
+        binding = bindings.get(name, {})
+        if not isinstance(binding, dict):
+            raise ValueError("Invalid retained lamp binding")
+        identity = (label, name, row.get("demo_lamp") is True, binding.get("bound"), binding.get("target_handle"))
+        power[identity] = current
+    return power
+
+
 def at_goal_count(plan, rows):
     """Count the model-selected members after members() has validated the field types."""
     goal = plan["action"] in ("turn_on", "close_contact")

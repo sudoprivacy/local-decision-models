@@ -1235,9 +1235,22 @@ def batch_readback(policy, plan, initial, read_options, verified_writes):
                 name = target["name"]
                 if batch.lamp_reference(row, observations[name], policy) != plan["lamp_handles"][name]:
                     return report
+        changed = 0
+        if plan["action"] in ("turn_on", "turn_off"):
+            selected = set(labels)
+            new = batch.retained_lamp_power(sample, selected)
+            if "devices" in initial:
+                old = batch.retained_lamp_power(initial, selected)
+                if old.keys() != new.keys():
+                    return report
+                changed = sum(new[key] != previous for key, previous in old.items())
+                report.update(retained_lamps=len(old), retained_lamps_changed=changed)
+            elif new:
+                # Timestamp-only legacy snapshots cannot verify a lamp outside the plan.
+                return report
         at_goal = batch.at_goal_count(plan, rows)
         report.update(observed_at=sample["observed_at"], at_goal=at_goal,
-                      status="verified" if at_goal == len(targets) else "mismatch")
+                      status="verified" if at_goal == len(targets) and not changed else "mismatch")
     except (KeyError, TypeError, ValueError, OSError, http.client.HTTPException):
         pass
     return report
@@ -1246,7 +1259,12 @@ def batch_readback(policy, plan, initial, read_options, verified_writes):
 def describe_batch_readback(report):
     if report["status"] == "unavailable":
         return f"已确认 {report['verified_writes']} 次写入，未取得可核对的整组最终读数。"
-    return f"整组最终读回：{report['at_goal']}/{report['targets']} 项处于目标状态。"
+    text = f"整组最终读回：{report['at_goal']}/{report['targets']} 项处于目标状态。"
+    if report.get("retained_lamps_changed"):
+        return text + f"清单外有 {report['retained_lamps_changed']} 盏灯的开关与操作前不同，请核对。"
+    if report.get("retained_lamps"):
+        return text + f"清单外 {report['retained_lamps']} 盏灯的开关与操作前一致。"
+    return text
 
 
 def execute_room_batch(request, policy, reference, history, *, reviewed_plan):
@@ -1985,6 +2003,10 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
                     _, names = batch.describe(plan)
                     reply = chat_reply(f"{names}均已{state}，无需写入。网关复核时间 {report['observed_at']}。",
                                        history_read=True)
+                    reply.result[0].response_metadata["office_batch_readback"] = report
+                    return reply
+                if report.get("retained_lamps_changed"):
+                    reply = chat_reply(describe_batch_readback(report) + "本次没有写入。", history_read=True)
                     reply.result[0].response_metadata["office_batch_readback"] = report
                     return reply
                 if report["status"] == "unavailable":
