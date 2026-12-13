@@ -18,7 +18,7 @@ from test_office_scene_plan import site
 
 
 @pytest.fixture
-def employee_room(site, tmp_path, monkeypatch):
+def employee_room(site, tmp_path, monkeypatch, request):
     pytest.importorskip("moss_harness")
     from langchain_core.messages import AIMessage, HumanMessage
 
@@ -31,6 +31,8 @@ def employee_room(site, tmp_path, monkeypatch):
     from employee_scene_plugin import lamp_review, lamp_score_receipt as sig, office_scene_plan as planner
 
     recipe, status, policy, snapshot = site
+    scenario = getattr(request, "param", {})
+    recipe.update(scenario.get("recipe", {}))
     key = tmp_path / "fixture.key"
     key.write_bytes(b"scene fixture key material for an isolated local test")
     token = key.read_text()
@@ -57,7 +59,8 @@ def employee_room(site, tmp_path, monkeypatch):
             row["state"]["brightness_percent"] = 80
     rows = {row["label"]: row for row in snapshot["devices"]}
     control = SimpleNamespace(bad_vote=False, no_ack=False, drift=False, writes=[], frames=[], questions=[])
-    raw = "  按之前存的收工场景办吧  "
+    raw = scenario.get("text", "  按之前存的收工场景办吧  ")
+    control.text = raw
     user = HumanMessage(content=raw, id="fixture-turn")
     model = Mock(model_name="home-decision-9b", openai_api_base="http://127.0.0.1:18769/v1")
     control.model = model
@@ -153,10 +156,11 @@ def employee_room(site, tmp_path, monkeypatch):
         directory.mkdir(parents=True)
         (directory / "status.json").write_text(json.dumps(status))
         revision = planner.prepare(recipe, status, policy, snapshot)["revision"]
-        policy["registered_scenes"] = [dict(recipe, description="Synthetic shift change", revision=revision)]
+        policy["registered_scenes"] = [dict(recipe, description=scenario.get("description", "Synthetic shift change"),
+                                           revision=revision)]
         binding.write_text(json.dumps(policy))
 
-        def use_field_curtain(origin):
+        def use_field_curtain(origin, model_key_file=None):
             from hashlib import sha256
             root = source.parents[2]
             for path in (root / "scripts", root / "src", source.parent):
@@ -173,8 +177,11 @@ def employee_room(site, tmp_path, monkeypatch):
                          room_id=2, node_id=5, gateway_identity="fixture", physical_target_confirmed=True,
                          manual_control="wall", expires_at=expires)
             for name in ("web_key", "owner_token", "model_key"):
-                path = tmp_path / name
-                path.write_bytes(b"test" if name == "model_key" else name.encode() * 16)
+                if name == "model_key" and model_key_file is not None:
+                    path = model_key_file
+                else:
+                    path = tmp_path / name
+                    path.write_bytes(b"test" if name == "model_key" else name.encode() * 16)
                 cfg[name + "_file"] = str(path)
                 grant[name + "_sha256"] = sha256(path.read_bytes()).hexdigest()
             doc = tmp_path / "LocalDecisionModels/curtain/policy.private.json"
@@ -207,7 +214,7 @@ def employee_room(site, tmp_path, monkeypatch):
         worker = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})
         worker.start()
         try:
-            control.submit = lambda: app.route(SimpleNamespace(model=model, state={"messages": [user]})).result[0]
+            control.submit = lambda: app.route(SimpleNamespace(model=control.model, state={"messages": [user]})).result[0]
             control.rows = rows
             yield control
         finally:
