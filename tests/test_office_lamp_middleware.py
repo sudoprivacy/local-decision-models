@@ -3103,11 +3103,13 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
         for fields, raw, expected, excluded in (
             ({"channel": 2}, "那第二个接点怎样？", "第 2 路触点断开", "背光"),
             ({"panel_part": "backlight"}, "面板的定位小灯亮着吗？", "背光已开启", "第 1 路"),
+            ({"action": "keep", "channel": 2}, "二路已经断开就保持。", "第 2 路触点断开", "第 1 路"),
+            ({"action": "keep", "channel": 3}, "三路保持原样。", "尚无第 3 路的有效触点读数", "第 2 路"),
             ({"channel": True}, "查询通道", "未取得", "闭合"),
         ):
             with self.subTest(raw=raw):
                 result = dict(mode="advice", model="home-decision-9b", target="面板", action="read",
-                              observed_at=stamp, inference_ms=9, executed=False, **fields)
+                              observed_at=stamp, inference_ms=9, executed=False) | fields
                 req.model.invoke = Mock(return_value=AIMessage(content=json.dumps(result)))
                 read = Mock(return_value=room)
                 with patch.dict(g, read_status=read):

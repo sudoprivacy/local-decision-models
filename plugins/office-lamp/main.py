@@ -1839,7 +1839,7 @@ def room_read_reply(policy, snapshot, row, result):
     if panel and action in ("read", "keep"):
         query = ("panel", target, None, "read_panel_state")
         sampled = type(values.get("backlight_on")) is bool
-        if action == "read":
+        if action == "read" or result.get("channel") is not None:
             part, number = result.get("panel_part"), result.get("channel")
             if part not in (None, "overview", "channel", "backlight"):
                 raise ValueError("unknown read target")
