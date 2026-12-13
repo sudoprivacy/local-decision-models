@@ -2073,13 +2073,23 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
                  "position": "设置位置", "close_contact": "闭合触点", "open_contact": "断开触点",
                  "backlight_on": "开启背光", "backlight_off": "关闭背光",
                  "read_lux": "查询照度", "read_motion": "查询移动情况", "keep": "保持当前状态"}
+        if row["product_type"] == 3 and action == "keep":
+            name = row.get("display_name") or target
+            power = row["state"].get("power")
+            observed = snapshot["observed_at"]
+            if row["online"] is not True or type(power) is not bool or not room_sample_current(snapshot):
+                return chat_reply(f"住宅模型选择保持{name}的状态。当前开关状态未核实，本次没有写入。"
+                                  f"网关采样时间 {observed}。", history_read=True)
+            state = "开启" if power else "关闭"
+            return chat_reply(f"网关读到{name}当前{state}。住宅模型选择保持现状，本次没有写入。"
+                              f"网关采样时间 {observed}。", history_read=True)
         if row["product_type"] in (7, 13) and action == "keep":
             return room_read_reply(policy, snapshot, row, result)
         if policy.get("legacy_field_transport") and row["product_type"] == 3 and action in ("turn_on", "turn_off"):
             return legacy_lamp_turn(request, policy, message, text, history, snapshot, row, result, timings)
         if with_history and row["product_type"] == 3 and action in ("turn_on", "turn_off") and snapshot.get("absolute_lamp_power") is True:
             return room_power_turn(request, policy, message, text, history, snapshot, row, result, action == "turn_on", timings)
-        demo_open = text.strip() in DEMO_OPEN_REQUESTS and action in ("turn_on", "keep")
+        demo_open = action == "turn_on" and text.strip() in DEMO_OPEN_REQUESTS
         if demo_open:
             if (row["product_type"] != 3 or row.get("demo_lamp") is not True
                     or sum(device.get("demo_lamp") is True for device in snapshot["devices"]) != 1):
@@ -2090,8 +2100,6 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
                 return chat_reply(f"网关读到演示灯已经开启，无需再次开灯。读取时间 {snapshot['observed_at']}。")
             if row["state"].get("power") is not False:
                 return chat_reply("未取得有效开关读数，未发送开灯指令。")
-            if action == "keep":
-                return chat_reply(f"网关读到演示灯关闭，住宅模型选择保持现状，本次未开灯。读取时间 {snapshot['observed_at']}。")
             if policy.get("room_lamp_control") is not True:
                 return chat_reply("住宅模型建议开灯。当前员工会话未启用演示灯写入，未发送开灯指令。")
             if not policy.get("web_score_key_file"):

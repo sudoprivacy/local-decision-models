@@ -1350,11 +1350,26 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
         with patch.dict(other, demo_lamp=True):
             self.assertIn("与登记的演示灯不匹配", check(text, lamp["label"], "turn_on", policy).result[0].content)
             dispatch.assert_not_called()
-        for power, reason in [(True, "已经开启"), (False, "选择保持现状，本次未开灯")]:
-            with patch.dict(lamp, state={"power": power}):
-                reply = check(text, lamp["label"], "keep", policy)
-                self.assertIn(reason, reply.result[0].content)
-                self.assertIn(snapshot["observed_at"], reply.result[0].content)
+        from datetime import datetime, timezone
+
+        # A keep decision must report the same observed state for a literal
+        # command, a paraphrase and a different registered lamp.
+        old_sample = snapshot["observed_at"]
+        for raw, selected in [(text, lamp), ("请把演示用的那盏灯点亮吧", lamp), ("让旁边那盏保持原样", other)]:
+            for power in (True, False):
+                now = datetime.now(timezone.utc).isoformat()
+                with self.subTest(raw=raw, power=power), patch.dict(snapshot, observed_at=now), patch.dict(selected, state={"power": power}):
+                    reply = check(raw, selected["label"], "keep", policy).result[0].content
+                    self.assertIn(selected["label"] + ("当前开启" if power else "当前关闭"), reply)
+                    self.assertIn("选择保持现状，本次没有写入", reply)
+                    self.assertIn(now, reply)
+                    dispatch.assert_not_called()
+        for changed, when in [({"online": False}, datetime.now(timezone.utc).isoformat()),
+                              ({"state": {"power": None}}, datetime.now(timezone.utc).isoformat()), ({}, old_sample)]:
+            with patch.dict(snapshot, observed_at=when), patch.dict(lamp, changed):
+                reply = check(text, lamp["label"], "keep", policy).result[0].content
+                self.assertIn("当前开关状态未核实", reply)
+                self.assertIn(when, reply)
                 dispatch.assert_not_called()
         for settings, selected, changed, reason in [
             ({**policy, "room_lamp_control": False}, lamp, {}, "未启用演示灯写入"),
@@ -1373,8 +1388,6 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
         self.assertTrue(dispatch.call_args.args[2])
         self.assertEqual(dispatch.call_args.kwargs, {"recheck_open": True, "room_power": None,
                                                     "timings": {"room_read": ANY, "room_model": ANY}})
-        from datetime import datetime, timezone
-
         snapshot["observed_at"] = datetime.now(timezone.utc).isoformat()
         check(text, lamp["label"], "turn_on", policy)
         self.assertEqual(dispatch.call_args.kwargs, {"recheck_open": True, "room_power": False,
