@@ -465,6 +465,16 @@ def group_scope_question(text, ground_panel):
     return {"用户原话": text}, scope_question, scopes
 
 
+def group_kind_question(text):
+    return {"员工原话": text}, "整句话要求现在改变哪些实体设备？按需要动作的设备选一个完整范围，要求保持原样的设备不算。", {
+        "single": "只动一台具体设备（包括该设备的一个或多个通道、背光、亮度或位置）",
+        "lamp": "同时改变多盏照明灯的电源，只涉及灯具，可以指定、排除或包含全部灯",
+        "panel": "同时改变多台墙面开关面板的输出触点",
+        "relay": "同时改变多台继电器或多台双路控制器的输出触点",
+        "other": "多类设备分别动作、包含其他步骤、未指定可执行范围或没有即时动作",
+    }
+
+
 def read_selected_device(text, target, state, kinds, choose, elapsed):
     from home_room_contact import channel_address_matches, read_selected_component, select_panel_part
 
@@ -492,7 +502,7 @@ def read_selected_device(text, target, state, kinds, choose, elapsed):
 def select_room_action(text, snapshot, choose, *, include_inventory=True, include_groups=False,
                        completed_power_changes=None, latest_change=None, ground_kelvin=False, choose_pair=None,
                        panel_purpose=None, lamp_members=False, member_batch=None, use_member_direction=False,
-                       direct_read_target=False, group_pair=None):
+                       direct_read_target=False, group_pair=None, rank_group_kind=False):
     state, kinds = room_state(snapshot)
     backlight = panel_purpose is None and "背光" in text
     if backlight or panel_purpose is not None:
@@ -533,7 +543,11 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
         # Use the member-trained scope prompt only on the member-scoring path.
         question_spec = group_scope_question(text, lamp_members and panel_purpose is not None)
         group_votes = None
-        if group_pair is not None and panel_purpose == "operate":
+        device_class = None
+        if rank_group_kind and panel_purpose == "operate":
+            device_class, scope_ms = choose(*group_kind_question(text))
+            batch_scope = device_class != "single"
+        elif group_pair is not None and panel_purpose == "operate":
             votes, scope_ms = group_pair(question_spec, group_device_class_question(text))
             group_votes = iter(votes)
             batch_scope = next(group_votes)
@@ -546,7 +560,7 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
             batch = select_power_group(text, snapshot, choose, lamp_members=lamp_members,
                                        review_all_lamps=panel_purpose == "operate", member_batch=member_batch,
                                        use_member_direction=use_member_direction,
-                                       device_class=next(group_votes) if group_votes is not None else None)
+                                       device_class=next(group_votes) if group_votes is not None else device_class)
             batch["inference_ms"] += scope_ms
             return batch
     if include_inventory:

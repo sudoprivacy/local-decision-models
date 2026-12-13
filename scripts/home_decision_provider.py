@@ -444,6 +444,7 @@ class Scorer:
                         choose_purpose=partial(choose, purpose=True) if getattr(args, "purpose_adapter", None) else None,
                         choose_pair=paired if getattr(args, "batch_kelvin_roles", False) else None,
                         group_pair=paired if getattr(args, "batch_group_class", False) else None,
+                        rank_group_kind=getattr(args, "rank_group_kind", False),
                         ground_panel=getattr(args, "ground_room_panel", False),
                         lamp_members=getattr(args, "score_lamp_members", False),
                         review_inventory=getattr(args, "review_room_inventory", False),
@@ -830,8 +831,11 @@ def main():
                         help="Let the room scorer select an absolute Kelvin value and direction from the original text.")
     parser.add_argument("--batch-kelvin-roles", action="store_true",
                         help="Score the two independent Kelvin questions in one model forward.")
-    parser.add_argument("--batch-group-class", action="store_true",
-                        help="Score group scope and device class together for immediate room operations.")
+    group_mode = parser.add_mutually_exclusive_group()
+    group_mode.add_argument("--batch-group-class", action="store_true",
+                            help="Score group scope and device class together for immediate room operations.")
+    group_mode.add_argument("--rank-group-kind", action="store_true",
+                            help="Rank single-device, same-class group or other complete scope in one question.")
     parser.add_argument("--score-room-reads-together", action="store_true",
                         help="Rank all registered read targets in a single V4 target vote after read intent.")
     parser.add_argument("--review-room-inventory", action="store_true",

@@ -48,6 +48,26 @@ def test_group_scope_pair_preserves_each_original_question_and_skips_unused_clas
     assert actual == {**original, "inference_ms": 3 if group else 10}
 
 
+def test_single_group_kind_vote_keeps_mixed_operations_out_of_a_partial_plan():
+    from home_room_selection import group_kind_question, select_room_action
+
+    raw = "先关两盏灯，然后合上窗帘。"
+    room = {"observed_at": "2026-12-13T00:00:00Z", "devices": [
+        {"label": label, "product_type": 3, "online": True, "state": {"power": True}}
+        for label in ("甲", "乙")
+    ]}
+    calls = []
+
+    def vote(*spec):
+        calls.append(spec)
+        return "other", 4
+
+    result = select_room_action(raw, room, vote, include_inventory=False, include_groups=True,
+                                panel_purpose="operate", rank_group_kind=True)
+    assert calls == [group_kind_question(raw)]
+    assert result == {"target": "clarify", "action": "clarify", "inference_ms": 4}
+
+
 @pytest.mark.parametrize(("member_votes", "verification", "expected"), [
     (["turn_off", "turn_off", "preserve"], "exact", ["甲", "乙"]),
     (["turn_off", "turn_off", "preserve"], "different", []),
