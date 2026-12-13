@@ -10,6 +10,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
@@ -128,6 +129,15 @@ func main() {
 		address = "127.0.0.1:18777"
 	}
 	server := &http.Server{Addr: address, Handler: officeHandler(address, upstream, assets, transport), ReadHeaderTimeout: 15 * time.Second}
+	listener, err := net.Listen("tcp", address)
+	if err != nil {
+		log.Fatal(err)
+	}
+	// Start a private stream only after owning the expected loopback listener.
+	// No HTTP request or employee data is sent until the first connection uses it.
+	if standby, ok := transport.(interface{ prime() }); ok {
+		standby.prime()
+	}
 	log.Printf("Serving %d verified office assets on %s", len(assets), address)
-	log.Fatal(server.ListenAndServe())
+	log.Fatal(server.Serve(listener))
 }

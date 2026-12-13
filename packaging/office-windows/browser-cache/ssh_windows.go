@@ -25,7 +25,7 @@ func officeSSH(host string) (http.RoundTripper, error) {
 	}
 	ssh := filepath.Join(os.Getenv("SystemRoot"), "System32", "OpenSSH", "ssh.exe")
 	pool := &sshStandby{
-		lifetime: 30 * time.Second,
+		lifetime: 5 * time.Minute,
 		open: func() (*sshStream, error) {
 			cmd := exec.Command(ssh, "-CT", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "ForwardAgent=no",
 				"-o", "ConnectTimeout=20", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", "-W", "127.0.0.1:28775", host)
