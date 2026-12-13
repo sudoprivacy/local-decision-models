@@ -54,9 +54,9 @@ class LampPropertyGoalTest(unittest.TestCase):
                         ("off", 4000, "off", 4000), ("on", "same", "on", "same")):
             with self.subTest(answers=answers):
                 self.assertEqual(self.call(Votes(answers)), (None, 42))
-        for text in ("调到 5000K 再开", "4000K 或 5000K", "调到 14000K"):
+        for text, cost in (("调到 5000K 再开", 42), ("4000K 或 5000K", 0), ("调到 14000K", 0)):
             with self.subTest(text=text):
-                self.assertEqual(self.call(Votes(), text), (None, 42))
+                self.assertEqual(self.call(Votes(), text), (None, cost))
         self.prior["action"] = "warmer"
         self.assertEqual(self.call(Votes()), (None, 42))
 
@@ -68,3 +68,18 @@ class LampPropertyGoalTest(unittest.TestCase):
                 advice, cost = review_open_kelvin(scorer, "阅读灯 4000K", self.room, self.prior | change, [4000])
                 self.assertIsNone(advice)
                 self.assertEqual((cost, scorer.specs), (0, []))
+
+    def test_only_an_explicitly_enabled_single_target_clarification_can_be_completed(self):
+        self.prior["action"] = "clarify"
+        self.assertEqual(self.call(Votes()), (None, 0))
+        self.row["state"]["color_temperature_kelvin"] = 5000
+        def review():
+            return review_open_kelvin(Votes(), "打开阅读灯并设成4000K", self.room, self.prior, [4000],
+                                      review_named_clarification=True)
+        result, cost = review()
+        self.assertEqual((result["action"], cost), ("warmer", 42))
+        self.prior["power_confirmation_required"] = True
+        self.assertEqual(review(), (None, 0))
+        del self.prior["power_confirmation_required"]
+        self.prior["target"] = "clarify"
+        self.assertEqual(review(), (None, 0))
