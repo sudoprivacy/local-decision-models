@@ -296,11 +296,14 @@ class Scorer:
             engine.max_batch_size = 2
         purpose_path = getattr(self.args, "purpose_adapter", None)
         scene_path = getattr(self.args, "scene_intent_adapter", None)
-        if purpose_path is not None or scene_path is not None:
+        scene_name_path = getattr(self.args, "scene_name_adapter", None)
+        if purpose_path is not None or scene_path is not None or scene_name_path is not None:
             from home_room_adapters import RoomAdapters
 
             member_path = getattr(self.args, "member_adapter", None)
             extra = {"scene_intent_path": scene_path} if scene_path is not None else {}
+            if scene_name_path is not None:
+                extra["scene_name_path"] = scene_name_path
             self.room_adapters = RoomAdapters(engine.model, purpose_path, member_path, **extra)
             if member_path:
                 engine.max_batch_size = 4
@@ -358,8 +361,10 @@ class Scorer:
                 return None, elapsed
 
         intent_role = "scene_intent" if getattr(self.args, "scene_intent_adapter", None) is not None else "default"
+        description = partial(choose, "scene_name") if getattr(self.args, "scene_name_adapter", None) is not None else None
         action, scene_id, elapsed = scene_route(
             text, catalog["scenes"], partial(choose, "default"), choose_intent=partial(choose, intent_role),
+            choose_description=description,
         )
         return {"mode": "advice", "model": MODEL, "revision": catalog["revision"], "scene_id": scene_id,
                 "action": action,
@@ -879,6 +884,8 @@ def main():
                         help="Use a separate LoRA and JEV head on the resident base for V4 intent and receipt selection.")
     parser.add_argument("--scene-intent-adapter", type=Path,
                         help="Use a separate LoRA and JEV head to recognize requests to run a registered scene.")
+    parser.add_argument("--scene-name-adapter", type=Path,
+                        help="Use a dedicated LoRA and scoring head to resolve unmatched scene descriptions.")
     parser.add_argument("--score-lamp-members", action="store_true",
                         help="Score each registered lamp before accepting an exact power group.")
     parser.add_argument("--member-adapter", type=Path,

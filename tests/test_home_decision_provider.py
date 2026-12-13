@@ -55,6 +55,38 @@ def test_scene_request_keeps_original_text_revision_and_role_boundaries(monkeypa
     }
 
 
+@pytest.mark.parametrize(("match", "support", "expected"), [
+    ("s1", True, "run_scene"), ("s1", False, "clarify_scene"), (None, True, "clarify_scene"),
+])
+def test_optional_scene_description_adapter_only_selects_registered_candidates(monkeypatch, match, support, expected):
+    from types import SimpleNamespace
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    raw = "按平时欢迎来访者的模式来吧"
+    scorer = object.__new__(preview.Scorer)
+    scorer.args = SimpleNamespace(scene_intent_adapter="intent", scene_name_adapter="description")
+    stages = []
+    selected = iter((True, None, "scene", match, support))
+
+    def score(specs, role):
+        (state, _, options), = specs
+        stages.append(role)
+        assert state["用户原话"] == raw
+        if role == "scene_name":
+            assert options["s1"] == "会客（点亮接待台）"
+        value = next(selected)
+        assert value in options
+        return iter([value]), 20
+
+    scorer.option_votes = score
+    catalog = {"revision": "a" * 64, "scenes": [{"id": "s1", "name": "会客", "description": "点亮接待台"}]}
+    result = scorer.registered_scene(raw, catalog)
+    assert result["action"] == expected
+    assert result["scene_id"] == ("s1" if expected == "run_scene" else None)
+    assert result["executed"] is False and result["inference_ms"] == len(stages) * 20
+    assert stages == ["scene_intent", "default", "default", "scene_name"] + (["default"] if match is not None else [])
+
+
 @pytest.mark.parametrize(("length", "left_padding", "training", "extra", "optimized"), [
     (900, True, False, {}, True),
     (899, True, False, {}, False),
