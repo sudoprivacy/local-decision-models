@@ -54,3 +54,16 @@ def test_inventory_endpoint_returns_whole_agreed_employee_plan(mode):
         ]
     else:
         assert reply["action"] == "clarify" and reply["steps"] == []
+
+
+def test_aggregate_requires_full_results_and_separates_partial_actions_from_holds():
+    from report_fixture_plans import evaluate
+    base = dict(text="把灯打开并移动窗帘", powers={"a":"on"}, curtain="窗帘", position="half", coverage="now")
+    cases = [dict(base, id="a"), dict(base, id="b"), dict(base, id="c", text="讲解下操作", coverage="defer")]
+    rows = [dict(id="a", plan={"a":"on"}, ms=5), dict(id="b", plan={"a":"on","窗帘":"half"}, ms=7),
+            dict(id="c", plan={}, ms=9)]
+    assert evaluate(cases, rows) == dict(operation_requests=2, operation_incomplete=1, operation_exact=1,
+        control_requests=1, control_nonempty=0, distinct_requests=2, distinct_exact_in_all_presentations=1, median_ms=7)
+    for bad in (rows[:2], rows + [rows[1]]):
+        with pytest.raises(ValueError):
+            evaluate(cases, bad)
