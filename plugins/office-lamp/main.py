@@ -1182,6 +1182,32 @@ def room_sample_current(snapshot):
     return -5 <= (datetime.now(timezone.utc) - observed).total_seconds() <= 30
 
 
+def group_lamp_observations(policy, sample, rows, targets):
+    """Resolve the selected lamps against one live catalog when the room reader omits bindings."""
+    bindings = sample.get("lamp_bindings", {})
+    missing = {m["name"] for m in targets if "name" in m and m["name"] not in bindings}
+    if missing:
+        catalog = read_status(policy, named_inventory=True)
+        if (not isinstance(catalog, dict) or not room_sample_current(catalog) or not room_sample_current(sample)
+                or datetime.fromisoformat(catalog["observed_at"]) < datetime.fromisoformat(sample["observed_at"])):
+            raise ValueError("Lamp catalog is missing or stale")
+        catalog_rows = {r["display_name"]: r for r in catalog["devices"]}
+        bindings = {**catalog["lamp_bindings"], **bindings}
+    observations = {}
+    for target in targets:
+        if "name" not in target:
+            continue
+        name = target["name"]
+        row = rows[target["label"]]
+        power = row["state"]["power"]
+        if name in missing:
+            other = catalog_rows[name]
+            if other["online"] is not True or other["state"]["power"] is not power:
+                raise ValueError("Room and named lamp observations differ")
+        observations[name] = {**bindings[name], "name": name, "power": power, "online": row["online"]}
+    return observations
+
+
 def batch_readback(policy, plan, initial, read_options, verified_writes):
     from . import room_batch as batch
 
@@ -1199,26 +1225,13 @@ def batch_readback(policy, plan, initial, read_options, verified_writes):
         if batch.members({**plan, "members": labels}, sample, policy) != targets:
             return report
         rows = {r["label"]: r for r in sample["devices"]}
-        bindings = sample.get("lamp_bindings", {})
-        # Older room readers return names and state here and bindings in /named-lamps.
-        missing = {m["name"] for m in targets if "name" in m and m["name"] not in bindings}
-        if missing:
-            catalog = read_status(policy, named_inventory=True)
-            if (not isinstance(catalog, dict) or not room_sample_current(catalog) or not room_sample_current(sample)
-                    or datetime.fromisoformat(catalog["observed_at"]) < stamp):
-                return report
-            legacy_rows = {r["display_name"]: r for r in catalog["devices"]}
-            bindings = {**catalog["lamp_bindings"], **bindings}
+        observations = group_lamp_observations(policy, sample, rows, targets)
         for target in targets:
             row = rows[target["label"]]
             if "name" in target:
                 name = target["name"]
-                if batch.lamp_reference(row, bindings[name], policy) != plan["lamp_handles"][name]:
+                if batch.lamp_reference(row, observations[name], policy) != plan["lamp_handles"][name]:
                     return report
-                if name in missing:
-                    other = legacy_rows[name]
-                    if other["online"] is not True or other["state"]["power"] is not row["state"]["power"]:
-                        return report
         at_goal = batch.at_goal_count(plan, rows)
         report.update(observed_at=sample["observed_at"], at_goal=at_goal,
                       status="verified" if at_goal == len(targets) else "mismatch")
@@ -1284,6 +1297,7 @@ def _execute_room_batch(request, policy, reference, history, plan, timing, start
                 goal = plan["action"] in ("turn_on", "close_contact")
                 absolute = lights and snapshot.get("absolute_lamp_power") is True
                 current = {r["label"]: r for r in snapshot["devices"]}
+                observations = group_lamp_observations(policy, snapshot, current, targets)
                 steps = []
                 for item in targets:
                     row = current[item["label"]]
@@ -1295,10 +1309,7 @@ def _execute_room_batch(request, policy, reference, history, plan, timing, start
                             if named_command(cmd) != (name, goal) or cmd in DEMO_OPEN_REQUESTS:
                                 raise ValueError("Lamp cannot be addressed by the legacy executor")
                         binding = snapshot.get("lamp_bindings", {}).get(name)
-                        if binding is not None:
-                            observed = {**binding, "name": name, "power": row["state"]["power"], "online": True}
-                        else:
-                            observed = read_status(policy, named_lamp=name)
+                        observed = observations[name]
                         if (not isinstance(observed, dict) or observed.get("bound") is not True
                                 or observed.get("name") != name or observed.get("power") is not row["state"]["power"]):
                             raise ValueError("Unenrolled or ambiguous lamp")
@@ -1941,13 +1952,13 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
             rows = {r["label"]: r for r in snapshot["devices"]}
             if action in ("turn_on", "turn_off"):
                 handles = {}
-                for item in targets:
-                    name = item["name"]
-                    binding = snapshot.get("lamp_bindings", {}).get(name) or read_status(policy, named_lamp=name)
-                    try:
-                        handles[name] = batch.lamp_reference(rows[item["label"]], binding, policy)
-                    except (OSError, KeyError, TypeError, ValueError):
-                        return chat_reply("这组灯的现场绑定尚未全部核实，整批未发送。")
+                try:
+                    observations = group_lamp_observations(policy, snapshot, rows, targets)
+                    for item in targets:
+                        name = item["name"]
+                        handles[name] = batch.lamp_reference(rows[item["label"]], observations[name], policy)
+                except (OSError, KeyError, TypeError, ValueError):
+                    return chat_reply("这组灯的现场绑定尚未全部核实，整批未发送。")
                 plan["lamp_handles"] = handles
                 plan["decision_source"] = "room"
                 plan["room_model_format"] = result["room_model_format"]

@@ -609,6 +609,27 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
         self.assertIs(sample["devices"][0]["state"]["power"], False)
         self.assertEqual(sample["lamp_bindings"]["Lamp A"]["target_handle"], row["target_handle"])
 
+    def test_group_reads_one_fresh_catalog_only_when_members_are_missing_bindings(self):
+        from datetime import UTC, datetime
+        from unittest.mock import Mock, call
+
+        ns = self.route.__globals__
+        targets = [dict(label=str(i), name=f"灯{i}") for i in range(4)]
+        rows = {t["label"]: dict(display_name=t["name"], online=True, state={"power": False}) for t in targets}
+        bindings = {t["name"]: dict(bound=True, target_handle=t["label"] * 64) for t in targets}
+        now = datetime.now(UTC).isoformat()
+        catalog = dict(devices=list(rows.values()), lamp_bindings=bindings, observed_at=now)
+        for known in (0, 2, 4):
+            with self.subTest(known=known):
+                read = Mock(return_value=catalog)
+                sample = dict(lamp_bindings=dict(list(bindings.items())[:known]), observed_at=now)
+                with patch.dict(ns, read_status=read):
+                    for _ in range(2):
+                        found = ns["group_lamp_observations"]({}, sample, rows, targets)
+                        self.assertEqual({n: v["target_handle"] for n, v in found.items()},
+                                         {n: b["target_handle"] for n, b in bindings.items()})
+                self.assertEqual(read.call_args_list, [call({}, named_inventory=True)] * (2 if known < 4 else 0))
+
     def test_old_room_reader_checks_group_bindings_against_one_live_named_inventory(self):
         from datetime import UTC, datetime, timedelta
         from unittest.mock import Mock, call
