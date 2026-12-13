@@ -111,6 +111,7 @@ def activate(binding_path, candidate):
                 from site_property_turn import property_policy
 
                 properties = property_policy(turn)["properties"]
+                binding["room_property_receipts"] = True
                 binding["lamp_kelvin_choices"] = {
                     r["label"]: "device_range" if r.get("use_device_range") else sorted(r["values"])
                     for r in properties if r["property"] == "color_temperature_kelvin"

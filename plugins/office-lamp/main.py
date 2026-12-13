@@ -880,12 +880,12 @@ def request_property(policy, message, text, rows, row, decision, *, prepare_kelv
                 or type(selected["before"]) is not int or selected["before"] != row["state"].get("color_temperature_kelvin")):
             return "模型的色温建议与本次灯具读数不一致。"
         command = (row.get("display_name"), "color_temperature_kelvin", selected["goal"])
-    elif decision.get("room_model_format") == "lamp_goals":
-        # Kelvin belongs to the room scorer; retain the older field formats for unrelated properties.
-        command = property_command(text, allow_kelvin=False)
     elif decision.get("compound_kelvin_supported"):
-        # The typed room model supplies the selected property and value itself.
+        # A property-capable room model must supply the property and target value.
         return None
+    elif (policy.get("room_property_receipts") is True and decision.get("room_model_format") == "v5"
+          and decision.get("action") in ("brighten", "dim", "backlight_on", "backlight_off")):
+        return "模型尚未给出与本次设备读数匹配的属性目标，本次未改变设备。"
     else:
         command = property_command(text)
     if command is None:
@@ -2089,6 +2089,9 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
             property_reply = request_property(policy, message, text, snapshot["devices"], row, result)
             if property_reply is not None:
                 return chat_reply(property_reply)
+            if result.get("room_model_format") == "lamp_goals" and action in (
+                    "brighten", "dim", "warmer", "cooler", "backlight_on", "backlight_off"):
+                return chat_reply("模型尚未给出与本次设备读数匹配的属性目标，本次未改变设备。", history_read=True)
         if row["product_type"] == 3 and action in ("warmer", "cooler"):
             if policy.get("property_control") is not True:
                 return chat_reply("当前员工会话尚未启用灯具色温控制。请管理员核对该灯的属性登记。")

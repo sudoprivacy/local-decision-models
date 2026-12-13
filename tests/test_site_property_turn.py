@@ -183,7 +183,7 @@ def employee_room(tmp_path, monkeypatch):
                         model_action="turn_on" if opening else "turn_off")))
                 assert len(room["devices"]) == 3 and messages[1].content == text
                 if "room_backlight" in model_fields or "room_brightness" in model_fields:
-                    assert messages[0].content.startswith("residential.room.observation.v5\n")
+                    assert schema in {"residential.room.observation.v5", "residential.room.lamp_goals.v1"}
                     assert room["brightness_request"] == {"step_pp": 10, "amounts": scores.brightness_mentions(text)}
                     assert room["completed_power_changes"] == [] and room["latest_change"] is None
                 return SimpleNamespace(text=json.dumps(dict(model="home-decision-9b", mode="advice",
@@ -203,11 +203,28 @@ def employee_room(tmp_path, monkeypatch):
                               config=config, original=original, web=web, turns=turns)
 
 
-def test_kelvin_model_frame_disables_local_kelvin_commands_only():
-    assert scores.property_command("打开办公室阅读灯 色温调到2700K", allow_kelvin=False) is None
-    assert scores.property_command("把阅读灯色温调到2700K", allow_kelvin=False) is None
-    assert scores.property_command("把阅读灯亮度调到50%", allow_kelvin=False) == ("阅读灯", "brightness_percent", 50)
-    assert scores.property_command("关闭开关面板1背光", allow_kelvin=False) == ("开关面板1", "backlight_on", False)
+@pytest.mark.parametrize("full_lamp_frame", [False, True])
+def test_registered_model_frame_never_takes_a_missing_property_from_employee_text(employee_room, monkeypatch, full_lamp_frame):
+    site = employee_room
+    site.binding["room_property_receipts"] = True
+    if full_lamp_frame:
+        site.binding["lamp_kelvin_choices"] = {"灯1": [2700, 4000, 4200]}
+    parser = importlib.import_module("office-lamp.lamp_score_receipt")
+    monkeypatch.setattr(parser, "property_command", lambda text: pytest.fail("Local phrase parser was called"))
+    for idx, (raw, label, action) in enumerate([
+        ("把阅读灯亮度调到50%", "灯1", "brighten"),
+        ("打开办公室开关面板1的背光", "开关面板1", "backlight_on"),
+        ("打开办公室双路继电器1的背光", "双路继电器1", "backlight_on"),
+    ] + ([("把阅读灯色温调到4200K", "灯1", "cooler")] if full_lamp_frame else [])):
+        reply = site.post(raw, label, action, f"missing-{idx}")
+        expected_schema = "residential.room.lamp_goals.v1" if full_lamp_frame else "residential.room.observation.v5"
+        assert site.model_calls[-1] == (expected_schema, raw)
+        assert "未改变设备" in reply and not site.dispatches and not site.frames
+    raw = "请让阅读灯亮度最后达到50%"
+    reply = site.post(raw, "灯1", "brighten", "explicit", room_brightness=dict(
+        before=40, goal=50, mode="set", amount=50, literal="50%"))
+    assert json.loads(reply.split("\n\n")[1])["gateway_ack"] is True
+    assert [frame["set"] for frame in site.dispatches] == [{"l": 50}]
 
 
 def test_property_write_holds_if_second_gateway_verification_fails(employee_room):
