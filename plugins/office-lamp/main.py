@@ -29,9 +29,6 @@ from openai import APIError, BadRequestError
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "host.docker.internal"}
 DEMO_OPEN_REQUESTS = {"打开办公室演示灯", "打开办公室的演示灯"}
 DEMO_RESTORE = "恢复办公室演示灯"
-CHANNEL_COMMAND = re.compile(
-    r"(?:请)?(闭合|断开)办公室(?:的)?((双路继电器|开关面板)([1-9][0-9]?))(?:的)?第([1-6])路(?:的)?(?:触点|接点)?[。！!]?"
-)
 
 
 def device_readback(rows, query, when):
@@ -462,12 +459,6 @@ def score_advice(request, frame, text):
     )
 
 
-def channel_advice(request, policy, text, command, message, *, closed=None):
-    verb, label, device, index, number = command.groups()
-    return score_channel_target(request, policy, text, message, label, device, int(index), int(number),
-                                verb == "闭合", closed=closed)
-
-
 def channel_observation(device, index, number, closed):
     return {"device_kind": "relay_channel" if device == "双路继电器" else "panel_channel",
             "device_index": index, "channel": number, "online": True, "contact_closed": closed}
@@ -516,8 +507,6 @@ def score_channel_target(request, policy, text, message, label, device, index, n
 
 
 def execute_room_contact(policy, message, text, snapshot, row, result, *, receipt_out=None):
-    if policy.get("channel_control") is not True:
-        return chat_reply("当前员工会话尚未启用触点控制。")
     if not room_sample_current(snapshot):
         return chat_reply("通道读数已过期，请重新读取。")
     product = row["product_type"]
@@ -535,6 +524,9 @@ def execute_room_contact(policy, message, text, snapshot, row, result, *, receip
             or not isinstance(powers, dict) or powers.get(str(number)) is not before
             or result["action"] != ("close_contact" if goal else "open_contact")):
         return chat_reply("DGX 的触点、当前读数或目标开合不一致。")
+    if policy.get("channel_control") is not True:
+        direction = "闭合" if goal else "断开"
+        return chat_reply(f"{label}第 {number} 路，DGX 建议{direction}。当前会话仅供预览，未向网关发令。")
     advice = {k: result[k] for k in ("mode", "model", "inference_ms", "executed")}
     advice.update(model_action=result["action"], device_kind="relay_channel" if product == 7 else "panel_channel",
                   device_index=int(address[1]), channel=number, online=True, contact_closed=before, goal_closed=goal)
@@ -646,7 +638,7 @@ def registered_channels(devices, target):
     return None
 
 
-def scoped_device_read(request, policy, text):
+def scoped_device_request(request, policy, text, *, contact_message=None):
     if not registered_model(request, policy):
         return chat_reply("当前会话未连接登记的 DGX 住宅模型。")
     snapshot = read_status(policy, room=True, room_properties=True, scoped_read=True)
@@ -666,6 +658,13 @@ def scoped_device_read(request, policy, text):
             if choices:
                 return chat_reply(choices)
         row, = (device for device in devices if device["label"] == target)
+        if contact_message is not None:
+            if row["product_type"] in (7, 13):
+                if "room_contact" in result and action in ("close_contact", "open_contact"):
+                    return execute_room_contact(policy, contact_message, text, snapshot, row, result)
+                if action == "keep":
+                    return room_read_reply(policy, snapshot, row, result)
+            return chat_reply("模型尚未确定需要切换的设备、路号和目标开合，本次没有发令。")
         if ((row["product_type"] == 138 and action in ("read_motion", "read_lux"))
                 or (row["product_type"] in (7, 13) and action == "read")):
             return room_read_reply(policy, snapshot, row, result)
@@ -2247,14 +2246,8 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
         if product == 6 and policy.get("curtain_control") is True and action == "position":
             if sum(device["product_type"] == 6 for device in snapshot["devices"]) == 1:
                 return move_curtain(request, policy, message, text)
-        if product in (7, 13) and policy.get("channel_control") is True:
-            command = CHANNEL_COMMAND.fullmatch(text.strip())
-            powers = row["state"].get("channel_power")
-            if (command and command[2] == target and product == (7 if command[3] == "双路继电器" else 13)
-                    and action == ("close_contact" if command[1] == "闭合" else "open_contact")
-                    and isinstance(powers, dict) and powers.get(command[5]) is (command[1] != "闭合")):
-                closed = powers[command[5]] if room_sample_current(snapshot) else None
-                return chat_reply(channel_advice(request, policy, text, command, message, closed=closed))
+        if product in (7, 13) and action in ("close_contact", "open_contact"):
+            return chat_reply("住宅模型给出了触点方向，但未给出可核对的路号和当前状态。本次为预览，未发令。")
     preview = f"住宅模型建议对{target}执行「{description}」。本次为预览，未操作设备。"
     command = lamp_preview_command(policy, row, snapshot["devices"], action, history)
     if command and command != text.strip():
@@ -2502,7 +2495,7 @@ def route_individual(request, policy, text, message, history):
     if decision == ("read", "inventory"):
         return chat_reply(read_status(policy, all_devices=True))
     if decision in (("read", "sensor_or_channel"), ("read", "unsupported")):
-        return scoped_device_read(request, policy, text)
+        return scoped_device_request(request, policy, text)
     if (decision == ("operate", "primary_on") and policy.get("status")
             and policy.get("room_named_lamp_control") is True and policy.get("web_score_key_file")):
         # A purpose classification alone does not identify the target when other lamps are enrolled.
@@ -2517,10 +2510,7 @@ def route_individual(request, policy, text, message, history):
         command = DEMO_RESTORE if restoring else "打开办公室演示灯"
         return request_lamp(request, policy, message, history, command, employee_text=text, restore_reference=ref)
     if decision == ("operate", "channel_write"):
-        command = CHANNEL_COMMAND.fullmatch(text.strip())
-        if command:
-            return chat_reply(channel_advice(request, policy, text, command, message))
-        return chat_reply("请说明面板或继电器的编号、通道和要改变的通断状态。")
+        return scoped_device_request(request, policy, text, contact_message=message)
     if decision == ("operate", "named_power"):
         return scoped_named_power(request, policy, text, message, history)
     if decision in (("operate", "curtain_move"), ("read", "curtain_read")):
