@@ -645,7 +645,14 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
                     )
                     elapsed += cost
                     if power_only is True:
-                        lamp = {"user_request": text, "device": name, "current_power": "开" if power else "关"}
+                        context = {"员工原话": text, "所选灯具名称": name, "设备标签": target}
+                        question = "只看这盏被选中的灯，员工要它现在处于什么电源状态？其他灯的要求单独考虑。"
+                        options = {
+                            "power_on_goal": "这盏灯应当亮着。",
+                            "power_off_goal": "这盏灯应当熄灭。",
+                            "keep": "要求这盏灯保持现状。",
+                            "clarify": "没有给这盏灯指定唯一的当前电源目标。",
+                        }
                 if lamp is not None:
                     context = lamp
                     question = "根据原话和这盏灯的当前电源状态，应如何处理？"
@@ -675,6 +682,9 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
                     keep="当前触点已处于要求的状态，保持不变",
                 )
         action, t = choose(context, question, options)
+        if action in ("power_on_goal", "power_off_goal"):
+            requested_on = action == "power_on_goal"
+            action = "keep" if device["power"] is requested_on else ("turn_on" if requested_on else "turn_off")
         if declined_kelvin and action in ("warmer", "cooler"):
             action = "clarify"
         elapsed += t

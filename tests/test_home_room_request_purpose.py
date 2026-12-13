@@ -12,26 +12,32 @@ ROOM = {"observed_at": "2026-12-10T07:00:00Z", "devices": [
 COMPLETED = [{"label": "灯1", "before": False, "after": True}]
 
 
-@pytest.mark.parametrize(("raw", "power_only", "action"), [
-    ("打开灯1", True, "keep"), ("  灯1给我点亮吧  ", True, "keep"),
-    ("让灯1稍微亮点儿", False, "brighten"), ("打开灯1", False, "clarify"),
+@pytest.mark.parametrize(("raw", "power_only", "power", "vote", "action"), [
+    ("打开灯1", True, True, "power_on_goal", "keep"),
+    ("打开灯1", True, False, "power_on_goal", "turn_on"),
+    ("  灯1给我点亮吧  ", True, False, "power_on_goal", "turn_on"),
+    ("只关灯1，其他灯别动", True, True, "power_off_goal", "turn_off"),
+    ("只关灯1，其他灯别动", True, False, "power_off_goal", "keep"),
+    ("让灯1稍微亮点儿", False, True, "brighten", "brighten"),
+    ("打开灯1", False, True, "clarify", "clarify"),
 ])
-def test_selected_lamp_uses_model_scope_for_different_wording(raw, power_only, action, monkeypatch):
+def test_selected_lamp_uses_model_scope_for_different_wording(raw, power_only, power, vote, action, monkeypatch):
     import home_room_selection as selection
 
     def unexpected_parser(*args):
         pytest.fail("The room scorer used the legacy power command parser")
 
     monkeypatch.setattr(selection, "named_lamp_power_observation", unexpected_parser)
-    choose = Mock(side_effect=[("灯1", 3), (power_only, 2), (action, 5)])
-    decision = selection.select_room_action(raw, ROOM, choose, include_inventory=False, panel_purpose="operate")
+    room = {**ROOM, "devices": [{**ROOM["devices"][0], "state": {"power": power}}]}
+    choose = Mock(side_effect=[("灯1", 3), (power_only, 2), (vote, 5)])
+    decision = selection.select_room_action(raw, room, choose, include_inventory=False, panel_purpose="operate")
     assert decision == {"target": "灯1", "action": action, "inference_ms": 10}
     assert choose.call_args_list[1].args[0]["员工原话"] == raw
     context, _, options = choose.call_args.args
     assert raw in context.values()
     if power_only:
-        assert context["current_power"] == "开"
-        assert set(options) == {"turn_on", "turn_off", "keep", "clarify"}
+        assert set(context) == {"员工原话", "所选灯具名称", "设备标签"}
+        assert set(options) == {"power_on_goal", "power_off_goal", "keep", "clarify"}
     else:
         assert {"brighten", "dim", "warmer", "cooler"} <= options.keys()
 
