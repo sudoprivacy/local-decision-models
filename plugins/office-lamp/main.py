@@ -228,6 +228,8 @@ def read_status(
                 result["lamp_bindings"] = bindings
                 if receipt.get("absolute_lamp_power") is True:
                     result["absolute_lamp_power"] = True
+                    if receipt.get("group_lamp_power") is True:
+                        result["group_lamp_power"] = True
             return result
         if named_lamp is not None or named_inventory:
             rows = receipt["lamps"]
@@ -1289,6 +1291,56 @@ def describe_batch_readback(report):
     return text
 
 
+def dispatch_lamp_group(policy, code, text, members, score):
+    from .lamp_score_receipt import ROOM_LAMP_GROUP, request_digest, sign, verify_lamp_group
+
+    if policy["host"] not in LOCAL_HOSTS:
+        raise ValueError("Expected local field service")
+    context = request_digest(policy["actor"], policy["thread"], code, text)
+    advice = {k: score[k] for k in ("mode", "model", "executed", "inference_ms")}
+    advice.update(model_action=score["action"], members=members)
+    signed = sign(policy["web_score_key_file"], advice, context, ROOM_LAMP_GROUP)
+    verify_lamp_group(policy["web_score_key_file"], signed, context)
+    body = {"actor": policy["actor"], "thread": policy["thread"], "message": code, "text": text, "advice": signed}
+    conn = http.client.HTTPConnection(policy["host"], policy["port"], timeout=45)
+    try:
+        conn.request("POST", "/absolute-lamp-group", json.dumps(body, ensure_ascii=False).encode(),
+                     {"Authorization": "Bearer " + policy["service_key"], "Content-Type": "application/json"})
+        response = conn.getresponse()
+        raw = response.read(16385)
+        if response.status != 200 or len(raw) > 16384:
+            raise ValueError("Missing field group receipt")
+        result = json.loads(raw)
+    finally:
+        conn.close()
+    if (not isinstance(result, dict) or result.get("message") != code
+            or result.get("status") not in ("verified", "requires_review")
+            or not isinstance(result.get("members"), list) or len(result["members"]) != len(members)):
+        raise ValueError("Unmatched group receipt")
+    goal = score["action"] == "turn_on"
+    for expected, item in zip(members, result["members"]):
+        if (not isinstance(item, dict) or item.get("message") != expected["message"]
+                or item.get("lamp_name") != expected["name"] or item.get("target_handle") != expected["handle"]
+                or item.get("environment") not in ("office", "fixture") or item.get("requested_power") is not goal
+                or item.get("model_action") != ("keep" if expected["before"] is goal else score["action"])):
+            raise ValueError("Wrong group member receipt")
+        status = item.get("status")
+        if status == "power_observed":
+            if (expected["before"] is goal or result.get("packet_acknowledged") is not True
+                    or item.get("gateway_ack") is not True or item.get("executed") is not True
+                    or item.get("power_after") is not goal):
+                raise ValueError("Unverified group member write")
+        elif status == "already_at_state":
+            if expected["before"] is not goal or item.get("executed") is not False or item.get("power_after") is not goal:
+                raise ValueError("Invalid unchanged group member")
+        elif status != "pending_reconciliation" or item.get("executed") is not None:
+            raise ValueError("Unknown group member status")
+    complete = all(r["status"] != "pending_reconciliation" for r in result["members"])
+    if complete != (result["status"] == "verified"):
+        raise ValueError("Inconsistent group status")
+    return result["members"]
+
+
 def execute_room_batch(request, policy, reference, history, *, reviewed_plan):
     started = time.perf_counter()
     timing = {"entered_at_ms": time.time_ns() // 1_000_000, "verified_writes": 0}
@@ -1444,7 +1496,41 @@ def _execute_room_batch(request, policy, reference, history, plan, timing, start
                 pending_scores[child] = "本次未取得下一盏灯的 DGX 评分。"
 
         next_started = False
-        for index, (name, target, restore, room_observation) in enumerate(steps):
+        group_packet = (absolute and group_score is not None and snapshot.get("group_lamp_power") is True
+                        and len(steps) >= 2 and sum(step[3]["power"] is not goal for step in steps) >= 2)
+        if group_packet:
+            members = [{"name": name, "before": observed["power"], "handle": observed.get("target_handle"),
+                        "message": batch.child_id(code, index)}
+                       for index, (name, _, _, observed) in enumerate(steps)]
+            with db:
+                db.executemany("INSERT INTO batch_items VALUES (?,?,?)", [
+                    (code, index, json.dumps({"message": m["message"], "status": "started"}))
+                    for index, m in enumerate(members)])
+            try:
+                if not room_sample_current(snapshot):
+                    raise ValueError("Group observation expired")
+                items = timed_call(timing, "group_dispatch_ms", dispatch_lamp_group, policy, code, employee_text,
+                                   members, group_score)
+            except (OSError, ValueError, TypeError, KeyError, http.client.HTTPException):
+                items = [{"message": m["message"], "status": "pending_reconciliation", "executed": None}
+                         for m in members]
+            with db:
+                db.executemany("UPDATE batch_items SET data=? WHERE code=? AND seq=?", [
+                    (json.dumps(item, ensure_ascii=False), code, index) for index, item in enumerate(items)])
+            for member, item in zip(members, items):
+                if item["status"] == "power_observed":
+                    summaries.append(member["name"] + " · 网关已确认并读回")
+                    timing["verified_writes"] += 1
+                elif item["status"] == "already_at_state":
+                    summaries.append(member["name"] + " · 已是目标状态")
+                else:
+                    summaries.append(member["name"] + " · 执行结果待核对")
+                    successful = False
+            if timing["verified_writes"]:
+                elapsed = round((time.perf_counter() - started) * 1000)
+                timing.update(first_verified_write_ms=elapsed, last_verified_write_ms=elapsed)
+        # A missing group receipt must never lead to individual dispatches.
+        for index, (name, target, restore, room_observation) in enumerate(() if group_packet else steps):
             child = batch.child_id(code, index)
             missing_status = "unverified"
             observed = room_observation if room_observation is not None and room_sample_current(snapshot) else None

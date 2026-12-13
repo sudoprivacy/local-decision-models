@@ -15,6 +15,7 @@ def request_digest(actor, thread, message, text):
 
 
 LAMP = b"residential.lamp.score.v1\0"
+ROOM_LAMP_GROUP = b"residential.room.lamp-group.v1\0"
 NAMED_LAMP = b"residential.named-lamp.score.v1\0"
 CURTAIN = b"residential.curtain.score.v1\0"
 ROOM_CURTAIN = b"residential.room-curtain.score.v1\0"
@@ -183,6 +184,25 @@ def verify_named(key_file, advice, context, name):
     _verify(key_file, advice, context, {"power_before", "lamp_name"}, NAMED_LAMP)
     if advice["lamp_name"] != name or type(advice["power_before"]) is not bool:
         raise ValueError("Score does not identify the named lamp")
+    return advice
+
+
+def verify_lamp_group(key_file, advice, context):
+    _verify(key_file, advice, context, {"members"}, ROOM_LAMP_GROUP)
+    members = advice["members"]
+    if (advice["model_action"] not in ("turn_on", "turn_off") or not isinstance(members, list)
+            or not 2 <= len(members) <= 13):
+        raise ValueError("Invalid room lamp group")
+    for member in members:
+        if (not isinstance(member, dict) or set(member) != {"name", "handle", "before", "message"}
+                or not isinstance(member["name"], str) or not 1 <= len(member["name"]) <= 50
+                or not member["name"].isprintable() or type(member["before"]) is not bool
+                or not isinstance(member["message"], str) or not re.fullmatch("group-[0-9a-f]{64}", member["message"])
+                or (member["handle"] is not None and (not isinstance(member["handle"], str)
+                    or not re.fullmatch("[0-9a-f]{64}", member["handle"])))):
+            raise ValueError("Invalid signed group member")
+    if any(len({member[k] for member in members}) != len(members) for k in ("name", "handle", "message")):
+        raise ValueError("Duplicate signed group member")
     return advice
 
 

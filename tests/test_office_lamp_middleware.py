@@ -377,7 +377,15 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
             with self.subTest(goal=goal):
                 self.check_group_power(goal, text, names, "全部灯具", room_score=True)
 
-    def check_group_power(self, goal, text, names, group, *, room_score=False):
+    def test_group_packet_sends_raw_text_and_verifies_every_member(self):
+        self.check_group_power(True, "  把这些灯都点亮吧。  ", ("灯一", "灯二", "灯三", "灯四"),
+                               "全部灯具", room_score=True, packet=True)
+
+    def test_missing_group_packet_receipt_never_falls_back_to_individual_writes(self):
+        self.check_group_power(True, "灯都开一下", ("灯一", "灯二", "灯三"), "全部灯具",
+                               room_score=True, packet=True, lose_reply=True)
+
+    def check_group_power(self, goal, text, names, group, *, room_score=False, packet=False, lose_reply=False):
         from datetime import UTC, datetime
         from unittest.mock import Mock
         from langchain_core.messages import AIMessage
@@ -393,6 +401,8 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
         handles = {name:str(i)*64 for i,name in enumerate(names)}
         bindings = {name:{"target_handle":handle,"bound":True} for name,handle in handles.items()}
         snap = dict(devices=rows, observed_at=datetime.now(UTC).isoformat(), absolute_lamp_power=True, lamp_bindings=bindings)
+        if packet:
+            snap["group_lamp_power"] = True
         action = "turn_on" if goal else "turn_off"
         plan = dict(text=text, group=group, action=action, members=[dict(label=n,name=n) for n in names],
                     lamp_handles=handles)
@@ -416,6 +426,32 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
         def connection(*args, **kwargs):
             conn=Mock()
             def post(method, path, data, headers):
+                if packet:
+                    from office_middleware_test.lamp_score_receipt import verify_lamp_group, request_digest
+                    self.assertEqual((method, path), ("POST", "/absolute-lamp-group"))
+                    body = json.loads(data)
+                    self.assertEqual(body["text"], text)
+                    context = request_digest(policy["actor"], policy["thread"], body["message"], text)
+                    signed = verify_lamp_group(key, body["advice"], context)
+                    self.assertEqual([m["name"] for m in signed["members"]], list(names))
+                    items = []
+                    for m in signed["members"]:
+                        name = m["name"]
+                        self.assertEqual(m["handle"], handles[name])
+                        write = m["before"] != goal
+                        if write:
+                            seen.append((name, m["message"]))
+                        items.append(dict(message=m["message"], lamp_name=name, environment="fixture",
+                                          target_handle=m["handle"], requested_power=goal, power_after=goal,
+                                          model_action=action if write else "keep", gateway_ack=write,
+                                          status="power_observed" if write else "already_at_state", executed=write))
+                    conn.getresponse.return_value.status = 200
+                    conn.getresponse.return_value.read.return_value = json.dumps({
+                        "message": body["message"], "status": "verified", "packet_acknowledged": True,
+                        "members": items}).encode()
+                    if lose_reply:
+                        conn.getresponse.side_effect = ConnectionResetError()
+                    return
                 self.assertEqual((method, path),("POST","/absolute-lamp-turn"))
                 body=json.loads(data)
                 self.assertEqual(body["text"],text)
@@ -444,6 +480,11 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
             reply=ns["execute_room_batch"](request, policy, message, [], reviewed_plan=plan)
             repeated=ns["execute_room_batch"](request, policy, message, [], reviewed_plan=plan)
         self.assertIn("已处理", repeated.result[0].content)
+        if lose_reply:
+            self.assertIn("执行结果待核对", reply.result[0].content)
+            self.assertEqual(len(seen), sum(r["state"]["power"] is not goal for r in rows))
+            self.assertEqual(reply.result[0].response_metadata["office_batch_timing"]["verified_writes"], 0)
+            return
         self.assertEqual(reply.result[0].response_metadata["office_batch_readback"]["at_goal"], len(names))
         self.assertIn("网关已确认并读回", reply.result[0].content)
         self.assertIn("已是目标状态", reply.result[0].content)
