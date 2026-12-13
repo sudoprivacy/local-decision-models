@@ -10,6 +10,30 @@ from home_registered_scene import scene_route, select_registered_scene, select_s
 
 
 class RegisteredSceneTest(unittest.TestCase):
+    def test_member_vote_retains_whole_request_and_exception_context(self):
+        from home_registered_scene import scene_step_options
+
+        raw = "执行离场，但第二路保持原状。"
+        members = [
+            {"label": "入口灯", "property": "power", "channel": None, "before": True, "goal": False},
+            {"label": "纱帘", "property": "position_percent", "channel": None, "before": 62, "goal": 50},
+            {"label": "面板", "property": "channel_power", "channel": 2, "before": True, "goal": False},
+        ]
+        meta = {"id": "depart", "name": "离场", "description": "关灯，窗帘半开，断开面板第二路。"}
+        specs = scene_step_options(raw, {"scene": meta, "steps": members})
+        for step, (state, question, choices) in zip(members, specs, strict=True):
+            self.assertEqual(state["用户原话"], raw)
+            self.assertEqual(state["场景说明"], meta["description"])
+            self.assertEqual((state["本步骤设备"], state["通道"]), (step["label"], step["channel"]))
+            self.assertEqual((state["网关当前值"], state["登记目标值"]), (step["before"], step["goal"]))
+            self.assertIn("整套场景", question)
+            self.assertIn("例外", question)
+            self.assertIn("clarify", choices)
+            self.assertIn("keep", choices)
+        self.assertEqual(tuple(specs[0][2]), ("turn_on", "turn_off", "keep", "clarify"))
+        self.assertEqual(specs[1][2]["position"], "移动至50%")
+        self.assertEqual(tuple(specs[2][2]), ("close_contact", "open_contact", "keep", "clarify"))
+
     def setUp(self):
         self.catalog = [
             {"id": "r15", "name": "会客", "description": "打开桌灯"},
