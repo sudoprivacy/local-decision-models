@@ -3,6 +3,7 @@
 import http.client
 import json
 import sqlite3
+from time import perf_counter_ns
 from contextlib import closing
 
 from openai import APIError
@@ -61,6 +62,7 @@ def other_properties(snapshot, members):
 
 def run(policy, message, approved, *, read, fresh, score, write):
     """Read and score the complete change set before the first field submission."""
+    started = perf_counter_ns()
     report = {"targets": approved["targets"], "verified_writes": 0, "at_goal": None, "complete": False}
     with closing(room_batch.database()) as db:
         code = room_batch.start_confirmed(db, policy, message, {"scene": approved})
@@ -69,8 +71,16 @@ def run(policy, message, approved, *, read, fresh, score, write):
         errors = (KeyError, TypeError, ValueError, OSError, sqlite3.Error, http.client.HTTPException, APIError)
         submitted = False
 
-        def observe():
-            sample = read()
+        durations = {}
+        def timed(phase, call, *args):
+            begin = perf_counter_ns()
+            try:
+                return call(*args)
+            finally:
+                durations[phase] = durations.get(phase, 0) + perf_counter_ns() - begin
+
+        def observe(phase):
+            sample = timed(phase, read)
             if not isinstance(sample, dict) or not fresh(sample):
                 raise ValueError("Missing fresh room observation")
             plan = planner.registered_plan(policy, approved["scene_id"], sample)
@@ -79,7 +89,7 @@ def run(policy, message, approved, *, read, fresh, score, write):
             return sample, plan
 
         def readback(baseline):
-            sample, observed = observe()
+            sample, observed = observe("final_room_read")
             report["at_goal"] = sum(member["goal"] == value for member, value in
                                     zip(observed["members"], observed["observations"], strict=True))
             report["other_properties_unchanged"] = other_properties(sample, observed["members"]) == baseline
@@ -89,11 +99,11 @@ def run(policy, message, approved, *, read, fresh, score, write):
             meta, = (s for s in directory["scenes"] if s["id"] == approved["scene_id"])
             if directory["revision"] != approved["catalog_revision"]:
                 raise ValueError("Scene changed after review")
-            snapshot, plan = observe()
+            snapshot, plan = observe("initial_room_read")
             current = plan
             baseline = other_properties(snapshot, plan["members"])
             frame = planner.step_frame(meta, plan["revision"], plan, snapshot["observed_at"])
-            decisions = planner.verified_actions(frame, score(frame)) if frame["steps"] else {}
+            decisions = planner.verified_actions(frame, timed("member_scoring", score, frame)) if frame["steps"] else {}
             if not fresh(snapshot):
                 raise ValueError("Original scoring observation expired")
             original = plan["observations"]
@@ -104,7 +114,7 @@ def run(policy, message, approved, *, read, fresh, score, write):
                     continue
                 report["unverified_member"] = {k: member[k] for k in ("label", "property", "channel")}
                 if submitted:
-                    snapshot, current = observe()
+                    snapshot, current = observe("between_writes_room_reads")
                     if current["observations"][i] == goal:
                         report.pop("unverified_member", None)
                         continue
@@ -116,14 +126,16 @@ def run(policy, message, approved, *, read, fresh, score, write):
                     if current["observations"][i:] != original[i:]:
                         raise ValueError("Remaining observations changed")
                     frame = planner.step_frame(meta, plan["revision"], remaining, snapshot["observed_at"])
-                    decisions = planner.verified_actions(frame, score(frame))
+                    decisions = planner.verified_actions(frame, timed("member_scoring", score, frame))
                 if not fresh(snapshot) or not fresh({"observed_at": frame["observed_at"]}):
                     raise ValueError("Current read or member score is stale")
                 key = member["label"], member["property"], member["channel"]
                 child = room_batch.child_id(code, i)
                 room_batch.insert_item(db, code, i, {"message": child, "status": "started"})
+                if not submitted:
+                    durations["to_first_field_call"] = perf_counter_ns() - started
                 submitted = True
-                receipt = write(child, snapshot, member, decisions[key])
+                receipt = timed("field_calls", write, child, snapshot, member, decisions[key])
                 statuses = {"power": "power_observed", "position_percent": "position_observed",
                             "channel_power": "contact_observed"}
                 after_field = {"power": "power_after", "position_percent": "position_after",
@@ -136,6 +148,8 @@ def run(policy, message, approved, *, read, fresh, score, write):
                     raise ValueError("Child receipt not confirmed")
                 room_batch.record(db, code, i, receipt)
                 report["verified_writes"] += 1
+                if report["verified_writes"] == 1:
+                    durations["to_first_verified_receipt"] = perf_counter_ns() - started
                 del report["unverified_member"]
             readback(baseline)
             report["complete"] = report["at_goal"] == report["targets"] and report["other_properties_unchanged"]
@@ -148,6 +162,8 @@ def run(policy, message, approved, *, read, fresh, score, write):
                     readback(baseline)
                 except errors:
                     pass
+        durations["to_final_result"] = perf_counter_ns() - started
+        report["timings_ms"] = {key: round(ns / 1_000_000, 3) for key, ns in durations.items()}
         with db:
             db.execute("UPDATE batches SET state=?,plan=? WHERE code=? AND state='running'",
                        (report["status"], json.dumps({"scene": approved, "report": report}), code))

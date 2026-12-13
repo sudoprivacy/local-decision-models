@@ -248,6 +248,15 @@ def test_native_employee_scene_and_same_message_replay(employee_room, case, expe
         assert report["status"] == "requires_review" and report["at_goal"] == (15 if case == "motor_ack_lost" else 4)
     assert [p for p, _ in room.frames] == ["residential.room.with_scenes.v1"] + (
         [] if case == "all_satisfied" else ["residential.scene.steps.v1"])
+    timing = report["timings_ms"]
+    assert timing["to_final_result"] >= timing["initial_room_read"] >= 0
+    assert ("member_scoring" in timing) == (case != "all_satisfied")
+    assert ("to_first_field_call" in timing) == bool(expected)
+    assert ("to_first_verified_receipt" in timing) == bool(verified)
+    if verified:
+        assert timing["to_first_field_call"] <= timing["to_first_verified_receipt"] <= timing["to_final_result"]
+    if complete:
+        assert timing["final_room_read"] >= 0
     assert len(room.questions) == 1
     assert room.submit().response_metadata["office_scene"] == report
     assert len(room.writes) == expected and len(room.questions) == 1
