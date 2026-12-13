@@ -2314,7 +2314,7 @@ def legacy_lamp_turn(request, policy, message, text, history, snapshot, row, res
         if sum(r.get("demo_lamp") is True for r in snapshot["devices"]) != 1:
             return chat_reply("现场演示灯绑定不唯一，未发令。")
         command = "打开办公室演示灯" if goal else DEMO_RESTORE
-        if goal and snapshot.get("primary_only") and policy.get("web_score_key_file"):
+        if goal and (snapshot.get("primary_only") or named_primary) and policy.get("web_score_key_file"):
             signed = primary_room_score(policy, message, command, snapshot, result, timings)
             if not isinstance(signed, dict):
                 return chat_reply(signed or "演示灯读数已过期，本次未发令。")
@@ -2450,6 +2450,23 @@ def scoped_named_power(request, policy, text, message, history, *, opening_only=
         fields = {"mode", "model", "observed_at", "executed", "inference_ms", "target", "action",
                   "room_model_format", "compound_kelvin_supported"}
         allowed = ("keep", "turn_on") if opening_only else ("keep", "turn_on", "turn_off")
+        primary = next((r for r in devices if snapshot["lamp_bindings"][r["display_name"]] == {"bound": True}), None)
+        if (opening_only and primary and policy.get("room_lamp_control", True) is True
+                and result.keys() <= fields and result.get("action") == "clarify"
+                and room_sample_current(snapshot)):
+            # A primary lamp also has the field role “演示灯”. Retain all other lamps as alternatives.
+            alias = "办公室演示灯"
+            if not any(r is not primary and (r["label"] == alias or r["display_name"] in (alias, "演示灯"))
+                       for r in devices):
+                role_rows = [{**r, "label": alias, "display_name": "演示灯", "demo_lamp": True}
+                             if r is primary else r for r in devices]
+                role_result = score_room(request, {**snapshot, "devices": role_rows}, text,
+                                         require_groups=False, reviewed_format="v3")
+                if role_result.get("target") == alias and role_result.get("action") in allowed:
+                    # Restore the registered name for the field lookup, retaining the scored label.
+                    devices = [{**r, "label": alias} if r is primary else r for r in devices]
+                    snapshot = {**snapshot, "devices": devices}
+                    result = role_result
         if result.keys() - fields or result["action"] not in allowed:
             return chat_reply("模型未选出可由此连接完整执行的单灯开关动作。")
         row, = (r for r in snapshot["devices"] if r["label"] == result["target"])
@@ -2465,7 +2482,7 @@ def scoped_named_power(request, policy, text, message, history, *, opening_only=
         transport = {**policy, "legacy_named_control": True,
                      "legacy_primary_control": policy.get("room_lamp_control", True) is True}
         named_primary = not binding.get("target_handle")
-        if named_primary and "打开办公室" + name in DEMO_OPEN_REQUESTS:
+        if named_primary and (opening_only or "打开办公室" + name in DEMO_OPEN_REQUESTS):
             row = {**row, "demo_lamp": True}
             snapshot = {**snapshot, "devices": [row if r["label"] == row["label"] else r for r in devices]}
         return legacy_lamp_turn(request, transport, message, text, history, snapshot, row, result, {},
@@ -2487,9 +2504,8 @@ def route_individual(request, policy, text, message, history):
     if decision in (("read", "sensor_or_channel"), ("read", "unsupported")):
         return scoped_device_read(request, policy, text)
     if (decision == ("operate", "primary_on") and policy.get("status")
-            and policy.get("room_lamp_control", True) is not True
             and policy.get("room_named_lamp_control") is True and policy.get("web_score_key_file")):
-        # A named-only connection has no primary write grant; resolve the target in its inventory.
+        # A purpose classification alone does not identify the target when other lamps are enrolled.
         return scoped_named_power(request, policy, text, message, history, opening_only=True)
     if decision in (("operate", "primary_on"), ("undo_named", "primary_restore")):
         if policy.get("room_lamp_control", True) is not True or not all(policy.get(k) for k in ("host", "port", "service_key")):

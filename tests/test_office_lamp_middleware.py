@@ -2736,6 +2736,23 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
                         with self.subTest(delta=delta):
                             module.route(request)
                             field.assert_not_called()
+                    for primary_granted in (False, True):
+                        policy = json.loads(self.binding.read_bytes())
+                        policy.update(room_lamp_control=primary_granted, room_named_lamp_control=True,
+                                      room_advice=False, status={"host": "127.0.0.1", "port": 18774})
+                        self.binding.write_text(json.dumps(policy))
+                        scope.return_value = purpose_receipt("operate", "primary_on")
+                        model.invoke.return_value = AIMessage(content=json.dumps(selection))
+                        module.route(request)
+                        self.assertEqual(field.call_count, 1)
+                        self.assertEqual(field.call_args.kwargs["room_named"]["name"], named)
+                        self.assertEqual(field.call_args.kwargs["employee_text"], raw)
+                        field.reset_mock()
+                    policy["room_lamp_control"] = False
+                    self.binding.write_text(json.dumps(policy))
+                    model.invoke.return_value = AIMessage(content=json.dumps({**selection, "target": "办公室柜灯"}))
+                    self.assertIn("未启用演示灯", module.route(request).result[0].content)
+                    field.assert_not_called()
 
     def test_curtain_cannot_show_preview_or_a_different_position_as_current_advice(self):
         from langchain_core.messages import AIMessage, SystemMessage
