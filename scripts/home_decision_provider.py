@@ -27,6 +27,7 @@ ROOM_GROUP_PREFIX = "residential.room.observation.v3\n"
 ROOM_HISTORY_PREFIX = "residential.room.observation.v4\n"
 ROOM_BRIGHTNESS_PREFIX = "residential.room.observation.v5\n"
 ROOM_LAMP_GOALS_PREFIX = "residential.room.lamp_goals.v1\n"
+ROOM_BATCH_LAMP_GOALS_PREFIX = "residential.room.lamp_goals.v2\n"
 REQUEST_PURPOSE_PREFIX = "residential.request.purpose.v1\n"
 CHANNEL_OBSERVATION_PREFIX = "residential.channel.observation.v1\n"
 
@@ -47,7 +48,7 @@ def read_observation(messages):
     if not frames[0].startswith((
         REQUEST_PURPOSE_PREFIX, OBSERVATION_PREFIX, CURTAIN_OBSERVATION_PREFIX, DEVICE_QUERY_PREFIX,
         CHANNEL_OBSERVATION_PREFIX, ROOM_OBSERVATION_PREFIX, ROOM_INVENTORY_PREFIX, ROOM_GROUP_PREFIX,
-        ROOM_HISTORY_PREFIX, ROOM_BRIGHTNESS_PREFIX, ROOM_LAMP_GOALS_PREFIX,
+        ROOM_HISTORY_PREFIX, ROOM_BRIGHTNESS_PREFIX, ROOM_LAMP_GOALS_PREFIX, ROOM_BATCH_LAMP_GOALS_PREFIX,
     )):
         raise ValueError("unsupported residential observation schema")
     if frames[0].startswith(REQUEST_PURPOSE_PREFIX):
@@ -56,16 +57,17 @@ def read_observation(messages):
             raise ValueError("expected a request purpose frame without observations")
         return {"request_purpose_only": True}
     if frames[0].startswith((ROOM_OBSERVATION_PREFIX, ROOM_INVENTORY_PREFIX, ROOM_GROUP_PREFIX,
-                             ROOM_HISTORY_PREFIX, ROOM_BRIGHTNESS_PREFIX, ROOM_LAMP_GOALS_PREFIX)):
+                             ROOM_HISTORY_PREFIX, ROOM_BRIGHTNESS_PREFIX, ROOM_LAMP_GOALS_PREFIX, ROOM_BATCH_LAMP_GOALS_PREFIX)):
         from home_room_selection import room_state
 
         prefix, payload = frames[0].split("\n", 1)
         obs = json.loads(payload)
-        if prefix + "\n" in (ROOM_HISTORY_PREFIX, ROOM_BRIGHTNESS_PREFIX, ROOM_LAMP_GOALS_PREFIX):
+        lamp_goals = prefix + "\n" in (ROOM_LAMP_GOALS_PREFIX, ROOM_BATCH_LAMP_GOALS_PREFIX)
+        if lamp_goals or prefix + "\n" in (ROOM_HISTORY_PREFIX, ROOM_BRIGHTNESS_PREFIX):
             from home_recovery_review import indexed_power_changes
 
             extra = {"brightness_request"} if prefix + "\n" != ROOM_HISTORY_PREFIX else set()
-            if prefix + "\n" == ROOM_LAMP_GOALS_PREFIX:
+            if lamp_goals:
                 extra.add("lamp_kelvin_choices")
             if (messages[0].get("role") != "system" or messages[1].get("role") != "user"
                     or not isinstance(obs, dict)
@@ -87,6 +89,8 @@ def read_observation(messages):
                         or len(set(values)) != len(values) for values in choices.values() if values != "device_range")):
                     raise ValueError("invalid Kelvin candidates for the observed room")
                 brightness["lamp_kelvin_choices"] = choices
+                if prefix + "\n" == ROOM_BATCH_LAMP_GOALS_PREFIX:
+                    brightness["batch_lamp_goals"] = True
             return {**obs, **brightness, "completed_power_changes": changes, "latest_change": latest,
                     "include_inventory": True, "include_groups": True}
         room_state(obs)
@@ -424,6 +428,11 @@ class Scorer:
                 history = (text, room, snapshot["completed_power_changes"], snapshot["latest_change"], choose)
                 if getattr(args, "score_request_purpose", False):
                     from home_room_request_purpose import select_purpose_action
+                    options = {}
+                    if snapshot.get("batch_lamp_goals") and snapshot.get("lamp_kelvin_choices"):
+                        from home_lamp_property_goal import select_immediate_lamp_goals
+                        options["immediate_lamp_goals"] = partial(select_immediate_lamp_goals, self,
+                                                                 catalog=snapshot["lamp_kelvin_choices"])
                     selected = select_purpose_action(
                         *history, brightness_request=snapshot.get("brightness_request"),
                         ground_kelvin=getattr(args, "ground_room_kelvin", False),
@@ -436,6 +445,7 @@ class Scorer:
                         member_batch=members if getattr(args, "member_adapter", None) else None,
                         use_member_direction=(getattr(args, "scope_only_members", False)
                                               or getattr(args, "relation_members", False)),
+                        **options,
                     )
                 elif review_adjustments:
                     from home_room_write_intent import select_adjustment_aware_action

@@ -3,7 +3,7 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from home_lamp_property_goal import review_open_kelvin
+from home_lamp_property_goal import review_open_kelvin, select_immediate_lamp_goals
 
 
 class Votes:
@@ -28,6 +28,28 @@ class LampPropertyGoalTest(unittest.TestCase):
 
     def call(self, scorer, text="把阅读灯打开并设到４０００Ｋ"):
         return review_open_kelvin(scorer, text, self.room, self.prior, [2700, 4000, 5000])
+
+    def test_joint_target_and_goal_vote_keeps_literal_and_addresses_same_lamp(self):
+        self.room["devices"][1]["product_type"] = 13
+        raw = "  设到４３８０Ｋ，阅读灯现在也要亮着。 "
+        scorer = Votes(("lamp-2", "both", "lamp-2", "both"))
+        result, cost = select_immediate_lamp_goals(scorer, raw, self.room, {"lamp-2": "device_range"})
+        self.assertEqual(cost, 42)
+        self.assertEqual(result["target"], "lamp-2")
+        self.assertEqual(result["room_kelvin"], {"goal": 4380, "before": 4000, "literal": "４３８０Ｋ"})
+        self.assertEqual(result["room_power_confirmation"], {"target": "lamp-2", "before": False, "action": "turn_on"})
+        for state, _, _ in scorer.specs:
+            self.assertEqual(state["员工原话"], raw)
+            self.assertEqual(state["房间设备"], ["阅读灯", "台灯"])
+        self.assertEqual(list(scorer.specs[0][2]), list(reversed(scorer.specs[2][2])))
+        self.assertEqual(list(scorer.specs[1][2]), list(reversed(scorer.specs[3][2])))
+        self.row["state"]["power"] = True
+        result, _ = select_immediate_lamp_goals(scorer, raw, self.room, {"lamp-2": [4380]})
+        self.assertNotIn("room_power_confirmation", result)
+        for votes in (("lamp-2", "both", None, "both"), ("lamp-2", "both", "lamp-2", "temperature")):
+            self.assertEqual(select_immediate_lamp_goals(Votes(votes), raw, self.room, {"lamp-2": [4380]}), (None, 42))
+        self.assertEqual(select_immediate_lamp_goals(scorer, raw, self.room, {"lamp-2": [4000]}), (None, 0))
+        self.assertEqual(select_immediate_lamp_goals(scorer, "4000K或4380K", self.room, {"lamp-2": [4000]}), (None, 0))
 
     def test_equal_temperature_keeps_the_separate_power_goal(self):
         scorer = Votes()

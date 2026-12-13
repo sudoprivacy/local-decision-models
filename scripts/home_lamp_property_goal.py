@@ -44,6 +44,52 @@ def score(scorer, text, lamp, peers, kelvins, adapter="default"):
     return plan(power, kelvin), plan(reverse_power, reverse_kelvin), elapsed
 
 
+def select_immediate_lamp_goals(scorer, text, room, catalog):
+    """Select the addressed lamp and the complete literal goal in one batch after the purpose vote."""
+    from home_room_kelvin import kelvin_mentions
+
+    amounts = kelvin_mentions(text)
+    if len(amounts) != 1 or amounts[0][1] is None:
+        return None, 0
+    literal, goal = amounts[0]
+    names = [d.get("display_name") or d["label"] for d in room["devices"]]
+    eligible = {}
+    for row, name in zip(room["devices"], names, strict=True):
+        if row["product_type"] != 3 or row["online"] is not True or names.count(name) != 1:
+            continue
+        available = catalog.get(row["label"], ())
+        before = row["state"].get("color_temperature_kelvin")
+        if ((available == "device_range" or goal in available) and type(before) is int
+                and 2700 <= before <= 6500 and type(row["state"].get("power")) is bool):
+            eligible[row["label"]] = row
+    if not 1 <= len(eligible) <= 14:
+        return None, 0
+    scope = {label: row.get("display_name") or label for label, row in eligible.items()}
+    scope[None] = "没有唯一的一盏目标灯，或还要求操作别的设备"
+    state = {"员工原话": text, "房间设备": names, "原话中的色温读数": literal}
+    actions = {"both": f"现在只办两件事：使这一盏灯亮着，且最终色温为 {goal} K",
+               "temperature": "只改色温，保持电源；或者只提到了灯现在的开关状态",
+               "power": "只切换电源，数字是背景或当前读数",
+               "other": "还要做别的动作，或涉及其他设备、先决条件、数值变化量或特定升降方向",
+               "none": "没有立即执行这两项的明确要求"}
+    first = (state, "员工现在要操作哪一盏灯？考虑整句是否能归到一盏灯。", scope)
+    second = (state, "要完整满足原话，立刻执行哪个方案？", actions)
+    pairs = [first, second, (state, first[1], dict(reversed(scope.items()))),
+             (state, second[1], dict(reversed(actions.items())))]
+    votes, cost = scorer.option_votes(pairs, "default")
+    label, action, reversed_label, reversed_action = votes
+    if label not in eligible or label != reversed_label or action != "both" or reversed_action != action:
+        return None, cost
+    row = eligible[label]
+    before = row["state"]["color_temperature_kelvin"]
+    direction = "keep" if before == goal else "warmer" if goal < before else "cooler"
+    result = {"target": label, "action": direction, "same_lamp_open": True,
+              "room_kelvin": {"before": before, "goal": goal, "literal": literal}}
+    if row["state"]["power"] is False:
+        result["room_power_confirmation"] = {"target": label, "before": False, "action": "turn_on"}
+    return result, cost
+
+
 def review_open_kelvin(scorer, text, room, prior, registered_kelvins, adapter="default", *,
                        review_named_clarification=False):
     """Review the original room-selected target and return an optional typed amendment plus its cost."""
