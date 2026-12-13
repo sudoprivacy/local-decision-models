@@ -66,7 +66,8 @@ def employee_room(site, tmp_path, monkeypatch, request):
         for i, name in enumerate(aliases, 1):
             key_label = f"device-{i}"
             rows[key_label]["display_name"] = name
-            rows[key_label]["state"]["power"] = trial.get("initial_power", False)
+            initial = trial.get("initial_power", False)
+            rows[key_label]["state"]["power"] = initial.get(key_label, False) if isinstance(initial, dict) else initial
             snapshot["lamp_bindings"][name] = snapshot["lamp_bindings"].pop(key_label)
     user = HumanMessage(content=raw, id="fixture-turn")
     model = Mock(model_name="home-decision-9b", openai_api_base="http://127.0.0.1:18769/v1")
@@ -341,6 +342,35 @@ WALL_LIGHTS_AND_CURTAIN = {
     "steps": [{"targets": "room_lamps", "labels": ["device-1", "device-3"], "goal": True},
               {"targets": "room_curtains", "labels": ["device-5"], "goal": 0}],
 }
+
+
+@pytest.mark.parametrize("employee_room", [{
+    "text": "壁灯1关掉，吊灯打开，把窗帘拉到中间。", "initial_power": {"device-1": True},
+    "steps": [{"targets": "room_lamps", "labels": ["device-1"], "goal": False},
+              {"targets": "room_lamps", "labels": ["device-4"], "goal": True},
+              {"targets": "room_curtains", "labels": ["device-5"], "goal": 50}],
+}], indirect=True)
+def test_separate_lamp_directions_and_curtain_in_one_review(employee_room):
+    room = employee_room
+    report = room.submit().response_metadata["office_scene"]
+    assert report["complete"] and report["verified_writes"] == 3
+    assert report["other_properties_unchanged"]
+    assert room.rows["device-1"]["state"]["power"] is False
+    assert room.rows["device-4"]["state"]["power"] is True
+    assert room.rows["device-5"]["state"]["position_percent"] == 50
+    assert room.submit().response_metadata["office_scene"] == report
+    assert len(room.questions) == 1 and len(room.writes) == 3
+
+
+@pytest.mark.parametrize("employee_room", [{
+    "text": "壁灯1给了两个相反目标", "steps": [
+        {"targets": "room_lamps", "labels": ["device-1"], "goal": False},
+        {"targets": "room_lamps", "labels": ["device-1"], "goal": True}],
+}], indirect=True)
+def test_conflicting_lamp_directions_stop_before_review(employee_room):
+    room = employee_room
+    room.submit()
+    assert room.questions == [] and room.writes == []
 
 
 @pytest.mark.parametrize("employee_room", [WALL_LIGHTS_AND_CURTAIN], indirect=True)
