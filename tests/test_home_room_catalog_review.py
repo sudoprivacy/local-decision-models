@@ -55,3 +55,18 @@ def test_duplicate_identifiers_cannot_form_a_catalog():
     room["devices"].append(dict(room["devices"][0]))
     with pytest.raises(ValueError):
         catalog_question("打开那两盏", room, ["L0","L1"])
+
+
+def test_single_member_registered_family_uses_its_original_review():
+    room = fixture(["一排1", "一排2", "吊灯"])
+    stages = iter(["lamp", "exact"])
+    def choose(state, question, options):
+        answer = next(stages)
+        assert answer in options
+        return answer, 1
+    def misplaced_review(*args):
+        pytest.fail("single-member family sent to multi-lamp cross-check")
+    result = select_power_group("只关吊灯", room, choose,
+                                member_batch=lambda *_: (["preserve", "preserve", "turn_off"], 3),
+                                use_member_direction=True, catalog_review=misplaced_review)
+    assert result["action"] == "turn_off" and result["members"] == ["L2"]

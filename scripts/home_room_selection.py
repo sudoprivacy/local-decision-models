@@ -246,7 +246,7 @@ def select_power_group(text, snapshot, choose, *, lamp_members=False, review_all
     inventory = [row.get("display_name", row["label"]) for row in members]
     lamp = members[0]["product_type"] == 3
     verified = None
-    if lamp and member_action is not None and catalog_review is not None:
+    if lamp and len(members) >= 2 and member_action is not None and catalog_review is not None:
         verified, cost = catalog_review(text, snapshot, [row["label"] for row in members], choose)
         elapsed += cost
     if verified is None:
