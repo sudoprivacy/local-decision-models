@@ -181,7 +181,7 @@ def lamp_group_by_member(text, snapshot, groups, choose, member_batch=None, *, a
 
 
 def select_power_group(text, snapshot, choose, *, lamp_members=False, review_all_lamps=False, member_batch=None,
-                       use_member_direction=False):
+                       use_member_direction=False, choose_contact=None):
     """Score all registered scopes, then score the requested action on that scope."""
     groups = room_power_groups(snapshot)
     if not groups:
@@ -198,7 +198,7 @@ def select_power_group(text, snapshot, choose, *, lamp_members=False, review_all
     groups = {name: rows for name, rows in groups.items() if rows[0]["product_type"] == types.get(requested)}
     if not groups:
         return {"target": "clarify", "action": "clarify", "inference_ms": class_ms}
-    if requested in ("panel", "relay"):
+    if requested in ("panel", "relay") and choose_contact is not None:
         selected = "全部开关面板" if requested == "panel" else "全部双路继电器"
         members = groups[selected]
         inventory = []
@@ -210,7 +210,7 @@ def select_power_group(text, snapshot, choose, *, lamp_members=False, review_all
             inventory.append({"登记设备": row["label"], "名称": row.get("display_name", row["label"]),
                               "通道": sorted(channels)})
         context = {"员工原话": text, "设备类别": selected, "该类别的全部设备和通道": inventory}
-        action, cost = choose(context, "这次要求对这个类别中的每台设备、每一路触点执行哪项操作？", {
+        action, cost = choose_contact(context, "这次要求对这个类别中的每台设备、每一路触点执行哪项操作？", {
             "close_contact": "现在将全部列出的触点闭合、接通",
             "open_contact": "现在将全部列出的触点断开",
             "partial": "只操作某些设备、部分通道，或不同成员的动作不同",
@@ -512,7 +512,7 @@ def read_selected_device(text, target, state, kinds, choose, elapsed):
 def select_room_action(text, snapshot, choose, *, include_inventory=True, include_groups=False,
                        completed_power_changes=None, latest_change=None, ground_kelvin=False, choose_pair=None,
                        panel_purpose=None, lamp_members=False, member_batch=None, use_member_direction=False,
-                       direct_read_target=False):
+                       direct_read_target=False, choose_contact=None):
     state, kinds = room_state(snapshot)
     backlight = panel_purpose is None and "背光" in text
     if backlight or panel_purpose is not None:
@@ -544,7 +544,7 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
         if scope == "group" and groups_available:
             answer = select_power_group(text, snapshot, choose, lamp_members=lamp_members,
                                         review_all_lamps=panel_purpose == "operate", member_batch=member_batch,
-                                       use_member_direction=use_member_direction)
+                                       use_member_direction=use_member_direction, choose_contact=choose_contact)
             answer["inference_ms"] += scope_ms
             return answer
         if scope != "ordinary":
@@ -558,7 +558,7 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
         if batch_scope is True and not exact_contact:
             batch = select_power_group(text, snapshot, choose, lamp_members=lamp_members,
                                        review_all_lamps=panel_purpose == "operate", member_batch=member_batch,
-                                       use_member_direction=use_member_direction)
+                                       use_member_direction=use_member_direction, choose_contact=choose_contact)
             batch["inference_ms"] += scope_ms
             return batch
     if include_inventory:

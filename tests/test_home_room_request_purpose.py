@@ -81,11 +81,11 @@ def test_query_purpose_rejects_a_conflicting_write_suggestion(monkeypatch):
     choose = Mock(return_value=("read", 7))
     selector = Mock(return_value={"target": "灯1", "action": "turn_off", "inference_ms": 11})
     monkeypatch.setattr(purpose, "select_room_action", selector)
-    assert purpose.select_purpose_action(RAW, ROOM, [], None, choose, member_batch=Mock()) == {
+    assert purpose.select_purpose_action(RAW, ROOM, [], None, choose, member_batch=Mock(), choose_contact=Mock()) == {
         "target": None, "action": "clarify", "inference_ms": 18}
     selector.assert_called_once_with(RAW, ROOM, choose, include_inventory=True, include_groups=True,
                                     ground_kelvin=False, choose_pair=None, panel_purpose=None,
-                                    lamp_members=False, member_batch=None, use_member_direction=False)
+                                    lamp_members=False, member_batch=None, use_member_direction=False, choose_contact=None)
 
 
 def test_operate_skips_inventory_scoring_and_keeps_group_selection(monkeypatch):
@@ -93,11 +93,13 @@ def test_operate_skips_inventory_scoring_and_keeps_group_selection(monkeypatch):
     monkeypatch.setattr(purpose, "select_room_action", selector)
     choose = Mock(return_value=("operate", 6))
     member_batch = Mock()
-    result = purpose.select_purpose_action(RAW, ROOM, [], None, choose, ground_kelvin=True, member_batch=member_batch)
+    contact = Mock()
+    result = purpose.select_purpose_action(RAW, ROOM, [], None, choose, ground_kelvin=True,
+                                           member_batch=member_batch, choose_contact=contact)
     assert result["inference_ms"] == 14
     selector.assert_called_once_with(RAW, ROOM, choose, include_inventory=False, include_groups=True,
                                     ground_kelvin=True, choose_pair=None, panel_purpose=None,
-                                    lamp_members=False, member_batch=member_batch, use_member_direction=False)
+                                    lamp_members=False, member_batch=member_batch, use_member_direction=False, choose_contact=contact)
 
 
 @pytest.mark.parametrize(("power", "action"), [(True, "turn_on"), (False, "turn_off")])

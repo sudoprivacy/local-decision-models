@@ -78,7 +78,7 @@ def test_single_registered_group_still_requires_a_model_scope_decision(selection
         assert [m["通道"] for m in state["该类别的全部设备和通道"]] == [["1"], ["1", "2"]]
         return selection, 8
 
-    answer = select_power_group(raw, room, choose)
+    answer = select_power_group(raw, room, choose, choose_contact=choose)
     if selection in ("partial", "other"):
         assert answer == {"action": "clarify", "target": "clarify", "inference_ms": 9}
     else:
