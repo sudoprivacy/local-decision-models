@@ -122,7 +122,7 @@ def lamp_direction_vote(text, roles, elapsed, choose):
     return [direction if role == "included" else "preserve" for role in roles], elapsed + cost
 
 
-def lamp_relation_vote(text, names, batch, choose, *, demo_name=None):
+def lamp_relation_vote(text, names, batch, choose, *, demo_name=None, defer_reference=False):
     from home_lamp_relation import reference_options, relation_questions, resolve
 
     # Keep canonical binding names for resolution; expose the registered role
@@ -132,12 +132,19 @@ def lamp_relation_vote(text, names, batch, choose, *, demo_name=None):
     references = reference_options(names, display=display)
     if references is None:
         return lamp_scope_vote(text, descriptions, batch, choose)
-    votes, elapsed = batch(relation_questions(text, descriptions, references))
+    questions = relation_questions(text, descriptions, references)
+    votes, elapsed = batch(questions[:1] if defer_reference else questions)
     ordered = iter(votes)
     relation = next(ordered)
     if relation not in ("all", "only", "except", "none"):
         raise ValueError("Unknown lamp scope relation")
-    reference = next(ordered) if relation in ("only", "except") else ()
+    reference = ()
+    if relation in ("only", "except"):
+        if defer_reference:
+            votes, cost = batch(questions[1:])
+            ordered = iter(votes)
+            elapsed += cost
+        reference = next(ordered)
     if reference not in references:
         raise ValueError("Unknown lamp scope reference")
     members = resolve(names, relation, reference)

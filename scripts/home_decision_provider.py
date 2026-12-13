@@ -419,7 +419,8 @@ class Scorer:
                 bound = [row.get("display_name", row["label"]) for row in snapshot["devices"]
                          if row["product_type"] == 3 and row.get("demo_lamp") is True]
                 demo_name = bound[0] if len(bound) == 1 else None
-                return lamp_relation_vote(raw, names, member_votes, choose_direction, demo_name=demo_name)
+                return lamp_relation_vote(raw, names, member_votes, choose_direction, demo_name=demo_name,
+                                          defer_reference=getattr(self.args, "defer_lamp_reference", False))
             if getattr(self.args, "scope_only_members", False):
                 return lamp_scope_vote(raw, names, member_votes, choose_direction)
             return member_votes([lamp_member_question(raw, names, name) for name in names])
@@ -832,6 +833,8 @@ def main():
                         help="Let the room scorer select an absolute Kelvin value and direction from the original text.")
     parser.add_argument("--batch-kelvin-roles", action="store_true",
                         help="Score the two independent Kelvin questions in one model forward.")
+    parser.add_argument("--defer-lamp-reference", action="store_true",
+                        help="Score a named lamp reference only when the member model needs one")
     parser.add_argument("--batch-group-direction", action="store_true",
                         help="Score group device class and uniform lamp power direction together")
     parser.add_argument("--batch-group-class", action="store_true",
