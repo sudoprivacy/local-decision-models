@@ -364,3 +364,17 @@ def test_review_issue_activate_kelvin_and_preserve_running_grant(site, monkeypat
     assert json.loads(binding.read_bytes())["lamp_kelvin_choices"] == {
         strip["label"]: [2700, 6500], lamps[1]["label"]: [2700, 4000, 4500]}
     assert path.read_bytes() == original and set(stopped) == {"turn"}
+    activated = json.loads(binding.read_bytes())
+    legacy = {k: v for k, v in activated.items() if k not in ("room_property_receipts", "lamp_kelvin_choices")}
+    legacy["curtain_raw_request"] = False
+    start_count = []
+    monkeypatch.setattr(runtime, "start", start_count.append)
+    stop_count = len(stopped)
+    runtime.store(binding, {**legacy, "property_policy_sha256": "0" * 64})
+    with pytest.raises(ValueError, match="active property grant"):
+        actuator.sync_properties(binding)
+    runtime.store(binding, legacy)
+    assert actuator.sync_properties(binding) == {"updated": True, "kelvin_lamps": 2, "device_commands_sent": 0}
+    assert json.loads(binding.read_bytes()) == {**activated, "curtain_raw_request": False}
+    assert actuator.sync_properties(binding)["updated"] is False
+    assert not start_count and len(stopped) == stop_count

@@ -55,6 +55,36 @@ def stage(binding_path, curtain_score=None, channel_score=None, property_score=N
     return {**result, "profile": str(candidate)}
 
 
+def property_metadata(turn):
+    from site_property_turn import property_policy
+
+    properties = property_policy(turn)["properties"]
+    return {
+        "room_property_receipts": True,
+        "lamp_kelvin_choices": {
+            row["label"]: "device_range" if row.get("use_device_range") else sorted(row["values"])
+            for row in properties if row["property"] == "color_temperature_kelvin"
+        },
+    }
+
+
+def sync_properties(binding_path):
+    _, profile, configs, binding_bytes = current_room(binding_path)
+    binding = json.loads(binding_bytes)
+    turn = configs["turn"]
+    if (not profile.get("property_control") or binding.get("property_control") is not True
+            or binding.get("property_policy_sha256") != turn["property_policy_sha256"]
+            or binding.get("property_web_score_key_file") != turn["property_web_score_key_file"]):
+        raise ValueError("The employee binding must already use the active property grant")
+    updated = {**binding, **property_metadata(turn)}
+    if binding_path.read_bytes() != binding_bytes:
+        raise ValueError("The employee binding changed during property synchronization")
+    if updated != binding:
+        site.store(binding_path, updated)
+    return {"updated": updated != binding, "kelvin_lamps": len(updated["lamp_kelvin_choices"]),
+            "device_commands_sent": 0}
+
+
 def activate(binding_path, candidate):
     current, active, previous, binding_bytes = current_room(binding_path)
     if candidate.parent != current.parent or candidate.resolve(strict=True) != candidate:
@@ -108,14 +138,7 @@ def activate(binding_path, candidate):
                 contacts = channel_policy(turn)["contacts"]
                 binding["room_batch_contacts"] = [[r["label"], r["channel"]] for r in contacts]
             if family == "property":
-                from site_property_turn import property_policy
-
-                properties = property_policy(turn)["properties"]
-                binding["room_property_receipts"] = True
-                binding["lamp_kelvin_choices"] = {
-                    r["label"]: "device_range" if r.get("use_device_range") else sorted(r["values"])
-                    for r in properties if r["property"] == "color_temperature_kelvin"
-                }
+                binding.update(property_metadata(turn))
             score_key = family + "_web_score_key_file"
             if family == "curtain" and "web_score_key_file" not in pending[section]:
                 # A site-scored curtain calls the registered model from the field service.
@@ -159,6 +182,7 @@ def main():
     prepare.add_argument("--channel-score-file")
     prepare.add_argument("--property-score-file")
     phases.add_parser("activate").add_argument("--profile", required=True, type=Path)
+    phases.add_parser("sync-properties", help="Refresh model metadata from the active property grant")
     args = parser.parse_args()
     if os.name != "nt" or ctypes.windll.shell32.IsUserAnAdmin():
         raise PermissionError("Use the ordinary Windows identity that runs the employee room")
@@ -166,6 +190,8 @@ def main():
         binding = args.binding.absolute()
         if args.phase == "stage":
             return stage(binding, args.curtain_score_file, args.channel_score_file, args.property_score_file)
+        if args.phase == "sync-properties":
+            return sync_properties(binding)
         return activate(binding, args.profile.absolute())
 
 
