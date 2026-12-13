@@ -583,6 +583,26 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
                         "keep": "当前数值等于目标数值，保持不变",
                         "clarify": "用户没有说清楚要调整的属性或目标值",
                     }
+            elif (panel_purpose == "operate" and use_member_direction and member_batch is not None
+                  and device["在线"] is True and type(power) is bool):
+                selected_lamp = {"名称": device.get("网关名称", target)}
+                if device.get("演示灯") is True:
+                    selected_lamp["登记用途"] = "办公室演示灯"
+                goal, cost = choose(
+                    {"员工原话": text, "选中的灯": selected_lamp},
+                    "按原话，这次想让这盏灯的电源最终处于什么状态？只选现在要执行的整条请求。",
+                    {
+                        "turn_on": "只要求现在把选中的灯打开，让它亮着",
+                        "turn_off": "只要求现在把选中的灯关闭，让它熄灭",
+                        "other": "请求的是别的属性或操作，或没有即时电源目标",
+                        "compound": "还指定了其他设备、多个步骤或另一种调整，单灯开关不能完成整句",
+                    },
+                )
+                elapsed += cost
+                if goal in ("turn_on", "turn_off"):
+                    return verify_single_lamp_scope(text, snapshot, choose, member_batch, target, goal, elapsed + scope_ms)
+                if goal == "compound":
+                    return {"target": None, "action": "clarify", "inference_ms": elapsed + scope_ms}
         elif backlight and kinds[target] in (7, 13):
             device = state["设备"][target]
             # A request about indicator lighting must never choose a load contact.

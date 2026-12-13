@@ -196,3 +196,39 @@ def test_numeric_lamp_decision_keeps_whole_room_and_compares_one_property(
         assert len(options) == 4
     else:
         assert "当前数值" not in context and context["用户原话"] == raw
+
+@pytest.mark.parametrize("raw", ["打开办公室阅读灯", "麻烦给阅读灯通个电。"])
+@pytest.mark.parametrize("vote", ["other", "compound"])
+def test_model_can_decline_a_lamp_power_goal_for_either_wording(monkeypatch, raw, vote):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    from home_room_selection import select_room_action
+
+    room = {"observed_at": "2026-01-01T00:00:00Z", "devices": [
+        {"label": label, "display_name": name, "product_type": 3, "online": True, "state": {"power": False}}
+        for label, name in [("A", "阅读灯"), ("B", "壁灯")]
+    ]}
+    calls = []
+
+    def choose(state, question, options):
+        assert state.get("用户原话", state.get("员工原话")) == raw
+        if set(options) == {True, False}:
+            stage, answer = "scope", False
+        elif "A" in options:
+            stage, answer = "target", "A"
+        elif "compound" in options:
+            assert state["选中的灯"]["名称"] == "阅读灯"
+            stage, answer = "goal", vote
+        else:
+            assert set(state["设备"]) == {"A", "B"} and "brighten" in options
+            stage, answer = "device", "clarify"
+        calls.append(stage)
+        return answer, 1
+
+    def unexpected_group_vote(*args):
+        pytest.fail("No shared power goal was selected")
+
+    plan = select_room_action(raw, room, choose, include_inventory=False, include_groups=True,
+                              panel_purpose="operate", lamp_members=True,
+                              member_batch=unexpected_group_vote, use_member_direction=True)
+    assert calls == ["scope", "target", "goal"] + (["device"] if vote == "other" else [])
+    assert plan["action"] == "clarify" and plan["inference_ms"] == len(calls)
