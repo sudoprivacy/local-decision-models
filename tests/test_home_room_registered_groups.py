@@ -7,6 +7,47 @@ def device(label, kind, alias=None):
     return {"label": label, "product_type": kind, **({"display_name": alias} if alias else {})}
 
 
+@pytest.mark.parametrize("group", [True, False])
+def test_group_scope_pair_preserves_each_original_question_and_skips_unused_class(group):
+    from home_room_selection import select_room_action
+
+    raw = "  请照我的原话办理。  "
+    room = {"observed_at": "2026-12-13T00:00:00Z", "devices": [
+        {"label": label, "product_type": 3, "online": True, "state": {"power": True}}
+        for label in ("灯甲", "灯乙")
+    ]}
+    seen = []
+
+    def serial(state, question, options):
+        seen.append((state, question, options))
+        if len(seen) == 1:
+            return group, 5
+        return ("other" if group else "clarify"), 7
+
+    kwargs = dict(include_inventory=False, include_groups=True, panel_purpose="operate")
+    original = select_room_action(raw, room, serial, **kwargs)
+    paired_rows = []
+
+    def paired(first, second):
+        paired_rows.extend([first, second])
+        def votes():
+            yield group
+            assert group, "an unused speculative class must not influence a single-device request"
+            yield "other"
+        return votes(), 3
+
+    def remaining(state, question, options):
+        assert (state, question, options) == seen[1]
+        return "clarify", 7
+
+    actual = select_room_action(raw, room, remaining, group_pair=paired, **kwargs)
+    assert paired_rows[0] == seen[0]
+    assert paired_rows[1][0] == {"员工原话": raw}
+    if group:
+        assert paired_rows[1] == seen[1]
+    assert actual == {**original, "inference_ms": 3 if group else 10}
+
+
 @pytest.mark.parametrize(("member_votes", "verification", "expected"), [
     (["turn_off", "turn_off", "preserve"], "exact", ["甲", "乙"]),
     (["turn_off", "turn_off", "preserve"], "different", []),

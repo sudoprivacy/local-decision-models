@@ -267,7 +267,7 @@ class Scorer:
             from home_prefill_graph import enable_prefill_graph
 
             enable_prefill_graph(engine.model)
-        if getattr(self.args, "batch_kelvin_roles", False):
+        if getattr(self.args, "batch_kelvin_roles", False) or getattr(self.args, "batch_group_class", False):
             engine.max_batch_size = 2
         if getattr(self.args, "purpose_adapter", None) is not None:
             from home_room_adapters import RoomAdapters
@@ -443,6 +443,7 @@ class Scorer:
                         ground_kelvin=getattr(args, "ground_room_kelvin", False),
                         choose_purpose=partial(choose, purpose=True) if getattr(args, "purpose_adapter", None) else None,
                         choose_pair=paired if getattr(args, "batch_kelvin_roles", False) else None,
+                        group_pair=paired if getattr(args, "batch_group_class", False) else None,
                         ground_panel=getattr(args, "ground_room_panel", False),
                         lamp_members=getattr(args, "score_lamp_members", False),
                         review_inventory=getattr(args, "review_room_inventory", False),
@@ -829,6 +830,8 @@ def main():
                         help="Let the room scorer select an absolute Kelvin value and direction from the original text.")
     parser.add_argument("--batch-kelvin-roles", action="store_true",
                         help="Score the two independent Kelvin questions in one model forward.")
+    parser.add_argument("--batch-group-class", action="store_true",
+                        help="Score group scope and device class together for immediate room operations.")
     parser.add_argument("--score-room-reads-together", action="store_true",
                         help="Rank all registered read targets in a single V4 target vote after read intent.")
     parser.add_argument("--review-room-inventory", action="store_true",
