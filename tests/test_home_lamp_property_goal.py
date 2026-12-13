@@ -3,7 +3,7 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from home_lamp_property_goal import review_open_kelvin, select_immediate_lamp_goals
+from home_lamp_property_goal import review_open_kelvin, select_immediate_lamp_goals, verify_complete_lamp_goal
 
 
 class Votes:
@@ -62,6 +62,21 @@ class LampPropertyGoalTest(unittest.TestCase):
         self.assertEqual(scorer.specs[0][0]["房间其他设备"], ["台灯"])
         self.assertEqual(list(scorer.specs[0][2]), list(reversed(scorer.specs[2][2])))
         self.assertNotIn("room_kelvin", self.prior)
+
+    def test_plan_review_checks_completeness_and_explicit_direction_against_the_observation(self):
+        raw = "把阅读灯打开，色温降到4380K"
+        advice = dict(target="lamp-2", room_kelvin={"before": 4000, "goal": 4380})
+        for votes, expected in [
+            (("complete", "complete", "set", "raise"), True),
+            (("complete", "missing", "set", "set"), False),
+            (("complete", "complete", "lower", "set"), False),
+            (("complete", "complete", "delta", "delta"), False),
+        ]:
+            scorer = Votes(votes)
+            self.assertEqual(verify_complete_lamp_goal(scorer, raw, self.room, advice), (expected, 42))
+            self.assertEqual(scorer.specs[0][0]["员工完整原话"], raw)
+            self.assertEqual(scorer.specs[0][0]["操作前"]["色温K"], 4000)
+            self.assertEqual(list(scorer.specs[0][2]), list(reversed(scorer.specs[1][2])))
 
     def test_already_on_does_not_propose_another_power_write(self):
         self.row["state"]["power"] = True

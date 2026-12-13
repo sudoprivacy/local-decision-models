@@ -90,6 +90,33 @@ def select_immediate_lamp_goals(scorer, text, room, catalog):
     return result, cost
 
 
+def verify_complete_lamp_goal(scorer, text, room, advice):
+    """Check whether the proposed final state satisfies every instruction, including Kelvin direction."""
+    from home_room_kelvin import kelvin_meaning_question, kelvin_mode_question
+
+    target = advice["target"]
+    row, = [device for device in room["devices"] if device["label"] == target]
+    name = row.get("display_name") or target
+    before, goal = advice["room_kelvin"]["before"], advice["room_kelvin"]["goal"]
+    state = {"员工完整原话": text, "准备执行的全部动作": [f"让{name}处于开启状态", f"让同一盏灯的色温为{goal} K"],
+             "操作前": {"灯": name, "电源开启": row["state"]["power"], "色温K": before},
+             "执行后其他灯、面板、窗帘、亮度": "全部保持原样；这两项目标之后不再有后续动作"}
+    options = {"complete": "完全符合。原话要求现在开这一盏灯并设定这个色温，做完就可结束",
+               "missing": "没有完成全部要求。还需要改亮度、另一设备、条件或后续步骤",
+               "extra": "计划多做了。原话只要求一项、作用在不同对象上或禁止其中一步",
+               "different": "最终读数、调整方向、差额、顺序或最终开关不同",
+               "passive": "本次不应实际操作，属于咨询、引述、延迟、取消或意思不明"}
+    question = "逐项对照完整原话。如果只执行给出的计划就结束，结果如何？"
+    votes, elapsed = scorer.option_votes([(state, question, options), (state, question, dict(reversed(options.items()))),
+                                          kelvin_mode_question(text, name), kelvin_meaning_question(text, name)], "default")
+    normal, reverse, mode, meaning = votes
+    roles = {mode, meaning}
+    approved = (normal == reverse == "complete" and roles <= {"set", "lower", "raise"}
+                and not ("lower" in roles and goal > before) and not ("raise" in roles and goal < before)
+                and roles != {"lower", "raise"})
+    return approved, elapsed
+
+
 def review_open_kelvin(scorer, text, room, prior, registered_kelvins, adapter="default", *,
                        review_named_clarification=False):
     """Review the original room-selected target and return an optional typed amendment plus its cost."""
