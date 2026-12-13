@@ -232,3 +232,35 @@ def test_model_can_decline_a_lamp_power_goal_for_either_wording(monkeypatch, raw
                               member_batch=unexpected_group_vote, use_member_direction=True)
     assert calls == ["scope", "target", "goal"] + (["device"] if vote == "other" else [])
     assert plan["action"] == "clarify" and plan["inference_ms"] == len(calls)
+
+
+@pytest.mark.parametrize(("device_vote", "expected"), [("dim", "dim"), ("turn_on", "turn_on"), ("keep", "turn_on")])
+def test_satisfied_power_review_preserves_remaining_brightness(monkeypatch, device_vote, expected):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    from home_room_selection import select_room_action
+
+    raw = "阅读灯开起来，顺便把亮度设为42%"
+    room = {"observed_at": "2026-01-01T00:00:00Z", "devices": [
+        {"label": label, "display_name": name, "product_type": 3, "online": True,
+         "state": {"power": True, "brightness_percent": 57}}
+        for label, name in (("A", "阅读灯"), ("B", "壁灯"))]}
+
+    def choose(state, question, options):
+        assert state.get("用户原话", state.get("员工原话")) == raw
+        if set(options) == {True, False}:
+            return False, 1
+        if "A" in options:
+            return "A", 1
+        if "compound" in options:
+            return "turn_on", 1
+        assert "dim" in options and set(state["设备"]) == {"A", "B"}
+        return device_vote, 1
+
+    def members(text, names):
+        assert text == raw and names == ["阅读灯", "壁灯"]
+        return ["turn_on", "preserve"], 1
+
+    plan = select_room_action(raw, room, choose, include_inventory=False, include_groups=True,
+                              panel_purpose="operate", lamp_members=True, member_batch=members,
+                              use_member_direction=True)
+    assert (plan["target"], plan["action"], plan["inference_ms"]) == ("A", expected, 5)

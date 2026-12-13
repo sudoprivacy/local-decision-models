@@ -600,7 +600,15 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
                 )
                 elapsed += cost
                 if goal in ("turn_on", "turn_off"):
-                    return verify_single_lamp_scope(text, snapshot, choose, member_batch, target, goal, elapsed + scope_ms)
+                    plan = verify_single_lamp_scope(text, snapshot, choose, member_batch, target, goal, elapsed + scope_ms)
+                    if goal == "turn_on" and power is True and plan["action"] == goal and plan["target"] == target:
+                        # The power requirement is satisfied. Check the full request for
+                        # a remaining brightness change before normalizing it to keep.
+                        remaining, cost = choose(context, question, options)
+                        plan["inference_ms"] += cost
+                        if remaining in ("brighten", "dim"):
+                            plan["action"] = remaining
+                    return plan
                 if goal == "compound":
                     return {"target": None, "action": "clarify", "inference_ms": elapsed + scope_ms}
         elif backlight and kinds[target] in (7, 13):
