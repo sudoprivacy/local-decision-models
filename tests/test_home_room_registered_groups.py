@@ -3,6 +3,41 @@ import pytest
 from home_room_selection import lamp_scope_vote, select_power_group
 
 
+@pytest.mark.parametrize("is_group", [True, False])
+def test_scope_and_target_batch_preserves_only_the_required_votes(is_group):
+    from home_room_selection import SPECIAL, group_scope_question, select_room_action
+
+    raw = "  请处理会客区的灯。  "
+    room = {"observed_at": "2026-12-14T00:00:00+00:00", "devices": [
+        {"label": name, "product_type": 3, "state": {"power": True}, "online": True}
+        for name in ("甲灯", "乙灯")
+    ]}
+    seen = []
+
+    def choose(state, question, options):
+        assert raw in state.values()
+        if "lamp" in options:
+            return "other", 3
+        assert "keep" in options
+        return "keep", 3
+
+    def pair(scope, target):
+        assert scope == group_scope_question(raw, False)
+        assert target[0]["用户原话"] == raw
+        assert list(target[2]) == ["甲灯", "乙灯", *SPECIAL]
+        def votes():
+            yield is_group
+            seen.append("target")
+            yield "甲灯"
+        return votes(), 7
+
+    result = select_room_action(raw, room, choose, include_inventory=False, include_groups=True,
+                                panel_purpose="operate", direction_pair=pair)
+    assert seen == ([] if is_group else ["target"])
+    assert result["action"] == ("clarify" if is_group else "keep")
+    assert result["inference_ms"] == 10
+
+
 def device(label, kind, alias=None):
     return {"label": label, "product_type": kind, **({"display_name": alias} if alias else {})}
 

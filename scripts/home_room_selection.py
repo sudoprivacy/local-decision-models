@@ -535,6 +535,8 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
         display = label if alias == label else f"{alias}（{label}）"
         devices[label] = "选择" + display
     question = "根据全室状态，应该针对哪台设备，还是需要其他处理？"
+    target_question = (inputs, question, {**devices, **SPECIAL})
+    target_votes = None
     scope_ms = 0
     groups_available = include_groups and bool(room_power_groups(snapshot))
     if completed_power_changes is not None:
@@ -561,6 +563,11 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
             votes, scope_ms = group_pair(question_spec, group_device_class_question(text))
             group_votes = iter(votes)
             batch_scope = next(group_votes)
+        elif direction_pair is not None and panel_purpose == "operate" and not include_inventory:
+            # Both questions use the default adapter. A group never consumes the target vote.
+            votes, scope_ms = direction_pair(question_spec, target_question)
+            target_votes = iter(votes)
+            batch_scope = next(target_votes)
         else:
             batch_scope, scope_ms = choose(*question_spec)
         # A fully qualified contact address bounds the request to one channel.
@@ -590,7 +597,10 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
                 return read_selected_device(text, scope, state, kinds, choose, scope_ms)
         if scope not in scopes:
             raise ValueError("unknown room scope")
-    target, elapsed = choose(inputs, question, {**devices, **SPECIAL})
+    if target_votes is None:
+        target, elapsed = choose(*target_question)
+    else:
+        target, elapsed = next(target_votes), 0
     action = target
     declined_kelvin = False
     if target in kinds:
