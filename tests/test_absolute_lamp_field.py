@@ -65,7 +65,7 @@ def office(tmp_path, monkeypatch):
             out, trace = io.StringIO(), io.StringIO()
             with monkeypatch.context() as m, contextlib.redirect_stdout(out), contextlib.redirect_stderr(trace):
                 m.setattr(sys, "stdin", io.StringIO(input.decode()))
-                code = field_cli.run(field, command[len(cfg["lamp_cli"]):])
+                code = field_cli.run(field, command[len(cfg["lamp_cli"]):], overlap_state_reads=True)
             return subprocess.CompletedProcess(command, code, out.getvalue().encode(), trace.getvalue().encode())
 
         def call_device(config, *args):
@@ -134,6 +134,25 @@ def test_absolute_off_after_five_minutes_uses_current_brightness(office):
     with pytest.raises(DomainError, match="lamp_confirmation_mismatch"):
         legacy("restore", confirmation=old)
     assert gw.mock_commands_sent == 2
+
+
+def test_change_between_initial_and_final_native_check_prevents_write(office, monkeypatch):
+    gateway, turn, _, _ = office
+    gateway.nodes[0]["params"]["p"] = False
+    respond = gateway.respond
+    node_reads = []
+
+    def change_power(request):
+        if request["method"] == "gateway_get.node":
+            node_reads.append(request["params"]["id"])
+            if len(node_reads) == 2:
+                gateway.nodes[0]["params"]["p"] = True
+        return respond(request)
+
+    monkeypatch.setattr(gateway, "respond", change_power)
+    assert turn("changed", "打开测试灯", False, "turn_on")["executed"] is None
+    assert node_reads == [101, 101]
+    assert gateway.mock_commands_sent == 0
 
 
 def test_pending_native_write_cannot_be_superseded(office):
