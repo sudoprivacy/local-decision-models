@@ -12,20 +12,28 @@ ROOM = {"observed_at": "2026-12-10T07:00:00Z", "devices": [
 COMPLETED = [{"label": "灯1", "before": False, "after": True}]
 
 
-@pytest.mark.parametrize("raw", ["打开灯1", "  灯1给我点亮吧  ", "让灯1稍微亮点儿"])
-def test_selected_lamp_uses_one_action_menu_for_different_wording(raw, monkeypatch):
+@pytest.mark.parametrize(("raw", "power_only", "action"), [
+    ("打开灯1", True, "keep"), ("  灯1给我点亮吧  ", True, "keep"),
+    ("让灯1稍微亮点儿", False, "brighten"), ("打开灯1", False, "clarify"),
+])
+def test_selected_lamp_uses_model_scope_for_different_wording(raw, power_only, action, monkeypatch):
     import home_room_selection as selection
 
     def unexpected_parser(*args):
         pytest.fail("The room scorer used the legacy power command parser")
 
     monkeypatch.setattr(selection, "named_lamp_power_observation", unexpected_parser)
-    choose = Mock(side_effect=[("灯1", 3), ("brighten", 5)])
+    choose = Mock(side_effect=[("灯1", 3), (power_only, 2), (action, 5)])
     decision = selection.select_room_action(raw, ROOM, choose, include_inventory=False, panel_purpose="operate")
-    assert decision == {"target": "灯1", "action": "brighten", "inference_ms": 8}
+    assert decision == {"target": "灯1", "action": action, "inference_ms": 10}
+    assert choose.call_args_list[1].args[0]["员工原话"] == raw
     context, _, options = choose.call_args.args
-    assert context["员工原话"] == raw and context["当前读数"]["power"] is True
-    assert {"turn_on", "turn_off", "keep", "brighten", "dim", "warmer", "cooler", "clarify"} <= options.keys()
+    assert raw in context.values()
+    if power_only:
+        assert context["current_power"] == "开"
+        assert set(options) == {"turn_on", "turn_off", "keep", "clarify"}
+    else:
+        assert {"brighten", "dim", "warmer", "cooler"} <= options.keys()
 
 
 @pytest.mark.parametrize(("votes", "result"), [
