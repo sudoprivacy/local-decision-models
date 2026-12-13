@@ -647,7 +647,7 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
                     if power_only is True:
                         if use_member_direction and member_batch and groups_available:
                             return verify_single_lamp_scope(text, snapshot, choose, member_batch,
-                                                            target, None, scope_ms + elapsed)
+                                                            target, None, scope_ms + elapsed, choose_pair=choose_pair)
                         lamp = {"user_request": text, "device": name, "current_power": "开" if power else "关"}
                 if lamp is not None:
                     context = lamp
@@ -688,20 +688,51 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
     return {"target": target, "action": action, "inference_ms": scope_ms + elapsed}
 
 
-def verify_single_lamp_scope(text, snapshot, choose, member_batch, target, action, elapsed):
+def resolve_single_power_disagreement(text, lamps, target, choose, choose_pair):
+    names = {row["label"]: row.get("display_name", row["label"]) for row in lamps}
+    if target not in names or len(set(names.values())) != len(names):
+        return "clarify", 0
+    # Ask for the object separately from the complete resulting operation. This
+    # lets the second vote reject a partial action or a request about another lamp.
+    options = {label: "员工明确要求改变「" + name + "」的电源" for label, name in names.items()}
+    options[None] = "没有唯一一盏应执行电源指令，或这次要做别的事"
+    affected = ({"员工原话": text, "本房间登记的灯": list(names.values())},
+                "只看原话，哪一盏灯被要求现在开或关？留着不动的灯不算，已经处于所需状态的灯仍算请求对象。",
+                options)
+    name = names[target]
+    plan = ({"员工原话": text, "待核对的灯": name,
+             "其他会保持原状的灯": [other for label, other in names.items() if label != target]},
+            "哪项完整表达这句话对设备的要求？只要还要操作另一台设备，就选其他要求。",
+            {"turn_on": f"只把「{name}」的电源设为开，其余保持原状。",
+             "turn_off": f"只把「{name}」的电源设为关，其余保持原状。",
+             "other": "操作其他设备、还有其他操作、只询问或没有明确的即时开关要求。"})
+    if choose_pair is None:
+        selected, first = choose(*affected)
+        direction, second = choose(*plan)
+        cost = first + second
+    else:
+        votes, cost = choose_pair(affected, plan)
+        selected, direction = votes
+    if selected == target and direction in ("turn_on", "turn_off"):
+        return direction, cost
+    return "clarify", cost
+
+
+def verify_single_lamp_scope(text, snapshot, choose, member_batch, target, action, elapsed, *, choose_pair=None):
     lamps = [row for row in snapshot["devices"] if row["product_type"] == 3]
     names = [row.get("display_name", row["label"]) for row in lamps]
     votes, cost = member_batch(text, names)
     votes = list(votes)
     elapsed += cost
     proposed = {row["label"]: role for row, role in zip(lamps, votes, strict=True) if role != "preserve"}
-    # With a confirmed single-lamp power intent, the member vote supplies
-    # the direction. An extra or different target conflicts with that intent.
+    # A unanimous member vote already supplies both the target and direction.
     if action is None:
         direction = proposed.get(target)
-        if len(proposed) == 1 and direction in ("turn_on", "turn_off"):
-            return {"target": target, "action": direction, "inference_ms": elapsed}
-        return {"target": "clarify", "action": "clarify", "inference_ms": elapsed}
+        if len(proposed) != 1 or direction not in ("turn_on", "turn_off"):
+            direction, cost = resolve_single_power_disagreement(text, lamps, target, choose, choose_pair)
+            elapsed += cost
+        return {"target": target if direction != "clarify" else "clarify",
+                "action": direction, "inference_ms": elapsed}
     if proposed == {target: action}:
         return {"target": target, "action": action, "inference_ms": elapsed}
     if len(proposed) >= 2 and set(proposed.values()) == {action}:

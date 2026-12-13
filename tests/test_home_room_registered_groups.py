@@ -427,6 +427,9 @@ def test_single_power_intent_uses_one_full_member_vote(roles, expected):
         {"label": "乙", "display_name": "木纹灯", "product_type": 3, "online": True, "state": {"power": True}},
     ]}
     stages = [False, "甲", True]
+    contested = expected == "clarify"
+    if contested:
+        stages.extend([None, "other"])
     def choose(inputs, prompt, choices):
         answer = stages.pop(0)
         assert answer in choices
@@ -441,4 +444,27 @@ def test_single_power_intent_uses_one_full_member_vote(roles, expected):
                                 panel_purpose="operate", member_batch=members, use_member_direction=True)
     assert seen == [(raw, ["壁架灯", "木纹灯"])]
     assert not stages
-    assert result == {"target": "clarify" if expected == "clarify" else "甲", "action": expected, "inference_ms": 16}
+    assert result == {"target": "clarify" if contested else "甲", "action": expected,
+                      "inference_ms": 22 if contested else 16}
+
+
+@pytest.mark.parametrize(("votes", "wanted"), [
+    (["乙", "turn_off"], "turn_off"), (["乙", "turn_on"], "turn_on"),
+    (["甲", "turn_off"], "clarify"), (["乙", "other"], "clarify"),
+    ([None, "turn_off"], "clarify"),
+])
+def test_contested_power_requires_agreement_on_target_and_complete_action(votes, wanted):
+    from home_room_selection import verify_single_lamp_scope
+
+    raw = " 留着书架灯，只熄玄关灯。 "
+    room = {"devices": [device("甲", 3, "书架灯"), device("乙", 3, "玄关灯")]}
+    def pair(affected, plan):
+        assert affected[0]["员工原话"] == plan[0]["员工原话"] == raw
+        assert list(affected[2]) == ["甲", "乙", None]
+        assert plan[0]["待核对的灯"] == "玄关灯" and plan[0]["其他会保持原状的灯"] == ["书架灯"]
+        return iter(votes), 5
+
+    result = verify_single_lamp_scope(raw, room, None, lambda *_: (["turn_off", "preserve"], 4),
+                                      "乙", None, 1, choose_pair=pair)
+    assert result == {"target": "乙" if wanted != "clarify" else "clarify",
+                      "action": wanted, "inference_ms": 10}
