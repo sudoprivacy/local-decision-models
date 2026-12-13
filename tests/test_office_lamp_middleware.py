@@ -1636,6 +1636,30 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
             self.assertEqual(json.loads(body)["latest_change"], "灯2")
 
 
+        # Legacy rooms omit web handles. At confirmation and again after the
+        # signed write, the catalog is a new read shared by both selected lamps.
+        legacy = {k: v for k, v in room.items() if k != "lamp_bindings"}
+        next_rows = [dict(row, state={"power": True}) for row in rows]
+        def snapshot(*_, **kw):
+            now = datetime.now(timezone.utc).isoformat()
+            current = next_rows if field.called else rows
+            if kw.get("named_inventory"):
+                return dict(devices=current, observed_at=now, lamp_bindings=room["lamp_bindings"])
+            self.assertTrue(kw.get("room"))
+            return dict(legacy, devices=current, observed_at=now)
+        def score(request, sample, text, **kw):
+            self.assertEqual(text, raw)
+            return {**result, "observed_at": sample["observed_at"]}
+        field.reset_mock()
+        legacy_read = Mock(side_effect=snapshot)
+        with patch.dict(ns, read_status=legacy_read, score_room=score, request_lamp=field):
+            reply = ns["execute_room_batch"](SimpleNamespace(model=model), policy, "legacy-catalog", [],
+                                             reviewed_plan=plan).result[0]
+        field.assert_called_once()
+        self.assertEqual(reply.response_metadata["office_batch_readback"]["status"], "verified")
+        self.assertEqual([bool(c.kwargs.get("named_inventory")) for c in legacy_read.call_args_list],
+                         [False, True, False, True])
+
         # A reviewed v5 proposal keeps its original format even when the usual
         # protocol order would prefer v6 (or fall back to v4 on an older worker).
         import httpx
