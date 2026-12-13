@@ -349,3 +349,62 @@ def test_single_power_selection_checks_all_members_before_it_can_write(votes, ac
     assert result["inference_ms"] == (15 if accepted == "group" else 11)
     if accepted == "group":
         assert result["members"] == ["A", "B"]
+
+
+@pytest.mark.parametrize(("device_class", "members_found", "exact", "expected"), [
+    ("lamp", True, True, "turn_off"), ("lamp", True, False, "clarify"),
+    ("lamp", False, False, "clarify"), ("other", False, False, "clarify"),
+])
+def test_direction_pair_requires_lamp_members_and_exact_review(device_class, members_found, exact, expected):
+    from home_room_selection import group_device_class_question, lamp_direction_question
+
+    raw = "  只处理这两盏。  "
+    room = {"devices": [device("甲", 3, "灯带1"), device("乙", 3, "灯带2")]}
+    consumed = []
+
+    def pair(first, second):
+        assert first == group_device_class_question(raw)
+        assert second == lamp_direction_question(raw)
+        def votes():
+            yield device_class
+            assert device_class == "lamp" and members_found
+            consumed.append("direction")
+            yield "turn_off"
+        return votes(), 7
+
+    def members(text, names, *, direction):
+        assert text == raw and names == ["灯带1", "灯带2"]
+        return ([direction()] * 2 if members_found else ["unclear"] * 2), 4
+
+    def verify(state, question, choices):
+        assert state["员工原话"] == raw and "exact" in choices
+        consumed.append("review")
+        return ("exact" if exact else "different"), 3
+
+    actual = select_power_group(raw, room, verify, member_batch=members,
+                               use_member_direction=True, direction_pair=pair)
+    assert actual["action"] == expected
+    assert consumed == (["direction", "review"] if members_found else [])
+    assert actual["inference_ms"] == (7 if device_class == "other" else 14 if members_found else 11)
+
+
+@pytest.mark.parametrize(("relation", "reference", "goals"), [
+    ("all", (), ["turn_on", "turn_on"]), ("none", (), ["unclear", "unclear"]),
+    ("only", ("乙",), ["preserve", "turn_on"]), ("except", ("乙",), ["turn_on", "preserve"]),
+])
+def test_deferred_reference_uses_the_same_member_questions_only_when_needed(relation, reference, goals):
+    from home_lamp_relation import reference_options, relation_questions
+    from home_room_selection import lamp_relation_vote
+
+    raw, names = "  员工的完整原话。  ", ["甲", "乙"]
+    expected = relation_questions(raw, names, reference_options(names))
+    seen = []
+    def batch(rows):
+        assert len(rows) == 1
+        index = len(seen)
+        seen.append(rows[0])
+        return iter([(relation, reference)[index]]), 5
+    actions, ms = lamp_relation_vote(raw, names, batch, lambda *_: ("turn_on", 2), defer_reference=True)
+    assert actions == goals
+    assert seen == list(expected[:2 if relation in ("only", "except") else 1])
+    assert ms == 5 * len(seen) + (0 if relation == "none" else 2)

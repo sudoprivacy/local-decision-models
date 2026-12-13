@@ -107,18 +107,22 @@ def lamp_scope_vote(text, names, batch, choose):
     return lamp_direction_vote(text, roles, elapsed, choose)
 
 
-def lamp_direction_vote(text, roles, elapsed, choose):
-    direction, cost = choose(
+def lamp_direction_question(text):
+    return (
         {"员工原话": text},
         "对这次明确要求操作的灯具，员工想怎样改变电源？只选本次统一要求的方向。",
         {"turn_on": "现在开灯", "turn_off": "现在关灯", "unclear": "方向不明确、各灯不同或没有即时开关请求"},
     )
+
+
+def lamp_direction_vote(text, roles, elapsed, choose):
+    direction, cost = choose(*lamp_direction_question(text))
     if direction not in {"turn_on", "turn_off", "unclear"}:
         raise ValueError("Unknown power direction")
     return [direction if role == "included" else "preserve" for role in roles], elapsed + cost
 
 
-def lamp_relation_vote(text, names, batch, choose, *, demo_name=None):
+def lamp_relation_vote(text, names, batch, choose, *, demo_name=None, defer_reference=False):
     from home_lamp_relation import reference_options, relation_questions, resolve
 
     # Keep canonical binding names for resolution; expose the registered role
@@ -128,12 +132,19 @@ def lamp_relation_vote(text, names, batch, choose, *, demo_name=None):
     references = reference_options(names, display=display)
     if references is None:
         return lamp_scope_vote(text, descriptions, batch, choose)
-    votes, elapsed = batch(relation_questions(text, descriptions, references))
+    questions = relation_questions(text, descriptions, references)
+    votes, elapsed = batch(questions[:1] if defer_reference else questions)
     ordered = iter(votes)
     relation = next(ordered)
     if relation not in ("all", "only", "except", "none"):
         raise ValueError("Unknown lamp scope relation")
-    reference = next(ordered) if relation in ("only", "except") else ()
+    reference = ()
+    if relation in ("only", "except"):
+        if defer_reference:
+            votes, cost = batch(questions[1:])
+            ordered = iter(votes)
+            elapsed += cost
+        reference = next(ordered)
     if reference not in references:
         raise ValueError("Unknown lamp scope reference")
     members = resolve(names, relation, reference)
@@ -180,26 +191,41 @@ def lamp_group_by_member(text, snapshot, groups, choose, member_batch=None, *, a
     return "clarify", None, elapsed
 
 
-def select_power_group(text, snapshot, choose, *, lamp_members=False, review_all_lamps=False, member_batch=None,
-                       use_member_direction=False):
-    """Score all registered scopes, then score the requested action on that scope."""
-    groups = room_power_groups(snapshot)
-    if not groups:
-        return {"target": "clarify", "action": "clarify", "inference_ms": 0}
+def group_device_class_question(text):
     categories = {"lamp": "照明灯具，包括灯带、筒灯以及有名称的灯具",
                   "panel": "墙面开关面板自身的输出触点",
                   "relay": "明确指名继电器或双路控制器这类实体及其输出触点",
                   "unspecified": "只泛指输出、触点、线路，无法确定具体是哪类硬件",
                   "other": "不同类别混合、其他设备、设备自身背光、未指定操作对象或没有即时操作"}
-    requested, class_ms = choose({"员工原话": text},
-                                 "仅从原话判断：要同时操作的是哪一类实体设备？即使现场没有也按原话选。",
-                                 categories)
+    return {"员工原话": text}, "仅从原话判断：要同时操作的是哪一类实体设备？即使现场没有也按原话选。", categories
+
+
+def select_power_group(text, snapshot, choose, *, lamp_members=False, review_all_lamps=False, member_batch=None,
+                       use_member_direction=False, device_class=None, direction_pair=None):
+    """Score all registered scopes, then score the requested action on that scope."""
+    groups = room_power_groups(snapshot)
+    if not groups:
+        return {"target": "clarify", "action": "clarify", "inference_ms": 0}
+    direction = None
+    if direction_pair is not None and member_batch and use_member_direction and device_class is None:
+        # The operational adapter scores both questions. Read the second vote only
+        # after the member adapter identifies lamps that really need a direction.
+        votes, class_ms = direction_pair(group_device_class_question(text), lamp_direction_question(text))
+        votes = iter(votes)
+        requested = next(votes)
+        if requested == "lamp":
+            direction = lambda: next(votes)
+    else:
+        requested, class_ms = choose(*group_device_class_question(text)) if device_class is None else (device_class, 0)
     types = {"lamp": 3, "panel": 13, "relay": 7}
     groups = {name: rows for name, rows in groups.items() if rows[0]["product_type"] == types.get(requested)}
     if not groups:
         return {"target": "clarify", "action": "clarify", "inference_ms": class_ms}
     member_action = None
     if (lamp_members or member_batch) and requested == "lamp":
+        if direction is not None:
+            from functools import partial
+            member_batch = partial(member_batch, direction=direction)
         selected, member_action, elapsed = lamp_group_by_member(
             text, snapshot, groups, choose, member_batch, allow_subsets=use_member_direction
         )
@@ -490,7 +516,7 @@ def read_selected_device(text, target, state, kinds, choose, elapsed):
 def select_room_action(text, snapshot, choose, *, include_inventory=True, include_groups=False,
                        completed_power_changes=None, latest_change=None, ground_kelvin=False, choose_pair=None,
                        panel_purpose=None, lamp_members=False, member_batch=None, use_member_direction=False,
-                       direct_read_target=False):
+                       direct_read_target=False, group_pair=None, direction_pair=None):
     state, kinds = room_state(snapshot)
     backlight = panel_purpose is None and "背光" in text
     if backlight or panel_purpose is not None:
@@ -522,21 +548,30 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
         if scope == "group" and groups_available:
             answer = select_power_group(text, snapshot, choose, lamp_members=lamp_members,
                                         review_all_lamps=panel_purpose == "operate", member_batch=member_batch,
-                                       use_member_direction=use_member_direction)
+                                       use_member_direction=use_member_direction, direction_pair=direction_pair)
             answer["inference_ms"] += scope_ms
             return answer
         if scope != "ordinary":
             return {"target": None, "action": "clarify", "inference_ms": scope_ms}
     elif groups_available:
         # Use the member-trained scope prompt only on the member-scoring path.
-        batch_scope, scope_ms = choose(*group_scope_question(text, lamp_members and panel_purpose is not None))
+        question_spec = group_scope_question(text, lamp_members and panel_purpose is not None)
+        group_votes = None
+        if group_pair is not None and panel_purpose == "operate":
+            votes, scope_ms = group_pair(question_spec, group_device_class_question(text))
+            group_votes = iter(votes)
+            batch_scope = next(group_votes)
+        else:
+            batch_scope, scope_ms = choose(*question_spec)
         # A fully qualified contact address bounds the request to one channel.
         # Keep target and action scoring on the original utterance for that address.
         exact_contact = panel_purpose is None and CONTACT_REQUEST.fullmatch(text.strip())
         if batch_scope is True and not exact_contact:
             batch = select_power_group(text, snapshot, choose, lamp_members=lamp_members,
                                        review_all_lamps=panel_purpose == "operate", member_batch=member_batch,
-                                       use_member_direction=use_member_direction)
+                                       use_member_direction=use_member_direction,
+                                       device_class=next(group_votes) if group_votes is not None else None,
+                                       direction_pair=direction_pair)
             batch["inference_ms"] += scope_ms
             return batch
     if include_inventory:

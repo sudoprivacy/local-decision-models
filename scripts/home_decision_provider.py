@@ -244,7 +244,7 @@ class Scorer:
             from home_prefill_graph import enable_prefill_graph
 
             enable_prefill_graph(engine.model)
-        if getattr(self.args, "batch_kelvin_roles", False):
+        if getattr(self.args, "batch_kelvin_roles", False) or getattr(self.args, "batch_group_class", False):
             engine.max_batch_size = 2
         if getattr(self.args, "purpose_adapter", None) is not None:
             from home_room_adapters import RoomAdapters
@@ -388,16 +388,18 @@ class Scorer:
             elapsed += cost
             return votes, cost
 
-        def members(raw, names):
+        def members(raw, names, *, direction=None):
             from home_room_selection import lamp_member_question, lamp_relation_vote, lamp_scope_vote
 
+            choose_direction = choose if direction is None else lambda *_: (direction(), 0)
             if getattr(self.args, "relation_members", False):
                 bound = [row.get("display_name", row["label"]) for row in snapshot["devices"]
                          if row["product_type"] == 3 and row.get("demo_lamp") is True]
                 demo_name = bound[0] if len(bound) == 1 else None
-                return lamp_relation_vote(raw, names, member_votes, choose, demo_name=demo_name)
+                return lamp_relation_vote(raw, names, member_votes, choose_direction, demo_name=demo_name,
+                                          defer_reference=getattr(self.args, "defer_lamp_reference", False))
             if getattr(self.args, "scope_only_members", False):
-                return lamp_scope_vote(raw, names, member_votes, choose)
+                return lamp_scope_vote(raw, names, member_votes, choose_direction)
             return member_votes([lamp_member_question(raw, names, name) for name in names])
 
         room = {"observed_at": snapshot["observed_at"], "devices": snapshot["devices"]}
@@ -415,6 +417,8 @@ class Scorer:
                         ground_kelvin=getattr(args, "ground_room_kelvin", False),
                         choose_purpose=partial(choose, purpose=True) if getattr(args, "purpose_adapter", None) else None,
                         choose_pair=paired if getattr(args, "batch_kelvin_roles", False) else None,
+                        group_pair=paired if getattr(args, "batch_group_class", False) else None,
+                        direction_pair=paired if getattr(args, "batch_group_direction", False) else None,
                         ground_panel=getattr(args, "ground_room_panel", False),
                         lamp_members=getattr(args, "score_lamp_members", False),
                         review_inventory=getattr(args, "review_room_inventory", False),
@@ -773,6 +777,10 @@ def main():
                         help="score the addressed panel part and desired state from the employee utterance")
     parser.add_argument("--ground-room-kelvin", action="store_true",
                         help="Let the room scorer select an absolute Kelvin value and direction from the original text.")
+    parser.add_argument("--defer-lamp-reference", action="store_true",
+                        help="Score a named lamp reference only when the member model needs one")
+    parser.add_argument("--batch-group-direction", action="store_true",
+                        help="Score group device class and uniform lamp power direction together")
     parser.add_argument("--batch-kelvin-roles", action="store_true",
                         help="Score the two independent Kelvin questions in one model forward.")
     parser.add_argument("--score-room-reads-together", action="store_true",
