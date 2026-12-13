@@ -1190,6 +1190,37 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
                 ns["score_room"](object(), snap, raw, require_groups=True, **kwargs)
             failed.assert_called_once()
 
+    def test_lamp_goal_negotiation_keeps_raw_text_and_registered_values(self):
+        import httpx
+        from openai import BadRequestError
+        from unittest.mock import Mock
+
+        ns = self.route.__globals__
+        snap = {"observed_at": "2026-12-11T01:00:00Z", "devices": []}
+        raw = "  先把阅读灯打开，再帮我设成4380 K。 "
+        choices = {"灯1": "device_range", "灯2": [2700, 4000]}
+        context = ns["room_capability_context"](
+            {"property_control": True, "property_web_score_key_file": "fixture", "lamp_kelvin_choices": choices}, raw)
+        detail = "unsupported residential observation schema"
+        error = BadRequestError(detail, response=httpx.Response(400, request=httpx.Request("POST", "http://localhost")),
+                                body={"message": detail})
+        final = SimpleNamespace(text=json.dumps(dict(mode="advice", model="home-decision-9b", executed=False,
+            observed_at=snap["observed_at"], inference_ms=5, action="keep", target="灯1")))
+        for refusals, selected in ((1, "lamp_goals"), (2, "v5")):
+            with self.subTest(selected=selected):
+                score = Mock(side_effect=[error] * refusals + [final])
+                with patch.dict(ns, score_advice=score):
+                    decision = ns["score_room"](object(), snap, raw, require_groups=True, events={}, **context)
+                self.assertEqual(decision["room_model_format"], selected)
+                self.assertEqual(decision["compound_kelvin_supported"], selected == "lamp_goals")
+                for call in score.call_args_list:
+                    schema, encoded = call.args[1].split("\n", 1)
+                    observation = json.loads(encoded)
+                    self.assertEqual(call.args[2], raw)
+                    self.assertEqual(observation["observed_at"], snap["observed_at"])
+                    self.assertEqual(observation.get("lamp_kelvin_choices"),
+                                     choices if schema == "residential.room.lamp_goals.v1" else None)
+
     def test_brightness_negotiation_preserves_employee_text_and_history_on_v4(self):
         import httpx
         from openai import BadRequestError

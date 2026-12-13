@@ -78,14 +78,15 @@ def open_kelvin_command(text):
         return m[1], "color_temperature_kelvin", int(m[2])
 
 
-def property_command(text):
+def property_command(text, *, allow_kelvin=True):
     """Parse one explicit, absolute device-property request, including its unit."""
     if not isinstance(text, str) or len(text) > 150:
         return None
     text = text.strip()
-    compound = open_kelvin_command(text)
-    if compound:
-        return compound
+    if allow_kelvin:
+        compound = open_kelvin_command(text)
+        if compound:
+            return compound
     backlight = re.fullmatch(
         r"(?:请)?(打开|关闭)(?:办公室(?:的)?)?((?:开关面板|双路继电器)[1-9][0-9]?)(?:的)?背光[。！!]?", text
     )
@@ -98,6 +99,8 @@ def property_command(text):
     if not lamp or lamp[1] != lamp[1].strip():
         return None
     prop = "brightness_percent" if lamp[2] == "亮度" else "color_temperature_kelvin"
+    if prop == "color_temperature_kelvin" and not allow_kelvin:
+        return None
     if (prop == "brightness_percent") != (lamp[4] in ("%", "％")):
         return None
     value = int(lamp[3])

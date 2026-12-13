@@ -360,4 +360,6 @@ def test_review_issue_activate_kelvin_and_preserve_running_grant(site, monkeypat
     effective = property_policy(turn)
     assert effective["properties"][0] == strip and effective["expires_at"] == doc["expires_at"]
     assert effective["properties"][1]["values"] == [2700, 4000, 4500]
+    assert json.loads(binding.read_bytes())["lamp_kelvin_choices"] == {
+        strip["label"]: [2700, 6500], lamps[1]["label"]: [2700, 4000, 4500]}
     assert path.read_bytes() == original and set(stopped) == {"turn"}

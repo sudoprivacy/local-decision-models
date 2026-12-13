@@ -107,6 +107,14 @@ def activate(binding_path, candidate):
 
                 contacts = channel_policy(turn)["contacts"]
                 binding["room_batch_contacts"] = [[r["label"], r["channel"]] for r in contacts]
+            if family == "property":
+                from site_property_turn import property_policy
+
+                properties = property_policy(turn)["properties"]
+                binding["lamp_kelvin_choices"] = {
+                    r["label"]: "device_range" if r.get("use_device_range") else sorted(r["values"])
+                    for r in properties if r["property"] == "color_temperature_kelvin"
+                }
             score_key = family + "_web_score_key_file"
             if family == "curtain" and "web_score_key_file" not in pending[section]:
                 # A site-scored curtain calls the registered model from the field service.

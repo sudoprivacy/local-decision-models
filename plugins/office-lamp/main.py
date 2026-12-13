@@ -880,6 +880,9 @@ def request_property(policy, message, text, rows, row, decision, *, prepare_kelv
                 or type(selected["before"]) is not int or selected["before"] != row["state"].get("color_temperature_kelvin")):
             return "模型的色温建议与本次灯具读数不一致。"
         command = (row.get("display_name"), "color_temperature_kelvin", selected["goal"])
+    elif decision.get("room_model_format") == "lamp_goals":
+        # Kelvin belongs to the room scorer; retain the older field formats for unrelated properties.
+        command = property_command(text, allow_kelvin=False)
     elif decision.get("compound_kelvin_supported"):
         # The typed room model supplies the selected property and value itself.
         return None
@@ -1719,10 +1722,13 @@ def room_capability_context(policy, text):
         if type(step) is not int or not 1 <= step <= 100:
             raise ValueError("Invalid registered brightness step")
         context["brightness"] = {"step_pp": step, "amounts": brightness_mentions(text)}
+        if policy.get("lamp_kelvin_choices"):
+            context["kelvin_choices"] = policy["lamp_kelvin_choices"]
     return context
 
 
-def score_room(request, snapshot, text, *, require_groups, events=None, latest=None, legacy_writer=False, brightness=None, catalog=None, reviewed_format=None):
+def score_room(request, snapshot, text, *, require_groups, events=None, latest=None, legacy_writer=False,
+               brightness=None, catalog=None, reviewed_format=None, kelvin_choices=None):
     model_room = {"devices": snapshot["devices"], "observed_at": snapshot["observed_at"]}
     versions = ["v4"]
     if events is None:
@@ -1732,6 +1738,8 @@ def score_room(request, snapshot, text, *, require_groups, events=None, latest=N
             versions.append("v2")
     if brightness is not None and not legacy_writer:
         versions[:0] = ["v6", "v5"]
+        if kelvin_choices:
+            versions.insert(1, "lamp_goals")
     if catalog is not None:
         versions = ["v5" if brightness is not None else "v4"]
     if reviewed_format is None:
@@ -1744,13 +1752,16 @@ def score_room(request, snapshot, text, *, require_groups, events=None, latest=N
         cache_key = None
     for version in versions:
         observation = model_room
-        if version in ("v4", "v5", "v6"):
+        if version in ("v4", "v5", "v6", "lamp_goals"):
             observation = dict(model_room, completed_power_changes=[event for _, event in (events or {}).values()],
                                latest_change=latest)
-            if version in ("v5", "v6"):
+            if version in ("v5", "v6", "lamp_goals"):
                 observation["brightness_request"] = brightness
         try:
             prefix = f"residential.room.observation.{version}"
+            if version == "lamp_goals":
+                prefix = "residential.room.lamp_goals.v1"
+                observation["lamp_kelvin_choices"] = kelvin_choices
             if catalog is not None:
                 prefix = "residential.room.with_scenes.v1"
                 observation = {"room_schema": version, "room": observation, "catalog": catalog}
@@ -1766,7 +1777,7 @@ def score_room(request, snapshot, text, *, require_groups, events=None, latest=N
             or type(result.get("inference_ms")) is not int or result["inference_ms"] < 0):
         raise ValueError("unmatched room decision")
     result["room_model_format"] = "scenes/" + version if catalog is not None else version
-    result["compound_kelvin_supported"] = version == "v6"
+    result["compound_kelvin_supported"] = version in ("v6", "lamp_goals")
     if cache_key is not None and version != versions[0]:
         remember_room_protocol(cache_key, version)
     return result

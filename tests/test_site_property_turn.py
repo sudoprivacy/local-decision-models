@@ -203,6 +203,13 @@ def employee_room(tmp_path, monkeypatch):
                               config=config, original=original, web=web, turns=turns)
 
 
+def test_kelvin_model_frame_disables_local_kelvin_commands_only():
+    assert scores.property_command("打开办公室阅读灯 色温调到2700K", allow_kelvin=False) is None
+    assert scores.property_command("把阅读灯色温调到2700K", allow_kelvin=False) is None
+    assert scores.property_command("把阅读灯亮度调到50%", allow_kelvin=False) == ("阅读灯", "brightness_percent", 50)
+    assert scores.property_command("关闭开关面板1背光", allow_kelvin=False) == ("开关面板1", "backlight_on", False)
+
+
 def test_property_write_holds_if_second_gateway_verification_fails(employee_room):
     room = employee_room
     checked = []
