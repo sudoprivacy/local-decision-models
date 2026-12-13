@@ -645,6 +645,9 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
                     )
                     elapsed += cost
                     if power_only is True:
+                        if use_member_direction and member_batch and groups_available:
+                            return verify_single_lamp_scope(text, snapshot, choose, member_batch,
+                                                            target, None, scope_ms + elapsed)
                         lamp = {"user_request": text, "device": name, "current_power": "开" if power else "关"}
                 if lamp is not None:
                     context = lamp
@@ -692,6 +695,13 @@ def verify_single_lamp_scope(text, snapshot, choose, member_batch, target, actio
     votes = list(votes)
     elapsed += cost
     proposed = {row["label"]: role for row, role in zip(lamps, votes, strict=True) if role != "preserve"}
+    # With a confirmed single-lamp power intent, the member vote supplies
+    # the direction. An extra or different target conflicts with that intent.
+    if action is None:
+        direction = proposed.get(target)
+        if len(proposed) == 1 and direction in ("turn_on", "turn_off"):
+            return {"target": target, "action": direction, "inference_ms": elapsed}
+        return {"target": "clarify", "action": "clarify", "inference_ms": elapsed}
     if proposed == {target: action}:
         return {"target": target, "action": action, "inference_ms": elapsed}
     if len(proposed) >= 2 and set(proposed.values()) == {action}:

@@ -408,3 +408,37 @@ def test_deferred_reference_uses_the_same_member_questions_only_when_needed(rela
     assert actions == goals
     assert seen == list(expected[:2 if relation in ("only", "except") else 1])
     assert ms == 5 * len(seen) + (0 if relation == "none" else 2)
+
+
+@pytest.mark.parametrize(("roles", "expected"), [
+    (["turn_off", "preserve"], "turn_off"),
+    (["turn_on", "preserve"], "turn_on"),
+    (["turn_off", "turn_off"], "clarify"),
+    (["preserve", "turn_off"], "clarify"),
+    (["unclear", "preserve"], "clarify"),
+    (["preserve", "preserve"], "clarify"),
+])
+def test_single_power_intent_uses_one_full_member_vote(roles, expected):
+    from home_room_selection import select_room_action
+
+    raw = "  只关壁架灯，其他照明保持原样。  "
+    room = {"observed_at": "2026-12-10T08:00:00Z", "devices": [
+        {"label": "甲", "display_name": "壁架灯", "product_type": 3, "online": True, "state": {"power": True}},
+        {"label": "乙", "display_name": "木纹灯", "product_type": 3, "online": True, "state": {"power": True}},
+    ]}
+    stages = [False, "甲", True]
+    def choose(inputs, prompt, choices):
+        answer = stages.pop(0)
+        assert answer in choices
+        return answer, 3
+
+    seen = []
+    def members(text, lamps):
+        seen.append((text, lamps))
+        return iter(roles), 7
+
+    result = select_room_action(raw, room, choose, include_inventory=False, include_groups=True,
+                                panel_purpose="operate", member_batch=members, use_member_direction=True)
+    assert seen == [(raw, ["壁架灯", "木纹灯"])]
+    assert not stages
+    assert result == {"target": "clarify" if expected == "clarify" else "甲", "action": expected, "inference_ms": 16}
