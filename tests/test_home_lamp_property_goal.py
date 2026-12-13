@@ -1,0 +1,70 @@
+from pathlib import Path
+import sys
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from home_lamp_property_goal import review_open_kelvin
+
+
+class Votes:
+    def __init__(self, answers=("on", 4000, "on", 4000)):
+        self.answers = answers
+        self.specs = []
+
+    def option_votes(self, specs, adapter):
+        self.specs = specs
+        for spec, answer in zip(specs, self.answers, strict=True):
+            assert answer in spec[2]
+        return iter(self.answers), 42
+
+
+class LampPropertyGoalTest(unittest.TestCase):
+    def setUp(self):
+        self.row = dict(label="lamp-2", display_name="阅读灯", product_type=3, online=True,
+                        state={"power": False, "color_temperature_kelvin": 4000})
+        self.room = dict(observed_at="now", devices=[self.row, dict(label="lamp-1", display_name="台灯")])
+        self.prior = dict(mode="advice", model="home-decision-9b", executed=False, target="lamp-2",
+                          action="keep", observed_at="now", inference_ms=200)
+
+    def call(self, scorer, text="把阅读灯打开并设到４０００Ｋ"):
+        return review_open_kelvin(scorer, text, self.room, self.prior, [2700, 4000, 5000])
+
+    def test_equal_temperature_keeps_the_separate_power_goal(self):
+        scorer = Votes()
+        result, cost = self.call(scorer)
+        self.assertEqual(cost, 42)
+        self.assertEqual(result["room_kelvin"], {"before": 4000, "goal": 4000, "literal": "４０００Ｋ"})
+        self.assertEqual(result["room_power_confirmation"], dict(target="lamp-2", before=False, action="turn_on"))
+        self.assertIs(result["executed"], False)
+        self.assertEqual(scorer.specs[0][0]["员工原话"], "把阅读灯打开并设到４０００Ｋ")
+        self.assertEqual(scorer.specs[0][0]["房间其他设备"], ["台灯"])
+        self.assertEqual(list(scorer.specs[0][2]), list(reversed(scorer.specs[2][2])))
+        self.assertNotIn("room_kelvin", self.prior)
+
+    def test_already_on_does_not_propose_another_power_write(self):
+        self.row["state"]["power"] = True
+        self.row["state"]["color_temperature_kelvin"] = 2700
+        self.prior["action"] = "cooler"
+        result, _ = self.call(Votes())
+        self.assertNotIn("room_power_confirmation", result)
+        self.assertEqual(result["room_kelvin"]["before"], 2700)
+
+    def test_both_orders_whole_scope_and_literal_must_support_the_goal(self):
+        for answers in (("same", 4000, "on", 4000), ("outside", 4000, "outside", 4000),
+                        ("off", 4000, "off", 4000), ("on", "same", "on", "same")):
+            with self.subTest(answers=answers):
+                self.assertEqual(self.call(Votes(answers)), (None, 42))
+        for text in ("调到 5000K 再开", "4000K 或 5000K", "调到 14000K"):
+            with self.subTest(text=text):
+                self.assertEqual(self.call(Votes(), text), (None, 42))
+        self.prior["action"] = "warmer"
+        self.assertEqual(self.call(Votes()), (None, 42))
+
+    def test_existing_proof_and_stale_or_missing_target_do_not_get_rescored(self):
+        for change in ({"room_brightness": {}}, {"observed_at": "yesterday"}, {"target": "unknown"},
+                       {"steps": []}, {"action": "read"}):
+            with self.subTest(change=change):
+                scorer = Votes()
+                advice, cost = review_open_kelvin(scorer, "阅读灯 4000K", self.room, self.prior | change, [4000])
+                self.assertIsNone(advice)
+                self.assertEqual((cost, scorer.specs), (0, []))
