@@ -263,4 +263,5 @@ def test_satisfied_power_review_preserves_remaining_brightness(monkeypatch, devi
     plan = select_room_action(raw, room, choose, include_inventory=False, include_groups=True,
                               panel_purpose="operate", lamp_members=True, member_batch=members,
                               use_member_direction=True)
-    assert (plan["target"], plan["action"], plan["inference_ms"]) == ("A", expected, 5)
+    assert (plan["target"], plan["action"]) == ("A", expected)
+    assert plan["inference_ms"] == (3 if device_vote == "dim" else 5)

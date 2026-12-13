@@ -556,6 +556,7 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
         options = {**OPERATIONS[kinds[target]], "keep": "保持当前状态", **SPECIAL}
         context = {**inputs, "选中的设备": target}
         question = "接下来应做什么？"
+        device_action = None
         if kinds[target] == 3:
             device = state["设备"][target]
             if ground_kelvin and not OPEN_KELVIN.fullmatch(text.strip()):
@@ -585,6 +586,13 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
                     }
             elif (panel_purpose == "operate" and use_member_direction and member_batch is not None
                   and device["在线"] is True and type(power) is bool):
+                if power is True:
+                    # Score the whole-device request before narrowing the question to power.
+                    # A brightness vote still needs its direction and amount checked downstream.
+                    device_action, cost = choose(context, question, options)
+                    elapsed += cost
+                    if device_action in ("brighten", "dim"):
+                        return {"target": target, "action": device_action, "inference_ms": elapsed + scope_ms}
                 selected_lamp = {"名称": device.get("网关名称", target)}
                 if device.get("演示灯") is True:
                     selected_lamp["登记用途"] = "办公室演示灯"
@@ -600,15 +608,7 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
                 )
                 elapsed += cost
                 if goal in ("turn_on", "turn_off"):
-                    plan = verify_single_lamp_scope(text, snapshot, choose, member_batch, target, goal, elapsed + scope_ms)
-                    if goal == "turn_on" and power is True and plan["action"] == goal and plan["target"] == target:
-                        # The power requirement is satisfied. Check the full request for
-                        # a remaining brightness change before normalizing it to keep.
-                        remaining, cost = choose(context, question, options)
-                        plan["inference_ms"] += cost
-                        if remaining in ("brighten", "dim"):
-                            plan["action"] = remaining
-                    return plan
+                    return verify_single_lamp_scope(text, snapshot, choose, member_batch, target, goal, elapsed + scope_ms)
                 if goal == "compound":
                     return {"target": None, "action": "clarify", "inference_ms": elapsed + scope_ms}
         elif backlight and kinds[target] in (7, 13):
@@ -630,10 +630,13 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
                     open_contact="将指定通道的触点从闭合改为断开",
                     keep="当前触点已处于要求的状态，保持不变",
                 )
-        action, t = choose(context, question, options)
+        if device_action is None:
+            action, cost = choose(context, question, options)
+            elapsed += cost
+        else:
+            action = device_action
         if declined_kelvin and action in ("warmer", "cooler"):
             action = "clarify"
-        elapsed += t
     if (use_member_direction and member_batch and groups_available and kinds.get(target) == 3
             and action in ("turn_on", "turn_off")):
         # A missed group at the initial routing stage must not become a partial single write.
