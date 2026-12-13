@@ -200,6 +200,16 @@ def group_device_class_question(text):
     return {"员工原话": text}, "仅从原话判断：要同时操作的是哪一类实体设备？即使现场没有也按原话选。", categories
 
 
+def verify_group_singleton(text, lamps, selected, choose):
+    state = {"员工原话": text, "房间内全部灯具": lamps, "方案唯一会动的灯": selected}
+    question = "对照全部灯具：如果这次只改变这一盏，其余每一盏都不变，能完整执行原话吗？"
+    answers = {"one": "能，员工要求改变的灯恰好只有这盏。",
+               "more": "不能，至少还有一盏灯也被要求改变。",
+               "other": "对象不符、不确定，或员工没有要求立即改变这盏灯。"}
+    result, elapsed = choose(state, question, answers)
+    return result == "one", elapsed
+
+
 def select_power_group(text, snapshot, choose, *, lamp_members=False, review_all_lamps=False, member_batch=None,
                        use_member_direction=False, device_class=None, direction_pair=None):
     """Score all registered scopes, then score the requested action on that scope."""
@@ -294,6 +304,12 @@ def select_power_group(text, snapshot, choose, *, lamp_members=False, review_all
     elapsed += cost
     if verification != "exact":
         return {"target": "clarify", "action": "clarify", "inference_ms": elapsed}
+    if member_batch and members[0]["product_type"] == 3 and len(members) == 1:
+        lamps = [row.get("display_name", row["label"]) for row in snapshot["devices"] if row["product_type"] == 3]
+        single, cost = verify_group_singleton(text, lamps, inventory[0], choose)
+        elapsed += cost
+        if not single:
+            return {"target": "clarify", "action": "clarify", "inference_ms": elapsed}
     lamp = members[0]["product_type"] == 3
     # Scope-only adapters score the uniform direction separately from inclusion.
     # The model has now checked the exact selected set against the employee text.

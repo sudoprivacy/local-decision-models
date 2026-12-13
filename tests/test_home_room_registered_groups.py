@@ -408,3 +408,29 @@ def test_deferred_reference_uses_the_same_member_questions_only_when_needed(rela
     assert actions == goals
     assert seen == list(expected[:2 if relation in ("only", "except") else 1])
     assert ms == 5 * len(seen) + (0 if relation == "none" else 2)
+
+
+@pytest.mark.parametrize(("count_vote", "action"), [("more", "clarify"), ("other", "clarify"), ("one", "turn_off")])
+def test_single_member_group_checks_whether_retained_lamps_must_also_change(count_vote, action):
+    names = ["筒灯", "射灯", "灯带1", "灯带2"]
+    room = {"devices": [device(str(i), 3, name) for i, name in enumerate(names)]}
+    raw = "  把筒灯和射灯一块关掉。 "
+    questions = []
+
+    def choose(state, question, options):
+        assert state["员工原话"] == raw
+        questions.append(question)
+        if "lamp" in options:
+            return "lamp", 1
+        if "exact" in options:
+            return "exact", 1
+        assert state["房间内全部灯具"] == names and state["方案唯一会动的灯"] == "射灯"
+        return count_vote, 1
+
+    result = select_power_group(
+        raw, room, choose, use_member_direction=True,
+        member_batch=lambda *_: (["preserve", "turn_off", "preserve", "preserve"], 2),
+    )
+    assert len(questions) == 3 and result["inference_ms"] == 5
+    assert result["action"] == action
+    assert result.get("members", []) == (["1"] if count_vote == "one" else [])
