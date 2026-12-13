@@ -1760,6 +1760,8 @@ def score_room(request, snapshot, text, *, require_groups, events=None, latest=N
             versions.insert(1, "lamp_goals")
     if catalog is not None:
         versions = ["v5" if brightness is not None else "v4"]
+        if kelvin_choices and brightness is not None and not legacy_writer:
+            versions.insert(0, "lamp_goals")
     if reviewed_format is None:
         cache_key, versions = room_protocol_order(request, versions)
     else:
@@ -1787,7 +1789,11 @@ def score_room(request, snapshot, text, *, require_groups, events=None, latest=N
             break
         except BadRequestError as exc:
             detail = exc.body if isinstance(exc.body, dict) else {}
-            if version == versions[-1] or detail.get("message") != "unsupported residential observation schema":
+            reason = detail.get("message")
+            # The prior scene provider uses this exact error for an unknown inner version.
+            older_catalog = (catalog is not None and version == "lamp_goals"
+                             and reason == "expected a room observation and site scene catalog")
+            if version == versions[-1] or not (reason == "unsupported residential observation schema" or older_catalog):
                 raise
     result = json.loads(answer.text)
     if (not isinstance(result, dict) or result.get("mode") != "advice" or result.get("executed") is not False

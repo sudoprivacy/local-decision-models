@@ -1243,6 +1243,43 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
                     self.assertEqual(observation.get("lamp_kelvin_choices"),
                                      choices if schema == "residential.room.lamp_goals.v1" else None)
 
+    def test_catalog_negotiates_kelvin_and_keeps_confirmation_on_the_reviewed_format(self):
+        import httpx
+        from openai import BadRequestError
+        from unittest.mock import Mock
+
+        ns = self.route.__globals__
+        raw = "  把阅读灯点亮，想要的是 4380 K。  "
+        snap = {"devices": [], "observed_at": "2026-12-14T01:00:00Z"}
+        catalog = {"revision": "a" * 64, "scenes": [{"id": "end", "name": "离场", "description": "收工"}]}
+        choices = {"灯1": "device_range"}
+        kwargs = dict(require_groups=True, events={}, brightness={"step_pp": 10, "amounts": []},
+                      kelvin_choices=choices, catalog=catalog)
+        final = SimpleNamespace(text=json.dumps(dict(mode="advice", model="home-decision-9b", executed=False,
+            observed_at=snap["observed_at"], inference_ms=1, target="灯1", action="keep")))
+        response = httpx.Response(400, request=httpx.Request("POST", "http://localhost"))
+        old = "expected a room observation and site scene catalog"
+        def rejected(reason):
+            return BadRequestError(reason, response=response, body={"message": reason})
+
+        for outcomes, expected in (([final], "lamp_goals"), ([rejected(old), final], "v5")):
+            score = Mock(side_effect=outcomes)
+            with patch.dict(ns, score_advice=score):
+                result = ns["score_room"](object(), snap, raw, **kwargs)
+            self.assertEqual(result["room_model_format"], "scenes/" + expected)
+            self.assertEqual(result["compound_kelvin_supported"], expected == "lamp_goals")
+            for call in score.call_args_list:
+                prefix, payload = call.args[1].split("\n", 1)
+                frame = json.loads(payload)
+                self.assertEqual((prefix, call.args[2], frame["catalog"]), ("residential.room.with_scenes.v1", raw, catalog))
+                self.assertEqual(frame["room"].get("lamp_kelvin_choices"), choices if frame["room_schema"] == "lamp_goals" else None)
+        for kwargs2, reason in (({}, "invalid Kelvin candidates for the observed room"),
+                                ({"reviewed_format": "scenes/lamp_goals"}, old)):
+            score = Mock(side_effect=rejected(reason))
+            with patch.dict(ns, score_advice=score), self.assertRaises(BadRequestError):
+                ns["score_room"](object(), snap, raw, **kwargs, **kwargs2)
+            score.assert_called_once()
+
     def test_brightness_negotiation_preserves_employee_text_and_history_on_v4(self):
         import httpx
         from openai import BadRequestError
