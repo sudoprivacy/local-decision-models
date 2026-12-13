@@ -161,4 +161,8 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
                 )
         action, t = choose(context, question, options)
         elapsed += t
+        if kinds[target] == 3 and action in ("turn_on", "turn_off"):
+            observed_power = state["设备"][target]["power"]
+            if observed_power is (action == "turn_on"):
+                action = "keep"
     return {"target": target, "action": action, "inference_ms": scope_ms + elapsed}

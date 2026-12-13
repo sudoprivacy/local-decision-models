@@ -347,6 +347,34 @@ def test_room_with_tied_model_scores_requests_clarification(monkeypatch):
 
 
 
+@pytest.mark.parametrize("online,power,selected,expected", [
+    (True, False, "turn_off", "keep"),
+    (True, True, "turn_on", "keep"),
+    (True, False, "turn_on", "turn_on"),
+    (True, True, "turn_off", "turn_off"),
+    (False, False, "turn_off", "turn_off"),
+    (True, None, "turn_off", "turn_off"),
+    (True, True, "read", "read"),
+])
+def test_v3_known_lamp_power_matches_selected_goal(online, power, selected, expected):
+    from home_room_selection_v3 import select_room_action
+
+    label = "灯1"
+    raw = "保留员工的原话"
+    snapshot = {"observed_at": "2026-12-10T08:00:00Z", "devices": [
+        {"label": label, "product_type": 3, "online": online, "state": {"power": power}}]}
+    decisions = iter((label, selected))
+
+    def choose(context, question, options):
+        assert context["用户原话"] == raw
+        decision = next(decisions)
+        assert decision in options
+        return decision, 3
+
+    assert select_room_action(raw, snapshot, choose, include_inventory=False) == {
+        "target": label, "action": expected, "inference_ms": 6}
+
+
 def test_v3_employee_turn_grounds_curtain_goal_without_power_history(monkeypatch):
     from types import SimpleNamespace
     import home_room_selection
