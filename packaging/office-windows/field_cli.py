@@ -20,8 +20,8 @@ READBACK_OFFSETS_SECONDS = (
 )
 
 
-class ConcurrentLampRead:
-    """One same-target node lookup in flight while the native validator checks topology."""
+class InitialLampRead:
+    """Overlap the first absolute-power observation's two read-only requests."""
 
     def __init__(self, reader, node_id, pool):
         self.reader = reader
@@ -36,7 +36,7 @@ class ConcurrentLampRead:
         raise ValueError("Unexpected read in the native lamp snapshot")
 
 
-def run(field, args, *, overlap_state_reads=False):
+def run(field, args, *, overlap_initial_read=False):
     command = args[2:] if args[:1] == ["--target"] else args
     absolute = command[:1] == ["set-power"]
     if absolute and (len(command) != 5 or any(v not in ("on", "off") for v in command[1:3])
@@ -72,7 +72,6 @@ def run(field, args, *, overlap_state_reads=False):
     start = time.monotonic()
     before = None
     pending = None
-    pool = None
 
     def record(**row):
         # Absolute power has two pre-write reads. Native code can also do
@@ -82,14 +81,15 @@ def run(field, args, *, overlap_state_reads=False):
             row["at"] = datetime.now(UTC).isoformat(timespec="milliseconds")
             samples.append(row)
 
-    def read(reader, policy, *, overlap=False):
-        nonlocal pool
+    def read(reader, policy):
         started = time.monotonic()
-        if overlap and overlap_state_reads:
-            if pool is None:
-                pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="lamp-readback")
-            reader = ConcurrentLampRead(reader, policy.node_id, pool)
-        value = read_state(reader, policy)
+        # The native executor reads again in order immediately before sending.
+        # After an ACK the node read stays on its original polling schedule.
+        if overlap_initial_read and absolute and command[1] != command[2] and before is None:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                value = read_state(InitialLampRead(reader, policy.node_id, pool), policy)
+        else:
+            value = read_state(reader, policy)
         record(event="read", power=value.power, brightness_percent=value.brightness,
                color_temperature_kelvin=value.color_temperature,
                read_ms=round((time.monotonic() - started) * 1000))
@@ -97,11 +97,7 @@ def run(field, args, *, overlap_state_reads=False):
 
     def read_after_ack(reader, policy):
         nonlocal before, pending
-        acknowledged = pending is not None and pending[0] == policy.node_id
-        # Only overlap the first observation of an absolute change. The second
-        # pre-write state and policy recheck stay ordered in the native executor.
-        initial = absolute and command[1] != command[2] and before is None
-        value = read(reader, policy, overlap=initial or acknowledged)
+        value = read(reader, policy)
         if pending is None:
             before = value
             return value
@@ -119,7 +115,7 @@ def run(field, args, *, overlap_state_reads=False):
                 if remaining <= 0:
                     continue
                 time.sleep(remaining)
-                value = read(reader, policy, overlap=True)
+                value = read(reader, policy)
         return value
 
     def send(host, port, request, timeout):
@@ -156,8 +152,6 @@ def run(field, args, *, overlap_state_reads=False):
         return field.main(args)
     finally:
         field._state, field.exchange = read_state, exchange
-        if pool is not None:
-            pool.shutdown(wait=True)
         if samples:
             try:
                 print("LDM_LAMP_TRACE " + json.dumps(samples, separators=(",", ":")), file=sys.stderr)
@@ -204,7 +198,7 @@ def serve(field, archive, expected, registration):
                     try:
                         sys.stdin = io.StringIO(request["token"] + "\n")
                         with redirect_stdout(out), redirect_stderr(trace):
-                            code = run(field, request["args"], overlap_state_reads=expected == NAMED_LAMP_RELEASE)
+                            code = run(field, request["args"], overlap_initial_read=expected == NAMED_LAMP_RELEASE)
                     finally:
                         sys.stdin = incoming
                 print(json.dumps([code, out.getvalue(), trace.getvalue()]), flush=True)

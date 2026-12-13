@@ -20,54 +20,33 @@ spec.loader.exec_module(wrapper)
 State = namedtuple("State", "power brightness color_temperature")
 
 
-@pytest.mark.parametrize("fault", [None, "topology", "node", "missing_ack"])
-def test_post_ack_overlaps_only_target_reads_and_keeps_native_errors(fault):
-    rendezvous = threading.Barrier(2, timeout=3)
+@pytest.mark.parametrize("fault", [None, "topology", "node"])
+def test_initial_snapshot_uses_only_the_bound_node_and_propagates_errors(fault):
+    barrier = threading.Barrier(2, timeout=3)
     calls = []
-    replies = []
-    policy = SimpleNamespace(node_id=42)
 
     def query(method, node_id=None):
-        assert (method, node_id) in (("gateway_get.topology", None), ("gateway_get.node", 42))
         calls.append((method, node_id))
-        if replies and replies[0] and len(calls) > 2:
-            rendezvous.wait()
-        if method == "gateway_get.topology":
-            return [] if fault == "topology" and replies else [42]
-        if fault == "node" and replies:
-            raise OSError("missing node observation")
-        return State(bool(replies and replies[0]), 100, 4000)
+        barrier.wait()
+        if fault == ("topology" if node_id is None else "node"):
+            raise OSError("gateway read failed")
+        return method
 
-    reader = SimpleNamespace(query=query)
-
-    def state(current_reader, current_policy):
-        if current_policy.node_id not in current_reader.query("gateway_get.topology"):
-            raise ValueError("room membership changed")
-        return current_reader.query("gateway_get.node", current_policy.node_id)
-
-    def exchange(host, port, req, timeout):
-        replies.append(fault != "missing_ack")
-        return {"result": "ok" if replies[0] else "error"}
-
-    field = SimpleNamespace(_state=state, exchange=exchange)
-
-    def native_main(args):
-        assert field._state(reader, policy).power is False
-        field.exchange("fixture", 0, {"method": "gateway_set.prop", "nodes": [
-            {"id": 42, "nt": 2, "set": {"p": True}}]}, 1)
-        return field._state(reader, policy)
-
-    field.main = native_main
-    if fault in ("topology", "node"):
-        with pytest.raises((ValueError, OSError), match="room membership changed|missing node observation"):
-            wrapper.run(field, ["apply", "--confirm", "test"], overlap_state_reads=True)
-    else:
-        assert wrapper.run(field, ["apply", "--confirm", "test"], overlap_state_reads=True) == State(
-            fault is None, 100, 4000)
-    assert len(replies) == 1
-    assert calls[:2] == [("gateway_get.topology", None), ("gateway_get.node", 42)]
-    assert sorted(calls[2:]) == [("gateway_get.node", 42), ("gateway_get.topology", None)]
-    assert field._state is state and field.exchange is exchange
+    with wrapper.ThreadPoolExecutor(max_workers=1) as pool:
+        read = wrapper.InitialLampRead(SimpleNamespace(query=query), 42, pool)
+        def sample():
+            assert read.query("gateway_get.topology") == "gateway_get.topology"
+            assert read.query("gateway_get.node", 42) == "gateway_get.node"
+        if fault is None:
+            sample()
+        else:
+            with pytest.raises(OSError, match="gateway read failed"):
+                sample()
+        with pytest.raises(ValueError):
+            read.query("gateway_get.node", 43)
+        with pytest.raises(ValueError):
+            read.query("gateway_set.prop", 42)
+    assert sorted(calls) == [("gateway_get.node", 42), ("gateway_get.topology", None)]
 
 
 def test_historical_lookup_authenticates_and_matches_trial_to_physical_target(tmp_path, monkeypatch, capsys):

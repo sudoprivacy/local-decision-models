@@ -65,7 +65,7 @@ def office(tmp_path, monkeypatch):
             out, trace = io.StringIO(), io.StringIO()
             with monkeypatch.context() as m, contextlib.redirect_stdout(out), contextlib.redirect_stderr(trace):
                 m.setattr(sys, "stdin", io.StringIO(input.decode()))
-                code = field_cli.run(field, command[len(cfg["lamp_cli"]):], overlap_state_reads=True)
+                code = field_cli.run(field, command[len(cfg["lamp_cli"]):], overlap_initial_read=True)
             return subprocess.CompletedProcess(command, code, out.getvalue().encode(), trace.getvalue().encode())
 
         def call_device(config, *args):
