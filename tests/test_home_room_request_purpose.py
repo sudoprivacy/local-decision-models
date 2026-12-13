@@ -12,6 +12,22 @@ ROOM = {"observed_at": "2026-12-10T07:00:00Z", "devices": [
 COMPLETED = [{"label": "灯1", "before": False, "after": True}]
 
 
+@pytest.mark.parametrize("raw", ["打开灯1", "  灯1给我点亮吧  ", "让灯1稍微亮点儿"])
+def test_selected_lamp_uses_one_action_menu_for_different_wording(raw, monkeypatch):
+    import home_room_selection as selection
+
+    def unexpected_parser(*args):
+        pytest.fail("The room scorer used the legacy power command parser")
+
+    monkeypatch.setattr(selection, "named_lamp_power_observation", unexpected_parser)
+    choose = Mock(side_effect=[("灯1", 3), ("brighten", 5)])
+    decision = selection.select_room_action(raw, ROOM, choose, include_inventory=False, panel_purpose="operate")
+    assert decision == {"target": "灯1", "action": "brighten", "inference_ms": 8}
+    context, _, options = choose.call_args.args
+    assert context["员工原话"] == raw and context["当前读数"]["power"] is True
+    assert {"turn_on", "turn_off", "keep", "brighten", "dim", "warmer", "cooler", "clarify"} <= options.keys()
+
+
 @pytest.mark.parametrize(("votes", "result"), [
     (["undo_latest"], {"target": "灯1", "target_power": False, "action": "review_restore"}),
     (["undo_named", 0], {"target": "灯1", "target_power": False, "action": "review_restore"}),
