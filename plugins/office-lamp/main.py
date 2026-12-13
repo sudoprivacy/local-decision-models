@@ -1272,7 +1272,7 @@ def _execute_room_batch(request, policy, reference, history, plan, timing, start
                 reply.result[0].response_metadata["office_batch_readback"] = report
                 return reply
             return chat_reply("这份批量指令已处理、已过期或属于另一会话。请核对原回执。")
-        use_room_score = plan.get("decision_source") == "room" and plan["action"] in ("turn_on", "turn_off")
+        use_room_score = plan.get("decision_source") == "room"
         read_options = {"room_properties": True} if use_room_score else {}
         # Use the original request from the employee's reviewed plan for every member score.
         # The field service separately validates the member command and its signed child ID.
@@ -1352,7 +1352,9 @@ def _execute_room_batch(request, policy, reference, history, plan, timing, start
                             or group_score.get("group") != plan["group"]):
                         raise ValueError("Current room decision differs from employee review")
                     selected = batch.members(group_score, snapshot, policy)
-                    if {m["label"]: m["name"] for m in selected} != {m["label"]: m["name"] for m in targets}:
+                    # The model can return devices in any order. Each device's channels
+                    # were expanded in sorted order by members() on this same observation.
+                    if sorted(selected, key=lambda m: m["label"]) != sorted(targets, key=lambda m: m["label"]):
                         raise ValueError("Current room targets differ from employee review")
                 except (APIError, OSError, KeyError, TypeError, ValueError):
                     batch.finish(db, code, "held")
@@ -1368,7 +1370,7 @@ def _execute_room_batch(request, policy, reference, history, plan, timing, start
         summaries = []
         successful = True
         pending_scores = {}
-        if not lights and len(steps) > 1:
+        if not lights and not use_room_score and len(steps) > 1:
             contact_worker = ThreadPoolExecutor(max_workers=1)
             resources.callback(contact_worker.shutdown, wait=False, cancel_futures=True)
 
@@ -1405,10 +1407,17 @@ def _execute_room_batch(request, policy, reference, history, plan, timing, start
             child = batch.child_id(code, index)
             missing_status = "unverified"
             observed = room_observation if room_observation is not None and room_sample_current(snapshot) else None
-            if group_score is not None and observed is not None and observed["power"] is goal:
-                save = batch.record if next_started else batch.insert_item
+            save = batch.record if next_started else batch.insert_item
+            if group_score is not None and observed is None:
+                save(db, code, index, {"message": child, "status": "observation_failed"})
+                summaries.append(name + " · 房间读数已过期，停止后续项目")
+                successful = False
+                break
+            if group_score is not None and (observed["power"] if lights else observed) is goal:
+                values = ({"lamp_name": name, "power_after": goal} if lights else
+                          {"label": target[0], "channel": target[3], "contact_after": goal})
                 save(db, code, index, {"message": child, "status": "already_at_state", "executed": False,
-                                       "lamp_name": name, "power_after": goal, "observed_at": snapshot["observed_at"]})
+                                       **values, "observed_at": snapshot["observed_at"]})
                 next_started = False
                 summaries.append(name + " · 已是目标状态")
                 continue
@@ -1421,11 +1430,6 @@ def _execute_room_batch(request, policy, reference, history, plan, timing, start
                 next_score = None
                 prepared = None
                 if group_score is not None:
-                    if observed is None:
-                        batch.record(db, code, index, {"message": child, "status": "observation_failed"})
-                        summaries.append(name + " · 房间读数已过期，停止后续项目")
-                        successful = False
-                        break
                     # Bind the genuine group decision to this reviewed member. The field
                     # executor still verifies the child, current power, and gateway receipt.
                     try:
@@ -1459,6 +1463,12 @@ def _execute_room_batch(request, policy, reference, history, plan, timing, start
                 reason = getattr(response.result[0], "response_metadata", {}).get("office_batch_failure")
                 if isinstance(reason, str) and reason in BATCH_STOP_REASONS:
                     missing_status = reason
+            elif group_score is not None:
+                label, device, device_index, number = target
+                advice = {k: group_score[k] for k in ("mode", "model", "inference_ms", "executed")}
+                advice.update(channel_observation(device, device_index, number, observed),
+                              model_action=group_score["action"], goal_closed=goal)
+                output = request_channel_change(policy, child, employee_text, label, number, goal, advice)
             else:
                 prepared = None
                 future = pending_scores.pop(child, None)
@@ -1960,10 +1970,10 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
                 except (OSError, KeyError, TypeError, ValueError):
                     return chat_reply("这组灯的现场绑定尚未全部核实，整批未发送。")
                 plan["lamp_handles"] = handles
-                plan["decision_source"] = "room"
-                plan["room_model_format"] = result["room_model_format"]
-                if with_history:
-                    plan["room_history"] = True
+            plan["decision_source"] = "room"
+            plan["room_model_format"] = result["room_model_format"]
+            if with_history:
+                plan["room_history"] = True
             if batch.at_goal_count(plan, rows) == len(targets) and room_sample_current(snapshot):
                 report = timed_call(timings, "group_readback", batch_readback, policy, plan, snapshot,
                                     {"room_properties": True}, 0)

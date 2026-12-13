@@ -2080,6 +2080,64 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
                     saved = db.execute("SELECT data FROM batch_items WHERE code=? AND seq=0", (code,)).fetchone()
                     self.assertIs(json.loads(saved[0])["gateway_ack"], True)
 
+    def test_reviewed_contact_group_rechecks_all_channels_and_stops_on_drift(self):
+        from copy import deepcopy
+        from datetime import UTC, datetime
+        from unittest.mock import Mock
+        from office_middleware_test import room_batch as batch
+
+        ns = self.route.__globals__
+        raw = "  麻烦把这组触点全部断开。  "
+        labels = ["双路继电器1", "双路继电器2"]
+        policy = dict(actor="employee", thread="room", channel_control=True,
+                      room_batch_contacts=[[label, i] for label in labels for i in (1, 2)])
+        for case in ("success", "missing_member", "other_direction", "changed_channels", "refused", "stale"):
+            with self.subTest(case=case):
+                rows = [dict(label=label, product_type=7, online=True, state={"channel_power": {"1": True, "2": False}})
+                        for label in labels]
+                def snapshot(*args, **kwargs):
+                    return dict(devices=deepcopy(rows), observed_at=datetime.now(UTC).isoformat())
+                choice = dict(target="group", action="open_contact", group="全部双路继电器", members=labels[::-1],
+                              mode="advice", model="home-decision-9b", executed=False, inference_ms=23)
+                plan = dict(group=choice["group"], action=choice["action"], text=raw, decision_source="room",
+                            room_model_format="v4", members=batch.members({**choice, "members": labels}, snapshot(), policy))
+                if case == "changed_channels":
+                    del rows[0]["state"]["channel_power"]["2"]
+                if case == "missing_member":
+                    choice["members"] = labels[:1]
+                if case == "other_direction":
+                    choice["action"] = "close_contact"
+                writes = []
+                def issue(cfg, child, text, label, number, goal, advice):
+                    self.assertEqual(text, raw)
+                    self.assertEqual(advice["model_action"], "open_contact")
+                    self.assertIs(advice["goal_closed"], False)
+                    self.assertIs(advice["contact_closed"], True)
+                    self.assertEqual(advice["inference_ms"], 23)
+                    self.assertEqual(advice["device_index"], labels.index(label)+1)
+                    self.assertEqual((number, advice["channel"]), (1, 1))
+                    writes.append(label)
+                    if case == "refused":
+                        return "没有现场回执"
+                    rows[labels.index(label)]["state"]["channel_power"]["1"] = False
+                    return json.dumps(dict(status="contact_observed", message=child, executed=True, gateway_ack=True))
+                score = Mock(side_effect=lambda request, sample, text, **kw: {**choice, "observed_at": sample["observed_at"]})
+                with patch.dict(ns, read_status=snapshot, score_room=score, registered_model=lambda *_: True,
+                                room_sample_current=lambda _: case != "stale" or not writes,
+                                query_channel_model=Mock(side_effect=AssertionError("unexpected member inference")),
+                                request_channel_change=issue):
+                    reply = ns["execute_room_batch"](object(), policy, case, [], reviewed_plan=plan)
+                    ns["execute_room_batch"](object(), policy, case, [], reviewed_plan=plan)
+                if case == "changed_channels":
+                    score.assert_not_called()
+                else:
+                    score.assert_called_once()
+                    self.assertEqual(score.call_args.args[2], raw)
+                    self.assertEqual(score.call_args.kwargs["reviewed_format"], "v4")
+                self.assertEqual(writes, labels if case == "success" else labels[:1] if case in ("refused", "stale") else [])
+                if case == "success":
+                    self.assertEqual(reply.result[0].response_metadata["office_batch_readback"]["at_goal"], 4)
+
     def test_group_contact_scores_overlap_readback_but_writes_require_the_prior_receipt(self):
         from contextlib import closing
         from datetime import UTC, datetime
