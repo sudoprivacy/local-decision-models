@@ -71,7 +71,25 @@ def scene_route(text, scenes, choose, *, choose_intent=None):
          "scene": "保存好的整套场景，但要运行的是哪一套仍不确定。",
          "unclear": "无法确定所指对象，需要追问。"},
     )
-    return ("delegate" if subject == "devices" else "clarify_scene"), None, elapsed + review_ms
+    elapsed += review_ms
+    if subject == "devices":
+        return "delegate", None, elapsed
+    if subject != "scene":
+        return "clarify_scene", None, elapsed
+
+    options = {key: f"{name}（{description}）" for key, (name, description) in catalog.items()}
+    options[None] = "原话没有指明唯一一套，或者说的是未登记的场景。"
+    match, ms = choose({"用户原话": text}, "从叫法或用途来看，这句话具体指哪一套已保存的场景？", options)
+    elapsed += ms
+    if match not in catalog:
+        return "clarify_scene", None, elapsed
+    name, description = catalog[match]
+    supported, ms = choose(
+        {"用户原话": text, "待核对场景": name, "该场景的用途和动作": description},
+        "员工的原话中是否有具体信息，足以确定此刻要运行这一整套？",
+        {False: "信息不足、另有所指或没有要求立即运行，应追问。", True: "原话点明了这一套的名称、同义叫法或独特用途，且要现在运行。"},
+    )
+    return ("run_scene", match, elapsed + ms) if supported is True else ("clarify_scene", None, elapsed + ms)
 
 
 def validate_scene_steps(frame):

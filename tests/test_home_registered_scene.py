@@ -44,7 +44,7 @@ class RegisteredSceneTest(unittest.TestCase):
         self.assertEqual(select_scene_by_intent_then_name("现在会客", self.catalog, accept), ("r15", 151))
 
     def test_positive_intent_without_a_name_distinguishes_devices_from_an_unspecified_scene(self):
-        for subject, expected in (("devices", "delegate"), ("scene", "clarify_scene"), (None, "clarify_scene")):
+        for subject, expected in (("devices", "delegate"), (None, "clarify_scene")):
             answers = iter((True, None, subject))
             def choose(state, question, options):
                 self.assertEqual(state["用户原话"], "  员工的原话  ")
@@ -53,6 +53,24 @@ class RegisteredSceneTest(unittest.TestCase):
                     self.assertIn(answer, options)
                 return answer, 17
             self.assertEqual(scene_route("  员工的原话  ", self.catalog, choose), (expected, None, 51))
+
+    def test_nonliteral_scene_needs_both_a_catalog_match_and_evidence_in_the_original(self):
+        raw = "按招待来访者的那套来吧。"
+        for match, support, result in ((None, None, "clarify_scene"), ("unknown", True, "clarify_scene"),
+                                       ("r15", False, "clarify_scene"), ("r15", None, "clarify_scene"),
+                                       ("r15", True, "run_scene")):
+            with self.subTest(match=match, support=support):
+                calls = []
+                answers = iter((True, None, "scene", match, support))
+                def choose(state, question, options):
+                    self.assertEqual(state["用户原话"], raw)
+                    calls.append((state, options))
+                    return next(answers), 10
+                action, picked, elapsed = scene_route(raw, self.catalog, choose)
+                self.assertEqual((action, picked), (result, "r15" if result == "run_scene" else None))
+                self.assertIn("打开桌灯", calls[3][1]["r15"])
+                self.assertEqual(len(calls), 5 if match == "r15" else 4)
+                self.assertEqual(elapsed, 10 * len(calls))
 
     def test_empty_catalog_and_ambiguous_registration(self):
         def unexpected(*_):
