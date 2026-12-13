@@ -4,7 +4,7 @@ import sys
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from home_device_action_plan import decide, inventory_advice
+from home_device_action_plan import decide, inventory_advice, questions, score_plan_pair
 
 
 class Scorer:
@@ -60,3 +60,19 @@ def test_inventory_advice_maps_both_orders_to_registered_devices(second_on):
     assert answer["action"] == ("propose_plan" if second_on else "clarify")
     assert answer["observed_at"] == room["observed_at"] and answer["executed"] is False
     assert answer["inference_ms"] == 74 and [role for _, role in scorer.calls] == ["plan", "plan"]
+
+
+@pytest.mark.parametrize("n", [1, 2, 3, 4])
+def test_packed_votes_preserve_every_question_order_and_charge_once(n):
+    text, curtain = "关指定灯，窗帘开一半", "卷帘"
+    names = [f"壁灯{i}" for i in range(n)]
+    scorer = Scorer(["off"] * n + ["keep"] * n + ["half", "now", "close", "now"])
+    first, second, ms = score_plan_pair(scorer, text, names, curtain, "plan", pack_orders=True)
+    assert first == {**dict.fromkeys(names, "off"), curtain: "half"}
+    assert second == {curtain: "close"}
+    assert ms == 37
+    (specs, role), = scorer.calls
+    direct = questions(text, names, curtain)
+    reverse = questions(text, names, curtain, reverse=True)
+    assert role == "plan"
+    assert specs == direct[:n] + reverse[:n] + direct[n:] + reverse[n:]

@@ -25,6 +25,10 @@ def questions(text, names, curtain, *, reverse=False):
 def decide(scorer, text, names, curtain, *, reverse=False, adapter="default"):
     specs = questions(text, names, curtain, reverse=reverse)
     votes, ms = scorer.option_votes(specs, adapter)
+    return interpret(votes, names, curtain, ms)
+
+
+def interpret(votes, names, curtain, ms):
     *lights, position, coverage = votes
     if len(lights) != len(names):
         raise ValueError("Missing device predictions")
@@ -35,15 +39,35 @@ def decide(scorer, text, names, curtain, *, reverse=False, adapter="default"):
     return proposed, dict(lights=lights, position=position, coverage=coverage, elapsed_ms=ms)
 
 
-def inventory_advice(scorer, text, room, adapter):
+def score_plan_pair(scorer, text, names, curtain, adapter, *, pack_orders=False):
+    if not pack_orders:
+        first, a = decide(scorer, text, names, curtain, adapter=adapter)
+        second, b = decide(scorer, text, names, curtain, reverse=True, adapter=adapter)
+        return first, second, a["elapsed_ms"] + b["elapsed_ms"]
+
+    forward = questions(text, names, curtain)
+    reverse = questions(text, names, curtain, reverse=True)
+    n = len(names)
+    # With four lamps the two lamp batches are unchanged. Both two-question
+    # tails can share the third forward. Each answer retains its own option order.
+    specs = forward[:n] + reverse[:n] + forward[n:] + reverse[n:]
+    votes, elapsed = scorer.option_votes(specs, adapter)
+    votes = list(votes)
+    if len(votes) != len(specs):
+        raise ValueError("Incomplete paired plan votes")
+    first, _ = interpret(votes[:n] + votes[2*n:2*n+2], names, curtain, elapsed)
+    second, _ = interpret(votes[n:2*n] + votes[2*n+2:], names, curtain, elapsed)
+    return first, second, elapsed
+
+
+def inventory_advice(scorer, text, room, adapter, *, pack_orders=False):
     from home_inventory_plan import room_targets
 
     lamps, curtain = room_targets(room)
     curtain_row, = (r for r in room["devices"] if r["label"] == curtain)
     curtain_name = curtain_row.get("display_name") or curtain
     names = list(lamps.values())
-    direct, a = decide(scorer, text, names, curtain_name, adapter=adapter)
-    reverse, b = decide(scorer, text, names, curtain_name, reverse=True, adapter=adapter)
+    direct, reverse, elapsed = score_plan_pair(scorer, text, names, curtain_name, adapter, pack_orders=pack_orders)
     steps = []
     if direct == reverse:
         for goal in ("off", "on"):
@@ -54,5 +78,5 @@ def inventory_advice(scorer, text, room, adapter):
             position = {"close": 0, "half": 50, "open": 100}[direct[curtain_name]]
             steps.append({"targets": "room_curtains", "labels": [curtain], "goal": position})
     return {"mode": "advice", "model": "home-decision-9b", "executed": False, "steps": steps,
-            "inference_ms": a["elapsed_ms"] + b["elapsed_ms"], "observed_at": room["observed_at"],
+            "inference_ms": elapsed, "observed_at": room["observed_at"],
             "target": "room" if steps else None, "action": "propose_plan" if steps else "clarify"}
