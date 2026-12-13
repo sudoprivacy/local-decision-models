@@ -118,12 +118,33 @@ def lamp_direction_vote(text, roles, elapsed, choose):
     return [direction if role == "included" else "preserve" for role in roles], elapsed + cost
 
 
-def lamp_relation_vote(text, names, batch, choose, *, demo_name=None):
+def affected_lamps_question(text, names, display):
+    from itertools import combinations
+
+    # One option per nonempty subset plus abstain, within the 16-option head.
+    options = {(): "没有明确的统一即时开关要求，或无法确定完整清单"}
+    for size in range(1, len(names) + 1):
+        for subset in combinations(names, size):
+            options[subset] = "、".join(display[name] for name in subset)
+    state = {"员工原话": text, "登记的灯具": list(display.values())}
+    return state, "哪些灯现在要改变电源？选择完整的操作清单。员工说要留着、维持原状的灯不属于操作清单。", options
+
+
+def lamp_relation_vote(text, names, batch, choose, *, demo_name=None, direct_targets=False):
     from home_lamp_relation import reference_options, relation_questions, resolve
 
     # Keep canonical binding names for resolution; expose the registered role
     # in the two model questions that have no access to the full room snapshot.
     display = {name: (f"{name}（办公室演示灯）" if name == demo_name else name) for name in names}
+    if direct_targets and 0 < len(display) == len(names) <= 4:
+        target_spec = affected_lamps_question(text, names, display)
+        targets, elapsed = choose(*target_spec)
+        if targets not in target_spec[2]:
+            raise ValueError("Unknown lamp target set")
+        if not targets:
+            return ["unclear"] * len(names), elapsed
+        roles = ["included" if name in targets else "unchanged" for name in names]
+        return lamp_direction_vote(text, roles, elapsed, choose)
     descriptions = [display[name] for name in names]
     references = reference_options(names, display=display)
     if references is None:

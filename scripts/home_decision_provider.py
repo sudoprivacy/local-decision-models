@@ -418,7 +418,8 @@ class Scorer:
                 bound = [row.get("display_name", row["label"]) for row in snapshot["devices"]
                          if row["product_type"] == 3 and row.get("demo_lamp") is True]
                 demo_name = bound[0] if len(bound) == 1 else None
-                return lamp_relation_vote(raw, names, member_votes, choose, demo_name=demo_name)
+                return lamp_relation_vote(raw, names, member_votes, choose, demo_name=demo_name,
+                                          direct_targets=getattr(self.args, "direct_target_members", False))
             if getattr(self.args, "scope_only_members", False):
                 return lamp_scope_vote(raw, names, member_votes, choose)
             return member_votes([lamp_member_question(raw, names, name) for name in names])
@@ -825,6 +826,8 @@ def main():
                              help="Score selection rule and registered references together before power direction.")
     member_mode.add_argument("--scope-only-members", action="store_true",
                         help="Score lamp inclusion with the scope adapter and power direction with the operational model.")
+    parser.add_argument("--direct-target-members", action="store_true",
+                        help="With --relation-members, score the complete affected set directly for up to four lamps.")
     parser.add_argument("--ground-room-panel", action="store_true",
                         help="score the addressed panel part and desired state from the employee utterance")
     parser.add_argument("--ground-room-kelvin", action="store_true",
@@ -841,6 +844,8 @@ def main():
     parser.add_argument("--review-room-inventory", action="store_true",
                         help="Corroborate a possible inventory read when a V4 purpose vote selects help or hold.")
     args = parser.parse_args()
+    if args.direct_target_members and not args.relation_members:
+        parser.error("--direct-target-members requires --relation-members")
     if args.score_room_reads_together and not args.score_request_purpose:
         parser.error("--score-room-reads-together needs --score-request-purpose")
     if args.review_room_inventory and not args.score_request_purpose:

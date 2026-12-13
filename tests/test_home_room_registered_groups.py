@@ -7,6 +7,32 @@ def device(label, kind, alias=None):
     return {"label": label, "product_type": kind, **({"display_name": alias} if alias else {})}
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("abstain", [False, True])
+def test_direct_lamp_list_scores_only_affected_members_and_preserves_inventory_order(reverse, abstain):
+    from home_room_selection import lamp_relation_vote
+
+    names = ["灯甲", "灯乙", "灯丙", "灯丁"]
+    if reverse:
+        names.reverse()
+    raw = "  请按我说的范围操作。  "
+    calls = []
+    def choose(state, question, options):
+        assert state["员工原话"] == raw
+        calls.append(question)
+        if len(calls) == 1:
+            assert len(options) == 16 and len(set(options.values())) == 16
+            subset = tuple(n for n in names if n in ("灯甲", "灯丙"))
+            assert "灯甲（办公室演示灯）" in options[subset]
+            return (() if abstain else subset), 6
+        return "turn_off", 3
+    votes, elapsed = lamp_relation_vote(raw, names, None, choose, demo_name="灯甲", direct_targets=True)
+    assert votes == (["unclear"] * 4 if abstain else [
+        "turn_off" if n in ("灯甲", "灯丙") else "preserve" for n in names
+    ])
+    assert (len(calls), elapsed) == ((1, 6) if abstain else (2, 9))
+
+
 @pytest.mark.parametrize("group", [True, False])
 def test_group_scope_pair_preserves_each_original_question_and_skips_unused_class(group):
     from home_room_selection import select_room_action
