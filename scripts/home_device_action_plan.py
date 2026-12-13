@@ -22,9 +22,9 @@ def questions(text, names, curtain, *, reverse=False):
     return specs
 
 
-def decide(scorer, text, names, curtain, *, reverse=False):
+def decide(scorer, text, names, curtain, *, reverse=False, adapter="default"):
     specs = questions(text, names, curtain, reverse=reverse)
-    votes, ms = scorer.option_votes(specs, "default")
+    votes, ms = scorer.option_votes(specs, adapter)
     *lights, position, coverage = votes
     if len(lights) != len(names):
         raise ValueError("Missing device predictions")
@@ -33,3 +33,26 @@ def decide(scorer, text, names, curtain, *, reverse=False):
         proposed = {name: value for name, value in chain(zip(names, lights, strict=True), [(curtain, position)])
                     if value != "keep"}
     return proposed, dict(lights=lights, position=position, coverage=coverage, elapsed_ms=ms)
+
+
+def inventory_advice(scorer, text, room, adapter):
+    from home_inventory_plan import room_targets
+
+    lamps, curtain = room_targets(room)
+    curtain_row, = (r for r in room["devices"] if r["label"] == curtain)
+    curtain_name = curtain_row.get("display_name") or curtain
+    names = list(lamps.values())
+    direct, a = decide(scorer, text, names, curtain_name, adapter=adapter)
+    reverse, b = decide(scorer, text, names, curtain_name, reverse=True, adapter=adapter)
+    steps = []
+    if direct == reverse:
+        for goal in ("off", "on"):
+            labels = sorted(label for label, name in lamps.items() if direct.get(name) == goal)
+            if labels:
+                steps.append({"targets": "room_lamps", "labels": labels, "goal": goal == "on"})
+        if curtain_name in direct:
+            position = {"close": 0, "half": 50, "open": 100}[direct[curtain_name]]
+            steps.append({"targets": "room_curtains", "labels": [curtain], "goal": position})
+    return {"mode": "advice", "model": "home-decision-9b", "executed": False, "steps": steps,
+            "inference_ms": a["elapsed_ms"] + b["elapsed_ms"], "observed_at": room["observed_at"],
+            "target": "room" if steps else None, "action": "propose_plan" if steps else "clarify"}

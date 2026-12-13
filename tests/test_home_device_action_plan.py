@@ -4,7 +4,7 @@ import sys
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from home_device_action_plan import decide
+from home_device_action_plan import decide, inventory_advice
 
 
 class Scorer:
@@ -34,3 +34,29 @@ def test_complete_plan_keeps_individual_directions_and_requires_full_coverage(po
     assert role == "default" and len(specs) == 5
     assert all(spec[0]["员工原话"] == text for spec in specs)
     assert list(specs[0][2]) == ["keep", "off", "on"]
+
+
+@pytest.mark.parametrize("second_on", [True, False])
+def test_inventory_advice_maps_both_orders_to_registered_devices(second_on):
+    first = ["off", "on", "half", "now"]
+    second = first if second_on else ["off", "keep", "half", "now"]
+
+    class OrderedScorer(Scorer):
+        def option_votes(self, specs, role):
+            self.votes = second if self.calls else first
+            return super().option_votes(specs, role)
+
+    room = {"observed_at": "2026-12-01T00:00:00Z", "devices": [
+        {"label": "a", "display_name": "甲灯", "product_type": 3},
+        {"label": "b", "display_name": "乙灯", "product_type": 3},
+        {"label": "c", "display_name": "卷帘", "product_type": 6},
+    ]}
+    scorer = OrderedScorer([])
+    answer = inventory_advice(scorer, "关甲灯，开乙灯，卷帘到一半", room, "plan")
+    expected = [{"targets": "room_lamps", "labels": ["a"], "goal": False},
+                {"targets": "room_lamps", "labels": ["b"], "goal": True},
+                {"targets": "room_curtains", "labels": ["c"], "goal": 50}]
+    assert answer["steps"] == (expected if second_on else [])
+    assert answer["action"] == ("propose_plan" if second_on else "clarify")
+    assert answer["observed_at"] == room["observed_at"] and answer["executed"] is False
+    assert answer["inference_ms"] == 74 and [role for _, role in scorer.calls] == ["plan", "plan"]
