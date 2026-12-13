@@ -84,31 +84,48 @@ class MockGateway:
             if method != "gateway_set.prop":
                 return {"id": request_id, "error": "unsupported_mock_method"}
             nodes = request.get("nodes")
-            if not isinstance(nodes, list) or len(nodes) != 1 or not isinstance(nodes[0], dict):
+            if not isinstance(nodes, list) or not 1 <= len(nodes) <= 13:
                 return {"id": request_id, "error": "unsupported_mock_target"}
-            target = nodes[0]
-            values = target.get("set")
-            matching = [node for node in self.nodes if node["id"] == target.get("id")]
-            if (len(matching) != 1 or target.get("nt") != 2 or matching[0]["nt"] != 2
-                    or matching[0]["pt"] != 3 or not isinstance(values, dict)):
-                return {"id": request_id, "error": "unsupported_mock_target"}
-            lamp = matching[0]
-            if not values or set(values) - {"p", "l", "ct"}:
-                return {"id": request_id, "error": "unsupported_mock_property"}
-            if (
-                "p" in values
-                and type(values["p"]) is not bool
-                or "l" in values
-                and (type(values["l"]) is not int or not 1 <= values["l"] <= 100)
-                or "ct" in values
-                and (type(values["ct"]) is not int or not 2700 <= values["ct"] <= 6500)
-            ):
-                return {"id": request_id, "error": "invalid_mock_property"}
-            if not self.online or not lamp["o"]:
-                return {"id": request_id, "error": "mock_device_offline"}
-            lamp["params"].update(values)
+            updates = []
+            seen = set()
+            for target in nodes:
+                update = self._lamp_write(target)
+                if isinstance(update, str):
+                    return {"id": request_id, "error": update}
+                lamp, values = update
+                if lamp["id"] in seen:
+                    return {"id": request_id, "error": "unsupported_mock_target"}
+                seen.add(lamp["id"])
+                updates.append((lamp, values))
+            for lamp, values in updates:
+                lamp["params"].update(values)
             self.mock_commands_sent += 1
             return {"id": request_id, "result": "ok"}
+
+    def _lamp_write(self, target):
+        if not isinstance(target, dict):
+            return "unsupported_mock_target"
+        values = target.get("set")
+        matching = [node for node in self.nodes if node["id"] == target.get("id")]
+        if (type(target.get("id")) is not int or len(matching) != 1 or type(target.get("nt")) is not int
+                or target.get("nt") != 2 or matching[0]["nt"] != 2
+                or matching[0]["pt"] != 3 or not isinstance(values, dict)):
+            return "unsupported_mock_target"
+        lamp = matching[0]
+        if not values or set(values) - {"p", "l", "ct"}:
+            return "unsupported_mock_property"
+        if (
+            "p" in values
+            and type(values["p"]) is not bool
+            or "l" in values
+            and (type(values["l"]) is not int or not 1 <= values["l"] <= 100)
+            or "ct" in values
+            and (type(values["ct"]) is not int or not 2700 <= values["ct"] <= 6500)
+        ):
+            return "invalid_mock_property"
+        if not self.online or not lamp["o"]:
+            return "mock_device_offline"
+        return lamp, values
 
     def set_online(self, online: bool):
         with self.lock:

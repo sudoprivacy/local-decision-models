@@ -1,0 +1,152 @@
+"""One gateway packet for a confirmed set of commissioned lamps, with per-lamp evidence."""
+
+import hashlib
+import json
+import re
+import time
+
+from absolute_lamp import power_tables, previous_trial, reserve_power
+
+
+class RoomSample:
+    """Present one pair of gateway replies to the installed field validator."""
+
+    def __init__(self, reader):
+        self.topology = reader.query("gateway_get.topology")
+        self.nodes = reader.query("gateway_get.node")
+
+    def query(self, method, node_id=None):
+        if method == "gateway_get.topology" and node_id is None:
+            return self.topology
+        if method == "gateway_get.node" and type(node_id) is int:
+            return [row for row in self.nodes if row.get("id") == node_id]
+        raise ValueError("Unexpected observation")
+
+
+def _members(request):
+    if not isinstance(request, dict) or set(request) != {"group", "goal", "members"}:
+        raise ValueError("Invalid group request")
+    members = request["members"]
+    if (not isinstance(request["group"], str) or not re.fullmatch("[0-9a-f]{64}", request["group"])
+            or type(request["goal"]) is not bool or not isinstance(members, list) or not 2 <= len(members) <= 13):
+        raise ValueError("Invalid group bounds")
+    for item in members:
+        if (not isinstance(item, dict) or set(item) != {"target", "message", "context", "before"}
+                or type(item["before"]) is not bool
+                or not all(isinstance(key, str) and re.fullmatch("[0-9a-f]{64}", key)
+                           for key in (item["message"], item["context"]))
+                or (item["target"] is not None and
+                    (not isinstance(item["target"], str) or not re.fullmatch("[0-9a-f]{64}", item["target"])))):
+            raise ValueError("Invalid group member")
+    if any(len({item[key] for item in members}) != len(members) for key in ("target", "message")):
+        raise ValueError("Repeated group member")
+    return members
+
+
+def _observe(field, reader, policies):
+    sample = RoomSample(reader)
+    states = []
+    for policy in policies:
+        try:
+            states.append(field._state(sample, policy))
+        except field.DomainError:
+            states.append(None)
+    return states
+
+
+def set_group_power(field, token, request, offsets, enrollment_active):
+    members = _members(request)
+    group, goal = request["group"], request["goal"]
+    directory = field._policy_directory()
+
+    def authorize():
+        if not enrollment_active():
+            raise ValueError("Group enrollment changed")
+        return [field._selected_policy(directory, token, item["target"]) for item in members]
+
+    with field._trial_store(directory) as db:
+        policies = authorize()
+        if (len({(p.gateway_identity, p.room_id) for p in policies}) != 1
+                or len({p.physical_key() for p in policies}) != len(policies)):
+            raise ValueError("Group must address distinct lamps in one room")
+        fingerprint = hashlib.sha256(json.dumps(
+            [request, [p.binding() for p in policies]], sort_keys=True, separators=(",", ":")
+        ).encode()).hexdigest()
+        power_tables(db)
+        db.execute("CREATE TABLE IF NOT EXISTS lamp_power_groups "
+                   "(message TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, receipt TEXT)")
+        stored = db.execute("SELECT fingerprint,receipt FROM lamp_power_groups WHERE message=?", (group,)).fetchone()
+        if stored:
+            if fingerprint != stored["fingerprint"]:
+                raise ValueError("Group belongs to another decision")
+            if stored["receipt"]:
+                return json.loads(stored["receipt"])
+            return {"status": "pending_reconciliation", "group": group, "members": []}
+
+        reader = field._reader(policies[0])
+        initial = _observe(field, reader, policies)
+        if any(state is None or state.power is not member["before"] for state, member in zip(initial, members)):
+            raise ValueError("Member state changed after scoring")
+        with db:
+            # All reservations, including every superseded trial, commit before the first byte.
+            db.execute("INSERT INTO lamp_power_groups VALUES (?,?,NULL)", (group, fingerprint))
+            trials = []
+            nodes = []
+            for member, policy, state in zip(members, policies, initial):
+                previous = previous_trial(field, db, policy)
+                trial = reserve_power(field, db, policy, member["message"], member["context"], state, goal, previous)
+                trials.append(trial)
+                if trial[0] is not None:
+                    nodes.append({"id": policy.node_id, "nt": 2, "set": {"p": goal}})
+                    db.execute("UPDATE trials SET phase='applying', attempts=1 WHERE id=?", (trial[0],))
+            if _observe(field, reader, policies) != initial or authorize() != policies:
+                raise ValueError("Group changed before dispatch")
+
+        ack = None
+        final = initial
+        if nodes:
+            try:
+                reply = field.exchange(reader.host, reader.port,
+                                       {"id": 2, "method": "gateway_set.prop", "nodes": nodes}, reader.timeout)
+                ack = reply.get("result") == "ok"
+            except (field.DomainError, OSError):
+                ack = False
+            expected = [state.model_copy(update={"power": goal}) for state in initial]
+            # An ambiguous ACK may follow a successful write. Only observations may repeat.
+            started = time.monotonic()
+            for delay in (0, *offsets):
+                if delay:
+                    remaining = started + delay - time.monotonic()
+                    if remaining <= 0:
+                        continue
+                    time.sleep(remaining)
+                try:
+                    final = _observe(field, reader, policies)
+                except (field.DomainError, OSError):
+                    final = [None] * len(members)
+                if final == expected:
+                    break
+
+        results = []
+        complete = True
+        with db:
+            for member, before, after, (trial, prior, receipt) in zip(members, initial, final, trials):
+                matched = after == before.model_copy(update={"power": goal})
+                if trial is not None:
+                    verified = ack is True and matched
+                    db.execute("UPDATE trials SET phase=?,ack=?,error=? WHERE id=?",
+                               ("applied" if verified else "manual_recovery", ack,
+                                None if verified else ("lamp_readback_mismatch" if ack else "lamp_write_unacknowledged"), trial))
+                    receipt = field._receipt(db, trial)
+                    if prior:
+                        receipt["superseded_trial"] = prior
+                    db.execute("UPDATE absolute_power_messages SET receipt=? WHERE message=?",
+                               (json.dumps(receipt), member["message"]))
+                else:
+                    verified = matched
+                complete = complete and verified
+                results.append({"message": member["message"], "readback_matched": matched, "field": receipt})
+            result = {"status": "verified" if complete else "requires_review", "group": group,
+                      "packet_acknowledged": ack, "members": results}
+            db.execute("UPDATE lamp_power_groups SET receipt=? WHERE message=?", (json.dumps(result), group))
+        return result

@@ -36,7 +36,22 @@ class InitialLampRead:
         raise ValueError("Unexpected read in the native lamp snapshot")
 
 
-def run(field, args, *, overlap_initial_read=False):
+def run(field, args, *, overlap_initial_read=False, group_enrolled=None):
+    if args[:1] == ["set-group-power"]:
+        from group_lamp_power import set_group_power
+
+        try:
+            if len(args) != 3 or group_enrolled is None:
+                raise ValueError("The registered field service is required")
+            deadline = int(args[2])
+            receipt = set_group_power(field, sys.stdin.readline().rstrip("\r\n"), json.loads(args[1]),
+                                      READBACK_OFFSETS_SECONDS, lambda: time.time() <= deadline and group_enrolled())
+        except (ValueError, field.DomainError, OSError, sqlite3.Error):
+            print(json.dumps({"error_code": "lamp_group_unresolved"}))
+            return 1
+        print(json.dumps(receipt))
+        return 0
+
     command = args[2:] if args[:1] == ["--target"] else args
     absolute = command[:1] == ["set-power"]
     if absolute and (len(command) != 5 or any(v not in ("on", "off") for v in command[1:3])
@@ -167,7 +182,8 @@ def serve(field, archive, expected, registration):
     from site_field_process import NAMED_LAMP_RELEASE
     from site_lamp_status import RegisteredGatewayMonitor, approval_active
 
-    config = json.loads(registration.read_bytes())
+    enrollment = json.loads(registration.read_bytes())
+    config = enrollment
     # The reviewed native reader discovers on *all* interfaces, even if the
     # web's separate room-read monitor is configured for just one interface.
     config = {**config, "interface": None, "gateway_identity": config["target"]["gateway_identity"]}
@@ -198,7 +214,11 @@ def serve(field, archive, expected, registration):
                     try:
                         sys.stdin = io.StringIO(request["token"] + "\n")
                         with redirect_stdout(out), redirect_stderr(trace):
-                            code = run(field, request["args"], overlap_initial_read=expected == NAMED_LAMP_RELEASE)
+                            named = expected == NAMED_LAMP_RELEASE
+                            def active():
+                                return approval_active(enrollment) and json.loads(registration.read_bytes()) == enrollment
+                            code = run(field, request["args"], overlap_initial_read=named,
+                                       group_enrolled=active if named else None)
                     finally:
                         sys.stdin = incoming
                 print(json.dumps([code, out.getvalue(), trace.getvalue()]), flush=True)

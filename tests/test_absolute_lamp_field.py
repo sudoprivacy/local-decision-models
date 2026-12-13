@@ -1,5 +1,6 @@
 """Exercise the packaged field wrapper with the exact reviewed native release and a fake LAN."""
 import contextlib
+import copy
 import hashlib
 import importlib.util
 import io
@@ -65,7 +66,8 @@ def office(tmp_path, monkeypatch):
             out, trace = io.StringIO(), io.StringIO()
             with monkeypatch.context() as m, contextlib.redirect_stdout(out), contextlib.redirect_stderr(trace):
                 m.setattr(sys, "stdin", io.StringIO(input.decode()))
-                code = field_cli.run(field, command[len(cfg["lamp_cli"]):], overlap_initial_read=True)
+                code = field_cli.run(field, command[len(cfg["lamp_cli"]):], overlap_initial_read=True,
+                                     group_enrolled=lambda: cfg["expires_at"] > time.time())
             return subprocess.CompletedProcess(command, code, out.getvalue().encode(), trace.getvalue().encode())
 
         def call_device(config, *args):
@@ -85,7 +87,7 @@ def office(tmp_path, monkeypatch):
 
         def legacy(action, **kw):
             return field.lamp_command(token, action, **kw)
-        legacy.config, legacy.call = cfg, call_device
+        legacy.config, legacy.call, legacy.field = cfg, call_device, field
         yield gateway, turn, legacy, policy_root
 
 
@@ -177,3 +179,188 @@ def test_regular_open_after_absolute_off_still_supports_undo(office):
     assert request("fresh", "打开办公室演示灯")["restore_ref"] == "fresh"
     assert request("undo-fresh", RESTORE_REQUEST, restore_for="fresh")["status"] == "restored"
     assert gw.nodes[0]["params"]["p"] is False and gw.mock_commands_sent == 4
+
+
+@pytest.fixture
+def lamp_group(office, monkeypatch):
+    from lamp_score_receipt import ROOM_LAMP_GROUP, request_digest, sign
+    from site_lamp_turn import absolute_lamp_group_turn
+    from site_lamp_status import named_lamps
+    gw, _, legacy, directory = office
+    config = legacy.config
+    raw_policy = json.loads((directory / "policy.private.json").read_bytes())
+    handles = [None]
+    config["additional_lamps"] = {}
+    for i in range(1, 4):
+        node = copy.deepcopy(gw.nodes[0])
+        node.update(id=110 + i, n=f"测试灯{i}")
+        gw.nodes.append(node)
+        policy = {**raw_policy, "node_id": node["id"]}
+        handle = legacy.field.LampPolicy(**policy).physical_key()
+        folder = directory / "targets" / handle
+        folder.mkdir(parents=True)
+        (folder / "policy.private.json").write_text(json.dumps(policy))
+        config["additional_lamps"][handle] = {**config["target"], "node_id": node["id"]}
+        handles.append(handle)
+    lamps = [n for n in gw.nodes if n["pt"] == 3]
+    def payload(message, goal):
+        text = "请把房间的灯都点亮" if goal else "现在把房间里的灯都关掉"
+        members = [{"name": n["n"], "handle": h, "before": n["params"]["p"],
+                    "message": "group-" + hashlib.sha256(f"{message}/{i}".encode()).hexdigest()}
+                   for i, (n, h) in enumerate(zip(lamps, handles))]
+        advice = dict(mode="advice", model="home-decision-9b", executed=False, inference_ms=12,
+                      model_action="turn_on" if goal else "turn_off", members=members)
+        return dict(actor="employee", thread="room", message=message, text=text,
+                    advice=sign(config["web_score_key_file"], advice, request_digest("employee", "room", message, text),
+                                ROOM_LAMP_GROUP))
+    def send(request):
+        return absolute_lamp_group_turn(config, request, legacy.call, lambda: True,
+                                       read=lambda c: named_lamps(c, reader=gw.reader()))
+    import field_cli
+    monkeypatch.setattr(field_cli, "READBACK_OFFSETS_SECONDS", (0.005, 0.01))
+    return gw, lamps, payload, send, legacy, directory
+
+
+def test_group_one_packet_mixed_states_repeat_and_restore(lamp_group):
+    gw, lamps, payload, send, legacy, directory = lamp_group
+    lamps[0]["params"]["p"] = True
+    start = [dict(n["params"]) for n in lamps]
+    request = payload("open", True)
+    result = send(request)
+    assert result["status"] == "verified" and result["packet_acknowledged"] is True
+    assert [m["executed"] for m in result["members"]] == [False, True, True, True]
+    assert [n["params"] for n in lamps] == [{**s, "p": True} for s in start]
+    assert send(request) == result and gw.mock_commands_sent == 1
+    same = send(payload("open-again", True))
+    assert same["packet_acknowledged"] is None and all(not m["executed"] for m in same["members"])
+    assert gw.mock_commands_sent == 1
+    # The original primary was already on. Restore precisely the other three.
+    reverse = payload("restore", False)
+    from lamp_score_receipt import ROOM_LAMP_GROUP, request_digest, sign
+    a = reverse["advice"]
+    fields = {k: v for k, v in a.items() if k not in ("receipt_context", "issued_at", "signature")}
+    fields["members"] = fields["members"][1:]
+    reverse["advice"] = sign(legacy.config["web_score_key_file"], fields,
+                             request_digest("employee", "room", "restore", reverse["text"]), ROOM_LAMP_GROUP)
+    assert send(reverse)["status"] == "verified"
+    assert gw.mock_commands_sent == 2 and [n["params"] for n in lamps] == start
+    with sqlite3.connect(directory / "state/trials.sqlite") as db:
+        assert db.execute("SELECT sum(attempts) FROM trials").fetchone()[0] == 6
+
+
+@pytest.mark.parametrize("problem", ["mixed_room", "tampered", "revoked", "stale", "partial", "lost_ack", "changed_kelvin"])
+def test_group_failure_and_no_resend(lamp_group, monkeypatch, problem):
+    gw, lamps, payload, send, legacy, directory = lamp_group
+    request = payload("open", True)
+    respond = gw.respond
+    if problem == "mixed_room":
+        target = next(iter(legacy.config["additional_lamps"].values()))
+        target["room_id"] += 1
+    elif problem == "tampered":
+        request["advice"]["members"].pop()
+    elif problem == "revoked":
+        next((directory / "targets").glob("*/policy.private.json")).unlink()
+    elif problem == "stale":
+        lamps[2]["params"]["p"] = True
+    elif problem == "lost_ack":
+        exchange = legacy.field.exchange
+        def lose_ack(host, port, frame, timeout):
+            exchange(host, port, frame, timeout)
+            raise legacy.field.DomainError("gateway_timeout")
+        monkeypatch.setattr(legacy.field, "exchange", lose_ack)
+    else:
+        def partial_apply(frame):
+            result = respond(frame)
+            if frame["method"] == "gateway_set.prop":
+                if problem == "partial":
+                    lamps[-1]["params"]["p"] = False
+                else:
+                    lamps[-1]["params"]["ct"] += 1
+            return result
+        monkeypatch.setattr(gw, "respond", partial_apply)
+    if problem in ("mixed_room", "tampered"):
+        with pytest.raises(PermissionError):
+            send(request)
+    elif problem in ("revoked", "stale"):
+        assert send(request)["executed"] is None
+    else:
+        result = send(request)
+        assert result["status"] == "requires_review"
+        expected = [None] * 4 if problem == "lost_ack" else [True, True, True, None]
+        assert [s["executed"] for s in result["members"]] == expected
+        assert send(request) == result and gw.mock_commands_sent == 1
+        with sqlite3.connect(directory / "state/trials.sqlite") as db:
+            assert db.execute("SELECT sum(attempts) FROM trials").fetchone()[0] == 4
+        return
+    assert gw.mock_commands_sent == 0
+
+
+def test_group_abandoned_after_dispatch_is_not_repeated(lamp_group, monkeypatch):
+    gw, lamps, payload, send, legacy, directory = lamp_group
+    request = payload("crash", True)
+    with monkeypatch.context() as m:
+        exchange = legacy.field.exchange
+        def interrupted(*args):
+            exchange(*args)
+            raise KeyboardInterrupt()
+        m.setattr(legacy.field, "exchange", interrupted)
+        with pytest.raises(KeyboardInterrupt):
+            send(request)
+    assert all(lamp["params"]["p"] for lamp in lamps)
+    assert send(request)["executed"] is None and gw.mock_commands_sent == 1
+    assert send(payload("new", False))["executed"] is None and gw.mock_commands_sent == 1
+    with sqlite3.connect(directory / "state/trials.sqlite") as db:
+        assert db.execute("SELECT count(*) FROM trials WHERE phase='applying' AND attempts=1").fetchone()[0] == 4
+
+
+def test_group_locked_recheck_rolls_back_all_reservations(lamp_group, monkeypatch):
+    gw, lamps, payload, send, _, directory = lamp_group
+    request = payload("interleaved", True)
+    respond = gw.respond
+    observations = []
+    def changed(frame):
+        # First request verifies display names, then initial states, then all pre-write states.
+        if frame["method"] == "gateway_get.node":
+            observations.append(1)
+            if len(observations) == 3:
+                lamps[2]["params"]["l"] += 1
+        return respond(frame)
+    monkeypatch.setattr(gw, "respond", changed)
+    assert send(request)["executed"] is None and len(observations) == 3 and gw.mock_commands_sent == 0
+    with sqlite3.connect(directory / "state/trials.sqlite") as db:
+        assert db.execute("SELECT count(*) FROM lamp_power_groups").fetchone()[0] == 0
+        assert db.execute("SELECT count(*) FROM trials").fetchone()[0] == 0
+
+
+def test_group_http_body_and_authentication(lamp_group, tmp_path):
+    import http.client
+    import threading
+    from http.server import ThreadingHTTPServer
+    from site_lamp_status import named_lamps
+    from site_lamp_turn import Handler
+
+    gw, _, payload, _, legacy, _ = lamp_group
+    cfg = json.loads(json.dumps(legacy.config, default=str))
+    config_file = tmp_path / "turn.json"
+    config_file.write_text(json.dumps(cfg))
+    data = json.dumps(payload("http-command", True)).encode()
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        server.config_path, server.enrollment, server.environment = config_file, cfg, "fixture"
+        server.auth, server.stop_directory, server.call_device = b"Bearer test-only", None, legacy.call
+        server.read_named_lamps = lambda target: named_lamps(target, reader=gw.reader())
+        worker = threading.Thread(target=server.serve_forever)
+        worker.start()
+        try:
+            def post(body, auth):
+                with contextlib.closing(http.client.HTTPConnection(*server.server_address, timeout=4)) as conn:
+                    conn.request("POST", "/absolute-lamp-group", body, {"Authorization": auth, "Content-Type": "application/json"})
+                    resp = conn.getresponse()
+                    return resp.status, resp.read()
+            assert post(data, "Bearer incorrect")[0] == 403 and gw.mock_commands_sent == 0
+            assert post(b" " * 16385, "Bearer test-only")[0] == 400 and gw.mock_commands_sent == 0
+            code, raw = post(data, "Bearer test-only")
+            assert code == 200 and json.loads(raw)["status"] == "verified"
+            assert post(data, "Bearer test-only") == (code, raw) and gw.mock_commands_sent == 1
+        finally:
+            server.shutdown()
+            worker.join(timeout=2)

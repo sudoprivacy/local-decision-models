@@ -588,6 +588,11 @@ def absolute_lamp_turn(config, request, call_device, still_enrolled, read=None):
         field = call_device(local, "set-power", "on" if before else "off", "on" if goal else "off", key, scope)
     except (ValueError, OSError, subprocess.TimeoutExpired):
         return {**receipt, "status": "pending_reconciliation", "executed": None}
+    return absolute_field_receipt(local, receipt, before, goal, field)
+
+
+def absolute_field_receipt(local, receipt, before, goal, field):
+    message = receipt["message"]
     if field.get("requested_power") != ("on" if goal else "off") or field.get("restore_power") != ("on" if before else "off"):
         return {**receipt, "status": "pending_reconciliation", "executed": None}
     if field.get("status") == "no_change" and before is goal and field.get("write_attempts_upper_bound") == 0:
@@ -603,6 +608,80 @@ def absolute_lamp_turn(config, request, call_device, still_enrolled, read=None):
                 db.execute("INSERT OR IGNORE INTO absolute_closures VALUES (?,?)", (previous, message))
         return {**receipt, "status": "power_observed", "power_after": goal, "gateway_ack": True, "executed": True}
     return {**receipt, "status": "pending_reconciliation", "executed": None}
+
+
+def absolute_lamp_group_turn(config, request, call_device, still_enrolled, read=None):
+    from lamp_score_receipt import lamp_context, request_digest, verify_lamp_group
+    from site_field_process import NAMED_LAMP_RELEASE
+    from site_lamp_status import named_lamps
+
+    if (not isinstance(request, dict) or set(request) != {"actor", "thread", "message", "text", "advice"}
+            or not all(request[k] == config[k] for k in ("actor", "thread"))
+            or not isinstance(request["message"], str) or not 1 <= len(request["message"]) <= 200
+            or not isinstance(request["text"], str) or not 1 <= len(request["text"].strip()) <= 512
+            or not config.get("web_score_key_file") or config.get("grant_mode") != "repeatable"
+            or not config.get("lamp_cli") or config["lamp_cli"][-1] != NAMED_LAMP_RELEASE
+            or not still_enrolled() or not approval_active(config)):
+        raise PermissionError("Missing group enrollment")
+    actor, thread, message, text = (request[k] for k in ("actor", "thread", "message", "text"))
+    context = request_digest(actor, thread, message, text)
+    def verify():
+        try:
+            return verify_lamp_group(config["web_score_key_file"], request["advice"], context)
+        except (TypeError, ValueError) as exc:
+            raise PermissionError("Invalid group decision") from exc
+
+    advice = verify()
+    members = advice["members"]
+    locals_ = [lamp_target_config(config, m["handle"]) for m in members]
+    targets = [local["target"] for local in locals_]
+    primary = config["target"]
+    if any(t["product_type"] != 3 or (t["room_id"], t["gateway_identity"]) !=
+           (primary["room_id"], primary["gateway_identity"]) for t in targets):
+        raise PermissionError("Mixed room or gateway")
+    observed = (read or named_lamps)({**primary, "interface": config.get("interface"), "read_nodes": targets,
+                                      "additional_lamps": {str(t["node_id"]): m["handle"]
+                                                           for t, m in zip(targets, members) if m["handle"]}})["lamps"]
+    if (len(observed) != len(members) or any(row.get("name") != m["name"] or row.get("target_handle") != m["handle"]
+            or row.get("online") is not True or row.get("bound") is not True for row, m in zip(observed, members))):
+        raise PermissionError("Group differs from named field bindings")
+    if not still_enrolled() or not approval_active(config):
+        raise PermissionError("Group grant changed")
+    verify()
+    goal = advice["model_action"] == "turn_on"
+    group = request_digest(actor, thread, message, "")
+    command = {"group": group, "goal": goal, "members": []}
+    for member in members:
+        child = member["message"]
+        child_context = lamp_context(actor, thread, child, text, member["handle"])
+        scope = hashlib.sha256(json.dumps(child_context, separators=(",", ":")).encode()).hexdigest()
+        command["members"].append({"target": member["handle"], "message": request_digest(actor, thread, child, ""),
+                                   "context": scope, "before": member["before"]})
+    pending = {"message": message, "status": "pending_reconciliation", "executed": None}
+    try:
+        result = call_device(config, "set-group-power", json.dumps(command, separators=(",", ":")),
+                             str(advice["issued_at"] + 120))
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return pending
+    if (result.get("group") != group or result.get("status") not in ("verified", "requires_review")
+            or not isinstance(result.get("members"), list) or len(result["members"]) != len(members)):
+        return pending
+    items = []
+    for row, m, local, target in zip(result["members"], members, locals_, command["members"]):
+        if (not isinstance(row, dict) or row.get("message") != target["message"]
+                or type(row.get("readback_matched")) is not bool or not isinstance(row.get("field"), dict)):
+            return pending
+        receipt = {"environment": config["environment"], "message": m["message"], "lamp_name": m["name"],
+                   "requested_power": goal, "model_ms": advice["inference_ms"],
+                   "model_action": "keep" if goal is m["before"] else advice["model_action"]}
+        if m["handle"] is not None:
+            receipt["target_handle"] = m["handle"]
+        item = absolute_field_receipt(local, receipt, m["before"], goal, row["field"])
+        if not row["readback_matched"] or (goal is not m["before"] and result.get("packet_acknowledged") is not True):
+            item = {**receipt, "status": "pending_reconciliation", "executed": None}
+        items.append(item)
+    status = "verified" if all(i["status"] in ("power_observed", "already_at_state") for i in items) else "requires_review"
+    return {"message": message, "status": status, "packet_acknowledged": result.get("packet_acknowledged"), "members": items}
 
 
 def named_lamp_turn(config, request, call_device, still_enrolled, read=None):
@@ -700,7 +779,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         self.connection.settimeout(5)
-        if self.path not in ("/request-purpose", "/lamp-turn", "/scored-lamp-turn", "/named-lamp-turn", "/absolute-lamp-turn", "/curtain-turn",
+        if self.path not in ("/request-purpose", "/lamp-turn", "/scored-lamp-turn", "/named-lamp-turn", "/absolute-lamp-turn", "/absolute-lamp-group", "/curtain-turn",
                              "/room-curtain-turn", "/scene-curtain-request", "/curtain-request", "/channel-turn", "/property-turn", "/property-prepare-kelvin") or not hmac.compare_digest(
             self.headers.get("Authorization", "").encode(), self.server.auth
         ):
@@ -712,7 +791,8 @@ class Handler(BaseHTTPRequestHandler):
             if config != getattr(self.server, "enrollment", config):
                 return self.send_error(403)
             size = int(self.headers.get("Content-Length", "0"))
-            if not 0 < size <= 4096 or self.headers.get_content_type() != "application/json":
+            limit = 16384 if self.path == "/absolute-lamp-group" else 4096
+            if not 0 < size <= limit or self.headers.get_content_type() != "application/json":
                 raise ValueError("invalid request")
 
             def still_enrolled():
@@ -816,7 +896,10 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 if self.server.environment == "office" and not config.get("lamp_cli"):
                     return self.send_error(403)
-                if self.path == "/absolute-lamp-turn":
+                if self.path == "/absolute-lamp-group":
+                    result = absolute_lamp_group_turn(config, request, self.server.call_device, still_enrolled,
+                                                      read=getattr(self.server, "read_named_lamps", None))
+                elif self.path == "/absolute-lamp-turn":
                     result = absolute_lamp_turn(config, request, self.server.call_device, still_enrolled,
                                                 read=getattr(self.server, "read_named_lamps", None))
                 elif self.path == "/named-lamp-turn":
