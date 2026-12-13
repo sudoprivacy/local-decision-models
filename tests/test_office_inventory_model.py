@@ -22,9 +22,24 @@ CASES = [
 ]
 
 
+# Each row is (name, raw request, expected lamp goals, expected motor position, registered aliases).
+DEFAULT_ALIASES = ("壁灯1", "阅读灯", "壁灯2", "吊灯")
+STRIPS = ("灯带1", "射灯", "灯带2", "筒灯")
+TRIALS = [(key, text, dict.fromkeys(lamps, power), motor, DEFAULT_ALIASES)
+          for key, text, lamps, power, motor in CASES]
+TRIALS.extend([
+    ("strips_half", "把灯带都打开，同时把窗帘开到一半", {1: True, 3: True}, 50, STRIPS),
+    ("opposite", "灯带要亮，射灯要灭，帘子给我留一半", {1: True, 3: True, 2: False}, 50, STRIPS),
+    ("strips_only", "请只开两条灯带", {1: True, 3: True}, None, STRIPS),
+    ("defer_mixed", "等人到了，再点亮灯带并把卷帘升到一半", {}, None, STRIPS),
+    ("unsupported_mixed", "把灯带都调暖些，帘子开一半", {}, None, STRIPS),
+])
+
+
 @pytest.mark.parametrize("employee_room,case", [
-    ({"text": t, "steps": []}, (name, lamps, power, motor)) for name,t,lamps,power,motor in CASES
-], indirect=["employee_room"], ids=[r[0] for r in CASES])
+    ({"text": text, "steps": [], "aliases": aliases}, (name, goals, motor))
+    for name, text, goals, motor, aliases in TRIALS
+], indirect=["employee_room"], ids=[r[0] for r in TRIALS])
 def test_real_provider_in_native_employee_loop(employee_room, case, monkeypatch):
     origin = os.environ.get("LDM_TEST_INVENTORY_ORIGIN")
     if not origin:
@@ -42,10 +57,11 @@ def test_real_provider_in_native_employee_loop(employee_room, case, monkeypatch)
             return original_score(request, snapshot, text, **(options | {"inventory_plan": True}))
         monkeypatch.setattr(plugin, "score_room", score_plan)
     room = employee_room
-    name, lamps, power, motor = case
-    expected = {}
-    if lamps:
-        expected.update({f"device-{i}":power for i in lamps})
+    name, goals, motor = case
+    expected = {f"device-{i}": goal for i, goal in goals.items()}
+    for label, goal in expected.items():
+        room.rows[label]["state"]["power"] = not goal
+    initial = {label: row["state"]["power"] for label, row in room.rows.items() if "power" in row["state"]}
     if motor is not None:
         expected["device-5"] = motor
     data = {"case":name, "frames":[], "decisions":[]}
@@ -65,7 +81,8 @@ def test_real_provider_in_native_employee_loop(employee_room, case, monkeypatch)
         room.model.invoke.side_effect = invoke
         first = room.submit()
         submitted = len(room.writes)
-        actual = {k:True for k,r in room.rows.items() if r["state"].get("power") is True}
+        actual = {k:room.rows[k]["state"]["power"] for k, before in initial.items()
+                  if room.rows[k]["state"]["power"] != before}
         pos = room.rows["device-5"]["state"]["position_percent"]
         if pos != 75:
             actual["device-5"] = pos

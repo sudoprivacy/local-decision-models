@@ -52,10 +52,9 @@ def registered_plan(policy, scene_id, snapshot):
 
 
 def requested_plan(policy, steps, snapshot):
-    if (policy.get("room_inventory_plans") is not True or not isinstance(steps, list) or not 1 <= len(steps) <= 2
+    if (policy.get("room_inventory_plans") is not True or not isinstance(steps, list) or not 1 <= len(steps) <= len(snapshot["devices"])
             or any(not isinstance(s, dict) or set(s) != {"targets", "labels", "goal"}
-                   or s["targets"] not in ("room_lamps", "room_curtains") for s in steps)
-            or len({s["targets"] for s in steps}) != len(steps)):
+                   or s["targets"] not in ("room_lamps", "room_curtains") for s in steps)):
         raise ValueError("Expected explicitly identified lamp or curtain changes")
     if not all(policy.get(k) for k in ("host", "port", "service_key")):
         raise ValueError("The signed employee write transport is unavailable")

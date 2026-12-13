@@ -62,7 +62,7 @@ def employee_room(site, tmp_path, monkeypatch, request):
     if trial:
         raw = trial["text"]
         policy.update(room_inventory_plans=True, curtain_positions=[0, 50, 75, 100])
-        aliases = ("壁灯1", "阅读灯", "壁灯2", "吊灯")
+        aliases = trial.get("aliases", ("壁灯1", "阅读灯", "壁灯2", "吊灯"))
         for i, name in enumerate(aliases, 1):
             key_label = f"device-{i}"
             rows[key_label]["display_name"] = name
@@ -361,3 +361,39 @@ def test_planning_enrollment_preserves_regular_read(employee_room):
     reply = employee_room.submit()
     assert reply.content and not employee_room.writes and not employee_room.questions
     assert [protocol for protocol, _ in employee_room.frames] == ["residential.room.with_scenes.v1"]
+
+
+@pytest.mark.parametrize("employee_room", [{
+    "text": "打开两盏壁灯，关闭阅读灯，同时把窗帘开到一半。",
+    "steps": [
+        {"targets": "room_lamps", "labels": ["device-2"], "goal": False},
+        {"targets": "room_lamps", "labels": ["device-1", "device-3"], "goal": True},
+        {"targets": "room_curtains", "labels": ["device-5"], "goal": 50},
+    ],
+}], indirect=True)
+def test_employee_confirms_opposite_lamp_goals_and_curtain(employee_room):
+    room = employee_room
+    room.rows["device-2"]["state"]["power"] = True
+    report = room.submit().response_metadata["office_scene"]
+    assert report["complete"] and report["other_properties_unchanged"]
+    assert report["at_goal"] == report["targets"] == report["verified_writes"] == 4
+    assert [room.rows[f"device-{i}"]["state"]["power"] for i in range(1, 5)] == [True, False, True, False]
+    assert room.rows["device-5"]["state"]["position_percent"] == 50
+    question, = room.questions
+    assert all(term in question["question"] for term in ("关闭 1 盏灯（阅读灯）", "打开 2 盏灯（壁灯1、壁灯2）", "50%"))
+    assert room.submit().response_metadata["office_scene"] == report
+    assert len(room.writes) == 4 and len(room.questions) == 1
+
+
+@pytest.mark.parametrize("employee_room", [{
+    "text": "先开阅读灯再关阅读灯。",
+    "steps": [
+        {"targets": "room_lamps", "labels": ["device-2"], "goal": True},
+        {"targets": "room_lamps", "labels": ["device-2"], "goal": False},
+    ],
+}], indirect=True)
+def test_employee_requires_an_ordered_contract_to_change_same_lamp_twice(employee_room):
+    room = employee_room
+    reply = room.submit()
+    assert "office_scene" not in reply.response_metadata
+    assert not room.questions and not room.writes
