@@ -84,7 +84,7 @@ def test_query_purpose_rejects_a_conflicting_write_suggestion(monkeypatch):
     assert purpose.select_purpose_action(RAW, ROOM, [], None, choose, member_batch=Mock()) == {
         "target": None, "action": "clarify", "inference_ms": 18}
     selector.assert_called_once_with(RAW, ROOM, choose, include_inventory=True, include_groups=True,
-                                    ground_kelvin=False, choose_pair=None, panel_purpose=None,
+                                    ground_kelvin=False, choose_pair=None, model_kelvin=False, panel_purpose=None,
                                     lamp_members=False, member_batch=None, use_member_direction=False, group_pair=None, direction_pair=None)
 
 
@@ -96,7 +96,7 @@ def test_operate_skips_inventory_scoring_and_keeps_group_selection(monkeypatch):
     result = purpose.select_purpose_action(RAW, ROOM, [], None, choose, ground_kelvin=True, member_batch=member_batch)
     assert result["inference_ms"] == 14
     selector.assert_called_once_with(RAW, ROOM, choose, include_inventory=False, include_groups=True,
-                                    ground_kelvin=True, choose_pair=None, panel_purpose=None,
+                                    ground_kelvin=True, choose_pair=None, model_kelvin=False, panel_purpose=None,
                                     lamp_members=False, member_batch=member_batch, use_member_direction=False, group_pair=None, direction_pair=None)
 
 

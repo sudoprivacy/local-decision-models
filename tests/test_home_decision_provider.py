@@ -563,3 +563,73 @@ def test_request_without_observations_scores_the_original_words_and_cannot_execu
     for frame in ('{"power":true}', 'null', '[]'):
         with pytest.raises(ValueError):
             preview.read_observation([{**messages[0], "content": preview.REQUEST_PURPOSE_PREFIX + frame}, messages[1]])
+
+def test_kelvin_goal_frame_preserves_v5_behavior_and_reviews_the_room_selected_lamp(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    import home_room_request_purpose as purpose
+
+    text = "把阅读灯打开，色温设为4000K。"
+    payload = dict(observed_at="2026-12-13T07:00:00Z", devices=[
+        dict(label="灯1", display_name="阅读灯", product_type=3, online=True,
+             state={"power": False, "color_temperature_kelvin": 4000})],
+        completed_power_changes=[], latest_change=None, brightness_request={"step_pp": 10, "amounts": []})
+    def parse(prefix, value):
+        return preview.read_observation([{"role": "system", "content": prefix + json.dumps(value)},
+                                         {"role": "user", "content": text}])
+    first = Mock(return_value={"target": "灯1", "action": "clarify", "inference_ms": 700})
+    monkeypatch.setattr(purpose, "select_purpose_action", first)
+    scorer = object.__new__(preview.Scorer)
+    scorer.args = SimpleNamespace(score_request_purpose=True)
+    scorer.option_votes = Mock(return_value=(["on", 4000, "on", 4000], 400))
+    old = scorer.observed_room(text, parse(preview.ROOM_BRIGHTNESS_PREFIX, payload))
+    assert old["action"] == "clarify" and old["inference_ms"] == 700
+    scorer.option_votes.assert_not_called()
+    frame = parse(preview.ROOM_LAMP_GOALS_PREFIX, payload | {"lamp_kelvin_choices": {"灯1": [2700, 4000]}})
+    catalog = {"revision": "1" * 64, "scenes": [{"id": "end", "name": "离场", "description": "登记的收工操作"}]}
+    def wrapped(choices):
+        return parse(preview.ROOM_WITH_SCENES_PREFIX, {
+            "room_schema": "lamp_goals", "room": {**payload, "lamp_kelvin_choices": choices}, "catalog": catalog,
+        })
+    assert wrapped({"灯1": [2700, 4000]})["room"] == frame
+    scorer.registered_scene = Mock(return_value={"action": "delegate", "inference_ms": 11})
+    through = scorer.room_with_scenes(text, wrapped({"灯1": [2700, 4000]}))
+    assert through["scene_routing_ms"] == 11 and through["room_kelvin"]["goal"] == 4000
+    reviewed = scorer.observed_room(text, frame)
+    assert (reviewed["action"], reviewed["inference_ms"], reviewed["executed"]) == ("keep", 1100, False)
+    assert reviewed["room_power_confirmation"] == {"target": "灯1", "before": False, "action": "turn_on"}
+    assert reviewed["room_kelvin"] == {"before": 4000, "goal": 4000, "literal": "4000K"}
+    assert all(q[0]["员工原话"] == text for q in scorer.option_votes.call_args.args[0])
+    for choices in (None, [], {"其他灯": [4000]}, {"灯1": [4000, 4000]}, {"灯1": ["4000"]},
+                    {"灯1": [True]}, {"灯1": [2650]}, {"灯1": []}):
+        with pytest.raises(ValueError):
+            parse(preview.ROOM_LAMP_GOALS_PREFIX, payload | {"lamp_kelvin_choices": choices})
+        with pytest.raises(ValueError):
+            wrapped(choices)
+
+
+@pytest.mark.parametrize("raw", ["  打开阅读灯，并将色温调到3500K。  ", "阅读灯亮起来就好，想要３５００Ｋ。"])
+def test_typed_kelvin_room_sends_both_wordings_to_model_without_legacy_command_parser(monkeypatch, raw):
+    import home_room_selection as selection
+
+    def unexpected(*args):
+        pytest.fail("typed Kelvin observations must use the raw employee request")
+
+    monkeypatch.setattr(selection, "lamp_setting", unexpected)
+    monkeypatch.setattr(selection, "named_lamp_power_observation", unexpected)
+    room = {"observed_at": "2026-12-14T01:00:00Z", "devices": [
+        {"label": "灯1", "display_name": "阅读灯", "product_type": 3, "online": True,
+         "state": {"power": True, "color_temperature_kelvin": 4000}}]}
+    votes = iter(["灯1", "set", "set"])
+
+    def choose(state, question, options):
+        assert raw in state.values()
+        value = next(votes)
+        assert value in options
+        return value, 2
+
+    plan = selection.select_room_action(raw, room, choose, include_inventory=False, ground_kelvin=True,
+                                        panel_purpose="operate", model_kelvin=True)
+    assert plan["target"] == "灯1" and plan["action"] == "warmer"
+    assert plan["room_kelvin"]["goal"] == 3500
+    assert next(votes, None) is None

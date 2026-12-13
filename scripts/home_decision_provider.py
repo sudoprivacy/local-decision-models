@@ -26,6 +26,7 @@ ROOM_INVENTORY_PREFIX = "residential.room.observation.v2\n"
 ROOM_GROUP_PREFIX = "residential.room.observation.v3\n"
 ROOM_HISTORY_PREFIX = "residential.room.observation.v4\n"
 ROOM_BRIGHTNESS_PREFIX = "residential.room.observation.v5\n"
+ROOM_LAMP_GOALS_PREFIX = "residential.room.lamp_goals.v1\n"
 REQUEST_PURPOSE_PREFIX = "residential.request.purpose.v1\n"
 SCENE_CATALOG_PREFIX = "residential.scene.catalog.v1\n"
 ROOM_WITH_SCENES_PREFIX = "residential.room.with_scenes.v1\n"
@@ -49,7 +50,8 @@ def read_observation(messages):
     if not frames[0].startswith((
         REQUEST_PURPOSE_PREFIX, SCENE_CATALOG_PREFIX, ROOM_WITH_SCENES_PREFIX, SCENE_STEPS_PREFIX,
         OBSERVATION_PREFIX, CURTAIN_OBSERVATION_PREFIX, DEVICE_QUERY_PREFIX,
-        CHANNEL_OBSERVATION_PREFIX, ROOM_OBSERVATION_PREFIX, ROOM_INVENTORY_PREFIX, ROOM_GROUP_PREFIX, ROOM_HISTORY_PREFIX, ROOM_BRIGHTNESS_PREFIX,
+        CHANNEL_OBSERVATION_PREFIX, ROOM_OBSERVATION_PREFIX, ROOM_INVENTORY_PREFIX, ROOM_GROUP_PREFIX,
+        ROOM_HISTORY_PREFIX, ROOM_BRIGHTNESS_PREFIX, ROOM_LAMP_GOALS_PREFIX,
     )):
         raise ValueError("unsupported residential observation schema")
     if frames[0].startswith(SCENE_STEPS_PREFIX):
@@ -64,11 +66,13 @@ def read_observation(messages):
         data = json.loads(frames[0][len(ROOM_WITH_SCENES_PREFIX):])
         if (messages[0].get("role") != "system" or messages[1].get("role") != "user"
                 or not isinstance(data, dict) or set(data) != {"room_schema", "room", "catalog"}
-                or data["room_schema"] not in ("v3", "v4", "v5")):
+                or data["room_schema"] not in ("v3", "v4", "v5", "lamp_goals")):
             raise ValueError("expected a room observation and site scene catalog")
         def parse(prefix, value):
             return read_observation([{"role": "system", "content": prefix + json.dumps(value)}, messages[1]])
-        return {"room": parse(f"residential.room.observation.{data['room_schema']}\n", data["room"]),
+        version = data["room_schema"]
+        room_prefix = ROOM_LAMP_GOALS_PREFIX if version == "lamp_goals" else f"residential.room.observation.{version}\n"
+        return {"room": parse(room_prefix, data["room"]),
                 "scene_catalog": parse(SCENE_CATALOG_PREFIX, data["catalog"])}
     if frames[0].startswith(SCENE_CATALOG_PREFIX):
         from home_registered_scene import scene_catalog
@@ -85,15 +89,18 @@ def read_observation(messages):
                 or json.loads(frames[0][len(REQUEST_PURPOSE_PREFIX):]) != {}):
             raise ValueError("expected a request purpose frame without observations")
         return {"request_purpose_only": True}
-    if frames[0].startswith((ROOM_OBSERVATION_PREFIX, ROOM_INVENTORY_PREFIX, ROOM_GROUP_PREFIX, ROOM_HISTORY_PREFIX, ROOM_BRIGHTNESS_PREFIX)):
+    if frames[0].startswith((ROOM_OBSERVATION_PREFIX, ROOM_INVENTORY_PREFIX, ROOM_GROUP_PREFIX,
+                             ROOM_HISTORY_PREFIX, ROOM_BRIGHTNESS_PREFIX, ROOM_LAMP_GOALS_PREFIX)):
         from home_room_selection import room_state
 
         prefix, payload = frames[0].split("\n", 1)
         obs = json.loads(payload)
-        if prefix + "\n" in (ROOM_HISTORY_PREFIX, ROOM_BRIGHTNESS_PREFIX):
+        if prefix + "\n" in (ROOM_HISTORY_PREFIX, ROOM_BRIGHTNESS_PREFIX, ROOM_LAMP_GOALS_PREFIX):
             from home_recovery_review import indexed_power_changes
 
-            extra = {"brightness_request"} if prefix + "\n" == ROOM_BRIGHTNESS_PREFIX else set()
+            extra = {"brightness_request"} if prefix + "\n" != ROOM_HISTORY_PREFIX else set()
+            if prefix + "\n" == ROOM_LAMP_GOALS_PREFIX:
+                extra.add("lamp_kelvin_choices")
             if (messages[0].get("role") != "system" or messages[1].get("role") != "user"
                     or not isinstance(obs, dict)
                     or set(obs) != {"devices", "observed_at", "completed_power_changes", "latest_change"} | extra):
@@ -103,8 +110,17 @@ def read_observation(messages):
             if extra:
                 from home_room_brightness import validate_brightness_request
                 brightness["brightness_request"] = validate_brightness_request(obs.pop("brightness_request"), last_user_text(messages))
+            choices = obs.pop("lamp_kelvin_choices") if "lamp_kelvin_choices" in extra else None
             room_state(obs)
             indexed_power_changes(obs["devices"], changes, latest)
+            if "lamp_kelvin_choices" in extra:
+                lamps = {d["label"] for d in obs["devices"] if d["product_type"] == 3}
+                if (not isinstance(choices, dict) or not choices.keys() <= lamps or any(
+                        not isinstance(values, list) or not 1 <= len(values) <= 101
+                        or not all(type(k) is int and 2700 <= k <= 6500 for k in values)
+                        or len(set(values)) != len(values) for values in choices.values() if values != "device_range")):
+                    raise ValueError("invalid Kelvin candidates for the observed room")
+                brightness["lamp_kelvin_choices"] = choices
             return {**obs, **brightness, "completed_power_changes": changes, "latest_change": latest,
                     "include_inventory": True, "include_groups": True}
         room_state(obs)
@@ -490,6 +506,7 @@ class Scorer:
                     from home_room_request_purpose import select_purpose_action
                     selected = select_purpose_action(
                         *history, brightness_request=snapshot.get("brightness_request"),
+                        model_kelvin="lamp_kelvin_choices" in snapshot,
                         ground_kelvin=getattr(args, "ground_room_kelvin", False),
                         choose_purpose=partial(choose, purpose=True) if getattr(args, "purpose_adapter", None) else None,
                         choose_pair=paired if getattr(args, "batch_kelvin_roles", False) else None,
@@ -522,8 +539,22 @@ class Scorer:
         except TiedDecision as tie:
             selected = {"target": "clarify", "action": "clarify", "inference_ms": elapsed + tie.elapsed_ms,
                         "reason": "tied_model_scores"}
-        return {"mode": "advice", "model": MODEL, "observed_at": snapshot["observed_at"],
-                **selected, "executed": False}
+        advice = {"mode": "advice", "model": MODEL, "observed_at": snapshot["observed_at"],
+                  **selected, "executed": False}
+        choices = snapshot.get("lamp_kelvin_choices")
+        if choices:
+            choices = choices.get(advice.get("target"))
+        if choices:
+            from home_lamp_property_goal import review_open_kelvin
+
+            try:
+                reviewed, extra_ms = review_open_kelvin(self, text, room, advice, choices,
+                                                       review_named_clarification=True)
+            except TiedDecision as tie:
+                reviewed, extra_ms = None, tie.elapsed_ms
+            advice = reviewed or advice
+            advice["inference_ms"] += extra_ms
+        return advice
 
     def observed_power(self, text, obs):
         # For this advice interface, the caller has just queried the bound gateway.
