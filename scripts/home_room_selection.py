@@ -200,6 +200,15 @@ def group_device_class_question(text):
     return {"员工原话": text}, "仅从原话判断：要同时操作的是哪一类实体设备？即使现场没有也按原话选。", categories
 
 
+def lamp_partition_review(text, group, selected, retained):
+    state = {"员工原话": text, "待核对设备类别": "灯具", "选中的组": group,
+             "将被操作的全部设备": selected, "其余会保持原状的灯": retained}
+    question = "同时检查操作清单和保持清单。这样划分房间内每一盏灯，是否与员工原话完全一致？"
+    choices = {"exact": "两栏都正确。需要动的灯全部列在操作栏，要求保留的灯全部列在保持栏。",
+               "different": "至少一盏灯分错了栏，或者员工并没有明确要求现在操作这组灯。"}
+    return state, question, choices
+
+
 def select_power_group(text, snapshot, choose, *, lamp_members=False, review_all_lamps=False, member_batch=None,
                        use_member_direction=False, device_class=None, direction_pair=None):
     """Score all registered scopes, then score the requested action on that scope."""
@@ -283,13 +292,11 @@ def select_power_group(text, snapshot, choose, *, lamp_members=False, review_all
     question = "逐项核对。只操作这个清单的每一个成员，会完整且准确地执行原话吗？"
     if member_batch and selected != "全部灯具" and members[0]["product_type"] == 3:
         included = {row["label"] for row in members}
-        verification_state["其余会保持原状的灯"] = [
+        retained = [
             row.get("display_name", row["label"]) for row in snapshot["devices"]
             if row["product_type"] == 3 and row["label"] not in included
         ]
-        question = "同时检查操作清单和保持清单。这样划分房间内每一盏灯，是否与员工原话完全一致？"
-        choices = {"exact": "两栏都正确。需要动的灯全部列在操作栏，要求保留的灯全部列在保持栏。",
-                   "different": "至少一盏灯分错了栏，或者员工并没有明确要求现在操作这组灯。"}
+        verification_state, question, choices = lamp_partition_review(text, group_description, inventory, retained)
     verification, cost = choose(verification_state, question, choices)
     elapsed += cost
     if verification != "exact":
