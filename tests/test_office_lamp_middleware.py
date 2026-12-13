@@ -941,12 +941,12 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
         scored = dict(mode="advice", model="home-decision-9b", action="warmer", executed=False,
                       same_lamp_open=True, inference_ms=18)
         command, raw = "打开办公室演示灯", "点亮演示灯，再调到2700K"
-        field, read = Mock(), Mock(return_value=dict(online=True, power=False))
-        with patch.dict(ns, request_lamp=field, read_status=read):
+        field = Mock()
+        observed = dict(online=True, power=False)
+        with patch.dict(ns, request_lamp=field):
             def submit():
-                return ns["open_scored_compound"](None, policy, "m", raw, [], command, snapshot, row, scored, True)
+                return ns["open_scored_compound"](None, policy, "m", raw, [], command, snapshot, row, scored, True, observed)
             submit()
-            read.assert_called_once_with(policy, lamp_observation=True)
             kwargs = field.call_args.kwargs
             self.assertTrue(kwargs["recheck_open"])
             self.assertIs(kwargs["room_power"], False)
@@ -955,7 +955,7 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
             signed = scores.verify(key, kwargs["prepared_score"], ctx, False)
             self.assertEqual(signed["model_action"], "turn_on")
             field.reset_mock()
-            read.return_value = dict(online=True, power=True)
+            observed["power"] = True
             submit()
             field.assert_not_called()
 

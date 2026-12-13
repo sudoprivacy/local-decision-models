@@ -997,20 +997,32 @@ def open_with_kelvin(request, policy, message, text, snapshot, row, decision, hi
             can_open = policy.get("room_named_lamp_control") is True and named_command(opening) == (name, True)
         if not can_open or not policy.get("web_score_key_file"):
             return chat_reply("当前员工会话未启用这盏灯的开灯权限，组合请求已停止。")
-    prepared = request_property(policy, message, text, rows, row, decision, prepare_kelvin=True)
+    proof = decision.get("room_power_confirmation")
+    power_read = None
+    prepare = partial(request_property, policy, message, text, rows, row, decision, prepare_kelvin=True)
+    if row["state"].get("power") is False and proof is not None:
+        if (decision.get("same_lamp_open") is not True or not isinstance(proof, dict)
+                or set(proof) != {"target", "before", "action"} or proof["target"] != row["label"]
+                or proof["before"] is not False or proof["action"] != "turn_on"):
+            return chat_reply("本次电源评分与目标灯不符，开灯和色温均未提交。")
+        # Preparation records the current properties. The independent lamp read
+        # can overlap it. Only the request thread may submit a hardware change.
+        options = {"lamp_observation": True} if demo else {"named_lamp": name}
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            pending = worker.submit(read_status, policy, **options)
+            prepared = prepare()
+            if isinstance(prepared, tuple):
+                power_read = pending.result()
+    else:
+        prepared = prepare()
     if not isinstance(prepared, tuple):
         return chat_reply(prepared)
     initial, signed = prepared
     power_reply = None
     if not initial["p"]:
-        proof = decision.get("room_power_confirmation")
         if proof is not None:
-            if (decision.get("same_lamp_open") is not True or not isinstance(proof, dict)
-                    or set(proof) != {"target", "before", "action"} or proof["target"] != row["label"]
-                    or proof["before"] is not False or proof["action"] != "turn_on"):
-                return chat_reply("本次电源评分与目标灯不符，开灯和色温均未提交。")
             power_reply = open_scored_compound(request, policy, message, text, history, opening,
-                                               snapshot, row, decision, demo)
+                                               snapshot, row, decision, demo, power_read)
         else:
             power_reply = request_lamp(request, policy, message, history, opening, recheck_open=True, employee_text=text)
         reply = power_reply.result[0]
@@ -1057,16 +1069,16 @@ def sign_named_room_power(policy, message, field_text, named, result, *, action=
     return sign(policy["web_score_key_file"], advice, context, NAMED_LAMP)
 
 
-def open_scored_compound(request, policy, message, text, history, opening, snapshot, row, decision, demo):
+def open_scored_compound(request, policy, message, text, history, opening, snapshot, row, decision, demo, power_read):
     """Bind a corroborated power decision to the freshly checked field lamp."""
     named = None
     if demo:
-        signed = primary_room_score(policy, message, opening, snapshot, {**decision, "action": "turn_on"}, {})
+        signed = checked_primary_score(policy, message, opening, snapshot, {**decision, "action": "turn_on"}, power_read)
         if not isinstance(signed, dict):
             return chat_reply(signed or "演示灯读数已过期，本次未发令。")
     else:
         name = row["display_name"]
-        named = read_status(policy, named_lamp=name)
+        named = power_read
         original = snapshot.get("lamp_bindings", {}).get(name)
         if (not isinstance(named, dict) or named.get("name") != name or named.get("bound") is not True
                 or named.get("online") is not True or named.get("power") is not False
@@ -2257,9 +2269,13 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
 
 def primary_room_score(policy, message, field_text, snapshot, result, timings):
     """Bind the room decision to the old field protocol after a fresh primary-lamp read."""
+    fresh = timed_call(timings, "lamp_read", read_status, policy, lamp_observation=True)
+    return checked_primary_score(policy, message, field_text, snapshot, result, fresh)
+
+
+def checked_primary_score(policy, message, field_text, snapshot, result, fresh):
     from .lamp_score_receipt import LAMP, lamp_context, sign
 
-    fresh = timed_call(timings, "lamp_read", read_status, policy, lamp_observation=True)
     if not isinstance(fresh, dict):
         return fresh
     if fresh.get("online") is not True or fresh.get("power") is not False:

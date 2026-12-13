@@ -359,6 +359,46 @@ def test_typed_kelvin_cannot_add_a_power_leg_from_employee_wording(employee_room
     assert room.mock.nodes == original
 
 
+@pytest.mark.parametrize("outcome", ["ready", "changed_power", "prepare_failed", "expired"])
+def test_compound_reads_can_overlap_but_both_must_pass_before_writing(employee_room, monkeypatch, outcome):
+    room = employee_room
+    room.mock.nodes[0]["params"]["p"] = False
+    room.binding.update(room_named_lamp_control=True, web_score_key_file=room.config["web_score_key_file"])
+    read_started, prepared = threading.Event(), threading.Event()
+    read = room.web.read_status
+    property_request = room.web.request_property
+
+    def read_power(policy, **options):
+        if "named_lamp" not in options:
+            return read(policy, **options)
+        read_started.set()
+        assert prepared.wait(5), "Property check did not run during the independent power read"
+        assert not room.dispatches
+        sample = read(policy, **options)
+        return {**sample, "power": True} if outcome == "changed_power" else sample
+
+    def prepare(*args, **kwargs):
+        if not kwargs.get("prepare_kelvin"):
+            return property_request(*args, **kwargs)
+        assert read_started.wait(5)
+        assert not room.dispatches
+        result = property_request(*args, **kwargs)
+        if outcome == "expired":
+            monkeypatch.setattr(room.web, "room_sample_current", lambda _: False)
+        prepared.set()
+        return "现场未确认准备" if outcome == "prepare_failed" else result
+
+    monkeypatch.setattr(room.web, "read_status", read_power)
+    monkeypatch.setattr(room.web, "request_property", prepare)
+    raw = "点亮阅读灯并设成2700K。"
+    fields = dict(same_lamp_open=True, room_kelvin={"before": 4000, "goal": 2700, "literal": "2700K"},
+                  room_power_confirmation={"before": False, "action": "turn_on", "target": "灯1"})
+    room.post(raw, "灯1", "warmer", "concurrent", **fields)
+    assert prepared.is_set() and read_started.is_set()
+    assert room.model_calls == [("residential.room.observation.v6", raw)]
+    assert [r["set"] for r in room.dispatches] == ([{"p": True}, {"ct": 2700}] if outcome == "ready" else [])
+
+
 def test_typed_compound_binds_both_legs_and_replay(employee_room):
     room = employee_room
     room.mock.nodes[0]["params"]["p"] = False
