@@ -250,7 +250,8 @@ class Scorer:
             from home_room_adapters import RoomAdapters
 
             member_path = getattr(self.args, "member_adapter", None)
-            self.room_adapters = RoomAdapters(engine.model, self.args.purpose_adapter, member_path)
+            catalog_path = getattr(self.args, "lamp_catalog_adapter", None)
+            self.room_adapters = RoomAdapters(engine.model, self.args.purpose_adapter, member_path, catalog_path)
             if member_path:
                 engine.max_batch_size = 4
         if getattr(self.args, "choice_readout", False):
@@ -382,6 +383,23 @@ class Scorer:
             elapsed += cost
             return votes, cost
 
+        def compare_catalog(raw, room, labels, _choose):
+            from home_room_group_review import review_lamp_scope
+
+            def score(questions):
+                nonlocal elapsed
+                role = "catalog" if getattr(self.args, "lamp_catalog_adapter", None) else "default"
+                votes, cost = self.option_votes(questions, role)
+                elapsed += cost
+                return votes, cost
+
+            def single(state, prompt, options):
+                votes, cost = score(((state, prompt, options),))
+                return next(votes), cost
+
+            batch = score if self.args.lamp_catalog_review == "paired" else None
+            return review_lamp_scope(raw, room, labels, single, batch=batch)
+
         def member_votes(questions):
             nonlocal elapsed
             votes, cost = self.option_votes(questions, "member")
@@ -410,17 +428,9 @@ class Scorer:
                 history = (text, room, snapshot["completed_power_changes"], snapshot["latest_change"], choose)
                 if getattr(args, "score_request_purpose", False):
                     from home_room_request_purpose import select_purpose_action
-                    catalog_review = None
-                    mode = getattr(args, "lamp_catalog_review", None)
-                    if mode:
-                        from home_room_group_review import review_lamp_scope
-
-                        catalog_review = review_lamp_scope
-                        if mode == "paired":
-                            catalog_review = partial(review_lamp_scope, batch=lambda specs: paired(*specs))
                     selected = select_purpose_action(
                         *history, brightness_request=snapshot.get("brightness_request"),
-                        catalog_review=catalog_review,
+                        catalog_review=compare_catalog if getattr(args, "lamp_catalog_review", None) else None,
                         ground_kelvin=getattr(args, "ground_room_kelvin", False),
                         choose_purpose=partial(choose, purpose=True) if getattr(args, "purpose_adapter", None) else None,
                         choose_pair=paired if getattr(args, "batch_kelvin_roles", False) else None,
@@ -786,6 +796,8 @@ def main():
                         help="Score the two independent Kelvin questions in one model forward.")
     parser.add_argument("--score-room-reads-together", action="store_true",
                         help="Rank all registered read targets in a single V4 target vote after read intent.")
+    parser.add_argument("--lamp-catalog-adapter", type=Path,
+                        help="Optional LoRA and readout used only for the independent lamp-set selection.")
     parser.add_argument("--lamp-catalog-review", choices=("single", "paired"),
                         help="Independently select the multi-lamp scope from registered sets for comparison.")
     parser.add_argument("--review-room-inventory", action="store_true",
@@ -793,6 +805,8 @@ def main():
     args = parser.parse_args()
     if args.score_room_reads_together and not args.score_request_purpose:
         parser.error("--score-room-reads-together needs --score-request-purpose")
+    if args.lamp_catalog_adapter and not args.lamp_catalog_review:
+        parser.error("--lamp-catalog-adapter requires --lamp-catalog-review")
     if args.lamp_catalog_review and not (args.score_request_purpose and args.relation_members):
         parser.error("--lamp-catalog-review requires --score-request-purpose and --relation-members")
     if args.review_room_inventory and not args.score_request_purpose:

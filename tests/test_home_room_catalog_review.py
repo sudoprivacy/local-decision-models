@@ -70,3 +70,37 @@ def test_single_member_registered_family_uses_its_original_review():
                                 member_batch=lambda *_: (["preserve", "preserve", "turn_off"], 3),
                                 use_member_direction=True, catalog_review=misplaced_review)
     assert result["action"] == "turn_off" and result["members"] == ["L2"]
+
+
+@pytest.mark.parametrize("mode, adapter, role, count", [
+    ("single", None, "default", 1),
+    ("single", "specialist", "catalog", 1),
+    ("paired", "specialist", "catalog", 2),
+])
+def test_provider_uses_the_selected_readout_only_for_the_catalog_vote(monkeypatch, mode, adapter, role, count):
+    from types import SimpleNamespace
+    from home_decision_provider import Scorer
+    import home_room_request_purpose
+
+    raw = "  开前面两盏灯。  "
+    room = fixture(["格灯1", "格灯2", "吊灯"])
+    snapshot = dict(room, observed_at="2026-12-13T00:00:00Z", completed_power_changes=[], latest_change=None)
+    scorer = object.__new__(Scorer)
+    scorer.args = SimpleNamespace(score_request_purpose=True, lamp_catalog_adapter=adapter, lamp_catalog_review=mode)
+
+    def vote(questions, selected_role):
+        assert selected_role == role and len(questions) == count
+        for state, prompt, options in questions:
+            assert state["员工原话"] == raw and ("L0", "L1") in options
+        return iter([("L0", "L1")] * count), 7
+
+    def route(text, room, history, last, choose, *, catalog_review, **kwargs):
+        assert text == raw
+        accepted, cost = catalog_review(text, room, ["L0", "L1"], choose)
+        assert accepted
+        return {"action": "turn_on", "target": "group", "inference_ms": cost}
+
+    scorer.option_votes = vote
+    monkeypatch.setattr(home_room_request_purpose, "select_purpose_action", route)
+    result = scorer.observed_room(raw, snapshot)
+    assert result["inference_ms"] == 7 and result["executed"] is False
