@@ -406,6 +406,17 @@ class Scorer:
             elapsed += cost
             return votes, cost
 
+        def group_first(raw, room):
+            from home_lamp_block_plan import lamp_block_plan
+
+            def score(questions):
+                nonlocal elapsed
+                votes, cost = self.option_votes(questions, "default")
+                elapsed += cost
+                return votes, cost
+
+            return lamp_block_plan(raw, room, score)
+
         def members(raw, names):
             from home_room_selection import lamp_member_question, lamp_relation_vote, lamp_scope_vote
 
@@ -431,6 +442,7 @@ class Scorer:
                     selected = select_purpose_action(
                         *history, brightness_request=snapshot.get("brightness_request"),
                         catalog_review=compare_catalog if getattr(args, "lamp_catalog_review", None) else None,
+                        group_first=group_first if getattr(args, "lamp_block_plan", False) else None,
                         ground_kelvin=getattr(args, "ground_room_kelvin", False),
                         choose_purpose=partial(choose, purpose=True) if getattr(args, "purpose_adapter", None) else None,
                         choose_pair=paired if getattr(args, "batch_kelvin_roles", False) else None,
@@ -798,6 +810,8 @@ def main():
                         help="Rank all registered read targets in a single V4 target vote after read intent.")
     parser.add_argument("--lamp-catalog-adapter", type=Path,
                         help="Optional LoRA and readout used only for the independent lamp-set selection.")
+    parser.add_argument("--lamp-block-plan", action="store_true",
+                        help="Score the immediate group goal and disjoint lamp sets in one batched request.")
     parser.add_argument("--lamp-catalog-review", choices=("single", "paired"),
                         help="Independently select the multi-lamp scope from registered sets for comparison.")
     parser.add_argument("--review-room-inventory", action="store_true",
@@ -807,6 +821,8 @@ def main():
         parser.error("--score-room-reads-together needs --score-request-purpose")
     if args.lamp_catalog_adapter and not args.lamp_catalog_review:
         parser.error("--lamp-catalog-adapter requires --lamp-catalog-review")
+    if args.lamp_block_plan and not args.score_request_purpose:
+        parser.error("--lamp-block-plan requires --score-request-purpose")
     if args.lamp_catalog_review and not (args.score_request_purpose and args.relation_members):
         parser.error("--lamp-catalog-review requires --score-request-purpose and --relation-members")
     if args.review_room_inventory and not args.score_request_purpose:

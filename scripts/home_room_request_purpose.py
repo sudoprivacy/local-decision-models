@@ -88,11 +88,18 @@ def select_read_action(text, room, choose):
 
 def select_purpose_action(text, room, completed, latest, choose, *, choose_purpose=None, ground_kelvin=False, choose_pair=None,
                           ground_panel=False, lamp_members=False, review_inventory=False, member_batch=None,
-                          use_member_direction=False, score_reads_together=False, brightness_request=None, catalog_review=None):
+                          use_member_direction=False, score_reads_together=False, brightness_request=None, catalog_review=None,
+                          group_first=None):
     room_state(room)
     devices, receipts = indexed_power_changes(room["devices"], completed, latest)
+    group_cost = 0
+    if group_first is not None:
+        group, group_cost = group_first(text, room)
+        if group is not None:
+            return group
     intent = choose_purpose or choose
     purpose, elapsed = intent(*purpose_question(text))
+    elapsed += group_cost
     if purpose == "undo_named":
         inputs, question, options = named_reference_question(text, room["devices"])
         index, cost = intent(inputs, question, options)
