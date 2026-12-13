@@ -327,27 +327,42 @@ def curtain_turn(
                 result.update(status="approval_expired", executed=False)
                 save()
                 return result
+            dispatched = time.monotonic()
+            timing = {}
+            result["motor_timing_ms"] = timing
             try:
                 result["gateway_ack"] = send(endpoint, node, goal)
+                if result["gateway_ack"] is True:
+                    timing["gateway_ack"] = round((time.monotonic() - dispatched) * 1000)
             except errors:
                 pass  # The gateway may have accepted a write even if its response was lost.
             save()
-        deadline = time.monotonic() + settle_seconds
+        poll_started = time.monotonic()
+        deadline = poll_started + settle_seconds
         while True:
             try:
                 now = observation(endpoint, node)
+                elapsed_ms = round((time.monotonic() - dispatched) * 1000)
                 result.update(position_after=now["position"], target_after=now["target"])
+                # An echoed destination can precede the first changed position by seconds.
+                if now["target"] == goal:
+                    timing.setdefault("first_target_report", elapsed_ms)
+                if now["position"] != before["position"]:
+                    timing.setdefault("first_position_change", elapsed_ms)
                 if now["position"] == now["target"] == goal:
+                    timing["arrival_observed"] = elapsed_ms
                     result.update(
                         status="position_observed", executed=True if result["gateway_ack"] else None
                     )
                     break
             except errors:
                 pass
-            left = deadline - time.monotonic()
+            sampled = time.monotonic()
+            left = deadline - sampled
             if left <= 0:
                 break
-            time.sleep(min(0.5, left))
+            interval = 0.25 if sampled - poll_started < 2 else 0.5
+            time.sleep(min(interval, left))
         with db:
             db.execute("BEGIN IMMEDIATE")
             cached = previous()

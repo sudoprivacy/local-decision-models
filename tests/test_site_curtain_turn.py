@@ -7,6 +7,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -288,6 +289,10 @@ def test_target_echo_is_not_arrival_and_reconciliation_never_repeats(demo, lose_
     result = call()
     assert result["executed"] is None and result["position_after"] == 0 and result["target_after"] == 5
     assert result["status"] == "pending_reconciliation"
+    measured = result["motor_timing_ms"]
+    assert ("gateway_ack" in measured) is (not lose_ack)
+    assert "first_target_report" in measured
+    assert "first_position_change" not in measured and "arrival_observed" not in measured
     assert call("second", 25)["status"] == "previous_turn_unresolved"
     assert call() == result
     motor.params["cp"] = 5
@@ -296,6 +301,51 @@ def test_target_echo_is_not_arrival_and_reconciliation_never_repeats(demo, lose_
         None if lose_ack else True
     )
     assert len(motor.sent) == 1
+    # Reconciliation observed arrival in a later request, outside the original clock.
+    assert reconciled["motor_timing_ms"] == measured
+
+
+@pytest.mark.parametrize(("motion_at", "arrival_at", "first_motion_ms", "arrival_ms"), [
+    (0.2, 0.7, 266, 766),
+    (2.2, 3.2, 2516, 3516),
+])
+def test_curtain_distinguishes_ack_target_motion_and_arrival(
+    field, monkeypatch, motion_at, arrival_at, first_motion_ms, arrival_ms
+):
+    config, _ = field
+    motor = Curtain()
+    motor.arrive = False
+    clock = 0.0
+
+    def advance(seconds):
+        nonlocal clock
+        clock += seconds
+        if motor.sent:
+            if clock >= arrival_at:
+                motor.params["cp"] = 5
+            elif clock >= motion_at:
+                motor.params["cp"] = 2
+
+    def exchange(*args):
+        advance(0.016)
+        return motor.exchange(*args)
+
+    monkeypatch.setattr(site, "time", SimpleNamespace(time=time.time, monotonic=lambda: clock, sleep=advance))
+    monkeypatch.setattr(site, "exchange", exchange)
+    body = dict(actor="owner", thread="demo", message="timed", text="把办公室窗帘调到5%")
+    advice = dict(model_action="set_position", position_before=0, proposed_position=5, inference_ms=3)
+
+    def call():
+        return site.curtain_turn(config, body, lambda *_: advice, lambda: True, connect=lambda _: motor)
+
+    receipt = call()
+    assert receipt["motor_timing_ms"] == {
+        "gateway_ack": 16, "first_target_report": 16,
+        "first_position_change": first_motion_ms, "arrival_observed": arrival_ms,
+    }
+    assert receipt["executed"] is True and receipt["position_after"] == 5
+    advance(10)
+    assert call() == receipt and len(motor.sent) == 1
 
 
 def test_ack_at_wrong_stopped_position_allows_a_distinct_restore_without_resending(demo, field, monkeypatch):
