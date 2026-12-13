@@ -251,7 +251,8 @@ class Scorer:
 
             member_path = getattr(self.args, "member_adapter", None)
             catalog_path = getattr(self.args, "lamp_catalog_adapter", None)
-            self.room_adapters = RoomAdapters(engine.model, self.args.purpose_adapter, member_path, catalog_path)
+            block_path = getattr(self.args, "lamp_block_adapter", None)
+            self.room_adapters = RoomAdapters(engine.model, self.args.purpose_adapter, member_path, catalog_path, block_path)
             if member_path:
                 engine.max_batch_size = 4
         if getattr(self.args, "choice_readout", False):
@@ -411,7 +412,8 @@ class Scorer:
 
             def score(questions):
                 nonlocal elapsed
-                votes, cost = self.option_votes(questions, "default")
+                role = "block" if getattr(self.args, "lamp_block_adapter", None) else "default"
+                votes, cost = self.option_votes(questions, role)
                 elapsed += cost
                 return votes, cost
 
@@ -812,6 +814,8 @@ def main():
                         help="Optional LoRA and readout used only for the independent lamp-set selection.")
     parser.add_argument("--lamp-block-plan", action="store_true",
                         help="Score the immediate group goal and disjoint lamp sets in one batched request.")
+    parser.add_argument("--lamp-block-adapter", type=Path,
+                        help="Load a specialist LoRA and readout only for those batched multi-lamp questions.")
     parser.add_argument("--lamp-catalog-review", choices=("single", "paired"),
                         help="Independently select the multi-lamp scope from registered sets for comparison.")
     parser.add_argument("--review-room-inventory", action="store_true",
@@ -823,6 +827,8 @@ def main():
         parser.error("--lamp-catalog-adapter requires --lamp-catalog-review")
     if args.lamp_block_plan and not args.score_request_purpose:
         parser.error("--lamp-block-plan requires --score-request-purpose")
+    if args.lamp_block_adapter and not (args.lamp_block_plan and (args.purpose_adapter or args.curtain_adapter)):
+        parser.error("--lamp-block-adapter requires the lamp block plan and a configured purpose adapter")
     if args.lamp_catalog_review and not (args.score_request_purpose and args.relation_members):
         parser.error("--lamp-catalog-review requires --score-request-purpose and --relation-members")
     if args.review_room_inventory and not args.score_request_purpose:

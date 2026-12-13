@@ -54,3 +54,21 @@ def test_other_intents_reuse_original_room_selection_and_account_for_both_passes
         return "text", 6
     result = select_purpose_action(original, room(4), [], None, ordinary, group_first=group_first)
     assert result == {"target": None, "action": "text_request", "inference_ms": 17}
+
+
+@pytest.mark.parametrize("adapter,expected", [(None, "default"), ("test-adapter", "block")])
+def test_provider_selects_the_block_readout_only_for_its_questions(adapter, expected):
+    from types import SimpleNamespace
+    from home_decision_provider import Scorer
+
+    snapshot = dict(room(4), completed_power_changes=[], latest_change=None)
+    raw = "  两盏走廊灯现在打开，其他照旧。  "
+    scorer = object.__new__(Scorer)
+    scorer.args = SimpleNamespace(score_request_purpose=True, lamp_block_plan=True, lamp_block_adapter=adapter)
+    def vote(specs, role):
+        assert role == expected and all(spec[0]["员工原话"] == raw for spec in specs)
+        return iter(["turn_on", "turn_on", ("L0", "L1"), ()]), 9
+    scorer.option_votes = vote
+    answer = scorer.observed_room(raw, snapshot)
+    assert answer["members"] == ["L0", "L1"] and answer["action"] == "turn_on"
+    assert answer["inference_ms"] == 9 and answer["executed"] is False
