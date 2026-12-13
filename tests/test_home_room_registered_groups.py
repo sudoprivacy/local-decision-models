@@ -64,18 +64,26 @@ def test_scope_and_power_votes_use_original_request(roles, direction, expected):
     assert lamp_scope_vote(raw, names, batch, choose) == (expected, 10 if direction else 7)
 
 
-def test_single_registered_group_still_requires_a_model_scope_decision():
+@pytest.mark.parametrize("selection", ["partial", "other", "open_contact", "close_contact"])
+def test_single_registered_group_still_requires_a_model_scope_decision(selection):
     raw = "  走廊那几只都切断。  "
-    room = {"devices": [device("面板一", 13), device("面板二", 13)]}
+    room = {"devices": [dict(device(label, 13), online=True, state={"channel_power": channels})
+                        for label, channels in (("面板一", {"1": True}), ("面板二", {"1": False, "2": True}))]}
 
     def choose(state, question, options):
         assert state["员工原话"] == raw
         if "lamp" in options:
             return "panel", 1
-        assert set(options) == {"全部开关面板", "clarify"}
-        return "clarify", 8
+        assert set(options) == {"close_contact", "open_contact", "partial", "other"}
+        assert [m["通道"] for m in state["该类别的全部设备和通道"]] == [["1"], ["1", "2"]]
+        return selection, 8
 
-    assert select_power_group(raw, room, choose) == {"action": "clarify", "target": "clarify", "inference_ms": 9}
+    answer = select_power_group(raw, room, choose)
+    if selection in ("partial", "other"):
+        assert answer == {"action": "clarify", "target": "clarify", "inference_ms": 9}
+    else:
+        assert answer == {"action": selection, "target": "group", "group": "全部开关面板",
+                          "members": ["面板一", "面板二"], "inference_ms": 9}
 
 
 @pytest.mark.parametrize("group,targets", [("全部灯具", ["灯甲", "灯乙", "灯丙"]), ("全部灯带", ["灯甲", "灯乙"]),

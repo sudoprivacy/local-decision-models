@@ -198,6 +198,28 @@ def select_power_group(text, snapshot, choose, *, lamp_members=False, review_all
     groups = {name: rows for name, rows in groups.items() if rows[0]["product_type"] == types.get(requested)}
     if not groups:
         return {"target": "clarify", "action": "clarify", "inference_ms": class_ms}
+    if requested in ("panel", "relay"):
+        selected = "全部开关面板" if requested == "panel" else "全部双路继电器"
+        members = groups[selected]
+        inventory = []
+        for row in members:
+            channels = row.get("state", {}).get("channel_power")
+            if (row.get("online") is not True or not isinstance(channels, dict)
+                    or not channels or any(type(value) is not bool for value in channels.values())):
+                return {"target": "clarify", "action": "clarify", "inference_ms": class_ms}
+            inventory.append({"登记设备": row["label"], "名称": row.get("display_name", row["label"]),
+                              "通道": sorted(channels)})
+        context = {"员工原话": text, "设备类别": selected, "该类别的全部设备和通道": inventory}
+        action, cost = choose(context, "这次要求对这个类别中的每台设备、每一路触点执行哪项操作？", {
+            "close_contact": "现在将全部列出的触点闭合、接通",
+            "open_contact": "现在将全部列出的触点断开",
+            "partial": "只操作某些设备、部分通道，或不同成员的动作不同",
+            "other": "还有别的操作，或只是查询、解释、以后再做、保持不变",
+        })
+        if action not in ("close_contact", "open_contact"):
+            return {"target": "clarify", "action": "clarify", "inference_ms": class_ms + cost}
+        return {"target": "group", "action": action, "group": selected,
+                "members": [row["label"] for row in members], "inference_ms": class_ms + cost}
     member_action = None
     if (lamp_members or member_batch) and requested == "lamp":
         selected, member_action, elapsed = lamp_group_by_member(
