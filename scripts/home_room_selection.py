@@ -604,6 +604,8 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
         options = {**OPERATIONS[kinds[target]], "keep": "保持当前状态", **SPECIAL}
         context = {**inputs, "选中的设备": target}
         question = "接下来应做什么？"
+        power_decision = None
+        power_deferred = False
         if kinds[target] == 3:
             device = state["设备"][target]
             if ground_kelvin and not OPEN_KELVIN.fullmatch(text.strip()):
@@ -615,7 +617,7 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
                     declined_kelvin = decision["action"] == "other"
                     if not declined_kelvin:
                         return {**decision, "inference_ms": elapsed + scope_ms}
-            lamp = named_lamp_power_observation(text, target, state["设备"])
+            lamp = named_lamp_power_observation(text, target, state["设备"]) if panel_purpose is None else None
             power = device.get("power")
             can_compare = power is True or (power is False and OPEN_KELVIN.fullmatch(text.strip()))
             if setting and target == named and device["在线"] is True and can_compare:
@@ -632,6 +634,14 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
                         "keep": "当前数值等于目标数值，保持不变",
                         "clarify": "用户没有说清楚要调整的属性或目标值",
                     }
+            elif panel_purpose == "operate" and device["在线"] is True and type(power) is bool:
+                from home_lamp_power_intent import action_for, question as power_question
+
+                lamp_name = device.get("网关名称", target)
+                intent, cost = choose(*power_question(text, lamp_name, power))
+                elapsed += cost
+                power_decision = action_for(intent, power)
+                power_deferred = power_decision is None
             elif lamp is not None:
                 context = lamp
                 question = "根据原话和这盏灯的当前电源状态，应如何处理？"
@@ -660,10 +670,15 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
                     open_contact="将指定通道的触点从闭合改为断开",
                     keep="当前触点已处于要求的状态，保持不变",
                 )
-        action, t = choose(context, question, options)
+        if power_decision is None:
+            action, t = choose(context, question, options)
+            elapsed += t
+            if power_deferred and action in ("turn_on", "turn_off"):
+                action = "clarify"
+        else:
+            action = power_decision
         if declined_kelvin and action in ("warmer", "cooler"):
             action = "clarify"
-        elapsed += t
     if (use_member_direction and member_batch and groups_available and kinds.get(target) == 3
             and action in ("turn_on", "turn_off")):
         # A missed group at the initial routing stage must not become a partial single write.
