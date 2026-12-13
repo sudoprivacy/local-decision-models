@@ -296,11 +296,14 @@ class Scorer:
             engine.max_batch_size = 2
         purpose_path = getattr(self.args, "purpose_adapter", None)
         scene_path = getattr(self.args, "scene_intent_adapter", None)
-        if purpose_path is not None or scene_path is not None:
+        power_plan_path = getattr(self.args, "power_plan_adapter", None)
+        if purpose_path is not None or scene_path is not None or power_plan_path is not None:
             from home_room_adapters import RoomAdapters
 
             member_path = getattr(self.args, "member_adapter", None)
             extra = {"scene_intent_path": scene_path} if scene_path is not None else {}
+            if power_plan_path is not None:
+                extra["power_plan_path"] = power_plan_path
             self.room_adapters = RoomAdapters(engine.model, purpose_path, member_path, **extra)
             if member_path:
                 engine.max_batch_size = 4
@@ -553,6 +556,15 @@ class Scorer:
             except TiedDecision as tie:
                 reviewed, extra_ms = None, tie.elapsed_ms
             advice = reviewed or advice
+            advice["inference_ms"] += extra_ms
+        if getattr(getattr(self, "args", None), "power_plan_adapter", None) and advice.get("action") == "clarify":
+            from home_single_lamp_plan import review
+
+            try:
+                completed, extra_ms = review(self, text, snapshot, advice)
+            except TiedDecision as tie:
+                completed, extra_ms = None, tie.elapsed_ms
+            advice = completed or advice
             advice["inference_ms"] += extra_ms
         return advice
 
@@ -881,6 +893,8 @@ def main():
                         help="Use a separate LoRA and JEV head to recognize requests to run a registered scene.")
     parser.add_argument("--score-lamp-members", action="store_true",
                         help="Score each registered lamp before accepting an exact power group.")
+    parser.add_argument("--power-plan-adapter", type=Path,
+                        help="Review unresolved room requests against complete single-lamp power plans.")
     parser.add_argument("--member-adapter", type=Path,
                         help="Score V4 lamp group members together with a dedicated LoRA and JEV head.")
     member_mode = parser.add_mutually_exclusive_group()

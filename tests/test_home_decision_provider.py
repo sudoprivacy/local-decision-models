@@ -633,3 +633,40 @@ def test_typed_kelvin_room_sends_both_wordings_to_model_without_legacy_command_p
     assert plan["target"] == "灯1" and plan["action"] == "warmer"
     assert plan["room_kelvin"]["goal"] == 3500
     assert next(votes, None) is None
+
+
+def test_complete_power_plan_is_optional_and_preserves_the_employee_utterance(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    import home_room_request_purpose as purpose
+
+    raw = "  开甲灯，亮度照旧。  "
+    catalog = {"revision": "0" * 64, "scenes": [{"id": "done", "name": "收工", "description": "关闭设备"}]}
+    sample = {"observed_at": "2026-12-13T15:00:00Z", "devices": [
+        {"label": "灯1", "display_name": "甲灯", "online": True, "product_type": 3,
+         "state": {"power": False, "brightness_percent": 40, "color_temperature_kelvin": 4000}}],
+        "completed_power_changes": [], "latest_change": None, "brightness_request": {"step_pp": 10, "amounts": []},
+        "lamp_kelvin_choices": {"灯1": [4000]}}
+    frame = preview.read_observation([
+        {"role": "system", "content": preview.ROOM_WITH_SCENES_PREFIX + json.dumps(
+            {"room_schema": "lamp_goals", "room": sample, "catalog": catalog})},
+        {"role": "user", "content": raw}])
+    first = Mock(return_value={"target":"clarify", "action":"clarify", "inference_ms":100})
+    monkeypatch.setattr(purpose, "select_purpose_action", first)
+    scorer = object.__new__(preview.Scorer)
+    scorer.args = SimpleNamespace(score_request_purpose=True)
+    scorer.registered_scene = Mock(return_value={"action":"delegate", "inference_ms":4})
+    scorer.option_votes = Mock(return_value=(iter([("甲灯", True), ("甲灯", True)]), 90))
+    assert scorer.room_with_scenes(raw, frame)["action"] == "clarify"
+    scorer.option_votes.assert_not_called()
+
+    scorer.args.power_plan_adapter = Path("test-only")
+    decision = scorer.room_with_scenes(raw, frame)
+    assert decision["action"] == "turn_on" and decision["inference_ms"] == 194
+    assert decision["observed_at"] == sample["observed_at"] and decision["executed"] is False
+    specs, role = scorer.option_votes.call_args.args
+    assert role == "power_plan" and all(q[0]["员工原话"] == raw for q in specs)
+    assert first.call_args.args[0] == raw
+    scorer.option_votes.side_effect = preview.TiedDecision(50)
+    decision = scorer.room_with_scenes(raw, frame)
+    assert decision["action"] == "clarify" and decision["inference_ms"] == 154
