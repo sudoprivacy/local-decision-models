@@ -122,15 +122,27 @@ def lamp_direction_vote(text, roles, elapsed, choose):
     return [direction if role == "included" else "preserve" for role in roles], elapsed + cost
 
 
-def lamp_relation_vote(text, names, batch, choose, *, demo_name=None, defer_reference=False):
+def lamp_relation_vote(text, names, batch, choose, *, demo_name=None, defer_reference=False, pair_batch=None):
     from home_lamp_relation import reference_options, relation_questions, resolve
 
     # Keep canonical binding names for resolution; expose the registered role
     # in the two model questions that have no access to the full room snapshot.
     display = {name: (f"{name}（办公室演示灯）" if name == demo_name else name) for name in names}
+    def paired_roles():
+        from home_lamp_pair_roles import questions, resolve as resolve_pair_roles
+
+        votes, cost = pair_batch(questions(text, names, display))
+        targeted = resolve_pair_roles(names, votes)
+        if not targeted:
+            return ["unclear"] * len(names), cost
+        roles = ["included" if name in targeted else "unchanged" for name in names]
+        return lamp_direction_vote(text, roles, cost, choose)
+
     descriptions = [display[name] for name in names]
     references = reference_options(names, display=display)
     if references is None:
+        if pair_batch and len(display) == len(names) and names:
+            return paired_roles()
         return lamp_scope_vote(text, descriptions, batch, choose)
     questions = relation_questions(text, descriptions, references)
     votes, elapsed = batch(questions[:1] if defer_reference else questions)
@@ -140,6 +152,9 @@ def lamp_relation_vote(text, names, batch, choose, *, demo_name=None, defer_refe
         raise ValueError("Unknown lamp scope relation")
     reference = ()
     if relation in ("only", "except"):
+        if pair_batch:
+            roles, cost = paired_roles()
+            return roles, elapsed + cost
         if defer_reference:
             votes, cost = batch(questions[1:])
             ordered = iter(votes)
