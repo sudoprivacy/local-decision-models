@@ -1,15 +1,19 @@
 """Score an employee's full single-lamp power and Kelvin request before state differencing."""
 
 
-def questions(text, lamp, peers, kelvins):
+def request_context(text, lamp, peers, kelvins):
     if not isinstance(text, str) or not text.strip() or not lamp or lamp in peers:
         raise ValueError("A raw request and distinct registered lamp are required")
     if not 0 < len(kelvins) <= 7 or len(set(kelvins)) != len(kelvins) or any(
         type(k) is not int or k <= 0 for k in kelvins
     ):
         raise ValueError("Expected one to seven distinct registered Kelvin settings")
-    context = {"员工原话": text, "本题灯具": lamp, "房间其他设备": list(peers),
-               "本题可设的色温K": list(kelvins)}
+    return {"员工原话": text, "本题灯具": lamp, "房间其他设备": list(peers),
+            "本题可设的色温K": list(kelvins)}
+
+
+def questions(text, lamp, peers, kelvins):
+    context = request_context(text, lamp, peers, kelvins)
     power = {"on": "现在执行本灯请求，要求电源开", "off": "现在执行本灯请求，要求电源关",
              "same": "现在仅处理本灯，电源保持原样",
              "defer": "当前不用执行，属于提问、转述、将来、取消或纯状态描述",
@@ -42,6 +46,24 @@ def score(scorer, text, lamp, peers, kelvins, adapter="default"):
     votes, elapsed = scorer.option_votes(primary + alternate, adapter)
     power, kelvin, reverse_power, reverse_kelvin = votes
     return plan(power, kelvin), plan(reverse_power, reverse_kelvin), elapsed
+
+
+def score_complete_request(scorer, text, lamp, peers, kelvins, adapter):
+    context = request_context(text, lamp, peers, kelvins)
+    options = {k: f"现在把{lamp}打开，并把它的色温设为 {k} K" for k in kelvins}
+    options.update({
+        "power": "只改变电源，或者只是提到了色温读数",
+        "temperature": "只调色温，开关保持原状",
+        "passive": "咨询、转述、预约、暂缓或陈述状态，现在不操作",
+        "different": "还要求处理别的设备、亮度、条件或相对调整，以上方案都不完整",
+    })
+    question = "哪一个方案能完整执行员工此刻的要求？按原话选择，同时考虑所有设备、动作和数值。"
+    specs = [(context, question, options), (context, question, dict(reversed(options.items())))]
+    votes, elapsed = scorer.option_votes(specs, adapter)
+    first, second = votes
+    forward = plan("on", first) if type(first) is int else None
+    reverse = plan("on", second) if type(second) is int else None
+    return forward, reverse, elapsed
 
 
 def review_open_kelvin(scorer, text, room, prior, registered_kelvins, adapter="default", *,
@@ -86,7 +108,8 @@ def review_open_kelvin(scorer, text, room, prior, registered_kelvins, adapter="d
         nearby = sorted(registered_kelvins, key=lambda k: (abs(requested - k), k))
         priority = [requested] + ([before] if before in registered_kelvins else []) + nearby
         registered_kelvins = sorted(list(dict.fromkeys(priority))[:7])
-    forward, reverse, elapsed = score(scorer, text, name, peers, registered_kelvins, adapter)
+    select = score_complete_request if review_named_clarification else score
+    forward, reverse, elapsed = select(scorer, text, name, peers, registered_kelvins, adapter)
     if (not isinstance(forward, dict) or forward != reverse or set(forward) != {"power", "color_temperature_kelvin"}
             or forward["power"] is not True):
         return None, elapsed

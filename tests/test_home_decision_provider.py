@@ -581,7 +581,7 @@ def test_kelvin_goal_frame_preserves_v5_behavior_and_reviews_the_room_selected_l
     monkeypatch.setattr(purpose, "select_purpose_action", first)
     scorer = object.__new__(preview.Scorer)
     scorer.args = SimpleNamespace(score_request_purpose=True)
-    scorer.option_votes = Mock(return_value=(["on", 4000, "on", 4000], 400))
+    scorer.option_votes = Mock(return_value=([4000, 4000], 400))
     old = scorer.observed_room(text, parse(preview.ROOM_BRIGHTNESS_PREFIX, payload))
     assert old["action"] == "clarify" and old["inference_ms"] == 700
     scorer.option_votes.assert_not_called()

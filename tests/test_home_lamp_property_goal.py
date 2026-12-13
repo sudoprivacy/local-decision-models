@@ -86,7 +86,7 @@ class LampPropertyGoalTest(unittest.TestCase):
         self.assertEqual(self.call(Votes()), (None, 0))
         self.row["state"]["color_temperature_kelvin"] = 5000
         def review():
-            return review_open_kelvin(Votes(), "打开阅读灯并设成4000K", self.room, self.prior, [4000],
+            return review_open_kelvin(Votes((4000, 4000)), "打开阅读灯并设成4000K", self.room, self.prior, [4000],
                                       review_named_clarification=True)
         result, cost = review()
         self.assertEqual((result["action"], cost), ("warmer", 42))
@@ -95,3 +95,17 @@ class LampPropertyGoalTest(unittest.TestCase):
         del self.prior["power_confirmation_required"]
         self.prior["target"] = "clarify"
         self.assertEqual(review(), (None, 0))
+
+    def test_complete_plan_must_agree_in_both_orders_and_match_the_requested_value(self):
+        text = "把阅读灯设到4000K，并且现在开灯"
+        for pair in ((4000, "temperature"), (2700, 2700), ("different", "different"), (4000, 4000)):
+            with self.subTest(pair=pair):
+                scorer = Votes(pair)
+                advice, cost = review_open_kelvin(scorer, text, self.room, self.prior, [2700, 4000],
+                                                  review_named_clarification=True)
+                self.assertEqual(cost, 42)
+                normal, reverse = scorer.specs
+                self.assertEqual(normal[0]["员工原话"], text)
+                self.assertEqual(normal[0]["房间其他设备"], ["台灯"])
+                self.assertEqual(list(normal[2]), list(reversed(reverse[2])))
+                self.assertEqual(advice is not None, pair == (4000, 4000))
