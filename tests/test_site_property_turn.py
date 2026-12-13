@@ -211,15 +211,21 @@ def test_registered_model_frame_never_takes_a_missing_property_from_employee_tex
         site.binding["lamp_kelvin_choices"] = {"灯1": [2700, 4000, 4200]}
     parser = importlib.import_module("office-lamp.lamp_score_receipt")
     monkeypatch.setattr(parser, "property_command", lambda text: pytest.fail("Local phrase parser was called"))
+    monkeypatch.setattr(parser, "open_kelvin_command", lambda text: pytest.fail("Local compound parser was called"))
     for idx, (raw, label, action) in enumerate([
         ("把阅读灯亮度调到50%", "灯1", "brighten"),
         ("打开办公室开关面板1的背光", "开关面板1", "backlight_on"),
         ("打开办公室双路继电器1的背光", "双路继电器1", "backlight_on"),
-    ] + ([("把阅读灯色温调到4200K", "灯1", "cooler")] if full_lamp_frame else [])):
+        ("把阅读灯色温调到4200K", "灯1", "cooler"),
+        ("打开办公室阅读灯 色温调到2700K", "灯1", "warmer"),
+    ]):
         reply = site.post(raw, label, action, f"missing-{idx}")
         expected_schema = "residential.room.lamp_goals.v1" if full_lamp_frame else "residential.room.observation.v5"
         assert site.model_calls[-1] == (expected_schema, raw)
         assert "未改变设备" in reply and not site.dispatches and not site.frames
+        calls = list(site.model_calls)
+        assert "已处理" in site.post(raw, label, action, f"missing-{idx}")
+        assert site.model_calls == calls and not site.dispatches
     raw = "请让阅读灯亮度最后达到50%"
     reply = site.post(raw, "灯1", "brighten", "explicit", room_brightness=dict(
         before=40, goal=50, mode="set", amount=50, literal="50%"))

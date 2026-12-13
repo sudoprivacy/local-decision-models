@@ -880,12 +880,12 @@ def request_property(policy, message, text, rows, row, decision, *, prepare_kelv
                 or type(selected["before"]) is not int or selected["before"] != row["state"].get("color_temperature_kelvin")):
             return "模型的色温建议与本次灯具读数不一致。"
         command = (row.get("display_name"), "color_temperature_kelvin", selected["goal"])
-    elif decision.get("compound_kelvin_supported"):
-        # A property-capable room model must supply the property and target value.
+    elif policy.get("room_property_receipts") is True or decision.get("compound_kelvin_supported"):
+        # Once enrolled for model-selected goals, a schema fallback cannot grant the
+        # plugin authority to supply a missing value from the employee's wording.
+        if prepare_kelvin:
+            return "模型尚未给出与本次设备读数匹配的属性目标，本次未改变设备。"
         return None
-    elif (policy.get("room_property_receipts") is True and decision.get("room_model_format") == "v5"
-          and decision.get("action") in ("brighten", "dim", "backlight_on", "backlight_off")):
-        return "模型尚未给出与本次设备读数匹配的属性目标，本次未改变设备。"
     else:
         command = property_command(text)
     if command is None:
@@ -2077,21 +2077,25 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
                               f"网关采样时间 {observed}。", history_read=True)
         if row["product_type"] in (7, 13) and action == "keep":
             return room_read_reply(policy, snapshot, row, result)
+        model_properties = policy.get("room_property_receipts") is True or result.get("compound_kelvin_supported")
+        if model_properties and policy.get("property_control") is True and action in (
+                "brighten", "dim", "warmer", "cooler", "backlight_on", "backlight_off"):
+            # All structured property results have already been handled above.
+            return chat_reply("模型尚未给出与本次设备读数匹配的属性目标，本次未改变设备。", history_read=True)
         if (not result.get("compound_kelvin_supported") and re.match(r"(?:请)?打开", text.strip())
                 and re.search(r"色温(?:调|设)", text)):
+            if policy.get("room_property_receipts") is True:
+                return chat_reply("模型尚未给出完整的开灯和目标色温建议，本次未改变设备。", history_read=True)
             from .lamp_score_receipt import open_kelvin_command
             compound = open_kelvin_command(text)
             if compound:
                 return open_with_kelvin(request, policy, message, text, snapshot, row, result, history,
                                         compound[0])
             return chat_reply("请指定一盏灯和一个 2700–6500 K 的目标色温，例如「打开阅读灯 色温调到3800K」。")
-        if policy.get("property_control") is True:
+        if policy.get("property_control") is True and not model_properties:
             property_reply = request_property(policy, message, text, snapshot["devices"], row, result)
             if property_reply is not None:
                 return chat_reply(property_reply)
-            if result.get("room_model_format") == "lamp_goals" and action in (
-                    "brighten", "dim", "warmer", "cooler", "backlight_on", "backlight_off"):
-                return chat_reply("模型尚未给出与本次设备读数匹配的属性目标，本次未改变设备。", history_read=True)
         if row["product_type"] == 3 and action in ("warmer", "cooler"):
             if policy.get("property_control") is not True:
                 return chat_reply("当前员工会话尚未启用灯具色温控制。请管理员核对该灯的属性登记。")
