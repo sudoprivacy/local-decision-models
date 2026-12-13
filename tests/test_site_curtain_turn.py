@@ -305,12 +305,13 @@ def test_target_echo_is_not_arrival_and_reconciliation_never_repeats(demo, lose_
     assert reconciled["motor_timing_ms"] == measured
 
 
-@pytest.mark.parametrize(("motion_at", "arrival_at", "first_motion_ms", "arrival_ms"), [
-    (0.2, 0.7, 266, 766),
-    (2.2, 3.2, 2516, 3516),
+@pytest.mark.parametrize(("motion_at", "arrival_at", "read_ms", "first_motion_ms", "arrival_ms"), [
+    (0.2, 0.7, 0, 266, 766),
+    (2.2, 3.2, 0, 2516, 3516),
+    (0.6, 0.9, 80, 676, 1006),
 ])
 def test_curtain_distinguishes_ack_target_motion_and_arrival(
-    field, monkeypatch, motion_at, arrival_at, first_motion_ms, arrival_ms
+    field, monkeypatch, motion_at, arrival_at, read_ms, first_motion_ms, arrival_ms
 ):
     config, _ = field
     motor = Curtain()
@@ -330,6 +331,14 @@ def test_curtain_distinguishes_ack_target_motion_and_arrival(
         advance(0.016)
         return motor.exchange(*args)
 
+    original_query = motor.query
+
+    def query(*args):
+        if motor.sent:
+            advance(read_ms / 1000)
+        return original_query(*args)
+
+    monkeypatch.setattr(motor, "query", query)
     monkeypatch.setattr(site, "time", SimpleNamespace(time=time.time, monotonic=lambda: clock, sleep=advance))
     monkeypatch.setattr(site, "exchange", exchange)
     body = dict(actor="owner", thread="demo", message="timed", text="把办公室窗帘调到5%")
@@ -340,7 +349,7 @@ def test_curtain_distinguishes_ack_target_motion_and_arrival(
 
     receipt = call()
     assert receipt["motor_timing_ms"] == {
-        "gateway_ack": 16, "first_target_report": 16,
+        "gateway_ack": 16, "first_target_report": 16 + read_ms,
         "first_position_change": first_motion_ms, "arrival_observed": arrival_ms,
     }
     assert receipt["executed"] is True and receipt["position_after"] == 5

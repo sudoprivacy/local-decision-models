@@ -339,6 +339,7 @@ def curtain_turn(
             save()
         poll_started = time.monotonic()
         deadline = poll_started + settle_seconds
+        next_regular = None
         while True:
             try:
                 now = observation(endpoint, node)
@@ -361,8 +362,17 @@ def curtain_turn(
             left = deadline - sampled
             if left <= 0:
                 break
-            interval = 0.25 if sampled - poll_started < 2 else 0.5
-            time.sleep(min(interval, left))
+            if next_regular is not None and sampled < next_regular:
+                # The extra read must not push back the existing half-second check.
+                next_poll = next_regular
+                next_regular = None
+            else:
+                next_poll = sampled + 0.5
+                next_regular = None
+                if sampled - poll_started < 2:
+                    next_regular = next_poll
+                    next_poll = sampled + 0.25
+            time.sleep(min(next_poll - sampled, left))
         with db:
             db.execute("BEGIN IMMEDIATE")
             cached = previous()
