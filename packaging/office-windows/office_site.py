@@ -1,17 +1,19 @@
 """Per-user entry point installed with the offline Windows office gateway MSI."""
 
 import argparse
+import ctypes
 import hashlib
 import hmac
 import json
 import msvcrt
 import os
 import re
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 import psutil
@@ -525,6 +527,26 @@ def manage_lamp_approval(action):
     return start(path)
 
 
+def prepare_turn_ledger():
+    """Use durable WAL for the installer's fixed-disk SQLite ledger when supported."""
+    path = (DATA / "turns.sqlite").resolve()
+    if path != DATA.resolve() / "turns.sqlite" or ctypes.windll.kernel32.GetDriveTypeW(path.anchor) != 3:
+        return
+    with closing(sqlite3.connect(path, timeout=0)) as db:
+        try:
+            if db.execute("PRAGMA journal_mode").fetchone()[0] != "delete":
+                return
+            # Writers open their own connections; synchronous is connection-local.
+            options = {name for (name,) in db.execute("PRAGMA compile_options")}
+            if "DEFAULT_WAL_SYNCHRONOUS=2" in options and db.execute("PRAGMA synchronous").fetchone()[0] == 2:
+                db.execute("PRAGMA journal_mode=WAL").fetchone()
+        except sqlite3.OperationalError as exc:
+            # Another reader may retain a rollback-journal snapshot during startup.
+            # Let the service run in its current mode and retry on a later start.
+            if exc.sqlite_errorcode & 0xff not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                raise
+
+
 def start(profile):
     configs = validated_configs(profile)
     # Keep an existing enrollment and its processes intact on an incompatible reinstall.
@@ -542,6 +564,8 @@ def start(profile):
             config = DATA / (kind + ".json")
             proc = owned(kind)
             if not proc:
+                if kind == "turn" and Path(cfg["ledger"]) == DATA / "turns.sqlite":
+                    prepare_turn_ledger()
                 store(config, cfg)
                 sub = subprocess.Popen(
                     [PYTHON, *service_args(kind)],
