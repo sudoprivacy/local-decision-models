@@ -410,8 +410,17 @@ class Scorer:
                 history = (text, room, snapshot["completed_power_changes"], snapshot["latest_change"], choose)
                 if getattr(args, "score_request_purpose", False):
                     from home_room_request_purpose import select_purpose_action
+                    catalog_review = None
+                    mode = getattr(args, "lamp_catalog_review", None)
+                    if mode:
+                        from home_room_group_review import review_lamp_scope
+
+                        catalog_review = review_lamp_scope
+                        if mode == "paired":
+                            catalog_review = partial(review_lamp_scope, batch=lambda specs: paired(*specs))
                     selected = select_purpose_action(
                         *history, brightness_request=snapshot.get("brightness_request"),
+                        catalog_review=catalog_review,
                         ground_kelvin=getattr(args, "ground_room_kelvin", False),
                         choose_purpose=partial(choose, purpose=True) if getattr(args, "purpose_adapter", None) else None,
                         choose_pair=paired if getattr(args, "batch_kelvin_roles", False) else None,
@@ -777,11 +786,15 @@ def main():
                         help="Score the two independent Kelvin questions in one model forward.")
     parser.add_argument("--score-room-reads-together", action="store_true",
                         help="Rank all registered read targets in a single V4 target vote after read intent.")
+    parser.add_argument("--lamp-catalog-review", choices=("single", "paired"),
+                        help="Independently select the multi-lamp scope from registered sets for comparison.")
     parser.add_argument("--review-room-inventory", action="store_true",
                         help="Corroborate a possible inventory read when a V4 purpose vote selects help or hold.")
     args = parser.parse_args()
     if args.score_room_reads_together and not args.score_request_purpose:
         parser.error("--score-room-reads-together needs --score-request-purpose")
+    if args.lamp_catalog_review and not (args.score_request_purpose and args.relation_members):
+        parser.error("--lamp-catalog-review requires --score-request-purpose and --relation-members")
     if args.review_room_inventory and not args.score_request_purpose:
         parser.error("--review-room-inventory needs --score-request-purpose")
     if args.ground_room_panel and not args.score_request_purpose:
