@@ -58,8 +58,20 @@ def scene_route(text, scenes, choose, *, choose_intent=None):
         return "clarify_scene", None, intent_ms
     names[None] = "没有唯一匹配的登记名称"
     scene_id, name_ms = choose({"用户原话": text}, "用户最终选定的是本场地哪一个现有场景？", names)
-    action = "run_scene" if scene_id in catalog else "clarify_scene"
-    return action, scene_id if action == "run_scene" else None, intent_ms + name_ms
+    elapsed = intent_ms + name_ms
+    if scene_id in catalog:
+        return "run_scene", scene_id, elapsed
+
+    # An ordinary request for a group of devices can receive a positive intent
+    # vote even though the subsequent name vote cannot select a saved scene.
+    subject, review_ms = choose(
+        {"用户原话": text, "已登记场景名称": [name for name, _ in catalog.values()]},
+        "员工要求操作的对象是哪一类？",
+        {"devices": "直接指定的设备，或者同类设备的集合；按普通设备请求理解。",
+         "scene": "保存好的整套场景，但要运行的是哪一套仍不确定。",
+         "unclear": "无法确定所指对象，需要追问。"},
+    )
+    return ("delegate" if subject == "devices" else "clarify_scene"), None, elapsed + review_ms
 
 
 def validate_scene_steps(frame):

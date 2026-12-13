@@ -6,7 +6,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
-from home_registered_scene import select_registered_scene, select_scene_by_intent_then_name
+from home_registered_scene import scene_route, select_registered_scene, select_scene_by_intent_then_name
 
 
 class RegisteredSceneTest(unittest.TestCase):
@@ -42,6 +42,17 @@ class RegisteredSceneTest(unittest.TestCase):
             self.assertEqual(options["r15"], "会客")
             return "r15", 80
         self.assertEqual(select_scene_by_intent_then_name("现在会客", self.catalog, accept), ("r15", 151))
+
+    def test_positive_intent_without_a_name_distinguishes_devices_from_an_unspecified_scene(self):
+        for subject, expected in (("devices", "delegate"), ("scene", "clarify_scene"), (None, "clarify_scene")):
+            answers = iter((True, None, subject))
+            def choose(state, question, options):
+                self.assertEqual(state["用户原话"], "  员工的原话  ")
+                answer = next(answers)
+                if answer is not None:
+                    self.assertIn(answer, options)
+                return answer, 17
+            self.assertEqual(scene_route("  员工的原话  ", self.catalog, choose), (expected, None, 51))
 
     def test_empty_catalog_and_ambiguous_registration(self):
         def unexpected(*_):

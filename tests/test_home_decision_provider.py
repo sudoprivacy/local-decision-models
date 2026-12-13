@@ -357,9 +357,10 @@ def test_one_http_turn_routes_registered_scenes_and_ordinary_requests(
             conn.close()
             worker.join(5)
     advice = json.loads(body["choices"][0]["message"]["content"])
-    assert stages.count("default") == int(intent is True) and stages.count("ordinary_room") == room_calls
+    default_votes = int(intent is True) + int(intent is True and name is None)
+    assert stages.count("default") == default_votes and stages.count("ordinary_room") == room_calls
     assert advice["action"] == expected and advice["executed"] is False
-    assert advice["inference_ms"] == 6 + 6 * int(intent is True) + 10 * room_calls
+    assert advice["inference_ms"] == 6 + 6 * default_votes + 10 * room_calls
 
 
 def test_scene_room_does_not_accept_nested_frames_or_device_commands():
