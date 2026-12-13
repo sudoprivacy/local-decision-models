@@ -371,7 +371,6 @@ def room_state(snapshot):
 CONTACT_REQUEST = re.compile(
     r"(?:请)?(?:闭合|断开)办公室(?:的)?((双路继电器|开关面板)[1-9][0-9]?)(?:的)?第([1-6])路(?:的)?(?:触点|接点)?[。！!]?"
 )
-LAMP_POWER = re.compile(r"(?:请)?(?:打开|关闭)(?:办公室(?:的)?)?([\w -]{1,50}?)[。！!]?")
 LAMP_SETTING = re.compile(
     r"(?:请)?(?:把|将)?(?:办公室(?:的)?)?([\w -]{1,50}?)(?:的)?(亮度|色温)"
     r"(?:设置为|设为|调(?:整)?[为到至成])[ \t]*([0-9]{1,4})\s*([%％Kk]|开尔文)[。！!]?"
@@ -405,18 +404,6 @@ def unique_lamp(name, devices):
     if len(labels) == 1 and devices[labels[0]]["类型"] == KINDS[3]:
         return labels[0]
     return None
-
-
-def named_lamp_power_observation(text, target, devices):
-    """Scope an immediate power request to the selected, uniquely named lamp."""
-    match = LAMP_POWER.fullmatch(text.strip())
-    if not match:
-        return None
-    name = match[1]
-    row = devices[target]
-    if unique_lamp(name, devices) != target or row["在线"] is not True or type(row.get("power")) is not bool:
-        return None
-    return {"user_request": text, "device": name, "current_power": "开" if row["power"] else "关"}
 
 
 def contact_observation(text, target, kind, device):
@@ -580,7 +567,6 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
                     declined_kelvin = decision["action"] == "other"
                     if not declined_kelvin:
                         return {**decision, "inference_ms": elapsed + scope_ms}
-            lamp = named_lamp_power_observation(text, target, state["设备"])
             power = device.get("power")
             can_compare = power is True or (power is False and OPEN_KELVIN.fullmatch(text.strip()))
             if setting and target == named and device["在线"] is True and can_compare:
@@ -597,15 +583,6 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
                         "keep": "当前数值等于目标数值，保持不变",
                         "clarify": "用户没有说清楚要调整的属性或目标值",
                     }
-            elif lamp is not None:
-                context = lamp
-                question = "根据原话和这盏灯的当前电源状态，应如何处理？"
-                options = {
-                    "turn_on": "将这盏灯的电源从关改为开",
-                    "turn_off": "将这盏灯的电源从开改为关",
-                    "keep": "当前电源已处于要求的状态，保持不变",
-                    "clarify": "请用户明确所需操作",
-                }
         elif backlight and kinds[target] in (7, 13):
             device = state["设备"][target]
             # A request about indicator lighting must never choose a load contact.

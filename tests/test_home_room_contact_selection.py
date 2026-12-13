@@ -119,21 +119,23 @@ def test_action_score_uses_only_a_known_explicit_contact(monkeypatch, text, targ
 
 
 @pytest.mark.parametrize(
-    "text,online,power,other_name,selected,focused",
+    "text,online,power,other_name,selected",
     [
-        ("请关闭办公室的阅读灯！", True, True, "壁灯", "灯1", True),
-        ("打开阅读灯", True, False, "壁灯", "灯1", True),
-        ("明天关闭办公室阅读灯", True, True, "壁灯", "灯1", False),
-        ("关闭办公室阅读灯，打开壁灯", True, True, "壁灯", "灯1", False),
-        ("关闭办公室阅读灯", True, True, "阅读灯", "灯1", False),
-        ("关闭办公室阅读灯", True, True, "壁灯", "灯2", False),
-        ("关闭办公室阅读灯", False, True, "壁灯", "灯1", False),
-        ("关闭办公室阅读灯", True, None, "壁灯", "灯1", False),
+        ("请关闭办公室的阅读灯！", True, True, "壁灯", "灯1"),
+        ("打开阅读灯", True, False, "壁灯", "灯1"),
+        ("明天关闭办公室阅读灯", True, True, "壁灯", "灯1"),
+        ("关闭办公室阅读灯，打开壁灯", True, True, "壁灯", "灯1"),
+        ("关闭办公室阅读灯", True, True, "阅读灯", "灯1"),
+        ("关闭办公室阅读灯", True, True, "壁灯", "灯2"),
+        ("关闭办公室阅读灯", False, True, "壁灯", "灯1"),
+        ("关闭办公室阅读灯", True, None, "壁灯", "灯1"),
     ],
 )
-def test_room_power_score_scopes_only_an_exact_online_lamp(monkeypatch, text, online, power, other_name, selected, focused):
+@pytest.mark.parametrize("module", ["home_room_selection", "home_room_selection_v3"])
+def test_lamp_power_uses_whole_room_for_all_wordings(monkeypatch, module, text, online, power, other_name, selected):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
-    from home_room_selection import select_room_action
+    from importlib import import_module
+    select_room_action = import_module(module).select_room_action
 
     snapshot = {"observed_at": "2026-01-01T00:00:00Z", "devices": [
         {"label": "灯1", "display_name": "阅读灯", "product_type": 3, "online": online, "state": {"power": power}},
@@ -148,14 +150,12 @@ def test_room_power_score_scopes_only_an_exact_online_lamp(monkeypatch, text, on
 
     assert select_room_action(text, snapshot, choose) == {"target": selected, "action": "clarify", "inference_ms": 4}
     assert len(calls) == 2 and set(calls[0][0]["设备"]) == {"灯1", "灯2"}
-    # The deployed power scorer uses this original prompt, including field order.
+    # Target and action both retain the original utterance and registered room.
     assert list(calls[0][0]) == ["网关读取时间", "设备", "各类型能力", "说明", "用户原话"]
     context, options = calls[1]
-    if focused:
-        assert context == {"user_request": text, "device": "阅读灯", "current_power": "开" if power else "关"}
-        assert set(options) == {"turn_on", "turn_off", "keep", "clarify"}
-    else:
-        assert context["用户原话"] == text and context["选中的设备"] == selected
+    assert context["用户原话"] == text and context["选中的设备"] == selected
+    assert context["设备"] == calls[0][0]["设备"]
+    assert {"turn_on", "turn_off", "keep", "clarify", "brighten", "dim", "warmer", "cooler", "read"} <= set(options)
 
 
 @pytest.mark.parametrize("name,other,online,power,current,raw,focused", [
