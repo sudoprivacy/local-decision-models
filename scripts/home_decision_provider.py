@@ -554,6 +554,15 @@ class Scorer:
                 reviewed, extra_ms = None, tie.elapsed_ms
             advice = reviewed or advice
             advice["inference_ms"] += extra_ms
+        if advice.get("action") == "clarify" and "lamp_kelvin_choices" in snapshot:
+            from home_lamp_preservation import review_preserved_light
+
+            try:
+                reviewed, extra_ms = review_preserved_light(self, text, snapshot, advice)
+            except TiedDecision as tie:
+                reviewed, extra_ms = None, tie.elapsed_ms
+            advice = reviewed or advice
+            advice["inference_ms"] += extra_ms
         return advice
 
     def observed_power(self, text, obs):
