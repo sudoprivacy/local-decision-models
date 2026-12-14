@@ -1759,6 +1759,8 @@ def scene_reply(proposal, report):
                 f"其中 {report['verified_writes']} 项有本次写入的网关确认。")
     else:
         body = f"「{proposal['name']}」尚未完成。有 {report['verified_writes']} 项取得网关写入确认。"
+        if report.get("observation_order_failed"):
+            body += "房间采样时间未能核实操作顺序，请核对现场状态。"
         if report.get("unverified_member"):
             pending = report.get("unverified_members") or [report["unverified_member"]]
             names = [m["label"] if m["channel"] is None else f"{m['label']}第 {m['channel']} 路" for m in pending]

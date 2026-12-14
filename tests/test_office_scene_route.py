@@ -5,7 +5,8 @@ import json
 import os
 import sys
 import time
-from datetime import UTC, datetime
+from contextlib import closing
+from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from threading import Thread
@@ -65,6 +66,8 @@ def employee_room(site, tmp_path, monkeypatch):
     control.group_fault = None
     control.group_sizes = []
     control.read_count = 0
+    control.sample_time = lambda: datetime.now(UTC).isoformat()
+    control.on_write = None
 
     def invoke(messages, **kwargs):
         system, original = messages
@@ -102,8 +105,10 @@ def employee_room(site, tmp_path, monkeypatch):
             control.read_count += 1
             if control.drift and control.writes:
                 snapshot["devices"][0]["state"]["brightness_percent"] = 55
-            return dict(snapshot, observed_at=datetime.now(UTC).isoformat(), request_id=body["request_id"])
+            return dict(snapshot, observed_at=control.sample_time(), request_id=body["request_id"])
         assert body["text"] == raw
+        if control.on_write:
+            control.on_write()
         control.writes.append(path)
         if path == "/scene-curtain-request":
             return control.field_curtain(body)
@@ -332,6 +337,74 @@ def test_scene_group_omits_lamps_already_at_the_goal(employee_room):
     assert room.group_sizes == [2]
     assert report["complete"] and report["verified_writes"] == 13
     assert room.writes[:2] == ["/absolute-lamp-group", "/room-curtain-turn"]
+
+
+@pytest.mark.parametrize("at_final", [True, False])
+@pytest.mark.parametrize("offset_us", [-1000, 0, 1])
+def test_scene_cannot_use_pre_dispatch_room_observation(employee_room, monkeypatch, at_final, offset_us):
+    from employee_scene_plugin import room_scene
+    room = employee_room
+    if at_final:
+        for row in room.rows.values():
+            if "power" in row["state"]:
+                row["state"]["power"] = False
+            if "channel_power" in row["state"]:
+                row["state"]["channel_power"] = dict.fromkeys(row["state"]["channel_power"], False)
+    # Simulate a reader on a different clock and time spent deciding before dispatch.
+    # Each later reply has the right request ID, current field values, and an old timestamp.
+    initial = datetime.now(UTC) - timedelta(seconds=2)
+    room.sample_time = lambda: (initial + timedelta(microseconds=offset_us if room.writes else 0)).isoformat()
+    ticks = iter(range(0, 1_000_000_000, 2_000_000))
+    monkeypatch.setattr(room_scene, "perf_counter_ns", lambda: next(ticks))
+    result = room.submit()
+    report = result.response_metadata["office_scene"]
+    assert not report["complete"] and report["observation_order_failed"]
+    assert report["status"] == "requires_review" and report["at_goal"] is None
+    assert report["verified_writes"] == 1 and len(room.writes) == 1
+    assert "final_observed_at" not in report and "采样时间" in result.content
+    assert room.submit().response_metadata["office_scene"] == report and len(room.writes) == 1
+
+
+def test_scene_keeps_original_values_before_first_field_request(employee_room):
+    from employee_scene_plugin import room_batch
+    room = employee_room
+    before_dispatch = []
+    def record_running():
+        if not before_dispatch:
+            with closing(room_batch.database()) as db:
+                header = db.execute("SELECT plan,state FROM batches").fetchone()
+                items = [json.loads(row[0])["status"] for row in db.execute("SELECT data FROM batch_items")]
+                before_dispatch.append((json.loads(header["plan"]), header["state"], items))
+    room.on_write = record_running
+    result = room.submit().response_metadata["office_scene"]
+    running, state, items = before_dispatch[0]
+    assert state == "running" and items == ["started"] and "report" not in running
+    with closing(room_batch.database()) as db:
+        saved = json.loads(db.execute("SELECT plan FROM batches").fetchone()[0])
+    assert saved["initial"] == running["initial"] and saved["report"] == result
+    assert datetime.fromisoformat(result["final_observed_at"]) > datetime.fromisoformat(saved["initial"]["observed_at"])
+    changes = saved["initial"]["changes"]
+    assert len(changes) == result["verified_writes"] == 12
+    for entry in changes:
+        assert set(entry) == {"label", "property", "channel", "before", "goal"}
+        assert entry["before"] != entry["goal"] and type(entry["before"]) is type(entry["goal"])
+    assert "initial" not in result
+
+
+def test_scene_repeats_only_the_read_when_source_returns_one_old_sample(employee_room):
+    room = employee_room
+    stamps = []
+    repeated = []
+    def sample_time():
+        if room.writes and not repeated:
+            repeated.append(True)
+            return stamps[-1]
+        stamps.append(datetime.now(UTC).isoformat())
+        return stamps[-1]
+    room.sample_time = sample_time
+    result = room.submit().response_metadata["office_scene"]
+    assert repeated and result["complete"] and "observation_order_failed" not in result
+    assert result["verified_writes"] == len(room.writes) == 12
 
 
 @pytest.mark.parametrize("field_scored", [False, True])

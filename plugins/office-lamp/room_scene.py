@@ -6,6 +6,7 @@ import sqlite3
 from itertools import groupby
 from time import perf_counter_ns
 from contextlib import closing
+from datetime import datetime, timedelta
 
 from openai import APIError
 
@@ -93,6 +94,10 @@ def run(policy, message, approved, *, read, fresh, score, write, write_lamps=Non
             return previous(db, policy, message, approved) or {**report, "status": "already_claimed"}
         errors = (KeyError, TypeError, ValueError, OSError, sqlite3.Error, http.client.HTTPException, APIError)
         submitted = False
+        journal = {"scene": approved}
+        last_sample = None
+        received_ns = None
+        earliest_after_dispatch = None
 
         durations = {}
         def timed(phase, call, *args):
@@ -103,12 +108,24 @@ def run(policy, message, approved, *, read, fresh, score, write, write_lamps=Non
                 durations[phase] = durations.get(phase, 0) + perf_counter_ns() - begin
 
         def observe(phase):
-            sample = timed(phase, read)
-            if not isinstance(sample, dict) or not fresh(sample):
-                raise ValueError("Missing fresh room observation")
+            nonlocal last_sample, received_ns
+            for _ in range(2):
+                sample = timed(phase, read)
+                received = perf_counter_ns()
+                if not isinstance(sample, dict) or not fresh(sample):
+                    raise ValueError("Missing fresh room observation")
+                stamp = datetime.fromisoformat(sample["observed_at"])
+                if last_sample is None or (stamp >= last_sample and not submitted):
+                    break
+                if submitted and stamp > last_sample and stamp >= earliest_after_dispatch:
+                    break
+            else:
+                report["observation_order_failed"] = True
+                raise ValueError("Room observation predates the scene step")
             plan = planner.registered_plan(policy, approved["scene_id"], sample)
             if plan["revision"] != approved["plan_revision"] or len(plan["members"]) != approved["targets"]:
                 raise ValueError("Physical membership changed after review")
+            last_sample, received_ns = stamp, received
             return sample, plan
 
         def readback(baseline):
@@ -116,6 +133,7 @@ def run(policy, message, approved, *, read, fresh, score, write, write_lamps=Non
             report["at_goal"] = sum(member["goal"] == value for member, value in
                                     zip(observed["members"], observed["observations"], strict=True))
             report["other_properties_unchanged"] = other_properties(sample, observed["members"]) == baseline
+            report["final_observed_at"] = sample["observed_at"]
 
         try:
             directory = planner.catalog(policy)
@@ -126,6 +144,9 @@ def run(policy, message, approved, *, read, fresh, score, write, write_lamps=Non
             current = plan
             baseline = other_properties(snapshot, plan["members"])
             frame = planner.step_frame(meta, plan["revision"], plan, snapshot["observed_at"])
+            # The plan revision fixes the targets. Keep their pre-change values in
+            # the local ledger for reconciliation, including a lost response or restart.
+            journal["initial"] = {"observed_at": snapshot["observed_at"], "changes": frame["steps"]}
             decisions = planner.verified_actions(frame, timed("member_scoring", score, frame)) if frame["steps"] else {}
             if not fresh(snapshot):
                 raise ValueError("Original scoring observation expired")
@@ -162,12 +183,20 @@ def run(policy, message, approved, *, read, fresh, score, write, write_lamps=Non
                     vote = decisions[member["label"], member["property"], member["channel"]]
                     jobs.append((room_batch.child_id(code, i), member, vote))
                 with db:
+                    if not submitted:
+                        db.execute("UPDATE batches SET plan=? WHERE code=? AND state='running'",
+                                   (json.dumps(journal), code))
                     db.executemany("INSERT INTO batch_items VALUES (?,?,?)", [
                         (code, i, json.dumps({"message": job[0], "status": "started"}))
                         for i, job in zip(indices, jobs, strict=True)])
                 if not submitted:
                     durations["to_first_field_call"] = perf_counter_ns() - started
                 submitted = True
+                # Both samples use the reader's clock. Time spent here since the
+                # last read sets a lower bound, even when the two hosts' clocks differ.
+                # The field reader reports milliseconds, so round elapsed time down.
+                elapsed_ms = (perf_counter_ns() - received_ns) // 1_000_000
+                earliest_after_dispatch = last_sample + timedelta(milliseconds=elapsed_ms)
                 if len(jobs) == 1:
                     child, member, vote = jobs[0]
                     receipts = [timed("field_calls", write, child, snapshot, member, vote)]
@@ -207,9 +236,10 @@ def run(policy, message, approved, *, read, fresh, score, write, write_lamps=Non
                     pass
         durations["to_final_result"] = perf_counter_ns() - started
         report["timings_ms"] = {key: round(ns / 1_000_000, 3) for key, ns in durations.items()}
+        journal["report"] = report
         with db:
             db.execute("UPDATE batches SET state=?,plan=? WHERE code=? AND state='running'",
-                       (report["status"], json.dumps({"scene": approved, "report": report}), code))
+                       (report["status"], json.dumps(journal), code))
     return report
 
 
