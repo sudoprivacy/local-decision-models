@@ -21,7 +21,7 @@ from octop.infra.utils.ulid import new_ulid
 from scene_booking_mentor import native_proposal
 
 
-async def check(root, packet, answers):
+async def check(root, packet, answers, *, check_create_retries=False):
     db = SqlitePool(root / "mosswork.db")
     run_migrations(db)
     services = build_shared_services(db=db, paths=PathLayout(root), config=MossworkConfig())
@@ -71,10 +71,24 @@ async def check(root, packet, answers):
                 continue
             name, args = proposal
             if name == "cronjob_create":
-                created = await invoke(name, args)
-                job = await invoke("cronjob_get", {"cron_id": created["id"]})
-                assert all(job[k] == v for k, v in args.items()) and job["session_key"] == session
-                await invoke("cronjob_delete", {"cron_id": job["id"]})
+                cfg = {"agent_id": aid, "user": str(uid), "session_key": session}
+                if check_create_retries:
+                    cfg["cron_creation_request_key"] = f"synthetic-turn-{result['id']}"
+                key_token = var_child_runnable_config.set({"configurable": cfg})
+                try:
+                    created = await invoke(name, args)
+                    if check_create_retries:
+                        retried = await invoke(name, args)
+                        assert retried["id"] == created["id"] and len(await invoke("cronjob_list", {})) == 1
+                    job = await invoke("cronjob_get", {"cron_id": created["id"]})
+                    assert all(job[k] == v for k, v in args.items()) and job["session_key"] == session
+                    await invoke("cronjob_delete", {"cron_id": job["id"]})
+                    if check_create_retries:
+                        replay = json.loads(await tools[name].ainvoke(args))
+                        assert "error" in replay and await invoke("cronjob_list", {}) == []
+                        counts["verified_create_retry_and_cancel"] += 1
+                finally:
+                    var_child_runnable_config.reset(key_token)
             else:
                 # A model sees scoped booking aliases; only the DB supplies real job IDs.
                 existing = next(b for b in bookings if b["id"] == args["cron_id"])
@@ -104,11 +118,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("packet", type=Path)
     parser.add_argument("answers", type=Path)
+    parser.add_argument("--check-create-retries", action="store_true")
     args = parser.parse_args()
     packet = json.loads(args.packet.read_bytes())
     answers = [json.loads(s) for s in args.answers.read_bytes().splitlines()]
     with TemporaryDirectory() as tmp:
-        result = asyncio.run(check(Path(tmp), packet, answers))
+        result = asyncio.run(check(Path(tmp), packet, answers, check_create_retries=args.check_create_retries))
     print(json.dumps(result, sort_keys=True))
 
 

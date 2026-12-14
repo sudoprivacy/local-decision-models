@@ -6,7 +6,7 @@ import sys
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from scene_booking_mentor import booking_tools, native_proposal, request_messages
+from scene_booking_mentor import booking_tools, native_proposal, request_messages, reviewed_calls
 
 
 NOW = datetime(2030, 5, 1, 10, tzinfo=timezone.utc)
@@ -16,6 +16,30 @@ JOBS = [{"id": "A", "scene_id": "quiet", "local_time": "2030-05-02T08:00"}]
 
 def call(name, **args):
     return {"type": "function", "function": {"name": name, "arguments": json.dumps(args)}}
+
+
+def test_model_review_cannot_introduce_or_replace_a_write():
+    draft = [call("create_booking", scene_id="quiet", local_time="2030-05-02T08:00")]
+    assert reviewed_calls(draft, [call("accept")]) == draft
+    assert reviewed_calls(draft, [call("clarify", field="time")]) == [call("clarify", field="time")]
+    for review in (None, [], [None], [call("accept", time="new")], [call("reject")],
+                   [call("cancel_booking", booking_id="A")], [call("accept"), call("accept")]):
+        assert reviewed_calls(draft, review) == []
+
+
+@pytest.mark.parametrize(("raw", "clock", "clarify"), [
+    ("明天六点执行。", "06:00", True), ("明天六点执行。", "18:00", True),
+    ("明天 06:00 执行。", "06:00", False), ("明天下午六点执行。", "18:00", False),
+    ("明天零点执行。", "00:00", False), ("明天十二点执行。", "12:00", True),
+    ("下午六点。", "18:00", False), ("对，还是六点。", "18:00", True),
+])
+def test_numeric_clock_only_clarifies_unresolved_ampm(raw, clock, clarify):
+    pytest.importorskip("recognizers_date_time")
+    from scene_booking_clock import check_reviewed_clock
+
+    draft = [call("create_booking", scene_id="quiet", local_time="2030-05-02T" + clock)]
+    checked = check_reviewed_clock(draft, raw, NOW)
+    assert checked == ([call("clarify", field="time")] if clarify else draft)
 
 
 def test_preserve_employee_words_and_bind_native_create():
