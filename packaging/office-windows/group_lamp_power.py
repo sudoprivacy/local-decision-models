@@ -103,7 +103,7 @@ def set_group_power(field, token, request, offsets, enrollment_active):
                 trial = reserve_power(field, db, policy, member["message"], member["context"], state, goal, previous)
                 trials.append(trial)
                 if trial[0] is not None:
-                    nodes.append({"id": policy.node_id, "nt": 2, "set": {"p": goal}})
+                    nodes.append({"id": policy.node_id, "nt": 2, "duration": 0, "set": {"p": goal}})
                     db.execute("UPDATE trials SET phase='applying', attempts=1 WHERE id=?", (trial[0],))
             if _observe(field, reader, policies) != initial or authorize() != policies:
                 raise ValueError("Group changed before dispatch")

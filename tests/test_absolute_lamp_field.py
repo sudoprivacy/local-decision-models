@@ -221,9 +221,18 @@ def lamp_group(office, monkeypatch):
     return gw, lamps, payload, send, legacy, directory
 
 
-def test_group_one_packet_mixed_states_repeat_and_restore(lamp_group):
+def test_group_one_packet_mixed_states_repeat_and_restore(lamp_group, monkeypatch):
     gw, lamps, payload, send, legacy, directory = lamp_group
     lamps[0]["params"]["p"] = True
+    frames = []
+    respond = gw.respond
+
+    def capture(frame):
+        if frame["method"] == "gateway_set.prop":
+            frames.append(copy.deepcopy(frame["nodes"]))
+        return respond(frame)
+
+    monkeypatch.setattr(gw, "respond", capture)
     start = [dict(n["params"]) for n in lamps]
     request = payload("open", True)
     result = send(request)
@@ -244,6 +253,9 @@ def test_group_one_packet_mixed_states_repeat_and_restore(lamp_group):
                              request_digest("employee", "room", "restore", reverse["text"]), ROOM_LAMP_GROUP)
     assert send(reverse)["status"] == "verified"
     assert gw.mock_commands_sent == 2 and [n["params"] for n in lamps] == start
+    for frame, goal in zip(frames, (True, False), strict=True):
+        assert frame == [{"id": lamp["id"], "nt": 2, "duration": 0, "set": {"p": goal}}
+                         for lamp in lamps[1:]]
     with sqlite3.connect(directory / "state/trials.sqlite") as db:
         assert db.execute("SELECT sum(attempts) FROM trials").fetchone()[0] == 6
         timings = [json.loads(row[0])["timing"] for row in
