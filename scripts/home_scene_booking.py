@@ -171,6 +171,11 @@ def cron_arguments(decision, proposals, scenes, now):
     scene, instant = decision["scene"], decision["at"]
     if proposals.get((scene, instant)) != decision:
         raise ValueError("selection does not match an offered proposal")
+    return scene_cron_arguments(scene, instant, scenes, now)
+
+
+def scene_cron_arguments(scene, instant, scenes, now):
+    """Bind a future date to a server-owned scene and the current cron tool context."""
     catalog = scene_catalog(scenes)
     if scene not in catalog or datetime.fromisoformat(instant) <= now:
         raise ValueError("scene or execution time is no longer available")
