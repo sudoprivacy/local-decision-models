@@ -11,9 +11,14 @@ from absolute_lamp import power_tables, previous_trial, reserve_power
 class RoomSample:
     """Present one pair of gateway replies to the installed field validator."""
 
-    def __init__(self, reader):
-        self.topology = reader.query("gateway_get.topology")
-        self.nodes = reader.query("gateway_get.node")
+    def __init__(self, reader, *, initial):
+        if initial:
+            from site_lamp_status import room_collections
+
+            self.topology, self.nodes = room_collections(reader)
+        else:
+            self.topology = reader.query("gateway_get.topology")
+            self.nodes = reader.query("gateway_get.node")
 
     def query(self, method, node_id=None):
         if method == "gateway_get.topology" and node_id is None:
@@ -43,8 +48,8 @@ def _members(request):
     return members
 
 
-def _observe(field, reader, policies):
-    sample = RoomSample(reader)
+def _observe(field, reader, policies, *, initial=False):
+    sample = RoomSample(reader, initial=initial)
     states = []
     for policy in policies:
         try:
@@ -55,6 +60,7 @@ def _observe(field, reader, policies):
 
 
 def set_group_power(field, token, request, offsets, enrollment_active):
+    entered = time.monotonic()
     members = _members(request)
     group, goal = request["group"], request["goal"]
     directory = field._policy_directory()
@@ -84,7 +90,7 @@ def set_group_power(field, token, request, offsets, enrollment_active):
             return {"status": "pending_reconciliation", "group": group, "members": []}
 
         reader = field._reader(policies[0])
-        initial = _observe(field, reader, policies)
+        initial = _observe(field, reader, policies, initial=True)
         if any(state is None or state.power is not member["before"] for state, member in zip(initial, members)):
             raise ValueError("Member state changed after scoring")
         with db:
@@ -104,13 +110,21 @@ def set_group_power(field, token, request, offsets, enrollment_active):
 
         ack = None
         final = initial
+        # These durations stay in the native transaction receipt. A transport
+        # reply and the observation of a matching member have separate clocks.
+        timing = {}
         if nodes:
+            sending = time.monotonic()
+            timing["before_send_ms"] = round((sending - entered) * 1000)
             try:
                 reply = field.exchange(reader.host, reader.port,
                                        {"id": 2, "method": "gateway_set.prop", "nodes": nodes}, reader.timeout)
                 ack = reply.get("result") == "ok"
             except (field.DomainError, OSError):
                 ack = False
+            returned = time.monotonic()
+            timing["packet_roundtrip_ms"] = round((returned - sending) * 1000)
+            timing["observation_attempts"] = 0
             expected = [state.model_copy(update={"power": goal}) for state in initial]
             # An ambiguous ACK may follow a successful write. Only observations may repeat.
             started = time.monotonic()
@@ -121,10 +135,17 @@ def set_group_power(field, token, request, offsets, enrollment_active):
                         continue
                     time.sleep(remaining)
                 try:
+                    timing["observation_attempts"] += 1
                     final = _observe(field, reader, policies)
                 except (field.DomainError, OSError):
                     final = [None] * len(members)
+                observed_ms = round((time.monotonic() - returned) * 1000)
+                if "first_changed_member_ms" not in timing and any(
+                    before != target and after == target for before, target, after in zip(initial, expected, final)
+                ):
+                    timing["first_changed_member_ms"] = observed_ms
                 if final == expected:
+                    timing["all_members_ms"] = observed_ms
                     break
 
         results = []
@@ -147,6 +168,6 @@ def set_group_power(field, token, request, offsets, enrollment_active):
                 complete = complete and verified
                 results.append({"message": member["message"], "readback_matched": matched, "field": receipt})
             result = {"status": "verified" if complete else "requires_review", "group": group,
-                      "packet_acknowledged": ack, "members": results}
+                      "packet_acknowledged": ack, "members": results, "timing": timing}
             db.execute("UPDATE lamp_power_groups SET receipt=? WHERE message=?", (json.dumps(result), group))
         return result

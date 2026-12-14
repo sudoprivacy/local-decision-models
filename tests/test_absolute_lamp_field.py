@@ -246,6 +246,37 @@ def test_group_one_packet_mixed_states_repeat_and_restore(lamp_group):
     assert gw.mock_commands_sent == 2 and [n["params"] for n in lamps] == start
     with sqlite3.connect(directory / "state/trials.sqlite") as db:
         assert db.execute("SELECT sum(attempts) FROM trials").fetchone()[0] == 6
+        timings = [json.loads(row[0])["timing"] for row in
+                   db.execute("SELECT receipt FROM lamp_power_groups ORDER BY rowid")]
+    assert timings[1] == {}
+    for timing in (timings[0], timings[2]):
+        assert timing["before_send_ms"] >= 0 and timing["packet_roundtrip_ms"] >= 0
+        assert 0 <= timing["first_changed_member_ms"] <= timing["all_members_ms"]
+        assert timing["observation_attempts"] >= 1
+
+
+def test_group_timing_counts_only_members_that_changed(lamp_group, monkeypatch):
+    gw, lamps, payload, send, _, directory = lamp_group
+    for lamp in lamps[:-1]:
+        lamp["params"]["p"] = True
+    respond = gw.respond
+
+    def keep_previous(frame):
+        result = respond(frame)
+        if frame["method"] == "gateway_set.prop":
+            lamps[-1]["params"]["p"] = False
+        return result
+
+    monkeypatch.setattr(gw, "respond", keep_previous)
+    request = payload("one-pending", True)
+    reply = send(request)
+    assert reply["packet_acknowledged"] is True and reply["status"] == "requires_review"
+    assert send(request) == reply and gw.mock_commands_sent == 1
+    with sqlite3.connect(directory / "state/trials.sqlite") as db:
+        stored, = db.execute("SELECT receipt FROM lamp_power_groups").fetchone()
+    timing = json.loads(stored)["timing"]
+    assert timing["observation_attempts"] >= 1
+    assert "first_changed_member_ms" not in timing and "all_members_ms" not in timing
 
 
 @pytest.mark.parametrize("problem", ["mixed_room", "tampered", "revoked", "stale", "partial", "lost_ack", "changed_kelvin"])
