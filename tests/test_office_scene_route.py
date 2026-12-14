@@ -579,6 +579,55 @@ def test_direct_scene_uses_registered_scope_without_a_card(employee_room, grant)
     assert second.response_metadata["office_scene"] == first.response_metadata["office_scene"]
     assert room.writes == writes
 
+@pytest.mark.parametrize("during_read", ["unchanged", "lamp_reached_goal", "lamp_offline", "wrong_vote"])
+def test_direct_scene_reconciles_overlapped_score(employee_room, during_read):
+    from employee_scene_plugin.office_scene_plan import direct_approval_key
+
+    room = employee_room
+    policy = json.loads(room.binding.read_bytes())
+    entry, = policy["registered_scenes"]
+    policy["direct_scene_approvals"] = {
+        entry["id"]: direct_approval_key(policy, entry["id"], entry["revision"], entry["description"])
+    }
+    room.binding.write_text(json.dumps(policy))
+    lamp = next(row for row in room.snapshot["devices"] if row["product_type"] == 3 and row["state"]["power"])
+    sample_time, invoke = room.sample_time, room.model.invoke.side_effect
+    rendezvous = Barrier(2, timeout=5)
+    frames = []
+
+    def sample():
+        if room.read_count == 2:
+            rendezvous.wait()
+            assert not room.writes
+            if during_read == "lamp_reached_goal":
+                lamp["state"]["power"] = False
+            if during_read == "lamp_offline":
+                lamp["online"] = False
+        return sample_time()
+
+    def model(messages, **kwargs):
+        schema, data = messages[0].content.split("\n", 1)
+        if schema == "residential.scene.steps.v1":
+            frames.append(json.loads(data))
+            if len(frames) == 1:
+                rendezvous.wait()
+        return invoke(messages, **kwargs)
+
+    room.sample_time = sample
+    room.model.invoke.side_effect = model
+    room.bad_vote = during_read == "wrong_vote"
+    report = room.submit().response_metadata["office_scene"]
+    if during_read in ("lamp_offline", "wrong_vote"):
+        assert report["status"] == "held" and not room.writes
+    elif during_read == "unchanged":
+        assert report["complete"] and report["selection_score_reused"] and len(frames) == 1
+    else:
+        assert report["complete"] and report["selection_score_reused"] is False and len(frames) == 2
+        assert [s for s in frames[0]["steps"] if s["label"] != lamp["label"]] == frames[1]["steps"]
+        assert frames[0]["observed_at"] < frames[1]["observed_at"]
+        assert all(path not in ("/absolute-lamp-group", "/absolute-lamp-power") for path in room.writes)
+
+
 @pytest.mark.parametrize("action", ["help_request", "hold", "future_rule"])
 def test_direct_scene_grant_respects_nonexecuting_model_decisions(employee_room, action):
     from langchain_core.messages import AIMessage

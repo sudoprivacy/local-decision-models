@@ -31,15 +31,16 @@ def describe(plan):
     return "、".join(parts)
 
 
-def offer(policy, snapshot, result):
+def offer_and_frame(policy, snapshot, result):
     directory = planner.catalog(policy)
     meta, = (s for s in directory["scenes"] if s["id"] == result["scene_id"])
     if result["revision"] != directory["revision"] or result["action"] != "run_scene" or result["target"] != "scene":
         raise ValueError("Scene selection differs from the active catalog")
     plan = planner.registered_plan(policy, meta["id"], snapshot)
-    return {"scene_id": meta["id"], "name": meta["name"], "description": meta["description"],
-            "catalog_revision": directory["revision"], "plan_revision": plan["revision"],
-            "display": describe(plan), "targets": len(plan["members"])}
+    proposal = {"scene_id": meta["id"], "name": meta["name"], "description": meta["description"],
+                "catalog_revision": directory["revision"], "plan_revision": plan["revision"],
+                "display": describe(plan), "targets": len(plan["members"])}
+    return proposal, planner.step_frame(meta, plan["revision"], plan, snapshot["observed_at"])
 
 
 def other_properties(snapshot, members):
@@ -115,7 +116,7 @@ def contact_receipts(write, snapshot, jobs):
             yield pending[future], receipt
 
 
-def run(policy, message, approved, *, read, fresh, score, write, write_lamps=None):
+def run(policy, message, approved, *, read, fresh, score, write, write_lamps=None, selection_frame=None):
     """Read and score the complete change set before the first field submission."""
     started = perf_counter_ns()
     report = {"targets": approved["targets"], "verified_writes": 0, "at_goal": None, "complete": False}
@@ -181,14 +182,35 @@ def run(policy, message, approved, *, read, fresh, score, write, write_lamps=Non
             meta, = (s for s in directory["scenes"] if s["id"] == approved["scene_id"])
             if directory["revision"] != approved["catalog_revision"]:
                 raise ValueError("Scene changed after review")
-            snapshot, plan = observe("initial_room_read")
+            overlap = bool(selection_frame and selection_frame["steps"] and fresh(selection_frame))
+            if overlap:
+                # The field read is independent of the model. Keep the model on the
+                # calling thread and join the read before validating or dispatching.
+                last_sample = datetime.fromisoformat(selection_frame["observed_at"])
+                with ThreadPoolExecutor(max_workers=1) as worker:
+                    pending_read = worker.submit(observe, "initial_room_read")
+                    earlier_advice = timed("member_scoring", score, selection_frame)
+                    snapshot, plan = pending_read.result()
+            else:
+                snapshot, plan = observe("initial_room_read")
             current = plan
             baseline = other_properties(snapshot, plan["members"])
             frame = planner.step_frame(meta, plan["revision"], plan, snapshot["observed_at"])
+            if overlap:
+                matched = fresh(selection_frame) and selection_frame == {
+                    **frame, "observed_at": selection_frame["observed_at"]}
+                report["selection_score_reused"] = matched
+                if matched:
+                    frame = selection_frame  # The vote keeps its original observation timestamp.
+                else:
+                    overlap = False
             # The plan revision fixes the targets. Keep their pre-change values in
             # the local ledger for reconciliation, including a lost response or restart.
             journal["initial"] = {"observed_at": snapshot["observed_at"], "changes": frame["steps"]}
-            decisions = planner.verified_actions(frame, timed("member_scoring", score, frame)) if frame["steps"] else {}
+            decisions = {}
+            if frame["steps"]:
+                advice = earlier_advice if overlap else timed("member_scoring", score, frame)
+                decisions = planner.verified_actions(frame, advice)
             if not fresh(snapshot):
                 raise ValueError("Original scoring observation expired")
             original = plan["observations"]

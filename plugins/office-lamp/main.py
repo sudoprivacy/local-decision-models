@@ -1666,7 +1666,7 @@ def _execute_room_batch(request, policy, reference, history, plan, timing, start
         return reply
 
 
-def finish_review(request, policy, message, text, history, saved):
+def finish_review(request, policy, message, text, history, saved, *, selection_frame=None):
     from . import lamp_review
 
     if not registered_model(request, policy):
@@ -1683,7 +1683,8 @@ def finish_review(request, policy, message, text, history, saved):
     if not approved:
         return chat_reply(status)
     if "scene" in plan:
-        return execute_scene(request, policy, message, text, history, plan["scene"])
+        return execute_scene(request, policy, message, text, history, plan["scene"],
+                             selection_frame=selection_frame if plan.get("direct_scene") is True else None)
     if "batch" in plan:
         if policy.get("room_batch_control") is not True:
             return chat_reply("当前会话的批量控制授权已变更，整批未发送。")
@@ -1721,7 +1722,7 @@ def finish_review(request, policy, message, text, history, saved):
                         restore_reference=plan["restore_ref"])
 
 
-def execute_scene(request, policy, message, text, history, proposal):
+def execute_scene(request, policy, message, text, history, proposal, *, selection_frame=None):
     from . import room_scene
 
     def score(frame):
@@ -1768,7 +1769,8 @@ def execute_scene(request, policy, message, text, history, proposal):
         return read_status(policy, room=True, room_properties=True, timing_out=timings)
 
     report = room_scene.run(policy, message, proposal, read=read,
-                            fresh=room_sample_current, score=score, write=write, write_lamps=write_lamps)
+                            fresh=room_sample_current, score=score, write=write, write_lamps=write_lamps,
+                            selection_frame=selection_frame)
     return scene_reply(proposal, report)
 
 
@@ -2081,14 +2083,14 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
             from .office_scene_plan import approved_directly
             if not with_history or not groups_enabled or not room_sample_current(snapshot):
                 return chat_reply("当前会话无法核对这套场景的设备和批量控制登记。", history_read=True)
-            proposal = room_scene.offer(policy, snapshot, result)
+            proposal, selection_frame = room_scene.offer_and_frame(policy, snapshot, result)
             if not lamp_review.interactive():
                 return chat_reply(f"请在员工对话中核对「{proposal['name']}」的{proposal['display']}。", history_read=True)
             offer = {"scene": proposal, "raw_digest": lamp_review.raw_digest(text)}
             if approved_directly(policy, proposal):
                 offer["direct_scene"] = True
             saved = lamp_review.lookup(policy, message, offer=offer)
-            return finish_review(request, policy, message, text, history, saved)
+            return finish_review(request, policy, message, text, history, saved, selection_frame=selection_frame)
         if target is None and action == "help_request":
             topics = {
                 "recovery": ("可以点名要恢复的灯，也可以说「撤销上一步的开关操作」。"
