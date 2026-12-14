@@ -104,8 +104,8 @@ def test_mentor_can_only_complete_original_job_and_cannot_send_foreign_history()
 
     def first(messages, tools):
         assert messages[-1]["content"] == "明天六点再运行交班"
-        assert "ask_create_time" in {t["function"]["name"] for t in tools}
-        return call("ask_create_time", scene_id="work")
+        assert "add_run" in {t["function"]["name"] for t in tools}
+        return call("add_run", scene_id="work")
     state, bound, job = booking_time_turn("明天六点再运行交班", OWNER, NOW, SCENES, JOBS, first)
     assert state == "clarify" and job is None
     def reply(messages, tools):
@@ -129,3 +129,34 @@ def test_stale_or_legacy_binding_never_reaches_chat():
                              pending=("旧记录", "time")) == ("handoff", None, None)
     assert booking_time_turn("下午", OWNER, NOW, SCENES, JOBS, None,
                              pending=replace(pending(), snapshot="changed")) == ("stale", None, None)
+
+def test_explicit_dated_run_goes_straight_to_create_without_a_followup_or_existing_job_ids():
+    import json
+    from scene_booking_mentor_time import booking_time_turn
+    def chat(messages, tools):
+        assert JOBS[0]["local_time"] not in messages[0]["content"]
+        assert all(tool["function"]["name"] != "ask_create_time" for tool in tools)
+        return [{"type": "function", "function": {"name": "add_run", "arguments": json.dumps({"scene_id": "work"})}}]
+    status, waiting, (name, args) = booking_time_turn("明天下午六点再运行交班", OWNER, NOW, SCENES, JOBS, chat)
+    assert (status, waiting, name, args["trigger"]) == ("propose", None, "cronjob_create", "date:2029-01-01T10:00:00+00:00")
+
+
+@pytest.mark.parametrize("ref", ["交班", "凭空杜撰的原话", "", None])
+def test_replacement_requires_verbatim_evidence_beyond_a_scene_name(ref):
+    import json
+    from scene_booking_scope import scope_target
+    calls = [{"type": "function", "function": {"name": "replace_run",
+              "arguments": json.dumps({"scene_id": "work", "booking_reference": ref})}}]
+    assert scope_target(calls, "明天下午六点再运行交班", SCENES, JOBS, None) is None
+
+
+def test_multiple_existing_jobs_are_resolved_from_the_scoped_directory():
+    import json
+    from scene_booking_scope import scope_target
+    raw = "把昨天新建的那一笔交班改到明天下午六点"
+    jobs = [*JOBS, {**JOBS[0], "id": "B", "local_time": "2029-02-01T14:00"}]
+    def call(name, **args):
+        return [{"type": "function", "function": {"name": name, "arguments": json.dumps(args)}}]
+    first = call("replace_run", scene_id="work", booking_reference="昨天新建的那一笔")
+    assert scope_target(first, raw, SCENES, jobs, lambda *_: call("identify", booking_id="B")) == ("move_booking", "B")
+    assert scope_target(first, raw, SCENES, jobs, lambda *_: call("identify", booking_id="other")) is None

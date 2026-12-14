@@ -113,12 +113,8 @@ def booking_time_turn(raw, owner, now, scenes, bookings, chat, *, pending=None):
     if not isinstance(raw, str) or not raw.strip():
         raise ValueError("missing employee message")
     if pending is None:
-        offer = time_binding_request(raw, scenes, bookings, now)
-        if offer is None:
-            return "handoff", None, None
-        times, messages, tools = offer
-        pending = bound_request(chat(messages, tools), owner, raw, scenes, bookings, times, now)
-        return ("clarify", pending, None) if pending else ("handoff", None, None)
+        from scene_booking_scope import start_dated_booking
+        return start_dated_booking(raw, owner, now, scenes, bookings, chat)
     error = _state_error(pending, owner, now, scenes, bookings)
     if error:
         return error, None, None
