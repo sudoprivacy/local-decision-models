@@ -46,9 +46,9 @@ def verify_gateway_address(gateway, interface):
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
         sock.bind((lan.address, 0))
         started = time.monotonic()
-        # Retry the read-only identity probes within the existing 300 ms budget.
-        # Losing one UDP exchange would otherwise start a full three-second scan.
-        for offset in (0.15, 0.3):
+        # Keep the first retry at 150 ms. A final probe gives two lost rounds
+        # another chance before we spend three seconds on full discovery.
+        for offset in (0.15, 0.225, 0.3):
             deadline = started + offset
             if time.monotonic() >= deadline:
                 continue
@@ -111,7 +111,7 @@ class RegisteredGatewayMonitor:
             self.first_scan.set()
             self.stopping.wait(0.2 if sample else 1)
 
-    def reader(self):
+    def reader(self, *, timings=None):
         self.first_scan.wait(4)
         with self.lock:
             sample = self.latest
@@ -120,11 +120,19 @@ class RegisteredGatewayMonitor:
         gateway = sample[1]
         if self.track_interfaces and sample[2] != self.monitored_interfaces():
             raise ValueError("network interfaces changed since discovery")
-        if not verify_gateway_address(gateway, self.config.get("interface")):
+        started = time.perf_counter()
+        verified = verify_gateway_address(gateway, self.config.get("interface"))
+        if timings is not None:
+            timings["probe"] = (time.perf_counter() - started) * 1000
+        if not verified:
             # Gateways without directed discovery still use the supported full scan.
             if not approval_active(self.config):
                 raise ValueError("office read registration expired")
-            return registered_gateway_reader(self.config)
+            started = time.perf_counter()
+            reader = registered_gateway_reader(self.config)
+            if timings is not None:
+                timings["discovery"] = (time.perf_counter() - started) * 1000
+            return reader
         with self.lock:
             if (self.latest is None or self.latest[1] != gateway
                     or (self.track_interfaces and self.latest[2] != self.monitored_interfaces())
@@ -312,20 +320,28 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_error(400)
         try:
             monitor = getattr(self.server, "gateway_monitor", None)
-            source = {"reader": monitor.reader()} if monitor is not None else {}
+            timings = {}
+            source = {}
+            if monitor is not None:
+                started = time.perf_counter()
+                source["reader"] = monitor.reader(timings=timings)
+                timings["resolve"] = (time.perf_counter() - started) * 1000
             reader = {"/lamp-status": observe, "/site-observations": observe_devices, "/named-lamps": named_lamps}
+            started = time.perf_counter()
             if self.path in ("/room-observation", "/room-property-observation"):
                 observation = observe_devices(
                     config, for_model=True, include_backlight=self.path == "/room-property-observation", **source
                 )
             else:
                 observation = reader[self.path](config, **source)
+            timings["observe"] = (time.perf_counter() - started) * 1000
             body = json.dumps({"request_id": nonce, **observation}, allow_nan=False).encode()
         except (OSError, ValueError, DomainError):
             return self.send_error(503)
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Cache-Control", "no-store")
+        self.send_header("Server-Timing", ", ".join(f"{name};dur={ms:.2f}" for name, ms in timings.items()))
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)

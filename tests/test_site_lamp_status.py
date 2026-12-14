@@ -57,7 +57,7 @@ def test_authorized_queries_read_the_bound_gateway_each_time(monkeypatch):
         worker.start()
         request = dict(actor="user", thread="thread", request_id="a" * 32)
 
-        def query(data, path="/lamp-status", auth="Bearer test-status-key"):
+        def query(data, path="/lamp-status", auth="Bearer test-status-key", metrics=("observe",)):
             conn = http.client.HTTPConnection(*server.server_address, timeout=5)
             try:
                 conn.request(
@@ -68,6 +68,13 @@ def test_authorized_queries_read_the_bound_gateway_each_time(monkeypatch):
                 )
                 response = conn.getresponse()
                 body = response.read()
+                header = response.getheader("Server-Timing")
+                if response.status == 200:
+                    samples = [entry.split(";dur=") for entry in header.split(", ")]
+                    assert tuple(name for name, _ in samples) == metrics
+                    assert all(float(duration) >= 0 for _, duration in samples)
+                else:
+                    assert header is None
                 return response.status, json.loads(body) if response.status == 200 else None
             finally:
                 conn.close()
@@ -123,6 +130,16 @@ def test_authorized_queries_read_the_bound_gateway_each_time(monkeypatch):
                 off["request_id"] == request["request_id"]
                 and datetime.fromisoformat(off["observed_at"]).tzinfo
             )
+            server.gateway_monitor = site.RegisteredGatewayMonitor(server.config)
+            server.gateway_monitor.first_scan.set()
+            for verified, metrics in (
+                (False, ("probe", "discovery", "resolve", "observe")),
+                (True, ("probe", "resolve", "observe")),
+            ):
+                server.gateway_monitor.latest = (time.monotonic(), gateway)
+                monkeypatch.setattr(site, "verify_gateway_address", lambda *_, ok=verified: ok)
+                assert query(request, metrics=metrics)[1]["power"] is False
+            del server.gateway_monitor
             mock.nodes[0]["params"]["p"] = True
             assert query({**request, "request_id": "b" * 32})[1]["power"] is True
             mock.nodes[0]["o"] = False
@@ -156,7 +173,9 @@ def test_warm_reads_verify_the_address_and_require_a_recent_unambiguous_scan(mon
 
     monkeypatch.setattr(site, "verify_gateway_address", verify)
     monkeypatch.setattr(site, "YeelightReader", lambda host: host)
-    assert monitor.reader() == gateway.host
+    timings = {}
+    assert monitor.reader(timings=timings) == gateway.host
+    assert set(timings) == {"probe"} and timings["probe"] >= 0
     assert monitor.reader() == gateway.host
     assert verified == [gateway, gateway]
     monitor.latest = (time.monotonic() - 10, gateway)
@@ -199,11 +218,15 @@ def test_directed_discovery_timeout_uses_full_resolution(monkeypatch):
     monkeypatch.setattr(site, "verify_gateway_address", lambda *_: False)
     monkeypatch.setattr(site, "discover_gateways", lambda interface: Discovery([Gateway("10.0.0.3","a","b","1")], 1))
     monkeypatch.setattr(site, "YeelightReader", lambda host: host)
-    assert monitor.reader() == "10.0.0.3"
+    timings = {}
+    assert monitor.reader(timings=timings) == "10.0.0.3"
+    assert set(timings) == {"probe", "discovery"} and min(timings.values()) >= 0
 
 
-@pytest.mark.parametrize("reply,expected_rounds", [("first", 1), ("second", 2), ("missing", 2), ("changed", 1)])
-def test_directed_identity_check_recovers_one_lost_probe_round_within_budget(monkeypatch, reply, expected_rounds):
+@pytest.mark.parametrize("reply,expected_rounds", [
+    ("first", 1), ("second", 2), ("third", 3), ("missing", 3), ("changed", 1), ("changed_third", 3),
+])
+def test_directed_identity_check_retries_within_budget(monkeypatch, reply, expected_rounds):
     from unittest.mock import MagicMock
     from ldm.lan_interfaces import LanInterface
 
@@ -214,10 +237,10 @@ def test_directed_identity_check_recovers_one_lost_probe_round_within_budget(mon
 
     def receive(_):
         rounds = sock.sendto.call_count // len(site.PROBES)
-        if reply == "missing" or reply == "second" and rounds == 1:
+        if reply == "missing" or rounds < expected_rounds:
             clock[0] += sock.settimeout.call_args.args[0]
             raise TimeoutError
-        identity = "different" if reply == "changed" else gateway.did
+        identity = "different" if reply.startswith("changed") else gateway.did
         packet = f"ip:{gateway.host}\r\nmac:{gateway.mac}\r\ndid:{identity}\r\npid:1"
         return packet.encode(), (gateway.host, site.DISCOVERY_PORT)
 
@@ -225,7 +248,7 @@ def test_directed_identity_check_recovers_one_lost_probe_round_within_budget(mon
     monkeypatch.setattr(site.time, "monotonic", lambda: clock[0])
     monkeypatch.setattr(site, "lan_interfaces", lambda _: [lan])
     monkeypatch.setattr(site.socket, "socket", lambda *_: MagicMock(__enter__=lambda _: sock))
-    if reply == "changed":
+    if reply.startswith("changed"):
         with pytest.raises(ValueError, match="identity changed"):
             site.verify_gateway_address(gateway, None)
     else:
