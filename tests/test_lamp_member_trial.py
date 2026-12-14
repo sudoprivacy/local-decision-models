@@ -78,6 +78,24 @@ class LampMemberComparisonTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Incomplete"):
             summarize(held, decisions[1:], membership, [])
 
+    def test_field_tracer_preserves_parser_and_model_results(self):
+        from types import SimpleNamespace
+        from trace_lamp_member_advice import track
+
+        scorer = SimpleNamespace(choose=lambda *_: ("x", 3), option_votes=lambda *_: (iter(["v"]), 5))
+        parser = SimpleNamespace(lamp_setting=lambda text: ("name", "brightness", 60),
+                                 contact_observation=lambda *_: None, named_lamp_power_observation=lambda *_: None)
+        text = "请把测试灯的亮度设为60%"
+        with track(scorer, text, parser) as counts:
+            self.assertEqual(parser.lamp_setting(text)[2], 60)
+            self.assertIsNone(parser.contact_observation(text))
+            self.assertEqual(scorer.choose({"原话": text}, {}), ("x", 3))
+            votes, elapsed = scorer.option_votes([({"input": [text]}, "scope", {})], "test")
+            self.assertEqual((list(votes), elapsed), (["v"], 5))
+        self.assertEqual(counts["raw_in_state"], 2)
+        self.assertEqual(counts["lamp_setting_matches"], 1)
+        self.assertEqual(counts["contact_observation_matches"], 0)
+
     def test_only_scope_changes_adapter_and_preserves_registered_alias(self):
         scorer = Mock()
         base_votes = scorer.option_votes
