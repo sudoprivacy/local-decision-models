@@ -94,3 +94,38 @@ def test_conflicting_reply_only_offers_nonwriting_choices():
 def test_question_can_handoff_even_with_exact_clock():
     assert resolve_time("下午六点这个选择是什么意思？", pending(), OWNER, NOW,
                         SCENES, JOBS, decision("handoff")) == ("handoff", None)
+
+def test_mentor_can_only_complete_original_job_and_cannot_send_foreign_history():
+    import json
+    from scene_booking_mentor_time import booking_time_turn
+
+    def call(name, **args):
+        return [{"type": "function", "function": {"name": name, "arguments": json.dumps(args)}}]
+
+    def first(messages, tools):
+        assert messages[-1]["content"] == "明天六点再运行交班"
+        assert "ask_create_time" in {t["function"]["name"] for t in tools}
+        return call("ask_create_time", scene_id="work")
+    state, bound, job = booking_time_turn("明天六点再运行交班", OWNER, NOW, SCENES, JOBS, first)
+    assert state == "clarify" and job is None
+    def reply(messages, tools):
+        assert messages[-1]["content"] == "下午六点"
+        assert {t["function"]["name"] for t in tools} == {"select_time", "clarify", "handoff"}
+        return call("select_time", position=2)
+    state, pending_again, job = booking_time_turn("下午六点", OWNER, NOW, SCENES, JOBS, reply, pending=bound)
+    assert state == "propose" and pending_again is None and job[0] == "cronjob_create"
+    assert booking_time_turn("下午六点", ("foreign", "session"), NOW, SCENES, JOBS, None,
+                             pending=bound) == ("handoff", None, None)
+    for bad in [call("move_booking", booking_id="A"), call("select_time", position=True),
+                call("select_time", position=2, booking_id="A"), call("select_time", position=1)]:
+        assert booking_time_turn("下午六点", OWNER, NOW, SCENES, JOBS, lambda *_: bad,
+                                 pending=bound) == ("handoff", None, None)
+
+
+def test_stale_or_legacy_binding_never_reaches_chat():
+    from scene_booking_mentor_time import booking_time_turn
+    from dataclasses import replace
+    assert booking_time_turn("下午", OWNER, NOW, SCENES, JOBS, None,
+                             pending=("旧记录", "time")) == ("handoff", None, None)
+    assert booking_time_turn("下午", OWNER, NOW, SCENES, JOBS, None,
+                             pending=replace(pending(), snapshot="changed")) == ("stale", None, None)
