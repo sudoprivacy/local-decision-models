@@ -252,6 +252,8 @@ def curtain_turn(
                         db.execute("BEGIN IMMEDIATE")
                         result = previous()
                         if result["status"] == "pending_reconciliation":
+                            # Older receipts have no dispatch clock. Record only events we saw.
+                            result.setdefault("motor_unix_ms", {})["arrival_observed"] = round(time.time() * 1000)
                             result.update(
                                 status="position_observed",
                                 executed=True if result["gateway_ack"] else None,
@@ -330,9 +332,12 @@ def curtain_turn(
             dispatched = time.monotonic()
             timing = {}
             result["motor_timing_ms"] = timing
+            wall = {"dispatch": round(time.time() * 1000)}
+            result["motor_unix_ms"] = wall
             try:
                 result["gateway_ack"] = send(endpoint, node, goal)
                 if result["gateway_ack"] is True:
+                    wall["gateway_ack"] = round(time.time() * 1000)
                     timing["gateway_ack"] = round((time.monotonic() - dispatched) * 1000)
             except errors:
                 pass  # The gateway may have accepted a write even if its response was lost.
@@ -351,6 +356,7 @@ def curtain_turn(
                 if now["position"] != before["position"]:
                     timing.setdefault("first_position_change", elapsed_ms)
                 if now["position"] == now["target"] == goal:
+                    wall["arrival_observed"] = round(time.time() * 1000)
                     timing["arrival_observed"] = elapsed_ms
                     result.update(
                         status="position_observed", executed=True if result["gateway_ack"] else None

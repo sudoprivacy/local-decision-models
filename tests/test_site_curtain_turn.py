@@ -3,9 +3,11 @@
 import hashlib
 import http.client
 import json
+import sqlite3
 import sys
 import threading
 import time
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -291,6 +293,8 @@ def test_target_echo_is_not_arrival_and_reconciliation_never_repeats(demo, lose_
     assert result["status"] == "pending_reconciliation"
     measured = result["motor_timing_ms"]
     assert ("gateway_ack" in measured) is (not lose_ack)
+    original_wall = result["motor_unix_ms"]
+    assert set(original_wall) == ({"dispatch"} if lose_ack else {"dispatch", "gateway_ack"})
     assert "first_target_report" in measured
     assert "first_position_change" not in measured and "arrival_observed" not in measured
     assert call("second", 25)["status"] == "previous_turn_unresolved"
@@ -303,6 +307,9 @@ def test_target_echo_is_not_arrival_and_reconciliation_never_repeats(demo, lose_
     assert len(motor.sent) == 1
     # Reconciliation observed arrival in a later request, outside the original clock.
     assert reconciled["motor_timing_ms"] == measured
+    wall = reconciled["motor_unix_ms"]
+    assert {k: v for k, v in wall.items() if k != "arrival_observed"} == original_wall
+    assert isinstance(wall["arrival_observed"], int)
 
 
 @pytest.mark.parametrize(("motion_at", "arrival_at", "read_ms", "first_motion_ms", "arrival_ms"), [
@@ -339,7 +346,8 @@ def test_curtain_distinguishes_ack_target_motion_and_arrival(
         return original_query(*args)
 
     monkeypatch.setattr(motor, "query", query)
-    monkeypatch.setattr(site, "time", SimpleNamespace(time=time.time, monotonic=lambda: clock, sleep=advance))
+    epoch = int(time.time())
+    monkeypatch.setattr(site, "time", SimpleNamespace(time=lambda: epoch + clock, monotonic=lambda: clock, sleep=advance))
     monkeypatch.setattr(site, "exchange", exchange)
     body = dict(actor="owner", thread="demo", message="timed", text="把办公室窗帘调到5%")
     advice = dict(model_action="set_position", position_before=0, proposed_position=5, inference_ms=3)
@@ -353,8 +361,49 @@ def test_curtain_distinguishes_ack_target_motion_and_arrival(
         "first_position_change": first_motion_ms, "arrival_observed": arrival_ms,
     }
     assert receipt["executed"] is True and receipt["position_after"] == 5
+    assert receipt["motor_unix_ms"] == {
+        "dispatch": epoch * 1000, "gateway_ack": epoch * 1000 + 16, "arrival_observed": epoch * 1000 + arrival_ms,
+    }
     advance(10)
     assert call() == receipt and len(motor.sent) == 1
+
+
+def test_curtain_ack_is_committed_before_first_arrival_read(field, demo, monkeypatch):
+    config, _ = field
+    call, motor = demo
+    original_query = motor.query
+    samples = []
+
+    def query(method, node):
+        if motor.sent and not samples:
+            with closing(sqlite3.connect(Path(config["ledger"]).as_uri() + "?mode=ro", uri=True)) as db:
+                raw, pending = db.execute("SELECT receipt,pending FROM curtain_turns").fetchone()
+            samples.append((json.loads(raw), pending))
+        return original_query(method, node)
+
+    monkeypatch.setattr(motor, "query", query)
+    final = call()
+    (at_ack, pending), = samples
+    assert pending and at_ack["gateway_ack"] is True and at_ack["executed"] is None
+    assert set(at_ack["motor_unix_ms"]) == {"dispatch", "gateway_ack"}
+    assert final["executed"] is True and "arrival_observed" in final["motor_unix_ms"]
+    assert all(final["motor_unix_ms"][k] == v for k, v in at_ack["motor_unix_ms"].items())
+
+
+def test_reconcile_legacy_curtain_receipt_only_dates_new_observation(field, demo):
+    config, _ = field
+    call, motor = demo
+    motor.arrive = False
+    assert call()["status"] == "pending_reconciliation"
+    with closing(sqlite3.connect(config["ledger"])) as db, db:
+        raw, = db.execute("SELECT receipt FROM curtain_turns").fetchone()
+        legacy = json.loads(raw)
+        legacy.pop("motor_unix_ms")
+        db.execute("UPDATE curtain_turns SET receipt=?", (json.dumps(legacy),))
+    motor.params["cp"] = 5
+    final = call()
+    assert final["status"] == "position_observed" and set(final["motor_unix_ms"]) == {"arrival_observed"}
+    assert call() == final and len(motor.sent) == 1
 
 
 def test_ack_at_wrong_stopped_position_allows_a_distinct_restore_without_resending(demo, field, monkeypatch):
