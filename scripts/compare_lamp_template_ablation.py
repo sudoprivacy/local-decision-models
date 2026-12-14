@@ -36,8 +36,12 @@ def cases(room):
             yield f"{lamp['label']}-{index}", text, snapshot, lamp["label"], expected
 
 
-def compare(room, submit, select, emit):
+def compare(room, submit, select, emit, *, brightness_mentions=None):
     for index, (case, text, snapshot, target, goal) in enumerate(cases(room)):
+        if "brightness_request" in snapshot:
+            if brightness_mentions is None:
+                raise ValueError("Use the employee plugin's brightness_mentions for each new utterance")
+            snapshot["brightness_request"]["amounts"] = brightness_mentions(text)
         arms = ("registered", "without_templates")
         for arm in arms[::1 if index % 2 else -1]:
             select(case, text, arm)
