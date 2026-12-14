@@ -19,7 +19,11 @@ dependencies = [
 ]
 
 [dependency-groups]
-dev = ["pytest>=9,<10", "ruff>=0.14,<1"]
+dev = [
+    "pytest>=9,<10",
+    "ruff>=0.14,<1",
+    "tzdata>=2025.1 ; sys_platform == 'win32'",
+]
 
 [project.scripts]
 ldm = "ldm.cli:main"
