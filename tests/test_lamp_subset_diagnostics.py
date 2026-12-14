@@ -7,6 +7,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from compare_lamp_subset_review import compare, proposals
 from compare_lamp_subset_scoring import cases, replay
 from home_lamp_subset_review_training import generate
+from prepare_lamp_subset_review_trial import frozen_plan_checks
 from trace_home_scoring import instrument
 
 
@@ -85,6 +86,22 @@ class LampSubsetScoringTests(unittest.TestCase):
         self.assertEqual(sum(golds), 160)
         self.assertEqual(sum(slots), 160)
         self.assertGreaterEqual(sum(len(v) == 2 for v in labels_for_text.values()), 80)
+
+    def test_frozen_review_cases_exclude_training_utterances_and_have_both_labels(self):
+        checks = frozen_plan_checks(self.room)
+        by_fixture = {}
+        for row in checks:
+            by_fixture.setdefault(row["fixture"], []).append(row)
+        self.assertEqual(
+            {k: len(v) for k, v in by_fixture.items()}, {"archived": 330, "renamed": 330, "new_wording": 120}
+        )
+        self.assertEqual(
+            {k: sum(x["gold"] for x in v) for k, v in by_fixture.items()},
+            {"archived": 19, "renamed": 19, "new_wording": 8},
+        )
+        held = {x["state"]["员工原话"] for x in checks}
+        training = {json.loads(x["state"])["员工原话"] for x in generate(held)}
+        self.assertTrue(held.isdisjoint(training))
 
     def test_tracing_does_not_consume_a_speculative_tied_vote(self):
         class Local:
