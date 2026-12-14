@@ -220,6 +220,7 @@ def observed_node_turn(config, binding, request, context, wire, goal, result, co
         db.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS pending_contact_node ON contact_turns(node) WHERE pending=1"
         )
+        db.execute("CREATE INDEX IF NOT EXISTS contact_node_history ON contact_turns(node)")
         db.execute("""CREATE TABLE IF NOT EXISTS node_write_timing (
             message TEXT PRIMARY KEY, dispatch_unix_ms INTEGER NOT NULL,
             ack_unix_ms INTEGER, matched_unix_ms INTEGER)""")
@@ -262,6 +263,22 @@ def observed_node_turn(config, binding, request, context, wire, goal, result, co
                     status=observed, executed=True if result.get("gateway_ack") is True else None
                 )
 
+        # Different nodes share a SQLite writer. Read their initial state concurrently;
+        # keep the last topology/state and grant checks together with dispatch below.
+        def node_version():
+            return db.execute("SELECT COALESCE(MAX(rowid),0) FROM contact_turns WHERE node=?", (node,)).fetchone()[0]
+
+        def initial_values():
+            try:
+                return read_values(connect(binding), binding)
+            except READ_ERRORS:
+                return None
+
+        version = node_version()
+        existing = db.execute("SELECT 1 FROM contact_turns WHERE message=? OR (node=? AND pending=1) LIMIT 1",
+                              (message, node)).fetchone()
+        if not existing:
+            before = initial_values()
         with db:
             db.execute("BEGIN IMMEDIATE")
             stored = db.execute(
@@ -315,7 +332,12 @@ def observed_node_turn(config, binding, request, context, wire, goal, result, co
                 return result
             expected = {}
             try:
-                before = read_values(connect(binding), binding)
+                # Turns append a row before dispatch and keep it after completion. A
+                # competing turn on this node may already have changed and settled it.
+                if existing or node_version() != version:
+                    before = initial_values()
+                if before is None:
+                    raise ValueError("Initial node observation unavailable")
                 current = before[wire]
                 result[before_field] = current
                 held = check_before(current)

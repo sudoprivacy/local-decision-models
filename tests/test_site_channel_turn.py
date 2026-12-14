@@ -451,6 +451,58 @@ def test_mesh_wait_releases_ledger_and_preserves_a_completed_replay(tmp_path, mo
     assert writes == [(31, True), (32, True), (31, False)]
 
 
+@pytest.mark.parametrize("competing", ["other_node", "same_node", "same_message"])
+def test_initial_node_read_can_overlap_and_is_rechecked_after_competing_turn(tmp_path, competing):
+    config = {"ledger": str(tmp_path / "overlap.sqlite")}
+    wire = "1-sp"
+    states = {31: False, 32: False}
+    first_read, resume = threading.Event(), threading.Event()
+    writes = []
+
+    def change(node, message, *, pause=False):
+        reads = 0
+
+        def read(endpoint, _binding):
+            nonlocal reads
+            reads += 1
+            value = states[endpoint]
+            if pause and reads == 1:
+                first_read.set()
+                assert resume.wait(5)
+            return {wire: value}
+
+        def send(_endpoint, node_id, _wire, goal):
+            writes.append(node_id)
+            states[node_id] = goal
+            return True
+
+        return site.observed_node_turn(
+            config, {"gateway_identity": "fixture", "node_id": node},
+            {"actor": "employee", "thread": "room", "message": message},
+            [message, node], wire, True, {"executed": False}, lambda row: row["node_id"], send, read,
+            lambda: True, lambda _: None, property_turn=False,
+        )
+
+    other_node = 32 if competing == "other_node" else 31
+    other_message = "first" if competing == "same_message" else "next"
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        first = workers.submit(change, 31, "first", pause=True)
+        try:
+            assert first_read.wait(5)
+            second = workers.submit(change, other_node, other_message).result(timeout=3)
+            assert second["status"] == "contact_observed"
+        finally:
+            resume.set()
+        receipt = first.result(timeout=5)
+    if competing == "same_node":
+        assert receipt["status"] == "already_at_state" and receipt["executed"] is False
+    elif competing == "same_message":
+        assert receipt == second
+    else:
+        assert receipt["status"] == "contact_observed"
+    assert writes == ([32, 31] if competing == "other_node" else [31])
+
+
 def test_unknown_load_expired_policy_and_missing_sibling(contact):
     cfg, row, path = contact
     doc = json.loads(path.read_bytes())
