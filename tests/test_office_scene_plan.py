@@ -53,6 +53,19 @@ def test_whole_scene_is_versioned_independently_of_live_state_and_row_order(site
     assert prepare(*site)["revision"] != first["revision"]
 
 
+def test_independent_contacts_require_an_explicit_versioned_contact_step(site):
+    recipe, _, _, _ = site
+    first = prepare(*site)
+    assert first["independent_contacts"] is False
+    recipe["steps"][-1]["execution"] = "independent_nodes"
+    updated = prepare(*site)
+    assert updated["independent_contacts"] and updated["revision"] != first["revision"]
+    assert updated["members"] == first["members"] and updated["observations"] == first["observations"]
+    recipe["steps"][1]["execution"] = "independent_nodes"
+    with pytest.raises(ValueError):
+        prepare(*site)
+
+
 @pytest.mark.parametrize("variation", [
     "no_group", "unbound_lamp", "incomplete_room", "unregistered_contact", "duplicate_step",
     "moving_curtain", "unregistered_position", "boolean_position", "offline", "duplicate_address",

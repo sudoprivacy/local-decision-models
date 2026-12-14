@@ -3,6 +3,7 @@
 import http.client
 import json
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from itertools import groupby
 from time import perf_counter_ns
 from contextlib import closing
@@ -63,13 +64,29 @@ def other_properties(snapshot, members):
 
 
 def execution_units(plan, group_lamps):
-    """Keep recipe order. Only adjacent lamp goals of the same direction can share a packet."""
+    """Each unit finishes before the next. A contact node owns all of its sibling readbacks."""
     def group_key(i):
         member = plan["members"][i]
+        if member["property"] == "channel_power" and plan.get("independent_contacts"):
+            return ("contacts", member["goal"])
         return ("power", member["goal"]) if group_lamps and member["property"] == "power" else ("single", i)
 
-    for _, indices in groupby(range(len(plan["members"])), key=group_key):
+    for (kind, _), indices in groupby(range(len(plan["members"])), key=group_key):
         changed = [i for i in indices if plan["members"][i]["goal"] != plan["observations"][i]]
+        if kind == "contacts":
+            wave = []
+            nodes = set()
+            for i in changed:
+                member = plan["members"][i]
+                node = (member["room_id"], member["node_id"])
+                if node in nodes or len(wave) == 3:
+                    yield wave
+                    wave, nodes = [], set()
+                wave.append(i)
+                nodes.add(node)
+            if wave:
+                yield wave
+            continue
         # The signed field contract accepts at most thirteen members per packet.
         for offset in range(0, len(changed), 13):
             yield changed[offset:offset + 13]
@@ -82,6 +99,20 @@ def confirmed_member(child, member, receipt):
     return (isinstance(receipt, dict) and receipt.get("message") == child and receipt.get("status") == status
             and type(receipt.get(after)) is type(member["goal"]) and receipt[after] == member["goal"]
             and receipt.get("gateway_ack") is True and receipt.get("executed") is True)
+
+
+def contact_receipts(write, snapshot, jobs):
+    """Yield receipts as they arrive so a crash cannot erase another node's verified result."""
+    with ThreadPoolExecutor(max_workers=len(jobs)) as workers:
+        pending = {workers.submit(write, child, snapshot, member, vote): index
+                   for index, (child, member, vote) in enumerate(jobs)}
+        for future in as_completed(pending):
+            try:
+                receipt = future.result()
+            except Exception:
+                # A failed field call can have reached its node. Reconcile without retrying.
+                receipt = None
+            yield pending[future], receipt
 
 
 def run(policy, message, approved, *, read, fresh, score, write, write_lamps=None):
@@ -197,25 +228,34 @@ def run(policy, message, approved, *, read, fresh, score, write, write_lamps=Non
                 # The field reader reports milliseconds, so round elapsed time down.
                 elapsed_ms = (perf_counter_ns() - received_ns) // 1_000_000
                 earliest_after_dispatch = last_sample + timedelta(milliseconds=elapsed_ms)
+                contact_started = None
+                if len(jobs) > 1:
+                    report["unverified_members"] = [identity(i) for i in indices]
                 if len(jobs) == 1:
                     child, member, vote = jobs[0]
-                    receipts = [timed("field_calls", write, child, snapshot, member, vote)]
-                else:
-                    report["unverified_members"] = [identity(i) for i in indices]
+                    indexed = [(0, timed("field_calls", write, child, snapshot, member, vote))]
+                elif jobs[0][1]["property"] == "power":
                     packet = f"{code}-lamps-{first}"
                     receipts = timed("field_calls", write_lamps, packet, snapshot, jobs)
-                if len(receipts) != len(jobs):
-                    raise ValueError("Missing scene member receipts")
+                    if len(receipts) != len(jobs):
+                        raise ValueError("Missing scene member receipts")
+                    indexed = enumerate(receipts)
+                else:
+                    contact_started = perf_counter_ns()
+                    indexed = contact_receipts(write, snapshot, jobs)
                 missing = []
-                for i, (child, member, _), receipt in zip(indices, jobs, receipts, strict=True):
+                for index, receipt in indexed:
+                    i = indices[index]
+                    child, member, _ = jobs[index]
                     if confirmed_member(child, member, receipt):
                         room_batch.record(db, code, i, receipt)
                         report["verified_writes"] += 1
-                        if report["verified_writes"] == 1:
-                            durations["to_first_verified_receipt"] = perf_counter_ns() - started
+                        durations.setdefault("to_first_verified_receipt", perf_counter_ns() - started)
                     else:
                         room_batch.record(db, code, i, {"message": child, "status": "unverified"})
                         missing.append(identity(i))
+                if contact_started is not None:
+                    durations["field_calls"] = durations.get("field_calls", 0) + perf_counter_ns() - contact_started
                 if missing:
                     report["unverified_member"] = missing[0]
                     if len(jobs) > 1:

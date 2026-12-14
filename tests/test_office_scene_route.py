@@ -7,9 +7,9 @@ import sys
 import time
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from pathlib import Path
-from threading import Thread
+from threading import Barrier, Thread
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -19,7 +19,7 @@ from test_office_scene_plan import site
 
 
 @pytest.fixture
-def employee_room(site, tmp_path, monkeypatch):
+def employee_room(site, tmp_path, monkeypatch, request):
     pytest.importorskip("moss_harness")
     from langchain_core.messages import AIMessage, HumanMessage
 
@@ -32,6 +32,9 @@ def employee_room(site, tmp_path, monkeypatch):
     from employee_scene_plugin import lamp_review, lamp_score_receipt as sig, office_scene_plan as planner
 
     recipe, status, policy, snapshot = site
+    independent_contacts = getattr(request, "param", None) == "independent_contacts"
+    if independent_contacts:
+        recipe["steps"][-1]["execution"] = "independent_nodes"
     key = tmp_path / "fixture.key"
     key.write_bytes(b"scene fixture key material for an isolated local test")
     token = key.read_text()
@@ -68,6 +71,7 @@ def employee_room(site, tmp_path, monkeypatch):
     control.read_count = 0
     control.sample_time = lambda: datetime.now(UTC).isoformat()
     control.on_write = None
+    control.on_contact = None
 
     def invoke(messages, **kwargs):
         system, original = messages
@@ -154,9 +158,12 @@ def employee_room(site, tmp_path, monkeypatch):
             sig.verify_channel(key, advice, sig.policy_context(*args, digest))
             kind = {"panel_channel": "开关面板", "relay_channel": "双路继电器"}[advice["device_kind"]]
             label, channel = kind + str(advice["device_index"]), advice["channel"]
+            lost_ack = control.on_contact(label, channel) if control.on_contact else False
             rows[label]["state"]["channel_power"][str(channel)] = False
             receipt.update(status="contact_observed", label=label, channel=channel, requested_closed=False,
                            contact_before=True, contact_after=False, other_contacts_unchanged=True)
+            if lost_ack:
+                receipt.update(gateway_ack=None, executed=None)
         if control.no_ack:
             receipt.update(gateway_ack=None, executed=None)
         return receipt
@@ -177,7 +184,8 @@ def employee_room(site, tmp_path, monkeypatch):
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
     binding = tmp_path / "binding.json"
     monkeypatch.setenv("MOSSWORK_LAMP_BINDING", str(binding))
-    with HTTPServer(("127.0.0.1", 0), Handler) as server:
+    server_class = ThreadingHTTPServer if independent_contacts else HTTPServer
+    with server_class(("127.0.0.1", 0), Handler) as server:
         port = server.server_port
         policy.update(port=port, status=dict(host="127.0.0.1", port=port, service_key=token))
         status.update(port=port, actor=policy["actor"], thread=policy["thread"], product_type=3, status_key_file=str(key))
@@ -303,6 +311,58 @@ def test_scene_packet_boundaries_respect_order_and_the_field_limit(employee_room
             "observations": [True] * 14 + [0, False, False, True, False]}
     assert list(execution_units(plan, True)) == [list(range(13)), [13], [14], [15, 16], [17]]
     assert list(execution_units(plan, False)) == [[i] for i in range(18)]
+
+
+def test_contact_waves_separate_siblings_and_stop_at_other_device_types(employee_room):
+    from employee_scene_plugin.room_scene import execution_units
+    def contact(node):
+        return dict(property="channel_power", goal=False, room_id=1, node_id=node)
+    members = [contact(node) for node in (1, 2, 2, 3, 4, 5)]
+    members += [dict(property="position_percent", goal=50), contact(6)]
+    plan = dict(members=members, observations=[True] * 6 + [0, True], independent_contacts=True)
+    assert list(execution_units(plan, False)) == [[0, 1], [2, 3, 4], [5], [6], [7]]
+    plan["independent_contacts"] = False
+    assert list(execution_units(plan, False)) == [[i] for i in range(8)]
+
+
+@pytest.mark.parametrize("employee_room", ["independent_contacts"], indirect=True)
+@pytest.mark.parametrize("lost_ack", [False, True])
+def test_scene_overlaps_distinct_nodes_and_reconciles_each_receipt(employee_room, lost_ack):
+    from employee_scene_plugin import room_batch
+    room = employee_room
+    labels = sorted(row["label"] for row in room.rows.values() if "channel_power" in row["state"])[:4]
+    for row in room.rows.values():
+        state = row["state"]
+        if "power" in state:
+            state["power"] = False
+        if "position_percent" in state:
+            state.update(position_percent=50, target_position_percent=50)
+        if "channel_power" in state:
+            state["channel_power"] = {k: row["label"] in labels and k == "1" for k in state["channel_power"]}
+    arrived = []
+    waiting = Barrier(3, timeout=5)
+
+    def field_reply(label, channel):
+        assert channel == 1
+        arrived.append(label)
+        if label in labels[:3]:
+            waiting.wait()
+        return lost_ack and label == labels[1]
+
+    room.on_contact = field_reply
+    report = room.submit().response_metadata["office_scene"]
+    expected = labels[:3] if lost_ack else labels
+    assert sorted(arrived) == expected
+    assert report["complete"] is (not lost_ack)
+    assert report["verified_writes"] == (2 if lost_ack else 4)
+    assert report["at_goal"] == (14 if lost_ack else 15)
+    assert report["other_properties_unchanged"]
+    with closing(room_batch.database()) as db:
+        statuses = [json.loads(r[0])["status"] for r in db.execute("SELECT data FROM batch_items")]
+    assert statuses.count("contact_observed") == report["verified_writes"]
+    assert statuses.count("unverified") == int(lost_ack)
+    assert room.submit().response_metadata["office_scene"] == report
+    assert sorted(arrived) == expected
 
 
 @pytest.mark.parametrize("fault,verified,missing", [(None, 15, 0), ("partial", 3, 1),

@@ -130,9 +130,11 @@ def prepare(recipe, status, employee, snapshot):
     if not isinstance(status["gateway_identity"], str) or not status["gateway_identity"].strip():
         raise ValueError("Missing registered gateway")
     for step in recipe["steps"]:
-        if not isinstance(step, dict) or set(step) != {"targets", "goal"}:
+        if not isinstance(step, dict) or not {"targets", "goal"} <= step.keys() <= {"targets", "goal", "execution"}:
             raise ValueError("Invalid scene step")
         scope, goal = step["targets"], step["goal"]
+        if "execution" in step and (scope != "room_contacts" or step["execution"] != "independent_nodes"):
+            raise ValueError("Independent execution is only supported for a group of contact nodes")
         if scope not in ("room_lamps", "room_curtains", "room_contacts"):
             raise ValueError("Unknown scene target group")
         start = len(plan)
@@ -178,4 +180,5 @@ def prepare(recipe, status, employee, snapshot):
             raise ValueError("A requested device group is empty")
     version = {"scene": recipe, "gateway": status["gateway_identity"], "members": plan}
     canonical = json.dumps(version, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
-    return {"revision": hashlib.sha256(canonical).hexdigest(), "members": plan, "observations": observations}
+    return {"revision": hashlib.sha256(canonical).hexdigest(), "members": plan, "observations": observations,
+            "independent_contacts": any(s.get("execution") == "independent_nodes" for s in recipe["steps"])}
