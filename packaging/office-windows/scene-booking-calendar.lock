@@ -1,0 +1,8 @@
+# Additions to the portable office runtime. The host supplies its existing regex and python-dateutil.
+datedelta==1.4 --hash=sha256:9f7a8a2bd80d29d6cfe1036990979ea404c8e1ddbc5a73cff74d283186d12b4d
+emoji==1.7.0 --hash=sha256:65c54533ea3c78f30d0729288998715f418d7467de89ec258a31c0ce8660a1d1
+multipledispatch==1.0.0 --hash=sha256:0c53cd8b077546da4e48869f49b13164bebafd0c2a5afceb6bb6a316e7fb46e4
+recognizers-text==1.0.2a2 --hash=sha256:0679d60e952fa3c55b1d459da8f7881425900b0aad29fdfd9291d053168f86af
+recognizers-text-date-time==1.0.2a2 --hash=sha256:701819711f4c23c33f5748fc2135c0e65dc2ad27356b20479cccb1d49da9f627
+recognizers-text-number==1.0.2a2 --hash=sha256:b6b098dee2333362e4ba5a410550eef77019940a8f6dbd32aa7342c53359700e
+recognizers-text-number-with-unit==1.0.2a2 --hash=sha256:c7b118cfcbc4435fefec0ecc17a0954fe37e7248648a50953912dac12240058a

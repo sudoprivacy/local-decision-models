@@ -26,6 +26,8 @@ from moss_harness.middleware.runtime import runtime_config
 from moss_harness.plugins import AgentMiddleware
 from openai import APIError, BadRequestError
 
+from . import office_booking
+
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "host.docker.internal"}
 DEMO_OPEN_REQUESTS = {"打开办公室演示灯", "打开办公室的演示灯"}
 DEMO_RESTORE = "恢复办公室演示灯"
@@ -1990,11 +1992,11 @@ def room_read_reply(policy, snapshot, row, result):
     return chat_reply(f"{target} · {value}（网关读取时间 {snapshot['observed_at']}）", history_read=True)
 
 
-def route_room(request, policy, text, message, history):
+def route_room(request, policy, text, message, history, booking_context=None):
     started = time.perf_counter()
     phases = {"entered_at_ms": time.time_ns() // 1_000_000}
     timings = {}
-    reply = _route_room_with_receipt(request, policy, text, message, history, timings, phases, started)
+    reply = _route_room_with_receipt(request, policy, text, message, history, timings, phases, started, booking_context)
     if isinstance(reply, ModelResponse) and reply.result and isinstance(reply.result[0], AIMessage):
         phases.update(timings)
         phases["total_ms"] = round((time.perf_counter() - started) * 1000)
@@ -2002,16 +2004,18 @@ def route_room(request, policy, text, message, history):
     return reply
 
 
-def _route_room_with_receipt(request, policy, text, message, history, timings, phases, started):
+def _route_room_with_receipt(request, policy, text, message, history, timings, phases, started, booking_context):
     from . import lamp_review, room_power_history
 
     power_control = bool(policy.get("web_score_key_file")) and (
         policy.get("room_lamp_control") is True or policy.get("room_named_lamp_control") is True)
     property_control = policy.get("property_control") is True and bool(policy.get("property_web_score_key_file"))
     if not (power_control or property_control):
-        return _route_room(request, policy, text, message, history, False, timings, phases, started)
+        return _route_room(request, policy, text, message, history, False, timings, phases, started, booking_context)
     try:
         previous = room_power_history.begin(policy, message, text)
+        if previous == "booking":
+            return office_booking.BookingTurn(policy, text, message, history)
         if previous in ("power", "restored"):
             return chat_reply("已处理这条员工消息，原操作已有网关确认及读回。")
         if previous == "read":
@@ -2020,7 +2024,10 @@ def _route_room_with_receipt(request, policy, text, message, history, timings, p
             return chat_reply("这条员工消息已受理，请核对原回执。")
     except (OSError, ValueError, sqlite3.Error):
         return chat_reply("无法匹配本次员工消息与现场回执记录。")
-    reply = _route_room(request, policy, text, message, history, power_control, timings, phases, started)
+    reply = _route_room(request, policy, text, message, history, power_control, timings, phases, started, booking_context)
+    if isinstance(reply, office_booking.BookingTurn):
+        room_power_history.finish(policy, message, "booking")
+        return reply
     msg = reply.result[0]
     extra = dict(msg.additional_kwargs)
     event = extra.pop("room_power_event", None)
@@ -2033,7 +2040,8 @@ def _route_room_with_receipt(request, policy, text, message, history, timings, p
     return reply
 
 
-def _route_room(request, policy, text, message, history, with_history, timings, phases, started):
+def _route_room(request, policy, text, message, history, with_history, timings, phases, started, booking_context,
+                *, independent_request=False):
     from . import lamp_review
 
     saved = lamp_review.lookup(policy, message)
@@ -2065,6 +2073,8 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
         if purpose == ("text", "text"):
             return chat_reply("已识别为文字处理请求，本次没有发送设备指令。", history_read=True)
         if purpose == ("rule", "rule"):
+            if policy.get("scene_booking"):
+                return office_booking.BookingTurn(policy, text, message, history)
             return chat_reply("已识别为未来规则，当前连接尚未支持自动化规则。", history_read=True)
         return chat_reply(snapshot)
     try:
@@ -2076,6 +2086,17 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
         # Nested measurement from the provider; room_model is the full client round trip.
         phases["room_model_inference_ms"] = result["inference_ms"]
         target, action = result["target"], result["action"]
+        if policy.get("scene_booking") and not independent_request:
+            booking = office_booking.after_room_score(policy, text, message, history, result, booking_context)
+            if booking is office_booking.INDEPENDENT_REQUEST:
+                if not room_sample_current(snapshot):
+                    # The mentor may have taken longer than the observation is valid.
+                    return _route_room(request, policy, text, message, history, with_history, timings, phases,
+                                       started, booking_context, independent_request=True)
+            elif booking is not None:
+                return booking
+        elif independent_request and action == "future_rule" and target in (None, "future_rule"):
+            return office_booking.BookingTurn(policy, text, message, [])
         if action == "clarify_scene":
             return chat_reply("你想现在运行哪个已登记的场景？", history_read=True)
         if target == "scene" and action == "run_scene":
@@ -2103,6 +2124,9 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
             }
             return chat_reply(topics[result["topic"]], history_read=True)
         if target is None and action in ("text_request", "hold", "future_rule"):
+            if (action == "hold" and not independent_request and policy.get("scene_booking")
+                    and office_booking.pending_reply(history)):
+                return chat_reply("这笔待补时间的预约已暂缓，已有定时任务保持原样。", history_read=True)
             replies = {
                 "text_request": "我理解你在处理文字。这个设备助手支持查询和控制，本次没有改动设备。",
                 "hold": "已保持设备现状。",
@@ -2173,15 +2197,16 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
         if (target, action) == ("room", "list_devices"):
             rows = snapshot["devices"]
             if snapshot.get("primary_only"):
-                return chat_reply(f"此连接只提供办公室演示灯的读数。网关读取时间 {snapshot['observed_at']}。",
-                                  history_read=True)
-            names = []
-            for row in rows:
-                label = row["label"]
-                alias = row.get("display_name", label)
-                names.append(label if alias == label else f"{alias}（{label}）")
-            return chat_reply(f"本次查到 {len(rows)} 台已登记设备。\n" + "、".join(names)
-                              + f"。\n网关读取时间 {snapshot['observed_at']}。", history_read=True)
+                description = f"此连接只提供办公室演示灯的读数。网关读取时间 {snapshot['observed_at']}。"
+            else:
+                names = []
+                for row in rows:
+                    label = row["label"]
+                    alias = row.get("display_name", label)
+                    names.append(label if alias == label else f"{alias}（{label}）")
+                description = (f"本次查到 {len(rows)} 台已登记设备。\n" + "、".join(names)
+                               + f"。\n网关读取时间 {snapshot['observed_at']}。")
+            return office_booking.carry_time_question(chat_reply(description, history_read=True), history)
         special = {"clarify": "请说明想调整的设备或位置。", "future_rule": "这是一条未来规则，创建规则的功能尚未启用。",
                    "unsupported": "此房间尚无对应的已登记设备或能力。"}
         if target == action == "clarify" and result.get("request_purpose") == "help":
@@ -2200,7 +2225,7 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
             return chat_reply(special[target], history_read=True)
         row, = (r for r in snapshot["devices"] if r["label"] == target)
         if action in ("read", "read_lux", "read_motion"):
-            return room_read_reply(policy, snapshot, row, result)
+            return office_booking.carry_time_question(room_read_reply(policy, snapshot, row, result), history)
         if "same_lamp_open" in result:
             if (result.get("compound_kelvin_supported") is not True or result["same_lamp_open"] is not True
                     or row["product_type"] != 3 or row["online"] is not True
@@ -2331,7 +2356,7 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
         if action == "keep":
             return chat_reply(f"住宅模型选择保持{target}的当前状态。", history_read=True)
         description = names[action]
-    except (APIError, OSError, KeyError, TypeError, ValueError, sqlite3.Error):
+    except (APIError, OSError, KeyError, TypeError, ValueError, RuntimeError, sqlite3.Error):
         return chat_reply("未取得与本次整房间读数匹配的模型回执。")
 
     if demo_open:
@@ -2480,7 +2505,7 @@ def legacy_lamp_turn(request, policy, message, text, history, snapshot, row, res
                         prepared_score=signed, timings=timings)
 
 
-def route(request):
+def route(request, booking_context=None):
     policy_path = Path(
         os.environ.get("MOSSWORK_LAMP_BINDING", str(Path.home() / ".mosswork/office-lamp-binding.json"))
     )
@@ -2502,7 +2527,7 @@ def route(request):
     if text is None:
         return chat_reply("请用简短文字说明办公室设备请求。")
     if policy.get("room_advice") is True:
-        return route_room(request, policy, text, last.id, messages[:-1])
+        return route_room(request, policy, text, last.id, messages[:-1], booking_context)
 
     if "room_advice" not in policy and policy.get("status"):
         keys = ["actor", "thread", "status", "model_endpoint_sha256"]
@@ -3059,8 +3084,13 @@ def curtain_reply(response, frame):
 
 
 class LampTurn(AgentMiddleware):
+    def __init__(self, context=None):
+        self.context = context
+
     def wrap_model_call(self, request, handler):
-        result = route(request)
+        result = route(request, self.context)
+        if isinstance(result, office_booking.BookingTurn):
+            return asyncio.run(office_booking.handle(result, request, self.context, runtime_config(request)))
         if isinstance(result, ModelRequest):
             frame = result.system_message
             response = result.model.invoke([frame, *result.messages])
@@ -3068,7 +3098,9 @@ class LampTurn(AgentMiddleware):
         return result if result is not None else handler(request)
 
     async def awrap_model_call(self, request, handler):
-        result = await asyncio.to_thread(route, request)
+        result = await asyncio.to_thread(route, request, self.context)
+        if isinstance(result, office_booking.BookingTurn):
+            return await office_booking.handle(result, request, self.context, runtime_config(request))
         if isinstance(result, ModelRequest):
             frame = result.system_message
             response = await result.model.ainvoke([frame, *result.messages])
@@ -3077,4 +3109,4 @@ class LampTurn(AgentMiddleware):
 
 
 def setup(ctx):
-    ctx.middleware(LampTurn(), priority=100)
+    ctx.middleware(LampTurn(ctx), priority=100)
