@@ -30,3 +30,23 @@ def test_training_is_repeatable_and_disjoint_from_new_room_names():
         assert json.loads(row["state"])["员工原话"] in turns
         question, = row["questions"]
         assert 0 <= question["gold"] < len(set(question["options"])) == len(question["options"])
+
+
+def test_whole_request_review_keeps_the_plan_independent_from_labels():
+    from review_joint_lamp_proposals import agree, contrasts, review_state
+
+    raw, room, _, expected = synthetic(random.Random(92), 0, held=True)
+    entry = {"text": raw, "room": room}
+    original = json.dumps(expected, sort_keys=True)
+    cases = dict(contrasts(expected))
+    assert len({json.dumps(plan, sort_keys=True) for plan in cases.values()}) == 5
+    assert len(cases["missing"]) == 1
+    assert json.dumps(expected, sort_keys=True) == original
+    assert agree([None, cases["exact"], expected]) == expected
+    assert agree([expected, cases["swapped"]]) is None
+    assert agree([None, None]) is None
+    state = review_state(entry, cases["missing"])
+    assert state["员工原话"] == raw
+    assert len(state["待复核的全部操作"]) == 1
+    entry["expected"] = {"deliberately": "incorrect"}
+    assert review_state(entry, cases["missing"]) == state
