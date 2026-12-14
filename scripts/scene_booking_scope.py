@@ -15,6 +15,10 @@ def dated_times(raw, now):
     if len(entities) != 1:
         return ()
     instants = [datetime.fromisoformat(value) for value in entities[0]["times"]]
+    # Weekday expressions can resolve to both the previous week and the next.
+    # The earlier date is impossible for a future run. Keep all readings on the
+    # remaining date so partial AM/PM ambiguity still goes through normal checks.
+    instants = [value for value in instants if value.date() >= now.date()]
     if not instants or len({v.date() for v in instants}) != 1:
         return ()
     clocks = _clock_alternatives(raw, instants[0], now)

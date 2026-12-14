@@ -176,3 +176,10 @@ def test_review_cannot_rewrite_the_business_or_accept_with_parameters():
             return [{"type": "function", "function": {"name": name, "arguments": json.dumps(args)}}]
         assert review_time_proposal("下午六点", pending("move_booking", "A"), proposal,
                                     NOW, SCENES, JOBS, chat) == want
+
+def test_weekday_with_past_and_future_interpretation_keeps_the_next_occurrence():
+    from scene_booking_scope import dated_times
+    tuesday = datetime.fromisoformat("2028-09-12T11:45:00+08:00")
+    assert dated_times("周三下午三点再安排一场。", tuesday) == ("2028-09-13T15:00",)
+    assert dated_times("周三三点再安排一场。", tuesday) == ("2028-09-13T03:00", "2028-09-13T15:00")
+    assert dated_times("上周三下午三点。", tuesday) == ()
