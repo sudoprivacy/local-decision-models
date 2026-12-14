@@ -114,10 +114,47 @@ def booking_time_turn(raw, owner, now, scenes, bookings, chat, *, pending=None):
         raise ValueError("missing employee message")
     if pending is None:
         from scene_booking_scope import start_dated_booking
-        return start_dated_booking(raw, owner, now, scenes, bookings, chat)
-    error = _state_error(pending, owner, now, scenes, bookings)
-    if error:
-        return error, None, None
-    messages, tools = time_reply_request(raw, pending)
-    outcome, proposal = finish_reply(chat(messages, tools), raw, pending, owner, now, scenes, bookings)
-    return outcome, pending if outcome == "clarify" else None, proposal
+        outcome, waiting, proposal = start_dated_booking(raw, owner, now, scenes, bookings, chat)
+    else:
+        error = _state_error(pending, owner, now, scenes, bookings)
+        if error:
+            return error, None, None
+        messages, tools = time_reply_request(raw, pending)
+        outcome, proposal = finish_reply(chat(messages, tools), raw, pending, owner, now, scenes, bookings)
+        waiting = pending if outcome == "clarify" else None
+    if proposal is not None:
+        proposal = review_time_proposal(raw, pending, proposal, now, scenes, bookings, chat)
+        if proposal is None:
+            return "handoff", None, None
+    return outcome, waiting, proposal
+
+
+def review_time_proposal(raw, prior, proposal, now, scenes, bookings, chat):
+    """Independently verify an already formed proposal. Review cannot introduce a write."""
+    if proposal is None:
+        return None
+    name, args = proposal
+    if name not in {"cronjob_create", "cronjob_update"}:
+        raise ValueError("expected one dated booking proposal")
+    description = {"办理": "新增一笔、保留原预约" if name == "cronjob_create" else "变更一笔旧预约",
+                   "当地时间": datetime.fromisoformat(args["trigger"].removeprefix("date:")).astimezone(now.tzinfo).isoformat(),
+                   "对象": args.get("name", args.get("cron_id"))}
+    description["当地参考时刻"] = now.isoformat(timespec="minutes")
+    if name == "cronjob_update":
+        matching = [job for job in bookings if job["id"] == args["cron_id"]]
+        if len(matching) != 1:
+            return None
+        job = matching[0]
+        description["对象"] = {"预约": job["id"], "场景": next(s["name"] for s in scenes if s["id"] == job["scene_id"]),
+                             "原定时间": job["local_time"]}
+    messages = [{"role": "system", "content": "独立核对员工现在是否委托了这次数据库变更。"
+                 "先理解整句是咨询、举例、要求文字，还是现在委托办理。若员工在最新答复中改为新增或改动，"
+                 "也要核对类型与提议一致。只有实际委托的操作、时刻与对象逐项符合才接受。有疑义只移交。"
+                 "以下是待复核的实际操作："
+                 + json.dumps(description, ensure_ascii=False)}]
+    if prior:
+        messages.extend([{"role": "user", "content": prior.original}, time_reply_request(raw, prior)[0][2]])
+    messages.append({"role": "user", "content": raw})
+    tools = [_function("accept", "逐项符合，可以办理", {}), _function("handoff", "交回处理，保留已有预约", {})]
+    verdict, arguments = _call(chat(messages, tools))
+    return proposal if verdict == "accept" and not arguments else None

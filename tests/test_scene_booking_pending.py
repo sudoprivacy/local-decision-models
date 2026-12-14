@@ -109,6 +109,8 @@ def test_mentor_can_only_complete_original_job_and_cannot_send_foreign_history()
     state, bound, job = booking_time_turn("明天六点再运行交班", OWNER, NOW, SCENES, JOBS, first)
     assert state == "clarify" and job is None
     def reply(messages, tools):
+        if tools[0]["function"]["name"] == "accept":
+            return call("accept")
         assert messages[-1]["content"] == "下午六点"
         assert {t["function"]["name"] for t in tools} == {"select_time", "clarify", "handoff"}
         return call("select_time", position=2)
@@ -134,6 +136,8 @@ def test_explicit_dated_run_goes_straight_to_create_without_a_followup_or_existi
     import json
     from scene_booking_mentor_time import booking_time_turn
     def chat(messages, tools):
+        if tools[0]["function"]["name"] == "accept":
+            return [{"type": "function", "function": {"name": "accept", "arguments": "{}"}}]
         assert JOBS[0]["local_time"] not in messages[0]["content"]
         assert all(tool["function"]["name"] != "ask_create_time" for tool in tools)
         return [{"type": "function", "function": {"name": "add_run", "arguments": json.dumps({"scene_id": "work"})}}]
@@ -160,3 +164,15 @@ def test_multiple_existing_jobs_are_resolved_from_the_scoped_directory():
     first = call("replace_run", scene_id="work", booking_reference="昨天新建的那一笔")
     assert scope_target(first, raw, SCENES, jobs, lambda *_: call("identify", booking_id="B")) == ("move_booking", "B")
     assert scope_target(first, raw, SCENES, jobs, lambda *_: call("identify", booking_id="other")) is None
+
+def test_review_cannot_rewrite_the_business_or_accept_with_parameters():
+    import json
+    from scene_booking_mentor_time import review_time_proposal
+    proposal = ("cronjob_update", {"cron_id": "A", "trigger": "date:2029-01-01T10:00:00+00:00"})
+    for name, args, want in [("accept", {}, proposal), ("accept", {"scene_id": "x"}, None),
+                              ("move_booking", {}, None), ("handoff", {}, None)]:
+        def chat(msg, tools):
+            assert JOBS[0]["local_time"] in msg[0]["content"] and SCENES[0]["name"] in msg[0]["content"]
+            return [{"type": "function", "function": {"name": name, "arguments": json.dumps(args)}}]
+        assert review_time_proposal("下午六点", pending("move_booking", "A"), proposal,
+                                    NOW, SCENES, JOBS, chat) == want
