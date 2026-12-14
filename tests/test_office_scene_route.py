@@ -69,6 +69,7 @@ def employee_room(site, tmp_path, monkeypatch, request):
     control.group_fault = None
     control.group_sizes = []
     control.read_count = 0
+    control.timing_header = lambda _: None
     control.sample_time = lambda: datetime.now(UTC).isoformat()
     control.on_write = None
     control.on_contact = None
@@ -178,6 +179,10 @@ def employee_room(site, tmp_path, monkeypatch, request):
             encoded = json.dumps(reply).encode()
             self.send_response(200)
             self.send_header("Content-Length", str(len(encoded)))
+            if self.path == "/room-property-observation":
+                header = control.timing_header(control.read_count)
+                if header is not None:
+                    self.send_header("Server-Timing", header)
             self.end_headers()
             self.wfile.write(encoded)
 
@@ -273,6 +278,10 @@ def test_native_employee_scene_and_same_message_replay(employee_room, case, expe
         if case == "all_satisfied":
             room.rows["device-5"]["state"].update(position_percent=50, target_position_percent=50)
     room.bad_vote = case == "bad_last_vote"
+    if case == "all_families":
+        room.timing_header = lambda n: f"probe;dur=5.00, discovery;dur=7.00, resolve;dur=12.01, observe;dur={n}.25"
+    elif case == "all_satisfied":
+        room.timing_header = lambda _: "probe;dur=not-a-number"
     room.no_ack = case in ("missing_ack", "motor_ack_lost")
     room.drift = case == "unrelated_drift"
     first = room.submit()
@@ -298,6 +307,18 @@ def test_native_employee_scene_and_same_message_replay(employee_room, case, expe
         assert timing["to_first_field_call"] <= timing["to_first_verified_receipt"] <= timing["to_final_result"]
     if complete:
         assert timing["final_room_read"] >= 0
+    reads = report["room_reads"]
+    assert reads[0]["phase"] == "initial_room_read"
+    if case == "all_families":
+        assert first.response_metadata["office_room_timing"]["room_read_server_ms"]["observe"] == 1.25
+        assert len(reads) == room.read_count - 1
+        assert [r["phase"] for r in reads] == ["initial_room_read", *(["between_writes_room_reads"] * (len(reads) - 2)), "final_room_read"]
+        for n, reading in enumerate(reads, 2):
+            assert reading["server_ms"] == {"probe": 5.0, "discovery": 7.0, "resolve": 12.01, "observe": n + 0.25}
+            assert reading["elapsed_ms"] >= 0
+        assert all("server_ms" not in json.dumps(frame) for _, frame in room.frames)
+    else:
+        assert all("server_ms" not in r for r in reads)
     assert len(room.questions) == 1
     assert room.submit().response_metadata["office_scene"] == report
     assert len(room.writes) == expected and len(room.questions) == 1

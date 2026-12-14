@@ -104,9 +104,23 @@ def named_lamp_snapshot(rows, observed_at):
     return snapshot
 
 
+def room_server_timings(header):
+    """Read the optional duration fields emitted by the office status service."""
+    if not header or len(header) > 256:
+        return {}
+    metrics = {}
+    for item in header.split(","):
+        match = re.fullmatch(r"(probe|discovery|resolve|observe);dur=([0-9]{1,8}(?:\.[0-9]{1,3})?)", item.strip())
+        if not match or match[1] in metrics:
+            return {}
+        metrics[match[1]] = float(match[2])
+    return metrics
+
+
 def read_status(
     policy, *, all_devices=False, curtain_observation=False, lamp_observation=False, query=None, channel=None,
     named_lamp=None, named_inventory=False, room=False, room_properties=False, primary_snapshot=False, scoped_read=False,
+    timing_out=None,
 ):
     binding = policy.get("status")
     if not binding:
@@ -138,9 +152,9 @@ def read_status(
         if room and response.status == 404:
             if room_properties:
                 # Older field services expose the base snapshot under the same employee read grant.
-                return read_status(policy, room=True, scoped_read=scoped_read)
+                return read_status(policy, room=True, scoped_read=scoped_read, timing_out=timing_out)
             if scoped_read:
-                return read_status(policy, all_devices=True, scoped_read=True)
+                return read_status(policy, all_devices=True, scoped_read=True, timing_out=timing_out)
             if policy.get("legacy_primary_reader") is True:
                 return read_status(policy, primary_snapshot=True)
             return "现场服务未提供房间读取接口，无法向住宅模型提供设备清单。"
@@ -227,6 +241,8 @@ def read_status(
                     result["absolute_lamp_power"] = True
                     if receipt.get("group_lamp_power") is True:
                         result["group_lamp_power"] = True
+            if timing_out is not None:
+                timing_out.update(room_server_timings(response.getheader("Server-Timing")))
             return result
         if named_lamp is not None or named_inventory:
             rows = receipt["lamps"]
@@ -1748,7 +1764,10 @@ def execute_scene(request, policy, message, text, history, proposal):
             raise ValueError("Missing current group capability, room observation or scene vote")
         return dispatch_lamp_group(policy, packet, text, members, score)
 
-    report = room_scene.run(policy, message, proposal, read=lambda: read_status(policy, room=True, room_properties=True),
+    def read(timings):
+        return read_status(policy, room=True, room_properties=True, timing_out=timings)
+
+    report = room_scene.run(policy, message, proposal, read=read,
                             fresh=room_sample_current, score=score, write=write, write_lamps=write_lamps)
     return scene_reply(proposal, report)
 
@@ -2022,7 +2041,10 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
     if not registered_model(request, policy):
         return chat_reply("此会话尚未连接登记的住宅模型。")
     phases["before_room_read"] = round((time.perf_counter() - started) * 1000)
-    snapshot = timed_call(timings, "room_read", read_status, policy, room=True, room_properties=True)
+    server_ms = {}
+    snapshot = timed_call(timings, "room_read", read_status, policy, room=True, room_properties=True, timing_out=server_ms)
+    if server_ms:
+        phases["room_read_server_ms"] = server_ms
     if not isinstance(snapshot, dict):
         if not isinstance(snapshot, str):
             snapshot = "现场尚未返回有效设备观测。"

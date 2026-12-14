@@ -3272,7 +3272,7 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
                 result = functions["route_room"](request, {}, text, "test-panel-read", [])
             self.assertIn("背光已关闭", result.result[0].content)
             self.assertIn("第 1 路触点闭合，第 2 路触点断开", result.result[0].content)
-            fresh.assert_called_once_with({}, room=True, room_properties=True)
+            fresh.assert_called_once_with({}, room=True, room_properties=True, timing_out={})
             self.assertEqual(model.invoke.call_args.args[0][-1].content, text)
 
         selected["action"] = "keep"
@@ -3290,7 +3290,7 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
             self.assertIn(expected, result)
             if online:
                 self.assertIn("网关读取时间", result)
-            fresh.assert_called_once_with({}, room=True, room_properties=True)
+            fresh.assert_called_once_with({}, room=True, room_properties=True, timing_out={})
             writer.assert_not_called()
 
     def test_room_clarification_lists_only_the_selected_online_panels_channels(self):

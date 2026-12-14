@@ -141,8 +141,18 @@ def run(policy, message, approved, *, read, fresh, score, write, write_lamps=Non
         def observe(phase):
             nonlocal last_sample, received_ns
             for _ in range(2):
-                sample = timed(phase, read)
-                received = perf_counter_ns()
+                server_ms = {}
+                begin = perf_counter_ns()
+                try:
+                    sample = read(server_ms)
+                finally:
+                    received = perf_counter_ns()
+                    elapsed = received - begin
+                    durations[phase] = durations.get(phase, 0) + elapsed
+                    attempt = {"phase": phase, "elapsed_ms": round(elapsed / 1_000_000, 3)}
+                    if server_ms:
+                        attempt["server_ms"] = server_ms
+                    report.setdefault("room_reads", []).append(attempt)
                 if not isinstance(sample, dict) or not fresh(sample):
                     raise ValueError("Missing fresh room observation")
                 stamp = datetime.fromisoformat(sample["observed_at"])
