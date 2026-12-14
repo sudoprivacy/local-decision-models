@@ -16,7 +16,7 @@ from langchain.agents.middleware import ModelResponse
 from langchain_core.messages import AIMessage
 from langgraph.constants import TAG_NOSTREAM
 
-from .booking_plan import PendingTime, booking_time_turn, scene_prompt
+from .booking_plan import PendingTime, booking_time_turn, is_new_request, scene_prompt, time_reply_request
 from .lamp_review import _database
 from .office_scene_plan import catalog
 
@@ -27,11 +27,52 @@ class BookingTurn:
     raw: str
     message_id: str
     history: list
+    time_reply: list | None = None
 
 
 def pending_reply(history):
     if history and isinstance(history[-1], AIMessage):
         return history[-1].additional_kwargs.get("office_booking_time")
+
+
+# Distinguish a separately requested device action from a selected booking tool.
+INDEPENDENT_REQUEST = object()
+
+
+def carry_time_question(reply, history):
+    question = pending_reply(history)
+    if question:
+        reply.result[0].additional_kwargs["office_booking_time"] = question
+    return reply
+
+
+def after_room_score(policy, raw, message, history, decision, context):
+    action, target = decision["action"], decision["target"]
+    turn = BookingTurn(policy, raw, message, history)
+    if action == "future_rule" and target in (None, "future_rule"):
+        return turn
+    waiting = pending_reply(history)
+    if not waiting:
+        return None
+    # A direct read, hold or explanation needs only the current room decision.
+    if action in {"read", "read_lux", "read_motion", "list_devices", "help_request", "text_request", "hold"}:
+        return None
+    if action in {"question", "clarify", "clarify_scene", "unavailable"}:
+        return turn
+    # The room scorer does not receive the two offered times. Before a potential
+    # live write, distinguish a separate request from an answer to that question.
+    setting = policy["scene_booking"]
+    wait = pending_time(waiting, (policy["actor"], policy["thread"]), catalog(policy)["revision"],
+                        ZoneInfo(setting["timezone"]))
+    if context is None or context.model_factory is None:
+        return render({"text": "暂时无法核实这句是否与原预约有关，本次没有操作设备。"})
+    model = context.model_factory.get_chat_model(setting["mentor_model"], max_retries=0)
+    messages, schema = time_reply_request(raw, wait)
+    calls = mentor_chat(model, messages, schema)
+    if is_new_request(calls):
+        return INDEPENDENT_REQUEST
+    turn.time_reply = calls
+    return turn
 
 
 def state_key(turn):
@@ -203,7 +244,7 @@ async def _handle(turn, request, context, run_config):
             return mentor_chat(model, messages, schema)
 
         outcome, wait, proposal = await asyncio.to_thread(
-            booking_time_turn, turn.raw, owner, now, scenes, jobs, chat, pending=pending
+            booking_time_turn, turn.raw, owner, now, scenes, jobs, chat, pending=pending, reply_calls=turn.time_reply
         )
         if wait is not None:
             data = dict(

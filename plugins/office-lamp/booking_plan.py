@@ -92,7 +92,7 @@ def time_reply_request(raw, pending):
         {
             "role": "system",
             "content": "员工在给一笔已绑定的预约补时间。只根据新答复判断。明确选定给出的某一时刻就调用 select_time。"
-            "答复犹豫选 clarify。解释、改变日期、时刻、场景或业务，暂停或撤回，均选 handoff。禁止替员工改动原业务。",
+            "答复犹豫选 clarify。员工明确提出另一条可独立处理的新请求时选 new_request。咨询这两个选项、暂停或撤回选 handoff。禁止替员工改动原业务。",
         },
         {"role": "user", "content": pending.original},
         {"role": "assistant", "content": f"你指的是第一个时刻 {a}，还是第二个时刻 {b}？"},
@@ -103,9 +103,14 @@ def time_reply_request(raw, pending):
             "select_time", "选择问句里的一个时刻，继续原预约", {"position": {"type": "integer", "enum": [1, 2]}}
         ),
         _function("clarify", "继续等待明确时刻", {}),
-        _function("handoff", "将最新整句移交处理", {}),
+        _function("new_request", "这是一条清楚的新指令，独立于原预约", {}),
+        _function("handoff", "保留原状", {}),
     ]
     return messages, tools
+
+
+def is_new_request(calls):
+    return _call(calls) == ("new_request", {})
 
 
 def _state_error(pending, owner, now, scenes, bookings):
@@ -293,7 +298,7 @@ def review_time_proposal(raw, prior, proposal, now, scenes, bookings, chat):
     return proposal if verdict == "accept" and not arguments else None
 
 
-def booking_time_turn(raw, owner, now, scenes, bookings, chat, *, pending=None):
+def booking_time_turn(raw, owner, now, scenes, bookings, chat, *, pending=None, reply_calls=None):
     """Handle a routed future request or its next reply; chat returns actual tool_calls.
 
     The host keeps pending only for this employee/thread. A handoff carries the
@@ -308,7 +313,11 @@ def booking_time_turn(raw, owner, now, scenes, bookings, chat, *, pending=None):
         if error:
             return error, None, None
         messages, tools = time_reply_request(raw, pending)
-        outcome, proposal = finish_reply(chat(messages, tools), raw, pending, owner, now, scenes, bookings)
+        calls = chat(messages, tools) if reply_calls is None else reply_calls
+        if is_new_request(calls):
+            # A different future commission must be interpreted from the new words alone.
+            return booking_time_turn(raw, owner, now, scenes, bookings, chat)
+        outcome, proposal = finish_reply(calls, raw, pending, owner, now, scenes, bookings)
         waiting = pending if outcome == "clarify" else None
     if proposal is not None:
         proposal = review_time_proposal(raw, pending, proposal, now, scenes, bookings, chat)

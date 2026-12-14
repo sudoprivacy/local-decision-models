@@ -83,19 +83,39 @@ async def test_employee_booking_survives_chat_switch_and_retry(plugin, monkeypat
     )
     monkeypatch.setattr(plugin, "read_status", lambda *a, **k: snapshot)
     room = Mock(model_name="home-decision-9b", openai_api_base="http://127.0.0.1:18769/v1")
-    room.invoke.return_value = AIMessage(
-        content=json.dumps(
-            dict(
-                mode="advice",
-                model="home-decision-9b",
-                executed=False,
-                inference_ms=7,
-                observed_at=observed,
-                target=None,
-                action="future_rule",
+    raw_inputs = []
+    separate = "现在单独打开灯1"
+    make_stale = []
+
+    def decision(messages, **kwargs):
+        text = messages[-1].content
+        raw_inputs.append(text)
+        if text == separate:
+            # After the slow conversation decision the new observation can change the outcome.
+            make_stale.append(len(make_stale))
+        target, action = {
+            "这里有哪些设备": ("room", "list_devices"),
+            "先不约了": (None, "hold"),
+            separate: ("灯1", "turn_on") if len(make_stale) == 1 else (None, "hold"),
+            # Even if the room model mistakes a bare time answer for an action,
+            # the pending time resolution must never issue a device command.
+            "下午七点": ("灯1", "turn_on"),
+        }.get(text, (None, "future_rule"))
+        return AIMessage(
+            content=json.dumps(
+                dict(
+                    mode="advice",
+                    model="home-decision-9b",
+                    executed=False,
+                    inference_ms=7,
+                    observed_at=observed,
+                    target=target,
+                    action=action,
+                )
             )
         )
-    )
+
+    room.invoke.side_effect = decision
     mentor = Mock()
     raw = "明天七点再运行闭馆测试"
     explicit = "明天下午七点再运行闭馆测试"
@@ -106,7 +126,10 @@ async def test_employee_booking_survives_chat_switch_and_retry(plugin, monkeypat
             trace.append(messages[-1]["content"])
             names = [s["function"]["name"] for s in schema]
             if "select_time" in names:
-                name, args = "select_time", {"position": 2}
+                if messages[-1]["content"] == separate:
+                    name, args = "new_request", {}
+                else:
+                    name, args = "select_time", {"position": 2}
             elif "accept" in names:
                 name, args = "accept", {}
             else:
@@ -132,7 +155,19 @@ async def test_employee_booking_survives_chat_switch_and_retry(plugin, monkeypat
         q = await turn(raw, "first")
         assert "07:00" in q.content and "19:00" in q.content
         assert not manager.list_by_agent(aid)
-        r = await turn("下午七点", "second", [HumanMessage(content=raw, id="first"), q])
+        before_query = len(trace)
+        listing = await turn("这里有哪些设备", "inventory", [q])
+        assert "1 台" in listing.content and listing.additional_kwargs["office_booking_time"] == q.additional_kwargs["office_booking_time"]
+        hold = await turn("先不约了", "hold", [listing])
+        assert "暂缓" in hold.content and "office_booking_time" not in hold.additional_kwargs
+        assert not manager.list_by_agent(aid) and len(trace) == before_query
+        with monkeypatch.context() as changed:
+            # Simulate expiry during mentor inference, without delaying the suite.
+            changed.setattr(plugin, "room_sample_current", lambda sample: len(make_stale) != 1)
+            resolved = await turn(separate, "different", [q])
+        assert len(make_stale) == 2 and "保持设备现状" in resolved.content
+        assert not manager.list_by_agent(aid)
+        r = await turn("下午七点", "second", [HumanMessage(content=raw, id="first"), q, listing])
         jobs = manager.list_by_agent(aid)
         assert len(jobs) == 1 and jobs[0].cron_id in r.content and "19:00" in r.content
         assert jobs[0].origin_thread_id == tid
@@ -145,7 +180,7 @@ async def test_employee_booking_survives_chat_switch_and_retry(plugin, monkeypat
         assert all(row.trigger == jobs[0].trigger for row in both)
         assert raw in trace and explicit in trace and "下午七点" in trace
         direct = await turn(explicit, "third")
-        assert len(manager.list_by_agent(aid)) == 2 and room.invoke.call_count == 2
+        assert len(manager.list_by_agent(aid)) == 2 and raw_inputs == [raw, "这里有哪些设备", "先不约了", separate, separate, "下午七点", explicit]
         other = "another-thread"
         repos.thread_repo.insert(
             thread_id=other, agent_id=aid, user_id=uid, channel_type="dashboard", session_key=session
@@ -176,7 +211,7 @@ async def test_employee_booking_survives_chat_switch_and_retry(plugin, monkeypat
         assert registry.get_session(session).thread_id == other
         completed = manager.get(jobs[0].cron_id)
         assert not completed.enabled and completed.last_status == "ok"
-        assert not repos.cron_repo.claim_thread_booking(completed)
+        assert repos.cron_repo.take_due_date(completed) is None
         await manager.reload_from_db()
         assert delivered.await_count == 1
         old_trigger = trigger
