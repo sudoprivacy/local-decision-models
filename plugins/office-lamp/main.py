@@ -29,9 +29,6 @@ from openai import APIError, BadRequestError
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "host.docker.internal"}
 DEMO_OPEN_REQUESTS = {"打开办公室演示灯", "打开办公室的演示灯"}
 DEMO_RESTORE = "恢复办公室演示灯"
-CHANNEL_COMMAND = re.compile(
-    r"(?:请)?(闭合|断开)办公室(?:的)?((双路继电器|开关面板)([1-9][0-9]?))(?:的)?第([1-6])路(?:的)?(?:触点|接点)?[。！!]?"
-)
 
 
 def device_readback(rows, query, when):
@@ -464,12 +461,6 @@ def score_advice(request, frame, text):
     )
 
 
-def channel_advice(request, policy, text, command, message, *, closed=None):
-    verb, label, device, index, number = command.groups()
-    return score_channel_target(request, policy, text, message, label, device, int(index), int(number),
-                                verb == "闭合", closed=closed)
-
-
 def channel_observation(device, index, number, closed):
     return {"device_kind": "relay_channel" if device == "双路继电器" else "panel_channel",
             "device_index": index, "channel": number, "online": True, "contact_closed": closed}
@@ -518,8 +509,6 @@ def score_channel_target(request, policy, text, message, label, device, index, n
 
 
 def execute_room_contact(policy, message, text, snapshot, row, result, *, receipt_out=None):
-    if policy.get("channel_control") is not True:
-        return chat_reply("当前员工会话尚未启用触点控制。")
     if not room_sample_current(snapshot):
         return chat_reply("通道读数已过期，请重新读取。")
     product = row["product_type"]
@@ -527,7 +516,7 @@ def execute_room_contact(policy, message, text, snapshot, row, result, *, receip
     kind = {7: "双路继电器", 13: "开关面板"}.get(product)
     address = re.fullmatch(re.escape(kind) + r"([1-9][0-9]?)", label) if kind else None
     contact = result["room_contact"]
-    if (not address or row["online"] is not True or not isinstance(contact, dict)
+    if (not address or result.get("target") != label or row["online"] is not True or not isinstance(contact, dict)
             or set(contact) != {"channel", "before", "goal"}):
         return chat_reply("DGX 选择的触点未匹配本次设备读数。")
     number, before, goal = contact["channel"], contact["before"], contact["goal"]
@@ -537,6 +526,9 @@ def execute_room_contact(policy, message, text, snapshot, row, result, *, receip
             or not isinstance(powers, dict) or powers.get(str(number)) is not before
             or result["action"] != ("close_contact" if goal else "open_contact")):
         return chat_reply("DGX 的触点、当前读数或目标开合不一致。")
+    if policy.get("channel_control") is not True:
+        direction = "闭合" if goal else "断开"
+        return chat_reply(f"{label}第 {number} 路：DGX 建议{direction}。当前会话未启用触点控制，仅供预览，未向网关发令。")
     advice = {k: result[k] for k in ("mode", "model", "inference_ms", "executed")}
     advice.update(model_action=result["action"], device_kind="relay_channel" if product == 7 else "panel_channel",
                   device_index=int(address[1]), channel=number, online=True, contact_closed=before, goal_closed=goal)
@@ -2145,6 +2137,16 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
                    "unsupported": "此房间尚无对应的已登记设备或能力。"}
         if target == action == "clarify" and result.get("request_purpose") == "help":
             return chat_reply("同时开关多盏灯时，先说明要操作哪些灯以及要开还是关。网页会列出设备，核对清单后确认即可。", history_read=True)
+        if target == action == "clarify" and policy.get("channel_control") is True:
+            # A room may return no target even when the scoped model identifies one contact request.
+            # Preserve the room clarification for all other purposes.
+            try:
+                advice = timed_call(timings, "contact_purpose", scoped_advice, request, policy, text, message)
+                contact_request = scoped_operation(advice) == ("operate", "channel_write")
+            except (APIError, http.client.HTTPException, KeyError, TypeError, ValueError, OSError):
+                contact_request = False
+            if contact_request:
+                return scoped_contact_turn(request, policy, text, message, snapshot)
         if target in special and action == target:
             return chat_reply(special[target], history_read=True)
         row, = (r for r in snapshot["devices"] if r["label"] == target)
@@ -2333,14 +2335,12 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
         if product == 6 and policy.get("curtain_control") is True and action == "position":
             if sum(device["product_type"] == 6 for device in snapshot["devices"]) == 1:
                 return move_curtain(request, policy, message, text)
-        if product in (7, 13) and policy.get("channel_control") is True:
-            command = CHANNEL_COMMAND.fullmatch(text.strip())
-            powers = row["state"].get("channel_power")
-            if (command and command[2] == target and product == (7 if command[3] == "双路继电器" else 13)
-                    and action == ("close_contact" if command[1] == "闭合" else "open_contact")
-                    and isinstance(powers, dict) and powers.get(command[5]) is (command[1] != "闭合")):
-                closed = powers[command[5]] if room_sample_current(snapshot) else None
-                return chat_reply(channel_advice(request, policy, text, command, message, closed=closed))
+        if product in (7, 13) and action in ("close_contact", "open_contact"):
+            # Older room schemas can select a device and direction without naming its channel.
+            if result.get("room_model_format") in ("v2", "v3"):
+                return scoped_contact_turn(request, policy, text, message, snapshot, expected=(target, action))
+            return chat_reply("住宅模型尚未给出与当前读数匹配的具体通道，本次没有改变触点。")
+
     preview = f"住宅模型建议对{target}执行「{description}」。本次为预览，未操作设备。"
     command = lamp_preview_command(policy, row, snapshot["devices"], action, history)
     if command and command != text.strip():
@@ -2577,6 +2577,76 @@ def scoped_named_power(request, policy, text, message, history, *, opening_only=
         return chat_reply("未能用本次灯具清单核实模型选择的设备和开关动作。")
 
 
+def scoped_contact_turn(request, policy, text, message, snapshot=None, *, expected=None):
+    """Resolve a channel against the inventory, retaining the employee's original wording."""
+    if not registered_model(request, policy):
+        return chat_reply("当前会话未连接登记的 DGX 住宅模型。")
+    individual = snapshot is None
+    if individual:
+        snapshot = read_status(policy, room=True, room_properties=True, scoped_read=True)
+    if not isinstance(snapshot, dict):
+        return chat_reply(snapshot)
+    if not room_sample_current(snapshot):
+        return chat_reply("通道读数已过期，请重新查询。")
+    channels = {}
+    catalog = []
+    for row in snapshot["devices"]:
+        kind = {7: "双路继电器", 13: "开关面板"}.get(row["product_type"])
+        if not kind:
+            continue
+        label = row["label"]
+        index = re.fullmatch(re.escape(kind) + r"([1-9][0-9]?)", label)
+        for number, before in (row["state"].get("channel_power") or {}).items():
+            component = f"{label}第{number}路触点"
+            alias = f"{row.get('display_name', label)}第{number}路触点"
+            catalog.append({**row, "label": component, "display_name": alias if len(alias) <= 50 else component,
+                            "state": {"channel_power": {number: before}}})
+            if index and number in ("1", "2", "3", "4", "5", "6") and (kind != "双路继电器" or int(number) <= 2):
+                channels[component] = (row, kind, int(index[1]), int(number), before)
+    try:
+        # For larger installations keep every physical device in the normal room frame.
+        # The v2 inventory contract admits at most thirteen selectable entries.
+        if individual or len(catalog) > 13:
+            result = score_room(request, snapshot, text, require_groups=False)
+            target, action = result["target"], result["action"]
+            rows = [row for row in snapshot["devices"] if row["label"] == target and row["product_type"] in (7, 13)]
+            if (len(rows) == 1 and "room_contact" in result and action in ("close_contact", "open_contact")
+                    and expected in (None, (target, action))):
+                return execute_room_contact(policy, message, text, snapshot, rows[0], result)
+            if action not in ("clarify", "close_contact", "open_contact"):
+                return chat_reply("住宅模型没有选择立即切换一个触点，本次没有改变触点。")
+            if action in ("close_contact", "open_contact") and len(rows) == 1:
+                expected = (target, action)
+        if 0 < len(catalog) <= 13:
+            observation = {"observed_at": snapshot["observed_at"], "devices": catalog}
+            result = score_room(request, observation, text, require_groups=False, reviewed_format="v2")
+            selected = channels.get(result["target"])
+            action = result["action"]
+            if selected and action in ("close_contact", "open_contact", "keep"):
+                row, kind, index, number, before = selected
+                if (row["online"] is not True or type(before) is not bool or not room_sample_current(snapshot)
+                        or expected not in (None, (row["label"], action))):
+                    return chat_reply("所选触点的现场读数或模型动作未能核实，本次没有改变触点。")
+                if action == "keep":
+                    return chat_reply(f"住宅模型选择保持{row['label']}第 {number} 路的状态，本次没有改变触点。")
+                goal = action == "close_contact"
+                if before is goal:
+                    return chat_reply(f"网关读到{row['label']}第 {number} 路已是目标状态，本次没有改变触点。")
+                if expected is None:
+                    # The full room has physical devices and group choices, including other device classes.
+                    # Require an independent single-device decision before using the per-contact executor.
+                    scope = score_room(request, snapshot, text, require_groups=False, reviewed_format="v3")
+                    if (scope["target"], scope["action"]) != (row["label"], action):
+                        return chat_reply("模型未能确认只操作这台设备的这一条触点，本次没有改变触点。")
+                if not room_sample_current(snapshot):
+                    return chat_reply("通道读数已过期，请重新查询。")
+                return chat_reply(score_channel_target(request, policy, text, message, row["label"], kind, index,
+                                                       number, goal, closed=before, reviewed_member=True))
+    except (APIError, http.client.HTTPException, KeyError, TypeError, ValueError, OSError):
+        return chat_reply("未取得与本次房间读数匹配的 DGX 触点评分。")
+    return chat_reply("住宅模型未选定一个已登记触点及其目标状态，本次没有改变触点。")
+
+
 def route_individual(request, policy, text, message, history):
     try:
         decision = scoped_operation(scoped_advice(request, policy, text, message))
@@ -2603,10 +2673,7 @@ def route_individual(request, policy, text, message, history):
         command = DEMO_RESTORE if restoring else "打开办公室演示灯"
         return request_lamp(request, policy, message, history, command, employee_text=text, restore_reference=ref)
     if decision == ("operate", "channel_write"):
-        command = CHANNEL_COMMAND.fullmatch(text.strip())
-        if command:
-            return chat_reply(channel_advice(request, policy, text, command, message))
-        return chat_reply("请说明面板或继电器的编号、通道和要改变的通断状态。")
+        return scoped_contact_turn(request, policy, text, message)
     if decision == ("operate", "named_power"):
         return scoped_named_power(request, policy, text, message, history)
     if decision in (("operate", "curtain_move"), ("read", "curtain_read")):
