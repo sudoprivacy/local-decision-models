@@ -57,6 +57,26 @@ def decide(policy, message, saved, text):
         return False, f"这份{kind}确认已过期，请重新说明要操作的设备。"
     if not interactive():
         return False, f"请回到员工对话核对这份{kind}操作。"
+    if scene and offer.get("direct_scene") is True:
+        from .office_scene_plan import approved_directly
+        if not approved_directly(policy, scene):
+            return False, "这份场景的直接执行登记已变更，请重新发出请求。"
+        approved = True
+    else:
+        approved = ask_for_confirmation(offer, kind, scene, group)
+    now = time.time()
+    with closing(sqlite3.connect(_database(), timeout=5)) as db, db:
+        n = db.execute("UPDATE reviews SET status=? WHERE actor=? AND thread=? AND message=? "
+                       "AND status='pending' AND offer=? AND created BETWEEN ? AND ?",
+                       ("claimed" if approved else "cancelled", policy["actor"], policy["thread"],
+                        message, saved["offer"], now-300, now)).rowcount
+    if n != 1:
+        return False, f"这份{kind}确认已过期或已经处理。"
+    return approved, "" if approved else f"已取消{kind}操作。"
+
+
+
+def ask_for_confirmation(offer, kind, scene, group):
     if scene:
         prompt = f"运行「{scene['name']}」？{scene['description']}。涉及{scene['display']}。"
         selected = f"运行「{scene['name']}」"
@@ -78,13 +98,4 @@ def decide(policy, message, saved, text):
         "review_configs": [{"action_name": "ask_user_question", "allowed_decisions": ["respond", "reject"]}],
     })
     decisions = reply.get("decisions") if isinstance(reply, dict) else None
-    approved = decisions == [{"type": "respond", "message": f"{question['header']}: {selected}"}]
-    now = time.time()
-    with closing(sqlite3.connect(_database(), timeout=5)) as db, db:
-        n = db.execute("UPDATE reviews SET status=? WHERE actor=? AND thread=? AND message=? "
-                       "AND status='pending' AND offer=? AND created BETWEEN ? AND ?",
-                       ("claimed" if approved else "cancelled", policy["actor"], policy["thread"],
-                        message, saved["offer"], now-300, now)).rowcount
-    if n != 1:
-        return False, f"这份{kind}确认已过期或已经处理。"
-    return approved, "" if approved else f"已取消{kind}操作。"
+    return decisions == [{"type": "respond", "message": f"{question['header']}: {selected}"}]

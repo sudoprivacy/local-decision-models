@@ -240,6 +240,7 @@ def employee_room(site, tmp_path, monkeypatch):
         worker.start()
         try:
             control.submit = lambda: app.route(SimpleNamespace(model=model, state={"messages": [user]})).result[0]
+            control.binding = binding
             control.rows = rows
             yield control
         finally:
@@ -468,3 +469,61 @@ def test_native_room_through_provider_http(employee_room, monkeypatch, field_sco
     if field_scored:
         expected += [("scene_intent", 1), ("default", 1), ("default", 1)]
     assert calls == expected
+
+@pytest.mark.parametrize("grant", ["matching", "old_revision", "other_employee", "other_thread"])
+def test_direct_scene_uses_registered_scope_without_a_card(employee_room, grant):
+    from employee_scene_plugin.office_scene_plan import direct_approval_key
+
+    room = employee_room
+    policy = json.loads(room.binding.read_bytes())
+    entry, = policy["registered_scenes"]
+    scope = {**policy}
+    revision = entry["revision"]
+    if grant == "old_revision":
+        revision = "0" * 64
+    elif grant == "other_employee":
+        scope["actor"] = "another-person"
+    elif grant == "other_thread":
+        scope["thread"] = "another-thread"
+    policy["direct_scene_approvals"] = {
+        entry["id"]: direct_approval_key(scope, entry["id"], revision, entry["description"])
+    }
+    room.binding.write_text(json.dumps(policy))
+    first = room.submit()
+    assert first.response_metadata["office_scene"]["at_goal"] == 15
+    assert len(room.questions) == (0 if grant == "matching" else 1)
+    writes = list(room.writes)
+    assert writes
+    second = room.submit()
+    assert second.response_metadata["office_scene"] == first.response_metadata["office_scene"]
+    assert room.writes == writes
+
+@pytest.mark.parametrize("action", ["help_request", "hold", "future_rule"])
+def test_direct_scene_grant_respects_nonexecuting_model_decisions(employee_room, action):
+    from langchain_core.messages import AIMessage
+    from employee_scene_plugin.office_scene_plan import direct_approval_key
+
+    room = employee_room
+    policy = json.loads(room.binding.read_bytes())
+    entry, = policy["registered_scenes"]
+    policy["direct_scene_approvals"] = {
+        entry["id"]: direct_approval_key(policy, entry["id"], entry["revision"], entry["description"])
+    }
+    room.binding.write_text(json.dumps(policy))
+    frames = []
+
+    def nonexecuting(messages, **kwargs):
+        frame, _ = messages
+        protocol, encoded = frame.content.split("\n", 1)
+        frames.append(protocol)
+        answer = dict(mode="advice", model="home-decision-9b", executed=False, inference_ms=7,
+                      observed_at=json.loads(encoded)["room"]["observed_at"], target=None, action=action)
+        if action == "help_request":
+            answer["topic"] = "other"
+        return AIMessage(content=json.dumps(answer))
+
+    room.model.invoke.side_effect = nonexecuting
+    reply = room.submit()
+    assert reply.content
+    assert frames == ["residential.room.with_scenes.v1"]
+    assert not room.questions and not room.writes

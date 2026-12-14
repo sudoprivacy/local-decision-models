@@ -121,3 +121,18 @@ def test_failed_enrollment_preserves_employee_binding(registration, monkeypatch,
         cli.register(path, {**scene, "id": "second", "name": scene["name"] if reason == "name_collision" else "second"},
                      apply=True)
     assert path.read_bytes() == expected
+
+
+def test_direct_mode_can_be_previewed_revoked_and_invalidated(registration):
+    cli, path, scene = registration
+    binding = json.loads(path.read_bytes())
+    path.write_text(json.dumps({**binding, "actor": "employee", "thread": "office-thread"}))
+    before = path.read_bytes()
+    assert cli.register(path, scene, direct=True)["direct_execution"] and path.read_bytes() == before
+    assert cli.register(path, scene, apply=True, direct=True)["direct_execution"]
+    grant = path.read_bytes()
+    assert cli.register(path, scene, apply=True)["direct_execution"] and path.read_bytes() == grant
+    assert not cli.register(path, scene, apply=True, direct=False)["direct_execution"]
+    assert "direct_scene_approvals" not in json.loads(path.read_bytes())
+    cli.register(path, scene, apply=True, direct=True)
+    assert not cli.register(path, {**scene, "description": "Changed purpose"}, apply=True)["direct_execution"]

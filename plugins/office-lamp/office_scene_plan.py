@@ -29,6 +29,22 @@ def catalog(policy):
     return {"revision": hashlib.sha256(wire).hexdigest(), "scenes": visible}
 
 
+def direct_approval_key(policy, scene_id, revision, description):
+    """Pin the site's standing approval to this employee, conversation and published scene."""
+    identity = [policy["actor"], policy["thread"], scene_id, revision, description]
+    if not all(isinstance(value, str) and value for value in identity):
+        raise ValueError("Incomplete direct scene approval")
+    return hashlib.sha256(json.dumps(identity, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+
+
+def approved_directly(policy, proposal):
+    grants = policy.get("direct_scene_approvals")
+    if not isinstance(grants, dict):
+        return False
+    expected = direct_approval_key(policy, proposal["scene_id"], proposal["plan_revision"], proposal["description"])
+    return grants.get(proposal["scene_id"]) == expected
+
+
 def registered_plan(policy, scene_id, snapshot):
     entry, = (r for r in policy["registered_scenes"] if r["id"] == scene_id)
     cfg = policy["status"]

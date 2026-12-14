@@ -2056,12 +2056,16 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
             return chat_reply("你想现在运行哪个已登记的场景？", history_read=True)
         if target == "scene" and action == "run_scene":
             from . import room_scene
+            from .office_scene_plan import approved_directly
             if not with_history or not groups_enabled or not room_sample_current(snapshot):
                 return chat_reply("当前会话无法核对这套场景的设备和批量控制登记。", history_read=True)
             proposal = room_scene.offer(policy, snapshot, result)
             if not lamp_review.interactive():
                 return chat_reply(f"请在员工对话中核对「{proposal['name']}」的{proposal['display']}。", history_read=True)
-            saved = lamp_review.lookup(policy, message, offer={"scene": proposal, "raw_digest": lamp_review.raw_digest(text)})
+            offer = {"scene": proposal, "raw_digest": lamp_review.raw_digest(text)}
+            if approved_directly(policy, proposal):
+                offer["direct_scene"] = True
+            saved = lamp_review.lookup(policy, message, offer=offer)
             return finish_review(request, policy, message, text, history, saved)
         if target is None and action == "help_request":
             topics = {
