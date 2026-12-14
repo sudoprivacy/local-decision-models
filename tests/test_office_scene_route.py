@@ -61,6 +61,10 @@ def employee_room(site, tmp_path, monkeypatch):
     user = HumanMessage(content=raw, id="fixture-turn")
     model = Mock(model_name="home-decision-9b", openai_api_base="http://127.0.0.1:18769/v1")
     control.model = model
+    control.snapshot = snapshot
+    control.group_fault = None
+    control.group_sizes = []
+    control.read_count = 0
 
     def invoke(messages, **kwargs):
         system, original = messages
@@ -95,6 +99,7 @@ def employee_room(site, tmp_path, monkeypatch):
     def field(path, body):
         assert body["actor"] == policy["actor"] and body["thread"] == policy["thread"]
         if path == "/room-property-observation":
+            control.read_count += 1
             if control.drift and control.writes:
                 snapshot["devices"][0]["state"]["brightness_percent"] = 55
             return dict(snapshot, observed_at=datetime.now(UTC).isoformat(), request_id=body["request_id"])
@@ -106,6 +111,28 @@ def employee_room(site, tmp_path, monkeypatch):
         advice = body["advice"]
         receipt = dict(message=body["message"], environment="fixture", executed=True, gateway_ack=True,
                        model_action=advice["model_action"])
+        if path == "/absolute-lamp-group":
+            sig.verify_lamp_group(key, advice, sig.request_digest(*args))
+            goal = advice["model_action"] == "turn_on"
+            items = []
+            control.group_sizes.append(len(advice["members"]))
+            for index, member in enumerate(advice["members"]):
+                label = member["name"]
+                assert member["handle"] == snapshot["lamp_bindings"][label].get("target_handle")
+                assert rows[label]["state"]["power"] is member["before"] is not goal
+                moved = not (control.group_fault == "partial" and index == 1)
+                if moved:
+                    rows[label]["state"]["power"] = goal
+                matched = moved and control.group_fault != "ack_lost"
+                items.append(dict(receipt, message=member["message"], lamp_name=label, target_handle=member["handle"],
+                                  requested_power=goal, power_after=rows[label]["state"]["power"],
+                                  gateway_ack=True if matched else None, executed=True if matched else None,
+                                  status="power_observed" if matched else "pending_reconciliation"))
+            result = dict(message=body["message"], packet_acknowledged=control.group_fault != "ack_lost",
+                          status="requires_review" if control.group_fault else "verified", members=items)
+            if control.group_fault == "mismatched":
+                result["members"].reverse()
+            return result
         if path == "/absolute-lamp-turn":
             label = advice["lamp_name"]
             sig.verify_named(key, advice, sig.lamp_context(*args, body.get("target_handle")), label)
@@ -260,6 +287,51 @@ def test_native_employee_scene_and_same_message_replay(employee_room, case, expe
     assert len(room.questions) == 1
     assert room.submit().response_metadata["office_scene"] == report
     assert len(room.writes) == expected and len(room.questions) == 1
+
+
+def test_scene_packet_boundaries_respect_order_and_the_field_limit(employee_room):
+    from employee_scene_plugin.room_scene import execution_units
+    goals = [("power", False)] * 14 + [("position_percent", 50)] + [("power", True)] * 2
+    goals.extend([("power", False)] * 2)
+    plan = {"members": [{"property": prop, "goal": goal} for prop, goal in goals],
+            "observations": [True] * 14 + [0, False, False, True, False]}
+    assert list(execution_units(plan, True)) == [list(range(13)), [13], [14], [15, 16], [17]]
+    assert list(execution_units(plan, False)) == [[i] for i in range(18)]
+
+
+@pytest.mark.parametrize("fault,verified,missing", [(None, 15, 0), ("partial", 3, 1),
+                                                   ("ack_lost", 0, 4), ("mismatched", 0, 4)])
+def test_scene_lamps_share_a_packet_and_never_resend(employee_room, fault, verified, missing):
+    room = employee_room
+    room.snapshot["group_lamp_power"] = True
+    room.group_fault = fault
+    for row in room.rows.values():
+        if row["product_type"] == 3:
+            row["state"]["power"] = True
+    first = room.submit()
+    report = first.response_metadata["office_scene"]
+    assert report["verified_writes"] == verified
+    assert len(report.get("unverified_members", [])) == missing
+    assert all(m["label"] in first.content for m in report.get("unverified_members", []))
+    assert room.group_sizes == [4]
+    assert room.writes == ["/absolute-lamp-group"] + ([] if fault else ["/room-curtain-turn"] + ["/channel-turn"] * 10)
+    assert report["complete"] is (fault is None)
+    assert report["at_goal"] == (15 if not fault else 3 if fault == "partial" else 4)
+    count = len(room.writes)
+    assert room.submit().response_metadata["office_scene"] == report
+    assert len(room.writes) == count
+
+
+def test_scene_group_omits_lamps_already_at_the_goal(employee_room):
+    room = employee_room
+    room.snapshot["group_lamp_power"] = True
+    lamps = [row for row in room.rows.values() if row["product_type"] == 3]
+    for index, row in enumerate(lamps):
+        row["state"]["power"] = index in (1, 3)
+    report = room.submit().response_metadata["office_scene"]
+    assert room.group_sizes == [2]
+    assert report["complete"] and report["verified_writes"] == 13
+    assert room.writes[:2] == ["/absolute-lamp-group", "/room-curtain-turn"]
 
 
 @pytest.mark.parametrize("field_scored", [False, True])

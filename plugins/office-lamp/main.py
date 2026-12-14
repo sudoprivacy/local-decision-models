@@ -1729,8 +1729,27 @@ def execute_scene(request, policy, message, text, history, proposal):
             execute_room_contact(policy, child, text, snapshot, row, decision, receipt_out=receipt)
         return receipt
 
+    def write_lamps(packet, snapshot, jobs):
+        devices = {row["label"]: row for row in snapshot["devices"]}
+        members = []
+        score = jobs[0][2]
+        for child, member, vote in jobs:
+            row = devices[member["label"]]
+            bound = absolute_binding(policy, snapshot, row)
+            if (not bound or vote["target"] != row["label"] or vote["action"] != score["action"]
+                    or vote["action"] != ("turn_on" if member["goal"] else "turn_off")
+                    or vote["observed_at"] != score["observed_at"]):
+                raise ValueError("Scene lamp votes or live bindings disagree")
+            _, named = bound
+            members.append({"message": child, "name": named["name"], "handle": named.get("target_handle"),
+                            "before": named["power"]})
+        if (snapshot.get("group_lamp_power") is not True or not room_sample_current(snapshot)
+                or not room_sample_current({"observed_at": score["observed_at"]})):
+            raise ValueError("Missing current group capability, room observation or scene vote")
+        return dispatch_lamp_group(policy, packet, text, members, score)
+
     report = room_scene.run(policy, message, proposal, read=lambda: read_status(policy, room=True, room_properties=True),
-                            fresh=room_sample_current, score=score, write=write)
+                            fresh=room_sample_current, score=score, write=write, write_lamps=write_lamps)
     return scene_reply(proposal, report)
 
 
@@ -1741,9 +1760,9 @@ def scene_reply(proposal, report):
     else:
         body = f"「{proposal['name']}」尚未完成。有 {report['verified_writes']} 项取得网关写入确认。"
         if report.get("unverified_member"):
-            member = report["unverified_member"]
-            ch = f"第 {member['channel']} 路" if member["channel"] is not None else ""
-            body += f"请核对{member['label']}{ch}的状态。"
+            pending = report.get("unverified_members") or [report["unverified_member"]]
+            names = [m["label"] if m["channel"] is None else f"{m['label']}第 {m['channel']} 路" for m in pending]
+            body += f"请核对{'、'.join(names)}的状态。"
         if report.get("at_goal") is not None:
             body += f"房间复读 {report['at_goal']}/{report['targets']} 项到位。"
     reply = chat_reply(body)

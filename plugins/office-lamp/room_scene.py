@@ -3,6 +3,7 @@
 import http.client
 import json
 import sqlite3
+from itertools import groupby
 from time import perf_counter_ns
 from contextlib import closing
 
@@ -60,7 +61,29 @@ def other_properties(snapshot, members):
     return result
 
 
-def run(policy, message, approved, *, read, fresh, score, write):
+def execution_units(plan, group_lamps):
+    """Keep recipe order. Only adjacent lamp goals of the same direction can share a packet."""
+    def group_key(i):
+        member = plan["members"][i]
+        return ("power", member["goal"]) if group_lamps and member["property"] == "power" else ("single", i)
+
+    for _, indices in groupby(range(len(plan["members"])), key=group_key):
+        changed = [i for i in indices if plan["members"][i]["goal"] != plan["observations"][i]]
+        # The signed field contract accepts at most thirteen members per packet.
+        for offset in range(0, len(changed), 13):
+            yield changed[offset:offset + 13]
+
+
+def confirmed_member(child, member, receipt):
+    status, after = {"power": ("power_observed", "power_after"),
+                     "position_percent": ("position_observed", "position_after"),
+                     "channel_power": ("contact_observed", "contact_after")}[member["property"]]
+    return (isinstance(receipt, dict) and receipt.get("message") == child and receipt.get("status") == status
+            and type(receipt.get(after)) is type(member["goal"]) and receipt[after] == member["goal"]
+            and receipt.get("gateway_ack") is True and receipt.get("executed") is True)
+
+
+def run(policy, message, approved, *, read, fresh, score, write, write_lamps=None):
     """Read and score the complete change set before the first field submission."""
     started = perf_counter_ns()
     report = {"targets": approved["targets"], "verified_writes": 0, "at_goal": None, "complete": False}
@@ -108,49 +131,69 @@ def run(policy, message, approved, *, read, fresh, score, write):
                 raise ValueError("Original scoring observation expired")
             original = plan["observations"]
             report["initially_at_goal"] = len(plan["members"]) - len(frame["steps"])
-            for i, member in enumerate(plan["members"]):
-                goal, before = member["goal"], original[i]
-                if before == goal:
-                    continue
-                report["unverified_member"] = {k: member[k] for k in ("label", "property", "channel")}
+            def identity(i):
+                return {k: plan["members"][i][k] for k in ("label", "property", "channel")}
+
+            can_group = write_lamps is not None and snapshot.get("group_lamp_power") is True
+            for indices in execution_units(plan, can_group):
+                first = indices[0]
+                report["unverified_member"] = identity(first)
                 if submitted:
                     snapshot, current = observe("between_writes_room_reads")
-                    if current["observations"][i] == goal:
-                        report.pop("unverified_member", None)
+                    indices = [i for i in indices if current["observations"][i] != plan["members"][i]["goal"]]
+                    if not indices:
+                        del report["unverified_member"]
                         continue
-                    if current["observations"][i] != before:
+                    report["unverified_member"] = identity(indices[0])
+                    if any(current["observations"][i] != original[i] for i in indices):
                         raise ValueError("State changed after scoring")
                 if not fresh({"observed_at": frame["observed_at"]}):
-                    remaining = {"members": plan["members"][i:], "observations": original[i:]}
-                    # Only issue a new vote if all remaining initial states still match this read.
-                    if current["observations"][i:] != original[i:]:
+                    remaining = {"members": plan["members"][first:], "observations": original[first:]}
+                    if current["observations"][first:] != original[first:]:
                         raise ValueError("Remaining observations changed")
                     frame = planner.step_frame(meta, plan["revision"], remaining, snapshot["observed_at"])
                     decisions = planner.verified_actions(frame, timed("member_scoring", score, frame))
                 if not fresh(snapshot) or not fresh({"observed_at": frame["observed_at"]}):
                     raise ValueError("Current read or member score is stale")
-                key = member["label"], member["property"], member["channel"]
-                child = room_batch.child_id(code, i)
-                room_batch.insert_item(db, code, i, {"message": child, "status": "started"})
+
+                jobs = []
+                for i in indices:
+                    member = plan["members"][i]
+                    vote = decisions[member["label"], member["property"], member["channel"]]
+                    jobs.append((room_batch.child_id(code, i), member, vote))
+                with db:
+                    db.executemany("INSERT INTO batch_items VALUES (?,?,?)", [
+                        (code, i, json.dumps({"message": job[0], "status": "started"}))
+                        for i, job in zip(indices, jobs, strict=True)])
                 if not submitted:
                     durations["to_first_field_call"] = perf_counter_ns() - started
                 submitted = True
-                receipt = timed("field_calls", write, child, snapshot, member, decisions[key])
-                statuses = {"power": "power_observed", "position_percent": "position_observed",
-                            "channel_power": "contact_observed"}
-                after_field = {"power": "power_after", "position_percent": "position_after",
-                               "channel_power": "contact_after"}[member["property"]]
-                if (not isinstance(receipt, dict) or receipt.get("message") != child
-                        or receipt.get("status") != statuses[member["property"]]
-                        or type(receipt.get(after_field)) is not type(goal) or receipt[after_field] != goal
-                        or receipt.get("gateway_ack") is not True or receipt.get("executed") is not True):
-                    room_batch.record(db, code, i, {"message": child, "status": "unverified"})
+                if len(jobs) == 1:
+                    child, member, vote = jobs[0]
+                    receipts = [timed("field_calls", write, child, snapshot, member, vote)]
+                else:
+                    report["unverified_members"] = [identity(i) for i in indices]
+                    packet = f"{code}-lamps-{first}"
+                    receipts = timed("field_calls", write_lamps, packet, snapshot, jobs)
+                if len(receipts) != len(jobs):
+                    raise ValueError("Missing scene member receipts")
+                missing = []
+                for i, (child, member, _), receipt in zip(indices, jobs, receipts, strict=True):
+                    if confirmed_member(child, member, receipt):
+                        room_batch.record(db, code, i, receipt)
+                        report["verified_writes"] += 1
+                        if report["verified_writes"] == 1:
+                            durations["to_first_verified_receipt"] = perf_counter_ns() - started
+                    else:
+                        room_batch.record(db, code, i, {"message": child, "status": "unverified"})
+                        missing.append(identity(i))
+                if missing:
+                    report["unverified_member"] = missing[0]
+                    if len(jobs) > 1:
+                        report["unverified_members"] = missing
                     raise ValueError("Child receipt not confirmed")
-                room_batch.record(db, code, i, receipt)
-                report["verified_writes"] += 1
-                if report["verified_writes"] == 1:
-                    durations["to_first_verified_receipt"] = perf_counter_ns() - started
                 del report["unverified_member"]
+                report.pop("unverified_members", None)
             readback(baseline)
             report["complete"] = report["at_goal"] == report["targets"] and report["other_properties_unchanged"]
             report["status"] = "verified" if report["complete"] else "readback_mismatch"
