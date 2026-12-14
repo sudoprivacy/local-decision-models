@@ -254,7 +254,7 @@ def test_group_one_packet_mixed_states_repeat_and_restore(lamp_group, monkeypatc
     assert send(reverse)["status"] == "verified"
     assert gw.mock_commands_sent == 2 and [n["params"] for n in lamps] == start
     for frame, goal in zip(frames, (True, False), strict=True):
-        assert frame == [{"id": lamp["id"], "nt": 2, "duration": 0, "set": {"p": goal}}
+        assert frame == [{"id": lamp["id"], "nt": 2, "set": {"p": goal}}
                          for lamp in lamps[1:]]
     with sqlite3.connect(directory / "state/trials.sqlite") as db:
         assert db.execute("SELECT sum(attempts) FROM trials").fetchone()[0] == 6
