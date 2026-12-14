@@ -1,0 +1,317 @@
+"""Bind a mentor decision to the office catalog and a future local time."""
+
+from dataclasses import dataclass
+from datetime import datetime, tzinfo
+import json
+
+from .booking_dates import dated_times, future_instant, reply_clock_evidence, _consistent_times
+
+
+def scene_catalog(scenes):
+    if not isinstance(scenes, list):
+        raise ValueError("expected a registered scene list")
+    catalog = {}
+    names = set()
+    for scene in scenes:
+        if not isinstance(scene, dict) or set(scene) != {"id", "name", "description"}:
+            raise ValueError("expected only registered scene metadata")
+        scene_id, name, description = (scene[key] for key in ("id", "name", "description"))
+        if not all(
+            isinstance(v, str) and v and v.strip() == v and v.isprintable()
+            for v in (scene_id, name, description)
+        ):
+            raise ValueError("incomplete registered scene")
+        if scene_id in catalog or name.strip() in names:
+            raise ValueError("duplicate registered scene")
+        names.add(name.strip())
+        catalog[scene_id] = (name, description)
+    return catalog
+
+
+def _function(name, description, fields):
+    return {
+        "type": "function",
+        "function": {
+            "name": name,
+            "description": description,
+            "parameters": {
+                "type": "object",
+                "properties": fields,
+                "required": list(fields),
+                "additionalProperties": False,
+            },
+        },
+    }
+
+
+@dataclass(frozen=True)
+class PendingTime:
+    owner: tuple[str, str]
+    original: str
+    operation: str
+    target: str
+    snapshot: str
+    times: tuple[str, str]
+    zone: tzinfo
+
+
+def _snapshot(record):
+    return json.dumps(record, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+
+
+def _targets(scenes, bookings):
+    catalog = scene_catalog(scenes)
+    targets = {}
+    for s in scenes:
+        targets[("create_booking", s["id"])] = (_snapshot(s), f"新增一笔「{s['name']}」预约，保留已有任务")
+    for job in bookings:
+        scene = catalog.get(job["scene_id"])
+        key = ("move_booking", job["id"])
+        if key in targets or not scene:
+            raise ValueError("invalid conversation booking directory")
+        targets[key] = (_snapshot([job, scene]), f"改动原定 {job['local_time']} 的「{scene[0]}」预约")
+    return targets
+
+
+def _call(calls):
+    if not isinstance(calls, list) or len(calls) != 1 or not isinstance(calls[0], dict):
+        return None, {}
+    fn = calls[0].get("function")
+    if calls[0].get("type") != "function" or not isinstance(fn, dict):
+        return None, {}
+    try:
+        args = json.loads(fn.get("arguments", ""))
+    except (ValueError, TypeError):
+        return None, {}
+    return (fn.get("name"), args) if isinstance(args, dict) else (None, {})
+
+
+def time_reply_request(raw, pending):
+    a, b = pending.times
+    messages = [
+        {
+            "role": "system",
+            "content": "员工在给一笔已绑定的预约补时间。只根据新答复判断。明确选定给出的某一时刻就调用 select_time。"
+            "答复犹豫选 clarify。解释、改变日期、时刻、场景或业务，暂停或撤回，均选 handoff。禁止替员工改动原业务。",
+        },
+        {"role": "user", "content": pending.original},
+        {"role": "assistant", "content": f"你指的是第一个时刻 {a}，还是第二个时刻 {b}？"},
+        {"role": "user", "content": raw},
+    ]
+    tools = [
+        _function(
+            "select_time", "选择问句里的一个时刻，继续原预约", {"position": {"type": "integer", "enum": [1, 2]}}
+        ),
+        _function("clarify", "继续等待明确时刻", {}),
+        _function("handoff", "将最新整句移交处理", {}),
+    ]
+    return messages, tools
+
+
+def _state_error(pending, owner, now, scenes, bookings):
+    if not isinstance(pending, PendingTime) or pending.owner != tuple(owner):
+        return "handoff"
+    target = _targets(scenes, bookings).get((pending.operation, pending.target))
+    if target is None or target[0] != pending.snapshot or now.utcoffset() is None:
+        return "stale"
+    return None
+
+
+def finish_reply(calls, raw, pending, owner, now, scenes, bookings):
+    error = _state_error(pending, owner, now, scenes, bookings)
+    if error:
+        return error, None
+    name, args = _call(calls)
+    if name != "select_time" or set(args) != {"position"}:
+        return ("clarify" if name == "clarify" and not args else "handoff"), None
+    position = args["position"]
+    if type(position) is not int or position not in (1, 2):
+        return "handoff", None
+    clock = pending.times[position - 1]
+    local_now = now.astimezone(pending.zone)
+    if clock not in _consistent_times(pending.times, reply_clock_evidence(raw, local_now)):
+        return "handoff", None
+    if future_instant(datetime.fromisoformat(clock), local_now) is None:
+        return "stale", None
+    return "propose", dated_proposal(pending.operation, pending.target, clock, scenes, bookings, local_now)
+
+
+def scene_prompt(name):
+    return f"现在运行已登记的「{name}」场景。"
+
+
+def dated_proposal(operation, target, clock, scenes, bookings, now):
+    instant = future_instant(datetime.fromisoformat(clock), now)
+    if instant is None:
+        raise ValueError("missing future instant")
+    trigger = "date:" + instant.isoformat()
+    if operation == "move_booking" and any(row["id"] == target for row in bookings):
+        return "cronjob_update", {"cron_id": target, "trigger": trigger}
+    if operation != "create_booking" or target not in scene_catalog(scenes):
+        raise ValueError("no matching registered scene")
+    name = scene_catalog(scenes)[target][0]
+    return "cronjob_create", {
+        "name": name[:80],
+        "trigger": trigger,
+        "prompt": scene_prompt(name),
+        "task_type": "agent",
+        "fresh_thread": False,
+    }
+
+
+def scope_request(raw, scenes, now):
+    choices = list(scene_catalog(scenes))
+    field = {"type": "string", "enum": choices}
+    context = {"当地时刻": now.isoformat(timespec="minutes"), "已有场景": scenes}
+    messages = [
+        {
+            "role": "system",
+            "content": "你在替员工决定是否办理未来一次场景执行。先判断用户要的是实际办理还是解释、写作。"
+            "委托在未来再执行一次场景，应新增独立的执行；只有用户明确指向要被替换的旧预约，才可改动那一笔。"
+            "一个已登记场景是可复用的配置，场景名本身不能指认有一笔旧预约要改。"
+            "如果要改期，请摘录用户原话里指向那笔原预约的文字。询问方法、代写、取消或其他请求交回完整对话。"
+            "只调用一个工具。\n" + json.dumps(context, ensure_ascii=False),
+        },
+        {"role": "user", "content": raw},
+    ]
+    return messages, [
+        _function("add_run", "以后到点再运行一次已登记场景", {"scene_id": field}),
+        _function(
+            "replace_run",
+            "变更原已预订的一次执行",
+            {
+                "scene_id": field,
+                "booking_reference": {
+                    "type": "string",
+                    "description": "逐字摘录原话中说明要更改一笔已有预约的短语",
+                },
+            },
+        ),
+        _function("handoff", "保留已有预约，由其他能力处理", {}),
+    ]
+
+
+def scope_target(calls, raw, scenes, bookings, chat):
+    name, args = _call(calls)
+    catalog = scene_catalog(scenes)
+    scene = args.get("scene_id")
+    if not isinstance(scene, str) or scene not in catalog:
+        return None
+    if name == "add_run" and set(args) == {"scene_id"}:
+        return "create_booking", scene
+    if name != "replace_run" or set(args) != {"scene_id", "booking_reference"}:
+        return None
+    quote = args["booking_reference"]
+    if not isinstance(quote, str) or not quote.strip() or quote not in raw or quote in catalog[scene][0]:
+        return None
+    choices = [job for job in bookings if job["scene_id"] == scene]
+    if len(choices) == 1:
+        return "move_booking", choices[0]["id"]
+    if not choices:
+        return None
+    messages = [
+        {
+            "role": "system",
+            "content": "只认领用户明确指认的一笔原预约。对象不唯一应移交。\n"
+            + json.dumps(choices, ensure_ascii=False),
+        },
+        {"role": "user", "content": raw},
+    ]
+    tools = [
+        _function(
+            "identify", "指明原预约", {"booking_id": {"type": "string", "enum": [j["id"] for j in choices]}}
+        ),
+        _function("handoff", "无法唯一认领", {}),
+    ]
+    chosen, values = _call(chat(messages, tools))
+    if (
+        chosen == "identify"
+        and set(values) == {"booking_id"}
+        and any(values["booking_id"] == j["id"] for j in choices)
+    ):
+        return "move_booking", values["booking_id"]
+    return None
+
+
+def start_dated_booking(raw, owner, now, scenes, bookings, chat):
+    """Offer a scoped date trigger or ask the one unresolved AM/PM question."""
+    if len(owner) != 2 or not all(isinstance(x, str) and x.strip() for x in owner):
+        raise ValueError("missing conversation owner")
+    times = dated_times(raw, now)
+    if not times:
+        return "handoff", None, None
+    messages, tools = scope_request(raw, scenes, now)
+    scope = scope_target(chat(messages, tools), raw, scenes, bookings, chat)
+    if scope is None:
+        return "handoff", None, None
+    op, target = scope
+    if len(times) == 2:
+        snapshot, _ = _targets(scenes, bookings)[op, target]
+        return "clarify", PendingTime(tuple(owner), raw, op, target, snapshot, times, now.tzinfo), None
+    return "propose", None, dated_proposal(op, target, times[0], scenes, bookings, now)
+
+
+def review_time_proposal(raw, prior, proposal, now, scenes, bookings, chat):
+    """Independently verify an already formed proposal. Review cannot introduce a write."""
+    if proposal is None:
+        return None
+    name, args = proposal
+    if name not in {"cronjob_create", "cronjob_update"}:
+        raise ValueError("expected one dated booking proposal")
+    description = {
+        "办理": "新增一笔、保留原预约" if name == "cronjob_create" else "变更一笔旧预约",
+        "当地时间": datetime.fromisoformat(args["trigger"].removeprefix("date:"))
+        .astimezone(now.tzinfo)
+        .isoformat(),
+        "对象": args.get("name", args.get("cron_id")),
+    }
+    description["当地参考时刻"] = now.isoformat(timespec="minutes")
+    if name == "cronjob_update":
+        matching = [job for job in bookings if job["id"] == args["cron_id"]]
+        if len(matching) != 1:
+            return None
+        job = matching[0]
+        description["对象"] = {
+            "预约": job["id"],
+            "场景": next(s["name"] for s in scenes if s["id"] == job["scene_id"]),
+            "原定时间": job["local_time"],
+        }
+    messages = [
+        {
+            "role": "system",
+            "content": "独立核对员工现在是否委托了这次数据库变更。"
+            "先理解整句是咨询、举例、要求文字，还是现在委托办理。若员工在最新答复中改为新增或改动，"
+            "也要核对类型与提议一致。只有实际委托的操作、时刻与对象逐项符合才接受。有疑义只移交。"
+            "以下是待复核的实际操作：" + json.dumps(description, ensure_ascii=False),
+        }
+    ]
+    if prior:
+        messages.extend([{"role": "user", "content": prior.original}, time_reply_request(raw, prior)[0][2]])
+    messages.append({"role": "user", "content": raw})
+    tools = [_function("accept", "逐项符合，可以办理", {}), _function("handoff", "交回处理，保留已有预约", {})]
+    verdict, arguments = _call(chat(messages, tools))
+    return proposal if verdict == "accept" and not arguments else None
+
+
+def booking_time_turn(raw, owner, now, scenes, bookings, chat, *, pending=None):
+    """Handle a routed future request or its next reply; chat returns actual tool_calls.
+
+    The host keeps pending only for this employee/thread. A handoff carries the
+    current user turn into ordinary handling. Only a proposal may enter native cron.
+    """
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("missing employee message")
+    if pending is None:
+        outcome, waiting, proposal = start_dated_booking(raw, owner, now, scenes, bookings, chat)
+    else:
+        error = _state_error(pending, owner, now, scenes, bookings)
+        if error:
+            return error, None, None
+        messages, tools = time_reply_request(raw, pending)
+        outcome, proposal = finish_reply(chat(messages, tools), raw, pending, owner, now, scenes, bookings)
+        waiting = pending if outcome == "clarify" else None
+    if proposal is not None:
+        proposal = review_time_proposal(raw, pending, proposal, now, scenes, bookings, chat)
+        if proposal is None:
+            return "handoff", None, None
+    return outcome, waiting, proposal

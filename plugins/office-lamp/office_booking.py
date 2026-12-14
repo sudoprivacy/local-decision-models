@@ -1,0 +1,275 @@
+"""Bridge a scored future turn to the employee's configured mentor and MossWork cron."""
+
+import asyncio
+import hashlib
+import json
+import logging
+import sqlite3
+from contextlib import closing
+from dataclasses import dataclass
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+from openai import APIError
+
+from langchain.agents.middleware import ModelResponse
+from langchain_core.messages import AIMessage
+from langgraph.constants import TAG_NOSTREAM
+
+from .booking_plan import PendingTime, booking_time_turn, scene_prompt
+from .lamp_review import _database
+from .office_scene_plan import catalog
+
+
+@dataclass
+class BookingTurn:
+    policy: dict
+    raw: str
+    message_id: str
+    history: list
+
+
+def pending_reply(history):
+    if history and isinstance(history[-1], AIMessage):
+        return history[-1].additional_kwargs.get("office_booking_time")
+
+
+def state_key(turn):
+    return turn.policy["actor"], turn.policy["thread"], turn.message_id
+
+
+def journal(turn, column, value=None):
+    """Keep the winning plan and final reply across retries or a failed DB readback."""
+    if column not in ("proposal", "answer"):
+        raise ValueError("invalid journal field")
+    path = _database()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    key = state_key(turn)
+    digest = hashlib.sha256(turn.raw.encode()).hexdigest()
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("""CREATE TABLE IF NOT EXISTS office_scene_bookings (
+            actor TEXT, thread TEXT, message TEXT, digest TEXT NOT NULL, proposal TEXT, answer TEXT,
+            PRIMARY KEY (actor,thread,message))""")
+        db.execute(
+            "INSERT OR IGNORE INTO office_scene_bookings(actor,thread,message,digest) VALUES (?,?,?,?)",
+            (*key, digest),
+        )
+        if value is not None:
+            db.execute(
+                f"UPDATE office_scene_bookings SET {column}=? WHERE actor=? AND thread=? AND message=? "
+                f"AND digest=? AND {column} IS NULL",
+                (json.dumps(value, ensure_ascii=False), *key, digest),
+            )
+        saved, entry = db.execute(
+            f"SELECT digest,{column} FROM office_scene_bookings WHERE actor=? AND thread=? AND message=?", key
+        ).fetchone()
+        if saved != digest:
+            raise ValueError("employee turn changed")
+        return json.loads(entry) if entry is not None else None
+
+
+def render(answer):
+    kwargs = {"office_booking_time": answer["pending"]} if "pending" in answer else {}
+    return ModelResponse(result=[AIMessage(content=answer["text"], additional_kwargs=kwargs)])
+
+
+def pending_time(data, owner, revision, zone):
+    if not data:
+        return None
+    if data["owner"] != list(owner) or data["catalog"] != revision or data["zone"] != zone.key:
+        raise ValueError("booking conversation or catalog changed")
+    return PendingTime(
+        owner, data["original"], data["operation"], data["target"], data["snapshot"], tuple(data["times"]), zone
+    )
+
+
+def scoped_jobs(rows, session, thread, scenes, now):
+    by_prompt = {scene_prompt(scene["name"]): scene["id"] for scene in scenes}
+    jobs = []
+    for row in rows:
+        trigger = row.get("trigger", "")
+        scene = by_prompt.get(row.get("prompt"))
+        if (
+            row.get("session_key") != session
+            or row.get("origin_thread_id") != thread
+            or not row.get("enabled")
+            or row.get("task_type") != "agent"
+            or row.get("fresh_thread") is not False
+            or not trigger.startswith("date:")
+            or scene is None
+        ):
+            continue
+        when = datetime.fromisoformat(trigger[5:])
+        if when.utcoffset() is not None and when > now:
+            jobs.append(
+                {
+                    "id": row["id"],
+                    "scene_id": scene,
+                    "local_time": when.astimezone(now.tzinfo).isoformat(timespec="minutes"),
+                }
+            )
+    return jobs
+
+
+def mentor_chat(model, messages, schema):
+    reply = model.bind_tools(schema, tool_choice="auto").invoke(messages, config={"tags": [TAG_NOSTREAM]})
+    if reply.invalid_tool_calls:
+        return []
+    return [
+        {"type": "function", "function": {"name": c["name"], "arguments": json.dumps(c["args"])}}
+        for c in reply.tool_calls
+    ]
+
+
+async def handle(turn, request, context, run_config):
+    try:
+        return await _handle(turn, request, context, run_config)
+    except (
+        ValueError,
+        KeyError,
+        TypeError,
+        RuntimeError,
+        OSError,
+        sqlite3.Error,
+        ImportError,
+        APIError,
+    ) as exc:
+        logging.getLogger(__name__).warning("Unable to verify scene booking (%s)", type(exc).__name__)
+        return render({"text": "暂时无法核实这笔预约。请在此对话的定时任务列表核对结果。"})
+
+
+async def _handle(turn, request, context, run_config):
+    owner = state_key(turn)[:2]
+    cfg = run_config.get("configurable") or {}
+    if (
+        not cfg.get("agent_id")
+        or not cfg.get("session_key")
+        or (str(cfg.get("user")), cfg.get("thread_id")) != owner
+    ):
+        raise ValueError("missing authenticated booking context")
+    answer = journal(turn, "answer")
+    if answer is not None and "job_id" not in answer:
+        return render(answer)
+    setting = turn.policy["scene_booking"]
+    zone = ZoneInfo(setting["timezone"])
+    now = datetime.now(zone)
+    directory = catalog(turn.policy)
+    scenes = directory["scenes"]
+    revision = directory["revision"]
+    session = cfg["session_key"]
+    tools = {tool.name: tool for tool in request.tools if hasattr(tool, "ainvoke")}
+    # Older native tools do not persist creation receipts. Do not replay a creation through them.
+    from octop.infra.cron.manager import CronCreateSpec
+
+    if not {"request_key", "origin_thread_id"} <= CronCreateSpec.__dataclass_fields__.keys():
+        raise RuntimeError("scheduler lacks thread-bound booking receipts")
+    key = hashlib.sha256(json.dumps(state_key(turn), ensure_ascii=False).encode()).hexdigest()
+    tool_config = {
+        **run_config,
+        "configurable": {**cfg, "cron_creation_request_key": key, "cron_origin_thread_id": owner[1]},
+    }
+
+    async def call(name, args, *, expected=None):
+        config = tool_config
+        if expected is not None:
+            config = {
+                **tool_config,
+                "configurable": {**tool_config["configurable"], "cron_expected_scene": expected},
+            }
+        result = json.loads(await tools[name].ainvoke(args, config=config))
+        if isinstance(result, dict) and "error" in result:
+            raise RuntimeError("native scheduler rejected request")
+        return result
+
+    if answer is not None:
+        rows = await call("cronjob_list", {})
+        active = scoped_jobs(rows, session, owner[1], scenes, now)
+        current = next((job for job in active if job["id"] == answer["job_id"]), None)
+        if current is None:
+            return render({"text": "原预约已处理，当前任务列表中没有这笔待执行的预约。"})
+        if current["local_time"] != answer["local_time"] or current["scene_id"] != answer["scene_id"]:
+            return render({"text": "原预约已发生变更，请在此对话的定时任务列表查看当前安排。"})
+        return render(answer)
+
+    record = journal(turn, "proposal")
+    if record is None:
+        pending = pending_time(pending_reply(turn.history), owner, revision, zone)
+        jobs = scoped_jobs(await call("cronjob_list", {}), session, owner[1], scenes, now)
+        if context is None or context.model_factory is None:
+            raise RuntimeError("mentor factory unavailable")
+        model = context.model_factory.get_chat_model(setting["mentor_model"], max_retries=0)
+
+        def chat(messages, schema):
+            return mentor_chat(model, messages, schema)
+
+        outcome, wait, proposal = await asyncio.to_thread(
+            booking_time_turn, turn.raw, owner, now, scenes, jobs, chat, pending=pending
+        )
+        if wait is not None:
+            data = dict(
+                owner=list(owner),
+                catalog=revision,
+                zone=zone.key,
+                original=wait.original,
+                operation=wait.operation,
+                target=wait.target,
+                times=list(wait.times),
+                snapshot=wait.snapshot,
+            )
+            options = [datetime.fromisoformat(v).strftime("%m-%d %H:%M") for v in wait.times]
+            record = {"answer": {"text": f"你指的是当地时间 {options[0]} 还是 {options[1]}？", "pending": data}}
+        elif outcome == "propose" and proposal:
+            name, args = proposal
+            expected = next((j for j in jobs if j["id"] == args.get("cron_id")), None)
+            record = {"name": name, "args": args, "expected": expected, "session": session, "catalog": revision}
+        else:
+            record = {"answer": {"text": "本次没有安排或修改场景预约。"}}
+        record = journal(turn, "proposal", record)
+    if "answer" in record:
+        return render(journal(turn, "answer", record["answer"]))
+    if record["session"] != session or record["catalog"] != revision:
+        raise ValueError("booking registration changed")
+    name, args = record["name"], record["args"]
+    when = datetime.fromisoformat(args["trigger"][5:])
+    if name == "cronjob_create":
+        if when <= datetime.now(zone):
+            raise ValueError("booking time passed")
+        created = await call(name, args)
+        ident = created["id"]
+    elif name == "cronjob_update":
+        ident = args["cron_id"]
+        row = await call("cronjob_get", {"cron_id": ident})
+        matching = scoped_jobs([row], session, owner[1], scenes, datetime.now(zone))
+        if not matching or matching[0]["scene_id"] != record["expected"]["scene_id"]:
+            raise ValueError("the intended booking changed")
+        if row["trigger"] != args["trigger"]:
+            if matching[0] != record["expected"] or when <= datetime.now(zone):
+                raise ValueError("booking time changed")
+            await call(name, args, expected=(owner[1], row["trigger"], row["prompt"]))
+    else:
+        raise ValueError("unsupported booking proposal")
+    saved = await call("cronjob_get", {"cron_id": ident})
+    if (
+        saved.get("origin_thread_id") != owner[1]
+        or saved["session_key"] != session
+        or not saved["enabled"]
+        or saved["task_type"] != "agent"
+        or saved["fresh_thread"] is not False
+        or not any(scene_prompt(s["name"]) == saved["prompt"] for s in scenes)
+        or any(saved.get(k) != v for k, v in args.items() if k != "cron_id")
+    ):
+        raise ValueError("booking readback differs from proposal")
+    local = when.astimezone(zone).strftime("%Y-%m-%d %H:%M")
+    verb = "已预约" if name == "cronjob_create" else "已改期"
+    return render(
+        journal(
+            turn,
+            "answer",
+            {
+                "job_id": ident,
+                "local_time": when.astimezone(zone).isoformat(timespec="minutes"),
+                "scene_id": next(s["id"] for s in scenes if scene_prompt(s["name"]) == saved["prompt"]),
+                "text": f"{verb}「{saved['name']}」于 {local}（{zone.key}）执行一次。任务编号 {ident}。",
+            },
+        )
+    )

@@ -31,8 +31,8 @@ def begin(policy, message, text):
 def finish(policy, message, event):
     key = policy["actor"], policy["thread"], message
     status, binding, before, after = "boundary", None, None, None
-    if event == "read":
-        status = "read"
+    if event in ("read", "booking"):
+        status = event
     elif isinstance(event, (list, tuple)) and len(event) == 4:
         status, binding, before, after = event
         if (status not in ("power", "restored") or not isinstance(binding, str) or not binding
@@ -43,7 +43,7 @@ def finish(policy, message, event):
         if status in ("power", "restored"):
             # Submission order cannot establish physical order for overlapping writes.
             overlap = db.execute("""SELECT 1 FROM room_power_history WHERE actor=? AND thread=? AND message<>?
-                AND (status='pending' OR (status<>'read' AND rowid >
+                AND (status='pending' OR (status NOT IN ('read','booking') AND rowid >
                 (SELECT rowid FROM room_power_history WHERE actor=? AND thread=? AND message=?))) LIMIT 1""",
                                  (*key, *key)).fetchone()
             if overlap:
@@ -59,7 +59,7 @@ def observed(policy, message, history_ids, labels):
     latest = None
     with closing(sqlite3.connect(_database())) as db:
         rows = db.execute("""SELECT message,status,binding,power_before,power_after FROM room_power_history
-            WHERE actor=? AND thread=? AND message<>? AND status<>'read' ORDER BY rowid DESC""",
+            WHERE actor=? AND thread=? AND message<>? AND status NOT IN ('read','booking') ORDER BY rowid DESC""",
                           (policy["actor"], policy["thread"], message))
         any_local_change = False
         for source, status, binding, before, after in rows:
@@ -84,7 +84,7 @@ def observed(policy, message, history_ids, labels):
                         latest = prior
                         events[prior] = (old, {"label": prior, "before": False, "after": True})
                     break
-                if saved[0] != "read":
+                if saved[0] not in ("read", "booking"):
                     break
     return events, latest
 

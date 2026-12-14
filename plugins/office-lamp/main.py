@@ -26,6 +26,8 @@ from moss_harness.middleware.runtime import runtime_config
 from moss_harness.plugins import AgentMiddleware
 from openai import APIError, BadRequestError
 
+from . import office_booking
+
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "host.docker.internal"}
 DEMO_OPEN_REQUESTS = {"打开办公室演示灯", "打开办公室的演示灯"}
 DEMO_RESTORE = "恢复办公室演示灯"
@@ -2010,6 +2012,8 @@ def _route_room_with_receipt(request, policy, text, message, history, timings, p
         return _route_room(request, policy, text, message, history, False, timings, phases, started)
     try:
         previous = room_power_history.begin(policy, message, text)
+        if previous == "booking":
+            return office_booking.BookingTurn(policy, text, message, history)
         if previous in ("power", "restored"):
             return chat_reply("已处理这条员工消息，原操作已有网关确认及读回。")
         if previous == "read":
@@ -2019,6 +2023,9 @@ def _route_room_with_receipt(request, policy, text, message, history, timings, p
     except (OSError, ValueError, sqlite3.Error):
         return chat_reply("无法匹配本次员工消息与现场回执记录。")
     reply = _route_room(request, policy, text, message, history, power_control, timings, phases, started)
+    if isinstance(reply, office_booking.BookingTurn):
+        room_power_history.finish(policy, message, "booking")
+        return reply
     msg = reply.result[0]
     extra = dict(msg.additional_kwargs)
     event = extra.pop("room_power_event", None)
@@ -2040,6 +2047,8 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
     groups_enabled = policy.get("room_batch_control") is True
     if not registered_model(request, policy):
         return chat_reply("此会话尚未连接登记的住宅模型。")
+    if policy.get("scene_booking") and office_booking.pending_reply(history):
+        return office_booking.BookingTurn(policy, text, message, history)
     phases["before_room_read"] = round((time.perf_counter() - started) * 1000)
     server_ms = {}
     snapshot = timed_call(timings, "room_read", read_status, policy, room=True, room_properties=True, timing_out=server_ms)
@@ -2074,6 +2083,8 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
         # Nested measurement from the provider; room_model is the full client round trip.
         phases["room_model_inference_ms"] = result["inference_ms"]
         target, action = result["target"], result["action"]
+        if action == "future_rule" and target in (None, "future_rule") and policy.get("scene_booking"):
+            return office_booking.BookingTurn(policy, text, message, history)
         if action == "clarify_scene":
             return chat_reply("你想现在运行哪个已登记的场景？", history_read=True)
         if target == "scene" and action == "run_scene":
@@ -3057,8 +3068,13 @@ def curtain_reply(response, frame):
 
 
 class LampTurn(AgentMiddleware):
+    def __init__(self, context=None):
+        self.context = context
+
     def wrap_model_call(self, request, handler):
         result = route(request)
+        if isinstance(result, office_booking.BookingTurn):
+            return asyncio.run(office_booking.handle(result, request, self.context, runtime_config(request)))
         if isinstance(result, ModelRequest):
             frame = result.system_message
             response = result.model.invoke([frame, *result.messages])
@@ -3067,6 +3083,8 @@ class LampTurn(AgentMiddleware):
 
     async def awrap_model_call(self, request, handler):
         result = await asyncio.to_thread(route, request)
+        if isinstance(result, office_booking.BookingTurn):
+            return await office_booking.handle(result, request, self.context, runtime_config(request))
         if isinstance(result, ModelRequest):
             frame = result.system_message
             response = await result.model.ainvoke([frame, *result.messages])
@@ -3075,4 +3093,4 @@ class LampTurn(AgentMiddleware):
 
 
 def setup(ctx):
-    ctx.middleware(LampTurn(), priority=100)
+    ctx.middleware(LampTurn(ctx), priority=100)

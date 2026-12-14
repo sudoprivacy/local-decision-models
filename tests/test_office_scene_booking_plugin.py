@@ -1,0 +1,205 @@
+"""Scheduled scene requests through the employee middleware with native MossWork jobs."""
+
+import asyncio
+from datetime import datetime, timedelta, timezone
+import importlib.util
+import json
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+
+import pytest
+
+pytest.importorskip("moss_harness")
+pytest.importorskip("recognizers_date_time")
+from langchain_core.messages import AIMessage, HumanMessage
+from octop.config import MossworkConfig
+from octop.infra.cron.delivery import CronDeliveryService, command_from_row
+from octop.infra.cron.manager import CronCreateSpec, CronManager
+from octop.infra.cron.tools import build_cronjob_tools
+from octop.infra.db.migrate import run_migrations
+from octop.infra.db.pool import SqlitePool
+from octop.infra.db.services import build_shared_services
+from octop.infra.errors import MossworkError
+from octop.infra.gateway.threads import ThreadRegistry
+from octop.infra.utils.paths import PathLayout
+from octop.infra.utils.ulid import new_ulid
+
+
+@pytest.fixture
+def plugin(monkeypatch, tmp_path):
+    path = Path(__file__).resolve().parents[1] / "plugins/office-lamp/main.py"
+    spec = importlib.util.spec_from_file_location(
+        "office_booking_plugin_test", path, submodule_search_locations=[str(path.parent)]
+    )
+    mod = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, mod)
+    spec.loader.exec_module(mod)
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    return mod
+
+
+@pytest.mark.asyncio
+async def test_employee_booking_survives_chat_switch_and_retry(plugin, monkeypatch, tmp_path):
+    if "origin_thread_id" not in CronCreateSpec.__dataclass_fields__:
+        pytest.skip("requires thread-bound native cron")
+    db = SqlitePool(tmp_path / "mosswork.db")
+    run_migrations(db)
+    services = build_shared_services(db=db, paths=PathLayout(tmp_path), config=MossworkConfig())
+    repos = services.repos
+    uid = repos.user_repo.create(username="synthetic", password_hash="unused", role="user")
+    aid = new_ulid()
+    repos.agent_repo.create(agent_id=aid, user_id=uid, name="synthetic agent")
+    registry = ThreadRegistry(session_repo=repos.session_repo, thread_repo=repos.thread_repo)
+    tid = await registry.get_or_create(
+        agent_id=aid, user_id=uid, channel_type="dashboard", channel_subject_id=str(uid)
+    )
+    session = registry.dashboard_key(agent_id=aid, user_id=uid)
+    gateway = SimpleNamespace(thread_registry=registry, require_session=lambda a, s: registry.get_session(s))
+    delivery = CronDeliveryService(gateway=gateway, agent_manager=SimpleNamespace(), repos=repos)
+    manager = CronManager(gateway=gateway, delivery_service=delivery, repos=repos, timezone="Asia/Shanghai")
+    await manager.boot(paused=True)
+    config = {"configurable": {"agent_id": aid, "thread_id": tid, "user": str(uid), "session_key": session}}
+    monkeypatch.setattr(plugin, "runtime_config", lambda r: config)
+    tools = build_cronjob_tools(manager)
+    scene = {"id": "leave", "name": "闭馆测试", "description": "合成场景", "steps": [], "revision": "a" * 64}
+    policy = dict(
+        actor=str(uid),
+        thread=tid,
+        room_advice=True,
+        room_lamp_control=True,
+        web_score_key_file="fixture",
+        registered_scenes=[scene],
+        scene_booking={"timezone": "Asia/Shanghai", "mentor_model": "local/mentor"},
+    )
+    binding = tmp_path / "employee.json"
+    binding.write_text(json.dumps(policy), encoding="utf8")
+    monkeypatch.setenv("MOSSWORK_LAMP_BINDING", str(binding))
+    observed = datetime.now(timezone.utc).isoformat()
+    snapshot = dict(
+        devices=[dict(label="灯1", product_type=3, demo_lamp=True, online=True, state={"power": False})],
+        observed_at=observed,
+    )
+    monkeypatch.setattr(plugin, "read_status", lambda *a, **k: snapshot)
+    room = Mock(model_name="home-decision-9b", openai_api_base="http://127.0.0.1:18769/v1")
+    room.invoke.return_value = AIMessage(
+        content=json.dumps(
+            dict(
+                mode="advice",
+                model="home-decision-9b",
+                executed=False,
+                inference_ms=7,
+                observed_at=observed,
+                target=None,
+                action="future_rule",
+            )
+        )
+    )
+    mentor = Mock()
+    raw = "明天七点再运行闭馆测试"
+    explicit = "明天下午七点再运行闭馆测试"
+    trace = []
+
+    def chat(schema, *, tool_choice):
+        def invoke(messages, config):
+            trace.append(messages[-1]["content"])
+            names = [s["function"]["name"] for s in schema]
+            if "select_time" in names:
+                name, args = "select_time", {"position": 2}
+            elif "accept" in names:
+                name, args = "accept", {}
+            else:
+                assert "add_run" in names
+                name, args = "add_run", {"scene_id": "leave"}
+            return AIMessage(content="", tool_calls=[dict(name=name, args=args, id="tool")])
+
+        return SimpleNamespace(invoke=invoke)
+
+    mentor.bind_tools.side_effect = chat
+    ctx = Mock()
+    ctx.model_factory.get_chat_model.return_value = mentor
+    middleware = plugin.LampTurn(ctx)
+    fallback = AsyncMock(side_effect=AssertionError("Unexpected generic agent fallback"))
+
+    async def turn(text, mid, prior=None):
+        request = SimpleNamespace(
+            state={"messages": [*(prior or []), HumanMessage(content=text, id=mid)]}, tools=tools, model=room
+        )
+        return (await middleware.awrap_model_call(request, fallback)).result[0]
+
+    try:
+        q = await turn(raw, "first")
+        assert "07:00" in q.content and "19:00" in q.content
+        assert not manager.list_by_agent(aid)
+        r = await turn("下午七点", "second", [HumanMessage(content=raw, id="first"), q])
+        jobs = manager.list_by_agent(aid)
+        assert len(jobs) == 1 and jobs[0].cron_id in r.content and "19:00" in r.content
+        assert jobs[0].origin_thread_id == tid
+        assert jobs[0].prompt == "现在运行已登记的「闭馆测试」场景。"
+        assert (await turn("下午七点", "second", [q])).content == r.content
+        direct = await turn(explicit, "third")
+        both = manager.list_by_agent(aid)
+        assert len(both) == 2 and all(row.origin_thread_id == tid for row in both)
+        assert any(row.cron_id in direct.content and row.cron_id != jobs[0].cron_id for row in both)
+        assert all(row.trigger == jobs[0].trigger for row in both)
+        assert raw in trace and explicit in trace and "下午七点" in trace
+        direct = await turn(explicit, "third")
+        assert len(manager.list_by_agent(aid)) == 2 and room.invoke.call_count == 2
+        other = "another-thread"
+        repos.thread_repo.insert(
+            thread_id=other, agent_id=aid, user_id=uid, channel_type="dashboard", session_key=session
+        )
+        await registry.rebind(session_key=session, thread_id=other, agent_id=aid)
+        command = command_from_row(jobs[0])
+        assert command.resolve_session(gateway).thread_id == tid
+        assert registry.get_session(session).thread_id == other
+
+        async def run_in_session(agent, key, action):
+            assert (agent, key) == (aid, session)
+            return await action()
+
+        gateway.run_in_session = run_in_session
+        fired = asyncio.Event()
+
+        async def accept_delivery(dispatch, destination):
+            assert dispatch.prompt == jobs[0].prompt and destination.thread_id == tid
+            fired.set()
+
+        delivered = AsyncMock(side_effect=accept_delivery)
+        monkeypatch.setattr(delivery, "_deliver_agent", delivered)
+        trigger = "date:" + (datetime.now(timezone.utc) + timedelta(seconds=1)).isoformat()
+        await manager.update(jobs[0].cron_id, trigger=trigger)
+        manager.resume()
+        await asyncio.wait_for(fired.wait(), timeout=8)
+        assert delivered.await_args.args[1].thread_id == tid
+        assert registry.get_session(session).thread_id == other
+        completed = manager.get(jobs[0].cron_id)
+        assert not completed.enabled and completed.last_status == "ok"
+        assert not repos.cron_repo.claim_thread_booking(completed)
+        await manager.reload_from_db()
+        assert delivered.await_count == 1
+        old_trigger = trigger
+        with pytest.raises(MossworkError, match="scheduled scene has changed"):
+            await manager.update(
+                jobs[0].cron_id,
+                name="conflicting update",
+                expected_scene=(tid, "wrong trigger", jobs[0].prompt),
+            )
+        assert manager.get(jobs[0].cron_id).trigger == old_trigger
+        await manager.delete(jobs[0].cron_id)
+        retry = await turn("下午七点", "second", [q])
+        assert "没有这笔待执行" in retry.content
+        assert len(manager.list_by_agent(aid)) == 1
+        repos.thread_repo.delete(tid)
+        with pytest.raises(ValueError, match="no longer available"):
+            await delivery.deliver(command)
+        assert delivered.await_count == 1
+        with pytest.raises(ValueError, match="no longer available"):
+            command.resolve_session(gateway)
+    finally:
+        for job in manager.list_by_agent(aid):
+            await manager.delete(job.cron_id)
+        await manager.shutdown()
+        await asyncio.sleep(0)
+        db.close()
