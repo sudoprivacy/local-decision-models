@@ -633,3 +633,33 @@ def test_typed_kelvin_room_sends_both_wordings_to_model_without_legacy_command_p
     assert plan["target"] == "灯1" and plan["action"] == "warmer"
     assert plan["room_kelvin"]["goal"] == 3500
     assert next(votes, None) is None
+
+
+@pytest.mark.parametrize(("raw", "returned"), [
+    ("打开阅读灯", "turn_on"), ("请关闭阅读灯。", "turn_off"),
+    ("请把阅读灯的亮度设为60%", "brighten"), ("阅读灯亮度减去10个点。", "dim"),
+])
+def test_employee_lamp_catalog_scores_raw_request_for_power_and_brightness(monkeypatch, raw, returned):
+    import home_room_selection as selection
+
+    def unexpected(*_args):
+        pytest.fail("Employee room consulted an old command-template helper")
+
+    for helper in ("lamp_setting", "named_lamp_power_observation"):
+        monkeypatch.setattr(selection, helper, unexpected)
+    room = {"observed_at": "2026-12-14T01:00:00Z", "devices": [
+        {"label": "灯1", "display_name": "阅读灯", "product_type": 3, "online": True,
+         "state": {"power": returned != "turn_on", "brightness_percent": 40}},
+    ]}
+    choices = iter(["灯1", returned])
+
+    def choose(state, question, options):
+        assert state["用户原话"] == raw
+        answer = next(choices)
+        assert answer in options
+        return answer, 2
+
+    result = selection.select_room_action(raw, room, choose, include_inventory=False, model_kelvin=True,
+                                          panel_purpose="operate")
+    assert (result["target"], result["action"], result["inference_ms"]) == ("灯1", returned, 4)
+    assert next(choices, None) is None

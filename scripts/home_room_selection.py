@@ -525,10 +525,9 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
                    for name, pt in kinds.items()):
                 state["各类型能力"][KINDS[kind]] += list(BACKLIGHT_OPERATIONS.values())
     inputs = {**state, "用户原话": text}
-    if model_kelvin:
-        from home_room_kelvin import kelvin_mentions
-    has_kelvin = model_kelvin and bool(kelvin_mentions(text))
-    setting = None if has_kelvin else lamp_setting(text)
+    # In the employee lamp-goals contract the scorer receives the raw request,
+    # room state and literal quantities. Keep the older adapters' input contract.
+    setting = None if model_kelvin else lamp_setting(text)
     named = unique_lamp(setting[0], state["设备"]) if setting else None
     if named:
         inputs["原话中精确点名的灯"] = {"网关名称或标签": setting[0], "设备标签": named}
@@ -618,7 +617,7 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
                     declined_kelvin = decision["action"] == "other"
                     if not declined_kelvin:
                         return {**decision, "inference_ms": elapsed + scope_ms}
-            lamp = None if has_kelvin else named_lamp_power_observation(text, target, state["设备"])
+            lamp = None if model_kelvin else named_lamp_power_observation(text, target, state["设备"])
             power = device.get("power")
             can_compare = power is True or (power is False and not model_kelvin and OPEN_KELVIN.fullmatch(text.strip()))
             if setting and target == named and device["在线"] is True and can_compare:
