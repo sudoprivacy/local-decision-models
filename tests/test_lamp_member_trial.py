@@ -78,6 +78,29 @@ class LampMemberComparisonTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Incomplete"):
             summarize(held, decisions[1:], membership, [])
 
+    def test_template_ablation_is_scoped_and_pairs_identical_rooms(self):
+        from types import SimpleNamespace
+        from compare_lamp_template_ablation import catalog_without_lamp_templates, compare as compare_templates
+
+        module = SimpleNamespace(lamp_setting=lambda *_: "level", named_lamp_power_observation=lambda *_: "on",
+                                 contact_observation=lambda *_: "contact")
+        with catalog_without_lamp_templates(module):
+            self.assertIsNone(module.lamp_setting("raw"))
+            self.assertIsNone(module.named_lamp_power_observation("raw", "target", {}))
+            self.assertEqual(module.contact_observation("raw"), "contact")
+        self.assertEqual(module.lamp_setting("raw"), "level")
+
+        observations = []
+        def submit(text, snapshot):
+            observations.append((text, json.dumps(snapshot, sort_keys=True)))
+            return {"answer": {"action": "clarify", "target": "clarify", "executed": False,
+                               "observed_at": snapshot["observed_at"], "inference_ms": 1}}
+        output = []
+        compare_templates(self.room, submit, lambda *_: None, output.append)
+        self.assertEqual(len(output), 88)
+        self.assertEqual(observations[::2], observations[1::2])
+        self.assertTrue(all(r["target_and_action_ok"] == (r["goal"] == "passive") for r in output))
+
     def test_field_tracer_preserves_parser_and_model_results(self):
         from types import SimpleNamespace
         from trace_lamp_member_advice import track
