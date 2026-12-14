@@ -256,6 +256,41 @@ def start_dated_booking(raw, owner, now, scenes, bookings, chat):
     return "propose", None, dated_proposal(op, target, times[0], scenes, bookings, now)
 
 
+def review_new_run(raw, now, scenes, chat):
+    """Read the original commission independently, without showing the proposed change."""
+    catalog = scene_catalog(scenes)
+    context = {"当地参考时刻": now.isoformat(timespec="minutes"), "已有场景": scenes}
+    messages = [
+        {"role": "system", "content": "读员工原话，识别这次要求交付什么。委托在将来执行已登记场景一次，"
+         "请选择 schedule_once 并从原话独立提取场景与当地执行时刻。"
+         "咨询方法、请你写文字或举例，交付的是文字，请选 answer_in_words。"
+         "改动或取消旧预约、没有委托、时间或对象不清楚，请选 other。"
+         "工具只记录你的判断。\n" + json.dumps(context, ensure_ascii=False)},
+        {"role": "user", "content": raw},
+    ]
+    # The examples distinguish asking someone to act from asking for words about acting.
+    # They use a separate fixture clock and scene. The actual request stays in its original role.
+    examples = [
+        ("请把后天下午两点的迎宾运行安排好。", "schedule_once"),
+        ("请教我如何把后天下午两点的迎宾运行安排好。", "answer_in_words"),
+        ("替我拟个通知，告诉大家后天下午两点运行迎宾。", "answer_in_words"),
+    ]
+    messages[0]["content"] += "\n以下对照只展示原话要求交付的结果，例句里的场景、时刻不参与本次预约：" + json.dumps(examples, ensure_ascii=False)
+    fields = {
+        "scene_id": {"type": "string", "enum": list(catalog)},
+        "local_time": {"type": "string", "description": "当地日期与时刻 YYYY-MM-DDTHH:MM，24 小时制"},
+    }
+    tools = [_function("schedule_once", "替员工安排一次将来的执行", fields),
+             _function("answer_in_words", "回答问题、写文字或说明方法", {}),
+             _function("other", "没有明确委托新增一次执行", {})]
+    verdict, args = _call(chat(messages, tools))
+    scene = args.get("scene_id")
+    if (verdict != "schedule_once" or set(args) != {"scene_id", "local_time"}
+            or not isinstance(scene, str) or scene not in catalog):
+        return None
+    return catalog[scene][0], args["local_time"]
+
+
 def review_time_proposal(raw, prior, proposal, now, scenes, bookings, chat):
     """Independently verify an already formed proposal. Review cannot introduce a write."""
     if proposal is None:
@@ -263,6 +298,15 @@ def review_time_proposal(raw, prior, proposal, now, scenes, bookings, chat):
     name, args = proposal
     if name not in {"cronjob_create", "cronjob_update"}:
         raise ValueError("expected one dated booking proposal")
+    if name == "cronjob_create" and prior is None:
+        when = datetime.fromisoformat(args["trigger"].removeprefix("date:")).astimezone(now.tzinfo)
+        reviewed = review_new_run(raw, now, scenes, chat)
+        if reviewed is None:
+            return None
+        scene_name, local_time = reviewed
+        if scene_prompt(scene_name) != args["prompt"] or scene_name[:80] != args["name"]:
+            return None
+        return proposal if local_time == when.replace(tzinfo=None).isoformat(timespec="minutes") else None
     description = {
         "办理": "新增一笔、保留原预约" if name == "cronjob_create" else "变更一笔旧预约",
         "当地时间": datetime.fromisoformat(args["trigger"].removeprefix("date:"))

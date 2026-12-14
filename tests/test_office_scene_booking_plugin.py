@@ -40,6 +40,36 @@ def plugin(monkeypatch, tmp_path):
     return mod
 
 
+@pytest.mark.parametrize(
+    ("name", "args", "accepted"),
+    [
+        ("schedule_once", {"scene_id": "close", "local_time": "2030-01-03T18:00"}, True),
+        ("schedule_once", {"scene_id": "close", "local_time": "2030-01-03T06:00"}, False),
+        ("schedule_once", {"scene_id": "open", "local_time": "2030-01-03T18:00"}, False),
+        ("schedule_once", {"scene_id": [], "local_time": "2030-01-03T18:00"}, False),
+        ("answer_in_words", {}, False),
+        ("accept", {}, False),
+    ],
+)
+def test_direct_booking_review_matches_independently_extracted_fields(plugin, name, args, accepted):
+    from importlib import import_module
+
+    plan = import_module(f"{plugin.__name__}.booking_plan")
+    scenes = [{"id": "close", "name": "闭馆", "description": "闭馆配置"},
+              {"id": "open", "name": "开馆", "description": "开馆配置"}]
+    proposal = ("cronjob_create", {"name": "闭馆", "prompt": plan.scene_prompt("闭馆"), "trigger": "date:2030-01-03T18:00:00+00:00"})
+    raw = "明天十八点运行闭馆"
+
+    def chat(messages, tools):
+        assert messages[-1] == {"role": "user", "content": raw}
+        assert "2030-01-03T18:00" not in messages[0]["content"]
+        assert all(tool["function"]["name"] != "accept" for tool in tools)
+        return [{"type": "function", "function": {"name": name, "arguments": json.dumps(args)}}]
+
+    now = datetime(2030, 1, 2, 10, tzinfo=timezone.utc)
+    assert (plan.review_time_proposal(raw, None, proposal, now, scenes, [], chat) == proposal) is accepted
+
+
 @pytest.mark.asyncio
 async def test_employee_booking_survives_chat_switch_and_retry(plugin, monkeypatch, tmp_path):
     if "origin_thread_id" not in CronCreateSpec.__dataclass_fields__:
@@ -130,6 +160,11 @@ async def test_employee_booking_survives_chat_switch_and_retry(plugin, monkeypat
                     name, args = "new_request", {}
                 else:
                     name, args = "select_time", {"position": 2}
+            elif "schedule_once" in names:
+                data = json.loads(messages[0]["content"].splitlines()[1])
+                reference = datetime.fromisoformat(data["当地参考时刻"])
+                target = (reference + timedelta(days=1)).replace(hour=19, minute=0, tzinfo=None)
+                name, args = "schedule_once", {"scene_id": "leave", "local_time": target.isoformat(timespec="minutes")}
             elif "accept" in names:
                 name, args = "accept", {}
             else:
