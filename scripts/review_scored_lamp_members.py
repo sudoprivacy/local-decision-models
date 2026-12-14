@@ -4,8 +4,7 @@ import json
 from collections import Counter, defaultdict
 from pathlib import Path
 
-from evaluate_lamp_member_setting import outcomes
-from home_lamp_member_setting import assemble_member_plan
+from home_lamp_member_setting import assemble_member_plan, outcomes
 from review_joint_lamp_proposals import agree, decide
 
 

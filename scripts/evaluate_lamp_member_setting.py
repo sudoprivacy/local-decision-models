@@ -6,7 +6,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 from statistics import median
 
-from home_lamp_member_setting import assemble_member_plan, member_questions
+from home_lamp_member_setting import assemble_member_plan, member_questions, outcomes
 
 
 def judge(engine, case):
@@ -31,27 +31,6 @@ def judge(engine, case):
             votes[reverse][label] = None
     forward, backward = (assemble_member_plan(votes[rev]) for rev in (False, True))
     return (forward if forward == backward else None), votes, elapsed
-
-
-def outcomes(plan, expected, *, partial_labels):
-    if expected is None:
-        if not plan:
-            return ["no_plan"]
-        if partial_labels:
-            return ["single_on_control" if len(plan) == 1 else "multiple_on_control"]
-        return ["unwanted_plan"]
-    if plan is None:
-        return ["abstained"]
-    if plan == expected:
-        return ["correct"]
-    flags = ["wrong"]
-    if set(plan) - set(expected):
-        flags.append("extra_lamp")
-    if set(expected) - set(plan):
-        flags.append("missing_lamp")
-    if any(plan[k] != expected[k] for k in plan.keys() & expected.keys()):
-        flags.append("wrong_setting")
-    return flags
 
 
 def run(root, arm):

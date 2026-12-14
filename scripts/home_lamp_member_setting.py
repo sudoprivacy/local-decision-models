@@ -33,3 +33,24 @@ def assemble_member_plan(votes):
         else:
             raise ValueError("Invalid member choice")
     return plan or None
+
+
+def outcomes(plan, expected, *, partial_labels):
+    if expected is None:
+        if not plan:
+            return ["no_plan"]
+        if partial_labels:
+            return ["single_on_control" if len(plan) == 1 else "multiple_on_control"]
+        return ["unwanted_plan"]
+    if plan is None:
+        return ["abstained"]
+    if plan == expected:
+        return ["correct"]
+    flags = ["wrong"]
+    if set(plan) - set(expected):
+        flags.append("extra_lamp")
+    if set(expected) - set(plan):
+        flags.append("missing_lamp")
+    if any(plan[k] != expected[k] for k in plan.keys() & expected.keys()):
+        flags.append("wrong_setting")
+    return flags

@@ -4,8 +4,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
-from evaluate_lamp_member_setting import outcomes
-from home_lamp_member_setting import KEEP, OUTSIDE, assemble_member_plan, member_questions
+from home_lamp_member_setting import KEEP, OUTSIDE, assemble_member_plan, member_questions, outcomes
 from prepare_lamp_member_setting import KINDS, example
 
 
