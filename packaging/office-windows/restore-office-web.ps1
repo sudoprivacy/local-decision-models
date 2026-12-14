@@ -1,5 +1,6 @@
 param(
     [switch]$InspectOnly,
+    [switch]$Continuous,
     [ValidateRange(0, 600)][int]$WaitSeconds = 420
 )
 $ErrorActionPreference = 'Stop'
@@ -45,6 +46,23 @@ $before = [ordered]@{
 }
 $before | ConvertTo-Json -Compress | Write-Output
 if ($InspectOnly) { return }
+if ($Continuous -and $task.Settings.ExecutionTimeLimit -ne 'PT0S') {
+    $action = @($task.Actions)
+    $python = Join-Path $env:USERPROFILE 'mw0011\runtime\python.exe'
+    $launcher = Join-Path $web 'office-web.py'
+    if ($action.Count -ne 1 -or $action[0].Execute.Trim('"') -ne $python -or
+        $action[0].Arguments -notin @("-B $launcher serve", ('-B "{0}" serve' -f $launcher))) {
+        throw 'The scheduled action does not match the native office web server.'
+    }
+    $settings = $task.Settings
+    $settings.ExecutionTimeLimit = 'PT0S'
+    Set-ScheduledTask -TaskPath '\' -TaskName $taskName -Settings $settings -ErrorAction Stop | Out-Null
+    $task = Get-ScheduledTask -TaskPath '\' -TaskName $taskName -ErrorAction Stop
+    if ($task.Settings.ExecutionTimeLimit -ne 'PT0S') {
+        throw 'Task Scheduler did not retain continuous execution for the office web server.'
+    }
+    Write-Output 'ORIGINAL_WEB_TASK_CONTINUOUS'
+}
 if ($ready -and $task.State -eq 'Running') {
     Write-Output 'OFFICE_WEB_ALREADY_READY'
     return
