@@ -295,6 +295,53 @@ def review_new_run(raw, now, scenes, chat):
     return (catalog[scene][0], times[0]) if len(times) == 1 else None
 
 
+def review_move_reply(raw, prior, scenes, bookings, chat):
+    """Reconstruct the amended booking from the conversation, without showing the first decision."""
+    catalog = scene_catalog(scenes)
+    choices = {
+        job["id"]: {"场景": catalog[job["scene_id"]][0], "原定时间": job["local_time"]}
+        for job in bookings if job["scene_id"] in catalog
+    }
+    if prior.target not in choices:
+        return None
+    # A later answer about AM/PM can complete either an instruction or a draft.
+    # Read the original commission in isolation before using that answer.
+    purpose = [
+        {"role": "system", "content": "员工交给你的第一项工作是什么？请按最终交付物只选一个工具。"
+         "例如，替我编辑一段关于调课的消息，交付物是文字；请把已订的课换一天，交付物是修改后的预约。"
+         "原句里面转述的命令是代写内容时，按整句要求选文字。"},
+        {"role": "user", "content": prior.original},
+    ]
+    tools = [
+        _function("change_existing_booking", "实际变更一笔已有预约", {}),
+        _function("supply_words", "答疑、举例、写作或转述", {}),
+        _function("other", "其他用途或要求不明确", {}),
+    ]
+    if _call(chat(purpose, tools)) != ("change_existing_booking", {}):
+        return None
+    messages = time_reply_request(raw, prior)[0]
+    messages[0] = {
+        "role": "system",
+        "content": "分别判断两句话。先从第一句话判断员工要你交付的是预约变更，还是一段文字。"
+        "请你改动预约、再回答早晚，是在办理改期。请你写邮件或解释如何改动、再提供时间，是在完善文字。"
+        "即使两句拼起来包含完整场景和时间，写作或咨询也只调用 answer_in_words。"
+        "确实委托改期才独立选出原预约和员工选定的当地时刻。若员工撤回、另有要求或没有选定，交回对话。"
+        "可用的原预约如下。\n" + json.dumps(choices, ensure_ascii=False),
+    }
+    tools = [
+        _function("reschedule", "员工委托将已有预约改到选定时刻", {
+            "booking_id": {"type": "string", "enum": list(choices)},
+            "local_time": {"type": "string", "enum": list(prior.times)},
+        }),
+        _function("answer_in_words", "员工索要的是文字、举例或解释", {}),
+        _function("handoff", "没有唯一明确的改期委托", {}),
+    ]
+    name, fields = _call(chat(messages, tools))
+    if name == "reschedule" and set(fields) == {"booking_id", "local_time"}:
+        return fields["booking_id"], fields["local_time"]
+    return None
+
+
 def review_time_proposal(raw, prior, proposal, now, scenes, bookings, chat):
     """Independently verify an already formed proposal. Review cannot introduce a write."""
     if proposal is None:
@@ -302,6 +349,13 @@ def review_time_proposal(raw, prior, proposal, now, scenes, bookings, chat):
     name, args = proposal
     if name not in {"cronjob_create", "cronjob_update"}:
         raise ValueError("expected one dated booking proposal")
+    if name == "cronjob_update" and prior is not None:
+        when = datetime.fromisoformat(args["trigger"].removeprefix("date:")).astimezone(prior.zone)
+        local = when.replace(tzinfo=None).isoformat(timespec="minutes")
+        if prior.operation != "move_booking" or prior.target != args["cron_id"] or local not in prior.times:
+            return None
+        reviewed = review_move_reply(raw, prior, scenes, bookings, chat)
+        return proposal if reviewed == (prior.target, local) else None
     if name == "cronjob_create" and prior is None:
         when = datetime.fromisoformat(args["trigger"].removeprefix("date:")).astimezone(now.tzinfo)
         reviewed = review_new_run(raw, now, scenes, chat)

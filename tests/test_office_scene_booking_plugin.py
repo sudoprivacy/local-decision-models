@@ -97,6 +97,46 @@ def test_booking_review_resolves_quoted_calendar_time(plugin, phrase, expected):
     assert plan.review_new_run(raw, now, [scene], chat) == (("闭馆", expected) if expected else None)
 
 
+@pytest.mark.parametrize(("tool", "job_id", "hour", "accepted"), [
+    ("reschedule", "j1", "18:00", True),
+    ("reschedule", "j2", "18:00", False),
+    ("reschedule", "j1", "06:00", False),
+    ("handoff", "j1", "18:00", False),
+    ("supply_words", "j1", "18:00", False),
+])
+def test_move_reply_checks_booking_and_time_independently(plugin, tool, job_id, hour, accepted):
+    from importlib import import_module
+
+    plan = import_module(f"{plugin.__name__}.booking_plan")
+    now = datetime(2030, 1, 2, 10, tzinfo=timezone.utc)
+    scene = {"id": "close", "name": "闭馆", "description": "闭馆配置"}
+    jobs = [
+        {"id": "j1", "scene_id": "close", "local_time": "2030-01-04T18:00"},
+        {"id": "j2", "scene_id": "close", "local_time": "2030-01-05T18:00"},
+    ]
+    times = ("2030-01-03T06:00", "2030-01-03T18:00")
+    original, reply = "把四号闭馆的预约挪到明天六点。", "下午那个。"
+    if tool == "supply_words":
+        original = "写一封通知，说把四号闭馆的预约挪到明天六点。"
+    prior = plan.PendingTime(("user", "thread"), original, "move_booking", "j1", "snapshot", times, timezone.utc)
+    proposal = plan.dated_proposal("move_booking", "j1", times[1], [scene], jobs, now)
+
+    def chat(messages, tools):
+        if tools[0]["function"]["name"] == "change_existing_booking":
+            assert messages[1:] == [{"role": "user", "content": original}]
+            purpose = "supply_words" if tool == "supply_words" else "change_existing_booking"
+            return [{"type": "function", "function": {"name": purpose, "arguments": "{}"}}]
+        assert tool != "supply_words"
+        assert [m["content"] for m in messages if m["role"] == "user"] == [original, reply]
+        fields = tools[0]["function"]["parameters"]["properties"]
+        assert fields["booking_id"]["enum"] == ["j1", "j2"]
+        assert fields["local_time"]["enum"] == list(times)
+        args = {"booking_id": job_id, "local_time": f"2030-01-03T{hour}"} if tool == "reschedule" else {}
+        return [{"type": "function", "function": {"name": tool, "arguments": json.dumps(args)}}]
+
+    assert (plan.review_time_proposal(reply, prior, proposal, now, [scene], jobs, chat) == proposal) is accepted
+
+
 @pytest.mark.asyncio
 async def test_employee_booking_survives_chat_switch_and_retry(plugin, monkeypatch, tmp_path):
     if "origin_thread_id" not in CronCreateSpec.__dataclass_fields__:
