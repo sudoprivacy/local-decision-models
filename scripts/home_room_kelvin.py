@@ -5,20 +5,45 @@ from decimal import Decimal
 
 # One-to-one character folding preserves the span in the original message.
 _FOLD = str.maketrans("０１２３４５６７８９，．＋－−ＫｋK", "0123456789,.+--KkK")
-_AMOUNT = re.compile(
-    r"(?<![0-9a-zA-Z.,+负\-])(?P<number>[+\-]?(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)"
-    r"(?:\.[0-9]+)?(?:[eE][+\-]?[0-9]+)?)\s*(?:[Kk](?![A-Za-z0-9])|开尔文)"
+_HAN_DIGITS = "一二三四五六七八九"
+_HAN_NUMBER = _HAN_DIGITS + "两零〇十百千万亿点"
+_HAN_PLACES = re.compile(
+    rf"([{_HAN_DIGITS}])千(?:([{_HAN_DIGITS}])百)?(零)?(?:([{_HAN_DIGITS}])十)?([{_HAN_DIGITS}])?"
 )
+_AMOUNT = re.compile(
+    rf"(?<![0-9a-zA-Z.,+负負{_HAN_NUMBER}\-])"
+    r"(?:(?P<number>[+\-]?(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?(?:[eE][+\-]?[0-9]+)?)"
+    rf"|(?P<words>[{_HAN_NUMBER}]+))\s*(?:[Kk](?![A-Za-z0-9])|开尔文(?![A-Za-z0-9]))"
+)
+
+
+def _chinese_kelvin(words):
+    # Explicit thousands, hundreds and tens. An omitted place needs 零;
+    # colloquial shorthand such as 三千五 has no unambiguous literal value.
+    places = _HAN_PLACES.fullmatch(words.replace("两千", "二千").replace("两百", "二百"))
+    if not places:
+        return None
+    thousands, hundreds, zero, tens, ones = places.groups()
+    gap = (not hundreds and (tens or ones)) or (hundreds and not tens and ones)
+    if bool(zero) != bool(gap):
+        return None
+    value = sum(("零" + _HAN_DIGITS).index(digit) * place
+                for digit, place in zip((thousands, hundreds, tens, ones), (1000, 100, 10, 1)) if digit)
+    return value if 2700 <= value <= 6500 else None
 
 
 def kelvin_mentions(text):
     mentions = []
     for match in _AMOUNT.finditer(text.translate(_FOLD)):
-        number = match["number"].replace(",", "")
-        # Keep invalid amounts visible as possible referents without expanding exponents.
-        value = Decimal(number) if len(number) <= 15 and "e" not in number.lower() else None
-        valid = value is not None and 2700 <= value <= 6500 and value == value.to_integral_value()
-        mentions.append((text[match.start():match.end()], int(value) if valid else None))
+        if match["words"] is not None:
+            amount = _chinese_kelvin(match["words"])
+        else:
+            number = match["number"].replace(",", "")
+            # Keep invalid amounts visible without expanding an exponent.
+            value = Decimal(number) if len(number) <= 15 and "e" not in number.lower() else None
+            valid = value is not None and 2700 <= value <= 6500 and value == value.to_integral_value()
+            amount = int(value) if valid else None
+        mentions.append((text[match.start():match.end()], amount))
     return mentions
 
 
