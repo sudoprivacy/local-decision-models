@@ -35,27 +35,27 @@ def test_latest_undo_requires_a_receipt_and_matching_state():
     assert purpose.select_purpose_action(RAW, ROOM, [changed], "灯1", choose)["action"] == "unavailable"
 
 
-@pytest.mark.parametrize(("vote", "proposal", "expected", "elapsed"), [
+@pytest.mark.parametrize(("vote", "target", "expected", "elapsed"), [
     (False, None, "hold", 5),
-    (True, ("room", "list_devices"), "list_devices", 12),
-    (True, ("灯1", "turn_on"), "hold", 12),
-    (True, ("灯1", "list_devices"), "hold", 12),
+    (True, purpose.ROOM_INVENTORY, "list_devices", 12),
+    (True, "灯1", "hold", 12),
+    (True, None, "hold", 12),
 ])
-def test_inventory_review_requires_both_votes_and_cannot_escalate_a_hold(
-        monkeypatch, vote, proposal, expected, elapsed):
+def test_inventory_review_checks_only_registered_targets(vote, target, expected, elapsed):
+    raw = "  请解释关闭背光后房间里还有哪些设备。  "
     intent = Mock(side_effect=[("hold", 2), (vote, 3)])
-    operational = Mock()
-    select = Mock(return_value={"target": proposal[0], "action": proposal[1], "inference_ms": 7}
-                  if proposal else None)
-    monkeypatch.setattr(purpose, "select_room_action", select)
-    result = purpose.select_purpose_action(RAW, ROOM, COMPLETED, "灯1", operational,
+    choose = Mock(side_effect=[(target, 7)])
+    result = purpose.select_purpose_action(raw, ROOM, COMPLETED, "灯1", choose,
                                           choose_purpose=intent, review_inventory=True)
     assert (result["action"], result["inference_ms"]) == (expected, elapsed)
-    assert all(call.args[0]["员工原话"] == RAW for call in intent.call_args_list)
+    assert all(call.args[0]["员工原话"] == raw for call in intent.call_args_list)
     if vote:
-        select.assert_called_once_with(RAW, ROOM, operational, include_inventory=True, include_groups=True)
+        choose.assert_called_once()
+        inputs, _, options = choose.call_args.args
+        assert inputs["用户原话"] == raw
+        assert set(options) == {"灯1", purpose.ROOM_INVENTORY, None}
     else:
-        select.assert_not_called()
+        choose.assert_not_called()
 
 
 def test_separate_purpose_adapter_handles_receipts_without_operational_votes():

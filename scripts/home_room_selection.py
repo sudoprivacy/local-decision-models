@@ -513,6 +513,27 @@ def read_selected_device(text, target, state, kinds, choose, elapsed):
     return result
 
 
+TARGET_QUESTION = "根据全室状态，应该针对哪台设备，还是需要其他处理？"
+
+
+def device_target_options(state):
+    devices = {}
+    for label, row in state["设备"].items():
+        alias = row.get("网关名称", label)
+        display = label if alias == label else f"{alias}（{label}）"
+        devices[label] = "选择" + display
+    return devices
+
+
+def room_inventory_vote(inputs, devices, choose):
+    scopes = {**devices, ROOM_INVENTORY: "列出房间内已登记的设备清单",
+              None: "其他处理：需要澄清、设置未来规则或没有合适能力"}
+    scope, elapsed = choose(inputs, TARGET_QUESTION, scopes)
+    if scope not in scopes:
+        raise ValueError("unknown room scope")
+    return scope, elapsed
+
+
 def select_room_action(text, snapshot, choose, *, include_inventory=True, include_groups=False,
                        completed_power_changes=None, latest_change=None, ground_kelvin=False, choose_pair=None,
                        panel_purpose=None, lamp_members=False, member_batch=None, use_member_direction=False,
@@ -531,12 +552,7 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
     named = unique_lamp(setting[0], state["设备"]) if setting else None
     if named:
         inputs["原话中精确点名的灯"] = {"网关名称或标签": setting[0], "设备标签": named}
-    devices = {}
-    for label, row in state["设备"].items():
-        alias = row.get("网关名称", label)
-        display = label if alias == label else f"{alias}（{label}）"
-        devices[label] = "选择" + display
-    question = "根据全室状态，应该针对哪台设备，还是需要其他处理？"
+    devices = device_target_options(state)
     scope_ms = 0
     groups_available = include_groups and bool(room_power_groups(snapshot))
     if completed_power_changes is not None:
@@ -579,9 +595,7 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
     if include_inventory:
         # The head has 16 slots. Score room scope against visible devices,
         # then use the original target distribution for all device requests.
-        scopes = {**devices, ROOM_INVENTORY: "列出房间内已登记的设备清单",
-                  None: "其他处理：需要澄清、设置未来规则或没有合适能力"}
-        scope, elapsed_scope = choose(inputs, question, scopes)
+        scope, elapsed_scope = room_inventory_vote(inputs, devices, choose)
         scope_ms += elapsed_scope
         if scope == ROOM_INVENTORY:
             return {"target": "room", "action": "list_devices", "inference_ms": scope_ms}
@@ -590,9 +604,7 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
                 return {"target": None, "action": "clarify", "inference_ms": scope_ms}
             if scope in kinds:
                 return read_selected_device(text, scope, state, kinds, choose, scope_ms)
-        if scope not in scopes:
-            raise ValueError("unknown room scope")
-    target, elapsed = choose(inputs, question, {**devices, **SPECIAL})
+    target, elapsed = choose(inputs, TARGET_QUESTION, {**devices, **SPECIAL})
     action = target
     declined_kelvin = False
     if target in kinds:

@@ -2,7 +2,7 @@
 
 from home_power_reference import _resolve, named_reference_question
 from home_recovery_review import indexed_power_changes
-from home_room_selection import room_state, select_room_action
+from home_room_selection import ROOM_INVENTORY, device_target_options, room_inventory_vote, room_state, select_room_action
 from home_room_write_intent import ground_curtain_position
 
 PURPOSES = {
@@ -90,7 +90,7 @@ def select_purpose_action(text, room, completed, latest, choose, *, choose_purpo
                           ground_panel=False, lamp_members=False, review_inventory=False, member_batch=None,
                           use_member_direction=False, score_reads_together=False, brightness_request=None, group_pair=None,
                           direction_pair=None, model_kelvin=False):
-    room_state(room)
+    state, _ = room_state(room)
     devices, receipts = indexed_power_changes(room["devices"], completed, latest)
     intent = choose_purpose or choose
     purpose, elapsed = intent(*purpose_question(text))
@@ -104,10 +104,11 @@ def select_purpose_action(text, room, completed, latest, choose, *, choose_purpo
         wants_inventory, cost = intent(*inventory_question(text))
         elapsed += cost
         if wants_inventory is True:
-            plan = select_room_action(text, room, choose, include_inventory=True, include_groups=True)
-            elapsed += plan["inference_ms"]
-            if (plan.get("target"), plan["action"]) == ("room", "list_devices"):
-                return {**plan, "inference_ms": elapsed}
+            # The only possible override of help or hold is a whole-room inventory read.
+            target, cost = room_inventory_vote({**state, "用户原话": text}, device_target_options(state), choose)
+            elapsed += cost
+            if target == ROOM_INVENTORY:
+                return {"target": "room", "action": "list_devices", "inference_ms": elapsed}
     if purpose == "help":
         topic, cost = intent(*help_question(text))
         return {"target": None, "action": "help_request", "topic": topic, "inference_ms": elapsed + cost}
