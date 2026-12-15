@@ -30,6 +30,10 @@ def power_tables(db):
     db.execute("CREATE TABLE IF NOT EXISTS absolute_superseded (trial TEXT PRIMARY KEY, previous TEXT NOT NULL)")
 
 
+class PriorPowerPending(ValueError):
+    """The gateway acknowledged a prior request but its readback did not match."""
+
+
 def previous_trial(field, db, policy):
     binding = policy.binding()
     db.execute("CREATE TABLE IF NOT EXISTS lamp_bindings(binding TEXT PRIMARY KEY, physical TEXT NOT NULL)")
@@ -45,6 +49,9 @@ def previous_trial(field, db, policy):
                    and previous["binding"] == binding)
         expired = previous["phase"] == "prepared" and time.time() >= previous["expires"]
         if not (applied or expired):
+            if (previous["phase"] == "manual_recovery" and previous["binding"] == binding
+                    and previous["ack"] == 1 and previous["error"] == "lamp_readback_mismatch"):
+                raise PriorPowerPending("Earlier field operation unresolved")
             raise ValueError("Earlier field operation unresolved")
     return previous
 

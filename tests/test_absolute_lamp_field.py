@@ -510,6 +510,34 @@ def test_group_failure_and_no_resend(lamp_group, monkeypatch, problem):
     assert gw.mock_commands_sent == 0
 
 
+def test_prior_mismatch_rolls_back_all_reservations_and_identifies_only_that_lamp(lamp_group, monkeypatch):
+    gw, lamps, payload, send, _, directory = lamp_group
+    respond = gw.respond
+
+    def partial(frame):
+        reply = respond(frame)
+        if frame["method"] == "gateway_set.prop":
+            lamps[-1]["params"]["p"] = False
+        return reply
+
+    monkeypatch.setattr(gw, "respond", partial)
+    first = send(payload("before", True))
+    assert first["status"] == "requires_review" and gw.mock_commands_sent == 1
+    monkeypatch.setattr(gw, "respond", respond)
+    request = payload("later", False)
+    with sqlite3.connect(directory / "state/trials.sqlite") as db:
+        def records():
+            return [db.execute("SELECT * FROM " + name + " ORDER BY rowid").fetchall()
+                    for name in ("trials", "lamp_power_groups", "absolute_power_messages")]
+        baseline = records()
+        for _ in range(2):
+            assert send(request) == dict(message="later", status="previous_power_unresolved",
+                                         blocked_member=request["advice"]["members"][-1]["message"], executed=False)
+            assert records() == baseline
+            assert [n["params"]["p"] for n in lamps] == [True, True, True, False]
+            assert gw.mock_commands_sent == 1
+
+
 def test_group_abandoned_after_dispatch_is_not_repeated(lamp_group, monkeypatch):
     gw, lamps, payload, send, legacy, directory = lamp_group
     request = payload("crash", True)

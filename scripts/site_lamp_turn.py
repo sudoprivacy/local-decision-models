@@ -667,6 +667,16 @@ def absolute_lamp_group_turn(config, request, call_device, still_enrolled, read=
                              str(advice["issued_at"] + 120))
     except (OSError, ValueError, subprocess.TimeoutExpired):
         return pending
+    if not isinstance(result, dict):
+        return pending
+    if (set(result) == {"group", "blocked_member", "status", "executed"}
+            and result["group"] == group and result["status"] == "previous_power_unresolved"
+            and result["executed"] is False):
+        for target, member in zip(command["members"], members, strict=True):
+            if target["message"] == result["blocked_member"]:
+                return {"message": message, "status": "previous_power_unresolved",
+                        "blocked_member": member["message"], "executed": False}
+        return pending
     if (result.get("group") != group or result.get("status") not in ("verified", "requires_review")
             or not isinstance(result.get("members"), list) or len(result["members"]) != len(members)):
         return pending

@@ -8,7 +8,16 @@ import time
 from ldm.yeelight import YeelightReader
 from ldm.yeelight_room import read_room_after_write
 
-from absolute_lamp import power_tables, previous_trial, reserve_power
+from absolute_lamp import PriorPowerPending, power_tables, previous_trial, reserve_power
+
+
+class GroupReservationBlocked(ValueError):
+    """An earlier trial stopped reservation, before this packet could be sent."""
+
+    def __init__(self, group, member):
+        super().__init__("Prior lamp operation unresolved")
+        self.group = group
+        self.member = member
 
 
 class RoomSample:
@@ -115,7 +124,11 @@ def set_group_power(field, token, request, offsets, enrollment_active):
             nodes = []
             for member, policy, state in zip(members, policies, initial):
                 goal = member["goal"]
-                previous = previous_trial(field, db, policy)
+                try:
+                    previous = previous_trial(field, db, policy)
+                except PriorPowerPending as exc:
+                    # Leave the transaction by exception so earlier reservations roll back.
+                    raise GroupReservationBlocked(group, member["message"]) from exc
                 trial = reserve_power(field, db, policy, member["message"], member["context"], state, goal, previous)
                 trials.append(trial)
                 if trial[0] is not None:

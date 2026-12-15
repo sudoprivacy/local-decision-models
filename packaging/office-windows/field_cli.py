@@ -38,7 +38,7 @@ class InitialLampRead:
 
 def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_ack_reader=None):
     if args[:1] == ["set-group-power"]:
-        from group_lamp_power import set_group_power
+        from group_lamp_power import GroupReservationBlocked, set_group_power
 
         try:
             if len(args) != 3 or group_enrolled is None:
@@ -46,6 +46,10 @@ def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_a
             deadline = int(args[2])
             receipt = set_group_power(field, sys.stdin.readline().rstrip("\r\n"), json.loads(args[1]),
                                       READBACK_OFFSETS_SECONDS, lambda: time.time() <= deadline and group_enrolled())
+        except GroupReservationBlocked as blocked:
+            print(json.dumps({"group": blocked.group, "blocked_member": blocked.member,
+                              "status": "previous_power_unresolved", "executed": False}))
+            return 0
         except (ValueError, field.DomainError, OSError, sqlite3.Error):
             print(json.dumps({"error_code": "lamp_group_unresolved"}))
             return 1
