@@ -304,6 +304,22 @@ def verify_property(key_file, advice, context, text):
     return advice
 
 
+def _kelvin_words(goal):
+    """Spell an already validated four-digit goal for independent receipt verification."""
+    digits = "零一二三四五六七八九"
+    words = []
+    gap = False
+    for digit, unit in zip(str(goal), ("千", "百", "十", "")):
+        if digit == "0":
+            gap = True
+            continue
+        if gap:
+            words.append("零")
+            gap = False
+        words.append(digits[int(digit)] + unit)
+    return "".join(words)
+
+
 def verify_room_kelvin(key_file, advice, context, text):
     fields = {"target", "name", "property", "before", "goal", "kelvin_literal"}
     domain = ROOM_KELVIN
@@ -321,8 +337,16 @@ def verify_room_kelvin(key_file, advice, context, text):
         raise ValueError("Invalid grounded room color temperature")
     token = unicodedata.normalize("NFKC", literal).replace("−", "-")
     match = re.fullmatch(r"([+\-]?(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?)\s*(?:[Kk]|开尔文)", token)
+    han = "一二两三四五六七八九十百千万亿零〇点"
+    boundary = rf"(?<![0-9a-zA-Z.,+负負{han}\-])"
     raw = unicodedata.normalize("NFKC", text).replace("−", "-")
-    whole_amount = re.search(r"(?<![0-9a-zA-Z.,+负\-])" + re.escape(token) + r"(?![A-Za-z0-9])", raw)
-    if not match or not whole_amount or Decimal(match[1].replace(",", "")) != advice["goal"]:
+    whole_amount = re.search(boundary + re.escape(token) + r"(?![A-Za-z0-9])", raw)
+    if match:
+        matches_goal = Decimal(match[1].replace(",", "")) == advice["goal"]
+    else:
+        words = re.fullmatch(rf"([{han}]+)\s*(?:[Kk]|开尔文)", token)
+        matches_goal = (words is not None
+                        and words[1].replace("两千", "二千").replace("两百", "二百") == _kelvin_words(advice["goal"]))
+    if not whole_amount or not matches_goal:
         raise ValueError("Selected Kelvin literal differs from the signed goal")
     return advice
