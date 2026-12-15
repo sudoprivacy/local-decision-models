@@ -42,8 +42,8 @@ def partition_plans(scores):
     return plans
 
 
-def best_room_plan(scores):
-    """Pick the full room assignment best supported across all six lamp pairs."""
+def room_log_scores(scores):
+    """Combine all six pair scores for each possible complete room assignment."""
     if len(scores) != len(PAIRS):
         raise ValueError("Missing lamp pair")
     log_tables = []
@@ -55,6 +55,12 @@ def best_room_plan(scores):
     totals = {"outside": fsum(table["outside"] for table in log_tables)}
     for plan in ALL_PLANS:
         totals[plan] = fsum(table[plan[a] + plan[b]] for (a, b), table in zip(PAIRS, log_tables, strict=True))
+    return totals
+
+
+def best_room_plan(scores):
+    """Pick the full room assignment best supported across all six lamp pairs."""
+    totals = room_log_scores(scores)
     highest = max(totals.values())
     leaders = [v for v, value in totals.items() if value == highest]
     if len(leaders) == 1 and leaders[0] not in ("outside", "...."):
