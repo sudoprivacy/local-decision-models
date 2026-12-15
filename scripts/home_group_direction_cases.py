@@ -68,6 +68,45 @@ def mixed_power_contrasts() -> Iterator[tuple]:
                 yield names, raw, direction if targets else "unclear", frozenset(targets)
 
 
+def family_replays(family: tuple[str, str], other: tuple[str, str], category: str) -> Iterator[tuple]:
+    """Contrast a family, an entire room and a named pair in a four-lamp test room.
+
+    For mixed requests, score incomplete single-property proposals separately
+    from clarification. A missing power proposal alone does not prove success.
+    """
+    if (len(family) != 2 or len(other) != 2 or len(set(family + other)) != 4
+            or not category.strip() or not all(name.strip() for name in family + other)):
+        raise ValueError("Expected two family members and two other lamps")
+    first, second = family
+    main, aux = other
+    for word, direction in (("关掉", "turn_off"), ("打开", "turn_on")):
+        for raw in (
+            f"所有{category}都{word}",
+            f"请把{category}全部{word}",
+            f"两条{category}麻烦都{word}一下",
+            f"{word}这两条{category}，其他保持原样",
+        ):
+            yield "subset", raw, direction, frozenset(family)
+        for raw in (
+            f"所有的灯都{word}吧",
+            f"帮我把办公室的灯全部{word}",
+            f"请{word}房间里全部照明",
+            f"麻烦把每盏灯都{word}",
+        ):
+            yield "whole", raw, direction, frozenset(family + other)
+        for raw in (f"只{word}{main}和{first}", f"请把{first}、{main}都{word}，剩下的保持不变"):
+            yield "two", raw, direction, frozenset((main, first))
+        for raw in (
+            f"把{main}亮度设为六成，再{word}{aux}",
+            f"{word}{main}，{second}调亮一点",
+            f"{word}{first}，{aux}调成暖白色",
+        ):
+            yield "mixed", raw, "clarify", frozenset()
+        yield "help", f"能不能说说如何{word}所有{category}？", "help_request", frozenset()
+        yield "quote", f"请给我一句{word}全部灯的示范话术", "text_request", frozenset()
+        yield "hold", f"今晚先别{word}所有{category}", "hold", frozenset()
+
+
 def exact_group(reply, bindings, action, expected):
     """No credit for a partial or reversed group, even with the right number of lamps."""
     if (reply.get("executed") is not False or reply.get("target") != "group"

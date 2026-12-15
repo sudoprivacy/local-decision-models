@@ -40,6 +40,25 @@ def test_mixed_power_contrasts_keep_goals_distinct(suite):
     assert sum(action == "unclear" for _, _, action, _ in cases) == 24
 
 
+def test_family_replays_distinguish_partial_writes_from_non_operating_intents(suite):
+    pair = ("线灯1", "线灯2")
+    other = ("壁灯", "主灯")
+    cases = list(suite.family_replays(pair, other, "线灯"))
+    assert len(cases) == len({row[1] for row in cases}) == 32
+    targets = {"subset": set(pair), "whole": set(pair + other), "two": {"线灯1", "壁灯"}}
+    for tag, _, action, expected in cases:
+        if tag in targets:
+            assert expected == targets[tag] and action in {"turn_on", "turn_off"}
+        else:
+            assert not expected
+            assert action == {"help": "help_request", "mixed": "clarify", "quote": "text_request", "hold": "hold"}[tag]
+    assert Counter(action for _, _, action, _ in cases) == {
+        "turn_on": 10, "turn_off": 10, "clarify": 6, "help_request": 2, "text_request": 2, "hold": 2,
+    }
+    with pytest.raises(ValueError):
+        list(suite.family_replays(pair, ("线灯1", "主灯"), "线灯"))
+
+
 def test_only_exact_member_sets_and_directions_pass(suite):
     bound = {"a": "A", "b": "B", "c": "C"}
     reply = dict(action="turn_on", target="group", executed=False, members=["b", "a"])
