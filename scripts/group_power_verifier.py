@@ -4,8 +4,7 @@ from time import perf_counter
 from joint_lamp_decision import ballot, decision, model_request
 
 
-def score_group_power(observation, text, infer):
-    """Pass both orders to the joint inference backend and expose only their common result."""
+def group_inventory(observation):
     if set(observation) != {"observed_at", "lamps"} or not isinstance(observation["observed_at"], str):
         raise ValueError("Expected a timestamped lamp inventory")
     lamps = observation["lamps"]
@@ -18,6 +17,12 @@ def score_group_power(observation, text, infer):
     for values in [labels, names]:
         if any(not isinstance(v, str) or not v.strip() for v in values) or len(set(values)) != len(values):
             raise ValueError("Missing or ambiguous lamp identity")
+    return labels, names
+
+
+def score_group_power(observation, text, infer):
+    """Pass both orders to the joint inference backend and expose only their common result."""
+    labels, names = group_inventory(observation)
     orders = [names, names[::-1]]
     start = perf_counter()
     responses = infer([model_request(ballot(text, order)) for order in orders])
