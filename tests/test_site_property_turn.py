@@ -738,3 +738,35 @@ def test_dark_lamp_power_clarification_is_displayed_without_writing(employee_roo
     site.mock.nodes[0]["params"]["p"] = False
     reply = site.post("把阅读灯调亮一点。", "灯1", "clarify", "dark-brightness", power_confirmation_required=True)
     assert "阅读灯当前关着" in reply and len(site.dispatches) == 0
+
+
+def test_room_kelvin_delta_signed_arithmetic_and_replay(employee_room):
+    site = employee_room
+    for index, (raw, literal, operator, before, goal, value, action) in enumerate([
+        ("给阅读灯的色温加两百开尔文", "两百开尔文", "add", 4000, 4200, 200, "cooler"),
+        ("从阅读灯的色温减去２００Ｋ", "２００Ｋ", "subtract", 4200, 4000, 200, "warmer"),
+    ]):
+        selected = dict(before=before, goal=goal, amount=value, operator=operator, literal=literal)
+        reply = site.post(raw, "灯1", action, f"delta-{index}", room_kelvin=selected)
+        result = json.loads(reply.split("\n\n")[1])
+        assert result["executed"] and result["gateway_ack"] and result["other_properties_unchanged"]
+        frame = json.loads(site.frames[-1])
+        assert frame["text"] == raw and frame["advice"]["kelvin_operator"] == operator
+        assert site_property_turn.property_turn(site.config, frame, lambda: True) == result
+        assert len(site.dispatches) == index + 1
+    assert site.mock.nodes == site.original
+
+
+@pytest.mark.parametrize("operator,amount,goal,literal,raw", [
+    ("subtract", 200, 4200, "200K", "降低200K"),
+    ("add", 200, 4200, "200K", "提高1200K"),
+    ("add", 200, 4200, "两百开尔文", "提高一千两百开尔文"),
+    ("add", True, 4200, "200K", "提高200K"),
+    ("add", 201, 4200, "200K", "提高200K"),
+    ("none", 200, 4200, "200K", "提高200K"),
+])
+def test_malformed_signed_delta_cannot_issue_a_write(employee_room, operator, amount, goal, literal, raw):
+    site = employee_room
+    site.post(raw, "灯1", "cooler", "bad-delta", room_kelvin=dict(before=4000, goal=goal,
+              amount=amount, operator=operator, literal=literal))
+    assert not site.dispatches and site.mock.nodes == site.original

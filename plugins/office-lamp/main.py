@@ -863,7 +863,7 @@ BATCH_STOP_REASONS = {
 
 
 def request_property(policy, message, text, rows, row, decision, *, prepare_kelvin=False, prepared_advice=None):
-    from .lamp_score_receipt import PROPERTY, ROOM_BACKLIGHT, ROOM_BRIGHTNESS, ROOM_KELVIN, ROOM_OPEN_KELVIN, policy_context, property_command, sign, verify_property
+    from .lamp_score_receipt import PROPERTY, ROOM_BACKLIGHT, ROOM_BRIGHTNESS, ROOM_KELVIN, ROOM_KELVIN_DELTA, ROOM_OPEN_KELVIN, policy_context, property_command, sign, verify_property
 
     selected = decision.get("room_kelvin")
     if "room_brightness" in decision:
@@ -887,7 +887,10 @@ def request_property(policy, message, text, rows, row, decision, *, prepare_kelv
             return "模型选中的面板指示灯或开关状态与当前读数不一致。"
         command = (row["label"], "backlight_on", flip["goal"])
     elif "room_kelvin" in decision:
-        if (not isinstance(selected, dict) or set(selected) != {"before", "goal", "literal"}
+        absolute = {"before", "goal", "literal"}
+        relative = absolute | {"operator", "amount"}
+        if (not isinstance(selected, dict) or set(selected) not in (absolute, relative)
+                or (set(selected) == relative and "same_lamp_open" in decision)
                 or ((prepare_kelvin or prepared_advice is not None) and decision.get("same_lamp_open") is not True)
                 or row["product_type"] != 3
                 or decision.get("target") != row["label"]
@@ -933,7 +936,10 @@ def request_property(policy, message, text, rows, row, decision, *, prepare_kelv
         elif selected is not None:
             domain = ROOM_KELVIN
             advice["kelvin_literal"] = selected["literal"]
-            if decision.get("same_lamp_open") is True:
+            if "operator" in selected:
+                domain = ROOM_KELVIN_DELTA
+                advice.update(kelvin_operator=selected["operator"], amount=selected["amount"])
+            elif decision.get("same_lamp_open") is True:
                 domain = ROOM_OPEN_KELVIN
                 advice["same_lamp_open"] = True
         signed = prepared_advice if prepared_advice is not None else sign(key, advice, ctx, domain)

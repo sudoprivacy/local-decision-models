@@ -24,6 +24,7 @@ CHANNEL = b"residential.channel.score.v1\0"
 ROOM_CHANNEL = b"residential.room-channel.score.v1\0"
 PROPERTY = b"residential.property.score.v1\0"
 ROOM_KELVIN = b"residential.room-kelvin.score.v1\0"
+ROOM_KELVIN_DELTA = b"residential.room-kelvin-delta.score.v1\0"
 ROOM_OPEN_KELVIN = b"residential.room-open-kelvin.score.v1\0"
 ROOM_BRIGHTNESS = b"residential.room-brightness.score.v1\0"
 ROOM_BACKLIGHT = b"residential.room-backlight.score.v1\0"
@@ -305,11 +306,11 @@ def verify_property(key_file, advice, context, text):
 
 
 def _kelvin_words(goal):
-    """Spell an already validated four-digit goal for independent receipt verification."""
+    """Spell an already validated integer quantity for independent receipt verification."""
     digits = "零一二三四五六七八九"
     words = []
     gap = False
-    for digit, unit in zip(str(goal), ("千", "百", "十", "")):
+    for digit, unit in zip(str(goal), ("千", "百", "十", "")[-len(str(goal)):], strict=True):
         if digit == "0":
             gap = True
             continue
@@ -323,7 +324,11 @@ def _kelvin_words(goal):
 def verify_room_kelvin(key_file, advice, context, text):
     fields = {"target", "name", "property", "before", "goal", "kelvin_literal"}
     domain = ROOM_KELVIN
-    if "same_lamp_open" in advice:
+    quantity = advice["goal"]
+    if "kelvin_operator" in advice:
+        fields.update({"kelvin_operator", "amount"})
+        domain = ROOM_KELVIN_DELTA
+    elif "same_lamp_open" in advice:
         if advice["same_lamp_open"] is not True:
             raise ValueError("Invalid compound lamp power action")
         fields.add("same_lamp_open")
@@ -335,6 +340,16 @@ def verify_room_kelvin(key_file, advice, context, text):
             or not isinstance(literal, str) or not 1 <= len(literal) <= 48 or literal not in text
             or advice["model_action"] != property_action(advice["property"], advice["before"], advice["goal"])):
         raise ValueError("Invalid grounded room color temperature")
+    if domain == ROOM_KELVIN_DELTA:
+        quantity = advice["amount"]
+        if type(quantity) is not int or not 1 <= quantity <= 3800:
+            raise ValueError("Invalid Kelvin delta")
+        operator = advice["kelvin_operator"]
+        if operator not in ("add", "subtract"):
+            raise ValueError("Unknown Kelvin operator")
+        expected = advice["before"] + quantity if operator == "add" else advice["before"] - quantity
+        if expected != advice["goal"]:
+            raise ValueError("Kelvin delta does not yield the signed goal")
     token = unicodedata.normalize("NFKC", literal).replace("−", "-")
     match = re.fullmatch(r"([+\-]?(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?)\s*(?:[Kk]|开尔文)", token)
     han = "一二两三四五六七八九十百千万亿零〇点"
@@ -342,11 +357,13 @@ def verify_room_kelvin(key_file, advice, context, text):
     raw = unicodedata.normalize("NFKC", text).replace("−", "-")
     whole_amount = re.search(boundary + re.escape(token) + r"(?![A-Za-z0-9])", raw)
     if match:
-        matches_goal = Decimal(match[1].replace(",", "")) == advice["goal"]
+        matches_quantity = Decimal(match[1].replace(",", "")) == quantity
     else:
         words = re.fullmatch(rf"([{han}]+)\s*(?:[Kk]|开尔文)", token)
-        matches_goal = (words is not None
-                        and words[1].replace("两千", "二千").replace("两百", "二百") == _kelvin_words(advice["goal"]))
-    if not whole_amount or not matches_goal:
+        spelling = words[1].replace("两千", "二千").replace("两百", "二百") if words else ""
+        if spelling.startswith("十"):
+            spelling = "一" + spelling
+        matches_quantity = spelling == _kelvin_words(quantity)
+    if not whole_amount or not matches_quantity:
         raise ValueError("Selected Kelvin literal differs from the signed goal")
     return advice
