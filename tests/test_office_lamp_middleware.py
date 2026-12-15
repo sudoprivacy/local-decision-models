@@ -2071,6 +2071,231 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
             self.assertIn("整批未发送", out)
             self.assertEqual(len(calls), 4)
 
+    def test_native_direct_group_requires_matching_independent_goals_and_current_grant(self):
+        from datetime import UTC, datetime
+        from copy import deepcopy
+        from unittest.mock import Mock
+        from langchain_core.messages import AIMessage, HumanMessage
+        from langgraph.checkpoint.memory import InMemorySaver
+        from langgraph.graph import END, START, MessagesState, StateGraph
+
+        ns = self.route.__globals__
+        key = self.binding.with_suffix(".key")
+        key.write_bytes(b"a" * 48)
+        names = ["灯带1", "筒灯", "灯带2"]
+        labels = ["灯1", "灯2", "灯3"]
+        handles = {n: str(i+1)*64 for i,n in enumerate(names)}
+        policy = dict(actor="test-user", thread="test-thread", room_advice=True, room_batch_control=True,
+                      room_named_lamp_control=True, web_score_key_file=str(key))
+        policy["direct_group_power"] = {**{k:policy[k] for k in ("actor","thread")},
+                                        "lamps":dict(zip(labels, handles.values(), strict=True))}
+        for case in ("operate", "help", "hold", "rule", "text", "read", "different-thread", "new-handle", "rescoped",
+                     "revoked", "legacy", "wrong-direction", "included-extra", "unavailable", "stale", "noop-right", "noop-wrong"):
+            with self.subTest(case=case):
+                current = deepcopy(policy)
+                if case == "different-thread":
+                    current["direct_group_power"]["thread"] = "previous-thread"
+                self.binding.write_text(json.dumps(current))
+                raw = {"help":"怎么关掉两条灯带？", "text":"写一句关闭两条灯带的说明", "rule":"明天关这两条灯带",
+                       "hold":"不要关灯带", "read":"两条灯带都关了吗？"}.get(case, "把两条灯带都关掉")
+                power = dict.fromkeys(names, not case.startswith("noop-"))
+                def room(*args, **kwargs):
+                    rows = [dict(label=l, display_name=n, product_type=3, online=True, state={"power":power[n]})
+                            for l,n in zip(labels,names)]
+                    bindings = {n:{"bound":True,"target_handle":h} for n,h in handles.items()}
+                    if case == "new-handle":
+                        bindings[names[0]]["target_handle"] = "e"*64
+                    return dict(devices=rows, observed_at=datetime.now(UTC).isoformat(), absolute_lamp_power=True,
+                                group_lamp_power=case != "legacy", lamp_bindings=bindings)
+                model = Mock(model_name="home-decision-9b", openai_api_base="http://127.0.0.1:18769/v1")
+                frames = []
+                def score(inputs, **opts):
+                    system,user = inputs
+                    self.assertEqual(user.content,raw)
+                    kind,s = system.content.split("\n",1)
+                    frames.append(kind)
+                    if kind == "residential.room.group_power_plan.v1":
+                        observation = json.loads(s)
+                        self.assertEqual(set(observation), {"lamps","observed_at"})
+                        self.assertEqual({(x["label"], x["name"]) for x in observation["lamps"]}, set(zip(labels, names)))
+                        goals = dict(zip(labels, ("off","keep","off"), strict=True))
+                        if case in ("wrong-direction", "noop-wrong"):
+                            goals = {k: ("on" if v == "off" else v) for k,v in goals.items()}
+                        elif case == "included-extra":
+                            goals[labels[1]] = "off"
+                        elif case == "unavailable":
+                            raise OSError("Verifier unavailable")
+                        data = dict(schema=kind, mode="advice", model="home-decision-9b", executed=False,
+                                    scope="immediate" if case not in ("help","hold","text","rule","read") else "other",
+                                    observed_at="" if case == "stale" else observation["observed_at"], goals=goals)
+                    else:
+                        self.assertTrue(kind.startswith("residential.room."))
+                        second = len(frames)>1
+                        if case == "operate":
+                            expected = {"group_review_ref": "d" * 32} if second else None
+                            self.assertEqual(opts.get("extra_body"), expected)
+                        if second and case == "revoked":
+                            self.binding.write_text(json.dumps({**current, "direct_group_power":None}))
+                        wide = second and case == "rescoped"
+                        data = dict(mode="advice", executed=False, model="home-decision-9b", inference_ms=2,
+                                    observed_at=json.loads(s)["observed_at"], target="group", action="turn_off",
+                                    group="全部灯具" if wide else "全部灯带", members=labels if wide else labels[::2])
+                        if case == "operate" and not second:
+                            data["group_review_ref"] = "d" * 32
+                    return AIMessage(content=json.dumps(data))
+                model.invoke.side_effect = score
+                def dispatch(_policy, _code, text, members, advice):
+                    self.assertEqual(text,raw)
+                    self.assertEqual([m["name"] for m in members], names[::2])
+                    for m in members:
+                        self.assertEqual(m["handle"], handles[m["name"]])
+                        power[m["name"]] = False
+                    return [dict(message=m["message"],status="power_observed") for m in members]
+                packet = Mock(side_effect=dispatch)
+                graph = StateGraph(MessagesState)
+                graph.add_node("room", lambda state: {"messages":self.route(SimpleNamespace(model=model, state=state)).result})
+                graph.add_edge(START, "room")
+                graph.add_edge("room", END)
+                app = graph.compile(checkpointer=InMemorySaver())
+                cfg={"configurable":{"thread_id":case}}
+                msg=HumanMessage(content=raw,id=case)
+                with patch.dict(ns, read_status=room, dispatch_lamp_group=packet):
+                    out=app.invoke({"messages":[msg]}, cfg)
+                    self.assertEqual(bool(out.get("__interrupt__")), case in ("different-thread","new-handle","legacy"))
+                    if case == "operate":
+                        self.assertIn("2/2", out["messages"][-1].content)
+                        self.assertEqual(list(power.values()), [False,True,False])
+                        app.invoke({"messages":[msg]},cfg)
+                    if case.startswith("noop-"):
+                        self.assertEqual("无需写入" in out["messages"][-1].content, case == "noop-right")
+                    self.assertEqual(packet.call_count,int(case=="operate"))
+                    if case not in ("different-thread","new-handle","legacy","rescoped"):
+                        self.assertEqual(frames.count("residential.room.group_power_plan.v1"), 1)
+
+    def test_native_mixed_lamp_group_is_one_reviewed_packet_or_no_write(self):
+        from datetime import UTC, datetime
+        from unittest.mock import Mock
+        from langchain_core.messages import AIMessage, HumanMessage
+        from langgraph.checkpoint.memory import InMemorySaver
+        from langgraph.graph import END, START, MessagesState, StateGraph
+
+        ns = self.route.__globals__
+        key = self.binding.with_suffix(".key")
+        key.write_bytes(b"a" * 48)
+        names = ["走廊灯1", "工位灯", "走廊灯2"]
+        labels = ["灯1", "灯2", "灯3"]
+        handles = {n: str(i+1)*64 for i, n in enumerate(names)}
+        policy = dict(actor="test-user", thread="test-thread", room_advice=True, room_batch_control=True,
+                      room_named_lamp_control=True, web_score_key_file=str(key))
+        policy["direct_group_power"] = {**{k: policy[k] for k in ("actor", "thread")},
+                                        "lamps": dict(zip(labels, handles.values(), strict=True))}
+        raw = "  走廊灯1开，走廊灯2关，其他都不动。 "
+        goals = dict(zip(labels, ("on", "keep", "off"), strict=True))
+        cases = ("both", "one", "noop", "offline", "unavailable", "revoked", "changed", "wrong-review",
+                 "missing", "bogus", "uniform", "extra", "stale", "noop-wrong", "unsupported", "trace",
+                 "retained-drift", "rebound", "lost-capability", "lost-ack")
+        for case in cases:
+            with self.subTest(case=case):
+                self.binding.write_text(json.dumps(policy))
+                power = dict(zip(names, [case.startswith("noop") or case == "one", True,
+                                         not case.startswith("noop")], strict=True))
+                original = power.copy()
+                observations = []
+                frames = []
+
+                def room(*args, **kwargs):
+                    observations.append(power.copy())
+                    rows = [dict(label=l, display_name=n, product_type=3, online=True, state={"power": power[n]})
+                            for l,n in zip(labels, names, strict=True)]
+                    if case == "offline":
+                        rows[1]["online"] = False
+                    bindings = {n: {"bound": True, "target_handle": h} for n,h in handles.items()}
+                    if case == "rebound" and len(observations) >= 2:
+                        bindings[names[2]]["target_handle"] = "e"*64
+                    capable = case != "unsupported" and not (case == "lost-capability" and len(observations) > 1)
+                    return dict(devices=rows, observed_at=datetime.now(UTC).isoformat(), absolute_lamp_power=True,
+                                group_lamp_power=True, group_lamp_member_goals=capable, lamp_bindings=bindings)
+
+                def score(inputs, **opts):
+                    system, user = inputs
+                    self.assertEqual(user.content, raw)
+                    kind, s = system.content.split("\n", 1)
+                    frames.append(kind)
+                    response = dict(mode="advice", executed=False, model="home-decision-9b", inference_ms=1,
+                                    observed_at=json.loads(s)["observed_at"], goals=goals.copy())
+                    if kind == "residential.room.group_power_plan.v1":
+                        self.assertEqual(set(json.loads(s)), {"lamps", "observed_at"})
+                        if case == "unavailable":
+                            raise OSError("review")
+                        if case == "revoked":
+                            self.binding.write_text(json.dumps({**policy, "direct_group_power": None}))
+                        if case in ("wrong-review", "noop-wrong"):
+                            response["goals"][labels[2]] = "on"
+                        if case == "stale":
+                            response["observed_at"] = "old"
+                        response.update(schema=kind, scope="immediate")
+                    else:
+                        response.update(target="group", action="set_member_power", group="全部走廊灯",
+                                        members=labels[::2])
+                        if case == "changed" and len(frames)>1:
+                            response["goals"] = dict(zip(labels, ("off", "keep", "on"), strict=True))
+                        if case == "missing":
+                            del response["goals"][labels[1]]
+                        if case == "bogus":
+                            response["goals"][labels[2]] = False
+                        if case == "extra":
+                            response["goals"][labels[1]] = "on"
+                        if case == "uniform":
+                            response["goals"][labels[2]] = "on"
+                        if case == "trace":
+                            response["action"] = "turn_on"
+                    return AIMessage(content=json.dumps(response))
+
+                def dispatch(_policy, code, text, members, advice):
+                    self.assertEqual((text, advice["action"]), (raw, "set_member_power"))
+                    self.assertEqual([m["name"] for m in members], names[::2])
+                    self.assertEqual([m["goal"] for m in members], [True, False])
+                    if case == "lost-ack":
+                        raise OSError("no receipt")
+                    for m in members:
+                        self.assertEqual(m["handle"], handles[m["name"]])
+                        self.assertIs(m["before"], power[m["name"]])
+                        power[m["name"]] = m["goal"]
+                    if case == "retained-drift":
+                        power[names[1]] = False
+                    return [dict(message=m["message"], status="already_at_state" if m["before"] is m["goal"]
+                                 else "power_observed") for m in members]
+
+                model = Mock(model_name="home-decision-9b", openai_api_base="http://127.0.0.1:18769/v1")
+                model.invoke.side_effect = score
+                packet = Mock(side_effect=dispatch)
+                graph = StateGraph(MessagesState)
+                graph.add_node("room", lambda state: {"messages": self.route(SimpleNamespace(model=model, state=state)).result})
+                graph.add_edge(START, "room")
+                graph.add_edge("room", END)
+                app = graph.compile(checkpointer=InMemorySaver())
+                cfg = {"configurable": {"thread_id": case}}
+                msg = HumanMessage(content=raw, id="mixed-"+case)
+                with patch.dict(ns, read_status=room, dispatch_lamp_group=packet,
+                                web_lamp_score=Mock(side_effect=AssertionError("single fallback"))):
+                    out = app.invoke({"messages": [msg]}, cfg)
+                    self.assertFalse(out.get("__interrupt__"))
+                    reply = out["messages"][-1]
+                    if case in ("both", "one", "noop"):
+                        self.assertEqual(list(power.values()), [True, True, False])
+                        self.assertIn("无需写入" if case == "noop" else "2/2", reply.content)
+                        self.assertEqual(frames.count("residential.room.group_power_plan.v1"), 1)
+                    elif case == "retained-drift":
+                        self.assertIn("清单外有 1 盏灯", reply.content)
+                    else:
+                        self.assertEqual(power, original)
+                        self.assertNotIn("无需写入", reply.content)
+                    if case in ("both", "one", "lost-ack", "retained-drift"):
+                        app.invoke({"messages": [msg]}, cfg)
+                        packet.assert_called_once()
+                    else:
+                        packet.assert_not_called()
+
     def test_native_group_card_binds_members_to_the_employee_and_claims_the_plan_once(self):
         from datetime import datetime, timezone
         from unittest.mock import Mock

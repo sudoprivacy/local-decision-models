@@ -479,12 +479,40 @@ def registered_model(request, policy):
     )
 
 
-def score_advice(request, frame, text):
+def score_advice(request, frame, text, *, review_ref=None):
     """Keep intermediate decisions out of the employee-facing message stream."""
+    options = {"extra_body": {"group_review_ref": review_ref}} if review_ref is not None else {}
     return request.model.invoke(
         [SystemMessage(content=frame), HumanMessage(content=text)],
         config={"tags": [TAG_NOSTREAM]},
+        **options,
     )
+
+
+def verify_group_power(request, snapshot, text, plan):
+    """Ask the model for every lamp goal without revealing the proposed selection."""
+    from .room_batch import power_goal
+
+    lamps = sorted((row["label"], row["display_name"]) for row in snapshot["devices"]
+                   if row["product_type"] == 3)
+    if (not room_sample_current(snapshot) or not 2 <= len(lamps) <= 13
+            or any(not isinstance(v, str) or not v for pair in lamps for v in pair)
+            or any(len(set(column)) != len(lamps) for column in zip(*lamps))):
+        raise ValueError("Unverified lamp inventory")
+    schema = "residential.room.group_power_plan.v1"
+    observation = {"observed_at": snapshot["observed_at"],
+                   "lamps": [{"label": label, "name": name} for label, name in lamps]}
+    response = score_advice(request, schema + "\n" + json.dumps(observation, ensure_ascii=False), text)
+    decision = json.loads(response.text)
+    selected = {m["label"] for m in plan["members"]}
+    expected = {label: ("on" if power_goal(plan, label) else "off") if label in selected else "keep"
+                for label, _ in lamps}
+    if (not isinstance(decision, dict) or decision.get("schema") != schema
+            or decision.get("mode") != "advice" or decision.get("model") != "home-decision-9b"
+            or decision.get("executed") is not False or decision.get("scope") != "immediate"
+            or decision.get("observed_at") != snapshot["observed_at"] or decision.get("goals") != expected
+            or not room_sample_current(snapshot)):
+        raise ValueError("Independent room goals differ")
 
 
 def channel_observation(device, index, number, closed):
@@ -1289,7 +1317,7 @@ def batch_readback(policy, plan, initial, read_options, verified_writes, *, earl
                 if batch.lamp_reference(row, observations[name], policy) != plan["lamp_handles"][name]:
                     return report
         changed = 0
-        if plan["action"] in ("turn_on", "turn_off"):
+        if plan["action"] in batch.LAMP_ACTIONS:
             selected = set(labels)
             new = batch.retained_lamp_power(sample, selected)
             if "devices" in initial:
@@ -1385,16 +1413,16 @@ def dispatch_lamp_group(policy, code, text, members, score):
     return result["members"]
 
 
-def execute_room_batch(request, policy, reference, history, *, reviewed_plan):
+def execute_room_batch(request, policy, reference, history, *, reviewed_plan, review_ref=None):
     started = time.perf_counter()
     timing = {"entered_at_ms": time.time_ns() // 1_000_000, "verified_writes": 0}
-    reply = _execute_room_batch(request, policy, reference, history, reviewed_plan, timing, started)
+    reply = _execute_room_batch(request, policy, reference, history, reviewed_plan, timing, started, review_ref)
     timing["total_ms"] = round((time.perf_counter() - started) * 1000)
     reply.result[0].response_metadata["office_batch_timing"] = timing
     return reply
 
 
-def _execute_room_batch(request, policy, reference, history, plan, timing, started):
+def _execute_room_batch(request, policy, reference, history, plan, timing, started, review_ref=None):
     from contextlib import ExitStack, closing
     from . import room_batch as batch
     from .lamp_score_receipt import named_command
@@ -1411,7 +1439,11 @@ def _execute_room_batch(request, policy, reference, history, plan, timing, start
                 reply.result[0].response_metadata["office_batch_readback"] = report
                 return reply
             return chat_reply("这份批量指令已处理、已过期或属于另一会话。请核对原回执。")
-        use_room_score = plan.get("decision_source") == "room" and plan["action"] in ("turn_on", "turn_off")
+        use_room_score = plan.get("decision_source") == "room" and plan["action"] in batch.LAMP_ACTIONS
+        mixed = plan["action"] == "set_member_power"
+        if mixed and (not use_room_score or plan.get("direct_group_power") is not True):
+            batch.finish(db, code, "held")
+            return chat_reply("当前对话没有登记逐灯开关权限，整批未发送。")
         read_options = {"room_properties": True} if use_room_score else {}
         # Use the original request from the employee's reviewed plan for every member score.
         # The field service separately validates the member command and its signed child ID.
@@ -1433,7 +1465,7 @@ def _execute_room_batch(request, policy, reference, history, plan, timing, start
                 refreshed = batch.members({**plan, "members": labels}, snapshot, policy)
                 if refreshed != targets:
                     raise ValueError("Group membership changed")
-                lights = plan["action"] in ("turn_on", "turn_off")
+                lights = plan["action"] in batch.LAMP_ACTIONS
                 goal = plan["action"] in ("turn_on", "close_contact")
                 absolute = lights and snapshot.get("absolute_lamp_power") is True
                 current = {r["label"]: r for r in snapshot["devices"]}
@@ -1486,9 +1518,14 @@ def _execute_room_batch(request, policy, reference, history, plan, timing, start
                     if "room_model_format" in plan:
                         score_options.update(room_capability_context(policy, employee_text))
                         score_options["reviewed_format"] = plan["room_model_format"]
+                    if attempt == 0 and plan.get("direct_group_power") is True and review_ref:
+                        score_options["review_ref"] = review_ref
                     group_score = timed_call(timing, score_stage, score_room, request, snapshot, employee_text,
                                              require_groups=True, **score_options)
+                    if "reused_question_count" in group_score:
+                        timing["reused_question_count"] = group_score["reused_question_count"]
                     if (group_score.get("target") != "group" or group_score.get("action") != plan["action"]
+                            or (mixed and group_score.get("goals") != plan["goals"])
                             or group_score.get("group") != plan["group"]):
                         raise ValueError("Current room decision differs from employee review")
                     selected = batch.members(group_score, snapshot, policy)
@@ -1505,6 +1542,21 @@ def _execute_room_batch(request, policy, reference, history, plan, timing, start
                 batch.finish(db, code, "held")
                 return chat_reply("两次整房评分结束后读数均已过期，整批未发送。")
 
+        if plan.get("direct_group_power") is True:
+            try:
+                timed_call(timing, "group_power_verification_ms", verify_group_power, request, snapshot, employee_text, plan)
+            except (APIError, http.client.HTTPException, OSError, KeyError, TypeError, ValueError):
+                batch.finish(db, code, "held")
+                return chat_reply("未能核对原话要求立即变更的每盏灯及其开关方向，整批未发送。")
+            try:
+                active = json.loads(employee_binding_path().read_bytes())
+                if (not absolute or snapshot.get("group_lamp_power") is not True or group_score is None
+                        or any(active.get(k) != policy.get(k) for k in ("actor", "thread"))
+                        or not batch.directly_approved_power(active, plan)):
+                    raise ValueError("Group power approval changed")
+            except (OSError, KeyError, TypeError, ValueError):
+                batch.finish(db, code, "held")
+                return chat_reply("灯组的直接执行登记或现场能力已变更，整批未发送。")
         summaries = []
         successful = True
         pending_scores = {}
@@ -1542,12 +1594,18 @@ def _execute_room_batch(request, policy, reference, history, plan, timing, start
 
         next_started = False
         group_packet = (absolute and group_score is not None and snapshot.get("group_lamp_power") is True
-                        and len(steps) >= 2 and sum(step[3]["power"] is not goal for step in steps) >= 2)
+                        and len(steps) >= 2 and (mixed or sum(step[3]["power"] is not goal for step in steps) >= 2))
+        if mixed and not group_packet:
+            batch.finish(db, code, "held")
+            return chat_reply("当前现场服务不能在同一批次分别开关灯具，整批未发送。")
         earliest = None
         if group_packet:
             members = [{"name": name, "before": observed["power"], "handle": observed.get("target_handle"),
                         "message": batch.child_id(code, index)}
                        for index, (name, _, _, observed) in enumerate(steps)]
+            if mixed:
+                for item, target in zip(members, targets, strict=True):
+                    item["goal"] = batch.power_goal(plan, target["label"])
             with db:
                 db.executemany("INSERT INTO batch_items VALUES (?,?,?)", [
                     (code, index, json.dumps({"message": m["message"], "status": "started"}))
@@ -1722,7 +1780,7 @@ def _execute_room_batch(request, policy, reference, history, plan, timing, start
         return reply
 
 
-def finish_review(request, policy, message, text, history, saved, *, selection_frame=None):
+def finish_review(request, policy, message, text, history, saved, *, selection_frame=None, review_ref=None):
     from . import lamp_review
 
     if not registered_model(request, policy):
@@ -1744,7 +1802,7 @@ def finish_review(request, policy, message, text, history, saved, *, selection_f
     if "batch" in plan:
         if policy.get("room_batch_control") is not True:
             return chat_reply("当前会话的批量控制授权已变更，整批未发送。")
-        return execute_room_batch(request, policy, message, history, reviewed_plan=plan["batch"])
+        return execute_room_batch(request, policy, message, history, reviewed_plan=plan["batch"], review_ref=review_ref)
     snapshot = read_status(policy, room=True)
     if not isinstance(snapshot, dict):
         return chat_reply("确认后未取得新的房间读数，未发令。")
@@ -1955,7 +2013,7 @@ def room_capability_context(policy, text):
 
 
 def score_room(request, snapshot, text, *, require_groups, events=None, latest=None, legacy_writer=False,
-               brightness=None, catalog=None, reviewed_format=None, kelvin_choices=None):
+               brightness=None, catalog=None, reviewed_format=None, kelvin_choices=None, review_ref=None):
     model_room = {"devices": snapshot["devices"], "observed_at": snapshot["observed_at"]}
     versions = ["v4"]
     if events is None:
@@ -1994,7 +2052,9 @@ def score_room(request, snapshot, text, *, require_groups, events=None, latest=N
             if catalog is not None:
                 prefix = "residential.room.with_scenes.v1"
                 observation = {"room_schema": version, "room": observation, "catalog": catalog}
-            answer = score_advice(request, prefix + "\n" + json.dumps(observation, ensure_ascii=False), text)
+            options = {"review_ref": review_ref} if review_ref is not None else {}
+            answer = score_advice(request, prefix + "\n" + json.dumps(observation, ensure_ascii=False), text,
+                                  **options)
             break
         except BadRequestError as exc:
             detail = exc.body if isinstance(exc.body, dict) else {}
@@ -2231,11 +2291,13 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
             except (KeyError, TypeError, ValueError):
                 return chat_reply("这组设备的授权、成员或在线状态尚未全部核实，未发送批量指令。")
             plan = {"group": result["group"], "action": action, "members": targets, "text": text}
+            if action == "set_member_power":
+                plan["goals"] = result["goals"]
             if not lamp_review.interactive():
                 heading, names = batch.describe(plan)
                 return chat_reply(f"批量预览 · {heading}：{names}。请在员工对话中核对并确认。")
             rows = {r["label"]: r for r in snapshot["devices"]}
-            if action in ("turn_on", "turn_off"):
+            if action in batch.LAMP_ACTIONS:
                 handles = {}
                 try:
                     observations = group_lamp_observations(policy, snapshot, rows, targets)
@@ -2249,11 +2311,22 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
                 plan["room_model_format"] = result["room_model_format"]
                 if with_history:
                     plan["room_history"] = True
+            if (snapshot.get("absolute_lamp_power") is True and snapshot.get("group_lamp_power") is True
+                    and batch.directly_approved_power(policy, plan)):
+                plan["direct_group_power"] = True
+            elif action == "set_member_power":
+                return chat_reply("这些灯的批量开关权限尚未全部核实，整批未发送。")
             if batch.at_goal_count(plan, rows) == len(targets) and room_sample_current(snapshot):
                 report = timed_call(timings, "group_readback", batch_readback, policy, plan, snapshot,
                                     {"room_properties": True}, 0)
                 if report["status"] == "verified":
-                    state = {"turn_on": "开启", "turn_off": "关闭",
+                    if plan.get("direct_group_power"):
+                        try:
+                            timed_call(timings, "group_power_verification_ms", verify_group_power, request,
+                                       snapshot, text, plan)
+                        except (APIError, http.client.HTTPException, OSError, KeyError, TypeError, ValueError):
+                            return chat_reply("未能核对原话指定的灯组和方向，本次没有写入。", history_read=True)
+                    state = {"turn_on": "开启", "turn_off": "关闭", "set_member_power": "达到目标状态",
                              "close_contact": "闭合", "open_contact": "断开"}[action]
                     _, names = batch.describe(plan)
                     reply = chat_reply(f"{names}均已{state}，无需写入。网关复核时间 {report['observed_at']}。",
@@ -2269,7 +2342,11 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
                 # A member changed during scoring. Keep the usual review and fresh pre-write checks.
             offer = {"batch": plan, "raw_digest": lamp_review.raw_digest(text)}
             saved = lamp_review.lookup(policy, message, offer=offer)
-            return finish_review(request, policy, message, text, history, saved)
+            # A resumed card or a replay always requests a full new score.
+            review_ref = result.get("group_review_ref") if plan.get("direct_group_power") else None
+            if not isinstance(review_ref, str) or not re.fullmatch("[a-f0-9]{32}", review_ref):
+                review_ref = None
+            return finish_review(request, policy, message, text, history, saved, review_ref=review_ref)
         if (target, action) == ("room", "list_devices"):
             rows = snapshot["devices"]
             if snapshot.get("primary_only"):
@@ -2581,10 +2658,14 @@ def legacy_lamp_turn(request, policy, message, text, history, snapshot, row, res
                         prepared_score=signed, timings=timings)
 
 
-def route(request, booking_context=None):
-    policy_path = Path(
+def employee_binding_path():
+    return Path(
         os.environ.get("MOSSWORK_LAMP_BINDING", str(Path.home() / ".mosswork/office-lamp-binding.json"))
     )
+
+
+def route(request, booking_context=None):
+    policy_path = employee_binding_path()
     if not policy_path.is_file():
         return None
     policy = json.loads(policy_path.read_bytes())

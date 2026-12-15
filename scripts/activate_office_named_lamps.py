@@ -98,14 +98,51 @@ def activate(binding_path, *, batch_control=False):
     return {"active_named_lamps": len(approved), "pending": len(targets) - len(approved), "device_commands_sent": 0}
 
 
+def set_direct_power(binding_path, enabled):
+    """Change only the standing approval for the room's already commissioned lamps."""
+    _, profile, configs, original = current_room(binding_path)
+    binding = json.loads(original)
+    updated = binding.copy()
+    if enabled:
+        from room_batch import primary_lamp_reference
+
+        if (binding.get("room_batch_control") is not True or binding.get("room_named_lamp_control") is not True
+                or binding.get("legacy_field_transport") is True):
+            raise ValueError("Enable signed native group lamp power for this employee first")
+        status, turn = configs["status"], configs["turn"]
+        targets = extra_lamp_targets(status, profile["control"])
+        if not targets or dict(targets.values()) != turn.get("additional_lamps"):
+            raise ValueError("Commissioned lamp targets differ from the running writer")
+        primary, = [r for r in status["read_nodes"] if r["room_id"] == status["room_id"]
+                    and r["node_id"] == status["node_id"] and r["product_type"] == 3]
+        lamps = {label: handle for label, (handle, _) in targets.items()}
+        if primary["label"] in lamps:
+            raise ValueError("Ambiguous primary lamp")
+        lamps[primary["label"]] = primary_lamp_reference(binding, status)
+        updated["direct_group_power"] = {"actor": binding["actor"], "thread": binding["thread"], "lamps": lamps}
+    else:
+        updated.pop("direct_group_power", None)
+    if binding_path.read_bytes() != original:
+        raise ValueError("Employee binding changed during registration")
+    if updated != binding:
+        site.store(binding_path, updated)
+    return {"direct_lamps": len(updated.get("direct_group_power", {}).get("lamps", {})), "device_commands_sent": 0}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binding", type=Path, required=True, help="The native employee room's existing binding file")
-    parser.add_argument("--batch-control", action="store_true",
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--direct-power", action=argparse.BooleanOptionalAction, default=None,
+                       help="Allow or revoke immediate power changes for groups of already commissioned lamps")
+    modes.add_argument("--batch-control", action="store_true",
                         help="Enable model-selected groups with per-target enrollment and employee confirmation")
     args = parser.parse_args()
     with site.installation_lock():
-        print(json.dumps(activate(args.binding.absolute(), batch_control=args.batch_control)))
+        path = args.binding.absolute()
+        result = (activate(path, batch_control=args.batch_control) if args.direct_power is None
+                  else set_direct_power(path, args.direct_power))
+        print(json.dumps(result))
 
 
 if __name__ == "__main__":
