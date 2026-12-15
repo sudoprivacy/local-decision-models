@@ -276,7 +276,11 @@ def run(policy, message, approved, *, read, fresh, score, write, write_lamps=Non
                     try:
                         receipts = timed("field_calls", write_lamps, packet, snapshot, jobs)
                     except room_batch.LampGroupPending as pending:
-                        report["field_group_status"] = "pending_reconciliation"
+                        if isinstance(pending, room_batch.LampGroupBlocked):
+                            report["field_group_status"] = "previous_power_unresolved"
+                            report["blocked_lamp"] = pending.name
+                        else:
+                            report["field_group_status"] = "pending_reconciliation"
                         with db:
                             db.executemany("UPDATE batch_items SET data=? WHERE code=? AND seq=?", [
                                 (json.dumps(pending.item(child)), code, index)

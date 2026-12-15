@@ -129,6 +129,12 @@ def employee_room(site, tmp_path, monkeypatch, request):
             sig.verify_lamp_group(key, advice, sig.request_digest(*args))
             items = []
             control.group_sizes.append(len(advice["members"]))
+            if control.group_fault in ("prior", "prior_foreign", "prior_wrong_member", "prior_ambiguous"):
+                blocked = advice["members"][-1]["message"]
+                return dict(message="foreign" if control.group_fault == "prior_foreign" else body["message"],
+                            status="previous_power_unresolved",
+                            blocked_member="foreign" if control.group_fault == "prior_wrong_member" else blocked,
+                            executed=None if control.group_fault == "prior_ambiguous" else False)
             if control.group_fault in ("field_pending", "foreign_pending", "missing_executed"):
                 reply = dict(message=body["message"], status="pending_reconciliation", executed=None)
                 if control.group_fault == "foreign_pending":
@@ -456,6 +462,35 @@ def test_scene_group_omits_lamps_already_at_the_goal(employee_room):
     assert room.group_sizes == [2]
     assert report["complete"] and report["verified_writes"] == 13
     assert room.writes[:2] == ["/absolute-lamp-group", "/room-curtain-turn"]
+
+
+@pytest.mark.parametrize("fault", ["prior", "prior_foreign", "prior_wrong_member", "prior_ambiguous"])
+def test_scene_acknowledged_prior_mismatch_requires_exact_batch_and_child(employee_room, fault):
+    from employee_scene_plugin import room_batch
+
+    room = employee_room
+    room.snapshot["group_lamp_power"] = True
+    room.group_fault = fault
+    lamps = [r for r in room.rows.values() if r["product_type"] == 3]
+    for lamp in lamps:
+        lamp["state"]["power"] = True
+    reply = room.submit()
+    report = reply.response_metadata["office_scene"]
+    assert report["verified_writes"] == 0 and not report["complete"]
+    assert all(r["state"]["power"] is True for r in lamps)
+    assert ("这批灯的指令未发送" in reply.content) is (fault == "prior")
+    with room_batch.database() as db:
+        items = [json.loads(row[0]) for row in db.execute("SELECT data FROM batch_items ORDER BY seq")]
+    assert len(items) == 4
+    if fault == "prior":
+        assert report["field_group_status"] == "previous_power_unresolved"
+        assert report["blocked_lamp"] == lamps[-1]["display_name"] and report["blocked_lamp"] in reply.content
+        assert [item["blocked_here"] for item in items] == [False, False, False, True]
+        assert all(item["executed"] is False and item["status"] == "not_dispatched" for item in items)
+    else:
+        assert "blocked_lamp" not in report and all(item.get("executed") is None for item in items)
+    assert room.submit().response_metadata["office_scene"] == report
+    assert room.writes == ["/absolute-lamp-group"]
 
 
 @pytest.mark.parametrize("fault", ["field_pending", "foreign_pending", "missing_executed"])

@@ -393,8 +393,12 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
         self.check_group_power(True, "灯都开一下", ("灯一", "灯二", "灯三"), "全部灯具",
                                room_score=True, packet=True, field_pending=True, cached_read=True)
 
+    def test_prior_power_mismatch_names_the_blocking_lamp_without_sending_again(self):
+        self.check_group_power(True, "把灯都打开", ("灯一", "灯二", "灯三"), "全部灯具",
+                               room_score=True, packet=True, prior_blocked=True)
+
     def check_group_power(self, goal, text, names, group, *, room_score=False, packet=False, lose_reply=False,
-                          field_pending=False, cached_read=False):
+                          field_pending=False, cached_read=False, prior_blocked=False):
         from datetime import UTC, datetime
         from unittest.mock import Mock
         from langchain_core.messages import AIMessage
@@ -443,6 +447,12 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
                     context = request_digest(policy["actor"], policy["thread"], body["message"], text)
                     signed = verify_lamp_group(key, body["advice"], context)
                     self.assertEqual([m["name"] for m in signed["members"]], list(names))
+                    if prior_blocked:
+                        conn.getresponse.return_value.status = 200
+                        conn.getresponse.return_value.read.return_value = json.dumps({
+                            "message": body["message"], "status": "previous_power_unresolved", "executed": False,
+                            "blocked_member": signed["members"][-1]["message"]}).encode()
+                        return
                     items = []
                     for m in signed["members"]:
                         name = m["name"]
@@ -493,6 +503,15 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
             reply=ns["execute_room_batch"](request, policy, message, [], reviewed_plan=plan)
             repeated=ns["execute_room_batch"](request, policy, message, [], reviewed_plan=plan)
         self.assertIn("已处理", repeated.result[0].content)
+        if prior_blocked:
+            report = reply.result[0].response_metadata["office_batch_readback"]
+            self.assertEqual(report["field_group_status"], "previous_power_unresolved")
+            self.assertEqual(report["verified_writes"], 0)
+            self.assertIn("灯三 · 上次操作的网关确认与读回不一致", reply.result[0].content)
+            self.assertNotIn("整批执行结果待核对", reply.result[0].content)
+            self.assertEqual(repeated.result[0].response_metadata["office_batch_readback"], report)
+            self.assertEqual(seen, [])
+            return
         if lose_reply or field_pending:
             self.assertIn("执行结果待核对", reply.result[0].content)
             self.assertEqual(len(seen), sum(r["state"]["power"] is not goal for r in rows))

@@ -1307,7 +1307,8 @@ def describe_batch_readback(report):
     if report["status"] == "unavailable":
         return f"已确认 {report['verified_writes']} 次写入，未取得可核对的整组最终读数。"
     text = f"整组最终读回：{report['at_goal']}/{report['targets']} 项处于目标状态。"
-    if report.get("write_receipts_complete") is False:
+    if (report.get("write_receipts_complete") is False
+            and report.get("field_group_status") != "previous_power_unresolved"):
         text += f"其中有 {report['verified_writes']} 项取得本次网关写入确认，整批执行结果待核对。"
     if report.get("retained_lamps_changed"):
         return text + f"清单外有 {report['retained_lamps_changed']} 盏灯的开关与操作前不同，请核对。"
@@ -1318,7 +1319,7 @@ def describe_batch_readback(report):
 
 def dispatch_lamp_group(policy, code, text, members, score):
     from .lamp_score_receipt import ROOM_LAMP_GOALS, ROOM_LAMP_GROUP, request_digest, sign, verify_lamp_group
-    from .room_batch import LampGroupPending
+    from .room_batch import LampGroupBlocked, LampGroupPending
 
     if policy["host"] not in LOCAL_HOSTS:
         raise ValueError("Expected local field service")
@@ -1342,6 +1343,13 @@ def dispatch_lamp_group(policy, code, text, members, score):
         conn.close()
     if result == {"message": code, "status": "pending_reconciliation", "executed": None}:
         raise LampGroupPending("Field is reconciling this lamp group")
+    if (isinstance(result, dict) and set(result) == {"message", "status", "blocked_member", "executed"}
+            and result["message"] == code and result["status"] == "previous_power_unresolved"
+            and result["executed"] is False):
+        matched = [m for m in members if m["message"] == result["blocked_member"]]
+        if len(matched) == 1:
+            raise LampGroupBlocked(matched[0]["message"], matched[0]["name"])
+        raise ValueError("Unknown blocked member")
     if (not isinstance(result, dict) or result.get("message") != code
             or result.get("status") not in ("verified", "requires_review")
             or not isinstance(result.get("members"), list) or len(result["members"]) != len(members)):
@@ -1545,6 +1553,9 @@ def _execute_room_batch(request, policy, reference, history, plan, timing, start
                 earliest = datetime.fromisoformat(snapshot["observed_at"]) + timedelta(milliseconds=elapsed_ms)
                 items = timed_call(timing, "group_dispatch_ms", dispatch_lamp_group, policy, code, employee_text,
                                    members, group_score)
+            except batch.LampGroupBlocked as blocked:
+                timing["field_group_status"] = "previous_power_unresolved"
+                items = [blocked.item(m["message"]) for m in members]
             except batch.LampGroupPending as pending:
                 timing["field_group_status"] = "pending_reconciliation"
                 items = [pending.item(m["message"]) for m in members]
@@ -1560,6 +1571,10 @@ def _execute_room_batch(request, policy, reference, history, plan, timing, start
                     timing["verified_writes"] += 1
                 elif item["status"] == "already_at_state":
                     summaries.append(member["name"] + " · 已是目标状态")
+                elif item["status"] == "not_dispatched":
+                    reason = "上次操作的网关确认与读回不一致，本次未发送" if item["blocked_here"] else "本次未发送"
+                    summaries.append(member["name"] + " · " + reason)
+                    successful = False
                 else:
                     summaries.append(member["name"] + " · 执行结果待核对")
                     successful = False
@@ -1823,9 +1838,12 @@ def scene_reply(proposal, report):
         body = f"「{proposal['name']}」尚未完成。有 {report['verified_writes']} 项取得网关写入确认。"
         if report.get("field_group_status") == "pending_reconciliation":
             body += "现场控制服务已收到这批灯的请求，逐灯执行结果待核对。"
+        if report.get("field_group_status") == "previous_power_unresolved":
+            body += (f"{report['blocked_lamp']}上次操作的网关确认与读回不一致，"
+                     "这批灯的指令未发送。请先核对该灯上次的操作记录。")
         if report.get("observation_order_failed"):
             body += "房间采样时间未能核实操作顺序，请核对现场状态。"
-        if report.get("unverified_member"):
+        if report.get("unverified_member") and report.get("field_group_status") != "previous_power_unresolved":
             pending = report.get("unverified_members") or [report["unverified_member"]]
             names = [m["label"] if m["channel"] is None else f"{m['label']}第 {m['channel']} 路" for m in pending]
             body += f"请核对{'、'.join(names)}的状态。"
