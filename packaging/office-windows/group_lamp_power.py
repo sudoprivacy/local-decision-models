@@ -29,14 +29,20 @@ class RoomSample:
 
 
 def _members(request):
-    if not isinstance(request, dict) or set(request) != {"group", "goal", "members"}:
+    if not isinstance(request, dict) or set(request) not in ({"group", "goal", "members"}, {"group", "members"}):
         raise ValueError("Invalid group request")
     members = request["members"]
+    uniform = "goal" in request
     if (not isinstance(request["group"], str) or not re.fullmatch("[0-9a-f]{64}", request["group"])
-            or type(request["goal"]) is not bool or not isinstance(members, list) or not 2 <= len(members) <= 13):
+            or (uniform and type(request["goal"]) is not bool)
+            or not isinstance(members, list) or not 2 <= len(members) <= 13):
         raise ValueError("Invalid group bounds")
+    fields = {"target", "message", "context", "before"}
+    if not uniform:
+        fields.add("goal")
     for item in members:
-        if (not isinstance(item, dict) or set(item) != {"target", "message", "context", "before"}
+        if (not isinstance(item, dict) or set(item) != fields
+                or (not uniform and type(item["goal"]) is not bool)
                 or type(item["before"]) is not bool
                 or not all(isinstance(key, str) and re.fullmatch("[0-9a-f]{64}", key)
                            for key in (item["message"], item["context"]))
@@ -45,6 +51,10 @@ def _members(request):
             raise ValueError("Invalid group member")
     if any(len({item[key] for item in members}) != len(members) for key in ("target", "message")):
         raise ValueError("Repeated group member")
+    if uniform:
+        return [dict(member, goal=request["goal"]) for member in members]
+    if len({m["goal"] for m in members}) != 2:
+        raise ValueError("Expected different member power goals")
     return members
 
 
@@ -62,7 +72,7 @@ def _observe(field, reader, policies, *, initial=False):
 def set_group_power(field, token, request, offsets, enrollment_active):
     entered = time.monotonic()
     members = _members(request)
-    group, goal = request["group"], request["goal"]
+    group = request["group"]
     directory = field._policy_directory()
 
     def authorize():
@@ -99,6 +109,7 @@ def set_group_power(field, token, request, offsets, enrollment_active):
             trials = []
             nodes = []
             for member, policy, state in zip(members, policies, initial):
+                goal = member["goal"]
                 previous = previous_trial(field, db, policy)
                 trial = reserve_power(field, db, policy, member["message"], member["context"], state, goal, previous)
                 trials.append(trial)
@@ -125,7 +136,7 @@ def set_group_power(field, token, request, offsets, enrollment_active):
             returned = time.monotonic()
             timing["packet_roundtrip_ms"] = round((returned - sending) * 1000)
             timing["observation_attempts"] = 0
-            expected = [state.model_copy(update={"power": goal}) for state in initial]
+            expected = [state.model_copy(update={"power": m["goal"]}) for state, m in zip(initial, members)]
             # An ambiguous ACK may follow a successful write. Only observations may repeat.
             started = time.monotonic()
             for delay in (0, *offsets):
@@ -152,7 +163,7 @@ def set_group_power(field, token, request, offsets, enrollment_active):
         complete = True
         with db:
             for member, before, after, (trial, prior, receipt) in zip(members, initial, final, trials):
-                matched = after == before.model_copy(update={"power": goal})
+                matched = after == before.model_copy(update={"power": member["goal"]})
                 if trial is not None:
                     verified = ack is True and matched
                     db.execute("UPDATE trials SET phase=?,ack=?,error=? WHERE id=?",
