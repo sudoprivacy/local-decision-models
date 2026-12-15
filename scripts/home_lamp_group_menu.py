@@ -55,3 +55,20 @@ def selected_group_effect_question(text, snapshot, plan):
         None: "原话没有要求现在统一操作这个准确范围。",
     }
     return state, "把员工原话完整落实到这份清单，需要做哪件事？", options
+
+
+def named_effect_questions(question):
+    """Make both the changed and preserved names explicit in each ordering."""
+    state, prompt, _ = question
+    result = []
+    for step in (1, -1):
+        selected = state["待核对的整组灯"][::step]
+        other = state["其他灯"][::step]
+        inside, outside = "、".join(selected), "、".join(other)
+        context = {**state, "待核对的整组灯": selected, "其他灯": other}
+        result.append((context, prompt, {
+            "turn_on": f"现在打开{inside}，{outside}维持原样。",
+            "turn_off": f"现在关闭{inside}，{outside}维持原样。",
+            None: "其他。包括设备范围不符、不要动作、预约、询问或还有不同要求。",
+        }))
+    return result

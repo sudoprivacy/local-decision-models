@@ -521,3 +521,120 @@ def test_deferred_and_eager_group_votes_agree_on_every_four_lamp_assignment():
                 skipped_sets = (direction is None and scope is not None
                                 and sum(p != "keep" for p in positions) < 2)
                 assert elapsed + extra == baseline + cost - (5 if skipped_sets else 0)
+
+
+@pytest.mark.parametrize("positions", [{}, {"0": "on", "1": "keep", "2": "keep", "3": "keep"},
+                                       {"0": "keep", "1": "keep", "2": "keep", "3": "keep"}])
+@pytest.mark.parametrize("defer", [True, False])
+def test_unavailable_group_recovery_keeps_the_room_selected_lamp_for_property_review(
+    monkeypatch, positions, defer,
+):
+    import home_room_request_purpose as route
+
+    raw = "  打开走廊灯1，并将它的色温设置为3900 K。\n"
+    snapshot = ready()
+    plan = dict(target="0", action="clarify", inference_ms=7)
+
+    def selected(text, room, *args, **kwargs):
+        assert text == raw and room is snapshot
+        return dict(plan)
+
+    monkeypatch.setattr(route, "select_room_action", selected)
+    def review(text, frame):
+        assert text == raw
+        return {**receipt(frame), "goals": positions}
+
+    calls = []
+    def batch(specs):
+        # Any later group search could only supply a conflicting power plan.
+        assert not defer and specs == group_ballot(raw, snapshot)
+        calls.append(specs)
+        return ("turn_on", ("全部走廊灯", ("0", "2"))), 3
+
+    answer = route.select_purpose_action(
+        raw, snapshot, [], None, lambda *_: ("operate", 2), catalog_power_batch=batch,
+        complete_group_power=True, review_group_effect=True, independent_group_review=review,
+        mixed_power=True, defer_uniform_ballot=defer, model_kelvin=True,
+    )
+    assert len(calls) == int(not defer)
+    assert answer == {**plan, "inference_ms": 22 if defer else 25}
+
+
+def test_group_search_still_checks_scope_direction_and_all_positions_for_a_real_group(monkeypatch):
+    import home_room_request_purpose as route
+
+    data = ready()
+    monkeypatch.setattr(route, "select_room_action", lambda *a, **kw: dict(
+        target="0", action="clarify", inference_ms=7,
+    ))
+    for selected, expected in [(("走廊灯1", "走廊灯2"), "turn_on"), (("走廊灯1", "落地灯"), "clarify")]:
+        votes = iter([((None, None), 3), ((tuple(sorted(selected)), ()), 5), (("turn_on",), 11)])
+        result = route.select_purpose_action(
+            "请把两盏走廊灯打开。", data, [], None, lambda *_: ("operate", 2),
+            catalog_power_batch=lambda _: next(votes), complete_group_power=True,
+            review_group_effect=True, independent_group_review=lambda t, f: receipt(f),
+            mixed_power=True, defer_uniform_ballot=True,
+        )
+        assert not list(votes)
+        assert result["action"] == expected
+        assert result.get("members") == (["0", "2"] if expected == "turn_on" else None)
+        assert result["inference_ms"] == 41
+
+
+@pytest.mark.parametrize("effects,expected", [
+    (["turn_on", "turn_on"], "turn_on"),
+    (["turn_on", None], "clarify"),
+    ([None, "turn_on"], "clarify"),
+    (["turn_on", "turn_off"], "clarify"),
+    (["turn_off", "turn_off"], "clarify"),
+    ([None, None], "clarify"),
+    (["turn_on"], "error"),
+    (["turn_on", "invalid"], "error"),
+    (["turn_on", "turn_on", "turn_on"], "error"),
+])
+def test_named_group_direction_checks_preserved_lamps_and_never_overrules_independent_goals(
+    monkeypatch, effects, expected,
+):
+    import home_room_request_purpose as route
+
+    raw = "  只打开两盏走廊灯，其他灯别动。\n"
+    data = ready()
+    plan = dict(target="group", group="全部走廊灯", action="turn_on", members=["0", "2"], inference_ms=7)
+    monkeypatch.setattr(route, "select_room_action", lambda *a, **kw: dict(plan))
+    seen = []
+    def batch(specs):
+        if not seen:
+            seen.append("initial")
+            assert specs == group_ballot(raw, data)
+            return (None, None), 3
+        seen.append("effects")
+        assert len(specs) == 2
+        for step, (state, _, choices) in zip([1, -1], specs, strict=True):
+            assert state["员工完整原话"] == raw
+            assert state["待核对的整组灯"] == ["走廊灯1", "走廊灯2"][::step]
+            assert state["其他灯"] == ["落地灯", "壁灯"][::step]
+            for action in ("turn_on", "turn_off"):
+                assert "、".join(state["待核对的整组灯"]) in choices[action]
+                assert "、".join(state["其他灯"]) in choices[action]
+            assert None in choices
+        return iter(effects), 11
+
+    def run():
+        return route.select_purpose_action(
+            raw, data, [], None, lambda *_: ("operate", 2), catalog_power_batch=batch,
+            review_group_effect=True, independent_group_review=lambda t, f: receipt(f),
+            mixed_power=True, defer_uniform_ballot=True, named_group_effects=True,
+        )
+
+    if expected == "error":
+        with pytest.raises(ValueError, match="Unrecognized group power effect"):
+            run()
+    else:
+        result = run()
+        assert result["inference_ms"] == 36
+        assert result["action"] == expected
+        if expected == "turn_on":
+            assert result == {**plan, "inference_ms": 36}
+        else:
+            assert result == {"target": "clarify", "action": "clarify", "inference_ms": 36}
+    assert seen == ["initial", "effects"]

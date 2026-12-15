@@ -150,6 +150,13 @@ class GroupPowerReview:
         self._positions = None
         self._scope_selected = False
 
+    def can_recover_uniform_group(self):
+        """A catalog proposal must still be able to match every independent lamp goal."""
+        if self._positions is None:
+            return True  # Lazy evidence is checked by check_fallback once there is a proposal.
+        active = [goal for goal in self._positions if goal != "keep"]
+        return len(active) >= 2 and set(active) in ({"on"}, {"off"})
+
     def fallback_conflict(self, plan, batch):
         """Keep the lamp-read veto even when the uniform ballot was deferred."""
         if self._positions is None:

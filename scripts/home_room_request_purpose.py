@@ -91,7 +91,8 @@ def select_purpose_action(text, room, completed, latest, choose, *, choose_purpo
                           use_member_direction=False, score_reads_together=False, brightness_request=None, group_pair=None,
                           direction_pair=None, model_kelvin=False, catalog_power_batch=None, complete_group_power=False,
                           review_group_effect=False, independent_group_review=None, reuse_positions=None,
-                          mixed_power=False, compact_reads=False, defer_uniform_ballot=False):
+                          mixed_power=False, compact_reads=False, defer_uniform_ballot=False,
+                          named_group_effects=False):
     room_state(room)
     devices, receipts = indexed_power_changes(room["devices"], completed, latest)
     intent = choose_purpose or choose
@@ -147,7 +148,12 @@ def select_purpose_action(text, room, completed, latest, choose, *, choose_purpo
         elapsed += cost
     if conflict == "clarify":
         return {"target": "clarify", "action": "clarify", "inference_ms": elapsed + plan["inference_ms"]}
-    if purpose == "operate" and (plan["action"] == "clarify" or conflict == "review_sets") and catalog_power_batch is not None:
+    # An impossible power-group recovery must not replace a named lamp
+    # clarification. Its registered attribute review still needs that identity.
+    recover_group = (plan["action"] == "clarify" or conflict == "review_sets") and (
+        not mixed_power or group_review is None or group_review.can_recover_uniform_group()
+    )
+    if purpose == "operate" and recover_group and catalog_power_batch is not None:
         from home_lamp_catalog_power import recover_power_group
 
         recovered, cost = recover_power_group(
@@ -164,16 +170,19 @@ def select_purpose_action(text, room, completed, latest, choose, *, choose_purpo
         elif recovered is not None:
             plan = {**plan, **recovered}
     if review_group_effect and purpose == "operate" and catalog_power_batch is not None:
-        from home_lamp_group_menu import selected_group_effect_question
+        from home_lamp_group_menu import named_effect_questions, selected_group_effect_question
 
         question = selected_group_effect_question(text, room, plan)
         if question is not None:
-            votes, cost = catalog_power_batch([question])
+            named = named_group_effects and mixed_power and group_review is not None
+            specs = named_effect_questions(question) if named else [question]
+            votes, cost = catalog_power_batch(specs)
             elapsed += cost
-            effect, = votes
-            if effect not in question[2]:
+            effects = list(votes)
+            if len(effects) != len(specs) or any(effect not in question[2] for effect in effects):
                 raise ValueError("Unrecognized group power effect")
-            if effect is None:
+            effect = effects[0]
+            if effect is None or any(v != effect for v in effects):
                 return {"target": "clarify", "action": "clarify", "inference_ms": elapsed + plan["inference_ms"]}
             plan = {**plan, "action": effect}
     plan = {**plan, "inference_ms": elapsed + plan["inference_ms"]}
