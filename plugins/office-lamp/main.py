@@ -481,6 +481,30 @@ def score_advice(request, frame, text):
     )
 
 
+def verify_group_power(request, snapshot, text, plan):
+    """Ask the model for every lamp goal without revealing the proposed selection."""
+    lamps = sorted((row["label"], row["display_name"]) for row in snapshot["devices"]
+                   if row["product_type"] == 3)
+    if (not room_sample_current(snapshot) or not 2 <= len(lamps) <= 13
+            or any(not isinstance(v, str) or not v for pair in lamps for v in pair)
+            or any(len(set(column)) != len(lamps) for column in zip(*lamps))):
+        raise ValueError("Unverified lamp inventory")
+    schema = "residential.room.group_power_plan.v1"
+    observation = {"observed_at": snapshot["observed_at"],
+                   "lamps": [{"label": label, "name": name} for label, name in lamps]}
+    response = score_advice(request, schema + "\n" + json.dumps(observation, ensure_ascii=False), text)
+    decision = json.loads(response.text)
+    selected = {m["label"] for m in plan["members"]}
+    goal = {"turn_on": "on", "turn_off": "off"}[plan["action"]]
+    expected = {label: goal if label in selected else "keep" for label, _ in lamps}
+    if (not isinstance(decision, dict) or decision.get("schema") != schema
+            or decision.get("mode") != "advice" or decision.get("model") != "home-decision-9b"
+            or decision.get("executed") is not False or decision.get("scope") != "immediate"
+            or decision.get("observed_at") != snapshot["observed_at"] or decision.get("goals") != expected
+            or not room_sample_current(snapshot)):
+        raise ValueError("Independent room goals differ")
+
+
 def channel_observation(device, index, number, closed):
     return {"device_kind": "relay_channel" if device == "双路继电器" else "panel_channel",
             "device_index": index, "channel": number, "online": True, "contact_closed": closed}
@@ -1491,6 +1515,21 @@ def _execute_room_batch(request, policy, reference, history, plan, timing, start
                 batch.finish(db, code, "held")
                 return chat_reply("两次整房评分结束后读数均已过期，整批未发送。")
 
+        if plan.get("direct_group_power") is True:
+            try:
+                timed_call(timing, "group_power_verification_ms", verify_group_power, request, snapshot, employee_text, plan)
+            except (APIError, http.client.HTTPException, OSError, KeyError, TypeError, ValueError):
+                batch.finish(db, code, "held")
+                return chat_reply("未能核对原话要求立即变更的每盏灯及其开关方向，整批未发送。")
+            try:
+                active = json.loads(employee_binding_path().read_bytes())
+                if (not absolute or snapshot.get("group_lamp_power") is not True or group_score is None
+                        or any(active.get(k) != policy.get(k) for k in ("actor", "thread"))
+                        or not batch.directly_approved_power(active, plan)):
+                    raise ValueError("Group power approval changed")
+            except (OSError, KeyError, TypeError, ValueError):
+                batch.finish(db, code, "held")
+                return chat_reply("灯组的直接执行登记或现场能力已变更，整批未发送。")
         summaries = []
         successful = True
         pending_scores = {}
@@ -2225,10 +2264,19 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
                 plan["room_model_format"] = result["room_model_format"]
                 if with_history:
                     plan["room_history"] = True
+            if (snapshot.get("absolute_lamp_power") is True and snapshot.get("group_lamp_power") is True
+                    and batch.directly_approved_power(policy, plan)):
+                plan["direct_group_power"] = True
             if batch.at_goal_count(plan, rows) == len(targets) and room_sample_current(snapshot):
                 report = timed_call(timings, "group_readback", batch_readback, policy, plan, snapshot,
                                     {"room_properties": True}, 0)
                 if report["status"] == "verified":
+                    if plan.get("direct_group_power"):
+                        try:
+                            timed_call(timings, "group_power_verification_ms", verify_group_power, request,
+                                       snapshot, text, plan)
+                        except (APIError, http.client.HTTPException, OSError, KeyError, TypeError, ValueError):
+                            return chat_reply("未能核对原话指定的灯组和方向，本次没有写入。", history_read=True)
                     state = {"turn_on": "开启", "turn_off": "关闭",
                              "close_contact": "闭合", "open_contact": "断开"}[action]
                     _, names = batch.describe(plan)
@@ -2557,10 +2605,14 @@ def legacy_lamp_turn(request, policy, message, text, history, snapshot, row, res
                         prepared_score=signed, timings=timings)
 
 
-def route(request, booking_context=None):
-    policy_path = Path(
+def employee_binding_path():
+    return Path(
         os.environ.get("MOSSWORK_LAMP_BINDING", str(Path.home() / ".mosswork/office-lamp-binding.json"))
     )
+
+
+def route(request, booking_context=None):
+    policy_path = employee_binding_path()
     if not policy_path.is_file():
         return None
     policy = json.loads(policy_path.read_bytes())

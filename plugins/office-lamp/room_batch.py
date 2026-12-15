@@ -31,11 +31,14 @@ def lamp_reference(row, binding, policy):
         raise ValueError("Missing additional lamp handle")
     # The original field protocol deliberately omits target_handle for its primary.
     # Bind that role to the installed local reader used by this employee's request.
+    base = Path(os.environ["LOCALAPPDATA"]) / "LocalDecisionModels" / "OfficeGateway"
+    return primary_lamp_reference(policy, json.loads((base / "status.json").read_bytes()))
+
+
+def primary_lamp_reference(policy, site):
     cfg = policy["status"]
     if cfg["host"] not in ("localhost", "127.0.0.1"):
         raise ValueError("Primary is not served by a local installation")
-    base = Path(os.environ["LOCALAPPDATA"]) / "LocalDecisionModels" / "OfficeGateway"
-    site = json.loads((base / "status.json").read_bytes())
     if (any(site[k] != policy[k] for k in ("actor", "thread")) or site["port"] != cfg["port"]
             or site["product_type"] != 3):
         raise ValueError("Primary registration differs from this employee's reader")
@@ -49,6 +52,27 @@ def lamp_reference(row, binding, policy):
     identity = [site["gateway_identity"], site["room_id"], site["node_id"]]
     data = json.dumps(identity, ensure_ascii=False, separators=(",", ":")).encode()
     return "primary:" + hmac.digest(key, data, "sha256").hex()
+
+
+def directly_approved_power(policy, plan):
+    """Match every model-selected lamp to the site's standing employee power grant."""
+    grant = policy.get("direct_group_power")
+    if (not isinstance(grant, dict) or grant.get("actor") != policy["actor"]
+            or grant.get("thread") != policy["thread"] or not isinstance(grant.get("lamps"), dict)
+            or policy.get("room_batch_control") is not True or policy.get("room_named_lamp_control") is not True
+            or plan.get("decision_source") != "room" or plan.get("action") not in ("turn_on", "turn_off")):
+        return False
+    handles = plan.get("lamp_handles", {})
+    members = plan["members"]
+    if not 2 <= len(members) == len(handles) == len(set(handles.values())):
+        return False
+    for member in members:
+        handle = handles.get(member["name"])
+        if not isinstance(handle, str) or not re.fullmatch(r"(?:primary:)?[0-9a-f]{64}", handle):
+            return False
+        if grant["lamps"].get(member["label"]) != handle:
+            return False
+    return True
 
 
 def selected_lamps(group, rows):

@@ -62,6 +62,11 @@ def decide(policy, message, saved, text):
         if not approved_directly(policy, scene):
             return False, "这份场景的直接执行登记已变更，请重新发出请求。"
         approved = True
+    elif group and group.get("direct_group_power") is True:
+        from .room_batch import directly_approved_power
+        if not directly_approved_power(policy, group):
+            return False, "这组灯的直接执行登记已变更，请重新发出请求。"
+        approved = True
     else:
         approved = ask_for_confirmation(offer, kind, scene, group)
     now = time.time()
