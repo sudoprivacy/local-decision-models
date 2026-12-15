@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -42,7 +43,21 @@ if dates.dated_times("\\u660e\\u5929\\u4e0b\\u5348\\u516d\\u70b9", now) != ("203
                     "yes" if active else "no"], check=True, timeout=45)
 
 
-def install(packages, lock, booking_dates, pip_python):
+def grant_service_read(path, service_sid, *, directory):
+    if service_sid is None:
+        return
+    if os.name != "nt" or not re.fullmatch(r"S-1-\d+(?:-\d+)+", service_sid):
+        raise ValueError("Expected the Windows SID of the existing MossWork service account")
+    if path.is_symlink() or path.is_junction():
+        raise ValueError("Expected the installed calendar at its original location")
+    rights = "(OI)(CI)(RX)" if directory else "(R)"
+    subprocess.run(
+        [str(Path(os.environ["SystemRoot"]) / "System32/icacls.exe"), str(path), "/grant", f"*{service_sid}:{rights}"],
+        check=True, timeout=60, stdout=subprocess.DEVNULL,
+    )
+
+
+def install(packages, lock, booking_dates, pip_python, *, service_sid=None):
     packages = packages.resolve(strict=True)
     booking_dates = booking_dates.resolve(strict=True)
     lock = lock.resolve(strict=True)
@@ -72,6 +87,7 @@ def install(packages, lock, booking_dates, pip_python):
             except OSError:
                 if not target.is_dir():
                     raise
+    grant_service_read(target, service_sid, directory=True)
     probe(packages, target, booking_dates, active=already_active)
     if not already_active:
         # Link a complete file without overwriting a selection made by another installation.
@@ -84,6 +100,7 @@ def install(packages, lock, booking_dates, pip_python):
                 if pointer.read_bytes() != contents:
                     raise ValueError("Calendar selection changed during preparation")
         probe(packages, target, booking_dates, active=True)
+    grant_service_read(pointer, service_sid, directory=False)
     return {"ready_for_host_start": True, "existing_selection": already_active, "lock_sha256": digest}
 
 
@@ -92,10 +109,11 @@ def main():
     root = Path(__file__).resolve().parents[1]
     parser.add_argument("--packages", type=Path, required=True, help="Directory loaded by site.addsitedir at startup")
     parser.add_argument("--pip-python", type=Path, required=True, help="Existing Python with pip")
+    parser.add_argument("--service-sid", help="Grant the existing Windows web service account read access to this calendar")
     parser.add_argument("--lock", type=Path, default=root / "packaging/office-windows/scene-booking-calendar.lock")
     parser.add_argument("--booking-dates", type=Path, default=root / "plugins/office-lamp/booking_dates.py")
     args = parser.parse_args()
-    print(json.dumps(install(args.packages, args.lock, args.booking_dates, args.pip_python)))
+    print(json.dumps(install(args.packages, args.lock, args.booking_dates, args.pip_python, service_sid=args.service_sid)))
 
 
 if __name__ == "__main__":
