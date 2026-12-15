@@ -334,14 +334,15 @@ def test_combined_kelvin_uses_enrolled_legs_and_restores(employee_room, initial_
 
 @pytest.mark.parametrize("power", [True, False])
 @pytest.mark.parametrize("supports_v6", [True, False])
-def test_typed_kelvin_cannot_add_a_power_leg_from_employee_wording(employee_room, power, supports_v6):
+@pytest.mark.parametrize("literal", ["2700K", "两千七百开尔文"])
+def test_typed_kelvin_cannot_add_a_power_leg_from_employee_wording(employee_room, power, supports_v6, literal):
     room = employee_room
     room.binding.update(room_named_lamp_control=True, web_score_key_file=room.config["web_score_key_file"])
     room.mock.nodes[0]["params"]["p"] = power
     original = copy.deepcopy(room.mock.nodes)
-    raw = "打开办公室阅读灯 色温调到2700K"
+    raw = "打开办公室阅读灯 色温调到" + literal
     answer = room.post(raw, "灯1", "warmer", "typed-kelvin-only", typed=supports_v6,
-                       room_kelvin={"before": 4000, "goal": 2700, "literal": "2700K"})
+                       room_kelvin={"before": 4000, "goal": 2700, "literal": literal})
     versions = ["v6"] if supports_v6 else ["v6", "v5"]
     assert room.model_calls == [(f"residential.room.observation.{version}", raw) for version in versions]
     assert room.mock.nodes[0]["params"]["p"] is power
@@ -649,6 +650,15 @@ def test_employee_kelvin_revision_changes_only_reviewed_values(employee_room, tm
 
 
 @pytest.mark.parametrize(("raw", "literal", "goal", "accepted"), [
+    ("灯调到两千七百 开尔文", "两千七百 开尔文", 2700, True),
+    ("当前四千二百零二Ｋ", "四千二百零二Ｋ", 4202, True),
+    ("原先三千零一十开尔文现在调整到两千七百K", "两千七百K", 2700, True),
+    ("调到两千七百开尔文", "两千七百开尔文", 3700, False),
+    ("调到一万四千开尔文", "四千开尔文", 4000, False),
+    ("调到三千五开尔文", "三千五开尔文", 3500, False),
+    ("调到负四千开尔文", "四千开尔文", 4000, False),
+    ("调到1四千开尔文", "四千开尔文", 4000, False),
+    ("请调到四千开尔文A", "四千开尔文", 4000, False),
     ("请把壁灯调到３０００Ｋ", "３０００Ｋ", 3000, True),
     ("请把壁灯调到3,000 K", "3,000 K", 3000, True),
     ("请把壁灯调到13000K", "3000K", 3000, False),
