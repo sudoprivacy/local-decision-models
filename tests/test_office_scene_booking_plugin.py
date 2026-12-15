@@ -259,6 +259,7 @@ async def test_employee_booking_survives_chat_switch_and_retry(plugin, monkeypat
     room = Mock(model_name="home-decision-9b", openai_api_base="http://127.0.0.1:18769/v1")
     raw_inputs = []
     separate = "现在单独打开灯1"
+    mixed = "把灯打开两秒后关掉，再查一下照度"
     make_stale = []
 
     def decision(messages, **kwargs):
@@ -269,6 +270,7 @@ async def test_employee_booking_survives_chat_switch_and_retry(plugin, monkeypat
             make_stale.append(len(make_stale))
         target, action = {
             "这里有哪些设备": ("room", "list_devices"),
+            mixed: (None, "clarify"),
             "先不约了": (None, "hold"),
             separate: ("灯1", "turn_on") if len(make_stale) == 1 else (None, "hold"),
             # Even if the room model mistakes a bare time answer for an action,
@@ -285,6 +287,7 @@ async def test_employee_booking_survives_chat_switch_and_retry(plugin, monkeypat
                     observed_at=observed,
                     target=target,
                     action=action,
+                    **({"request_purpose": "mixed"} if text == mixed else {}),
                 )
             )
         )
@@ -335,6 +338,10 @@ async def test_employee_booking_survives_chat_switch_and_retry(plugin, monkeypat
         before_query = len(trace)
         listing = await turn("这里有哪些设备", "inventory", [q])
         assert "1 台" in listing.content and listing.additional_kwargs["office_booking_time"] == q.additional_kwargs["office_booking_time"]
+        incomplete = await turn(mixed, "multi", [q, listing])
+        assert not manager.list_by_agent(aid) and len(trace) == before_query
+        assert "分开发送" in incomplete.content
+        assert incomplete.additional_kwargs["office_booking_time"] == q.additional_kwargs["office_booking_time"]
         hold = await turn("先不约了", "hold", [listing])
         assert "暂缓" in hold.content and "office_booking_time" not in hold.additional_kwargs
         assert not manager.list_by_agent(aid) and len(trace) == before_query
@@ -344,7 +351,7 @@ async def test_employee_booking_survives_chat_switch_and_retry(plugin, monkeypat
             resolved = await turn(separate, "different", [q])
         assert len(make_stale) == 2 and "保持设备现状" in resolved.content
         assert not manager.list_by_agent(aid)
-        r = await turn("下午七点", "second", [HumanMessage(content=raw, id="first"), q, listing])
+        r = await turn("下午七点", "second", [HumanMessage(content=raw, id="first"), q, listing, incomplete])
         jobs = manager.list_by_agent(aid)
         assert len(jobs) == 1 and jobs[0].cron_id in r.content and "19:00" in r.content
         assert jobs[0].origin_thread_id == tid
@@ -357,7 +364,8 @@ async def test_employee_booking_survives_chat_switch_and_retry(plugin, monkeypat
         assert all(row.trigger == jobs[0].trigger for row in both)
         assert raw in trace and explicit in trace and "下午七点" in trace
         direct = await turn(explicit, "third")
-        assert len(manager.list_by_agent(aid)) == 2 and raw_inputs == [raw, "这里有哪些设备", "先不约了", separate, separate, "下午七点", explicit]
+        assert len(manager.list_by_agent(aid)) == 2
+        assert raw_inputs == [raw, "这里有哪些设备", mixed, "先不约了", separate, separate, "下午七点", explicit]
         other = "another-thread"
         repos.thread_repo.insert(
             thread_id=other, agent_id=aid, user_id=uid, channel_type="dashboard", session_key=session

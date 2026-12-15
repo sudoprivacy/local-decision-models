@@ -54,6 +54,11 @@ def after_room_score(policy, raw, message, history, decision, context):
     waiting = pending_reply(history)
     if not waiting:
         return None
+    # A multi-step request rejected by the room model cannot select one
+    # of the pending appointment times. Generic clarification can still
+    # represent a bare time reply and must keep the existing path below.
+    if action == "clarify" and target is None and decision.get("request_purpose") == "mixed":
+        return None
     # A direct read, hold or explanation needs only the current room decision.
     if action in {"read", "read_lux", "read_motion", "list_devices", "help_request", "text_request", "hold"}:
         return None

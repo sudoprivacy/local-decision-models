@@ -2215,7 +2215,8 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
                 # of the original request back into the single-contact route.
                 purpose = result.get("request_purpose")
                 if purpose == "mixed":
-                    return chat_reply("我还不能一次完整处理这几项要求。请分开发送，本次没有操作设备。", history_read=True)
+                    reply = chat_reply("我还不能一次完整处理这几项要求。请分开发送，本次没有操作设备。", history_read=True)
+                    return office_booking.carry_time_question(reply, history)
                 if purpose == "read":
                     return chat_reply("请说明想查询哪台设备的哪项状态。", history_read=True)
                 if purpose == "operate":
