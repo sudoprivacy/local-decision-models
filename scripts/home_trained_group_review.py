@@ -9,7 +9,7 @@ from pathlib import Path
 from group_power_verifier import group_inventory
 
 
-def load_review(base, adapter_manifest, weights_path, weights_sha256, *, prefill_graph=False):
+def load_review(base, adapter_manifest, weights_path, weights_sha256, *, prefill_graph=False, choice_readout=False):
     from safetensors.torch import load_file
     from swift.model.decision_head import get_scoring_head, maybe_load_trained_scoring_head
     import home_joint_swift_plugin as joint
@@ -32,6 +32,10 @@ def load_review(base, adapter_manifest, weights_path, weights_sha256, *, prefill
         from home_prefill_graph import enable_prefill_graph
 
         enable_prefill_graph(engine.model)
+    if choice_readout:
+        from home_joint_choice_readout import enable_joint_choice_readout
+
+        enable_joint_choice_readout(engine.model)
     engine.max_batch_size = 2
     engine.template.truncation_strategy = "raise"
     head = get_scoring_head(engine.model)
@@ -83,11 +87,13 @@ if __name__ == "__main__":
     parser.add_argument("--adapter-manifest", type=Path, required=True)
     parser.add_argument("--readout", type=Path, required=True)
     parser.add_argument("--readout-sha256", required=True)
+    parser.add_argument("--choice-readout", action="store_true", help="Project only the joint choice columns.")
     parser.add_argument(
         "--prefill-graph", action="store_true",
         help="Use the verified Qwen3.5 prefill implementation for the independent lamp review.",
     )
     args = parser.parse_args()
     serve(args.socket, load_review(
-        args.base, args.adapter_manifest, args.readout, args.readout_sha256, prefill_graph=args.prefill_graph,
+        args.base, args.adapter_manifest, args.readout, args.readout_sha256,
+        prefill_graph=args.prefill_graph, choice_readout=args.choice_readout,
     ))
