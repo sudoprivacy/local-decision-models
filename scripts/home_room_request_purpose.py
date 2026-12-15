@@ -89,7 +89,7 @@ def select_read_action(text, room, choose):
 def select_purpose_action(text, room, completed, latest, choose, *, choose_purpose=None, ground_kelvin=False, choose_pair=None,
                           ground_panel=False, lamp_members=False, review_inventory=False, member_batch=None,
                           use_member_direction=False, score_reads_together=False, brightness_request=None, group_pair=None,
-                          direction_pair=None, model_kelvin=False, catalog_power_batch=None, complete_group_power=False):
+                          direction_pair=None, model_kelvin=False, catalog_power_batch=None, complete_group_power=False, review_group_effect=False):
     room_state(room)
     devices, receipts = indexed_power_changes(room["devices"], completed, latest)
     intent = choose_purpose or choose
@@ -132,6 +132,19 @@ def select_purpose_action(text, room, completed, latest, choose, *, choose_purpo
         elapsed += cost
         if recovered is not None:
             plan = {**plan, **recovered}
+    if review_group_effect and purpose == "operate" and catalog_power_batch is not None:
+        from home_lamp_group_menu import selected_group_effect_question
+
+        question = selected_group_effect_question(text, room, plan)
+        if question is not None:
+            votes, cost = catalog_power_batch([question])
+            elapsed += cost
+            effect, = votes
+            if effect not in question[2]:
+                raise ValueError("Unrecognized group power effect")
+            if effect is None:
+                return {"target": "clarify", "action": "clarify", "inference_ms": elapsed + plan["inference_ms"]}
+            plan = {**plan, "action": effect}
     plan = {**plan, "inference_ms": elapsed + plan["inference_ms"]}
     if purpose == "read" and plan["action"] not in READ_ACTIONS:
         return {"target": None, "action": "clarify", "inference_ms": plan["inference_ms"]}

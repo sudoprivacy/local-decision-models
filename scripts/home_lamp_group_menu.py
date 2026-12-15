@@ -32,3 +32,26 @@ def complete_plan_question(text, snapshot):
             plans[(ids, action)] = f"现在{verb}{scope_text}{remainder}。"
 
     return state, "阅读员工整句话，从登记的可执行方案中选出符合其全部要求的一项。", plans
+
+
+def selected_group_effect_question(text, snapshot, plan):
+    """Recheck direction after the scorer has already identified a proper subset of lamps."""
+    if plan.get("target") != "group" or plan.get("action") not in {"turn_on", "turn_off"}:
+        return None
+    selected = plan.get("members")
+    lamps = [row for row in snapshot["devices"] if row["product_type"] == 3]
+    labels = {row["label"] for row in lamps}
+    if (not isinstance(selected, list) or len(selected) < 2 or len(set(selected)) != len(selected)
+            or not set(selected) < labels):
+        return None
+    inside, outside = [], []
+    for row in lamps:
+        group = inside if row["label"] in selected else outside
+        group.append(row.get("display_name") or row["label"])
+    state = {"员工完整原话": text, "待核对的整组灯": inside, "其他灯": outside}
+    options = {
+        "turn_on": "现在把清单内每盏灯打开，清单外全部保持原状。",
+        "turn_off": "现在把清单内每盏灯关闭，清单外全部保持原状。",
+        None: "原话没有要求现在统一操作这个准确范围。",
+    }
+    return state, "把员工原话完整落实到这份清单，需要做哪件事？", options

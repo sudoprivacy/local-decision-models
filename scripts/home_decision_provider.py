@@ -518,6 +518,7 @@ class Scorer:
                         score_reads_together=getattr(args, "score_room_reads_together", False),
                         member_batch=members if getattr(args, "member_adapter", None) else None,
                         complete_group_power=getattr(args, "recover_complete_group_power", False),
+                        review_group_effect=getattr(args, "review_selected_group_effect", False),
                         catalog_power_batch=(partial(self.option_votes, role="default")
                                              if getattr(args, "recover_catalog_power", False) else None),
                         use_member_direction=(getattr(args, "scope_only_members", False)
@@ -899,6 +900,8 @@ def main():
                         help="Re-score unresolved immediate commands against registered lamp sets")
     parser.add_argument("--recover-complete-group-power", action="store_true",
                         help="Consider a complete registered group plan when separate direction votes are inconclusive")
+    parser.add_argument("--review-selected-group-effect", action="store_true",
+                        help="Re-score the requested end state with the selected and spared lamps visible")
     parser.add_argument("--defer-lamp-reference", action="store_true",
                         help="Score a named lamp reference only when the member model needs one")
     parser.add_argument("--batch-group-direction", action="store_true",
@@ -910,6 +913,8 @@ def main():
     parser.add_argument("--review-room-inventory", action="store_true",
                         help="Corroborate a possible inventory read when a V4 purpose vote selects help or hold.")
     args = parser.parse_args()
+    if args.review_selected_group_effect and not args.recover_catalog_power:
+        parser.error("--review-selected-group-effect requires --recover-catalog-power")
     if args.recover_complete_group_power and not args.recover_catalog_power:
         parser.error("--recover-complete-group-power requires --recover-catalog-power")
     if args.score_room_reads_together and not args.score_request_purpose:

@@ -89,3 +89,36 @@ def test_complete_plan_can_decline_an_unresolved_request():
     def choose(specs):
         return (iter(((), ())) if len(specs) == 2 else iter((None,))), 5
     assert recover_power_group("以后再说", snapshot, choose, complete_plan=True) == (None, 10)
+
+
+@pytest.mark.parametrize("effect,expected", [("turn_on", "turn_on"), ("turn_off", "turn_off"), (None, "clarify")])
+def test_recheck_retains_only_the_original_subset_or_returns_clarify(monkeypatch, effect, expected):
+    import home_room_request_purpose as route
+
+    snapshot = room(["灯带1", "主灯", "灯带2", "壁灯"])
+    snapshot["observed_at"] = "2026-12-15T10:00:00+00:00"
+    for item in snapshot["devices"]:
+        item.update(online=True, state={"power": False})
+    plan = {"target": "group", "group": "示例子集", "members": ["0", "1", "2"], "action": "turn_off", "inference_ms": 9}
+    monkeypatch.setattr(route, "select_room_action", lambda *a, **k: plan)
+    def choose(questions):
+        (state, _, choices), = questions
+        assert state == {"员工完整原话": "请保留这盏，打开其余灯。", "待核对的整组灯": ["灯带1", "主灯", "灯带2"], "其他灯": ["壁灯"]}
+        assert effect in choices
+        return iter([effect]), 13
+    result = route.select_purpose_action("请保留这盏，打开其余灯。", snapshot, [], None, lambda *_: ("operate", 2),
+                                         catalog_power_batch=choose, review_group_effect=True)
+    assert result["inference_ms"] == 24 and result["action"] == expected
+    if effect is None:
+        assert "members" not in result and result["target"] == "clarify"
+    else:
+        assert result["members"] == plan["members"] and result["group"] == plan["group"]
+
+
+def test_recheck_skips_non_lamp_targets_and_whole_room():
+    from home_lamp_group_menu import selected_group_effect_question
+
+    snapshot = room(["台灯1", "顶灯", "台灯2"])
+    for ids in (["0", "0"], ["0", "missing"], ["0"], ["0", "1", "2"]):
+        plan = {"target": "group", "action": "turn_off", "members": ids}
+        assert selected_group_effect_question("一句原话", snapshot, plan) is None
