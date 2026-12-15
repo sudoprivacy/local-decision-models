@@ -129,6 +129,13 @@ def employee_room(site, tmp_path, monkeypatch, request):
             sig.verify_lamp_group(key, advice, sig.request_digest(*args))
             items = []
             control.group_sizes.append(len(advice["members"]))
+            if control.group_fault in ("field_pending", "foreign_pending", "missing_executed"):
+                reply = dict(message=body["message"], status="pending_reconciliation", executed=None)
+                if control.group_fault == "foreign_pending":
+                    reply["message"] = "another-request"
+                if control.group_fault == "missing_executed":
+                    del reply["executed"]
+                return reply
             for index, member in enumerate(advice["members"]):
                 goal = member.get("goal", advice["model_action"] == "turn_on")
                 label = member["name"]
@@ -449,6 +456,32 @@ def test_scene_group_omits_lamps_already_at_the_goal(employee_room):
     assert room.group_sizes == [2]
     assert report["complete"] and report["verified_writes"] == 13
     assert room.writes[:2] == ["/absolute-lamp-group", "/room-curtain-turn"]
+
+
+@pytest.mark.parametrize("fault", ["field_pending", "foreign_pending", "missing_executed"])
+def test_employee_scene_distinguishes_the_fields_own_pending_receipt(employee_room, fault):
+    from employee_scene_plugin import room_batch
+
+    room = employee_room
+    room.snapshot["group_lamp_power"] = True
+    room.group_fault = fault
+    for row in room.rows.values():
+        if row["product_type"] == 3:
+            row["state"]["power"] = True
+    reply = room.submit()
+    report = reply.response_metadata["office_scene"]
+    assert report["status"] == "requires_review" and report["verified_writes"] == 0
+    assert report["at_goal"] == 0 and len(report["unverified_members"]) == 4
+    matched = fault == "field_pending"
+    assert (report.get("field_group_status") == "pending_reconciliation") is matched
+    assert ("现场控制服务已收到这批灯的请求" in reply.content) is matched
+    with room_batch.database() as db:
+        items = [json.loads(row[0]) for row in db.execute("SELECT data FROM batch_items")]
+    assert len(items) == 4
+    assert all((item.get("field_group_status") == "pending_reconciliation") is matched for item in items)
+    assert all(item.get("executed") is None for item in items)
+    assert room.submit().response_metadata["office_scene"] == report
+    assert room.writes == ["/absolute-lamp-group"]
 
 
 @pytest.mark.parametrize("at_final", [True, False])

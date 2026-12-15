@@ -385,7 +385,16 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
         self.check_group_power(True, "灯都开一下", ("灯一", "灯二", "灯三"), "全部灯具",
                                room_score=True, packet=True, lose_reply=True)
 
-    def check_group_power(self, goal, text, names, group, *, room_score=False, packet=False, lose_reply=False):
+    def test_group_field_pending_with_at_goal_readback_does_not_confirm_any_write(self):
+        self.check_group_power(True, "灯都开一下", ("灯一", "灯二", "灯三"), "全部灯具",
+                               room_score=True, packet=True, field_pending=True)
+
+    def test_pending_group_cannot_reconcile_against_the_original_observation(self):
+        self.check_group_power(True, "灯都开一下", ("灯一", "灯二", "灯三"), "全部灯具",
+                               room_score=True, packet=True, field_pending=True, cached_read=True)
+
+    def check_group_power(self, goal, text, names, group, *, room_score=False, packet=False, lose_reply=False,
+                          field_pending=False, cached_read=False):
         from datetime import UTC, datetime
         from unittest.mock import Mock
         from langchain_core.messages import AIMessage
@@ -451,6 +460,9 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
                         "members": items}).encode()
                     if lose_reply:
                         conn.getresponse.side_effect = ConnectionResetError()
+                    if field_pending:
+                        conn.getresponse.return_value.read.return_value = json.dumps({
+                            "message": body["message"], "status": "pending_reconciliation", "executed": None}).encode()
                     return
                 self.assertEqual((method, path),("POST","/absolute-lamp-turn"))
                 body=json.loads(data)
@@ -473,17 +485,25 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
         def read(_policy, **options):
             live = [{**r, "state": {"power": goal if any(n == r["display_name"] for n, _ in seen)
                                     else r["state"]["power"]}} for r in rows]
-            return dict(snap, devices=live, observed_at=datetime.now(UTC).isoformat())
+            stamp = snap["observed_at"] if cached_read else datetime.now(UTC).isoformat()
+            return dict(snap, devices=live, observed_at=stamp)
         with patch.dict(ns,read_status=read), patch.object(ns["http"].client,"HTTPConnection",connection):
             request = SimpleNamespace(model=model)
             message = "group-child-" + action
             reply=ns["execute_room_batch"](request, policy, message, [], reviewed_plan=plan)
             repeated=ns["execute_room_batch"](request, policy, message, [], reviewed_plan=plan)
         self.assertIn("已处理", repeated.result[0].content)
-        if lose_reply:
+        if lose_reply or field_pending:
             self.assertIn("执行结果待核对", reply.result[0].content)
             self.assertEqual(len(seen), sum(r["state"]["power"] is not goal for r in rows))
-            self.assertEqual(reply.result[0].response_metadata["office_batch_timing"]["verified_writes"], 0)
+            timing = reply.result[0].response_metadata["office_batch_timing"]
+            self.assertEqual(timing["verified_writes"], 0)
+            self.assertEqual(timing.get("field_group_status"), "pending_reconciliation" if field_pending else None)
+            report = reply.result[0].response_metadata["office_batch_readback"]
+            self.assertFalse(report["write_receipts_complete"])
+            self.assertEqual(report["at_goal"], None if cached_read else len(names))
+            self.assertEqual(report["status"], "unavailable" if cached_read else "pending_reconciliation")
+            self.assertEqual(repeated.result[0].response_metadata["office_batch_readback"], report)
             return
         self.assertEqual(reply.result[0].response_metadata["office_batch_readback"]["at_goal"], len(names))
         self.assertIn("网关已确认并读回", reply.result[0].content)

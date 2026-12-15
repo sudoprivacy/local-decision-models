@@ -273,7 +273,15 @@ def run(policy, message, approved, *, read, fresh, score, write, write_lamps=Non
                     indexed = [(0, timed("field_calls", write, child, snapshot, member, vote))]
                 elif jobs[0][1]["property"] == "power":
                     packet = f"{code}-lamps-{first}"
-                    receipts = timed("field_calls", write_lamps, packet, snapshot, jobs)
+                    try:
+                        receipts = timed("field_calls", write_lamps, packet, snapshot, jobs)
+                    except room_batch.LampGroupPending as pending:
+                        report["field_group_status"] = "pending_reconciliation"
+                        with db:
+                            db.executemany("UPDATE batch_items SET data=? WHERE code=? AND seq=?", [
+                                (json.dumps(pending.item(child)), code, index)
+                                for index, (child, _, _) in zip(indices, jobs, strict=True)])
+                        raise
                     if len(receipts) != len(jobs):
                         raise ValueError("Missing scene member receipts")
                     indexed = enumerate(receipts)

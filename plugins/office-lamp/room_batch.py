@@ -11,6 +11,15 @@ import time
 from pathlib import Path
 
 
+class LampGroupPending(ValueError):
+    """The field service recognized this packet but supplied no individual results."""
+
+    @staticmethod
+    def item(message):
+        return {"message": message, "status": "pending_reconciliation", "executed": None,
+                "field_group_status": "pending_reconciliation"}
+
+
 def lamp_reference(row, binding, policy):
     """Pin an additional handle or the local status service's primary hardware identity."""
     if not isinstance(binding, dict) or binding.get("bound") is not True:

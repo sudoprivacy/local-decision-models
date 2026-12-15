@@ -1256,7 +1256,7 @@ def group_lamp_observations(policy, sample, rows, targets):
     return observations
 
 
-def batch_readback(policy, plan, initial, read_options, verified_writes):
+def batch_readback(policy, plan, initial, read_options, verified_writes, *, earliest=None):
     from . import room_batch as batch
 
     targets = plan["members"]
@@ -1268,7 +1268,9 @@ def batch_readback(policy, plan, initial, read_options, verified_writes):
             return report
         stamp = datetime.fromisoformat(sample["observed_at"])
         before = datetime.fromisoformat(initial["observed_at"])
-        if stamp < before or (verified_writes and stamp == before):
+        if stamp < before or ((verified_writes or earliest is not None) and stamp == before):
+            return report
+        if earliest is not None and stamp < earliest:
             return report
         if batch.members({**plan, "members": labels}, sample, policy) != targets:
             return report
@@ -1305,6 +1307,8 @@ def describe_batch_readback(report):
     if report["status"] == "unavailable":
         return f"已确认 {report['verified_writes']} 次写入，未取得可核对的整组最终读数。"
     text = f"整组最终读回：{report['at_goal']}/{report['targets']} 项处于目标状态。"
+    if report.get("write_receipts_complete") is False:
+        text += f"其中有 {report['verified_writes']} 项取得本次网关写入确认，整批执行结果待核对。"
     if report.get("retained_lamps_changed"):
         return text + f"清单外有 {report['retained_lamps_changed']} 盏灯的开关与操作前不同，请核对。"
     if report.get("retained_lamps"):
@@ -1314,6 +1318,7 @@ def describe_batch_readback(report):
 
 def dispatch_lamp_group(policy, code, text, members, score):
     from .lamp_score_receipt import ROOM_LAMP_GOALS, ROOM_LAMP_GROUP, request_digest, sign, verify_lamp_group
+    from .room_batch import LampGroupPending
 
     if policy["host"] not in LOCAL_HOSTS:
         raise ValueError("Expected local field service")
@@ -1335,6 +1340,8 @@ def dispatch_lamp_group(policy, code, text, members, score):
         result = json.loads(raw)
     finally:
         conn.close()
+    if result == {"message": code, "status": "pending_reconciliation", "executed": None}:
+        raise LampGroupPending("Field is reconciling this lamp group")
     if (not isinstance(result, dict) or result.get("message") != code
             or result.get("status") not in ("verified", "requires_review")
             or not isinstance(result.get("members"), list) or len(result["members"]) != len(members)):
@@ -1404,6 +1411,7 @@ def _execute_room_batch(request, policy, reference, history, plan, timing, start
             read_stage = "room_read_ms" if attempt == 0 else "retry_room_read_ms"
             score_stage = "room_score_ms" if attempt == 0 else "retry_room_score_ms"
             snapshot = timed_call(timing, read_stage, read_status, policy, room=True, **read_options)
+            received_ns = time.perf_counter_ns()
             if not isinstance(snapshot, dict):
                 batch.finish(db, code, "held")
                 return chat_reply("确认时未取得新的房间读数，整批未发送。")
@@ -1521,6 +1529,7 @@ def _execute_room_batch(request, policy, reference, history, plan, timing, start
         next_started = False
         group_packet = (absolute and group_score is not None and snapshot.get("group_lamp_power") is True
                         and len(steps) >= 2 and sum(step[3]["power"] is not goal for step in steps) >= 2)
+        earliest = None
         if group_packet:
             members = [{"name": name, "before": observed["power"], "handle": observed.get("target_handle"),
                         "message": batch.child_id(code, index)}
@@ -1532,8 +1541,13 @@ def _execute_room_batch(request, policy, reference, history, plan, timing, start
             try:
                 if not room_sample_current(snapshot):
                     raise ValueError("Group observation expired")
+                elapsed_ms = (time.perf_counter_ns() - received_ns) // 1_000_000
+                earliest = datetime.fromisoformat(snapshot["observed_at"]) + timedelta(milliseconds=elapsed_ms)
                 items = timed_call(timing, "group_dispatch_ms", dispatch_lamp_group, policy, code, employee_text,
                                    members, group_score)
+            except batch.LampGroupPending as pending:
+                timing["field_group_status"] = "pending_reconciliation"
+                items = [pending.item(m["message"]) for m in members]
             except (OSError, ValueError, TypeError, KeyError, http.client.HTTPException):
                 items = [{"message": m["message"], "status": "pending_reconciliation", "executed": None}
                          for m in members]
@@ -1658,9 +1672,15 @@ def _execute_room_batch(request, policy, reference, history, plan, timing, start
                 successful = False
                 break
         report = None
-        if successful:
+        if successful or group_packet:
             report = timed_call(timing, "final_room_read_ms", batch_readback, policy, plan, snapshot,
-                                read_options, timing["verified_writes"])
+                                read_options, timing["verified_writes"], earliest=earliest)
+            if not successful:
+                report["write_receipts_complete"] = False
+                if report["status"] == "verified":
+                    report["status"] = "pending_reconciliation"
+                if "field_group_status" in timing:
+                    report["field_group_status"] = timing["field_group_status"]
             with db:
                 db.execute("UPDATE batches SET state=?,plan=? WHERE code=? AND state='running'",
                            ("complete" if report["status"] == "verified" else "requires_review",
@@ -1801,6 +1821,8 @@ def scene_reply(proposal, report):
                 f"其中 {report['verified_writes']} 项有本次写入的网关确认。")
     else:
         body = f"「{proposal['name']}」尚未完成。有 {report['verified_writes']} 项取得网关写入确认。"
+        if report.get("field_group_status") == "pending_reconciliation":
+            body += "现场控制服务已收到这批灯的请求，逐灯执行结果待核对。"
         if report.get("observation_order_failed"):
             body += "房间采样时间未能核实操作顺序，请核对现场状态。"
         if report.get("unverified_member"):
