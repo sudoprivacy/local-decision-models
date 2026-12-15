@@ -137,6 +137,38 @@ def test_move_reply_checks_booking_and_time_independently(plugin, tool, job_id, 
     assert (plan.review_time_proposal(reply, prior, proposal, now, [scene], jobs, chat) == proposal) is accepted
 
 
+def test_scheduled_retry_reuses_field_receipt_after_effect(plugin, tmp_path, monkeypatch):
+    binding = tmp_path / "binding.json"
+    binding.write_text(json.dumps(dict(actor="17", thread="t", room_advice=True, room_lamp_control=True,
+                                       web_score_key_file="fixture.key")))
+    monkeypatch.setenv("MOSSWORK_LAMP_BINDING", str(binding))
+    monkeypatch.setattr(plugin, "runtime_config", lambda request: request.config)
+    written = []
+
+    def record(request, policy, text, message, *args):
+        written.append((text, message))
+        if len(written) == 1:
+            raise RuntimeError("lost after effect")
+        return plugin.chat_reply("fixture receipt")
+
+    monkeypatch.setattr(plugin, "_route_room", record)
+    def deliver(attempt, occurrence, trusted, raw="运行测试场景"):
+        cfg = dict(user="17", thread_id="t", mosswork_cron_occurrence=trusted)
+        last = HumanMessage(content=raw, id=attempt, additional_kwargs={"mosswork_cron_occurrence": occurrence})
+        request = SimpleNamespace(state={"messages": [last]}, config={"configurable": cfg})
+        return plugin.route(request).result[0].content
+
+    first, second = "a" * 64, "b" * 64
+    with pytest.raises(RuntimeError, match="lost after effect"):
+        deliver("attempt-1", first, first)
+    assert "已受理" in deliver("attempt-2", first, first)
+    assert "无法匹配" in deliver("attempt-3", first, first, "改成另外一个场景")
+    assert "无法核对" in deliver("attempt-4", second, None)
+    assert "无法核对" in deliver("attempt-5", "invalid", "invalid")
+    assert deliver("attempt-6", second, second) == "fixture receipt"
+    assert written == [("运行测试场景", "cron:" + first), ("运行测试场景", "cron:" + second)]
+
+
 @pytest.mark.asyncio
 async def test_employee_booking_survives_chat_switch_and_retry(plugin, monkeypatch, tmp_path):
     if "origin_thread_id" not in CronCreateSpec.__dataclass_fields__:

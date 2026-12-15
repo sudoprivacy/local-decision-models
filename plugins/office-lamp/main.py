@@ -1176,9 +1176,18 @@ def employee_text(content):
     return None
 
 
+def field_message_id(turn):
+    occurrence = turn.additional_kwargs.get("mosswork_cron_occurrence")
+    if occurrence is None:
+        return turn.id
+    if isinstance(occurrence, str) and re.fullmatch(r"[0-9a-f]{64}", occurrence):
+        return "cron:" + occurrence
+    return None
+
+
 def preceding_batch(db, batch, policy, history):
     if len(history) >= 2 and isinstance(history[-1], AIMessage) and isinstance(history[-2], HumanMessage):
-        return batch.reviewed_code(db, policy, history[-2].id, history[-1].content)
+        return batch.reviewed_code(db, policy, field_message_id(history[-2]), history[-1].content)
     return None
 
 
@@ -1198,7 +1207,7 @@ def named_restore_ref(history, db, batch, policy, name, handle):
                     code = preceding_batch(db, batch, policy, history[:index])
                 if not code and turn.id:
                     row = db.execute("SELECT code,plan FROM batches WHERE actor=? AND thread=? AND source=?",
-                                     (policy["actor"], policy["thread"], turn.id)).fetchone()
+                                     (policy["actor"], policy["thread"], field_message_id(turn))).fetchone()
                     if row and json.loads(row["plan"]).get("text") == text:
                         code = row["code"]
                 if code:
@@ -1841,7 +1850,7 @@ def adjustment_help(row, about):
 def current_room_history(policy, snapshot, message, history):
     from . import room_power_history
 
-    history_ids = dict.fromkeys(m.id for m in history if isinstance(m, HumanMessage) and m.id)
+    history_ids = dict.fromkeys(field_message_id(m) for m in history if isinstance(m, HumanMessage) and m.id)
     return room_power_history.observed(policy, message, history_ids, history_bindings(policy, snapshot))
 
 
@@ -2523,11 +2532,15 @@ def route(request, booking_context=None):
     last = messages[-1] if messages else None
     if not isinstance(last, HumanMessage) or not last.id:
         return ModelResponse(result=[AIMessage(content="本次没有可核验的单灯请求。")])
+    occurrence = cfg.get("mosswork_cron_occurrence")
+    message = field_message_id(last)
+    if occurrence != last.additional_kwargs.get("mosswork_cron_occurrence") or message is None:
+        return chat_reply("无法核对这次定时投递的编号，请查看原预约的执行记录。")
     text = employee_text(last.content)
     if text is None:
         return chat_reply("请用简短文字说明办公室设备请求。")
     if policy.get("room_advice") is True:
-        return route_room(request, policy, text, last.id, messages[:-1], booking_context)
+        return route_room(request, policy, text, message, messages[:-1], booking_context)
 
     if "room_advice" not in policy and policy.get("status"):
         keys = ["actor", "thread", "status", "model_endpoint_sha256"]
@@ -2544,9 +2557,9 @@ def route(request, booking_context=None):
             scoped["legacy_field_transport"] = True
             scoped["legacy_primary_control"] = policy.get("room_lamp_control", True) is True
             scoped["legacy_named_control"] = policy.get("room_named_lamp_control", True) is True
-        return route_room(request, scoped, text, last.id, messages[:-1])
+        return route_room(request, scoped, text, message, messages[:-1])
 
-    return route_individual(request, policy, text, last.id, messages[:-1])
+    return route_individual(request, policy, text, message, messages[:-1])
 
 
 def scoped_advice(request, policy, text, message):
