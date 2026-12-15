@@ -64,6 +64,18 @@ def test_unclear_scope_or_unavailable_channel_has_no_direction_call(review, sele
     assert result == {"action": "clarify", "inference_ms": 13}
 
 
+@pytest.mark.parametrize("text", ["先闭合A第1路触点，再断开", "把A第1路触点闭合一下，随后恢复原样", "闭合A第1路触点并关灯"])
+def test_one_address_does_not_authorize_part_of_a_sequence(review, text):
+    def batch(specs, role):
+        raw, question, options = specs[2]
+        assert raw == {"用户原话": text}
+        assert "一次" in question and "返回原状" in options[False]
+        return ["A", "1", False, True, "contact"], 23
+
+    result = review(text, fixture(), batch, lambda *_: pytest.fail("partial operation"))
+    assert result == {"action": "clarify", "inference_ms": 23}
+
+
 @pytest.mark.parametrize("closed,online", [(None, True), (True, False), (False, None)])
 def test_unknown_contact_state_and_offline_devices_decline(review, closed, online):
     result = review("any", fixture(closed, online), lambda *_: (("A", "1", True, True, "contact"), 2),
