@@ -29,6 +29,22 @@ def catalog(policy):
     return {"revision": hashlib.sha256(wire).hexdigest(), "scenes": visible}
 
 
+def direct_approval_key(policy, scene_id, revision, description):
+    """Pin the site's standing approval to this employee, conversation and published scene."""
+    identity = [policy["actor"], policy["thread"], scene_id, revision, description]
+    if not all(isinstance(value, str) and value for value in identity):
+        raise ValueError("Incomplete direct scene approval")
+    return hashlib.sha256(json.dumps(identity, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+
+
+def approved_directly(policy, proposal):
+    grants = policy.get("direct_scene_approvals")
+    if not isinstance(grants, dict):
+        return False
+    expected = direct_approval_key(policy, proposal["scene_id"], proposal["plan_revision"], proposal["description"])
+    return grants.get(proposal["scene_id"]) == expected
+
+
 def registered_plan(policy, scene_id, snapshot):
     entry, = (r for r in policy["registered_scenes"] if r["id"] == scene_id)
     cfg = policy["status"]
@@ -113,17 +129,30 @@ def prepare(recipe, status, employee, snapshot):
 
     if not isinstance(status["gateway_identity"], str) or not status["gateway_identity"].strip():
         raise ValueError("Missing registered gateway")
+    named_lamp_steps = []
     for step in recipe["steps"]:
-        if not isinstance(step, dict) or set(step) != {"targets", "goal"}:
+        if not isinstance(step, dict):
             raise ValueError("Invalid scene step")
-        scope, goal = step["targets"], step["goal"]
-        if scope not in ("room_lamps", "room_curtains", "room_contacts"):
+        scope = step.get("targets")
+        named = scope == "named_lamps"
+        if named:
+            goals = step.get("goals")
+            if (set(step) != {"targets", "goals"} or not isinstance(goals, dict) or not goals
+                    or any(label not in live or live[label]["product_type"] != 3 or type(value) is not bool
+                           for label, value in goals.items())):
+                raise ValueError("Expected registered lamp labels and boolean power goals")
+        elif not {"targets", "goal"} <= step.keys() <= {"targets", "goal", "execution"}:
+            raise ValueError("Invalid scene step")
+        if "execution" in step and (scope != "room_contacts" or step["execution"] != "independent_nodes"):
+            raise ValueError("Independent execution is only supported for a group of contact nodes")
+        if scope not in ("room_lamps", "named_lamps", "room_curtains", "room_contacts"):
             raise ValueError("Unknown scene target group")
         start = len(plan)
-        for label in sorted(live):
+        for label in sorted(goals if named else live):
+            goal = goals[label] if named else step["goal"]
             row = live[label]
             kind, state = row["product_type"], row["state"]
-            if scope == "room_lamps" and kind == 3:
+            if scope in ("room_lamps", "named_lamps") and kind == 3:
                 name = row.get("display_name")
                 grant = snapshot.get("lamp_bindings", {}).get(name) or {}
                 handle = grant.get("target_handle")
@@ -160,6 +189,10 @@ def prepare(recipe, status, employee, snapshot):
                     append(label, "channel_power", number, goal, values[str(number)])
         if len(plan) == start:
             raise ValueError("A requested device group is empty")
+        if named:
+            named_lamp_steps.append((start, len(plan)))
     version = {"scene": recipe, "gateway": status["gateway_identity"], "members": plan}
     canonical = json.dumps(version, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
-    return {"revision": hashlib.sha256(canonical).hexdigest(), "members": plan, "observations": observations}
+    return {"revision": hashlib.sha256(canonical).hexdigest(), "members": plan, "observations": observations,
+            "named_lamp_steps": named_lamp_steps,
+            "independent_contacts": any(s.get("execution") == "independent_nodes" for s in recipe["steps"])}
