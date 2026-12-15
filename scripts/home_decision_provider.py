@@ -30,6 +30,7 @@ ROOM_LAMP_GOALS_PREFIX = "residential.room.lamp_goals.v1\n"
 REQUEST_PURPOSE_PREFIX = "residential.request.purpose.v1\n"
 SCENE_CATALOG_PREFIX = "residential.scene.catalog.v1\n"
 ROOM_WITH_SCENES_PREFIX = "residential.room.with_scenes.v1\n"
+GROUP_POWER_PREFIX = "residential.room.group_power_plan.v1\n"
 SCENE_STEPS_PREFIX = "residential.scene.steps.v1\n"
 CHANNEL_OBSERVATION_PREFIX = "residential.channel.observation.v1\n"
 
@@ -48,12 +49,20 @@ def read_observation(messages):
     if len(messages) != 2 or len(frames) != 1:
         raise ValueError("one observation and one user turn required")
     if not frames[0].startswith((
-        REQUEST_PURPOSE_PREFIX, SCENE_CATALOG_PREFIX, ROOM_WITH_SCENES_PREFIX, SCENE_STEPS_PREFIX,
+        REQUEST_PURPOSE_PREFIX, SCENE_CATALOG_PREFIX, ROOM_WITH_SCENES_PREFIX, SCENE_STEPS_PREFIX, GROUP_POWER_PREFIX,
         OBSERVATION_PREFIX, CURTAIN_OBSERVATION_PREFIX, DEVICE_QUERY_PREFIX,
         CHANNEL_OBSERVATION_PREFIX, ROOM_OBSERVATION_PREFIX, ROOM_INVENTORY_PREFIX, ROOM_GROUP_PREFIX,
         ROOM_HISTORY_PREFIX, ROOM_BRIGHTNESS_PREFIX, ROOM_LAMP_GOALS_PREFIX,
     )):
         raise ValueError("unsupported residential observation schema")
+    if frames[0].startswith(GROUP_POWER_PREFIX):
+        from home_resident_group_review import validate_inventory
+
+        if messages[0].get("role") != "system" or messages[1].get("role") != "user":
+            raise ValueError("Expected registered lamps followed by the employee message")
+        frame = json.loads(frames[0][len(GROUP_POWER_PREFIX):])
+        validate_inventory(frame)
+        return {"group_power_review": frame}
     if frames[0].startswith(SCENE_STEPS_PREFIX):
         from home_registered_scene import validate_scene_steps
 
@@ -374,6 +383,31 @@ class Scorer:
                     "scene_routing_ms": scene["inference_ms"]}
         return {**scene, "observed_at": room["observed_at"],
                 "target": "scene" if scene["action"] == "run_scene" else "clarify"}
+
+    def score_group_power_review(self, text, frame):
+        from home_resident_group_review import SCHEMA, agreed_goals, review_questions
+
+        socket_path = getattr(self.args, "trained_group_review_socket", None)
+        if socket_path is not None:
+            from home_resident_group_review import trained_group_review
+
+            return trained_group_review(socket_path, text, frame)
+        if not getattr(self.args, "resident_group_review", False):
+            raise ValueError("Group review is not enabled")
+        lamps = frame["lamps"]
+        first = review_questions(text, lamps)
+        specs = first + review_questions(text, lamps[::-1])
+        votes, elapsed = self.option_votes(specs, "default")
+        try:
+            answers = list(votes)
+            if len(answers) != len(specs):
+                raise ValueError("Incomplete lamp review")
+            goals = agreed_goals(lamps, answers[:len(first)], answers[len(first):])
+        except TiedDecision:
+            goals = {}
+        return {"schema": SCHEMA, "mode": "advice", "model": MODEL, "executed": False,
+                "observed_at": frame["observed_at"], "inference_ms": elapsed,
+                "scope": "immediate" if goals else "unverified", "goals": goals}
 
     def score_scene_steps(self, text, frame):
         from home_registered_scene import scene_step_options
@@ -796,6 +830,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if observation is None:
                 result = self.server.score(text, reference)
+            elif "group_power_review" in observation:
+                result = self.server.score.score_group_power_review(text, observation["group_power_review"])
             elif "scene_catalog" in observation:
                 result = self.server.score.room_with_scenes(text, observation)
             elif "scene_steps" in observation:
@@ -900,6 +936,11 @@ def main():
                         help="Re-score unresolved immediate commands against registered lamp sets")
     parser.add_argument("--recover-complete-group-power", action="store_true",
                         help="Consider a complete registered group plan when separate direction votes are inconclusive")
+    group_review = parser.add_mutually_exclusive_group()
+    group_review.add_argument("--trained-group-review-socket", type=Path,
+                              help="Read per-lamp advice from the local trained group reviewer")
+    group_review.add_argument("--resident-group-review", action="store_true",
+                        help="Review immediate lamp groups using the resident scorer in both inventory orders")
     parser.add_argument("--review-selected-group-effect", action="store_true",
                         help="Re-score the requested end state with the selected and spared lamps visible")
     parser.add_argument("--defer-lamp-reference", action="store_true",
