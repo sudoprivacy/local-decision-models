@@ -452,6 +452,24 @@ def test_activates_commissioned_lamps_and_preserves_old_room_on_failure(field, t
     assert activation.activate(binding)["active_named_lamps"] == 2 and len(stops) == before
     grant(103)
     assert activation.activate(binding) == {"active_named_lamps": 3, "pending": 0, "device_commands_sent": 0}
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "plugins/office-lamp"))
+    with pytest.raises(ValueError, match="Enable signed native group"):
+        activation.set_direct_power(binding, True)
+    status = json.loads((data / "status.json").read_bytes())
+    active = dict(json.loads(binding.read_bytes()), room_batch_control=True,
+                  status={"host":"127.0.0.1", "port":status["port"], "service_key":"s"*40})
+    binding.write_text(json.dumps(active))
+    before = len(stops)
+    assert activation.set_direct_power(binding, True) == {"direct_lamps": 4, "device_commands_sent": 0}
+    updated = json.loads(binding.read_bytes())
+    standing = updated.pop("direct_group_power")
+    assert updated == active
+    assert standing["actor"] == "operator" and standing["thread"] == "demo"
+    assert set(standing["lamps"]) == {"灯101","灯102","灯103","灯104"}
+    assert standing["lamps"]["灯101"].startswith("primary:")
+    assert standing["lamps"]["灯102"] == status["additional_lamps"]["102"]
+    assert activation.set_direct_power(binding, False) == {"direct_lamps": 0, "device_commands_sent": 0}
+    assert json.loads(binding.read_bytes()) == active and len(stops) == before
 
 
 @pytest.mark.parametrize("scope", ["single", "additional_lamps", "curtain_control", "channel_control"])
