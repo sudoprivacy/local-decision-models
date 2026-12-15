@@ -411,10 +411,11 @@ class Scorer:
         previous, self._pending_group = self._pending_group, None
         # Without dedicated intent adapters, an intent vote would be indistinguishable
         # from a cacheable default-role question. Always rescore in that configuration.
-        if (not getattr(self.args, "reuse_group_questions", False)
-                or not getattr(self.args, "score_request_purpose", False)
-                or not getattr(self.args, "purpose_adapter", None)
-                or (combined and not getattr(self.args, "scene_intent_adapter", None))
+        args = getattr(self, "args", None)
+        if (not getattr(args, "reuse_group_questions", False)
+                or not getattr(args, "score_request_purpose", False)
+                or not getattr(args, "purpose_adapter", None)
+                or (combined and not getattr(args, "scene_intent_adapter", None))
                 or "completed_power_changes" not in room):
             return score(text, observation)
         self.ensure_loaded()
