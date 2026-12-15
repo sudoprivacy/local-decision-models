@@ -20,6 +20,19 @@ class LampGroupPending(ValueError):
                 "field_group_status": "pending_reconciliation"}
 
 
+class LampGroupBlocked(LampGroupPending):
+    """A member's earlier acknowledged mismatch prevented dispatch of this group."""
+
+    def __init__(self, member, name):
+        super().__init__("An earlier lamp operation requires review")
+        self.member = member
+        self.name = name
+
+    def item(self, message):
+        return {"message": message, "status": "not_dispatched", "executed": False,
+                "field_group_status": "previous_power_unresolved", "blocked_here": message == self.member}
+
+
 def lamp_reference(row, binding, policy):
     """Pin an additional handle or the local status service's primary hardware identity."""
     if not isinstance(binding, dict) or binding.get("bound") is not True:
