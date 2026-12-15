@@ -63,10 +63,27 @@ def score_ballot(text, snapshot, batch):
     return {"target": "group", "action": direction, "group": group, "members": list(labels)}, elapsed
 
 
-def checked_group(text, snapshot, batch, review):
+def member_positions(text, frame, review):
+    """Validate a live reply, then separate the ordered predictions from its observation."""
+    from home_resident_group_review import SCHEMA
+
+    other = review(text, frame)
+    if (other.get("schema") != SCHEMA or other.get("model") != "home-decision-9b"
+            or other.get("executed") is not False or other.get("mode") != "advice"
+            or other.get("observed_at") != frame["observed_at"]
+            or type(other.get("inference_ms")) is not int or other["inference_ms"] < 0):
+        raise ValueError("Mismatched independent room score")
+    labels = [row["label"] for row in frame["lamps"]]
+    goals = other.get("goals")
+    if other.get("scope") != "immediate" or not isinstance(goals, dict) or set(goals) != set(labels):
+        return (), other["inference_ms"]
+    return tuple(goals[label] for label in labels), other["inference_ms"]
+
+
+def checked_group(text, snapshot, batch, review, *, reuse_positions=None):
     """Use a registered group only when the independent per-lamp model agrees exactly."""
     from home_lamp_catalog_power import directional_sets
-    from home_resident_group_review import SCHEMA, validate_inventory
+    from home_resident_group_review import validate_inventory
 
     direction, scope, elapsed = _votes(text, snapshot, batch)
     if scope is None:
@@ -94,15 +111,17 @@ def checked_group(text, snapshot, batch, review):
         direction = next(iter(goals.values()))
         if direction not in {"turn_on", "turn_off"}:
             return None, elapsed
-    other = review(text, frame)
-    if (other.get("schema") != SCHEMA or other.get("model") != "home-decision-9b"
-            or other.get("executed") is not False or other.get("mode") != "advice"
-            or other.get("observed_at") != frame["observed_at"]
-            or type(other.get("inference_ms")) is not int or other["inference_ms"] < 0):
-        raise ValueError("Mismatched independent room score")
-    elapsed += other["inference_ms"]
+
+    def predict():
+        return member_positions(text, frame, review)
+
+    if reuse_positions is None:
+        positions, cost = predict()
+    else:
+        positions, cost = reuse_positions(text, frame["lamps"], predict)
+    elapsed += cost
     power = "on" if direction == "turn_on" else "off"
-    required = {r["label"]: power if r["label"] in labels else "keep" for r in lamps}
-    if other.get("scope") != "immediate" or other.get("goals") != required:
+    required = tuple(power if r["label"] in labels else "keep" for r in lamps)
+    if positions != required:
         return None, elapsed
     return {"target": "group", "action": direction, "group": group, "members": list(labels)}, elapsed

@@ -441,6 +441,25 @@ class Scorer:
         finally:
             self._prior_scores = self._new_scores = None
 
+    def ballot_positions(self, text, lamps, predict):
+        """Reuse only the two-order model prediction within the same one-use room recheck.
+
+        Model inputs are the verbatim request and ordered inventory. Room state, history
+        and scene bindings are also checked by room_request. No timestamp, permission,
+        receipt or write decision is copied. The independent pre-write API always scores
+        the latest observation separately.
+        """
+        if self._new_scores is None:
+            return predict()
+        key = input_digest(("ballot-positions", text, lamps))
+        if key in self._prior_scores:
+            self._reused_rows += 2
+            return self._prior_scores[key], 0
+        positions, elapsed = predict()
+        if positions and len(positions) == len(lamps) and all(p in ("on", "off", "keep") for p in positions):
+            self._new_scores[key] = positions
+        return positions, elapsed
+
     def score_group_power_review(self, text, frame):
         from home_resident_group_review import trained_group_review
 
@@ -610,6 +629,7 @@ class Scorer:
                         review_group_effect=getattr(args, "review_selected_group_effect", False),
                         independent_group_review=(self.score_group_power_review
                                                   if getattr(args, "check_group_ballot", False) else None),
+                        reuse_positions=(self.ballot_positions if getattr(args, "reuse_group_questions", False) else None),
                         catalog_power_batch=(partial(self.option_votes, role="default")
                                              if getattr(args, "recover_catalog_power", False) else None),
                         use_member_direction=(getattr(args, "scope_only_members", False)

@@ -11,6 +11,73 @@ preview = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(preview)
 
 
+def test_ballot_reuses_only_ordered_predictions_not_independent_write_review(monkeypatch):
+    from copy import deepcopy
+    from types import SimpleNamespace
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    import home_resident_group_review as verifier
+    from home_group_ballot import checked_group
+
+    scorer = object.__new__(preview.Scorer)
+    scorer.args = SimpleNamespace(reuse_group_questions=True, score_request_purpose=True, purpose_adapter="intent",
+                                  trained_group_review_socket="fixture")
+    scorer.ensure_loaded = lambda: None
+    calls = []
+    direction = ["turn_on"]
+    current = {"observed_at": "2026-12-15T10:00:00+00:00", "completed_power_changes": [], "devices": [
+        {"label": str(i), "display_name": f"灯{i}", "product_type": 3, "online": True,
+         "state": {"power": False}} for i in (1, 2)
+    ]}
+    later = {**current, "observed_at": "2026-12-15T10:00:01+00:00"}
+
+    def infer(path, text, frame):
+        calls.append((text, frame["observed_at"]))
+        return dict(schema=verifier.SCHEMA, model="home-decision-9b", executed=False, mode="advice",
+                    observed_at=frame["observed_at"], scope="immediate", goals={"1": "on", "2": "on"},
+                    inference_ms=17)
+
+    def choose(specs):
+        return (direction[0], next(k for k in specs[1][2] if k)), 3
+
+    def read(text, room):
+        group, ms = checked_group(text, room, choose, scorer.score_group_power_review,
+                                  reuse_positions=scorer.ballot_positions)
+        return {**(group or {"action": "clarify"}), "inference_ms": ms, "observed_at": room["observed_at"]}
+
+    scorer.observed_room = read
+    monkeypatch.setattr(verifier, "trained_group_review", infer)
+    raw = "  把灯都打开。 "
+
+    def start():
+        result = scorer.room_request(raw, current, None)
+        assert result["inference_ms"] == 20
+        return result["group_review_ref"]
+
+    ref = start()
+    fast = scorer.room_request(raw, later, ref)
+    assert fast["action"] == "turn_on" and fast["inference_ms"] == 3 and fast["reused_question_count"] == 2
+    assert fast["observed_at"] == later["observed_at"] and calls == [(raw, current["observed_at"])]
+    frame = {"observed_at": later["observed_at"], "lamps": [{"label": str(i), "name": f"灯{i}"} for i in (1, 2)]}
+    assert scorer.score_group_power_review(raw, frame)["inference_ms"] == 17
+    assert calls == [(raw, current["observed_at"]), (raw, later["observed_at"])]
+    assert scorer.room_request(raw, later, ref)["inference_ms"] == 20
+    for change in ("raw", "power", "order", "alias", "history"):
+        fresh = deepcopy(later)
+        if change == "power":
+            fresh["devices"][0]["state"]["power"] = True
+        elif change == "order":
+            fresh["devices"].reverse()
+        elif change == "alias":
+            fresh["devices"][1]["display_name"] = "other"
+        elif change == "history":
+            fresh["completed_power_changes"] = ["updated"]
+        assert scorer.room_request(raw.strip() if change == "raw" else raw, fresh, start())["inference_ms"] == 20
+    ref = start()
+    direction[0] = "turn_off"
+    assert scorer.room_request(raw, later, ref)["action"] == "clarify"
+
+
 def test_group_question_reuse_requires_a_fresh_matching_one_time_reference(monkeypatch):
     from copy import deepcopy
     from types import SimpleNamespace
