@@ -9,7 +9,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from prepare_numbered_families import family_rows, freeze
-from fit_numbered_families import fit_readouts, model_rows
+from fit_numbered_families import fit_readouts, model_rows, swapped_readouts
 from prepare_power_polarity import direction
 
 
@@ -55,6 +55,20 @@ def test_freeze_rejects_overlap_by_utterance_or_whole_room(tmp_path):
         assert spec[key] == hashlib.sha256((tmp_path / f"{key}.private.json").read_bytes()).hexdigest()
     with pytest.raises(FileExistsError):
         freeze(tmp_path, [], [])
+
+
+def test_crossed_readouts_move_each_weight_with_its_bias():
+    earlier = {key: torch.zeros(2) for key in ("room_weight", "room_bias", "lamp_weight", "lamp_bias")}
+    later = {key: torch.ones(2) for key in earlier}
+    crossed = swapped_readouts(earlier, later)
+    for key in earlier:
+        room = key.startswith("room_")
+        assert crossed["prior_room"][key] is (earlier if room else later)[key]
+        assert crossed["prior_members"][key] is (later if room else earlier)[key]
+    with pytest.raises(ValueError, match="Incomplete"):
+        swapped_readouts(earlier, {"room_weight": later["room_weight"]})
+    with pytest.raises(ValueError, match="dimensions"):
+        swapped_readouts(earlier, {**later, "lamp_bias": torch.zeros(3)})
 
 
 def test_fit_uses_room_and_all_members_and_rejects_missing_lamp():

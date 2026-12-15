@@ -35,7 +35,20 @@ def fit_readouts(rows, ridge):
     return {"room_weight": rw, "room_bias": rb, "lamp_weight": lw, "lamp_bias": lb}
 
 
-def run(root, base, seed, previous, expected):
+def swapped_readouts(previous, augmented):
+    """Cross the two fits without scoring a new prompt or selecting by the test labels."""
+    required = {"room_weight", "room_bias", "lamp_weight", "lamp_bias"}
+    if previous.keys() != required or augmented.keys() != required:
+        raise ValueError("Incomplete room or per-lamp readout")
+    if any(previous[k].shape != augmented[k].shape for k in required):
+        raise ValueError("Cannot compare readouts with different dimensions")
+    return {
+        name: {k: (room if k.startswith("room_") else lamp)[k] for k in previous}
+        for name, room, lamp in (("prior_room", previous, augmented), ("prior_members", augmented, previous))
+    }
+
+
+def run(root, base, seed, previous, expected, compare_layers=False):
     import torch
     from safetensors.torch import load_file, save_file
     from swift.infer_engine import RequestConfig
@@ -104,6 +117,12 @@ def run(root, base, seed, previous, expected):
             heads[name] = load_file(str(path), device="cuda")
             print("fit", name, count, digest(path), flush=True)
         del train
+        if compare_layers:
+            for name, weights in swapped_readouts(heads["previous"], heads["augmented"]).items():
+                path = root / (name + ".safetensors")
+                save_file({k: v.cpu().contiguous() for k, v in weights.items()}, str(path))
+                heads[name] = load_file(str(path), device="cuda")
+                print("crossed", name, digest(path), flush=True)
         with (root / "numbered.private.jsonl").open("x", encoding="utf8", buffering=1) as f:
             for i, item in enumerate(held):
                 pair = [item, {**item, "names": item["names"][::-1]}]
@@ -128,5 +147,7 @@ if __name__ == "__main__":
     for arg in ("root", "base", "seed", "previous"):
         parser.add_argument(arg, type=Path)
     parser.add_argument("expected")
+    parser.add_argument("--compare-layers", action="store_true",
+                        help="Evaluate earlier room intent with new member scores and the reverse on the same features")
     options = parser.parse_args()
     run(**vars(options))
