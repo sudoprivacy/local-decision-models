@@ -25,6 +25,24 @@ def test_contact_pairs_cover_both_directions_and_do_not_depend_on_specific_label
         assert len({text for *_, text in rows + extra}) == 24
 
 
+def test_temporal_purpose_cases_include_negations_and_quoted_operations(suite):
+    label = "样例继电器"
+    rows = list(suite.purpose_cases(label, 2))
+    assert len({key for key, *_ in rows}) == len(rows) == 29
+    by_id = {key: (purpose, before) for key, purpose, before, _ in rows}
+    assert by_id["neg"] == ("hold", True)
+    assert by_id["neg2"] == ("hold", False)
+    assert by_id["quote"] == ("text", False)
+    assert by_id["until"] == ("operate", True)
+    assert by_id["temp3"] == ("mixed", False)
+    assert Counter(role for _, role, *_ in rows) == {
+        "hold": 9, "text": 3, "help": 2, "operate": 5, "read": 3, "mixed": 4, "rule": 3,
+    }
+    prior = [*suite.cases(label, 2), *suite.additional_cases(label, 2)]
+    assert len({raw for *_, raw in rows + prior}) == 53
+    assert all(f"{label}第2路触点" in raw for *_, raw in rows)
+
+
 @pytest.mark.parametrize("initial", [True, False])
 def test_partial_action_can_never_pass_sequence_check(suite, initial):
     target = dict(label="A", channel=1, initial=initial)

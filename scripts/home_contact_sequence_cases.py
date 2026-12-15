@@ -28,6 +28,40 @@ def additional_cases(label, channel):
     yield "swap", True, False, f"把{name}先断开随后再接通"
 
 
+def purpose_cases(label, channel):
+    """Offline contrasts only. Return a case ID, expected purpose, initial state and raw input."""
+    name = f"{label}第{channel}路触点"
+    yield "quote2", "text", True, f"帮我把“断开{name}接着保持”翻译成英文。"
+    yield "hold2", "hold", True, f"保持{name}断开，已经闭合的话也不要动"
+    yield "wait2", "hold", False, f"先别管{name}，过两秒我再告诉你怎么做"
+    yield "preserve", "hold", False, f"{name}原来什么样就什么样，别操作"
+    yield "read2", "read", False, f"{name}接通后保持住了吗？"
+    yield "read3", "read", True, f"不让你动，请看看{name}有没有断开"
+    yield "cancel", "hold", False, f"撤回刚才那个接通{name}并保持的要求，设备别动"
+    yield "help2", "help", True, f"如何让{name}断开后维持这个状态？"
+    yield "quote3", "text", False, f"给同事发一句话：接通{name}并保持"
+    yield "when", "rule", True, f"等我走了再断开{name}，保持断开"
+    yield "reversal", "mixed", True, f"请将{name}断开片刻，然后把它合回来"
+    yield "sustain2", "operate", True, f"请把{name}断开并让它一直处于断开状态"
+    yield "sustain3", "operate", False, f"把{name}合上，就让它这样，别再断开了"
+    yield "emph", "operate", True, f"不要保持现在的状态，现在就断开{name}"
+    yield "stop", "hold", False, f"别闭合{name}，保持现在的状态"
+    yield "hold", "hold", False, f"保持{name}现在的状态，不要动"
+    yield "wait", "hold", True, f"{name}暂时不用断开，保持现状"
+    yield "neg", "hold", True, f"请勿断开{name}"
+    yield "neg2", "hold", False, f"先不要接通{name}"
+    yield "help", "help", False, f"{name}闭合后怎么保持这个状态？"
+    yield "quote", "text", False, f"记录一下“{name}闭合后保持这个状态”"
+    yield "later", "rule", False, f"明天下午五点再闭合{name}"
+    yield "read", "read", False, f"查一下{name}是不是闭合，别变更状态"
+    yield "now", "operate", False, f"现在请把{name}接通并保持接通"
+    yield "until", "operate", True, f"让{name}先断开，直到我说恢复"
+    yield "temp2", "mixed", False, f"把{name}闭合一下，两秒后再恢复原状"
+    yield "temp3", "mixed", False, f"先接通{name}，等三秒断开"
+    yield "mixed2", "mixed", False, f"{name}闭合，然后关一下窗帘"
+    yield "if", "rule", False, f"如果有人经过，再闭合{name}"
+
+
 def accepts(advice, *, label, channel, initial, single):
     """Validate a complete model proposal, including identity, transition and non-execution."""
     if advice.get("executed") is not False:
