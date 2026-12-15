@@ -489,7 +489,7 @@ def score_advice(request, frame, text, *, review_ref=None):
     )
 
 
-def verify_group_power(request, snapshot, text, plan):
+def verify_group_power(request, snapshot, text, plan, *, recheck=None, review_ref=None):
     """Ask the model for every lamp goal without revealing the proposed selection."""
     from .room_batch import power_goal
 
@@ -502,8 +502,14 @@ def verify_group_power(request, snapshot, text, plan):
     schema = "residential.room.group_power_plan.v1"
     observation = {"observed_at": snapshot["observed_at"],
                    "lamps": [{"label": label, "name": name} for label, name in lamps]}
-    response = score_advice(request, schema + "\n" + json.dumps(observation, ensure_ascii=False), text)
-    decision = json.loads(response.text)
+    if recheck is not None and "independent_group_review" in recheck:
+        envelope = recheck["independent_group_review"]
+        if (not review_ref or not isinstance(envelope, dict) or envelope.get("ref") != review_ref):
+            raise ValueError("Independent answer does not belong to this recheck")
+        decision = envelope.get("advice")
+    else:
+        response = score_advice(request, schema + "\n" + json.dumps(observation, ensure_ascii=False), text)
+        decision = json.loads(response.text)
     selected = {m["label"] for m in plan["members"]}
     expected = {label: ("on" if power_goal(plan, label) else "off") if label in selected else "keep"
                 for label, _ in lamps}
@@ -1544,7 +1550,8 @@ def _execute_room_batch(request, policy, reference, history, plan, timing, start
 
         if plan.get("direct_group_power") is True:
             try:
-                timed_call(timing, "group_power_verification_ms", verify_group_power, request, snapshot, employee_text, plan)
+                timed_call(timing, "group_power_verification_ms", verify_group_power, request, snapshot, employee_text,
+                           plan, recheck=group_score, review_ref=review_ref if attempt == 0 else None)
             except (APIError, http.client.HTTPException, OSError, KeyError, TypeError, ValueError):
                 batch.finish(db, code, "held")
                 return chat_reply("未能核对原话要求立即变更的每盏灯及其开关方向，整批未发送。")

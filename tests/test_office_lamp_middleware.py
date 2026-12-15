@@ -2090,7 +2090,9 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
         policy["direct_group_power"] = {**{k:policy[k] for k in ("actor","thread")},
                                         "lamps":dict(zip(labels, handles.values(), strict=True))}
         for case in ("operate", "help", "hold", "rule", "text", "read", "different-thread", "new-handle", "rescoped",
-                     "revoked", "legacy", "wrong-direction", "included-extra", "unavailable", "stale", "noop-right", "noop-wrong"):
+                     "revoked", "legacy", "wrong-direction", "included-extra", "unavailable", "stale", "noop-right", "noop-wrong",
+                     "joint-ok", "joint-null", "joint-stale", "joint-ref", "joint-goals", "joint-absent-ref",
+                     "joint-other", "joint-executed", "joint-incomplete"):
             with self.subTest(case=case):
                 current = deepcopy(policy)
                 if case == "different-thread":
@@ -2142,6 +2144,22 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
                                     group="全部灯具" if wide else "全部灯带", members=labels if wide else labels[::2])
                         if case == "operate" and not second:
                             data["group_review_ref"] = "d" * 32
+                        if case.startswith("joint-"):
+                            if not second and case != "joint-absent-ref":
+                                data["group_review_ref"] = "d" * 32
+                            elif second:
+                                goals = dict(zip(labels, ("off", "keep", "off"), strict=True))
+                                if case == "joint-goals":
+                                    goals[labels[1]] = "off"
+                                if case == "joint-incomplete":
+                                    del goals[labels[1]]
+                                answer = dict(schema="residential.room.group_power_plan.v1", mode="advice",
+                                              model="home-decision-9b", executed=case == "joint-executed",
+                                              scope="other" if case == "joint-other" else "immediate",
+                                              observed_at="" if case == "joint-stale" else data["observed_at"],
+                                              goals=goals)
+                                data["independent_group_review"] = None if case == "joint-null" else {
+                                    "ref": ("e" if case == "joint-ref" else "d") * 32, "advice": answer}
                     return AIMessage(content=json.dumps(data))
                 model.invoke.side_effect = score
                 def dispatch(_policy, _code, text, members, advice):
@@ -2168,8 +2186,16 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
                         app.invoke({"messages":[msg]},cfg)
                     if case.startswith("noop-"):
                         self.assertEqual("无需写入" in out["messages"][-1].content, case == "noop-right")
-                    self.assertEqual(packet.call_count,int(case=="operate"))
-                    if case not in ("different-thread","new-handle","legacy","rescoped"):
+                    self.assertEqual(packet.call_count, int(case in ("operate", "joint-ok")))
+                    if case.startswith("joint-"):
+                        self.assertEqual(len(frames), 2)
+                        self.assertNotIn("residential.room.group_power_plan.v1", frames)
+                        if case == "joint-ok":
+                            self.assertEqual(list(power.values()), [False, True, False])
+                            self.assertIn("2/2", out["messages"][-1].content)
+                        else:
+                            self.assertEqual(list(power.values()), [True, True, True])
+                    elif case not in ("different-thread","new-handle","legacy","rescoped"):
                         self.assertEqual(frames.count("residential.room.group_power_plan.v1"), 1)
 
     def test_native_mixed_lamp_group_is_one_reviewed_packet_or_no_write(self):
