@@ -135,60 +135,99 @@ def mixed_proposal(text, lamps, positions, batch):
             "members": members, "goals": goals}, cost
 
 
+class GroupPowerReview:
+    """One employee turn. Both the group ballot and any later group must agree with the same lamp goals."""
+
+    def __init__(self, text, snapshot, review, reuse_positions=None):
+        self.text = text
+        self.snapshot = snapshot
+        self.review = review
+        self.reuse = reuse_positions
+        self.lamps = [r for r in snapshot["devices"] if r["product_type"] == 3]
+        self.frame = {"observed_at": snapshot["observed_at"], "lamps": [
+            {"label": r["label"], "name": r.get("display_name") or r["label"]} for r in self.lamps
+        ]}
+        self._positions = None
+
+    def positions(self):
+        from home_resident_group_review import validate_inventory
+
+        if self._positions is not None:
+            return self._positions, 0
+        validate_inventory(self.frame)
+
+        def predict():
+            return member_positions(self.text, self.frame, self.review)
+
+        self._positions, cost = (predict() if self.reuse is None
+                                 else self.reuse(self.text, self.frame["lamps"], predict))
+        return self._positions, cost
+
+    def check_fallback(self, plan):
+        """The general room scorer may propose another group after the first ballot declined."""
+        if plan.get("target") != "group" or plan["action"] not in ("turn_on", "turn_off"):
+            return plan
+        elapsed = plan["inference_ms"]
+        members = plan.get("members")
+        online = {r["label"] for r in self.lamps if r.get("online") is True}
+        if (2 <= len(self.lamps) <= 13 and isinstance(members, list) and 2 <= len(members) <= len(self.lamps)
+                and all(isinstance(v, str) for v in members) and len(set(members)) == len(members)
+                and set(members) <= online):
+            positions, cost = self.positions()
+            elapsed += cost
+            power = "on" if plan["action"] == "turn_on" else "off"
+            required = tuple(power if r["label"] in members else "keep" for r in self.lamps)
+            if positions == required:
+                return {**plan, "inference_ms": elapsed}
+        return {"target": "clarify", "action": "clarify", "inference_ms": elapsed}
+
+    def propose(self, batch, *, mixed_power=False):
+        from home_lamp_catalog_power import directional_sets
+
+        direction, scope, elapsed = _votes(self.text, self.snapshot, batch)
+        lamps = self.lamps
+        if not 2 <= len(lamps) <= 13 or (scope is None and not mixed_power):
+            return None, elapsed
+        if not mixed_power and any(r.get("online") is not True for r in lamps if r["label"] in scope[1]):
+            return None, elapsed
+
+        if mixed_power:
+            positions, cost = self.positions()
+            elapsed += cost
+            if "on" in positions and "off" in positions:
+                proposal, cost = mixed_proposal(self.text, lamps, positions, batch)
+                return proposal, elapsed + cost
+        if scope is None:
+            return None, elapsed
+        group, labels = scope
+        if any(r.get("online") is not True for r in lamps if r["label"] in labels):
+            return None, elapsed
+        if direction is None:
+            # The scope alone cannot justify an action. Ask for both explicit power sets.
+            names = [e["name"] for e in self.frame["lamps"]]
+            demo = [n for n, r in zip(names, lamps, strict=True) if r.get("demo_lamp")]
+            result = directional_sets(self.text, names, batch, demo_name=demo[0] if len(demo) == 1 else None)
+            if result is None:
+                return None, elapsed
+            votes, cost = result
+            elapsed += cost
+            goals = {r["label"]: v for r, v in zip(lamps, votes, strict=True) if v != "preserve"}
+            if set(goals) != set(labels) or len(set(goals.values())) != 1:
+                return None, elapsed
+            direction = next(iter(goals.values()))
+            if direction not in {"turn_on", "turn_off"}:
+                return None, elapsed
+
+        if not mixed_power:
+            positions, cost = self.positions()
+            elapsed += cost
+        power = "on" if direction == "turn_on" else "off"
+        required = tuple(power if r["label"] in labels else "keep" for r in lamps)
+        if positions != required:
+            return None, elapsed
+        return {"target": "group", "action": direction, "group": group, "members": list(labels)}, elapsed
+
+
 def checked_group(text, snapshot, batch, review, *, reuse_positions=None, mixed_power=False):
-    """Use a registered group only when the independent per-lamp model agrees exactly."""
-    from home_lamp_catalog_power import directional_sets
-    from home_resident_group_review import validate_inventory
-
-    direction, scope, elapsed = _votes(text, snapshot, batch)
-    lamps = [r for r in snapshot["devices"] if r["product_type"] == 3]
-    if not 2 <= len(lamps) <= 13 or (scope is None and not mixed_power):
-        return None, elapsed
-    if not mixed_power and any(r.get("online") is not True for r in lamps if r["label"] in scope[1]):
-        return None, elapsed
-    frame = {"observed_at": snapshot["observed_at"], "lamps": [
-        {"label": r["label"], "name": r.get("display_name") or r["label"]} for r in lamps
-    ]}
-    validate_inventory(frame)
-
-    def predict():
-        return member_positions(text, frame, review)
-
-    def positions_and_cost():
-        return predict() if reuse_positions is None else reuse_positions(text, frame["lamps"], predict)
-
-    if mixed_power:
-        positions, cost = positions_and_cost()
-        elapsed += cost
-        if "on" in positions and "off" in positions:
-            proposal, cost = mixed_proposal(text, lamps, positions, batch)
-            return proposal, elapsed + cost
-    if scope is None:
-        return None, elapsed
-    group, labels = scope
-    if any(r.get("online") is not True for r in lamps if r["label"] in labels):
-        return None, elapsed
-    if direction is None:
-        # The scope alone cannot justify an action. Ask for both explicit power sets.
-        names = [e["name"] for e in frame["lamps"]]
-        demo = [n for n, r in zip(names, lamps, strict=True) if r.get("demo_lamp")]
-        result = directional_sets(text, names, batch, demo_name=demo[0] if len(demo) == 1 else None)
-        if result is None:
-            return None, elapsed
-        votes, cost = result
-        elapsed += cost
-        goals = {r["label"]: v for r, v in zip(lamps, votes, strict=True) if v != "preserve"}
-        if set(goals) != set(labels) or len(set(goals.values())) != 1:
-            return None, elapsed
-        direction = next(iter(goals.values()))
-        if direction not in {"turn_on", "turn_off"}:
-            return None, elapsed
-
-    if not mixed_power:
-        positions, cost = positions_and_cost()
-        elapsed += cost
-    power = "on" if direction == "turn_on" else "off"
-    required = tuple(power if r["label"] in labels else "keep" for r in lamps)
-    if positions != required:
-        return None, elapsed
-    return {"target": "group", "action": direction, "group": group, "members": list(labels)}, elapsed
+    """Run only the registered group ballot, without the general room fallback."""
+    return GroupPowerReview(text, snapshot, review, reuse_positions).propose(batch, mixed_power=mixed_power)

@@ -229,3 +229,90 @@ def test_mixed_group_is_opt_in_and_cannot_turn_an_explanation_into_a_command(mon
             catalog_power_batch=forbidden, independent_group_review=forbidden, mixed_power=True,
         )
         assert result["action"] in ("hold", "future_rule", "text_request")
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+@pytest.mark.parametrize("variant,accepted", [
+    ("agrees", True), ("declined", False), ("opposite", False), ("missing", False),
+    ("extra", False), ("partial", False), ("other_direction", False),
+])
+def test_fallback_group_needs_exact_independent_agreement(monkeypatch, mixed, variant, accepted):
+    import home_room_request_purpose as route
+
+    data = ready()
+    data["devices"].pop()
+    original = "  原话保持不变。\n"
+    seen = []
+
+    def review(raw, frame):
+        assert raw == original
+        seen.append(frame)
+        result = receipt(frame)
+        if variant == "declined":
+            result.update(scope="unverified", goals={})
+        elif variant == "opposite":
+            result["goals"].update({"0": "off", "2": "off"})
+        elif variant == "missing":
+            result["goals"]["1"] = "on"
+        elif variant == "extra":
+            result["goals"]["2"] = "keep"
+        elif variant == "partial":
+            result["goals"].pop("3")
+        return result
+
+    plan = {"target": "group", "action": "turn_off" if variant == "other_direction" else "turn_on",
+            "members": ["2", "0"], "group": "全部走廊灯", "inference_ms": 7}
+    monkeypatch.setattr(route, "select_room_action", lambda *args, **kwargs: plan)
+    result = route.select_purpose_action(
+        original, data, [], None, lambda *_: ("operate", 2), catalog_power_batch=lambda _: ((None, None), 3),
+        independent_group_review=review, mixed_power=mixed,
+    )
+    assert len(seen) == 1
+    assert result["inference_ms"] == 2 + 3 + 7 + 13
+    if accepted:
+        assert result == {**plan, "inference_ms": 25}
+    else:
+        assert result == {"target": "clarify", "action": "clarify", "inference_ms": 25}
+
+
+def test_declined_group_cannot_revive_through_catalog_or_change_an_unrelated_action(monkeypatch):
+    import home_room_request_purpose as route
+    import home_lamp_catalog_power as catalog
+
+    data = ready()
+    data["devices"].pop()
+    seen = []
+    def review(raw, frame):
+        seen.append(raw)
+        return {**receipt(frame), "scope": "unverified", "goals": {}}
+
+    def choose(specs):
+        return ("turn_off", ("全部灯具", ("0", "1", "2", "3"))), 3
+
+    def run():
+        return route.select_purpose_action(
+            "原文", data, [], None, lambda *_: ("operate", 2), catalog_power_batch=choose,
+            independent_group_review=review,
+        )
+
+    monkeypatch.setattr(route, "select_room_action",
+                        lambda *args, **kwargs: {"target": "clarify", "action": "clarify", "inference_ms": 7})
+    recovered = dict(target="group", action="turn_off", group="全部灯具", members=["0", "1", "2", "3"])
+    monkeypatch.setattr(catalog, "recover_power_group", lambda *a, **k: (recovered, 11))
+    assert run() == {"target": "clarify", "action": "clarify", "inference_ms": 36}
+    assert seen == ["原文"]
+    panel = dict(target="group", action="open_contact", members=["a", "b"], inference_ms=7)
+    monkeypatch.setattr(route, "select_room_action", lambda *a, **k: panel)
+    assert run() == {**panel, "inference_ms": 25}
+    assert seen == ["原文", "原文"]
+
+
+@pytest.mark.parametrize("members", [["0", "2"], ["0", "0"], ["0", "9"], ["0"], [], None])
+def test_invalid_or_offline_group_does_not_call_reviewer(members):
+    from home_group_ballot import GroupPowerReview
+
+    data = ready()
+    data["devices"][2]["online"] = False
+    gate = GroupPowerReview("原文", data, lambda *_: pytest.fail("invalid group"))
+    proposal = dict(target="group", action="turn_on", members=members, inference_ms=5)
+    assert gate.check_fallback(proposal) == {"target":"clarify", "action":"clarify", "inference_ms":5}

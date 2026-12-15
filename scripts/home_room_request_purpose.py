@@ -121,11 +121,12 @@ def select_purpose_action(text, room, completed, latest, choose, *, choose_purpo
     if purpose == "read" and score_reads_together:
         plan = select_read_action(text, room, choose)
         return {**plan, "inference_ms": elapsed + plan["inference_ms"]}
+    group_review = None
     if purpose == "operate" and independent_group_review is not None and catalog_power_batch is not None:
-        from home_group_ballot import checked_group
+        from home_group_ballot import GroupPowerReview
 
-        proposal, cost = checked_group(text, room, catalog_power_batch, independent_group_review,
-                                       reuse_positions=reuse_positions, mixed_power=mixed_power)
+        group_review = GroupPowerReview(text, room, independent_group_review, reuse_positions)
+        proposal, cost = group_review.propose(catalog_power_batch, mixed_power=mixed_power)
         elapsed += cost
         if proposal is not None:
             return {**proposal, "inference_ms": elapsed}
@@ -156,6 +157,8 @@ def select_purpose_action(text, room, completed, latest, choose, *, choose_purpo
                 return {"target": "clarify", "action": "clarify", "inference_ms": elapsed + plan["inference_ms"]}
             plan = {**plan, "action": effect}
     plan = {**plan, "inference_ms": elapsed + plan["inference_ms"]}
+    if group_review is not None:
+        plan = group_review.check_fallback(plan)
     if purpose == "read" and plan["action"] not in READ_ACTIONS:
         return {"target": None, "action": "clarify", "inference_ms": plan["inference_ms"]}
     if use_member_direction and plan["action"] in ("turn_on", "turn_off"):
