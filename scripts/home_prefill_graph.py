@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Optional single-request prefill for the office Qwen3.5 inference worker.
+"""Optional prefill for up to four office Qwen3.5 decision rows.
 
 Adapted from Transformers 5.8.1. The chunk-local row recurrence replays the
 original PyTorch operations in a CUDA graph or a checked GB10 kernel. Other shapes and cache modes use Transformers.
@@ -169,7 +169,7 @@ def _graph_prefill(
 ):
     if (
         torch.is_grad_enabled() or initial_state is not None or output_final_state or chunk_size != 64
-        or not query.is_cuda or query.dtype != torch.bfloat16 or query.shape[0] not in (1, 2)
+        or not query.is_cuda or query.dtype != torch.bfloat16 or not 1 <= query.shape[0] <= 4
         or not 1 <= query.shape[1] <= 2048
     ):
         return torch_chunk_gated_delta_rule(

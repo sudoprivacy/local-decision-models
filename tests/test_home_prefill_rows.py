@@ -1,6 +1,8 @@
 """Numerical acceptance for the optional GB10 inference path."""
 
 import unittest
+from itertools import product
+from unittest.mock import Mock
 
 
 class PrefillRowsTest(unittest.TestCase):
@@ -33,19 +35,33 @@ class PrefillRowsTest(unittest.TestCase):
                     self.rows(actual)
                     self.assertTrue(torch.equal(expected, actual))
 
-    def test_two_rows_match_stock_prefill(self):
+    def test_scoring_batches_use_the_kernel_and_match_stock_prefill(self):
         torch = self.torch
         generator = torch.Generator(device="cuda").manual_seed(558609)
         with torch.inference_mode():
-            for length in (42, 64, 65, 149, 321):
-                with self.subTest(length=length):
-                    q, k, v = (torch.randn((2, length, 32, 128), device="cuda", dtype=torch.bfloat16,
+            for batch, length in product((1, 2, 3, 4), (42, 64, 65, 149, 321, 1025, 2048)):
+                with self.subTest(batch=batch, length=length):
+                    q, k, v = (torch.randn((batch, length, 32, 128), device="cuda", dtype=torch.bfloat16,
                                            generator=generator) for _ in range(3))
                     decay = -torch.randn(q.shape[:-1], device="cuda", dtype=q.dtype, generator=generator).abs()
                     args = (q, k, v, decay, decay.sigmoid())
                     stock, _ = self.prefill.torch_chunk_gated_delta_rule(*args, use_qk_l2norm_in_kernel=True)
-                    actual, _ = self.prefill._graph_prefill(self.rows, *args, use_qk_l2norm_in_kernel=True)
+                    rows = Mock(wraps=type(self).rows)
+                    actual, _ = self.prefill._graph_prefill(rows, *args, use_qk_l2norm_in_kernel=True)
+                    rows.assert_called_once()
                     self.assertTrue(torch.equal(stock, actual))
+
+    def test_larger_batches_use_stock_prefill(self):
+        torch = self.torch
+        with torch.inference_mode():
+            q, k, v = (torch.ones((5, 17, 32, 128), device="cuda", dtype=torch.bfloat16) for _ in range(3))
+            decay = -torch.ones(q.shape[:-1], device=q.device, dtype=q.dtype)
+            args = (q, k, v, decay, decay.sigmoid())
+            rows = Mock(side_effect=AssertionError("unsupported batch"))
+            stock, _ = self.prefill.torch_chunk_gated_delta_rule(*args, use_qk_l2norm_in_kernel=True)
+            actual, _ = self.prefill._graph_prefill(rows, *args, use_qk_l2norm_in_kernel=True)
+            rows.assert_not_called()
+            self.assertTrue(torch.equal(stock, actual))
 
     def test_chunk_boundaries_and_recurrent_state(self):
         torch = self.torch
