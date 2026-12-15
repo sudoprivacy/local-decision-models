@@ -89,7 +89,8 @@ def select_read_action(text, room, choose):
 def select_purpose_action(text, room, completed, latest, choose, *, choose_purpose=None, ground_kelvin=False, choose_pair=None,
                           ground_panel=False, lamp_members=False, review_inventory=False, member_batch=None,
                           use_member_direction=False, score_reads_together=False, brightness_request=None, group_pair=None,
-                          direction_pair=None, model_kelvin=False, catalog_power_batch=None, complete_group_power=False, review_group_effect=False):
+                          direction_pair=None, model_kelvin=False, catalog_power_batch=None, complete_group_power=False,
+                          review_group_effect=False, independent_group_review=None):
     room_state(room)
     devices, receipts = indexed_power_changes(room["devices"], completed, latest)
     intent = choose_purpose or choose
@@ -119,6 +120,13 @@ def select_purpose_action(text, room, completed, latest, choose, *, choose_purpo
     if purpose == "read" and score_reads_together:
         plan = select_read_action(text, room, choose)
         return {**plan, "inference_ms": elapsed + plan["inference_ms"]}
+    if purpose == "operate" and independent_group_review is not None and catalog_power_batch is not None:
+        from home_group_ballot import checked_group
+
+        proposal, cost = checked_group(text, room, catalog_power_batch, independent_group_review)
+        elapsed += cost
+        if proposal is not None:
+            return {**proposal, "inference_ms": elapsed}
     plan = select_room_action(text, room, choose, include_inventory=purpose == "read", include_groups=True,
                               ground_kelvin=(ground_kelvin or model_kelvin) and purpose == "operate", choose_pair=choose_pair,
                               model_kelvin=model_kelvin,
