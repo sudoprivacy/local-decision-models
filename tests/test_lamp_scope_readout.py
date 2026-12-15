@@ -66,3 +66,19 @@ def test_group_receipt_requires_both_device_orders_and_same_direction():
         assert group_power_advice("fixture", names, "-.+", other, 300)["goals"] == {}
     with pytest.raises(ValueError):
         group_power_advice("fixture", names, "-.+", "+.", 300)
+
+
+def test_scope_bound_uses_only_controls_and_requires_both_orders():
+    from calibrate_lamp_scope import freeze as freeze_rooms, threshold_from_controls
+
+    cases = freeze_rooms([])
+    assert len(cases) == 84 and len({c["text"] for c in cases}) == 84
+    part = [{"suite": "calibration", "want": target} for target in (None, None, "++")]
+    def pair(a, b):
+        return {"original": {"margin": a}, "reversed": {"margin": b}}
+    rows = [pair(.2, .4), pair(.8, .1), pair(.99, .99)]
+    assert threshold_from_controls(part, rows) == .2
+    with pytest.raises(ValueError):
+        threshold_from_controls(part, [pair(.2, float("nan")), *rows[1:]])
+    with pytest.raises(ValueError):
+        threshold_from_controls(cases[42:], [pair(0, 0)] * 42)

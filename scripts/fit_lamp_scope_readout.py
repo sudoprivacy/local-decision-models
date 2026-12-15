@@ -37,9 +37,9 @@ def power_plan(members, immediate):
     return members if immediate and members and set(members) != {"."} else None
 
 
-def run(root, base, seed):
+def run(root, base, seed, scope_file=None):
     import torch
-    from safetensors.torch import save_file
+    from safetensors.torch import load_file, save_file
     from swift.infer_engine import RequestConfig
     from swift.model.decision_head import get_scoring_head, maybe_load_trained_scoring_head
 
@@ -47,7 +47,7 @@ def run(root, base, seed):
     from home_target_score import load_engine
 
     spec = json.loads((root / "design.json").read_bytes())
-    for key in ("fit", "held"):
+    for key in (("held",) if scope_file else ("fit", "held")):
         if digest(root / (key + ".private.json")) != spec[key]:
             raise ValueError("Frozen input changed")
     model_manifest = json.loads((seed / "training.json").read_bytes())
@@ -89,15 +89,21 @@ def run(root, base, seed):
 
     handle = head.register_forward_pre_hook(observe)
     try:
-        features, labels = [], []
-        for item in json.loads((root / "fit.private.json").read_bytes()):
-            _, feature, _ = score(item["text"], item["names"])
-            features.append(feature.cpu())
-            labels.append(item["immediate_power"])
-        cpu_weight, cpu_bias = fit_readout(torch.stack(features), labels, spec["ridge"])
+        if scope_file is None:
+            features, labels = [], []
+            for item in json.loads((root / "fit.private.json").read_bytes()):
+                _, feature, _ = score(item["text"], item["names"])
+                features.append(feature.cpu())
+                labels.append(item["immediate_power"])
+            cpu_weight, cpu_bias = fit_readout(torch.stack(features), labels, spec["ridge"])
+            save_file({"weight": cpu_weight, "bias": cpu_bias.reshape(1)}, str(root / "scope.safetensors"))
+            print("fitted", len(features), cpu_weight.numel(), flush=True)
+        else:
+            if digest(scope_file) != spec["scope_sha"]:
+                raise ValueError("Frozen scope weights changed")
+            fitted = load_file(str(scope_file))
+            cpu_weight, cpu_bias = fitted["weight"], fitted["bias"].reshape(())
         weight, bias = cpu_weight.cuda(), cpu_bias.cuda()
-        save_file({"weight": cpu_weight, "bias": cpu_bias.reshape(1)}, str(root / "scope.safetensors"))
-        print("fitted", len(features), weight.numel(), flush=True)
         with (root / "result.private.jsonl").open("x", encoding="utf8") as out:
             for index, row in enumerate(json.loads((root / "held.private.json").read_bytes())):
                 results = {}
@@ -122,5 +128,6 @@ if __name__ == "__main__":
     p.add_argument("root", type=Path)
     p.add_argument("base", type=Path)
     p.add_argument("seed", type=Path)
+    p.add_argument("--scope-file", type=Path)
     o = p.parse_args()
-    run(o.root, o.base, o.seed)
+    run(o.root, o.base, o.seed, o.scope_file)
