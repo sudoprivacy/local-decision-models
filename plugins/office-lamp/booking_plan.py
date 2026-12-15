@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from datetime import datetime, tzinfo
 import json
 
-from .booking_dates import dated_times, future_instant, reply_clock_evidence, _consistent_times
+from .booking_dates import calendar_matches, dated_times, future_instant, reply_clock_evidence, _consistent_times
 
 
 def scene_catalog(scenes):
@@ -175,6 +175,8 @@ def scope_request(raw, scenes, now):
             "委托在未来再执行一次场景，应新增独立的执行；只有用户明确指向要被替换的旧预约，才可改动那一笔。"
             "一个已登记场景是可复用的配置，场景名本身不能指认有一笔旧预约要改。"
             "如果要改期，请摘录用户原话里指向那笔原预约的文字。询问方法、代写、取消或其他请求交回完整对话。"
+            "用户提供了具体场景和时刻，也可能只是希望你教他怎么操作。"
+            "例如「怎样预订明早八点的迎宾？」要说明步骤；「帮我预订明早八点的迎宾」才是委托办理。"
             "只调用一个工具。\n" + json.dumps(context, ensure_ascii=False),
         },
         {"role": "user", "content": raw},
@@ -192,6 +194,7 @@ def scope_request(raw, scenes, now):
                 },
             },
         ),
+        _function("explain_how", "回答如何预约或改期的问题，向员工说明方法", {}),
         _function("handoff", "保留已有预约，由其他能力处理", {}),
     ]
 
@@ -259,6 +262,9 @@ def start_dated_booking(raw, owner, now, scenes, bookings, chat):
 def review_new_run(raw, now, scenes, chat):
     """Read the original commission independently, without showing the proposed change."""
     catalog = scene_catalog(scenes)
+    quotes = [item["text"] for item in calendar_matches(raw, now)]
+    if not quotes:
+        return None
     context = {"当地参考时刻": now.isoformat(timespec="minutes"), "已有场景": scenes}
     messages = [
         {"role": "system", "content": "读员工原话，识别这次要求交付什么。委托在将来执行已登记场景一次，"
@@ -278,7 +284,7 @@ def review_new_run(raw, now, scenes, chat):
     messages[0]["content"] += "\n以下对照只展示原话要求交付的结果，例句里的场景、时刻不参与本次预约：" + json.dumps(examples, ensure_ascii=False)
     fields = {
         "scene_id": {"type": "string", "enum": list(catalog)},
-        "time_quote": {"type": "string", "description": "员工本次原话中包含日期和时刻的连续原文，例如「后天下午两点」。保留原字词。"},
+        "time_quote": {"type": "string", "enum": quotes, "description": "从员工原话完整引用日期和时刻，包括二者之间的时区。"},
     }
     tools = [_function("schedule_once", "替员工安排一次将来的执行", fields),
              _function("answer_in_words", "回答问题、写文字或说明方法", {}),
@@ -289,7 +295,7 @@ def review_new_run(raw, now, scenes, chat):
             or not isinstance(scene, str) or scene not in catalog):
         return None
     quote = args["time_quote"]
-    if not isinstance(quote, str) or not quote.strip() or quote not in raw:
+    if not isinstance(quote, str) or quote not in quotes:
         return None
     times = dated_times(quote, now)
     return (catalog[scene][0], times[0]) if len(times) == 1 else None

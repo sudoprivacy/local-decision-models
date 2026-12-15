@@ -4,15 +4,23 @@ from datetime import datetime, time, timezone
 import re
 
 
+def office_calendar_text(text, reference):
+    if getattr(reference.tzinfo, "key", None) == "Asia/Shanghai":
+        # Keep offsets aligned with the employee message so quoted evidence includes the zone.
+        return text.replace("北京时间", " " * len("北京时间"))
+    return text
+
+
 def calendar_matches(text, reference):
     from recognizers_date_time import recognize_datetime
 
     entities = recognize_datetime(
-        text, "zh-cn", reference=reference.replace(tzinfo=None), fallback_to_default_culture=False
+        office_calendar_text(text, reference), "zh-cn",
+        reference=reference.replace(tzinfo=None), fallback_to_default_culture=False
     )
     return [
         {
-            "text": item.text,
+            "text": text[item.start:item.end + 1],
             "times": sorted(
                 {
                     v["value"]
@@ -75,10 +83,6 @@ def future_instant(local, now):
 
 
 def dated_times(raw, now):
-    # The Chinese recognizer splits a date and a clock when the office zone
-    # sits between them. Normalize the named zone only for calendar arithmetic.
-    if getattr(now.tzinfo, "key", None) == "Asia/Shanghai":
-        raw = raw.replace("北京时间", "")
     entities = calendar_matches(raw, now)
     if len(entities) != 1:
         return ()
@@ -89,7 +93,7 @@ def dated_times(raw, now):
     instants = [value for value in instants if value.date() >= now.date()]
     if not instants or len({v.date() for v in instants}) != 1:
         return ()
-    clocks = _clock_alternatives(raw, instants[0], now)
+    clocks = _clock_alternatives(office_calendar_text(raw, now), instants[0], now)
     normalized = sorted({v for v in instants if v.time() in clocks})
     if not normalized or any(v.second or future_instant(v, now) is None for v in normalized):
         return ()

@@ -36,6 +36,24 @@ def test_explicit_office_zone_between_day_and_time(plugin):
     assert not dates.dated_times("今天北京时间14点02分运行闭馆", now)
 
 
+def test_schedule_review_offers_complete_date_and_clock_from_employee_text(plugin):
+    from importlib import import_module
+    plan = import_module(f"{plugin.__name__}.booking_plan")
+    scene = {"id": "close", "name": "闭馆", "description": "闭馆设置"}
+    now = datetime(2030, 3, 5, 14, 10, tzinfo=ZoneInfo("Asia/Shanghai"))
+    quote = "今天北京时间14点47分"
+    raw = f"请在{quote}运行闭馆。"
+
+    def choose(messages, tools):
+        assert messages[-1]["content"] == raw
+        schedule = next(t["function"] for t in tools if t["function"]["name"] == "schedule_once")
+        assert schedule["parameters"]["properties"]["time_quote"]["enum"] == [quote]
+        return [{"type": "function", "function": {"name": "schedule_once", "arguments": json.dumps(
+            {"scene_id": "close", "time_quote": quote})}}]
+
+    assert plan.review_new_run(raw, now, [scene], choose) == ("闭馆", "2030-03-05T14:47")
+
+
 @pytest.mark.parametrize("choice,expected", [("start_now", True), ("leave_unchanged", False)])
 def test_mentor_only_resolves_conflicting_scene_and_hold_votes(plugin, choice, expected):
     booking = plugin.office_booking
