@@ -378,8 +378,14 @@ def lamp_history_event(previous, target_handle):
                 and saved.get("gateway_ack") is True and saved.get("executed") is True):
             return "power_observed", None
         return None
+    # A reloaded turn can contain either generation of the pre-operation reading.
+    prefix = re.match(
+        r"(?:本次网关读数为([开关])。DGX 动作 ([a-z_]+)|操作前网关读数为([开关])。DGX 建议 ([a-z_]+))"
+        r"，推理 [0-9]+ 毫秒。", label
+    )
+    if prefix:
+        label = label[prefix.end():]
     match = re.fullmatch(
-        r"(?:本次网关读数为[开关]。DGX 动作 [a-z_]+，推理 [0-9]+ 毫秒。)?"
         r"([\w -]{1,50}) · (网关已读回开启|网关已读回原来的关闭状态)(?:，(开灯|恢复)指令(已有网关确认|未获网关确认))?", label
     )
     if not match:
@@ -396,7 +402,7 @@ def lamp_history_event(previous, target_handle):
     )
     opening = match[2] == "网关已读回开启"
     status = "applied" if opening else "restored"
-    if opening and label.startswith("本次网关读数") and not label.startswith("本次网关读数为关。DGX 动作 turn_on，"):
+    if opening and prefix and (prefix[1] or prefix[3], prefix[2] or prefix[4]) != ("关", "turn_on"):
         return None
     if (not source_matches or saved.get("status") != status or saved.get("power_after") is not opening
             or match[3] not in (None, "开灯" if opening else "恢复")):
@@ -2932,7 +2938,7 @@ def request_lamp(request, policy, message, history, text, *, recheck_open=False,
         if absolute:
             path = "/absolute-lamp-turn"
         before = "开" if advice["power_before"] else "关"
-        model_summary = f"本次网关读数为{before}。DGX 动作 {advice['model_action']}，推理 {advice['inference_ms']} 毫秒。"
+        model_summary = f"操作前网关读数为{before}。DGX 建议 {advice['model_action']}，推理 {advice['inference_ms']} 毫秒。"
         if named is not None:
             if "target_handle" in named:
                 body["target_handle"] = named["target_handle"]
@@ -2990,7 +2996,7 @@ def request_lamp(request, policy, message, history, text, *, recheck_open=False,
                 "scoring_failed": "模型未返回有效建议",
                 "observation_failed": "未取得目标灯的有效读数",
                 "approval_expired": "本次授权已到期",
-                "pending_reconciliation": "执行结果待现场核对",
+                "pending_reconciliation": "执行结果待现场核对，尚未确认操作后的灯态",
                 "restore_required": "上一轮开灯仍待恢复，请输入「恢复办公室演示灯」",
                 "restore_unmatched": "此次恢复未匹配当前开灯记录，请核对现场账本",
             }

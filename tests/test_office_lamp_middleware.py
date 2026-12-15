@@ -309,6 +309,7 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
             resp.status=200
             resp.read.return_value=json.dumps(receipt).encode()
             reply=self.route(request).result[0]
+            self.assertTrue(reply.content.startswith("操作前网关读数为开。DGX 建议 turn_off，推理 17 毫秒。"))
             self.assertIn("已读回关闭",reply.content)
             frame, original = model.invoke.call_args.args[0]
             self.assertEqual(original.content,words)
@@ -323,6 +324,14 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
             request.state["messages"] = [HumanMessage(content=words, id="second")]
             resp.read.return_value=json.dumps({**receipt,"message":"second","gateway_ack":False}).encode()
             self.assertNotIn("已读回关闭",self.route(request).result[0].content)
+            request.state["messages"] = [HumanMessage(content=words, id="pending")]
+            pending = {**receipt, "message":"pending", "status":"pending_reconciliation", "executed":None}
+            del pending["gateway_ack"], pending["power_after"]
+            resp.read.return_value=json.dumps(pending).encode()
+            text = self.route(request).result[0].content
+            self.assertIn("操作前网关读数为开", text)
+            self.assertIn("尚未确认操作后的灯态", text)
+            self.assertNotIn("已读回关闭", text)
 
     def test_named_open_reuses_fresh_room_score_and_records_field_restore_reference(self):
         from datetime import UTC, datetime
@@ -2655,10 +2664,16 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
         receipt = dict(status="applied", executed=True, power_after=True, restore_ref="opened", environment="office")
         label = "办公室演示灯 · 网关已读回开启"
         prefix = "本次网关读数为关。DGX 动作 turn_on，推理 233 毫秒。"
-        for header in (label, prefix + label, prefix + label + "，开灯指令已有网关确认"):
+        current = "操作前网关读数为关。DGX 建议 turn_on，推理 233 毫秒。"
+        for header in (label, prefix + label, prefix + label + "，开灯指令已有网关确认",
+                       current + label, current + label + "，开灯指令已有网关确认"):
             text = header + "\n\n" + json.dumps(receipt)
             self.assertEqual(find_ref([AIMessage(content=text)]), "opened")
             self.assertIsNone(find_ref([HumanMessage(content=text)]))
+        for version in (prefix, current):
+            for invalid in (version.replace("为关", "为开"), version.replace("turn_on", "turn_off")):
+                text = invalid + label + "\n\n" + json.dumps(receipt)
+                self.assertIsNone(find_ref([AIMessage(content=text)]))
         text = prefix + label + "，开灯指令未获网关确认\n\n" + json.dumps(
             {**receipt, "gateway_ack": False, "executed": None}
         )
