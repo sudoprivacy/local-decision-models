@@ -20,7 +20,13 @@ def projected_plans(features, members, weights):
     if features.ndim != 2 or features.shape[0] < 2:
         raise ValueError("Expected one room position followed by all lamp positions")
     room = (features[0] @ weights["room_weight"] + weights["room_bias"]).detach().cpu()
-    lamps = (features[1:] @ weights["lamp_weight"] + weights["lamp_bias"]).detach().cpu()
+    lamps = features[1:] @ weights["lamp_weight"] + weights["lamp_bias"]
+    if "lamp_mean_weight" in weights:
+        relative = weights["lamp_mean_weight"]
+        if relative.shape != weights["lamp_weight"].shape:
+            raise ValueError("Invalid relative lamp projection")
+        lamps = lamps + features[1:].mean(dim=0) @ relative
+    lamps = lamps.detach().cpu()
     if (
         room.shape != (len(INTENTS),)
         or lamps.shape != (features.shape[0] - 1, len(SYMBOLS))

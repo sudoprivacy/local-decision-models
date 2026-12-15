@@ -13,6 +13,24 @@ from prepare_power_polarity import INTENTS, SYMBOLS, direction
 from score_power_polarity import projected_plans
 
 
+def save_vectors(root, part, rows, fingerprint):
+    """Persist only in the private job directory. Keep the original per-room lengths."""
+    import torch
+    from safetensors.torch import save_file
+
+    path = root / (part + ".features.private.safetensors")
+    if part not in ("fit", "held") or not rows or path.exists():
+        raise ValueError("Expected a new private feature bank")
+    if any(x.ndim != 2 or len(x) < 2 or x.shape[1] != rows[0].shape[1] for x in rows):
+        raise ValueError("Unexpected readout feature shape")
+    values = torch.cat(rows).detach().cpu().float().contiguous()
+    if not torch.isfinite(values).all():
+        raise ValueError("Invalid readout values")
+    save_file({"lengths": torch.tensor([len(x) for x in rows]), "vectors": values}, str(path),
+              metadata={"source": fingerprint, "part": part})
+    print("features", part, len(rows), digest(path), flush=True)
+
+
 def model_rows(items):
     return [model_request(with_family_context(ballot(item["text"], item["names"]), item["names"], "state"))
             for item in items]
@@ -48,7 +66,8 @@ def swapped_readouts(previous, augmented):
     }
 
 
-def run(root, base, seed, previous, expected, compare_layers=False, prefill_graph=False, choice_readout=False):
+def run(root, base, seed, previous, expected, compare_layers=False, prefill_graph=False, choice_readout=False,
+        save_features=False):
     import torch
     from safetensors.torch import load_file, save_file
     from swift.infer_engine import RequestConfig
@@ -117,6 +136,8 @@ def run(root, base, seed, previous, expected, compare_layers=False, prefill_grap
             train.extend(zip(pair, extract(pair), strict=True))
             if i % 50 == 0:
                 print("training", len(train), flush=True)
+        if save_features:
+            save_vectors(root, "fit", [x for _, x in train], spec["fit"])
         heads = {"previous": load_file(str(previous), device="cuda")}
         for name, count in (("aligned", spec["original_count"]), ("augmented", len(training))):
             heads[name] = fit_readouts(train[:count], spec["ridge"])
@@ -131,12 +152,15 @@ def run(root, base, seed, previous, expected, compare_layers=False, prefill_grap
                 save_file({k: v.cpu().contiguous() for k, v in weights.items()}, str(path))
                 heads[name] = load_file(str(path), device="cuda")
                 print("crossed", name, digest(path), flush=True)
+        bank = []
         with (root / "numbered.private.jsonl").open("x", encoding="utf8", buffering=1) as f:
             for i, item in enumerate(held):
                 pair = [item, {**item, "names": item["names"][::-1]}]
                 torch.cuda.synchronize()
                 start = perf_counter()
                 vectors = extract(pair)
+                if save_features:
+                    bank.extend(x.cpu() for x in vectors)
                 torch.cuda.synchronize()
                 row = {"i": i, "ms": round((perf_counter() - start) * 1000)}
                 for name, weights in heads.items():
@@ -145,6 +169,8 @@ def run(root, base, seed, previous, expected, compare_layers=False, prefill_grap
                 print(json.dumps(row), file=f)
                 if i % 50 == 0:
                     print("evaluation", i + 1, row["ms"], flush=True)
+        if save_features:
+            save_vectors(root, "held", bank, spec["held"])
         print("scored", len(held), flush=True)
     finally:
         hook.remove()
@@ -159,5 +185,7 @@ if __name__ == "__main__":
     parser.add_argument("--choice-readout", action="store_true")
     parser.add_argument("--compare-layers", action="store_true",
                         help="Evaluate earlier room intent with new member scores and the reverse on the same features")
+    parser.add_argument("--save-features", action="store_true",
+                        help="Save private fit and held vectors separately for readout experiments.")
     options = parser.parse_args()
     run(**vars(options))
