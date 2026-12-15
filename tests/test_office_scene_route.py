@@ -32,6 +32,9 @@ def employee_room(site, tmp_path, monkeypatch, request):
     from employee_scene_plugin import lamp_review, lamp_score_receipt as sig, office_scene_plan as planner
 
     recipe, status, policy, snapshot = site
+    if getattr(request, "param", None) == "mixed_lamps":
+        recipe["steps"] = [{"targets": "named_lamps",
+                            "goals": {"device-1": True, "device-2": True, "device-3": False, "device-4": False}}]
     independent_contacts = getattr(request, "param", None) == "independent_contacts"
     if independent_contacts:
         recipe["steps"][-1]["execution"] = "independent_nodes"
@@ -87,7 +90,8 @@ def employee_room(site, tmp_path, monkeypatch, request):
         else:
             assert protocol == "residential.scene.steps.v1"
             actions = {"power": "turn_off", "position_percent": "position", "channel_power": "open_contact"}
-            votes = [dict(s, action=actions[s["property"]]) for s in frame["steps"]]
+            votes = [dict(s, action="turn_on" if s["property"] == "power" and s["goal"] else actions[s["property"]])
+                     for s in frame["steps"]]
             if control.bad_vote:
                 votes[-1]["action"] = "keep"
             answer.update(scene_id=recipe["id"], revision=frame["revision"], observed_at=frame["observed_at"],
@@ -123,10 +127,10 @@ def employee_room(site, tmp_path, monkeypatch, request):
                        model_action=advice["model_action"])
         if path == "/absolute-lamp-group":
             sig.verify_lamp_group(key, advice, sig.request_digest(*args))
-            goal = advice["model_action"] == "turn_on"
             items = []
             control.group_sizes.append(len(advice["members"]))
             for index, member in enumerate(advice["members"]):
+                goal = member.get("goal", advice["model_action"] == "turn_on")
                 label = member["name"]
                 assert member["handle"] == snapshot["lamp_bindings"][label].get("target_handle")
                 assert rows[label]["state"]["power"] is member["before"] is not goal
@@ -135,6 +139,7 @@ def employee_room(site, tmp_path, monkeypatch, request):
                     rows[label]["state"]["power"] = goal
                 matched = moved and control.group_fault != "ack_lost"
                 items.append(dict(receipt, message=member["message"], lamp_name=label, target_handle=member["handle"],
+                                  model_action="turn_on" if goal else "turn_off",
                                   requested_power=goal, power_after=rows[label]["state"]["power"],
                                   gateway_ack=True if matched else None, executed=True if matched else None,
                                   status="power_observed" if matched else "pending_reconciliation"))
@@ -142,6 +147,8 @@ def employee_room(site, tmp_path, monkeypatch, request):
                           status="requires_review" if control.group_fault else "verified", members=items)
             if control.group_fault == "mismatched":
                 result["members"].reverse()
+            if control.group_fault == "wrong_direction":
+                result["members"][-1]["model_action"] = "turn_on" if not goal else "turn_off"
             return result
         if path == "/absolute-lamp-turn":
             label = advice["lamp_name"]
@@ -332,6 +339,29 @@ def test_scene_packet_boundaries_respect_order_and_the_field_limit(employee_room
             "observations": [True] * 14 + [0, False, False, True, False]}
     assert list(execution_units(plan, True)) == [list(range(13)), [13], [14], [15, 16], [17]]
     assert list(execution_units(plan, False)) == [[i] for i in range(18)]
+
+
+@pytest.mark.parametrize("employee_room", ["mixed_lamps"], indirect=True)
+@pytest.mark.parametrize("supported,fault,packets,verified", [
+    (False, None, [2, 2], 4), (True, None, [4], 4), (True, "wrong_direction", [4], 0),
+    (True, "partial", [4], 3), (True, "ack_lost", [4], 0),
+])
+def test_registered_mixed_lamp_scene(employee_room, supported, fault, packets, verified):
+    room = employee_room
+    room.snapshot.update(group_lamp_power=True, group_lamp_member_goals=supported)
+    room.group_fault = fault
+    for i in range(1, 5):
+        room.rows[f"device-{i}"]["state"]["power"] = i > 2
+    reply = room.submit()
+    report = reply.response_metadata["office_scene"]
+    assert report["complete"] is (fault is None)
+    assert report["verified_writes"] == verified
+    assert room.group_sizes == packets
+    assert room.submit().response_metadata["office_scene"] == report
+    assert room.writes == ["/absolute-lamp-group"] * len(packets)
+    if fault is None:
+        assert [room.rows[f"device-{i}"]["state"]["power"] for i in range(1, 5)] == [True, True, False, False]
+        assert report["at_goal"] == 4 and report["other_properties_unchanged"]
 
 
 def test_contact_waves_separate_siblings_and_stop_at_other_device_types(employee_room):

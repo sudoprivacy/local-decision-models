@@ -243,6 +243,8 @@ def read_status(
                     result["absolute_lamp_power"] = True
                     if receipt.get("group_lamp_power") is True:
                         result["group_lamp_power"] = True
+                        if receipt.get("group_lamp_member_goals") is True:
+                            result["group_lamp_member_goals"] = True
             if timing_out is not None:
                 timing_out.update(room_server_timings(response.getheader("Server-Timing")))
             return result
@@ -1311,14 +1313,15 @@ def describe_batch_readback(report):
 
 
 def dispatch_lamp_group(policy, code, text, members, score):
-    from .lamp_score_receipt import ROOM_LAMP_GROUP, request_digest, sign, verify_lamp_group
+    from .lamp_score_receipt import ROOM_LAMP_GOALS, ROOM_LAMP_GROUP, request_digest, sign, verify_lamp_group
 
     if policy["host"] not in LOCAL_HOSTS:
         raise ValueError("Expected local field service")
     context = request_digest(policy["actor"], policy["thread"], code, text)
     advice = {k: score[k] for k in ("mode", "model", "executed", "inference_ms")}
     advice.update(model_action=score["action"], members=members)
-    signed = sign(policy["web_score_key_file"], advice, context, ROOM_LAMP_GROUP)
+    domain = ROOM_LAMP_GOALS if score["action"] == "set_member_power" else ROOM_LAMP_GROUP
+    signed = sign(policy["web_score_key_file"], advice, context, domain)
     verify_lamp_group(policy["web_score_key_file"], signed, context)
     body = {"actor": policy["actor"], "thread": policy["thread"], "message": code, "text": text, "advice": signed}
     conn = http.client.HTTPConnection(policy["host"], policy["port"], timeout=45)
@@ -1336,12 +1339,13 @@ def dispatch_lamp_group(policy, code, text, members, score):
             or result.get("status") not in ("verified", "requires_review")
             or not isinstance(result.get("members"), list) or len(result["members"]) != len(members)):
         raise ValueError("Unmatched group receipt")
-    goal = score["action"] == "turn_on"
     for expected, item in zip(members, result["members"]):
+        goal = expected.get("goal", score["action"] == "turn_on")
+        member_action = "keep" if expected["before"] is goal else ("turn_on" if goal else "turn_off")
         if (not isinstance(item, dict) or item.get("message") != expected["message"]
                 or item.get("lamp_name") != expected["name"] or item.get("target_handle") != expected["handle"]
                 or item.get("environment") not in ("office", "fixture") or item.get("requested_power") is not goal
-                or item.get("model_action") != ("keep" if expected["before"] is goal else score["action"])):
+                or item.get("model_action") != member_action):
             raise ValueError("Wrong group member receipt")
         status = item.get("status")
         if status == "power_observed":
@@ -1761,20 +1765,26 @@ def execute_scene(request, policy, message, text, history, proposal, *, selectio
         devices = {row["label"]: row for row in snapshot["devices"]}
         members = []
         score = jobs[0][2]
+        mixed = len({member["goal"] for _, member, _ in jobs}) > 1
+        if mixed and snapshot.get("group_lamp_member_goals") is not True:
+            raise ValueError("Field service does not support distinct lamp goals")
         for child, member, vote in jobs:
             row = devices[member["label"]]
             bound = absolute_binding(policy, snapshot, row)
-            if (not bound or vote["target"] != row["label"] or vote["action"] != score["action"]
+            if (not bound or vote["target"] != row["label"]
                     or vote["action"] != ("turn_on" if member["goal"] else "turn_off")
                     or vote["observed_at"] != score["observed_at"]):
                 raise ValueError("Scene lamp votes or live bindings disagree")
             _, named = bound
             members.append({"message": child, "name": named["name"], "handle": named.get("target_handle"),
                             "before": named["power"]})
+            if mixed:
+                members[-1]["goal"] = member["goal"]
         if (snapshot.get("group_lamp_power") is not True or not room_sample_current(snapshot)
                 or not room_sample_current({"observed_at": score["observed_at"]})):
             raise ValueError("Missing current group capability, room observation or scene vote")
-        return dispatch_lamp_group(policy, packet, text, members, score)
+        return dispatch_lamp_group(policy, packet, text, members,
+                                   {**score, "action": "set_member_power"} if mixed else score)
 
     def read(timings):
         return read_status(policy, room=True, room_properties=True, timing_out=timings)

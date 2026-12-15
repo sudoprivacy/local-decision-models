@@ -64,13 +64,18 @@ def other_properties(snapshot, members):
     return result
 
 
-def execution_units(plan, group_lamps):
+def execution_units(plan, group_lamps, member_goals=False):
     """Each unit finishes before the next. A contact node owns all of its sibling readbacks."""
+    step_for_index = {i: start for start, stop in plan.get("named_lamp_steps", ()) for i in range(start, stop)}
+
     def group_key(i):
         member = plan["members"][i]
         if member["property"] == "channel_power" and plan.get("independent_contacts"):
             return ("contacts", member["goal"])
-        return ("power", member["goal"]) if group_lamps and member["property"] == "power" else ("single", i)
+        if group_lamps and member["property"] == "power":
+            step = step_for_index.get(i)
+            return ("power", (step, None if member_goals and step is not None else member["goal"]))
+        return ("single", i)
 
     for (kind, _), indices in groupby(range(len(plan["members"])), key=group_key):
         changed = [i for i in indices if plan["members"][i]["goal"] != plan["observations"][i]]
@@ -219,7 +224,7 @@ def run(policy, message, approved, *, read, fresh, score, write, write_lamps=Non
                 return {k: plan["members"][i][k] for k in ("label", "property", "channel")}
 
             can_group = write_lamps is not None and snapshot.get("group_lamp_power") is True
-            for indices in execution_units(plan, can_group):
+            for indices in execution_units(plan, can_group, snapshot.get("group_lamp_member_goals") is True):
                 first = indices[0]
                 report["unverified_member"] = identity(first)
                 if submitted:

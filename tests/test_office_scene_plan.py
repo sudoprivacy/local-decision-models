@@ -95,3 +95,27 @@ def test_unresolved_member_fails_whole_plan(site, variation):
         status["read_nodes"][2]["node_id"] = status["read_nodes"][3]["node_id"]
     with pytest.raises(ValueError):
         prepare(*site)
+
+
+def test_named_lamp_steps_preserve_order_and_revision(site):
+    recipe, _, _, _ = site
+    first = {"targets": "named_lamps", "goals": {"device-2": True, "device-1": False}}
+    second = {"targets": "named_lamps", "goals": {"device-4": False, "device-3": True}}
+    recipe["steps"] = [first, second]
+    plan = prepare(*site)
+    assert plan["named_lamp_steps"] == [(0, 2), (2, 4)]
+    assert [(m["label"], m["goal"]) for m in plan["members"]] == [
+        ("device-1", False), ("device-2", True), ("device-3", True), ("device-4", False)]
+    first["goals"] = dict(reversed(first["goals"].items()))
+    assert prepare(*site)["revision"] == plan["revision"]
+    first["goals"]["device-2"] = False
+    assert prepare(*site)["revision"] != plan["revision"]
+
+
+@pytest.mark.parametrize("goals", [{}, {"absent": False}, {"device-5": True}, {"device-2": 1}, {"device-1": True}])
+def test_named_lamp_steps_reject_invalid_targets_and_overlap(site, goals):
+    recipe, _, _, _ = site
+    recipe["steps"] = [{"targets": "named_lamps", "goals": {"device-1": False}},
+                       {"targets": "named_lamps", "goals": goals}]
+    with pytest.raises(ValueError):
+        prepare(*site)
