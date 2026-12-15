@@ -43,10 +43,13 @@ def plugin(monkeypatch, tmp_path):
 @pytest.mark.parametrize(
     ("name", "args", "accepted"),
     [
-        ("schedule_once", {"scene_id": "close", "local_time": "2030-01-03T18:00"}, True),
-        ("schedule_once", {"scene_id": "close", "local_time": "2030-01-03T06:00"}, False),
-        ("schedule_once", {"scene_id": "open", "local_time": "2030-01-03T18:00"}, False),
-        ("schedule_once", {"scene_id": [], "local_time": "2030-01-03T18:00"}, False),
+        ("schedule_once", {"scene_id": "close", "time_quote": "明天十八点"}, True),
+        ("schedule_once", {"scene_id": "close", "time_quote": "明天六点"}, False),
+        ("schedule_once", {"scene_id": "close", "time_quote": "十八点"}, False),
+        ("schedule_once", {"scene_id": "close", "time_quote": "明天"}, False),
+        ("schedule_once", {"scene_id": "close", "time_quote": ["明天十八点"]}, False),
+        ("schedule_once", {"scene_id": "open", "time_quote": "明天十八点"}, False),
+        ("schedule_once", {"scene_id": [], "time_quote": "明天十八点"}, False),
         ("answer_in_words", {}, False),
         ("accept", {}, False),
     ],
@@ -68,6 +71,30 @@ def test_direct_booking_review_matches_independently_extracted_fields(plugin, na
 
     now = datetime(2030, 1, 2, 10, tzinfo=timezone.utc)
     assert (plan.review_time_proposal(raw, None, proposal, now, scenes, [], chat) == proposal) is accepted
+
+
+@pytest.mark.parametrize(
+    ("phrase", "expected"),
+    [
+        ("周三下午三点", "2028-09-13T15:00"),
+        ("后天早上九点", "2028-09-14T09:00"),
+        ("明天六点", None),
+    ],
+)
+def test_booking_review_resolves_quoted_calendar_time(plugin, phrase, expected):
+    from importlib import import_module
+
+    plan = import_module(f"{plugin.__name__}.booking_plan")
+    scene = {"id": "close", "name": "闭馆", "description": "闭馆配置"}
+    now = datetime(2028, 9, 12, 10, tzinfo=timezone(timedelta(hours=8)))
+    raw = f"请在{phrase}运行闭馆。"
+
+    def chat(messages, tools):
+        assert messages[-1]["content"] == raw
+        arguments = json.dumps({"scene_id": "close", "time_quote": phrase})
+        return [{"type": "function", "function": {"name": "schedule_once", "arguments": arguments}}]
+
+    assert plan.review_new_run(raw, now, [scene], chat) == (("闭馆", expected) if expected else None)
 
 
 @pytest.mark.asyncio
@@ -161,10 +188,7 @@ async def test_employee_booking_survives_chat_switch_and_retry(plugin, monkeypat
                 else:
                     name, args = "select_time", {"position": 2}
             elif "schedule_once" in names:
-                data = json.loads(messages[0]["content"].splitlines()[1])
-                reference = datetime.fromisoformat(data["当地参考时刻"])
-                target = (reference + timedelta(days=1)).replace(hour=19, minute=0, tzinfo=None)
-                name, args = "schedule_once", {"scene_id": "leave", "local_time": target.isoformat(timespec="minutes")}
+                name, args = "schedule_once", {"scene_id": "leave", "time_quote": "明天下午七点"}
             elif "accept" in names:
                 name, args = "accept", {}
             else:

@@ -262,7 +262,7 @@ def review_new_run(raw, now, scenes, chat):
     context = {"当地参考时刻": now.isoformat(timespec="minutes"), "已有场景": scenes}
     messages = [
         {"role": "system", "content": "读员工原话，识别这次要求交付什么。委托在将来执行已登记场景一次，"
-         "请选择 schedule_once 并从原话独立提取场景与当地执行时刻。"
+         "请选择 schedule_once，独立识别场景，并逐字摘录员工说的日期和时间。由日历换算这个时刻。"
          "咨询方法、请你写文字或举例，交付的是文字，请选 answer_in_words。"
          "改动或取消旧预约、没有委托、时间或对象不清楚，请选 other。"
          "工具只记录你的判断。\n" + json.dumps(context, ensure_ascii=False)},
@@ -278,17 +278,21 @@ def review_new_run(raw, now, scenes, chat):
     messages[0]["content"] += "\n以下对照只展示原话要求交付的结果，例句里的场景、时刻不参与本次预约：" + json.dumps(examples, ensure_ascii=False)
     fields = {
         "scene_id": {"type": "string", "enum": list(catalog)},
-        "local_time": {"type": "string", "description": "当地日期与时刻 YYYY-MM-DDTHH:MM，24 小时制"},
+        "time_quote": {"type": "string", "description": "员工本次原话中包含日期和时刻的连续原文，例如「后天下午两点」。保留原字词。"},
     }
     tools = [_function("schedule_once", "替员工安排一次将来的执行", fields),
              _function("answer_in_words", "回答问题、写文字或说明方法", {}),
              _function("other", "没有明确委托新增一次执行", {})]
     verdict, args = _call(chat(messages, tools))
     scene = args.get("scene_id")
-    if (verdict != "schedule_once" or set(args) != {"scene_id", "local_time"}
+    if (verdict != "schedule_once" or set(args) != {"scene_id", "time_quote"}
             or not isinstance(scene, str) or scene not in catalog):
         return None
-    return catalog[scene][0], args["local_time"]
+    quote = args["time_quote"]
+    if not isinstance(quote, str) or not quote.strip() or quote not in raw:
+        return None
+    times = dated_times(quote, now)
+    return (catalog[scene][0], times[0]) if len(times) == 1 else None
 
 
 def review_time_proposal(raw, prior, proposal, now, scenes, bookings, chat):
