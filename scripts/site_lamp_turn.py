@@ -648,15 +648,19 @@ def absolute_lamp_group_turn(config, request, call_device, still_enrolled, read=
     if not still_enrolled() or not approval_active(config):
         raise PermissionError("Group grant changed")
     verify()
-    goal = advice["model_action"] == "turn_on"
     group = request_digest(actor, thread, message, "")
-    command = {"group": group, "goal": goal, "members": []}
+    command = {"group": group, "members": []}
+    if advice["model_action"] != "set_member_power":
+        command["goal"] = advice["model_action"] == "turn_on"
     for member in members:
         child = member["message"]
         child_context = lamp_context(actor, thread, child, text, member["handle"])
         scope = hashlib.sha256(json.dumps(child_context, separators=(",", ":")).encode()).hexdigest()
-        command["members"].append({"target": member["handle"], "message": request_digest(actor, thread, child, ""),
-                                   "context": scope, "before": member["before"]})
+        entry = {"target": member["handle"], "message": request_digest(actor, thread, child, ""),
+                 "context": scope, "before": member["before"]}
+        if "goal" in member:
+            entry["goal"] = member["goal"]
+        command["members"].append(entry)
     pending = {"message": message, "status": "pending_reconciliation", "executed": None}
     try:
         result = call_device(config, "set-group-power", json.dumps(command, separators=(",", ":")),
@@ -671,9 +675,11 @@ def absolute_lamp_group_turn(config, request, call_device, still_enrolled, read=
         if (not isinstance(row, dict) or row.get("message") != target["message"]
                 or type(row.get("readback_matched")) is not bool or not isinstance(row.get("field"), dict)):
             return pending
+        goal = m["goal"] if "goal" in m else command["goal"]
+        action = "turn_on" if goal else "turn_off"
         receipt = {"environment": config["environment"], "message": m["message"], "lamp_name": m["name"],
                    "requested_power": goal, "model_ms": advice["inference_ms"],
-                   "model_action": "keep" if goal is m["before"] else advice["model_action"]}
+                   "model_action": "keep" if goal is m["before"] else action}
         if m["handle"] is not None:
             receipt["target_handle"] = m["handle"]
         item = absolute_field_receipt(local, receipt, m["before"], goal, row["field"])

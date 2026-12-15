@@ -16,6 +16,7 @@ def request_digest(actor, thread, message, text):
 
 LAMP = b"residential.lamp.score.v1\0"
 ROOM_LAMP_GROUP = b"residential.room.lamp-group.v1\0"
+ROOM_LAMP_GOALS = b"residential.room.lamp-goals.v1\0"
 NAMED_LAMP = b"residential.named-lamp.score.v1\0"
 CURTAIN = b"residential.curtain.score.v1\0"
 ROOM_CURTAIN = b"residential.room-curtain.score.v1\0"
@@ -188,13 +189,18 @@ def verify_named(key_file, advice, context, name):
 
 
 def verify_lamp_group(key_file, advice, context):
-    _verify(key_file, advice, context, {"members"}, ROOM_LAMP_GROUP)
+    mixed = isinstance(advice, dict) and advice.get("model_action") == "set_member_power"
+    _verify(key_file, advice, context, {"members"}, ROOM_LAMP_GOALS if mixed else ROOM_LAMP_GROUP)
     members = advice["members"]
-    if (advice["model_action"] not in ("turn_on", "turn_off") or not isinstance(members, list)
+    if (advice["model_action"] not in ("turn_on", "turn_off", "set_member_power") or not isinstance(members, list)
             or not 2 <= len(members) <= 13):
         raise ValueError("Invalid room lamp group")
+    fields = {"name", "handle", "before", "message"}
+    if mixed:
+        fields.add("goal")
     for member in members:
-        if (not isinstance(member, dict) or set(member) != {"name", "handle", "before", "message"}
+        if (not isinstance(member, dict) or set(member) != fields
+                or (mixed and type(member["goal"]) is not bool)
                 or not isinstance(member["name"], str) or not 1 <= len(member["name"]) <= 50
                 or not member["name"].isprintable() or type(member["before"]) is not bool
                 or not isinstance(member["message"], str) or not re.fullmatch("group-[0-9a-f]{64}", member["message"])
@@ -203,6 +209,8 @@ def verify_lamp_group(key_file, advice, context):
             raise ValueError("Invalid signed group member")
     if any(len({member[k] for member in members}) != len(members) for k in ("name", "handle", "message")):
         raise ValueError("Duplicate signed group member")
+    if mixed and len({m["goal"] for m in members}) != 2:
+        raise ValueError("Expected different member power goals")
     return advice
 
 

@@ -258,6 +258,7 @@ def observe_devices(config, *, for_model=False, include_backlight=False, reader=
         if config.get("additional_lamps"):
             result["absolute_lamp_power"] = True
             result["group_lamp_power"] = True
+            result["group_lamp_member_goals"] = True
     return result
 
 

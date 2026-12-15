@@ -183,7 +183,7 @@ def test_regular_open_after_absolute_off_still_supports_undo(office):
 
 @pytest.fixture
 def lamp_group(office, monkeypatch):
-    from lamp_score_receipt import ROOM_LAMP_GROUP, request_digest, sign
+    from lamp_score_receipt import ROOM_LAMP_GOALS, ROOM_LAMP_GROUP, request_digest, sign
     from site_lamp_turn import absolute_lamp_group_turn
     from site_lamp_status import named_lamps
     gw, _, legacy, directory = office
@@ -210,9 +210,16 @@ def lamp_group(office, monkeypatch):
                    for i, (n, h) in enumerate(zip(lamps, handles))]
         advice = dict(mode="advice", model="home-decision-9b", executed=False, inference_ms=12,
                       model_action="turn_on" if goal else "turn_off", members=members)
+        domain = ROOM_LAMP_GROUP
+        if isinstance(goal, list):
+            domain = ROOM_LAMP_GOALS
+            advice["model_action"] = "set_member_power"
+            for member, value in zip(members, goal, strict=True):
+                member["goal"] = value
+            text = "，".join(("打开" if m["goal"] else "关闭") + m["name"] for m in members)
         return dict(actor="employee", thread="room", message=message, text=text,
                     advice=sign(config["web_score_key_file"], advice, request_digest("employee", "room", message, text),
-                                ROOM_LAMP_GROUP))
+                                domain))
     def send(request):
         return absolute_lamp_group_turn(config, request, legacy.call, lambda: True,
                                        read=lambda c: named_lamps(c, reader=gw.reader()))
@@ -283,6 +290,94 @@ def test_ordered_room_reads_run_only_after_the_single_group_packet(lamp_group, m
     first = send(request)
     assert first["status"] == "verified" and writes_seen == [1]
     assert send(request) == first and writes_seen == [1] and gw.mock_commands_sent == 1
+
+
+def test_group_mixed_goals_one_packet_replay_and_restore(lamp_group, monkeypatch):
+    gw, lamps, payload, send, _, _ = lamp_group
+    original = [False, True, False, True]
+    goals = [True, False, False, True]
+    for lamp, state in zip(lamps, original, strict=True):
+        lamp["params"]["p"] = state
+    baseline = [dict(lamp["params"]) for lamp in lamps]
+    frames = []
+    respond = gw.respond
+
+    def capture(frame):
+        if frame["method"] == "gateway_set.prop":
+            frames.append(frame["nodes"])
+        return respond(frame)
+
+    monkeypatch.setattr(gw, "respond", capture)
+    for message, desired in (("mixed", goals), ("restore", original)):
+        request = payload(message, desired)
+        receipt = send(request)
+        assert receipt["status"] == "verified" and receipt["packet_acknowledged"] is True
+        assert [m["power_after"] for m in receipt["members"]] == desired
+        assert [m["executed"] for m in receipt["members"]] == [True, True, False, False]
+        assert [m["model_action"] for m in receipt["members"]] == [
+            "turn_on" if desired[0] else "turn_off", "turn_on" if desired[1] else "turn_off", "keep", "keep"
+        ]
+        assert [n["params"] for n in lamps] == [{**s, "p": g} for s, g in zip(baseline, desired, strict=True)]
+        assert frames[-1] == [{"id": lamp["id"], "nt": 2, "set": {"p": goal}}
+                              for lamp, goal in zip(lamps[:2], desired[:2], strict=True)]
+        assert send(request) == receipt
+    assert len(frames) == gw.mock_commands_sent == 2
+
+
+@pytest.mark.parametrize("fault", ["bad_signature", "uniform_domain", "mixed_domain", "missing", "integer", "same"])
+def test_invalid_per_member_goals_do_not_dispatch(lamp_group, fault):
+    from lamp_score_receipt import ROOM_LAMP_GOALS, ROOM_LAMP_GROUP, sign
+
+    gw, _, payload, send, legacy, _ = lamp_group
+    req = payload("mixed", [False, True, False, True] if fault != "mixed_domain" else True)
+    data = req["advice"]
+    if fault == "bad_signature":
+        data["members"][0]["goal"] = True
+    else:
+        fields = {k: v for k, v in data.items() if k not in ("receipt_context", "issued_at", "signature")}
+        if fault == "missing":
+            del fields["members"][0]["goal"]
+        if fault == "integer":
+            fields["members"][0]["goal"] = 0
+        if fault == "same":
+            for m in fields["members"]:
+                m["goal"] = False
+        domain = ROOM_LAMP_GROUP if fault == "uniform_domain" else ROOM_LAMP_GOALS
+        req["advice"] = sign(legacy.config["web_score_key_file"], fields, data["receipt_context"], domain)
+    with pytest.raises(PermissionError, match="Invalid group decision"):
+        send(req)
+    assert gw.mock_commands_sent == 0
+
+
+def test_changed_member_goal_cannot_reuse_group_id(lamp_group):
+    gw, lamps, payload, send, _, _ = lamp_group
+    request = payload("same-message", [True, False, True, False])
+    assert send(request)["status"] == "verified"
+    after = [dict(n["params"]) for n in lamps]
+    changed = payload("same-message", [False, True, True, False])
+    assert send(changed)["executed"] is None
+    assert gw.mock_commands_sent == 1 and [n["params"] for n in lamps] == after
+    assert send(request)["status"] == "verified" and gw.mock_commands_sent == 1
+
+
+def test_mixed_group_partial_receipt_replay(lamp_group, monkeypatch):
+    gw, lamps, payload, send, _, _ = lamp_group
+    for lamp, value in zip(lamps, [True, False, True, False], strict=True):
+        lamp["params"]["p"] = value
+    respond = gw.respond
+
+    def apply_part(frame):
+        answer = respond(frame)
+        if frame["method"] == "gateway_set.prop":
+            lamps[0]["params"]["p"] = True
+        return answer
+
+    monkeypatch.setattr(gw, "respond", apply_part)
+    request = payload("partial", [False, True, True, False])
+    reply = send(request)
+    assert reply["status"] == "requires_review" and reply["packet_acknowledged"] is True
+    assert [row["executed"] for row in reply["members"]] == [None, True, False, False]
+    assert send(request) == reply and gw.mock_commands_sent == 1
 
 
 def test_group_timing_counts_only_members_that_changed(lamp_group, monkeypatch):
@@ -393,18 +488,20 @@ def test_group_locked_recheck_rolls_back_all_reservations(lamp_group, monkeypatc
         assert db.execute("SELECT count(*) FROM trials").fetchone()[0] == 0
 
 
-def test_group_http_body_and_authentication(lamp_group, tmp_path):
+@pytest.mark.parametrize("goals", [True, [True, False, False, True]], ids=["uniform", "per_member"])
+def test_group_http_body_and_authentication(lamp_group, tmp_path, goals):
     import http.client
     import threading
     from http.server import ThreadingHTTPServer
     from site_lamp_status import named_lamps
     from site_lamp_turn import Handler
 
-    gw, _, payload, _, legacy, _ = lamp_group
+    gw, lamps, payload, _, legacy, _ = lamp_group
+    lamps[1]["params"]["p"] = True
     cfg = json.loads(json.dumps(legacy.config, default=str))
     config_file = tmp_path / "turn.json"
     config_file.write_text(json.dumps(cfg))
-    data = json.dumps(payload("http-command", True)).encode()
+    data = json.dumps(payload("http-command", goals)).encode()
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
         server.config_path, server.enrollment, server.environment = config_file, cfg, "fixture"
         server.auth, server.stop_directory, server.call_device = b"Bearer test-only", None, legacy.call
@@ -421,6 +518,8 @@ def test_group_http_body_and_authentication(lamp_group, tmp_path):
             assert post(b" " * 16385, "Bearer test-only")[0] == 400 and gw.mock_commands_sent == 0
             code, raw = post(data, "Bearer test-only")
             assert code == 200 and json.loads(raw)["status"] == "verified"
+            expected = goals if isinstance(goals, list) else [goals] * len(lamps)
+            assert [n["params"]["p"] for n in lamps] == expected
             assert post(data, "Bearer test-only") == (code, raw) and gw.mock_commands_sent == 1
         finally:
             server.shutdown()
