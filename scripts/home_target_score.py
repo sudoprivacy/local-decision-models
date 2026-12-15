@@ -12,7 +12,7 @@ def digest(path):
         return hashlib.file_digest(source, "sha256").hexdigest()
 
 
-def load_engine(model, adapter):
+def load_engine(model, adapter, *, model_type=None, engine_class=None):
     import torch
 
     torch.set_num_threads(1)
@@ -24,9 +24,9 @@ def load_engine(model, adapter):
     from swift.infer_engine import TransformersEngine
     from transformers import BitsAndBytesConfig
 
-    engine = TransformersEngine(
+    engine = (engine_class or TransformersEngine)(
         str(model),
-        model_type=home_swift_plugin.MODEL_TYPE,
+        model_type=model_type or home_swift_plugin.MODEL_TYPE,
         task_type="decision",
         adapters=[str(adapter)] if adapter else None,
         torch_dtype=torch.bfloat16,

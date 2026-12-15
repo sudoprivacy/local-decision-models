@@ -25,37 +25,6 @@ def validate_inventory(frame):
             raise ValueError("Ambiguous lamp inventory")
 
 
-def review_questions(text, lamps):
-    from home_room_selection import lamp_member_question, room_power_groups
-
-    names = [r["name"] for r in lamps]
-    rows = [{"product_type": 3, "label": n, "display_name": n} for n in names]
-    families = {k: [r["label"] for r in group] for k, group in room_power_groups({"devices": rows}).items()
-                if 1 < len(group) < len(rows)}
-    state = {"员工原话": text, "本房间登记的所有灯": names, "房间登记灯组": families}
-    effects = {"on": "要求现在点亮指定的灯。", "off": "要求现在熄灭指定的灯。",
-               "keep": "要求维持现状，或禁止做某件事。", "other": "预约、咨询、转述、混合操作或其他要求。"}
-    specs = [(state, "只考虑员工完整原话。这次要求对所指的灯做哪一种统一操作？", effects)]
-    for name in names:
-        member_state, question, options = lamp_member_question(text, names, name)
-        specs.append(({**state, **member_state}, question, options))
-    return specs
-
-
-def agreed_goals(lamps, forward, reverse):
-    def read(order, votes):
-        direction, *members = votes
-        targets = {"turn_on": "on", "turn_off": "off", "preserve": "keep"}
-        if direction not in ("on", "off") or any(v not in targets for v in members):
-            return {}
-        goals = {row["label"]: targets[v] for row, v in zip(order, members, strict=True)}
-        if list(goals.values()).count(direction) < 2 or set(goals.values()) - {direction, "keep"}:
-            return {}
-        return goals
-
-    goals = read(lamps, forward)
-    return goals if goals and goals == read(lamps[::-1], reverse) else {}
-
 def trained_group_review(path, text, frame):
     """Ask the private trained role on this host and check its complete, correlated response."""
     payload = json.dumps({"text": text, "observation": frame}, ensure_ascii=False).encode() + b"\n"

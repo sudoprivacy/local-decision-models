@@ -385,29 +385,12 @@ class Scorer:
                 "target": "scene" if scene["action"] == "run_scene" else "clarify"}
 
     def score_group_power_review(self, text, frame):
-        from home_resident_group_review import SCHEMA, agreed_goals, review_questions
+        from home_resident_group_review import trained_group_review
 
-        socket_path = getattr(self.args, "trained_group_review_socket", None)
-        if socket_path is not None:
-            from home_resident_group_review import trained_group_review
-
-            return trained_group_review(socket_path, text, frame)
-        if not getattr(self.args, "resident_group_review", False):
-            raise ValueError("Group review is not enabled")
-        lamps = frame["lamps"]
-        first = review_questions(text, lamps)
-        specs = first + review_questions(text, lamps[::-1])
-        votes, elapsed = self.option_votes(specs, "default")
-        try:
-            answers = list(votes)
-            if len(answers) != len(specs):
-                raise ValueError("Incomplete lamp review")
-            goals = agreed_goals(lamps, answers[:len(first)], answers[len(first):])
-        except TiedDecision:
-            goals = {}
-        return {"schema": SCHEMA, "mode": "advice", "model": MODEL, "executed": False,
-                "observed_at": frame["observed_at"], "inference_ms": elapsed,
-                "scope": "immediate" if goals else "unverified", "goals": goals}
+        path = getattr(self.args, "trained_group_review_socket", None)
+        if path is None:
+            raise ValueError("Trained group review is not configured")
+        return trained_group_review(path, text, frame)
 
     def score_scene_steps(self, text, frame):
         from home_registered_scene import scene_step_options
@@ -936,11 +919,8 @@ def main():
                         help="Re-score unresolved immediate commands against registered lamp sets")
     parser.add_argument("--recover-complete-group-power", action="store_true",
                         help="Consider a complete registered group plan when separate direction votes are inconclusive")
-    group_review = parser.add_mutually_exclusive_group()
-    group_review.add_argument("--trained-group-review-socket", type=Path,
-                              help="Read per-lamp advice from the local trained group reviewer")
-    group_review.add_argument("--resident-group-review", action="store_true",
-                        help="Review immediate lamp groups using the resident scorer in both inventory orders")
+    parser.add_argument("--trained-group-review-socket", type=Path,
+                        help="Read per-lamp advice from the local trained group reviewer")
     parser.add_argument("--review-selected-group-effect", action="store_true",
                         help="Re-score the requested end state with the selected and spared lamps visible")
     parser.add_argument("--defer-lamp-reference", action="store_true",

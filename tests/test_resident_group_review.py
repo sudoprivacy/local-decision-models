@@ -8,7 +8,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import home_decision_provider as hp
-from home_resident_group_review import SCHEMA, agreed_goals, validate_inventory
+from home_resident_group_review import SCHEMA, validate_inventory
 
 
 def observation():
@@ -28,8 +28,10 @@ def test_trained_role_can_validate_inventory_without_the_room_scorer(monkeypatch
     review.validate_inventory(observation())
 
 
-def test_provider_review_preserves_raw_text_and_uses_one_resident_batch():
-    raw = "窗前的两盏亮起来。"
+def test_provider_requires_the_trained_role_and_preserves_the_original_turn(monkeypatch):
+    import home_resident_group_review as review
+
+    raw = "  窗前的两盏亮起来。  "
     frame = observation()
     system = {"role": "system", "content": SCHEMA + "\n" + json.dumps(frame)}
     user = {"role": "user", "content": raw}
@@ -37,63 +39,26 @@ def test_provider_review_preserves_raw_text_and_uses_one_resident_batch():
     with pytest.raises(ValueError):
         hp.read_observation([user, system])
     scorer = object.__new__(hp.Scorer)
-    scorer.args = SimpleNamespace(resident_group_review=True)
-    calls = []
-    def score(specs, role):
-        calls.append(role)
-        assert len(specs) == 8
-        assert all(state["员工原话"] == raw for state, _, _ in specs)
-        assert specs[0][0]["本房间登记的所有灯"] == specs[4][0]["本房间登记的所有灯"][::-1]
-        assert specs[0][0]["房间登记灯组"]["全部窗前灯"] == ["窗前灯1", "窗前灯2"]
-        return iter(["on", "turn_on", "preserve", "turn_on"] * 2), 44
-    scorer.option_votes = score
-    result = scorer.score_group_power_review(raw, frame)
-    assert result == {"schema": SCHEMA, "mode": "advice", "model": hp.MODEL, "executed": False,
-                      "observed_at": frame["observed_at"], "inference_ms": 44, "scope": "immediate",
-                      "goals": {"A": "on", "B": "keep", "C": "on"}}
-    assert calls == ["default"]
-    scorer.args.resident_group_review = False
-    with pytest.raises(ValueError, match="not enabled"):
+    scorer.args = SimpleNamespace()
+    with pytest.raises(ValueError, match="not configured"):
         scorer.score_group_power_review(raw, frame)
-    assert calls == ["default"]
+    calls = []
+    def unavailable(path, text, observation):
+        calls.append((path, text, observation))
+        raise OSError("Trained role unavailable")
+    monkeypatch.setattr(review, "trained_group_review", unavailable)
+    scorer.args.trained_group_review_socket = Path("review.sock")
+    with pytest.raises(OSError, match="Trained role unavailable"):
+        scorer.score_group_power_review(raw, frame)
+    assert calls == [(scorer.args.trained_group_review_socket, raw, frame)]
 
 
-@pytest.mark.parametrize("reverse", [
-    ["off", "turn_off", "preserve", "turn_off"],
-    ["on", "turn_on", "turn_on", "preserve"],
-    ["on", "turn_on", "unclear", "turn_on"],
-    ["keep", "turn_on", "preserve", "turn_on"],
-    ["other", "turn_on", "preserve", "turn_on"],
-    ["on", "turn_on", "turn_off", "turn_on"],
-    ["on", "preserve", "preserve", "turn_on"],
-])
-def test_no_group_advice_when_direction_members_scope_or_inventory_order_disagree(reverse):
-    assert agreed_goals(observation()["lamps"], ["on", "turn_on", "preserve", "turn_on"], reverse) == {}
-
-
-def test_no_claim_if_one_member_score_is_tied():
-    scorer = object.__new__(hp.Scorer)
-    scorer.args = SimpleNamespace(resident_group_review=True)
-    def tied():
-        yield "off"
-        raise hp.TiedDecision(0)
-    scorer.option_votes = lambda *args: (tied(), 19)
-    result = scorer.score_group_power_review("全部熄灭", observation())
-    assert result["goals"] == {} and result["scope"] == "unverified" and result["inference_ms"] == 19
-
-
-def test_reverse_inventory_uses_lamp_ids_and_rejects_incomplete_responses():
-    lamps = observation()["lamps"]
-    first = ["off", "turn_off", "turn_off", "preserve"]
-    assert agreed_goals(lamps, first, ["off", "preserve", "turn_off", "turn_off"]) == {
-        "A": "off", "B": "off", "C": "keep"}
-    with pytest.raises(ValueError):
-        agreed_goals(lamps, first, ["off", "preserve", "turn_off"])
-    for field in ("name", "label"):
-        bad = observation()
-        bad["lamps"][1][field] = bad["lamps"][0][field]
-        with pytest.raises(ValueError):
-            validate_inventory(bad)
+def test_review_rejects_repeated_identities():
+    for key in ("label", "name"):
+        frame = observation()
+        frame["lamps"][1][key] = frame["lamps"][0][key]
+        with pytest.raises(ValueError, match="Ambiguous"):
+            validate_inventory(frame)
 
 
 @pytest.mark.parametrize("change", [
