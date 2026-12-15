@@ -89,7 +89,7 @@ def select_read_action(text, room, choose):
 def select_purpose_action(text, room, completed, latest, choose, *, choose_purpose=None, ground_kelvin=False, choose_pair=None,
                           ground_panel=False, lamp_members=False, review_inventory=False, member_batch=None,
                           use_member_direction=False, score_reads_together=False, brightness_request=None, group_pair=None,
-                          direction_pair=None, model_kelvin=False, catalog_power_batch=None):
+                          direction_pair=None, model_kelvin=False, catalog_power_batch=None, complete_group_power=False):
     room_state(room)
     devices, receipts = indexed_power_changes(room["devices"], completed, latest)
     intent = choose_purpose or choose
@@ -128,7 +128,7 @@ def select_purpose_action(text, room, completed, latest, choose, *, choose_purpo
     if purpose == "operate" and plan["action"] == "clarify" and catalog_power_batch is not None:
         from home_lamp_catalog_power import recover_power_group
 
-        recovered, cost = recover_power_group(text, room, catalog_power_batch)
+        recovered, cost = recover_power_group(text, room, catalog_power_batch, complete_plan=complete_group_power)
         elapsed += cost
         if recovered is not None:
             plan = {**plan, **recovered}

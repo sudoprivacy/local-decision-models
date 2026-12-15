@@ -50,7 +50,7 @@ def directional_sets(text, names, batch, *, demo_name=None):
     return ["turn_on" if name in on else "turn_off" if name in off else "preserve" for name in names], elapsed
 
 
-def recover_power_group(text, snapshot, choose_pair):
+def recover_power_group(text, snapshot, choose_pair, *, complete_plan=False):
     """Only suggest a uniform set of two or more registered lamps from a complete room."""
     from home_lamp_relation import subset_key
 
@@ -58,15 +58,27 @@ def recover_power_group(text, snapshot, choose_pair):
     names = [row.get("display_name", row["label"]) for row in lamps]
     demo = [name for row, name in zip(lamps, names, strict=True) if row.get("demo_lamp")]
     scored = directional_sets(text, names, choose_pair, demo_name=demo[0] if len(demo) == 1 else None)
-    if scored is None:
-        return None, 0
-    directions, elapsed = scored
+    directions, elapsed = scored if scored is not None else (["unclear"] * len(lamps), 0)
     actions = {value for value in directions if value != "preserve"}
-    if len(actions) != 1 or not actions <= {"turn_on", "turn_off"}:
-        return None, elapsed
-    action, = actions
-    members = [row["label"] for row, goal in zip(lamps, directions, strict=True) if goal == action]
-    if len(members) < 2:
+    members = [row["label"] for row, goal in zip(lamps, directions, strict=True) if goal != "preserve"]
+    if len(actions) == 1 and actions <= {"turn_on", "turn_off"} and len(members) >= 2:
+        action, = actions
+    elif complete_plan:
+        from home_lamp_group_menu import complete_plan_question
+
+        question = complete_plan_question(text, snapshot)
+        if question is None:
+            return None, elapsed
+        votes, cost = choose_pair([question])
+        elapsed += cost
+        selection, = votes
+        if selection is None:
+            return None, elapsed
+        if selection not in question[2]:
+            raise ValueError("Unknown group power plan")
+        chosen_labels, action = selection
+        members = [row["label"] for row in lamps if row["label"] in chosen_labels]
+    else:
         return None, elapsed
     labels = set(members)
     for name, group in room_power_groups(snapshot).items():

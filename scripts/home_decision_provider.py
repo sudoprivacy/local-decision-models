@@ -517,6 +517,7 @@ class Scorer:
                         review_inventory=getattr(args, "review_room_inventory", False),
                         score_reads_together=getattr(args, "score_room_reads_together", False),
                         member_batch=members if getattr(args, "member_adapter", None) else None,
+                        complete_group_power=getattr(args, "recover_complete_group_power", False),
                         catalog_power_batch=(partial(self.option_votes, role="default")
                                              if getattr(args, "recover_catalog_power", False) else None),
                         use_member_direction=(getattr(args, "scope_only_members", False)
@@ -896,6 +897,8 @@ def main():
                         help="Let the room scorer select an absolute Kelvin value and direction from the original text.")
     parser.add_argument("--recover-catalog-power", action="store_true",
                         help="Re-score unresolved immediate commands against registered lamp sets")
+    parser.add_argument("--recover-complete-group-power", action="store_true",
+                        help="Consider a complete registered group plan when separate direction votes are inconclusive")
     parser.add_argument("--defer-lamp-reference", action="store_true",
                         help="Score a named lamp reference only when the member model needs one")
     parser.add_argument("--batch-group-direction", action="store_true",
@@ -907,6 +910,8 @@ def main():
     parser.add_argument("--review-room-inventory", action="store_true",
                         help="Corroborate a possible inventory read when a V4 purpose vote selects help or hold.")
     args = parser.parse_args()
+    if args.recover_complete_group_power and not args.recover_catalog_power:
+        parser.error("--recover-complete-group-power requires --recover-catalog-power")
     if args.score_room_reads_together and not args.score_request_purpose:
         parser.error("--score-room-reads-together needs --score-request-purpose")
     if args.review_room_inventory and not args.score_request_purpose:
