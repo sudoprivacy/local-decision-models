@@ -219,3 +219,70 @@ def test_first_model_choice_cannot_report_channel_two_for_explicit_channel_eight
     result = read_selected_device("查查面板1第8路触点现在是通还是断。", target, state, {target: 13}, choose, 12)
     assert result == {"target": target, "action": "clarify", "inference_ms": 16}
     assert choose.call_count == 1
+
+
+@pytest.mark.parametrize("compact", [False, True])
+@pytest.mark.parametrize("goal", ["read", "hold", "help"])
+def test_inventory_vote_never_matches_operating_commands(monkeypatch, compact, goal):
+    import home_room_selection as selection
+
+    raw = "  现在请把灯1的亮度设为50%  "
+    reject = Mock(side_effect=AssertionError("read vote cannot use a command recognizer"))
+    monkeypatch.setattr(selection, "lamp_setting", reject)
+    monkeypatch.setattr(selection, "select_power_group", reject)
+    monkeypatch.setattr(selection, "CONTACT_REQUEST", reject)
+    votes = [(goal, 2)] if goal == "read" else [(goal, 2), (True, 3)]
+    intent = Mock(side_effect=votes)
+
+    def choose(inputs, question, choices):
+        assert inputs["用户原话"] == raw
+        assert ("设备表" in inputs) is compact
+        assert set(choices) == {r["label"] for r in ROOM["devices"]} | {("room", "list_devices"), None}
+        assert "原话中精确点名的灯" not in inputs
+        return ("room", "list_devices"), 5
+
+    answer = purpose.select_purpose_action(raw, ROOM, COMPLETED, "灯1", choose, choose_purpose=intent,
+                                           score_reads_together=True, review_inventory=True, compact_reads=compact)
+    assert answer == {"target": "room", "action": "list_devices", "inference_ms": 7 if goal == "read" else 10}
+    assert all(call.args[0]["员工原话"] == raw for call in intent.call_args_list)
+    reject.assert_not_called()
+
+
+def test_read_tables_round_trip_aliases_optional_capabilities_and_unknowns():
+    from home_room_selection import read_target_tables, room_state
+
+    room = {"observed_at": ROOM["observed_at"], "devices": [
+        {"label": "a", "product_type": 3, "display_name": "主灯", "demo_lamp": True, "online": True,
+         "state": {"power": False, "brightness_percent": 40}},
+        {"label": "b", "product_type": 3, "online": False, "state": {"power": True}},
+        {"label": "c", "product_type": 3, "online": None, "state": {}},
+        {"label": "d", "product_type": 13, "online": True, "state": {"channel_power": {"1": True}}},
+        {"label": "e", "product_type": 13, "online": True,
+         "state": {"channel_power": {"2": None}, "backlight_on": False}},
+    ]}
+    state, _ = room_state(room)
+    tables = read_target_tables(state)
+    assert tables["网关读取时间"] == room["observed_at"]
+    assert tables["说明"] == state["说明"] and "各类型能力" not in tables
+    unpacked = {}
+    for table in tables["设备表"]:
+        assert table["列"][0] == "标签"
+        for label, *values in table["读数"]:
+            assert label not in unpacked
+            unpacked[label] = {"类型": table["类型"], **dict(zip(table["列"][1:], values, strict=True))}
+    assert unpacked == state["设备"]
+    assert unpacked["b"]["power"] is None and unpacked["c"]["在线"] is None
+
+
+def test_invalid_direct_read_vote_cannot_fall_through_to_write():
+    from home_room_selection import select_room_action
+
+    choose = Mock(return_value=("turn_on", 3))
+    with pytest.raises(ValueError, match="unknown room read target"):
+        purpose.select_read_action(RAW, ROOM, choose, compact=True)
+    assert choose.call_count == 1
+    with pytest.raises(ValueError, match="read-only inventory"):
+        select_room_action(RAW, ROOM, choose, direct_read_target=True, panel_purpose="operate")
+    with pytest.raises(ValueError, match="compact tables"):
+        select_room_action(RAW, ROOM, choose, compact_read=True)
+    assert choose.call_count == 1

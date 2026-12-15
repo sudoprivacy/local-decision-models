@@ -489,6 +489,18 @@ def group_scope_question(text, ground_panel):
     return {"用户原话": text}, scope_question, scopes
 
 
+def read_target_tables(state):
+    """Group rows with exactly the same columns, retaining nulls and optional capabilities."""
+    tables = {}
+    for label, device in state["设备"].items():
+        fields = tuple(key for key in device if key != "类型")
+        key = (device["类型"], fields)
+        if key not in tables:
+            tables[key] = {"类型": key[0], "列": ["标签", *fields], "读数": []}
+        tables[key]["读数"].append([label, *(device[field] for field in fields)])
+    return {"网关读取时间": state["网关读取时间"], "设备表": list(tables.values()), "说明": state["说明"]}
+
+
 def read_selected_device(text, target, state, kinds, choose, elapsed):
     from home_room_contact import channel_address_matches, read_selected_component, select_panel_part
 
@@ -516,18 +528,24 @@ def read_selected_device(text, target, state, kinds, choose, elapsed):
 def select_room_action(text, snapshot, choose, *, include_inventory=True, include_groups=False,
                        completed_power_changes=None, latest_change=None, ground_kelvin=False, choose_pair=None,
                        panel_purpose=None, lamp_members=False, member_batch=None, use_member_direction=False,
-                       direct_read_target=False, group_pair=None, direction_pair=None, model_kelvin=False):
+                       direct_read_target=False, group_pair=None, direction_pair=None, model_kelvin=False,
+                       compact_read=False):
     state, kinds = room_state(snapshot)
+    if direct_read_target and (not include_inventory or panel_purpose != "read" or include_groups
+                               or completed_power_changes is not None):
+        raise ValueError("direct reads require a read-only inventory vote")
+    if compact_read and not direct_read_target:
+        raise ValueError("compact tables require direct reads")
     backlight = panel_purpose is None and "背光" in text
     if backlight or panel_purpose is not None:
         for kind in (7, 13):
             if any(pt == kind and type(state["设备"][name].get("backlight_on")) is bool
                    for name, pt in kinds.items()):
                 state["各类型能力"][KINDS[kind]] += list(BACKLIGHT_OPERATIONS.values())
-    inputs = {**state, "用户原话": text}
+    inputs = {**(read_target_tables(state) if compact_read else state), "用户原话": text}
     # In the employee lamp-goals contract the scorer receives the raw request,
     # room state and literal quantities. Keep the older adapters' input contract.
-    setting = None if model_kelvin else lamp_setting(text)
+    setting = None if direct_read_target or model_kelvin else lamp_setting(text)
     named = unique_lamp(setting[0], state["设备"]) if setting else None
     if named:
         inputs["原话中精确点名的灯"] = {"网关名称或标签": setting[0], "设备标签": named}
@@ -585,11 +603,12 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
         scope_ms += elapsed_scope
         if scope == ROOM_INVENTORY:
             return {"target": "room", "action": "list_devices", "inference_ms": scope_ms}
-        if direct_read_target and panel_purpose == "read":
+        if direct_read_target:
             if scope is None:
                 return {"target": None, "action": "clarify", "inference_ms": scope_ms}
-            if scope in kinds:
-                return read_selected_device(text, scope, state, kinds, choose, scope_ms)
+            if scope not in kinds:
+                raise ValueError("unknown room read target")
+            return read_selected_device(text, scope, state, kinds, choose, scope_ms)
         if scope not in scopes:
             raise ValueError("unknown room scope")
     target, elapsed = choose(inputs, question, {**devices, **SPECIAL})
