@@ -22,6 +22,22 @@ def ballot(text, names):
     return {"state": json.dumps(state, ensure_ascii=False), "questions": items}
 
 
+def shared_power_rows(state, questions, options):
+    """Keep the scope prompt intact. Bind every subsequent readout to a distinct inventory row."""
+    data = json.loads(state)
+    names = data["可直接开关的房间灯具"]
+    if not isinstance(names, list) or not 2 <= len(names) <= 13:
+        raise ValueError("Expected a registered lamp group")
+    original = ballot(data["员工原话"], names)["questions"]
+    if (list(questions) != [q["question"] for q in original]
+            or list(options) != [q["options"] for q in original]):
+        raise ValueError("Only the complete ordered power form can share its answer key")
+    legend = "\n".join(f"{letter}) {value}" for letter, value in zip("ABC", POWER, strict=True))
+    header = f"\n[question] 按原话逐盏判断电源目标。未被要求操作的灯保持原状。\n[options]\n{legend}"
+    return [(header if i == 0 else "") + f"\n[灯具] {json.dumps(name, ensure_ascii=False)}\n[decision]:"
+            for i, name in enumerate(names)]
+
+
 def supervised(text, names, scope, goals):
     row = ballot(text, names)
     if not 0 <= scope < len(SCOPE):

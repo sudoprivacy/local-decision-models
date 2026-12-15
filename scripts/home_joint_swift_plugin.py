@@ -31,19 +31,30 @@ class JointEngine(TransformersEngine):
 
 class JointTemplate(GenericDecisionTemplate):
     support_padding_free = False
+    share_power_options = False
 
     def _encode(self, inputs):
         if self.padding_free or inputs.images or inputs.videos or inputs.audios:
             raise ValueError("Joint lamp requests require one untruncated text record")
         extra = inputs.extra_kwargs
         kinds, questions, options = (extra[k] for k in ("kinds", "questions", "options"))
-        tokens = self._tokenize(f"[system] {SYSTEM}\n[state] {self._get_state(inputs)}")
+        state = self._get_state(inputs)
+        tokens = self._tokenize(f"[system] {SYSTEM}\n[state] {state}")
+        shared = None
+        if self.share_power_options:
+            from joint_lamp_decision import shared_power_rows
+
+            shared = shared_power_rows(state, questions, options)
         positions, widths = [], []
         for kind, question, answers in zip(kinds, questions, options, strict=True):
             if kind != "choice" or not 1 < len(answers) <= self._max_choice_options:
                 raise ValueError("Expected a supported choice field")
-            choices = "\n".join(f"{string.ascii_uppercase[i]}) {a}" for i, a in enumerate(answers))
-            tokens.extend(self._tokenize(f"\n[question] {question}\n[options]\n{choices}\n[decision]:"))
+            if shared is not None and positions:
+                segment = shared[len(positions) - 1]
+            else:
+                choices = "\n".join(f"{string.ascii_uppercase[i]}) {a}" for i, a in enumerate(answers))
+                segment = f"\n[question] {question}\n[options]\n{choices}\n[decision]:"
+            tokens.extend(self._tokenize(segment))
             positions.append(len(tokens) - 1)
             widths.append(len(answers))
         if not positions:

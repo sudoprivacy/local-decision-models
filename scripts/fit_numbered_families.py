@@ -67,7 +67,7 @@ def swapped_readouts(previous, augmented):
 
 
 def run(root, base, seed, previous, expected, compare_layers=False, prefill_graph=False, choice_readout=False,
-        save_features=False):
+        save_features=False, share_power_options=False):
     import torch
     from safetensors.torch import load_file, save_file
     from swift.infer_engine import RequestConfig
@@ -79,6 +79,8 @@ def run(root, base, seed, previous, expected, compare_layers=False, prefill_grap
     for key in ("fit", "held"):
         if digest(root / (key + ".private.json")) != spec[key]:
             raise ValueError("Frozen sample digest changed")
+    if share_power_options and compare_layers:
+        raise ValueError("Cannot swap projections between different model input layouts")
     if digest(previous) != expected:
         raise ValueError("Unexpected reference readout")
     meta = json.loads((seed / "training.json").read_bytes())
@@ -103,20 +105,28 @@ def run(root, base, seed, previous, expected, compare_layers=False, prefill_grap
         from home_joint_choice_readout import enable_joint_choice_readout
 
         enable_joint_choice_readout(engine.model)
+    if share_power_options:
+        if not isinstance(engine.template, joint.JointTemplate):
+            raise ValueError("Shared options require the ordered joint lamp template")
+        engine.template.share_power_options = True
     engine.template.truncation_strategy = "raise"
     engine.max_batch_size = 2
     head = get_scoring_head(engine.model)
     config = RequestConfig(stream=False)
     captured = []
+    lengths = []
 
     def observe(module, args):
         states, _, meta = args
+        if share_power_options:
+            lengths.extend(meta.get("seq_lens") or [states.shape[1]] * states.shape[0])
         rows, positions = module._readout_positions(meta["record_index"], meta, states.shape[1], states.device)
         for idx in range(states.shape[0]):
             captured.append(states[idx, positions[rows == idx]].detach().float())
 
     def extract(items):
         captured.clear()
+        lengths.clear()
         responses = engine.infer(model_rows(items), config, use_tqdm=False)
         results = []
         for item, response, features in zip(items, responses, captured, strict=True):
@@ -138,7 +148,8 @@ def run(root, base, seed, previous, expected, compare_layers=False, prefill_grap
                 print("training", len(train), flush=True)
         if save_features:
             save_vectors(root, "fit", [x for _, x in train], spec["fit"])
-        heads = {"previous": load_file(str(previous), device="cuda")}
+        # A head fitted on the old repeated options is not calibrated for the shorter form.
+        heads = {} if share_power_options else {"previous": load_file(str(previous), device="cuda")}
         for name, count in (("aligned", spec["original_count"]), ("augmented", len(training))):
             heads[name] = fit_readouts(train[:count], spec["ridge"])
             path = root / (name + ".safetensors")
@@ -163,6 +174,8 @@ def run(root, base, seed, previous, expected, compare_layers=False, prefill_grap
                     bank.extend(x.cpu() for x in vectors)
                 torch.cuda.synchronize()
                 row = {"i": i, "ms": round((perf_counter() - start) * 1000)}
+                if share_power_options:
+                    row["lengths"] = [int(n) for n in lengths]
                 for name, weights in heads.items():
                     values = [projected_plans(x, None, weights) for x in vectors]
                     row[name] = [[a, b[::-1] if j and b else b] for j, (a, _, b) in enumerate(values)]
@@ -183,6 +196,8 @@ if __name__ == "__main__":
     parser.add_argument("expected")
     parser.add_argument("--prefill-graph", action="store_true")
     parser.add_argument("--choice-readout", action="store_true")
+    parser.add_argument("--share-power-options", action="store_true",
+                        help="Use one answer key for the complete ordered lamp form, then refit projections.")
     parser.add_argument("--compare-layers", action="store_true",
                         help="Evaluate earlier room intent with new member scores and the reverse on the same features")
     parser.add_argument("--save-features", action="store_true",
