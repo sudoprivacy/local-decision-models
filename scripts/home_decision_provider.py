@@ -517,6 +517,8 @@ class Scorer:
                         review_inventory=getattr(args, "review_room_inventory", False),
                         score_reads_together=getattr(args, "score_room_reads_together", False),
                         member_batch=members if getattr(args, "member_adapter", None) else None,
+                        catalog_power_batch=(partial(self.option_votes, role="default")
+                                             if getattr(args, "recover_catalog_power", False) else None),
                         use_member_direction=(getattr(args, "scope_only_members", False)
                                               or getattr(args, "relation_members", False)),
                     )
@@ -892,6 +894,8 @@ def main():
                         help="score the addressed panel part and desired state from the employee utterance")
     parser.add_argument("--ground-room-kelvin", action="store_true",
                         help="Let the room scorer select an absolute Kelvin value and direction from the original text.")
+    parser.add_argument("--recover-catalog-power", action="store_true",
+                        help="Re-score unresolved immediate commands against registered lamp sets")
     parser.add_argument("--defer-lamp-reference", action="store_true",
                         help="Score a named lamp reference only when the member model needs one")
     parser.add_argument("--batch-group-direction", action="store_true",

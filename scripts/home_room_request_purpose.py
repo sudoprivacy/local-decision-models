@@ -89,7 +89,7 @@ def select_read_action(text, room, choose):
 def select_purpose_action(text, room, completed, latest, choose, *, choose_purpose=None, ground_kelvin=False, choose_pair=None,
                           ground_panel=False, lamp_members=False, review_inventory=False, member_batch=None,
                           use_member_direction=False, score_reads_together=False, brightness_request=None, group_pair=None,
-                          direction_pair=None, model_kelvin=False):
+                          direction_pair=None, model_kelvin=False, catalog_power_batch=None):
     room_state(room)
     devices, receipts = indexed_power_changes(room["devices"], completed, latest)
     intent = choose_purpose or choose
@@ -125,6 +125,13 @@ def select_purpose_action(text, room, completed, latest, choose, *, choose_purpo
                               panel_purpose=purpose if ground_panel else None, lamp_members=lamp_members,
                               member_batch=member_batch if purpose == "operate" else None,
                               use_member_direction=use_member_direction, group_pair=group_pair, direction_pair=direction_pair)
+    if purpose == "operate" and plan["action"] == "clarify" and catalog_power_batch is not None:
+        from home_lamp_catalog_power import recover_power_group
+
+        recovered, cost = recover_power_group(text, room, catalog_power_batch)
+        elapsed += cost
+        if recovered is not None:
+            plan = {**plan, **recovered}
     plan = {**plan, "inference_ms": elapsed + plan["inference_ms"]}
     if purpose == "read" and plan["action"] not in READ_ACTIONS:
         return {"target": None, "action": "clarify", "inference_ms": plan["inference_ms"]}
