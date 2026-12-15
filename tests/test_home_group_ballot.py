@@ -316,3 +316,78 @@ def test_invalid_or_offline_group_does_not_call_reviewer(members):
     gate = GroupPowerReview("原文", data, lambda *_: pytest.fail("invalid group"))
     proposal = dict(target="group", action="turn_on", members=members, inference_ms=5)
     assert gate.check_fallback(proposal) == {"target":"clarify", "action":"clarify", "inference_ms":5}
+
+
+@pytest.mark.parametrize("action,target", [("keep", "0"), ("unsupported", "unsupported")])
+@pytest.mark.parametrize("result", ["matches", "reverse", "incomplete", "overlap", "effect_reversed", "offline"])
+def test_group_recovery_requires_complete_directions_before_effect(monkeypatch, action, target, result):
+    import home_room_request_purpose as route
+
+    room = ready()
+    if result == "offline":
+        room["devices"][2]["online"] = False
+    monkeypatch.setattr(route, "select_room_action", lambda *_a, **_kw: dict(
+        target=target, action=action, inference_ms=10, unrelated=True,
+    ))
+    raw = "  点亮两个展位的照明，别动其他灯。\n"
+    calls = []
+
+    def batch(specs):
+        calls.append(specs)
+        assert all(raw in q[0].values() for q in specs)
+        if len(calls) == 1:
+            return (None, None), 3
+        if len(calls) == 2:
+            on = ("走廊灯1", "走廊灯2")
+            assert len(specs) == 2 and all(on in q[2] for q in specs)
+            return {"reverse": ((), on), "incomplete": (("走廊灯1",), ()), "overlap": (on, on)}.get(
+                result, (on, ())), 5
+        assert len(calls) == 3 and len(specs) == 1 and "turn_on" in specs[0][2]
+        return ("turn_off" if result == "effect_reversed" else "turn_on",), 7
+
+    reviews = []
+    def review(msg, frame):
+        reviews.append(msg)
+        return receipt(frame)
+
+    final = route.select_purpose_action(
+        raw, room, [], None, lambda *_: ("operate", 2), catalog_power_batch=batch, complete_group_power=True,
+        review_group_effect=True, independent_group_review=review, mixed_power=True,
+    )
+    assert reviews == [raw] and "unrelated" not in final
+    assert len(calls) == (3 if result in ("matches", "effect_reversed") else 2)
+    assert final["inference_ms"] == (40 if len(calls) == 3 else 33)
+    if result == "matches":
+        assert (final["target"], final["action"], final["members"]) == ("group", "turn_on", ["0", "2"])
+    else:
+        assert final["action"] == "clarify" and "members" not in final
+
+
+@pytest.mark.parametrize("target,action,scope,verified,expected", [
+    ("0", "read", True, False, "clarify"),
+    ("0", "read", False, False, "read"),
+    ("0", "read", False, True, "clarify"),
+    ("0", "turn_on", False, True, "clarify"),
+    ("0", "turn_off", False, True, "clarify"),
+    ("门帘", "read", True, True, "read"),
+    ("门帘", "unsupported", True, True, "unsupported"),
+    ("0", "brighten", False, True, "brighten"),
+])
+def test_multi_lamp_disagreement_does_not_execute_one_member_or_mask_as_a_read(
+    monkeypatch, target, action, scope, verified, expected,
+):
+    import home_room_request_purpose as route
+
+    selection = ("全部走廊灯", ("0", "2")) if scope else None
+    monkeypatch.setattr(route, "select_room_action", lambda *_a, **_kw: dict(
+        target=target, action=action, inference_ms=8,
+    ))
+    def review(_, frame):
+        return receipt(frame) if verified else {**receipt(frame), "scope": "unverified", "goals": {}}
+
+    answer = route.select_purpose_action(
+        "  原始请求 ", ready(), [], None, lambda *_: ("operate", 2), mixed_power=True,
+        catalog_power_batch=lambda _: (("turn_off", selection), 5), independent_group_review=review,
+    )
+    assert answer["action"] == expected
+    assert answer["inference_ms"] == 28

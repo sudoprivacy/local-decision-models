@@ -148,6 +148,25 @@ class GroupPowerReview:
             {"label": r["label"], "name": r.get("display_name") or r["label"]} for r in self.lamps
         ]}
         self._positions = None
+        self._scope_selected = False
+
+    def fallback_conflict(self, plan):
+        """A failed group vote must not silently become an unrelated single-lamp answer."""
+        if self._positions is None:
+            return None
+        group = sum(v in ("on", "off") for v in self._positions) > 1
+        lamp = any(r["label"] == plan.get("target") for r in self.lamps)
+        if lamp and plan["action"] == "read" and (group or self._scope_selected):
+            return "clarify"
+        if not group:
+            return None
+        if (lamp and plan["action"] == "keep") or (
+            plan["action"] == "unsupported" and (lamp or plan.get("target") in (None, "unsupported"))
+        ):
+            return "review_sets"
+        if lamp and plan["action"] in ("turn_on", "turn_off"):
+            return "clarify"
+        return None
 
     def positions(self):
         from home_resident_group_review import validate_inventory
@@ -185,6 +204,7 @@ class GroupPowerReview:
         from home_lamp_catalog_power import directional_sets
 
         direction, scope, elapsed = _votes(self.text, self.snapshot, batch)
+        self._scope_selected = scope is not None
         lamps = self.lamps
         if not 2 <= len(lamps) <= 13 or (scope is None and not mixed_power):
             return None, elapsed

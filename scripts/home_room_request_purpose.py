@@ -136,12 +136,24 @@ def select_purpose_action(text, room, completed, latest, choose, *, choose_purpo
                               panel_purpose=purpose if ground_panel else None, lamp_members=lamp_members,
                               member_batch=member_batch if purpose == "operate" else None,
                               use_member_direction=use_member_direction, group_pair=group_pair, direction_pair=direction_pair)
-    if purpose == "operate" and plan["action"] == "clarify" and catalog_power_batch is not None:
+    conflict = group_review.fallback_conflict(plan) if mixed_power and group_review is not None else None
+    if conflict == "clarify":
+        return {"target": "clarify", "action": "clarify", "inference_ms": elapsed + plan["inference_ms"]}
+    if purpose == "operate" and (plan["action"] == "clarify" or conflict == "review_sets") and catalog_power_batch is not None:
         from home_lamp_catalog_power import recover_power_group
 
-        recovered, cost = recover_power_group(text, room, catalog_power_batch, complete_plan=complete_group_power)
+        recovered, cost = recover_power_group(
+            text, room, catalog_power_batch, complete_plan=complete_group_power and conflict is None,
+        )
         elapsed += cost
-        if recovered is not None:
+        if conflict == "review_sets":
+            # A non-action from the general scorer does not support a write. Require
+            # both explicit sets and the same independent complete positions before
+            # considering the usual effect check. Never inherit a single target.
+            plan = {"target": "clarify", "action": "clarify", "inference_ms": plan["inference_ms"]}
+            if recovered is not None:
+                plan = group_review.check_fallback({**plan, **recovered})
+        elif recovered is not None:
             plan = {**plan, **recovered}
     if review_group_effect and purpose == "operate" and catalog_power_batch is not None:
         from home_lamp_group_menu import selected_group_effect_question

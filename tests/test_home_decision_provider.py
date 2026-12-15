@@ -156,6 +156,47 @@ def test_group_question_reuse_requires_a_fresh_matching_one_time_reference(monke
     assert scorer.room_request(text, fresh, None) == {"target": "group", "action": "turn_on"}
 
 
+def test_exact_duplicate_batches_only_reuse_complete_votes_during_an_eligible_request(monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    import home_target_score
+
+    scorer = object.__new__(preview.Scorer)
+    scorer.engine = SimpleNamespace(template=SimpleNamespace(truncation_strategy="left"))
+    scorer.args = SimpleNamespace(reuse_group_questions=True, score_request_purpose=True, purpose_adapter="intent")
+    calls = []
+
+    def infer(engine, rows):
+        calls.append(rows)
+        return [[0.25, 0.75] for _ in rows], 9
+
+    monkeypatch.setattr(home_target_score, "score_option_rows", infer)
+    monkeypatch.setattr(home_target_score, "option_probabilities", lambda r: r)
+    frame = {"observed_at": "t0", "devices": [], "completed_power_changes": []}
+
+    def ask(raw, current):
+        specs = [({"raw": raw}, q, {False: "no", True: "yes"}) for q in ("on", "off")]
+        one, ms = scorer.option_votes(specs, "default")
+        assert next(one) is True and ms == 9
+        two, ms = scorer.option_votes(specs, "default")
+        assert list(two) == [True, True] and ms == 9
+        three, ms = scorer.option_votes(specs, "default")
+        assert list(three) == [True, True] and ms == 0
+        for role, versions in (("member", specs), ("default", specs[::-1]), ("scene_intent", specs),
+                                ("scene_intent", specs), ("purpose", specs), ("purpose", specs)):
+            answers, ms = scorer.option_votes(versions, role)
+            assert list(answers) == [True, True] and ms == 9
+        return dict(target="clarify", action="clarify")
+
+    scorer.observed_room = ask
+    for n in (1, 2):
+        scorer.room_request("  raw message  ", frame, None)
+        assert len(calls) == n * 8
+        assert scorer._pending_group is None and scorer._new_scores is None
+        assert all(s == {"raw": "  raw message  "} for rows in calls for s, _ in rows)
+
+
 def test_scene_request_keeps_original_text_revision_and_role_boundaries(monkeypatch):
     from types import SimpleNamespace
 

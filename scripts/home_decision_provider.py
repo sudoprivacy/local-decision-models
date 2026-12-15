@@ -493,10 +493,17 @@ class Scorer:
         key = None
         if self._new_scores is not None and role in ("default", "member"):
             key = input_digest(("batch", role, rows))
-            if key in self._prior_scores:
-                self._reused_rows += len(rows)
+            # A fallback may repeat the exact pair of open/close questions. Only
+            # complete batches from this request or its one-use recheck qualify.
+            # Never cache intent, independent pre-write review or a field receipt.
+            if key in self._prior_scores or key in self._new_scores:
+                if key in self._prior_scores:
+                    self._reused_rows += len(rows)
+                    cached = self._prior_scores[key]
+                else:
+                    cached = self._new_scores[key]
                 return (self.winning_action(probs, list(spec[2]), 0)
-                        for probs, spec in zip(self._prior_scores[key], specs, strict=True)), 0
+                        for probs, spec in zip(cached, specs, strict=True)), 0
         template = self.engine.template
         previous = template.truncation_strategy
         try:
