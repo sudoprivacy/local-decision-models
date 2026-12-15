@@ -225,6 +225,7 @@ def test_directed_discovery_timeout_uses_full_resolution(monkeypatch):
 
 @pytest.mark.parametrize("reply,expected_rounds", [
     ("first", 1), ("second", 2), ("third", 3), ("missing", 3), ("changed", 1), ("changed_third", 3),
+    ("other_then_target", 3), ("duplicate_identity", 3), ("broadcast_disabled", 3),
 ])
 def test_directed_identity_check_retries_within_budget(monkeypatch, reply, expected_rounds):
     from unittest.mock import MagicMock
@@ -234,15 +235,25 @@ def test_directed_identity_check_retries_within_budget(monkeypatch, reply, expec
     lan = LanInterface("10.0.0.1", site.ipaddress.IPv4Network("10.0.0.0/24"))
     sock = MagicMock()
     clock = [0.0]
+    other_replied = False
+    if reply == "broadcast_disabled":
+        sock.setsockopt.side_effect = OSError("broadcast disabled")
 
     def receive(_):
-        rounds = sock.sendto.call_count // len(site.PROBES)
+        nonlocal other_replied
+        rounds = sum(call.args[1][0] == gateway.host for call in sock.sendto.call_args_list) // len(site.PROBES)
         if reply == "missing" or rounds < expected_rounds:
             clock[0] += sock.settimeout.call_args.args[0]
             raise TimeoutError
         identity = "different" if reply.startswith("changed") else gateway.did
-        packet = f"ip:{gateway.host}\r\nmac:{gateway.mac}\r\ndid:{identity}\r\npid:1"
-        return packet.encode(), (gateway.host, site.DISCOVERY_PORT)
+        host = gateway.host
+        if reply in ("other_then_target", "duplicate_identity") and not other_replied:
+            other_replied = True
+            host = "10.0.0.3"
+            if reply == "other_then_target":
+                identity = "other"
+        packet = f"ip:{host}\r\nmac:{gateway.mac}\r\ndid:{identity}\r\npid:1"
+        return packet.encode(), (host, site.DISCOVERY_PORT)
 
     sock.recvfrom.side_effect = receive
     monkeypatch.setattr(site.time, "monotonic", lambda: clock[0])
@@ -251,11 +262,16 @@ def test_directed_identity_check_retries_within_budget(monkeypatch, reply, expec
     if reply.startswith("changed"):
         with pytest.raises(ValueError, match="identity changed"):
             site.verify_gateway_address(gateway, None)
+    elif reply == "duplicate_identity":
+        with pytest.raises(ValueError, match="another address"):
+            site.verify_gateway_address(gateway, None)
     else:
         assert site.verify_gateway_address(gateway, None) is (reply != "missing")
-    assert [call.args for call in sock.sendto.call_args_list] == [
-        (probe, (gateway.host, site.DISCOVERY_PORT)) for _ in range(expected_rounds) for probe in site.PROBES
-    ]
+    hosts = [gateway.host] * expected_rounds
+    if expected_rounds >= 2 and reply != "broadcast_disabled":
+        hosts.insert(2, str(lan.network.broadcast_address))
+    expected_sends = [(probe, (host, site.DISCOVERY_PORT)) for host in hosts for probe in site.PROBES]
+    assert [call.args for call in sock.sendto.call_args_list] == expected_sends
     if reply == "missing":
         assert clock[0] == pytest.approx(0.3)
 

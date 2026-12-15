@@ -46,26 +46,38 @@ def verify_gateway_address(gateway, interface):
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
         sock.bind((lan.address, 0))
         started = time.monotonic()
-        # Keep the first retry at 150 ms. A final probe gives two lost rounds
-        # another chance before we spend three seconds on full discovery.
-        for offset in (0.15, 0.225, 0.3):
+        # Some gateways miss directed discovery while still answering the protocol's
+        # LAN broadcast. Send it after the first miss so a slower broadcast reply
+        # has 150 ms to arrive, and retain all three directed rounds.
+        for attempt, offset in enumerate((0.15, 0.225, 0.3), start=1):
             deadline = started + offset
             if time.monotonic() >= deadline:
                 continue
             for probe in PROBES:
                 sock.sendto(probe, (gateway.host, DISCOVERY_PORT))
+            if attempt == 2:
+                try:
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+                    for probe in PROBES:
+                        sock.sendto(probe, (str(lan.network.broadcast_address), DISCOVERY_PORT))
+                except OSError:
+                    # Directed replies can still arrive when broadcast is unavailable.
+                    pass
             while (remaining := deadline - time.monotonic()) > 0:
                 sock.settimeout(remaining)
                 try:
                     payload, source = sock.recvfrom(4097)
                 except TimeoutError:
                     break
+                candidate = parse_discovery(payload, source[0], lan)
+                if candidate is None:
+                    continue
                 if source[0] == gateway.host:
-                    candidate = parse_discovery(payload, source[0], lan)
-                    if candidate is not None:
-                        if candidate != gateway:
-                            raise ValueError("gateway identity changed at its registered address")
-                        return True
+                    if candidate != gateway:
+                        raise ValueError("gateway identity changed at its registered address")
+                    return True
+                if candidate.identity == gateway.identity:
+                    raise ValueError("registered gateway identity replied from another address")
     return False
 
 
