@@ -55,6 +55,10 @@ SCOPED_ACTIONS = {
 }
 
 
+def operation_question(text, purpose):
+    return {"员工原话": text}, "员工指的是哪项具体操作？", SCOPED_ACTIONS[purpose]
+
+
 def scoped_request(text, choose):
     purpose, elapsed = choose(*purpose_question(text))
     if purpose not in PURPOSES:
@@ -62,7 +66,7 @@ def scoped_request(text, choose):
     options = SCOPED_ACTIONS.get(purpose)
     if options is None:
         return purpose, purpose, elapsed
-    operation, cost = choose({"员工原话": text}, "员工指的是哪项具体操作？", options)
+    operation, cost = choose(*operation_question(text, purpose))
     if operation not in options:
         raise ValueError("Unrecognized scoped request")
     if operation in ("other_device", "named_restore"):
@@ -89,7 +93,7 @@ def select_read_action(text, room, choose, *, compact=False):
 def select_purpose_action(text, room, completed, latest, choose, *, choose_purpose=None, ground_kelvin=False, choose_pair=None,
                           ground_panel=False, lamp_members=False, review_inventory=False, member_batch=None,
                           use_member_direction=False, score_reads_together=False, brightness_request=None, group_pair=None,
-                          direction_pair=None, model_kelvin=False, compact_reads=False):
+                          direction_pair=None, model_kelvin=False, compact_reads=False, contact_votes=None):
     room_state(room)
     devices, receipts = indexed_power_changes(room["devices"], completed, latest)
     intent = choose_purpose or choose
@@ -122,6 +126,17 @@ def select_purpose_action(text, room, completed, latest, choose, *, choose_purpo
     if purpose == "read" and score_reads_together:
         plan = select_read_action(text, room, choose, compact=compact_reads)
         return {**plan, "inference_ms": elapsed + plan["inference_ms"]}
+    operation = None
+    if purpose == "operate" and contact_votes is not None and ground_panel and model_kelvin:
+        from home_contact_review import contact_in_room
+
+        operation, cost = intent(*operation_question(text, purpose))
+        elapsed += cost
+        if operation not in SCOPED_ACTIONS[purpose]:
+            raise ValueError("Unrecognized operation in a contact-capable room")
+        if operation == "channel_write":
+            contact = contact_in_room(text, room, contact_votes, choose)
+            return {**contact, "inference_ms": elapsed + contact["inference_ms"]}
     plan = select_room_action(text, room, choose, include_inventory=purpose == "read", include_groups=True,
                               ground_kelvin=(ground_kelvin or model_kelvin) and purpose == "operate", choose_pair=choose_pair,
                               model_kelvin=model_kelvin,
@@ -129,6 +144,11 @@ def select_purpose_action(text, room, completed, latest, choose, *, choose_purpo
                               member_batch=member_batch if purpose == "operate" else None,
                               use_member_direction=use_member_direction, group_pair=group_pair, direction_pair=direction_pair)
     plan = {**plan, "inference_ms": elapsed + plan["inference_ms"]}
+    # A named contact has already been handled above. Never turn a different
+    # scoped operation into a single contact, or restart the same purpose vote
+    # through the legacy room-clarification retry in the employee plugin.
+    if operation is not None and ("room_contact" in plan or plan["target"] == plan["action"] == "clarify"):
+        return {"target": None, "action": "clarify", "inference_ms": plan["inference_ms"]}
     if purpose == "read" and plan["action"] not in READ_ACTIONS:
         return {"target": None, "action": "clarify", "inference_ms": plan["inference_ms"]}
     if use_member_direction and plan["action"] in ("turn_on", "turn_off"):

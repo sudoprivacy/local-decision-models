@@ -1,6 +1,7 @@
-"""Offline, independent single-contact review. No gateway or execution capability."""
+"""Independent single-contact review for an observed room. No device transport."""
 
-from home_room_selection import SPECIAL, group_scope_question, room_state
+from home_room_contact import channel_address_matches, select_panel_part
+from home_room_selection import room_state
 
 
 def review_contact(text, snapshot, scorer):
@@ -21,28 +22,61 @@ def review_contact(text, snapshot, scorer):
 def _review_channel(text, snapshot, vote, score_contact):
     """Resolve a single output without being given the earlier model's selection."""
     state, kinds = room_state(snapshot)
-    choices = {name: "选择" + name for name in kinds}
+    choices = {}
+    for name, row in state["设备"].items():
+        if kinds[name] in (7, 13):
+            for label in (name, row.get("网关名称", name)):
+                if label in choices and choices[label] != name:
+                    return {"action": "clarify", "inference_ms": 0}
+                choices[label] = name
+    if not choices or len(choices) > 15:
+        return {"action": "clarify", "inference_ms": 0}
     references = {str(i): f"只点名了第 {i} 路" for i in range(1, 7)}
     references.update(multiple="点名两路或更多输出，各自或一起操作",
                       outside="所指路号为七或更大，或零号、负数",
                       missing="没说是哪一路、任意选一路，或说的是指示灯")
-    inputs = {**state, "用户原话": text}
+    inputs = {"用户原话": text}
     specs = [
-        group_scope_question(text, True),
-        (inputs, "根据全室状态，应该针对哪台设备，还是需要其他处理？", {**choices, **SPECIAL}),
+        (inputs, "员工在原话中使用了哪个面板或继电器的名称？", {**{n: n for n in choices}, None: "都没有或多台"}),
         ({"员工原话": text}, "只读这句话：涉及哪些输出路号？即使设备上没有，也按原话选择。", references),
+        (inputs, "整句话希望执行几种动作？", {
+            True: "单一操作，只改变一个输出触点", False: "不止一件事，还要处理其他灯、其他设备或别的动作",
+        }),
+        (inputs, "这条指令需要哪些设备？", {
+            False: "多台或多路，需要一起处理，不能只完成其中一部分", True: "只有一台设备的一个部件",
+        }),
+        (inputs, "这次要求改变的是哪种部件？", {
+            "contact": "一个明确路号的输出触点或继电器通道",
+            "indicator": "面板或控制器自身的背光、定位灯或指示灯",
+            "other": "其他部件、多个目标或没有指定部件",
+        }),
     ]
     votes, cost = vote(specs, "default")
-    group, name, part = votes
+    literal, part, single_action, single_device, subject = votes
+    name = choices.get(literal)
     declined = {"action": "clarify", "inference_ms": cost}
-    if group is not False or kinds.get(name) not in (7, 13) or part not in references:
+    if single_action is not True or single_device is not True or kinds.get(name) not in (7, 13):
         return declined
     device = state["设备"][name]
+    if subject == "indicator":
+        # Independent part selection must corroborate the indicator, even if
+        # the device name itself contains a valid output number.
+        check = select_panel_part(text, name, device, score_contact, read_only=False)
+        elapsed = cost + check["inference_ms"]
+        if check["action"] in ("backlight_on", "backlight_off") and "room_backlight" in check:
+            return {**check, "inference_ms": elapsed}
+        if check["action"] == "keep":
+            return {"target": name, "action": "keep", "inference_ms": elapsed}
+        return {**declined, "inference_ms": elapsed}
+    if subject != "contact" or part not in references:
+        return declined
     channels = device.get("channel_power") or {}
     if device["在线"] is not True or part not in channels or part not in ("1", "2", "3", "4", "5", "6"):
         return declined
+    if not channel_address_matches(text, (name, device.get("网关名称", name)), part):
+        return declined
     before = channels[part]
-    if type(before) is not bool:
+    if type(before) is not bool or (kinds[name] == 7 and int(part) > 2):
         return declined
     context = {"user_request": text, "device": name, "channel": int(part),
                "current_contact": "闭合" if before else "断开"}
@@ -57,3 +91,16 @@ def _review_channel(text, snapshot, vote, score_contact):
         action = "keep"
     return {"action": action, "target": name, "channel": int(part), "before": before,
             "inference_ms": cost + time_ms}
+
+
+def contact_in_room(text, room, vote, choose):
+    """Use only following an immediate-operate and channel-write vote on the same raw turn."""
+    result = _review_channel(text, room, vote, choose)
+    action = result["action"]
+    plan = {"target": result.get("target"), "action": action, "inference_ms": result["inference_ms"]}
+    if "room_backlight" in result:
+        return result
+    if action in ("close_contact", "open_contact"):
+        plan["room_contact"] = {"channel": result["channel"], "before": result["before"],
+                                "goal": action == "close_contact"}
+    return plan
