@@ -48,7 +48,7 @@ def swapped_readouts(previous, augmented):
     }
 
 
-def run(root, base, seed, previous, expected, compare_layers=False):
+def run(root, base, seed, previous, expected, compare_layers=False, prefill_graph=False, choice_readout=False):
     import torch
     from safetensors.torch import load_file, save_file
     from swift.infer_engine import RequestConfig
@@ -76,6 +76,14 @@ def run(root, base, seed, previous, expected, compare_layers=False):
     engine = load_engine(base, adapter, model_type=joint.MODEL_TYPE, engine_class=joint.JointEngine)
     if not maybe_load_trained_scoring_head(engine.model, str(adapter)):
         raise ValueError("Missing trained readout")
+    if prefill_graph:
+        from home_prefill_graph import enable_prefill_graph
+
+        enable_prefill_graph(engine.model)
+    if choice_readout:
+        from home_joint_choice_readout import enable_joint_choice_readout
+
+        enable_joint_choice_readout(engine.model)
     engine.template.truncation_strategy = "raise"
     engine.max_batch_size = 2
     head = get_scoring_head(engine.model)
@@ -147,6 +155,8 @@ if __name__ == "__main__":
     for arg in ("root", "base", "seed", "previous"):
         parser.add_argument(arg, type=Path)
     parser.add_argument("expected")
+    parser.add_argument("--prefill-graph", action="store_true")
+    parser.add_argument("--choice-readout", action="store_true")
     parser.add_argument("--compare-layers", action="store_true",
                         help="Evaluate earlier room intent with new member scores and the reverse on the same features")
     options = parser.parse_args()

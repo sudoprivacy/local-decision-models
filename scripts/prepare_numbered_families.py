@@ -71,8 +71,12 @@ def names_without(names, *unchanged):
 
 
 def freeze(root, training, evaluation):
-    extra = list(family_rows(held=False))
-    held = [*evaluation, *family_rows(held=True)]
+    return freeze_contrast(root, training, evaluation, family_rows)
+
+
+def freeze_contrast(root, training, evaluation, make_rows):
+    extra = list(make_rows(held=False))
+    held = [*evaluation, *make_rows(held=True)]
     fit = [*training, *extra]
     for rows in (fit, held):
         for row in rows:
