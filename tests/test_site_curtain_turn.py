@@ -188,6 +188,74 @@ def test_room_staging_preserves_existing_names_and_scope():
         read_targets(inventory, topology, cfg)
 
 
+def test_curtain_scene_selection_overlaps_initial_read_and_replays_receipt(field, monkeypatch):
+    cfg, _ = field
+    motor = Curtain()
+    monkeypatch.setattr(site, "exchange", motor.exchange)
+    reading, scoring = threading.Event(), threading.Event()
+    reads = []
+    request = dict(actor=cfg["actor"], thread=cfg["thread"], message="scene", text="Run Evening")
+
+    def connect(_):
+        reads.append(motor.params["cp"])
+        if len(reads) == 1:
+            reading.set()
+            assert scoring.wait(2)
+        return motor
+
+    def select():
+        scoring.set()
+        assert reading.wait(2)
+        return 7
+
+    def member(_cfg, raw, schema, state):
+        assert raw == request["text"] and state["position"] == 0
+        assert schema == "residential.curtain.observation.v1"
+        return dict(model_action="set_position", proposed_position=5, position_before=0, inference_ms=3)
+
+    def run(select_scene):
+        return site.curtain_turn(cfg, request, member, lambda: True, connect=connect, signed_goal=5,
+                                 raw_request=True, source_scope={"scene": "evening"}, select_scene=select_scene)
+
+    result = run(select)
+    assert result["status"] == "position_observed" and result["model_ms"] == 10
+    assert run(lambda: pytest.fail("already recorded")) == result
+    assert len(reads) == 2 and len(motor.sent) == 1
+
+
+def test_moving_curtain_does_not_wait_for_pending_scene_lookup(field):
+    cfg, _ = field
+    motor = Curtain()
+    motor.params["tp"] = 5
+    started, release = threading.Event(), threading.Event()
+    calls = []
+
+    def slow_lookup():
+        calls.append("lookup")
+        started.set()
+        if not release.wait(5):
+            calls.append("waited for slow model")
+        return 1
+
+    def read(_):
+        assert started.wait(2)
+        return motor
+
+    def submit(message, lookup):
+        request = dict(actor=cfg["actor"], thread=cfg["thread"], message=message, text="Run Evening")
+        return site.curtain_turn(cfg, request, lambda *_: pytest.fail("moving motor"), lambda: True,
+                                 connect=read, signed_goal=5, raw_request=True, select_scene=lookup)
+
+    try:
+        assert submit("moving", slow_lookup)["status"] == "in_motion"
+        assert submit("still-moving", lambda: pytest.fail("speculative worker already busy"))["status"] == "in_motion"
+        assert not release.is_set()
+    finally:
+        release.set()
+        site._scene_worker.submit(lambda: None).result(timeout=2)
+    assert calls == ["lookup"] and not motor.sent
+
+
 @pytest.fixture
 def demo(field, monkeypatch):
     cfg, path = field

@@ -68,23 +68,26 @@ def run(config, body, still_enrolled, model, *, connect):
         except OSError:
             return False
 
-    def score(cfg, text, _schema, observation):
-        selected = model(cfg, text, "residential.scene.catalog.v1", directory)
+    def select_scene():
+        selected = model(config, body["text"], "residential.scene.catalog.v1", directory)
         if (selected.get("action") != "run_scene" or selected.get("revision") != directory["revision"]
                 or selected.get("scene_id") != meta["id"] or type(selected.get("inference_ms")) is not int
                 or selected["inference_ms"] < 0):
             raise ValueError("Site model did not select the registered scene")
+        return selected["inference_ms"]
+
+    def score(cfg, text, _schema, observation):
         before = observation["position"]
-        elapsed = selected["inference_ms"]
+        elapsed = 0
         if before != goal:
             step = {"label": record["label"], "property": "position_percent", "channel": None, "before": before, "goal": goal}
             frame = {"scene": meta, "revision": record["revision"], "observed_at": datetime.now(UTC).isoformat(), "steps": [step]}
             advice = model(cfg, text, "residential.scene.steps.v1", frame)
             verified_actions(frame, advice)
-            elapsed += advice["inference_ms"]
+            elapsed = advice["inference_ms"]
         return {"model_action": "keep" if before == goal else "set_position", "position_before": before,
                 "proposed_position": goal, "inference_ms": elapsed}
 
     request = {k: body[k] for k in ("actor", "thread", "message", "text")}
     return curtain_turn(config, request, score, current_grant, connect=connect, signed_goal=goal, raw_request=True,
-                        source_scope=proof)
+                        source_scope=proof, select_scene=select_scene)

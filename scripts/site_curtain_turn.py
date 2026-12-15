@@ -7,7 +7,9 @@ import os
 import re
 import sqlite3
 import time
-from contextlib import closing
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 from site_lamp_status import registered_reader
@@ -15,6 +17,30 @@ from site_lamp_status import registered_reader
 from ldm.contracts import DomainError
 from ldm.site_approval import approval_active
 from ldm.yeelight import exchange
+
+
+# A moving or offline curtain can return immediately while one read-only vote finishes.
+# When the worker is busy, another request scores synchronously after reading its motor.
+_scene_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="curtain-scene")
+_scene_slot = threading.BoundedSemaphore(1)
+
+
+@contextmanager
+def scene_selection(select):
+    if select is None or not _scene_slot.acquire(blocking=False):
+        yield select
+        return
+    try:
+        vote = _scene_worker.submit(select)
+    except RuntimeError:
+        _scene_slot.release()
+        yield select
+        return
+    vote.add_done_callback(lambda _: _scene_slot.release())
+    try:
+        yield vote.result
+    finally:
+        vote.cancel()
 
 
 def percent(value):
@@ -153,6 +179,7 @@ def curtain_turn(
     signed_goal=None,
     raw_request=False,
     source_scope=None,
+    select_scene=None,
 ):
     if (
         not isinstance(request, dict)
@@ -265,8 +292,13 @@ def curtain_turn(
             return cached
         phase = "observation_failed"
         try:
-            before = observation(reader(), node)
-            result["position_before"] = before["position"]
+            scene_ms = 0
+            with scene_selection(select_scene) as selected:
+                before = observation(reader(), node)
+                result["position_before"] = before["position"]
+                if selected is not None and before["position"] == before["target"]:
+                    phase = "scoring_failed"
+                    scene_ms = selected()
             if before["position"] != before["target"]:
                 result["status"] = "in_motion"
             else:
@@ -274,7 +306,7 @@ def curtain_turn(
                 advice = score(config, request["text"], "residential.curtain.observation.v1", before)
                 if not percent(advice["position_before"]) or advice["position_before"] != before["position"]:
                     raise ValueError("Model observation mismatch")
-                result.update(model_action=advice["model_action"], model_ms=advice["inference_ms"])
+                result.update(model_action=advice["model_action"], model_ms=scene_ms + advice["inference_ms"])
                 if raw_request and signed_goal is None:
                     if advice["model_action"] == "keep":
                         goal = before["position"]
