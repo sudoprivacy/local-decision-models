@@ -11,6 +11,62 @@ preview = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(preview)
 
 
+def test_parallel_review_only_for_one_matching_recheck_and_without_plan(monkeypatch):
+    from threading import Event
+    from types import SimpleNamespace
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    scorer = object.__new__(preview.Scorer)
+    scorer.args = SimpleNamespace(reuse_group_questions=True, parallel_group_review=True,
+                                  score_request_purpose=True, purpose_adapter="intent",
+                                  scene_intent_adapter="scene", trained_group_review_socket="fixture")
+    scorer.ensure_loaded = lambda: None
+    room = {"observed_at": "2026-12-16T01:00:00+00:00", "completed_power_changes": [], "devices": [
+        {"label": str(i), "display_name": f"灯{i}", "product_type": kind} for i, kind in ((2, 3), (3, 7), (1, 3))
+    ]}
+    def obs(**kwargs):
+        return {"room": {**room, **kwargs}, "scene_catalog": {"scenes": []}}
+
+    raw = "  把两盏灯都打开。 "
+    started, unblock = Event(), Event()
+    calls = []
+    def independent(text, frame):
+        calls.append((text, frame))
+        started.set()
+        assert unblock.wait(5)
+        return {"scope": "unverified", "goals": {}}
+
+    stamp = "2026-12-16T01:00:01+00:00"
+    def score(text, observation):
+        if observation["room"]["observed_at"] == stamp and not unblock.is_set():
+            assert started.wait(5)
+            unblock.set()
+        return {"target": "group", "action": "turn_on"}
+
+    scorer.room_with_scenes = score
+    scorer.score_group_power_review = independent
+    def start():
+        return scorer.room_request(raw, obs(), None)["group_review_ref"]
+
+    ref = start()
+    assert not calls
+    result = scorer.room_request(raw, obs(observed_at=stamp), ref)
+    assert calls == [(raw, {"observed_at": stamp, "lamps": [
+        {"label": str(i), "name": f"灯{i}"} for i in (1, 2)]})]
+    assert result["independent_group_review"] == {"ref": ref, "advice": {"scope": "unverified", "goals": {}}}
+    assert "independent_group_review" not in scorer.room_request(raw, obs(), ref)
+    assert "independent_group_review" not in scorer.room_request(raw.strip(), obs(), start())
+    assert "independent_group_review" not in scorer.room_request(raw, obs(completed_power_changes=["changed"]), start())
+    start()
+    assert "independent_group_review" not in scorer.room_request(raw, obs(), "other")
+    assert len(calls) == 1
+    scorer.score_group_power_review = lambda *_: (_ for _ in ()).throw(OSError("lost worker"))
+    ref = start()
+    with pytest.raises(OSError, match="lost worker"):
+        scorer.room_request(raw, obs(), ref)
+    assert "independent_group_review" not in scorer.room_request(raw, obs(), ref)
+
+
 def test_ballot_reuses_only_ordered_predictions_not_independent_write_review(monkeypatch):
     from copy import deepcopy
     from types import SimpleNamespace

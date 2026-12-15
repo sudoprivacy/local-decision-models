@@ -427,11 +427,16 @@ class Scorer:
         self._new_scores = {}
         self._reused_rows = 0
         try:
+            matched = False
             if previous is not None:
                 nonce, expires, prior_signature, scores = previous
                 if review_ref == nonce and time.monotonic() < expires and signature == prior_signature:
                     self._prior_scores = scores
-            result = score(text, observation)
+                    matched = True
+            if matched and getattr(args, "parallel_group_review", False):
+                result = self._recheck_group(score, text, observation, room, review_ref)
+            else:
+                result = score(text, observation)
             if review_ref is not None:
                 result["reused_question_count"] = self._reused_rows
             elif result.get("target") == "group" and result.get("action") in ("turn_on", "turn_off", "set_member_power"):
@@ -441,6 +446,28 @@ class Scorer:
             return result
         finally:
             self._prior_scores = self._new_scores = None
+
+    def _recheck_group(self, score, text, observation, room, review_ref):
+        """Run an independent, fresh lamp vote alongside the primary recheck.
+
+        Only the socket I/O runs off-thread. No candidate plan, earlier vote,
+        cache or shared engine is visible to the separate reviewer process.
+        """
+        from concurrent.futures import ThreadPoolExecutor
+        from home_resident_group_review import validate_inventory
+
+        inventory = sorted((r["label"], r["display_name"]) for r in room["devices"]
+                           if r["product_type"] == 3)
+        frame = {"observed_at": room["observed_at"],
+                 "lamps": [{"label": label, "name": name} for label, name in inventory]}
+        validate_inventory(frame)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(self.score_group_power_review, text, frame)
+            result = score(text, observation)
+            review = future.result()
+        if result.get("target") == "group" and result.get("action") in ("turn_on", "turn_off", "set_member_power"):
+            result["independent_group_review"] = {"ref": review_ref, "advice": review}
+        return result
 
     def ballot_positions(self, text, lamps, predict):
         """Reuse only the two-order model prediction within the same one-use room recheck.
@@ -1024,6 +1051,8 @@ def main():
                         help="Read per-lamp advice from the local trained group reviewer")
     parser.add_argument("--reuse-group-questions", action="store_true",
                         help="Reuse identical model subquestions during a single lamp-group recheck")
+    parser.add_argument("--parallel-group-review", action="store_true",
+                        help="Run the independent socket reviewer during a matched one-use room recheck")
     parser.add_argument("--check-group-ballot", action="store_true",
                         help="Compare a separate scope and direction ballot with a trained per-lamp reviewer")
     parser.add_argument("--mixed-group-power", action="store_true",
@@ -1047,6 +1076,8 @@ def main():
         parser.error("--recover-complete-group-power requires --recover-catalog-power")
     if args.score_room_reads_together and not args.score_request_purpose:
         parser.error("--score-room-reads-together needs --score-request-purpose")
+    if args.parallel_group_review and not (args.reuse_group_questions and args.check_group_ballot):
+        parser.error("--parallel-group-review needs --reuse-group-questions and --check-group-ballot")
     if args.mixed_group_power and not args.check_group_ballot:
         parser.error("--mixed-group-power needs --check-group-ballot")
     if args.check_group_ballot and not (args.score_request_purpose and args.recover_catalog_power
