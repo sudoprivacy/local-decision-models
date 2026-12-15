@@ -2121,6 +2121,17 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
         if target == "scene" and action == "run_scene":
             from . import room_scene
             from .office_scene_plan import approved_directly
+            if policy.get("scene_booking"):
+                purpose, _ = scoped_operation(timed_call(timings, "scene_request_purpose", scoped_advice,
+                                                         request, policy, text, message))
+                if purpose == "rule":
+                    return office_booking.BookingTurn(policy, text, message, history)
+                if purpose != "operate":
+                    entry, = (e for e in context["catalog"]["scenes"] if e["id"] == result["scene_id"])
+                    if purpose in ("help", "read"):
+                        return chat_reply(f"「{entry['name']}」：{entry['description']}。", history_read=True)
+                    if purpose != "hold" or not office_booking.confirm_scene_now(text, entry, booking_context, policy):
+                        return chat_reply("已保持设备现状。", history_read=True)
             if not with_history or not groups_enabled or not room_sample_current(snapshot):
                 return chat_reply("当前会话无法核对这套场景的设备和批量控制登记。", history_read=True)
             proposal, selection_frame = room_scene.offer_and_frame(policy, snapshot, result)

@@ -609,6 +609,36 @@ def test_direct_scene_uses_registered_scope_without_a_card(employee_room, grant)
     assert second.response_metadata["office_scene"] == first.response_metadata["office_scene"]
     assert room.writes == writes
 
+@pytest.mark.parametrize("purpose, operation", [("rule", "rule"), ("read", "unsupported")])
+def test_scene_name_vote_cannot_override_booking_or_query(employee_room, monkeypatch, purpose, operation):
+    import employee_scene_plugin as app
+    from langchain_core.messages import HumanMessage
+
+    room = employee_room
+    policy = json.loads(room.binding.read_bytes())
+    policy["scene_booking"] = {"timezone": "Asia/Shanghai", "mentor_model": "local/mentor"}
+    room.binding.write_text(json.dumps(policy))
+    scene, = policy["registered_scenes"]
+    raw = f"今天北京时间14点22分执行{scene['name']}" if purpose == "rule" else f"查询{scene['name']}"
+    def scene_vote(request, snapshot, text, **kwargs):
+        assert text == raw
+        return {"action": "run_scene", "target": "scene", "scene_id": scene["id"], "inference_ms": 12}
+
+    def purpose_vote(request, binding, text, message):
+        assert text == raw
+        return dict(model="home-decision-9b", mode="advice", purpose=purpose, operation=operation,
+                    executed=False, inference_ms=7)
+
+    monkeypatch.setattr(app, "score_room", scene_vote)
+    monkeypatch.setattr(app, "scoped_advice", purpose_vote)
+    result = app.route(SimpleNamespace(model=room.model, state={"messages": [HumanMessage(content=raw, id="clock")]}))
+    if purpose == "rule":
+        assert isinstance(result, app.office_booking.BookingTurn) and result.raw == raw
+    else:
+        assert scene["description"] in result.result[0].content
+    assert room.writes == []
+
+
 @pytest.mark.parametrize("during_read", ["unchanged", "lamp_reached_goal", "lamp_offline", "wrong_vote"])
 def test_direct_scene_reconciles_overlapped_score(employee_room, during_read):
     from employee_scene_plugin.office_scene_plan import direct_approval_key

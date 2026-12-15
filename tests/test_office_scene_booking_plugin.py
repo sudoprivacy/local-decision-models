@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from zoneinfo import ZoneInfo
 
 pytest.importorskip("moss_harness")
 pytest.importorskip("recognizers_date_time")
@@ -25,6 +26,32 @@ from octop.infra.errors import MossworkError
 from octop.infra.gateway.threads import ThreadRegistry
 from octop.infra.utils.paths import PathLayout
 from octop.infra.utils.ulid import new_ulid
+
+
+def test_explicit_office_zone_between_day_and_time(plugin):
+    from importlib import import_module
+    dates = import_module(f"{plugin.__name__}.booking_dates")
+    now = datetime(2030, 3, 5, 14, 10, tzinfo=ZoneInfo("Asia/Shanghai"))
+    assert dates.dated_times("今天北京时间14点22分运行闭馆", now) == ("2030-03-05T14:22",)
+    assert not dates.dated_times("今天北京时间14点02分运行闭馆", now)
+
+
+@pytest.mark.parametrize("choice,expected", [("start_now", True), ("leave_unchanged", False)])
+def test_mentor_only_resolves_conflicting_scene_and_hold_votes(plugin, choice, expected):
+    booking = plugin.office_booking
+    mentor = Mock()
+    mentor.bind_tools.return_value.invoke.return_value = AIMessage(content="", tool_calls=[
+        {"name": choice, "args": {}, "id": "resolution"}
+    ])
+    ctx = Mock()
+    ctx.model_factory.get_chat_model.return_value = mentor
+    raw = "现在运行已登记的闭馆" if expected else "先别运行闭馆"
+    result = booking.confirm_scene_now(raw, {"id": "end", "name": "闭馆"}, ctx,
+                                       {"scene_booking": {"mentor_model": "local/mentor"}})
+    assert result is expected
+    call = mentor.bind_tools.return_value.invoke.call_args
+    assert call.args[0][-1] == {"role": "user", "content": raw}
+    assert call.kwargs["stream"] is False
 
 
 @pytest.fixture
@@ -251,7 +278,8 @@ async def test_employee_booking_survives_chat_switch_and_retry(plugin, monkeypat
     trace = []
 
     def chat(schema, *, tool_choice):
-        def invoke(messages, config):
+        def invoke(messages, config, *, stream):
+            assert stream is False
             trace.append(messages[-1]["content"])
             names = [s["function"]["name"] for s in schema]
             if "select_time" in names:

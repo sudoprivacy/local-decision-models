@@ -75,6 +75,10 @@ def future_instant(local, now):
 
 
 def dated_times(raw, now):
+    # The Chinese recognizer splits a date and a clock when the office zone
+    # sits between them. Normalize the named zone only for calendar arithmetic.
+    if getattr(now.tzinfo, "key", None) == "Asia/Shanghai":
+        raw = raw.replace("北京时间", "")
     entities = calendar_matches(raw, now)
     if len(entities) != 1:
         return ()

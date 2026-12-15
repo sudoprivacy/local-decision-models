@@ -153,13 +153,39 @@ def scoped_jobs(rows, session, thread, scenes, now):
 
 
 def mentor_chat(model, messages, schema):
-    reply = model.bind_tools(schema, tool_choice="auto").invoke(messages, config={"tags": [TAG_NOSTREAM]})
+    # The employee UI streams the outer turn. The booking endpoint accepts one
+    # complete tool response, even when a streaming callback is inherited.
+    reply = model.bind_tools(schema, tool_choice="auto").invoke(
+        messages, stream=False, config={"tags": [TAG_NOSTREAM]}
+    )
     if reply.invalid_tool_calls:
         return []
     return [
         {"type": "function", "function": {"name": c["name"], "arguments": json.dumps(c["args"])}}
         for c in reply.tool_calls
     ]
+
+
+def confirm_scene_now(raw, scene, context, policy):
+    """Resolve a disagreement between the scene selection and a hold vote."""
+    if context is None or context.model_factory is None:
+        return False
+    from .booking_plan import _function
+
+    model = context.model_factory.get_chat_model(policy["scene_booking"]["mentor_model"], max_retries=0)
+    messages = [
+        {"role": "system", "content": "判断这句话是否明确要求现在运行所列场景。查询、讨论、等待、"
+         "安排以后执行或取消时保持现场原样。只调用一个工具。\n" + json.dumps(scene, ensure_ascii=False)},
+        {"role": "user", "content": raw},
+    ]
+    calls = mentor_chat(model, messages, [
+        _function("start_now", "明确委托现在执行整套场景", {}),
+        _function("leave_unchanged", "保留当前设备状态", {}),
+    ])
+    if len(calls) != 1:
+        return False
+    call = calls[0]["function"]
+    return call["name"] == "start_now" and json.loads(call["arguments"]) == {}
 
 
 async def handle(turn, request, context, run_config):
