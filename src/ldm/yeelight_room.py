@@ -12,6 +12,7 @@ MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 def request_replies(host, port, requests, timeout, max_bytes=MAX_RESPONSE_BYTES):
     deadline = time.monotonic() + timeout
     replies = []
+    request_ids = tuple(r["id"] for r in requests)
     packet = b"".join((json.dumps(r, allow_nan=False) + "\r\n").encode("utf-8") for r in requests)
     try:
         with socket.create_connection((host, port), timeout=timeout) as connection:
@@ -37,14 +38,16 @@ def request_replies(host, port, requests, timeout, max_bytes=MAX_RESPONSE_BYTES)
                         raise DomainError("gateway_invalid_response")
                     if len(requests) > 1 and type(response.get("id")) is not int:
                         continue
-                    if response.get("id") != requests[len(replies)]["id"]:
+                    reply_id = response.get("id")
+                    if reply_id not in request_ids:
                         continue
-                    # The topology query also subscribes this socket to property reports.
-                    # Only explicit replies can satisfy the two inventory requests.
+                    # A property notification is never an explicit read result.
                     if len(requests) > 1 and response.get("method") == "gateway_post.prop":
                         continue
                     if "error" in response or response.get("result") not in (None, "ok"):
                         raise DomainError("gateway_request_rejected")
+                    if reply_id != requests[len(replies)]["id"]:
+                        continue
                     replies.append(response)
                     if len(replies) == len(requests):
                         return replies
@@ -62,14 +65,16 @@ def inventory_rows(response, field):
     return rows
 
 
-def read_room_after_write(reader) -> tuple[list[dict], list[dict]]:
+def read_room_after_write(reader, *, node_id=0) -> tuple[list[dict], list[dict]]:
     """Read topology then node state, using two explicit replies from a fresh connection."""
+    if type(node_id) is not int or node_id < 0:
+        raise DomainError("gateway_invalid_node_id")
     if getattr(reader, "_try_ordered_room_reads", True):
         try:
             topology, nodes = request_replies(
                 reader.host, reader.port,
                 ({"id": 1, "method": "gateway_get.topology"},
-                 {"id": 2, "method": "gateway_get.node", "params": {"id": 0}}),
+                 {"id": 2, "method": "gateway_get.node", "params": {"id": node_id}}),
                 min(reader.timeout, 0.25),
             )
             if topology.get("method") != "gateway_post.topology" or nodes.get("method") is not None:
@@ -81,4 +86,21 @@ def read_room_after_write(reader) -> tuple[list[dict], list[dict]]:
             # Some gateways do not process two requests on the same connection.
             # Remaining polls on this reader use the original two explicit reads.
             reader._try_ordered_room_reads = False
-    return reader.query("gateway_get.topology"), reader.query("gateway_get.node")
+    return reader.query("gateway_get.topology"), reader.query("gateway_get.node", node_id)
+
+
+class LampReadback:
+    """Present both explicit replies to the field driver's original single-node validator."""
+
+    def __init__(self, reader, node_id):
+        if type(node_id) is not int or node_id <= 0:
+            raise DomainError("gateway_invalid_node_id")
+        self.node_id = node_id
+        self.topology, self.nodes = read_room_after_write(reader, node_id=node_id)
+
+    def query(self, method, node_id=None):
+        if method == "gateway_get.topology" and node_id is None:
+            return self.topology
+        if method == "gateway_get.node" and node_id == self.node_id:
+            return self.nodes
+        raise ValueError("Unexpected query for a single lamp readback")

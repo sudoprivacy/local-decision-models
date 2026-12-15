@@ -26,6 +26,7 @@ def office(tmp_path, monkeypatch):
     for folder in ("scripts", "plugins/office-lamp", "packaging/office-windows"):
         monkeypatch.syspath_prepend(str(root / folder))
     import field_cli
+    from ldm.yeelight_room import LampReadback
     from lamp_score_receipt import NAMED_LAMP, lamp_context, sign
     from site_field_process import NAMED_LAMP_RELEASE
     from site_lamp_turn import absolute_lamp_turn, device
@@ -67,7 +68,8 @@ def office(tmp_path, monkeypatch):
             with monkeypatch.context() as m, contextlib.redirect_stdout(out), contextlib.redirect_stderr(trace):
                 m.setattr(sys, "stdin", io.StringIO(input.decode()))
                 code = field_cli.run(field, command[len(cfg["lamp_cli"]):], overlap_initial_read=True,
-                                     group_enrolled=lambda: cfg["expires_at"] > time.time())
+                                     group_enrolled=lambda: cfg["expires_at"] > time.time(),
+                                     after_ack_reader=LampReadback)
             return subprocess.CompletedProcess(command, code, out.getvalue().encode(), trace.getvalue().encode())
 
         def call_device(config, *args):
@@ -114,6 +116,63 @@ def test_absolute_off_without_prior_message_and_durable_replay(office):
         assert all(0 <= row["read_ms"] <= row["elapsed_ms"] for row in rows if row["event"] == "read")
     assert gw.nodes[0]["params"]["p"] is True
     assert turn("a", "另一条请求", True, "turn_off")["executed"] is None and gw.mock_commands_sent == 2
+
+
+def test_targeted_post_write_reads_keep_full_validation_and_do_not_repeat_writes(office, monkeypatch):
+    from ldm import yeelight_room
+
+    gateway, turn, _, _ = office
+    gateway.nodes[0]["params"]["p"] = False
+    seen = []
+    read = yeelight_room.request_replies
+
+    def record(host, port, requests, *args):
+        assert [r["method"] for r in requests] == ["gateway_get.topology", "gateway_get.node"]
+        seen.append((gateway.mock_commands_sent, requests[1]["params"]["id"]))
+        return read(host, port, requests, *args)
+
+    monkeypatch.setattr(yeelight_room, "request_replies", record)
+    target = gateway.nodes[0]["id"]
+    for i, goal in enumerate((True, False), 1):
+        action = "turn_on" if goal else "turn_off"
+        request = (str(i), "切换这盏测试灯", not goal, action)
+        result = turn(*request)
+        assert result["executed"] is result["gateway_ack"] is True
+        assert result["power_after"] is goal and turn(*request) == result
+        assert gateway.mock_commands_sent == i
+    assert seen == [(1, target), (2, target)]
+
+
+@pytest.mark.parametrize("fault", ["duplicate", "different_node", "offline", "wrong_room"])
+def test_ambiguous_target_read_after_ack_never_confirms_power(office, monkeypatch, fault):
+    gateway, turn, _, _ = office
+    node = gateway.nodes[0]
+    node["params"]["p"] = False
+    respond = gateway.respond
+
+    def changed_observation(request):
+        reply = respond(request)
+        if not gateway.mock_commands_sent:
+            return reply
+        if request["method"] == "gateway_get.node" and request.get("params") == {"id": node["id"]}:
+            rows = reply["nodes"]
+            if fault == "duplicate":
+                rows.extend(copy.deepcopy(rows))
+            if fault == "different_node":
+                rows[0]["id"] += 1000
+            if fault == "offline":
+                rows[0]["o"] = False
+        elif request["method"] == "gateway_get.topology" and fault == "wrong_room":
+            for row in reply["nodes"]:
+                if row["id"] == node["id"]:
+                    row["roomid"] += 100
+        return reply
+
+    monkeypatch.setattr(gateway, "respond", changed_observation)
+    command = ("field-readback", "点亮这盏测试灯", False, "turn_on")
+    receipt = turn(*command)
+    assert receipt["executed"] is not True
+    assert turn(*command)["executed"] is not True and gateway.mock_commands_sent == 1
 
 
 def test_absolute_off_after_five_minutes_uses_current_brightness(office):

@@ -63,9 +63,10 @@ def test_live_reader_rejects_writes_before_opening_a_connection(monkeypatch):
         YeelightReader("127.0.0.1").query("gateway_set.prop")
 
 
+@pytest.mark.parametrize("node_id", [0, 5])
 @pytest.mark.parametrize("compatibility_mode", [False, True])
 @pytest.mark.parametrize("archive_first", [False, True])
-def test_ordered_room_read_matches_only_explicit_replies_and_falls_back(compatibility_mode, archive_first):
+def test_ordered_room_read_matches_only_explicit_replies_and_falls_back(compatibility_mode, archive_first, node_id):
     archive = os.environ.get("LDM_NAMED_FIELD_ARCHIVE")
     if archive_first:
         if not archive:
@@ -93,7 +94,7 @@ def test_ordered_room_read_matches_only_explicit_replies_and_falls_back(compatib
                 if request["method"] == "gateway_get.topology":
                     reply.update(method="gateway_post.topology", nodes=topology)
                 else:
-                    assert request["method"] == "gateway_get.node" and request["params"] == {"id": 0}
+                    assert request["method"] == "gateway_get.node" and request["params"] == {"id": node_id}
                     reply["nodes"] = nodes
                 frame = (json.dumps(reply) + "\r\n").encode()
                 self.wfile.write(frame[:4])
@@ -119,23 +120,37 @@ def test_ordered_room_read_matches_only_explicit_replies_and_falls_back(compatib
                     ldm.__path__.append(sys.argv[2])
                     from ldm.yeelight import YeelightReader
                     from group_lamp_power import RoomSample
+                    from ldm.yeelight_room import LampReadback
+                    node_id = int(sys.argv[4])
                     reader = YeelightReader("127.0.0.1", int(sys.argv[3]))
                     assert not hasattr(reader, "read_room_after_write")
                     rows = []
                     for _ in range(2):
-                        sample = RoomSample(reader, initial=False, after_write=True)
-                        rows.append([sample.topology, sample.nodes])
+                        if node_id:
+                            sample = LampReadback(reader, node_id)
+                            rows.append([sample.query("gateway_get.topology"), sample.query("gateway_get.node", node_id)])
+                        else:
+                            sample = RoomSample(reader, initial=False, after_write=True)
+                            rows.append([sample.topology, sample.nodes])
                     print(json.dumps(rows))
                 """)
                 result = subprocess.run(
-                    [sys.executable, "-B", "-c", program, archive, str(src), str(server.server_address[1])],
+                    [sys.executable, "-B", "-c", program, archive, str(src), str(server.server_address[1]), str(node_id)],
                     capture_output=True, text=True, check=True, timeout=15,
                 )
                 assert json.loads(result.stdout) == [[topology, nodes]] * 2
             else:
                 reader = YeelightReader(*server.server_address)
                 for _ in range(2):
-                    assert reader.read_room_after_write() == (topology, nodes)
+                    if node_id:
+                        from ldm.yeelight_room import LampReadback
+                        sample = LampReadback(reader, node_id)
+                        assert sample.query("gateway_get.topology") == topology
+                        assert sample.query("gateway_get.node", node_id) == nodes
+                        with pytest.raises(ValueError):
+                            sample.query("gateway_get.node", node_id + 1)
+                    else:
+                        assert reader.read_room_after_write() == (topology, nodes)
         finally:
             server.shutdown()
             worker.join(2)
@@ -144,12 +159,13 @@ def test_ordered_room_read_matches_only_explicit_replies_and_falls_back(compatib
     assert seen == ([[full[0]], *fallback, *fallback] if compatibility_mode else [full, full])
 
 
-def test_ordered_room_read_propagates_gateway_rejection_without_retry():
+@pytest.mark.parametrize("rejected_id", [1, 2])
+def test_ordered_room_read_propagates_gateway_rejection_without_retry(rejected_id):
     requests = []
 
     def rejected(request):
         requests.append(request)
-        return [b'{"id":1,"error":"read_denied"}\r\n']
+        return [(json.dumps({"id": rejected_id, "error": "read_denied"}) + "\r\n").encode()]
 
     with scripted_gateway(rejected) as reader:
         with pytest.raises(DomainError, match="gateway_request_rejected"):

@@ -36,7 +36,7 @@ class InitialLampRead:
         raise ValueError("Unexpected read in the native lamp snapshot")
 
 
-def run(field, args, *, overlap_initial_read=False, group_enrolled=None):
+def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_ack_reader=None):
     if args[:1] == ["set-group-power"]:
         from group_lamp_power import set_group_power
 
@@ -96,13 +96,15 @@ def run(field, args, *, overlap_initial_read=False, group_enrolled=None):
             row["at"] = datetime.now(UTC).isoformat(timespec="milliseconds")
             samples.append(row)
 
-    def read(reader, policy):
+    def read(reader, policy, *, after_ack=False):
         started = time.monotonic()
         # The native executor reads again in order immediately before sending.
         # After an ACK the node read stays on its original polling schedule.
         if overlap_initial_read and absolute and command[1] != command[2] and before is None:
             with ThreadPoolExecutor(max_workers=1) as pool:
                 value = read_state(InitialLampRead(reader, policy.node_id, pool), policy)
+        elif after_ack and after_ack_reader is not None:
+            value = read_state(after_ack_reader(reader, policy.node_id), policy)
         else:
             value = read_state(reader, policy)
         record(event="read", power=value.power, brightness_percent=value.brightness,
@@ -112,7 +114,7 @@ def run(field, args, *, overlap_initial_read=False, group_enrolled=None):
 
     def read_after_ack(reader, policy):
         nonlocal before, pending
-        value = read(reader, policy)
+        value = read(reader, policy, after_ack=pending is not None and pending[0] == policy.node_id)
         if pending is None:
             before = value
             return value
@@ -130,7 +132,7 @@ def run(field, args, *, overlap_initial_read=False, group_enrolled=None):
                 if remaining <= 0:
                     continue
                 time.sleep(remaining)
-                value = read(reader, policy)
+                value = read(reader, policy, after_ack=True)
         return value
 
     def send(host, port, request, timeout):
@@ -179,6 +181,7 @@ def serve(field, archive, expected, registration):
     # modules only for names absent from the reviewed field release.
     import ldm
     ldm.__path__.append(str(Path(__file__).resolve().parents[1] / "src" / "ldm"))
+    from ldm.yeelight_room import LampReadback
     from site_field_process import NAMED_LAMP_RELEASE
     from site_lamp_status import RegisteredGatewayMonitor, approval_active
 
@@ -218,7 +221,8 @@ def serve(field, archive, expected, registration):
                             def active():
                                 return approval_active(enrollment) and json.loads(registration.read_bytes()) == enrollment
                             code = run(field, request["args"], overlap_initial_read=named,
-                                       group_enrolled=active if named else None)
+                                       group_enrolled=active if named else None,
+                                       after_ack_reader=LampReadback if named else None)
                     finally:
                         sys.stdin = incoming
                 print(json.dumps([code, out.getvalue(), trace.getvalue()]), flush=True)
