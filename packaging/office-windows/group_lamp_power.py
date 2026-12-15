@@ -5,6 +5,9 @@ import json
 import re
 import time
 
+from ldm.yeelight import YeelightReader
+from ldm.yeelight_room import read_room_after_write
+
 from absolute_lamp import power_tables, previous_trial, reserve_power
 
 
@@ -16,8 +19,8 @@ class RoomSample:
             from site_lamp_status import room_collections
 
             self.topology, self.nodes = room_collections(reader)
-        elif after_write and hasattr(reader, "read_room_after_write"):
-            self.topology, self.nodes = reader.read_room_after_write()
+        elif after_write and isinstance(reader, YeelightReader):
+            self.topology, self.nodes = read_room_after_write(reader)
         else:
             self.topology = reader.query("gateway_get.topology")
             self.nodes = reader.query("gateway_get.node")

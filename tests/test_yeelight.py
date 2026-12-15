@@ -1,4 +1,10 @@
 import copy
+import hashlib
+import os
+from pathlib import Path
+import subprocess
+import sys
+from textwrap import dedent
 import json
 import socketserver
 import threading
@@ -58,7 +64,16 @@ def test_live_reader_rejects_writes_before_opening_a_connection(monkeypatch):
 
 
 @pytest.mark.parametrize("compatibility_mode", [False, True])
-def test_ordered_room_read_matches_only_explicit_replies_and_falls_back(compatibility_mode):
+@pytest.mark.parametrize("archive_first", [False, True])
+def test_ordered_room_read_matches_only_explicit_replies_and_falls_back(compatibility_mode, archive_first):
+    archive = os.environ.get("LDM_NAMED_FIELD_ARCHIVE")
+    if archive_first:
+        if not archive:
+            pytest.skip("Requires the separately delivered office field archive")
+        from site_field_process import NAMED_LAMP_RELEASE
+
+        assert hashlib.sha256(Path(archive).read_bytes()).hexdigest() == NAMED_LAMP_RELEASE
+
     seen = []
     topology = [{"id": 5, "nt": 2, "roomid": 19}]
     nodes = [{"id": 5, "params": {"p": False}}]
@@ -94,9 +109,33 @@ def test_ordered_room_read_matches_only_explicit_replies_and_falls_back(compatib
         worker = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
         worker.start()
         try:
-            reader = YeelightReader(*server.server_address)
-            for _ in range(2):
-                assert reader.read_room_after_write() == (topology, nodes)
+            if archive_first:
+                # Match field_cli.py's resident worker: the reviewed archive owns ldm.
+                src = Path(__file__).resolve().parents[1] / "src" / "ldm"
+                program = dedent("""
+                    import json, sys
+                    sys.path.insert(0, sys.argv[1])
+                    import ldm, ldm.lamp_control
+                    ldm.__path__.append(sys.argv[2])
+                    from ldm.yeelight import YeelightReader
+                    from group_lamp_power import RoomSample
+                    reader = YeelightReader("127.0.0.1", int(sys.argv[3]))
+                    assert not hasattr(reader, "read_room_after_write")
+                    rows = []
+                    for _ in range(2):
+                        sample = RoomSample(reader, initial=False, after_write=True)
+                        rows.append([sample.topology, sample.nodes])
+                    print(json.dumps(rows))
+                """)
+                result = subprocess.run(
+                    [sys.executable, "-B", "-c", program, archive, str(src), str(server.server_address[1])],
+                    capture_output=True, text=True, check=True, timeout=15,
+                )
+                assert json.loads(result.stdout) == [[topology, nodes]] * 2
+            else:
+                reader = YeelightReader(*server.server_address)
+                for _ in range(2):
+                    assert reader.read_room_after_write() == (topology, nodes)
         finally:
             server.shutdown()
             worker.join(2)

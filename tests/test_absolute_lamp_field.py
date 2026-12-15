@@ -275,17 +275,17 @@ def test_group_one_packet_mixed_states_repeat_and_restore(lamp_group, monkeypatc
 
 
 def test_ordered_room_reads_run_only_after_the_single_group_packet(lamp_group, monkeypatch):
-    from ldm.yeelight import YeelightReader
+    import group_lamp_power
 
     gw, _, payload, send, _, _ = lamp_group
     writes_seen = []
-    read_room = YeelightReader.read_room_after_write
+    read_room = group_lamp_power.read_room_after_write
 
     def observe(reader):
         writes_seen.append(gw.mock_commands_sent)
         return read_room(reader)
 
-    monkeypatch.setattr(YeelightReader, "read_room_after_write", observe)
+    monkeypatch.setattr(group_lamp_power, "read_room_after_write", observe)
     request = payload("ordered-read", True)
     first = send(request)
     assert first["status"] == "verified" and writes_seen == [1]
