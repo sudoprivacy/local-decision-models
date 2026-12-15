@@ -403,7 +403,9 @@ def test_family_uses_direction_slot_and_verifies_both_lists(reverse, direction_i
 
     def paired(kind, direction):
         assert kind[0] == direction[0] == {"员工原话": raw}
-        assert list(direction[2].values()) == ["关掉", "打开", "无统一开关指令"]
+        assert list(direction[2].items()) == [
+            ("turn_off", "关掉"), ("turn_on", "打开"), ("unclear", "非单纯开关灯"),
+        ]
         return iter(["lamp", list(direction[2])[direction_index]]), 5
 
     def members(text, names, *, direction):
@@ -413,6 +415,8 @@ def test_family_uses_direction_slot_and_verifies_both_lists(reverse, direction_i
             (spec,) = specs
             assert spec[0] == {"员工原话": raw, "已登记灯具": names}
             if "only" in spec[2]:
+                assert spec[2]["all"] == "房间内所有种类的灯都要操作。"
+                assert spec[2]["only"] == "只对指定灯或指定类型操作，即使包括了这一类的所有灯。"
                 calls.append("scope")
                 return iter(["only"]), 2
             calls.append("reference")

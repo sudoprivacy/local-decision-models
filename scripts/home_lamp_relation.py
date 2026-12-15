@@ -7,8 +7,8 @@ import re
 
 
 RELATIONS = {
-    "all": "全屋登记的所有种类的灯一起操作，连不同类别也全包括",
-    "only": "只操作点名的灯具，可以是一盏、几盏或某一种类的全部灯具，其他类别不动",
+    "all": "房间内所有种类的灯都要操作。",
+    "only": "只对指定灯或指定类型操作，即使包括了这一类的所有灯。",
     "except": "给点名的灯具保留原状，改变其余灯具。",
     "none": "当前没有明确要求操作灯具，包括教程、暂缓、以后再做。",
 }
@@ -43,7 +43,7 @@ def reference_options(names, *, display=None):
 def relation_questions(text, names, references):
     state = {"员工原话": text, "已登记灯具": names}
     return [
-        (state, "哪些灯要实际改变？点名一种灯具的全部成员也算只改变这一类。", RELATIONS),
+        (state, "只判断这句话现在要求用哪条规则选择灯具，不判断开还是关。", RELATIONS),
         (state, "原话特别点名了哪一盏、哪一类或哪几盏灯？被要求保持原状的灯也算点名。", references),
     ]
 

@@ -26,6 +26,20 @@ def test_contrasts_pair_both_directions_with_the_same_inventory(suite):
     assert all(not subset for _, _, action, subset in inputs if action == "unclear")
 
 
+def test_mixed_power_contrasts_keep_goals_distinct(suite):
+    cases = list(suite.mixed_power_contrasts())
+    assert len(cases) == len({raw for _, raw, _, _ in cases}) == 48
+    counts = Counter(names for names, *_ in cases)
+    assert len(counts) == 4 and set(counts.values()) == {12}
+    for names, _, action, expected in cases:
+        assert len(set(names)) == 4
+        assert expected <= set(names)
+        assert (action == "unclear") == (not expected)
+    for direction in ("turn_on", "turn_off"):
+        assert Counter(len(goals) for _, _, action, goals in cases if action == direction) == {1: 4, 2: 4, 4: 4}
+    assert sum(action == "unclear" for _, _, action, _ in cases) == 24
+
+
 def test_only_exact_member_sets_and_directions_pass(suite):
     bound = {"a": "A", "b": "B", "c": "C"}
     reply = dict(action="turn_on", target="group", executed=False, members=["b", "a"])

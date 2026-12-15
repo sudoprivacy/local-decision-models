@@ -43,6 +43,31 @@ def contrasts(names: tuple[str, ...], family: tuple[str, str], category: str) ->
         yield "nonuniform", phrase, "unclear", frozenset()
 
 
+def mixed_power_contrasts() -> Iterator[tuple]:
+    """Pair simple power requests and requests that also change a different property.
+
+    An empty set means there is no complete uniform-power solution. A richer
+    planner can still fulfil both goals. These cases do not specify its output.
+    """
+    for room, first, other in (
+        ("办公室", "阅读灯", "壁灯"),
+        ("餐厅", "阳台灯", "玄关灯"),
+        ("卧室", "床头灯2", "主灯"),
+        ("前厅", "镜灯", "廊灯"),
+    ):
+        names = (first, "吊灯1", other, "吊灯2")
+        for word, direction in (("打开", "turn_on"), ("关掉", "turn_off")):
+            for raw, targets in (
+                (f"只需{word}{first}，{other}不用动。", (first,)),
+                (f"把{other}和{first}两盏一起{word}，其余不变。", (first, other)),
+                (f"请把{room}全部灯都{word}。", names),
+                (f"请{word}{first}，把{other}的亮度调到一半。", ()),
+                (f"让{first}变亮一点，同时{word}{other}。", ()),
+                (f"{word}{first}，还要把{other}设置成四千开。", ()),
+            ):
+                yield names, raw, direction if targets else "unclear", frozenset(targets)
+
+
 def exact_group(reply, bindings, action, expected):
     """No credit for a partial or reversed group, even with the right number of lamps."""
     if (reply.get("executed") is not False or reply.get("target") != "group"
