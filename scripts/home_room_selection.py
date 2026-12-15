@@ -140,11 +140,27 @@ def lamp_relation_vote(text, names, batch, choose, *, demo_name=None, defer_refe
         raise ValueError("Unknown lamp scope relation")
     reference = ()
     if relation in ("only", "except"):
+        # An exclusion can silently drop an extra lamp even after the final
+        # set review. Ask the member head for the protected identities in both
+        # inventory orders. The keys are canonical names, not option indices.
+        compare_exclusions = defer_reference and relation == "except" and len(names) > 2
         if defer_reference:
-            votes, cost = batch(questions[1:])
+            reference_specs = questions[1:]
+            if compare_exclusions:
+                reverse = reference_options(names[::-1], display=display)
+                if reverse is None or reverse.keys() != references.keys():
+                    raise ValueError("Inconsistent lamp reference inventory")
+                reference_specs.append(relation_questions(text, descriptions[::-1], reverse)[1])
+            votes, cost = batch(reference_specs)
             ordered = iter(votes)
             elapsed += cost
         reference = next(ordered)
+        if compare_exclusions:
+            other = next(ordered)
+            if reference not in references or other not in references:
+                raise ValueError("Unknown lamp scope reference")
+            if reference != other:
+                return ["unclear"] * len(names), elapsed
     if reference not in references:
         raise ValueError("Unknown lamp scope reference")
     members = resolve(names, relation, reference)

@@ -440,6 +440,49 @@ def test_family_uses_direction_slot_and_verifies_both_lists(reverse, direction_i
         assert result["inference_ms"] == 14
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize(("first", "second", "protected"), [
+    (("床头灯1", "床头灯2"), ("床头灯2",), None),
+    (("床头灯2",), ("床头灯1",), None),
+    (("床头灯2",), (), None),
+    (("床头灯2",), ("床头灯2",), {"床头灯2"}),
+    (("床头灯1", "床头灯2"), ("床头灯1", "床头灯2"), {"床头灯1", "床头灯2"}),
+])
+def test_exclusions_compare_identities_before_power_direction(first, second, protected, reverse):
+    from home_room_selection import lamp_relation_vote
+
+    raw = "除去床头灯2，麻烦把房间里的其余照明打开"
+    names = ["床头灯1", "主灯", "床头灯2", "壁灯"]
+    if reverse:
+        names.reverse()
+    descriptions = [name + "（办公室演示灯）" if name == "主灯" else name for name in names]
+    calls = []
+
+    def batch(specs):
+        calls.append(len(specs))
+        if len(calls) == 1:
+            return iter(["except"]), 2
+        forward, backward = specs
+        for spec, expected in ((forward, descriptions), (backward, descriptions[::-1])):
+            assert spec[0] == {"员工原话": raw, "已登记灯具": expected}
+            assert spec[2][("主灯",)] == "主灯（办公室演示灯）"
+        assert list(forward[2]) != list(backward[2])
+        return iter([first, second] if not reverse else [second, first]), 3
+
+    def direction(*args):
+        assert protected
+        return "turn_on", 7
+
+    votes, cost = lamp_relation_vote(raw, names, batch, direction, demo_name="主灯", defer_reference=True)
+    assert calls == [1, 2]
+    if protected:
+        assert votes == ["preserve" if name in protected else "turn_on" for name in names]
+        assert cost == 12
+    else:
+        assert votes == ["unclear"] * 4
+        assert cost == 5
+
+
 @pytest.mark.parametrize(("relation", "reference", "goals"), [
     ("all", (), ["turn_on", "turn_on"]), ("none", (), ["unclear", "unclear"]),
     ("only", ("乙",), ["preserve", "turn_on"]), ("except", ("乙",), ["turn_on", "preserve"]),
