@@ -2535,6 +2535,32 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
             else:
                 self.assertEqual(dispatch.call_count, calls)
 
+    def test_room_clarifies_the_model_selected_task_without_retrying_a_single_part(self):
+        from datetime import UTC, datetime
+        from unittest.mock import Mock
+        from langchain_core.messages import AIMessage, HumanMessage
+
+        self.binding.write_text(json.dumps(dict(actor="test-user", thread="test-thread", room_advice=True,
+                                                channel_control=True, room_batch_control=True)))
+        snapshot = {"devices": [], "observed_at": datetime.now(UTC).isoformat()}
+        raw = "  合成示例，保留原话和标点。 "
+        for purpose, phrase in [("read", "查询"), ("operate", "设备和动作"), ("mixed", "分开发送")]:
+            with self.subTest(purpose=purpose):
+                request = SimpleNamespace(state={"messages": [HumanMessage(content=raw, id=purpose)]})
+                result = dict(mode="advice", model="home-decision-9b", observed_at=snapshot["observed_at"],
+                              target=None, action="clarify", inference_ms=32, executed=False, request_purpose=purpose)
+                score = Mock(return_value=AIMessage(content=json.dumps(result)))
+                blocked = Mock(side_effect=AssertionError("unexpected retry or device command"))
+                with patch.dict(self.route.__globals__, registered_model=lambda *_: True, score_advice=score,
+                                read_status=Mock(return_value=snapshot), scoped_advice=blocked,
+                                scoped_contact_turn=blocked, request_lamp=blocked, request_channel_change=blocked):
+                    reply = self.route(request).result[0]
+                score.assert_called_once()
+                self.assertEqual(score.call_args.args[-1], raw)
+                self.assertIn(phrase, reply.content)
+                self.assertNotIn("恢复设备", reply.content)
+                blocked.assert_not_called()
+
     def test_room_recheck_holds_a_changed_lamp_and_recovery_requires_the_open_turn(self):
         from unittest.mock import Mock
         from langchain_core.messages import AIMessage, HumanMessage

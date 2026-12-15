@@ -2210,6 +2210,16 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
             }
             return chat_reply(replies[action], history_read=True)
         if target is None and action in ("question", "clarify", "unavailable"):
+            if action == "clarify":
+                # This is a terminal model decision. Don't feed an unresolved part
+                # of the original request back into the single-contact route.
+                purpose = result.get("request_purpose")
+                if purpose == "mixed":
+                    return chat_reply("我还不能一次完整处理这几项要求。请分开发送，本次没有操作设备。", history_read=True)
+                if purpose == "read":
+                    return chat_reply("请说明想查询哪台设备的哪项状态。", history_read=True)
+                if purpose == "operate":
+                    return chat_reply("还没确定要操作的设备和动作。请说明具体要求，本次没有操作设备。", history_read=True)
             return chat_reply("本次没有匹配到需要立即执行的操作。如果要恢复设备，请指定有已完成回执的操作。", history_read=True)
         if with_history and action == "review_restore":
             current, current_latest = current_room_history(policy, snapshot, message, history)
