@@ -38,7 +38,7 @@ def projected_plans(features, members, weights):
     return intent, checked_plan(intent, members), checked_plan(intent, projected)
 
 
-def score_polarity_group(engine, head, weights, observation, text):
+def score_polarity_group(engine, head, weights, observation, text, *, context=None):
     """Capture both row orders in one call on a serialized offline decision engine."""
     import torch
     from swift.infer_engine import RequestConfig
@@ -62,7 +62,10 @@ def score_polarity_group(engine, head, weights, observation, text):
             captured.append(states[idx, positions].detach().float())
         batches_seen.append(batches)
 
-    requests = [model_request(ballot(text, order)) for order in orders]
+    ballots = [ballot(text, order) for order in orders]
+    if context is not None:
+        ballots = [context(row, order, "state") for row, order in zip(ballots, orders, strict=True)]
+    requests = [model_request(row) for row in ballots]
     torch.cuda.synchronize()
     start = perf_counter()
     handle = head.register_forward_pre_hook(observe)
