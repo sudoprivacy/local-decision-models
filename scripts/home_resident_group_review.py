@@ -3,8 +3,6 @@ import json
 import socket
 from datetime import datetime
 
-from home_room_selection import lamp_member_question, room_power_groups
-
 
 SCHEMA = "residential.room.group_power_plan.v1"
 
@@ -28,6 +26,8 @@ def validate_inventory(frame):
 
 
 def review_questions(text, lamps):
+    from home_room_selection import lamp_member_question, room_power_groups
+
     names = [r["name"] for r in lamps]
     rows = [{"product_type": 3, "label": n, "display_name": n} for n in names]
     families = {k: [r["label"] for r in group] for k, group in room_power_groups({"devices": rows}).items()

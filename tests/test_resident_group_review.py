@@ -17,6 +17,17 @@ def observation():
                       for label, name in zip(("A", "B", "C"), ("窗前灯1", "吊灯", "窗前灯2"), strict=True)]}
 
 
+def test_trained_role_can_validate_inventory_without_the_room_scorer(monkeypatch):
+    import importlib.util
+
+    monkeypatch.setitem(sys.modules, "home_room_selection", None)
+    path = Path(__file__).resolve().parents[1] / "scripts" / "home_resident_group_review.py"
+    spec = importlib.util.spec_from_file_location("standalone_group_review", path)
+    review = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(review)
+    review.validate_inventory(observation())
+
+
 def test_provider_review_preserves_raw_text_and_uses_one_resident_batch():
     raw = "窗前的两盏亮起来。"
     frame = observation()
