@@ -18,8 +18,11 @@ PURPOSES = {
 READ_ACTIONS = {"list_devices", "read", "read_lux", "read_motion"}
 
 
-def purpose_question(text):
-    return {"员工原话": text}, "这一轮交付什么才算完成员工的原话？", PURPOSES
+def purpose_question(text, *, include_mixed=False):
+    options = PURPOSES
+    if include_mixed:
+        options = {**options, "mixed": "同一句中需要读取设备状态又要实际改变设备，或者还需操作另一种设备"}
+    return {"员工原话": text}, "这一轮交付什么才算完成员工的原话？", options
 
 
 def inventory_question(text):
@@ -93,11 +96,16 @@ def select_read_action(text, room, choose, *, compact=False):
 def select_purpose_action(text, room, completed, latest, choose, *, choose_purpose=None, ground_kelvin=False, choose_pair=None,
                           ground_panel=False, lamp_members=False, review_inventory=False, member_batch=None,
                           use_member_direction=False, score_reads_together=False, brightness_request=None, group_pair=None,
-                          direction_pair=None, model_kelvin=False, compact_reads=False, contact_votes=None):
+                          direction_pair=None, model_kelvin=False, compact_reads=False, contact_votes=None,
+                          review_mixed=False):
     room_state(room)
     devices, receipts = indexed_power_changes(room["devices"], completed, latest)
     intent = choose_purpose or choose
-    purpose, elapsed = intent(*purpose_question(text))
+    # A registered group or scene is a single request.
+    # Unrelated tasks must not be reduced to one device by the next vote.
+    purpose, elapsed = intent(*purpose_question(text, include_mixed=review_mixed))
+    if review_mixed and purpose == "mixed":
+        return {"target": None, "action": "clarify", "request_purpose": purpose, "inference_ms": elapsed}
     if purpose == "undo_named":
         inputs, question, options = named_reference_question(text, room["devices"])
         index, cost = intent(inputs, question, options)
@@ -125,6 +133,8 @@ def select_purpose_action(text, room, completed, latest, choose, *, choose_purpo
         raise ValueError("Unknown model-selected room purpose")
     if purpose == "read" and score_reads_together:
         plan = select_read_action(text, room, choose, compact=compact_reads)
+        if review_mixed and plan["action"] == "clarify" and plan.get("target") is None:
+            plan = {**plan, "request_purpose": purpose}
         return {**plan, "inference_ms": elapsed + plan["inference_ms"]}
     operation = None
     if purpose == "operate" and contact_votes is not None and ground_panel and model_kelvin:
@@ -136,6 +146,8 @@ def select_purpose_action(text, room, completed, latest, choose, *, choose_purpo
             raise ValueError("Unrecognized operation in a contact-capable room")
         if operation == "channel_write":
             contact = contact_in_room(text, room, contact_votes, choose)
+            if review_mixed and contact["action"] == "clarify":
+                contact = {**contact, "request_purpose": purpose}
             return {**contact, "inference_ms": elapsed + contact["inference_ms"]}
     plan = select_room_action(text, room, choose, include_inventory=purpose == "read", include_groups=True,
                               ground_kelvin=(ground_kelvin or model_kelvin) and purpose == "operate", choose_pair=choose_pair,
@@ -148,7 +160,8 @@ def select_purpose_action(text, room, completed, latest, choose, *, choose_purpo
     # scoped operation into a single contact, or restart the same purpose vote
     # through the legacy room-clarification retry in the employee plugin.
     if operation is not None and ("room_contact" in plan or plan["target"] == plan["action"] == "clarify"):
-        return {"target": None, "action": "clarify", "inference_ms": plan["inference_ms"]}
+        reason = {"request_purpose": purpose} if review_mixed else {}
+        return {"target": None, "action": "clarify", "inference_ms": plan["inference_ms"], **reason}
     if purpose == "read" and plan["action"] not in READ_ACTIONS:
         return {"target": None, "action": "clarify", "inference_ms": plan["inference_ms"]}
     if use_member_direction and plan["action"] in ("turn_on", "turn_off"):

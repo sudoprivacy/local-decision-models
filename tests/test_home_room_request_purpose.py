@@ -66,6 +66,35 @@ def test_separate_purpose_adapter_handles_receipts_without_operational_votes():
     assert all(RAW in call.args[0].values() for call in intent.call_args_list)
 
 
+def test_room_mixed_vote_keeps_the_original_request_and_stops_before_device_selection():
+    intent = Mock(return_value=("mixed", 17))
+    stop = Mock(side_effect=AssertionError("must not select an individual device"))
+    plan = purpose.select_purpose_action(RAW, ROOM, COMPLETED, "灯1", stop, choose_purpose=intent,
+                                         review_mixed=True, score_reads_together=True,
+                                         ground_panel=True, model_kelvin=True, contact_votes=stop)
+    state, question, options = intent.call_args.args
+    assert state == {"员工原话": RAW}
+    assert "mixed" in options and "mixed" not in purpose.PURPOSES
+    assert list(options.items())[:-1] == list(purpose.PURPOSES.items())
+    assert question == purpose.purpose_question(RAW)[1]
+    assert plan == {"target": None, "action": "clarify", "request_purpose": "mixed", "inference_ms": 17}
+    intent.assert_called_once()
+    stop.assert_not_called()
+
+
+@pytest.mark.parametrize("mode", ["read", "operate"])
+def test_room_reports_which_purpose_needs_clarification(monkeypatch, mode):
+    intent = Mock(side_effect=[(mode, 5), ("unsupported", 6)])
+    select = Mock(return_value={"target": None if mode == "read" else "clarify",
+                                "action": "clarify", "inference_ms": 13})
+    monkeypatch.setattr(purpose, "select_room_action", select)
+    plan = purpose.select_purpose_action(RAW, ROOM, [], None, Mock(), choose_purpose=intent,
+                                         review_mixed=True, score_reads_together=True,
+                                         ground_panel=True, model_kelvin=True, contact_votes=Mock())
+    assert plan == {"action": "clarify", "target": None, "request_purpose": mode,
+                    "inference_ms": 18 if mode == "read" else 24}
+
+
 def test_operational_questions_use_the_operational_adapter(monkeypatch):
     operational = Mock()
     intent = Mock(return_value=("operate", 2))

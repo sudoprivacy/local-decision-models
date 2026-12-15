@@ -514,6 +514,7 @@ class Scorer:
                         direction_pair=paired if getattr(args, "batch_group_direction", False) else None,
                         ground_panel=getattr(args, "ground_room_panel", False),
                         contact_votes=(self.option_votes if getattr(args, "review_room_contacts", False) else None),
+                        review_mixed=getattr(args, "review_mixed_tasks", False),
                         lamp_members=getattr(args, "score_lamp_members", False),
                         review_inventory=getattr(args, "review_room_inventory", False),
                         score_reads_together=getattr(args, "score_room_reads_together", False),
@@ -891,6 +892,8 @@ def main():
                         help="Score lamp inclusion with the scope adapter and power direction with the operational model.")
     parser.add_argument("--review-room-contacts", action="store_true",
                         help="Evaluate single-output contact requests in the employee room scoring pass.")
+    parser.add_argument("--review-mixed-tasks", action="store_true",
+                        help="Ask the purpose adapter about combined reads and operations before resolving one target.")
     parser.add_argument("--ground-room-panel", action="store_true",
                         help="score the addressed panel part and desired state from the employee utterance")
     parser.add_argument("--ground-room-kelvin", action="store_true",
@@ -912,6 +915,8 @@ def main():
         parser.error("--review-room-inventory needs --score-request-purpose")
     if args.review_room_contacts and not (args.ground_room_panel and args.purpose_adapter):
         parser.error("--review-room-contacts requires --ground-room-panel and --purpose-adapter")
+    if args.review_mixed_tasks and not (args.purpose_adapter and args.score_request_purpose):
+        parser.error("--review-mixed-tasks requires --purpose-adapter and --score-request-purpose")
     if args.ground_room_panel and not args.score_request_purpose:
         parser.error("--ground-room-panel requires --score-request-purpose")
     if args.purpose_adapter and not args.score_request_purpose:
