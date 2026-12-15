@@ -110,8 +110,8 @@ def lamp_scope_vote(text, names, batch, choose):
 def lamp_direction_question(text):
     return (
         {"员工原话": text},
-        "对这次明确要求操作的灯具，员工想怎样改变电源？只选本次统一要求的方向。",
-        {"turn_on": "现在开灯", "turn_off": "现在关灯", "unclear": "方向不明确、各灯不同或没有即时开关请求"},
+        "用户对这批灯的电源动作是？",
+        {"turn_off": "关掉", "turn_on": "打开", "unclear": "无统一开关指令"},
     )
 
 

@@ -388,6 +388,58 @@ def test_direction_pair_requires_lamp_members_and_exact_review(device_class, mem
     assert actual["inference_ms"] == (7 if device_class == "other" else 14 if members_found else 11)
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize(("direction_index", "expected"), [(0, "turn_off"), (1, "turn_on"), (2, "clarify")])
+def test_family_uses_direction_slot_and_verifies_both_lists(reverse, direction_index, expected):
+    from home_room_selection import lamp_relation_vote
+
+    # Use the same utterance with different model votes. No text matching may
+    # override the head's selected index or silently widen the family.
+    raw = "  请按刚才说的处理所有壁灯。  "
+    rows = [device("L1", 3, "壁灯1"), device("L2", 3, "顶灯"), device("L3", 3, "壁灯2")]
+    if reverse:
+        rows.reverse()
+    calls = []
+
+    def paired(kind, direction):
+        assert kind[0] == direction[0] == {"员工原话": raw}
+        assert list(direction[2].values()) == ["关掉", "打开", "无统一开关指令"]
+        return iter(["lamp", list(direction[2])[direction_index]]), 5
+
+    def members(text, names, *, direction):
+        assert text == raw
+
+        def batch(specs):
+            (spec,) = specs
+            assert spec[0] == {"员工原话": raw, "已登记灯具": names}
+            if "only" in spec[2]:
+                calls.append("scope")
+                return iter(["only"]), 2
+            calls.append("reference")
+            pair = ("壁灯1", "壁灯2")
+            assert pair in spec[2]
+            return iter([pair]), 3
+
+        return lamp_relation_vote(text, names, batch, lambda *_: (direction(), 0), defer_reference=True)
+
+    def verify(state, question, options):
+        calls.append("verify")
+        assert state["员工原话"] == raw
+        assert set(state["将被操作的全部设备"]) == {"壁灯1", "壁灯2"}
+        assert state["其余会保持原状的灯"] == ["顶灯"]
+        return "exact", 4
+
+    result = select_power_group(raw, {"devices": rows}, verify, member_batch=members,
+                                use_member_direction=True, direction_pair=paired)
+    assert result["action"] == expected
+    if expected == "clarify":
+        assert calls == ["scope", "reference"] and "members" not in result
+    else:
+        assert calls == ["scope", "reference", "verify"]
+        assert set(result["members"]) == {"L1", "L3"}
+        assert result["inference_ms"] == 14
+
+
 @pytest.mark.parametrize(("relation", "reference", "goals"), [
     ("all", (), ["turn_on", "turn_on"]), ("none", (), ["unclear", "unclear"]),
     ("only", ("乙",), ["preserve", "turn_on"]), ("except", ("乙",), ["turn_on", "preserve"]),
