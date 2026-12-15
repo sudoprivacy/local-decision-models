@@ -54,13 +54,22 @@ def primary_lamp_reference(policy, site):
     return "primary:" + hmac.digest(key, data, "sha256").hex()
 
 
+LAMP_ACTIONS = ("turn_on", "turn_off", "set_member_power")
+
+
+def power_goal(plan, label):
+    if plan["action"] == "set_member_power":
+        return {"on": True, "off": False}[plan["goals"][label]]
+    return {"turn_on": True, "turn_off": False}[plan["action"]]
+
+
 def directly_approved_power(policy, plan):
     """Match every model-selected lamp to the site's standing employee power grant."""
     grant = policy.get("direct_group_power")
     if (not isinstance(grant, dict) or grant.get("actor") != policy["actor"]
             or grant.get("thread") != policy["thread"] or not isinstance(grant.get("lamps"), dict)
             or policy.get("room_batch_control") is not True or policy.get("room_named_lamp_control") is not True
-            or plan.get("decision_source") != "room" or plan.get("action") not in ("turn_on", "turn_off")):
+            or plan.get("decision_source") != "room" or plan.get("action") not in LAMP_ACTIONS):
         return False
     handles = plan.get("lamp_handles", {})
     members = plan["members"]
@@ -93,7 +102,7 @@ def selected_lamps(group, rows):
 def members(decision, snapshot, policy):
     """Resolve every selected label or reject the whole group before suggesting it."""
     action = decision["action"]
-    lights = action in ("turn_on", "turn_off")
+    lights = action in LAMP_ACTIONS
     if not lights and action not in ("close_contact", "open_contact"):
         raise ValueError("Unknown group operation")
     if policy.get("room_named_lamp_control" if lights else "channel_control") is not True:
@@ -105,6 +114,21 @@ def members(decision, snapshot, policy):
     if not isinstance(labels, list) or not 1 <= len(labels) <= 13 or len(set(labels)) != len(labels):
         raise ValueError("No complete group")
     rows = {r["label"]: r for r in snapshot["devices"]}
+    if len(rows) != len(snapshot["devices"]):
+        raise ValueError("Ambiguous room labels")
+    if action == "set_member_power":
+        lamps = {label for label, r in rows.items() if r["product_type"] == 3}
+        goals = decision.get("goals")
+        if (snapshot.get("absolute_lamp_power") is not True or snapshot.get("group_lamp_power") is not True
+                or snapshot.get("group_lamp_member_goals") is not True
+                or not isinstance(goals, dict) or set(goals) != lamps
+                or any(g not in ("on", "off", "keep") for g in goals.values())
+                or {label for label, g in goals.items() if g != "keep"} != set(labels)
+                or {goals[label] for label in labels} != {"on", "off"}):
+            raise ValueError("Incomplete or unsupported per-lamp goals")
+        retained_lamp_power(snapshot, set(labels))
+    elif "goals" in decision:
+        raise ValueError("Unexpected per-lamp goals for a uniform decision")
     kinds = {"全部灯具": 3, "全部开关面板": 13, "全部双路继电器": 7}
     if group in kinds:
         expected = {r["label"] for r in rows.values() if r["product_type"] == kinds[group]}
@@ -188,9 +212,9 @@ def retained_lamp_power(snapshot, selected):
 
 def at_goal_count(plan, rows):
     """Count the model-selected members after members() has validated the field types."""
-    goal = plan["action"] in ("turn_on", "close_contact")
     count = 0
     for member in plan["members"]:
+        goal = power_goal(plan, member["label"]) if "name" in member else plan["action"] == "close_contact"
         state = rows[member["label"]]["state"]
         current = state["power"] if "name" in member else state["channel_power"][member["channel"]]
         count += int(current is goal)
@@ -235,6 +259,9 @@ def start_confirmed(db, policy, source, plan):
 
 def describe(plan):
     targets = plan["members"]
+    if plan["action"] == "set_member_power":
+        names = [("打开" if power_goal(plan, m["label"]) else "关闭") + m["name"] for m in targets]
+        return f"分别开关 · {len(targets)} 项", "、".join(names)
     names = [m["name"] if "name" in m else f'{m["label"]}第{m["channel"]}路' for m in targets]
     verb = {"turn_on": "开灯", "turn_off": "关灯", "close_contact": "闭合触点", "open_contact": "断开触点"}[plan["action"]]
     return f"{verb} · {len(targets)} 项", "、".join(names)

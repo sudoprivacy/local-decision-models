@@ -485,6 +485,8 @@ def score_advice(request, frame, text, *, review_ref=None):
 
 def verify_group_power(request, snapshot, text, plan):
     """Ask the model for every lamp goal without revealing the proposed selection."""
+    from .room_batch import power_goal
+
     lamps = sorted((row["label"], row["display_name"]) for row in snapshot["devices"]
                    if row["product_type"] == 3)
     if (not room_sample_current(snapshot) or not 2 <= len(lamps) <= 13
@@ -497,8 +499,8 @@ def verify_group_power(request, snapshot, text, plan):
     response = score_advice(request, schema + "\n" + json.dumps(observation, ensure_ascii=False), text)
     decision = json.loads(response.text)
     selected = {m["label"] for m in plan["members"]}
-    goal = {"turn_on": "on", "turn_off": "off"}[plan["action"]]
-    expected = {label: goal if label in selected else "keep" for label, _ in lamps}
+    expected = {label: ("on" if power_goal(plan, label) else "off") if label in selected else "keep"
+                for label, _ in lamps}
     if (not isinstance(decision, dict) or decision.get("schema") != schema
             or decision.get("mode") != "advice" or decision.get("model") != "home-decision-9b"
             or decision.get("executed") is not False or decision.get("scope") != "immediate"
@@ -1309,7 +1311,7 @@ def batch_readback(policy, plan, initial, read_options, verified_writes, *, earl
                 if batch.lamp_reference(row, observations[name], policy) != plan["lamp_handles"][name]:
                     return report
         changed = 0
-        if plan["action"] in ("turn_on", "turn_off"):
+        if plan["action"] in batch.LAMP_ACTIONS:
             selected = set(labels)
             new = batch.retained_lamp_power(sample, selected)
             if "devices" in initial:
@@ -1423,7 +1425,11 @@ def _execute_room_batch(request, policy, reference, history, plan, timing, start
                 reply.result[0].response_metadata["office_batch_readback"] = report
                 return reply
             return chat_reply("这份批量指令已处理、已过期或属于另一会话。请核对原回执。")
-        use_room_score = plan.get("decision_source") == "room" and plan["action"] in ("turn_on", "turn_off")
+        use_room_score = plan.get("decision_source") == "room" and plan["action"] in batch.LAMP_ACTIONS
+        mixed = plan["action"] == "set_member_power"
+        if mixed and (not use_room_score or plan.get("direct_group_power") is not True):
+            batch.finish(db, code, "held")
+            return chat_reply("当前对话没有登记逐灯开关权限，整批未发送。")
         read_options = {"room_properties": True} if use_room_score else {}
         # Use the original request from the employee's reviewed plan for every member score.
         # The field service separately validates the member command and its signed child ID.
@@ -1445,7 +1451,7 @@ def _execute_room_batch(request, policy, reference, history, plan, timing, start
                 refreshed = batch.members({**plan, "members": labels}, snapshot, policy)
                 if refreshed != targets:
                     raise ValueError("Group membership changed")
-                lights = plan["action"] in ("turn_on", "turn_off")
+                lights = plan["action"] in batch.LAMP_ACTIONS
                 goal = plan["action"] in ("turn_on", "close_contact")
                 absolute = lights and snapshot.get("absolute_lamp_power") is True
                 current = {r["label"]: r for r in snapshot["devices"]}
@@ -1505,6 +1511,7 @@ def _execute_room_batch(request, policy, reference, history, plan, timing, start
                     if "reused_question_count" in group_score:
                         timing["reused_question_count"] = group_score["reused_question_count"]
                     if (group_score.get("target") != "group" or group_score.get("action") != plan["action"]
+                            or (mixed and group_score.get("goals") != plan["goals"])
                             or group_score.get("group") != plan["group"]):
                         raise ValueError("Current room decision differs from employee review")
                     selected = batch.members(group_score, snapshot, policy)
@@ -1573,12 +1580,18 @@ def _execute_room_batch(request, policy, reference, history, plan, timing, start
 
         next_started = False
         group_packet = (absolute and group_score is not None and snapshot.get("group_lamp_power") is True
-                        and len(steps) >= 2 and sum(step[3]["power"] is not goal for step in steps) >= 2)
+                        and len(steps) >= 2 and (mixed or sum(step[3]["power"] is not goal for step in steps) >= 2))
+        if mixed and not group_packet:
+            batch.finish(db, code, "held")
+            return chat_reply("当前现场服务不能在同一批次分别开关灯具，整批未发送。")
         earliest = None
         if group_packet:
             members = [{"name": name, "before": observed["power"], "handle": observed.get("target_handle"),
                         "message": batch.child_id(code, index)}
                        for index, (name, _, _, observed) in enumerate(steps)]
+            if mixed:
+                for item, target in zip(members, targets, strict=True):
+                    item["goal"] = batch.power_goal(plan, target["label"])
             with db:
                 db.executemany("INSERT INTO batch_items VALUES (?,?,?)", [
                     (code, index, json.dumps({"message": m["message"], "status": "started"}))
@@ -2254,11 +2267,13 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
             except (KeyError, TypeError, ValueError):
                 return chat_reply("这组设备的授权、成员或在线状态尚未全部核实，未发送批量指令。")
             plan = {"group": result["group"], "action": action, "members": targets, "text": text}
+            if action == "set_member_power":
+                plan["goals"] = result["goals"]
             if not lamp_review.interactive():
                 heading, names = batch.describe(plan)
                 return chat_reply(f"批量预览 · {heading}：{names}。请在员工对话中核对并确认。")
             rows = {r["label"]: r for r in snapshot["devices"]}
-            if action in ("turn_on", "turn_off"):
+            if action in batch.LAMP_ACTIONS:
                 handles = {}
                 try:
                     observations = group_lamp_observations(policy, snapshot, rows, targets)
@@ -2275,6 +2290,8 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
             if (snapshot.get("absolute_lamp_power") is True and snapshot.get("group_lamp_power") is True
                     and batch.directly_approved_power(policy, plan)):
                 plan["direct_group_power"] = True
+            elif action == "set_member_power":
+                return chat_reply("这些灯的批量开关权限尚未全部核实，整批未发送。")
             if batch.at_goal_count(plan, rows) == len(targets) and room_sample_current(snapshot):
                 report = timed_call(timings, "group_readback", batch_readback, policy, plan, snapshot,
                                     {"room_properties": True}, 0)
@@ -2285,7 +2302,7 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
                                        snapshot, text, plan)
                         except (APIError, http.client.HTTPException, OSError, KeyError, TypeError, ValueError):
                             return chat_reply("未能核对原话指定的灯组和方向，本次没有写入。", history_read=True)
-                    state = {"turn_on": "开启", "turn_off": "关闭",
+                    state = {"turn_on": "开启", "turn_off": "关闭", "set_member_power": "达到目标状态",
                              "close_contact": "闭合", "open_contact": "断开"}[action]
                     _, names = batch.describe(plan)
                     reply = chat_reply(f"{names}均已{state}，无需写入。网关复核时间 {report['observed_at']}。",
