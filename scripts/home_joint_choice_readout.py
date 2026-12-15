@@ -17,14 +17,16 @@ def joint_choice_scores(head, projection, hidden, meta):
     return torch.func.functional_call(head, {"verbalizer_ids": slots}, (hidden, logits, meta))
 
 
-def enable_joint_choice_readout(model):
+def enable_joint_choice_readout(model, *, review_head=None, review_role=None):
     import torch
     from home_joint_swift_plugin import JointHead
     from swift.model.decision_head import get_scoring_head
     from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5ForConditionalGeneration
 
     core = model.get_base_model() if hasattr(model, "get_base_model") else model
-    head = get_scoring_head(model)
+    if (review_head is None) != (review_role is None):
+        raise ValueError("Select a review role and its own trained head together")
+    head = get_scoring_head(model) if review_head is None else review_head
     projection = core.get_output_embeddings()
     if (not isinstance(core, Qwen3_5ForConditionalGeneration) or type(head) is not JointHead
             or type(projection) is not torch.nn.Linear or projection.bias is not None
@@ -35,9 +37,17 @@ def enable_joint_choice_readout(model):
     @wraps(original)
     def forward(*args, **kwargs):
         meta = kwargs.get("decision_meta")
+        if review_role is not None:
+            joint = isinstance(meta, dict) and "readout_positions" in meta
+            if (model.active_adapters == [review_role]) != joint:
+                raise ValueError("Mismatched decision template and active adapter")
+            if not joint:
+                return original(*args, **kwargs)
         if (core.training or torch.is_grad_enabled() or kwargs.get("labels") is not None
                 or not isinstance(meta, dict) or "readout_positions" not in meta
                 or kwargs.get("logits_to_keep") is not None):
+            if review_role is not None:
+                raise ValueError("Shared reviewer needs a complete inference-only input")
             return original(*args, **kwargs)
         inputs = dict(kwargs)
         del inputs["decision_meta"]

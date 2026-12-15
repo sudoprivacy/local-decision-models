@@ -226,7 +226,7 @@ def last_token_readout(model, args, kwargs):
     meta = kwargs.get("decision_meta")
     tokens = kwargs.get("input_ids")
     if (not model.training and tokens is not None and tokens.shape[-1] >= 900
-            and isinstance(meta, dict) and meta.get("left_padding") is True
+            and isinstance(meta, dict) and meta.get("left_padding") is True and "readout_positions" not in meta
             and kwargs.get("labels") is None and "logits_to_keep" not in kwargs):
         return args, {**kwargs, "logits_to_keep": 1}
     return None
@@ -240,6 +240,7 @@ def input_digest(value):
 class Scorer:
     room_adapters = None
     _pending_group = None
+    _shared_review = None
     _prior_scores = None
     _new_scores = None
 
@@ -281,6 +282,7 @@ class Scorer:
 
             self.room_adapters = None
             self._pending_group = None
+            self._shared_review = None
             self.engine = None
             gc.collect()
             torch.cuda.empty_cache()
@@ -327,6 +329,11 @@ class Scorer:
             from home_jev_choice_readout import enable_choice_readout
 
             enable_choice_readout(engine.model)
+        if getattr(self.args, "group_review_manifest", None) is not None:
+            from home_shared_group_review import shared_review
+
+            self._shared_review = shared_review(engine, self.room_adapters, self.args.group_review_manifest,
+                                                self.args.group_review_weights, self.args.group_review_sha256)
         self.engine = engine
         self.last_use = time.monotonic()
         logging.info("Checkpoint load completed in %.0f ms", (time.perf_counter() - start) * 1000)
@@ -433,7 +440,7 @@ class Scorer:
                 if review_ref == nonce and time.monotonic() < expires and signature == prior_signature:
                     self._prior_scores = scores
                     matched = True
-            if matched and getattr(args, "parallel_group_review", False):
+            if matched and (getattr(args, "parallel_group_review", False) or self._shared_review is not None):
                 result = self._recheck_group(score, text, observation, room, review_ref)
             else:
                 result = score(text, observation)
@@ -448,11 +455,7 @@ class Scorer:
             self._prior_scores = self._new_scores = None
 
     def _recheck_group(self, score, text, observation, room, review_ref):
-        """Run an independent, fresh lamp vote alongside the primary recheck.
-
-        Only the socket I/O runs off-thread. No candidate plan, earlier vote,
-        cache or shared engine is visible to the separate reviewer process.
-        """
+        """Return a new independent vote with the primary recheck, without sharing a proposed plan."""
         from concurrent.futures import ThreadPoolExecutor
         from home_resident_group_review import validate_inventory
 
@@ -461,10 +464,15 @@ class Scorer:
         frame = {"observed_at": room["observed_at"],
                  "lamps": [{"label": label, "name": name} for label, name in inventory]}
         validate_inventory(frame)
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            future = pool.submit(self.score_group_power_review, text, frame)
+        if self._shared_review is not None:
+            # A single PEFT model must never switch adapters on a second thread.
             result = score(text, observation)
-            review = future.result()
+            review = self.score_group_power_review(text, frame)
+        else:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                future = pool.submit(self.score_group_power_review, text, frame)
+                result = score(text, observation)
+                review = future.result()
         if result.get("target") == "group" and result.get("action") in ("turn_on", "turn_off", "set_member_power"):
             result["independent_group_review"] = {"ref": review_ref, "advice": review}
         return result
@@ -491,6 +499,10 @@ class Scorer:
     def score_group_power_review(self, text, frame):
         from home_resident_group_review import trained_group_review
 
+        if getattr(self.args, "group_review_manifest", None) is not None:
+            self.ensure_loaded()
+            self.last_use = time.monotonic()
+            return self._shared_review(text, frame)
         path = getattr(self.args, "trained_group_review_socket", None)
         if path is None:
             raise ValueError("Trained group review is not configured")
@@ -1049,6 +1061,9 @@ def main():
                         help="Consider a complete registered group plan when separate direction votes are inconclusive")
     parser.add_argument("--trained-group-review-socket", type=Path,
                         help="Read per-lamp advice from the local trained group reviewer")
+    parser.add_argument("--group-review-manifest", type=Path, help="Separate lamp LoRA on the serial backbone")
+    parser.add_argument("--group-review-weights", type=Path)
+    parser.add_argument("--group-review-sha256")
     parser.add_argument("--reuse-group-questions", action="store_true",
                         help="Reuse identical model subquestions during a single lamp-group recheck")
     parser.add_argument("--parallel-group-review", action="store_true",
@@ -1076,13 +1091,19 @@ def main():
         parser.error("--recover-complete-group-power requires --recover-catalog-power")
     if args.score_room_reads_together and not args.score_request_purpose:
         parser.error("--score-room-reads-together needs --score-request-purpose")
+    shared = (args.group_review_manifest, args.group_review_weights, args.group_review_sha256)
+    if any(v is not None for v in shared):
+        if not all(shared) or not args.purpose_adapter or not args.check_group_ballot:
+            parser.error("Supply the lamp manifest, weights and digest with room purpose and group ballot")
+        if args.parallel_group_review or args.trained_group_review_socket:
+            parser.error("The serial lamp adapter cannot use parallel or socket review")
     if args.parallel_group_review and not (args.reuse_group_questions and args.check_group_ballot):
         parser.error("--parallel-group-review needs --reuse-group-questions and --check-group-ballot")
     if args.mixed_group_power and not args.check_group_ballot:
         parser.error("--mixed-group-power needs --check-group-ballot")
     if args.check_group_ballot and not (args.score_request_purpose and args.recover_catalog_power
-                                        and args.trained_group_review_socket):
-        parser.error("--check-group-ballot needs room purpose, catalog power and a trained group review socket")
+                                        and (args.trained_group_review_socket or args.group_review_manifest)):
+        parser.error("--check-group-ballot needs room purpose, catalog power and a trained group review role")
     if args.review_room_inventory and not args.score_request_purpose:
         parser.error("--review-room-inventory needs --score-request-purpose")
     if args.ground_room_panel and not args.score_request_purpose:

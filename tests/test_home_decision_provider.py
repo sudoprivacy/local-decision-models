@@ -11,6 +11,40 @@ preview = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(preview)
 
 
+def test_shared_recheck_uses_same_thread_and_fresh_independent_inputs():
+    from threading import get_ident
+    from types import SimpleNamespace
+
+    scorer = object.__new__(preview.Scorer)
+    scorer.args = SimpleNamespace(group_review_manifest="fixture", reuse_group_questions=True,
+                                  score_request_purpose=True, purpose_adapter="intent")
+    scorer.ensure_loaded = lambda: None
+    calls = []
+    text = "  灯都关掉  "
+    stamp = "2026-12-16T01:00:01+00:00"
+    room = dict(observed_at="2026-12-16T01:00:00+00:00", completed_power_changes=[],
+                devices=[dict(label=k, display_name=k, product_type=3) for k in ("b", "a")])
+
+    def score(raw, snapshot):
+        calls.append(("main", raw, snapshot["observed_at"], get_ident()))
+        return {"target": "group", "action": "turn_off"}
+
+    def independent(raw, snapshot):
+        assert list(snapshot) == ["observed_at", "lamps"]
+        assert snapshot["lamps"] == [{"label": k, "name": k} for k in ("a", "b")]
+        calls.append(("independent", raw, snapshot["observed_at"], get_ident()))
+        return {"scope": "immediate", "goals": {"a": "off", "b": "off"}}
+
+    scorer.observed_room, scorer._shared_review = score, independent
+    ref = scorer.room_request(text, room, None)["group_review_ref"]
+    new = dict(room, observed_at=stamp)
+    assert scorer.room_request(text, new, ref)["independent_group_review"]["ref"] == ref
+    assert calls == [("main", text, room["observed_at"], get_ident()), ("main", text, stamp, get_ident()),
+                     ("independent", text, stamp, get_ident())]
+    assert "independent_group_review" not in scorer.room_request(text, new, ref)
+    assert "independent_group_review" not in scorer.room_request(text + "！", new, ref)
+
+
 def test_parallel_review_only_for_one_matching_recheck_and_without_plan(monkeypatch):
     from threading import Event
     from types import SimpleNamespace

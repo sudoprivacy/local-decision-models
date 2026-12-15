@@ -90,6 +90,21 @@ def test_joint_readout_wrapper_skips_training_and_other_contracts(monkeypatch):
         assert model(x, decision_meta=meta, logits_to_keep=1) == "original"
         assert model(x, decision_meta={}) == "original"
         torch.testing.assert_close(model(x, decision_meta=meta), head(x, model.projection(x), meta))
+    shared = Core().eval()
+    shared.active_adapters = ["default"]
+    with pytest.raises(ValueError, match="together"):
+        enable_joint_choice_readout(shared, review_head=head)
+    enable_joint_choice_readout(shared, review_head=head, review_role="lamp_review")
+    with torch.inference_mode():
+        assert shared(x, decision_meta={}) == "original"
+        with pytest.raises(ValueError, match="Mismatched"):
+            shared(x, decision_meta=meta)
+        shared.active_adapters = ["lamp_review"]
+        with pytest.raises(ValueError, match="Mismatched"):
+            shared(x, decision_meta={})
+        with pytest.raises(ValueError, match="complete"):
+            shared(x, decision_meta=meta, logits_to_keep=1)
+        torch.testing.assert_close(shared(x, decision_meta=meta), head(x, shared.projection(x), meta))
     model.projection = torch.nn.Linear(9, 23, bias=True)
     with pytest.raises(ValueError, match="dense"):
         enable_joint_choice_readout(model)

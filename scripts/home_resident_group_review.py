@@ -36,7 +36,11 @@ def trained_group_review(path, text, frame):
             body = reply.readline(32769)
     if len(body) > 32768 or not body.endswith(b"\n"):
         raise ValueError("Incomplete trained group result")
-    result = json.loads(body)
+    return validate_result(json.loads(body), frame)
+
+
+def validate_result(result, frame):
+    """Apply identical correlation and inventory checks on both transports."""
     if (not isinstance(result, dict) or result.get("schema") != SCHEMA
             or result.get("model") != "home-decision-9b" or result.get("mode") != "advice"
             or result.get("executed") is not False or result.get("observed_at") != frame["observed_at"]

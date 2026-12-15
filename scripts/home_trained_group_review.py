@@ -9,13 +9,8 @@ from pathlib import Path
 from group_power_verifier import group_inventory
 
 
-def load_review(base, adapter_manifest, weights_path, weights_sha256, *, prefill_graph=False, choice_readout=False):
-    from safetensors.torch import load_file
-    from swift.model.decision_head import get_scoring_head, maybe_load_trained_scoring_head
-    import home_joint_swift_plugin as joint
-    from home_target_score import digest, load_engine
-    from family_context import with_family_context
-    from score_power_polarity import score_polarity_group
+def checked_checkpoint(adapter_manifest, weights_path, weights_sha256):
+    from home_target_score import digest
 
     metadata = json.loads(adapter_manifest.read_bytes())
     adapter = adapter_manifest.parent / metadata["checkpoint"]
@@ -25,6 +20,18 @@ def load_review(base, adapter_manifest, weights_path, weights_sha256, *, prefill
         raise ValueError("Group decision adapter does not match its manifest")
     if digest(weights_path) != weights_sha256:
         raise ValueError("Group decision readout digest differs")
+    return adapter
+
+
+def load_review(base, adapter_manifest, weights_path, weights_sha256, *, prefill_graph=False, choice_readout=False):
+    from safetensors.torch import load_file
+    from swift.model.decision_head import get_scoring_head, maybe_load_trained_scoring_head
+    import home_joint_swift_plugin as joint
+    from home_target_score import load_engine
+    from family_context import with_family_context
+    from score_power_polarity import score_polarity_group
+
+    adapter = checked_checkpoint(adapter_manifest, weights_path, weights_sha256)
     engine = load_engine(base, adapter, model_type=joint.MODEL_TYPE, engine_class=joint.JointEngine)
     if not maybe_load_trained_scoring_head(engine.model, str(adapter)):
         raise ValueError("Group decision scoring head missing")
