@@ -68,6 +68,11 @@ def step_frame(meta, revision, plan, timestamp):
     for member, before in zip(plan["members"], plan["observations"], strict=True):
         if before != member["goal"]:
             steps.append({k: member[k] for k in ("label", "property", "channel", "goal")} | {"before": before})
+    goals = [member["label"] + ("=亮" if member["goal"] else "=灭")
+             for start, stop in plan.get("named_lamp_steps", ())
+             for member in plan["members"][start:stop]]
+    if goals:
+        meta = {**meta, "description": meta["description"] + "。本场景登记的灯具目标状态：" + "、".join(goals)}
     return {"scene": meta, "revision": revision, "observed_at": timestamp, "steps": steps}
 
 

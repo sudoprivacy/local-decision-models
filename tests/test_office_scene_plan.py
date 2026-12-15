@@ -4,7 +4,7 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plugins" / "office-lamp"))
-from office_scene_plan import prepare
+from office_scene_plan import prepare, step_frame
 
 
 @pytest.fixture
@@ -119,3 +119,17 @@ def test_named_lamp_steps_reject_invalid_targets_and_overlap(site, goals):
                        {"targets": "named_lamps", "goals": goals}]
     with pytest.raises(ValueError):
         prepare(*site)
+
+
+def test_named_scene_supplies_registered_states_without_changing_the_catalog(site):
+    recipe, _, _, _ = site
+    meta = dict(id=recipe["id"], name=recipe["name"], description="Fixture scene")
+    original = prepare(*site)
+    assert step_frame(meta, original["revision"], original, "t")["scene"] == meta
+    recipe["steps"] = [{"targets": "named_lamps", "goals": {"device-1": True, "device-2": True, "device-3": False}}]
+    plan = prepare(*site)
+    frame = step_frame(meta, plan["revision"], plan, "t")
+    assert [step["label"] for step in frame["steps"]] == ["device-2"]
+    assert frame["scene"]["description"] == "Fixture scene。本场景登记的灯具目标状态：device-1=亮、device-2=亮、device-3=灭"
+    assert frame["scene"]["id"] == meta["id"] and frame["scene"]["name"] == meta["name"]
+    assert meta["description"] == "Fixture scene"
