@@ -473,11 +473,13 @@ def registered_model(request, policy):
     )
 
 
-def score_advice(request, frame, text):
+def score_advice(request, frame, text, *, review_ref=None):
     """Keep intermediate decisions out of the employee-facing message stream."""
+    options = {"extra_body": {"group_review_ref": review_ref}} if review_ref is not None else {}
     return request.model.invoke(
         [SystemMessage(content=frame), HumanMessage(content=text)],
         config={"tags": [TAG_NOSTREAM]},
+        **options,
     )
 
 
@@ -1395,16 +1397,16 @@ def dispatch_lamp_group(policy, code, text, members, score):
     return result["members"]
 
 
-def execute_room_batch(request, policy, reference, history, *, reviewed_plan):
+def execute_room_batch(request, policy, reference, history, *, reviewed_plan, review_ref=None):
     started = time.perf_counter()
     timing = {"entered_at_ms": time.time_ns() // 1_000_000, "verified_writes": 0}
-    reply = _execute_room_batch(request, policy, reference, history, reviewed_plan, timing, started)
+    reply = _execute_room_batch(request, policy, reference, history, reviewed_plan, timing, started, review_ref)
     timing["total_ms"] = round((time.perf_counter() - started) * 1000)
     reply.result[0].response_metadata["office_batch_timing"] = timing
     return reply
 
 
-def _execute_room_batch(request, policy, reference, history, plan, timing, started):
+def _execute_room_batch(request, policy, reference, history, plan, timing, started, review_ref=None):
     from contextlib import ExitStack, closing
     from . import room_batch as batch
     from .lamp_score_receipt import named_command
@@ -1496,8 +1498,12 @@ def _execute_room_batch(request, policy, reference, history, plan, timing, start
                     if "room_model_format" in plan:
                         score_options.update(room_capability_context(policy, employee_text))
                         score_options["reviewed_format"] = plan["room_model_format"]
+                    if attempt == 0 and plan.get("direct_group_power") is True and review_ref:
+                        score_options["review_ref"] = review_ref
                     group_score = timed_call(timing, score_stage, score_room, request, snapshot, employee_text,
                                              require_groups=True, **score_options)
+                    if "reused_question_count" in group_score:
+                        timing["reused_question_count"] = group_score["reused_question_count"]
                     if (group_score.get("target") != "group" or group_score.get("action") != plan["action"]
                             or group_score.get("group") != plan["group"]):
                         raise ValueError("Current room decision differs from employee review")
@@ -1740,7 +1746,7 @@ def _execute_room_batch(request, policy, reference, history, plan, timing, start
         return reply
 
 
-def finish_review(request, policy, message, text, history, saved, *, selection_frame=None):
+def finish_review(request, policy, message, text, history, saved, *, selection_frame=None, review_ref=None):
     from . import lamp_review
 
     if not registered_model(request, policy):
@@ -1762,7 +1768,7 @@ def finish_review(request, policy, message, text, history, saved, *, selection_f
     if "batch" in plan:
         if policy.get("room_batch_control") is not True:
             return chat_reply("当前会话的批量控制授权已变更，整批未发送。")
-        return execute_room_batch(request, policy, message, history, reviewed_plan=plan["batch"])
+        return execute_room_batch(request, policy, message, history, reviewed_plan=plan["batch"], review_ref=review_ref)
     snapshot = read_status(policy, room=True)
     if not isinstance(snapshot, dict):
         return chat_reply("确认后未取得新的房间读数，未发令。")
@@ -1970,7 +1976,7 @@ def room_capability_context(policy, text):
 
 
 def score_room(request, snapshot, text, *, require_groups, events=None, latest=None, legacy_writer=False,
-               brightness=None, catalog=None, reviewed_format=None, kelvin_choices=None):
+               brightness=None, catalog=None, reviewed_format=None, kelvin_choices=None, review_ref=None):
     model_room = {"devices": snapshot["devices"], "observed_at": snapshot["observed_at"]}
     versions = ["v4"]
     if events is None:
@@ -2009,7 +2015,9 @@ def score_room(request, snapshot, text, *, require_groups, events=None, latest=N
             if catalog is not None:
                 prefix = "residential.room.with_scenes.v1"
                 observation = {"room_schema": version, "room": observation, "catalog": catalog}
-            answer = score_advice(request, prefix + "\n" + json.dumps(observation, ensure_ascii=False), text)
+            options = {"review_ref": review_ref} if review_ref is not None else {}
+            answer = score_advice(request, prefix + "\n" + json.dumps(observation, ensure_ascii=False), text,
+                                  **options)
             break
         except BadRequestError as exc:
             detail = exc.body if isinstance(exc.body, dict) else {}
@@ -2293,7 +2301,11 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
                 # A member changed during scoring. Keep the usual review and fresh pre-write checks.
             offer = {"batch": plan, "raw_digest": lamp_review.raw_digest(text)}
             saved = lamp_review.lookup(policy, message, offer=offer)
-            return finish_review(request, policy, message, text, history, saved)
+            # A resumed card or a replay always requests a full new score.
+            review_ref = result.get("group_review_ref") if plan.get("direct_group_power") else None
+            if not isinstance(review_ref, str) or not re.fullmatch("[a-f0-9]{32}", review_ref):
+                review_ref = None
+            return finish_review(request, policy, message, text, history, saved, review_ref=review_ref)
         if (target, action) == ("room", "list_devices"):
             rows = snapshot["devices"]
             if snapshot.get("primary_only"):

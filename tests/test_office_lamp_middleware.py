@@ -2103,12 +2103,17 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
                     else:
                         self.assertTrue(kind.startswith("residential.room."))
                         second = len(frames)>1
+                        if case == "operate":
+                            expected = {"group_review_ref": "d" * 32} if second else None
+                            self.assertEqual(opts.get("extra_body"), expected)
                         if second and case == "revoked":
                             self.binding.write_text(json.dumps({**current, "direct_group_power":None}))
                         wide = second and case == "rescoped"
                         data = dict(mode="advice", executed=False, model="home-decision-9b", inference_ms=2,
                                     observed_at=json.loads(s)["observed_at"], target="group", action="turn_off",
                                     group="全部灯具" if wide else "全部灯带", members=labels if wide else labels[::2])
+                        if case == "operate" and not second:
+                            data["group_review_ref"] = "d" * 32
                     return AIMessage(content=json.dumps(data))
                 model.invoke.side_effect = score
                 def dispatch(_policy, _code, text, members, advice):
