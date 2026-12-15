@@ -20,6 +20,9 @@ def test_contact_pairs_cover_both_directions_and_do_not_depend_on_specific_label
         assert Counter((before, single) for _, before, single, _ in rows) == {
             (before, single): 4 for before in (False, True) for single in (False, True)
         }
+        extra = list(suite.additional_cases(label, channel))
+        assert len(extra) == 8 and sum(needed for _, _, needed, _ in extra) == 2
+        assert len({text for *_, text in rows + extra}) == 24
 
 
 @pytest.mark.parametrize("initial", [True, False])

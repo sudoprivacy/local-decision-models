@@ -11,7 +11,10 @@ preview = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(preview)
 
 
-def test_contact_votes_keep_questions_in_order_and_charge_both_batches():
+def test_contact_votes_keep_questions_in_order_and_charge_both_batches(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    from home_contact_review import additional_task_question
+
     scorer = object.__new__(preview.Scorer)
     raw = "  未经改写的整句。\n"
     specs = [({"用户原话": raw}, str(i), {k: str(k)}) for i, k in enumerate(("A", "1", True, False, "contact"))]
@@ -23,7 +26,7 @@ def test_contact_votes_keep_questions_in_order_and_charge_both_batches():
 
     scorer.option_votes = score
     answers, elapsed = scorer.contact_votes(specs, "default")
-    assert calls == [(specs[:2], "default"), (specs[2:], "default")]
+    assert calls == [(specs[:2], "default"), ([*specs[2:], additional_task_question(raw)], "default")]
     assert list(answers) == ["A", "1", True, False, "contact"]
     assert elapsed == 37
 
@@ -39,14 +42,30 @@ def test_contact_votes_leave_other_question_layouts_alone(role, size):
     scorer.option_votes.assert_called_once_with(specs, role)
 
 
-def test_contact_votes_cannot_redistribute_a_missing_answer_across_batches():
+def test_contact_votes_cannot_redistribute_a_missing_answer_across_batches(monkeypatch):
     from unittest.mock import Mock
 
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
     scorer = object.__new__(preview.Scorer)
-    scorer.option_votes = Mock(side_effect=[(iter(["A"]), 12), (iter(["1", True, True, "contact"]), 10)])
+    scorer.option_votes = Mock(side_effect=[(iter(["A"]), 12), (iter(["1", True, True, "contact", True]), 10)])
     with pytest.raises(ValueError):
-        votes, _ = scorer.contact_votes([object() for _ in range(5)], "default")
+        votes, _ = scorer.contact_votes([({"用户原话": "原话"}, "q", {})] * 5, "default")
         list(votes)
+
+
+@pytest.mark.parametrize(("part", "single", "only", "eligible"), [
+    ("contact", True, False, False), ("contact", True, None, False), ("contact", False, True, False),
+    ("contact", True, True, True), ("indicator", True, False, True),
+])
+def test_additional_task_can_veto_but_cannot_promote_a_contact(monkeypatch, part, single, only, eligible):
+    from unittest.mock import Mock
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    scorer = object.__new__(preview.Scorer)
+    scorer.option_votes = Mock(side_effect=[(iter(["A", "1"]), 12), (iter([single, True, part, only]), 10)])
+    votes, elapsed = scorer.contact_votes([({"用户原话": "原话"}, "q", {})] * 5, "default")
+    assert list(votes) == ["A", "1", eligible, True, part]
+    assert elapsed == 22
 
 
 def test_contact_tie_reports_both_batches_and_stops_before_direction(monkeypatch):

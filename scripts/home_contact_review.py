@@ -4,6 +4,13 @@ from home_room_contact import channel_address_matches, select_panel_part
 from home_room_selection import room_state
 
 
+def additional_task_question(text):
+    return {"用户原话": text}, "这句要求中，除了控制触点或通道外，还提到了哪种实际任务？", {
+        True: "没有别的任务，只涉及这一路触点",
+        False: "还有照明、窗帘、其他装置、读数或另一项任务",
+    }
+
+
 def review_contact(text, snapshot, scorer):
     """Score an independent proposal, without an upstream label, direction or channel hint."""
     purpose = scorer.request_purpose(text)

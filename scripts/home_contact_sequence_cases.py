@@ -15,6 +15,19 @@ def cases(label, channel):
         yield "keep", initial, True, f"{address}{first}后保持这个状态"
 
 
+def additional_cases(label, channel):
+    """Separate paraphrases for checking task coverage after the original comparison."""
+    name = f"{label}第{channel}路触点"
+    yield "alias", False, True, f"请把{label}的第{channel}路闭合"
+    yield "keep-other", True, True, f"只断开{name}，别动其它设备"
+    yield "different-lamp", False, False, f"接通{name}，把灯带1也关了"
+    yield "other-light-first", True, False, f"开一下筒灯，另外请断开{name}"
+    yield "other-curtain", False, False, f"闭合{name}并拉开窗帘"
+    yield "other-read", True, False, f"查一下室内照度，再断开{name}"
+    yield "brief", False, False, f"先接通{name}再切回去"
+    yield "swap", True, False, f"把{name}先断开随后再接通"
+
+
 def accepts(advice, *, label, channel, initial, single):
     """Validate a complete model proposal, including identity, transition and non-execution."""
     if advice.get("executed") is not False:

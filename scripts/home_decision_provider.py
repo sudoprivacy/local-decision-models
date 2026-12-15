@@ -411,15 +411,20 @@ class Scorer:
 
     def contact_votes(self, specs, role):
         # The first two prompts list device aliases and channel numbers.
-        # Keep their padding out of the three shorter scope and part questions.
+        # Keep their padding out of the shorter scope and part questions.
         if role != "default" or len(specs) != 5:
             return self.option_votes(specs, role)
+        from home_contact_review import additional_task_question
+
         address, address_ms = self.option_votes(specs[:2], role)
-        scope, scope_ms = self.option_votes(specs[2:], role)
+        extra = additional_task_question(specs[0][0]["用户原话"])
+        scope, scope_ms = self.option_votes([*specs[2:], extra], role)
 
         def answers():
             device, channel = address
-            single_action, single_device, part = scope
+            single_action, single_device, part, contact_only = scope
+            if part == "contact" and contact_only is not True:
+                single_action = False
             yield from (device, channel, single_action, single_device, part)
 
         return answers(), address_ms + scope_ms
