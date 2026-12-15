@@ -90,7 +90,8 @@ def select_purpose_action(text, room, completed, latest, choose, *, choose_purpo
                           ground_panel=False, lamp_members=False, review_inventory=False, member_batch=None,
                           use_member_direction=False, score_reads_together=False, brightness_request=None, group_pair=None,
                           direction_pair=None, model_kelvin=False, catalog_power_batch=None, complete_group_power=False,
-                          review_group_effect=False, independent_group_review=None, reuse_positions=None):
+                          review_group_effect=False, independent_group_review=None, reuse_positions=None,
+                          mixed_power=False):
     room_state(room)
     devices, receipts = indexed_power_changes(room["devices"], completed, latest)
     intent = choose_purpose or choose
@@ -124,7 +125,7 @@ def select_purpose_action(text, room, completed, latest, choose, *, choose_purpo
         from home_group_ballot import checked_group
 
         proposal, cost = checked_group(text, room, catalog_power_batch, independent_group_review,
-                                       reuse_positions=reuse_positions)
+                                       reuse_positions=reuse_positions, mixed_power=mixed_power)
         elapsed += cost
         if proposal is not None:
             return {**proposal, "inference_ms": elapsed}

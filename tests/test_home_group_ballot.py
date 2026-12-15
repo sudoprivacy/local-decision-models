@@ -144,3 +144,88 @@ def test_group_ballot_only_runs_on_model_selected_immediate_operation(monkeypatc
         expected = {"hold": "hold", "rule": "future_rule", "text": "text_request", "operate": "turn_on"}
         assert result["action"] == expected[purpose]
         assert result["inference_ms"] == (18 if purpose == "operate" else 2)
+
+
+@pytest.mark.parametrize("backwards", [False, True])
+@pytest.mark.parametrize("uniform", [None, "turn_on"])
+def test_mixed_goals_follow_registered_identity_and_need_two_agreeing_answers(backwards, uniform):
+    from home_group_ballot import checked_group
+    from home_lamp_relation import subset_key
+
+    snapshot = ready()
+    if backwards:
+        snapshot["devices"].reverse()
+    raw = "  打开走廊灯1，关闭走廊灯2，其他不要动。\n"
+    inventory = {r["label"]: r["display_name"] for r in snapshot["devices"] if r["product_type"] == 3}
+    goals = {"0": "on", "1": "keep", "2": "off", "3": "keep"}
+    calls = []
+
+    def choose(specs):
+        calls.append(specs)
+        for state, _, _ in specs:
+            assert raw in state.values()
+        if len(calls) == 1:
+            return (uniform, None), 5
+        return iter([("走廊灯1",), ("走廊灯2",)]), 7
+
+    def review(text, frame):
+        assert text == raw and [r["label"] for r in frame["lamps"]] == list(inventory)
+        return {**receipt(frame), "goals": goals}
+
+    result, elapsed = checked_group(raw, snapshot, choose, review, mixed_power=True)
+    assert elapsed == 25 and len(calls) == 2
+    assert result == dict(target="group", action="set_member_power", goals=goals,
+                          group=subset_key(inventory, {"0", "2"}),
+                          members=["2", "0"] if backwards else ["0", "2"])
+
+
+@pytest.mark.parametrize("case", ["reversed", "offline", "overlap", "invalid", "incomplete"])
+def test_conflicting_mixed_choices_hold_before_a_partial_fallback(case):
+    from home_group_ballot import checked_group
+
+    snapshot = ready()
+    goals = {"0": "on", "1": "keep", "2": "off", "3": "keep"}
+    if case == "offline":
+        snapshot["devices"][2]["online"] = False
+    if case == "invalid":
+        goals["1"] = "other"
+    answers = iter([("turn_on", ("全部走廊灯", ("0", "2"))),
+                    (("走廊灯2",) if case == "reversed" else ("走廊灯1",),
+                     () if case == "incomplete" else ("走廊灯1",))])
+    result, _ = checked_group("原文", snapshot, lambda _: (next(answers), 2),
+                              lambda _, f: {**receipt(f), "goals": goals}, mixed_power=True)
+    assert result == {"action": "clarify", "target": "clarify"}
+
+
+def test_mixed_complete_group_and_oversized_catalog_use_exact_named_roles():
+    from home_group_ballot import mixed_proposal, mixed_vote
+
+    lamps = ready()["devices"][:2]
+    plan, _ = mixed_proposal("原文", lamps, ("off", "on"),
+                             lambda _: (iter([("落地灯",), ("走廊灯1",)]), 8))
+    assert plan["group"] == "全部灯具" and plan["members"] == ["0", "1"]
+    names = ["吊灯1", "吊灯2", "床头灯", "过道灯", "装饰灯", "台灯"]
+
+    def family(specs):
+        assert all(state["用户原话"] == " 原文 " and len(options) <= 16 for state, _, options in specs)
+        return (("吊灯1", "吊灯2"), ("台灯",)), 10
+
+    assert mixed_vote(" 原文 ", names, family) == (("on", "on", "keep", "keep", "keep", "off"), 10)
+    assert mixed_vote(" 原文 ", names, lambda _: ((("吊灯1", "吊灯2"), ("吊灯1",)), 7)) == ((), 7)
+
+
+def test_mixed_group_is_opt_in_and_cannot_turn_an_explanation_into_a_command(monkeypatch):
+    from home_group_ballot import checked_group
+    import home_room_request_purpose as route
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("do not score members")
+
+    assert checked_group("原文", ready(), lambda _: ((None, None), 5), forbidden) == (None, 5)
+    monkeypatch.setattr(route, "select_room_action", forbidden)
+    for purpose in ("hold", "rule", "text"):
+        result = route.select_purpose_action(
+            "原文", ready(), [], None, forbidden, choose_purpose=lambda *_: (purpose, 2),
+            catalog_power_batch=forbidden, independent_group_review=forbidden, mixed_power=True,
+        )
+        assert result["action"] in ("hold", "future_rule", "text_request")

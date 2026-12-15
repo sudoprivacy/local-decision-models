@@ -434,7 +434,7 @@ class Scorer:
             result = score(text, observation)
             if review_ref is not None:
                 result["reused_question_count"] = self._reused_rows
-            elif result.get("target") == "group" and result.get("action") in ("turn_on", "turn_off"):
+            elif result.get("target") == "group" and result.get("action") in ("turn_on", "turn_off", "set_member_power"):
                 nonce = uuid.uuid4().hex
                 self._pending_group = (nonce, time.monotonic() + 10, signature, self._new_scores)
                 result["group_review_ref"] = nonce
@@ -631,6 +631,7 @@ class Scorer:
                         independent_group_review=(self.score_group_power_review
                                                   if getattr(args, "check_group_ballot", False) else None),
                         reuse_positions=(self.ballot_positions if getattr(args, "reuse_group_questions", False) else None),
+                        mixed_power=getattr(args, "mixed_group_power", False),
                         catalog_power_batch=(partial(self.option_votes, role="default")
                                              if getattr(args, "recover_catalog_power", False) else None),
                         use_member_direction=(getattr(args, "scope_only_members", False)
@@ -1018,6 +1019,8 @@ def main():
                         help="Reuse identical model subquestions during a single lamp-group recheck")
     parser.add_argument("--check-group-ballot", action="store_true",
                         help="Compare a separate scope and direction ballot with a trained per-lamp reviewer")
+    parser.add_argument("--mixed-group-power", action="store_true",
+                        help="Allow opposite lamp goals only after two complete independent model answers agree")
     parser.add_argument("--review-selected-group-effect", action="store_true",
                         help="Re-score the requested end state with the selected and spared lamps visible")
     parser.add_argument("--defer-lamp-reference", action="store_true",
@@ -1037,6 +1040,8 @@ def main():
         parser.error("--recover-complete-group-power requires --recover-catalog-power")
     if args.score_room_reads_together and not args.score_request_purpose:
         parser.error("--score-room-reads-together needs --score-request-purpose")
+    if args.mixed_group_power and not args.check_group_ballot:
+        parser.error("--mixed-group-power needs --check-group-ballot")
     if args.check_group_ballot and not (args.score_request_purpose and args.recover_catalog_power
                                         and args.trained_group_review_socket):
         parser.error("--check-group-ballot needs room purpose, catalog power and a trained group review socket")
