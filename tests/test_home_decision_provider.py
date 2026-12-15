@@ -11,6 +11,70 @@ preview = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(preview)
 
 
+def test_contact_votes_keep_questions_in_order_and_charge_both_batches():
+    scorer = object.__new__(preview.Scorer)
+    raw = "  未经改写的整句。\n"
+    specs = [({"用户原话": raw}, str(i), {k: str(k)}) for i, k in enumerate(("A", "1", True, False, "contact"))]
+    calls = []
+
+    def score(batch, role):
+        calls.append((batch, role))
+        return (next(iter(options)) for _, _, options in batch), 23 if len(batch) == 2 else 14
+
+    scorer.option_votes = score
+    answers, elapsed = scorer.contact_votes(specs, "default")
+    assert calls == [(specs[:2], "default"), (specs[2:], "default")]
+    assert list(answers) == ["A", "1", True, False, "contact"]
+    assert elapsed == 37
+
+
+@pytest.mark.parametrize(("role", "size"), [("default", 4), ("purpose", 5), ("default", 6)])
+def test_contact_votes_leave_other_question_layouts_alone(role, size):
+    from unittest.mock import Mock
+
+    scorer = object.__new__(preview.Scorer)
+    specs = [object() for _ in range(size)]
+    scorer.option_votes = Mock(return_value=(iter(range(size)), 11))
+    assert scorer.contact_votes(specs, role) is scorer.option_votes.return_value
+    scorer.option_votes.assert_called_once_with(specs, role)
+
+
+def test_contact_votes_cannot_redistribute_a_missing_answer_across_batches():
+    from unittest.mock import Mock
+
+    scorer = object.__new__(preview.Scorer)
+    scorer.option_votes = Mock(side_effect=[(iter(["A"]), 12), (iter(["1", True, True, "contact"]), 10)])
+    with pytest.raises(ValueError):
+        votes, _ = scorer.contact_votes([object() for _ in range(5)], "default")
+        list(votes)
+
+
+def test_contact_tie_reports_both_batches_and_stops_before_direction(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    scorer = object.__new__(preview.Scorer)
+    scorer.args = SimpleNamespace(score_request_purpose=True, purpose_adapter="fixture",
+                                  ground_room_panel=True, review_room_contacts=True)
+    scorer.choose = Mock(side_effect=[("operate", 6), ("channel_write", 7)])
+
+    def tied():
+        yield True
+        raise preview.TiedDecision(0)
+
+    scorer.option_votes = Mock(side_effect=[(iter(["A", "1"]), 12), (tied(), 10)])
+    room = {"observed_at": "2026-01-01T00:00:00Z", "completed_power_changes": [], "latest_change": None,
+            "lamp_kelvin_choices": {}, "devices": [
+                {"label": "A", "product_type": 13, "online": True, "state": {"channel_power": {"1": False}}}
+            ]}
+    result = scorer.observed_room("original", room)
+    assert result["reason"] == "tied_model_scores"
+    assert result["action"] == "clarify" and result["executed"] is False
+    assert result["inference_ms"] == 35
+    assert scorer.choose.call_count == 2
+
+
 def test_scene_request_keeps_original_text_revision_and_role_boundaries(monkeypatch):
     from types import SimpleNamespace
 

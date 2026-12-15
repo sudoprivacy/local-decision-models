@@ -409,6 +409,21 @@ class Scorer:
                  for spec, response in zip(specs, responses, strict=True))
         return votes, round(elapsed)
 
+    def contact_votes(self, specs, role):
+        # The first two prompts list device aliases and channel numbers.
+        # Keep their padding out of the three shorter scope and part questions.
+        if role != "default" or len(specs) != 5:
+            return self.option_votes(specs, role)
+        address, address_ms = self.option_votes(specs[:2], role)
+        scope, scope_ms = self.option_votes(specs[2:], role)
+
+        def answers():
+            device, channel = address
+            single_action, single_device, part = scope
+            yield from (device, channel, single_action, single_device, part)
+
+        return answers(), address_ms + scope_ms
+
     def brightness_choice(self, text, step, override):
         from home_brightness_preview import CHOICES
 
@@ -480,6 +495,12 @@ class Scorer:
             elapsed += cost
             return votes, cost
 
+        def contact_votes(questions, role):
+            nonlocal elapsed
+            votes, cost = self.contact_votes(questions, role)
+            elapsed += cost
+            return votes, cost
+
         def members(raw, names, *, direction=None):
             from home_room_selection import lamp_member_question, lamp_relation_vote, lamp_scope_vote
 
@@ -513,7 +534,7 @@ class Scorer:
                         group_pair=paired if getattr(args, "batch_group_class", False) else None,
                         direction_pair=paired if getattr(args, "batch_group_direction", False) else None,
                         ground_panel=getattr(args, "ground_room_panel", False),
-                        contact_votes=(self.option_votes if getattr(args, "review_room_contacts", False) else None),
+                        contact_votes=(contact_votes if getattr(args, "review_room_contacts", False) else None),
                         review_mixed=getattr(args, "review_mixed_tasks", False),
                         lamp_members=getattr(args, "score_lamp_members", False),
                         review_inventory=getattr(args, "review_room_inventory", False),
