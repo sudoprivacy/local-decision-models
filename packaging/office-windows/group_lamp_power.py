@@ -11,11 +11,13 @@ from absolute_lamp import power_tables, previous_trial, reserve_power
 class RoomSample:
     """Present one pair of gateway replies to the installed field validator."""
 
-    def __init__(self, reader, *, initial):
+    def __init__(self, reader, *, initial, after_write=False):
         if initial:
             from site_lamp_status import room_collections
 
             self.topology, self.nodes = room_collections(reader)
+        elif after_write and hasattr(reader, "read_room_after_write"):
+            self.topology, self.nodes = reader.read_room_after_write()
         else:
             self.topology = reader.query("gateway_get.topology")
             self.nodes = reader.query("gateway_get.node")
@@ -48,8 +50,8 @@ def _members(request):
     return members
 
 
-def _observe(field, reader, policies, *, initial=False):
-    sample = RoomSample(reader, initial=initial)
+def _observe(field, reader, policies, *, initial=False, after_write=False):
+    sample = RoomSample(reader, initial=initial, after_write=after_write)
     states = []
     for policy in policies:
         try:
@@ -136,7 +138,7 @@ def set_group_power(field, token, request, offsets, enrollment_active):
                     time.sleep(remaining)
                 try:
                     timing["observation_attempts"] += 1
-                    final = _observe(field, reader, policies)
+                    final = _observe(field, reader, policies, after_write=True)
                 except (field.DomainError, OSError):
                     final = [None] * len(members)
                 observed_ms = round((time.monotonic() - returned) * 1000)

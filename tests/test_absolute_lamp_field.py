@@ -267,6 +267,24 @@ def test_group_one_packet_mixed_states_repeat_and_restore(lamp_group, monkeypatc
         assert timing["observation_attempts"] >= 1
 
 
+def test_ordered_room_reads_run_only_after_the_single_group_packet(lamp_group, monkeypatch):
+    from ldm.yeelight import YeelightReader
+
+    gw, _, payload, send, _, _ = lamp_group
+    writes_seen = []
+    read_room = YeelightReader.read_room_after_write
+
+    def observe(reader):
+        writes_seen.append(gw.mock_commands_sent)
+        return read_room(reader)
+
+    monkeypatch.setattr(YeelightReader, "read_room_after_write", observe)
+    request = payload("ordered-read", True)
+    first = send(request)
+    assert first["status"] == "verified" and writes_seen == [1]
+    assert send(request) == first and writes_seen == [1] and gw.mock_commands_sent == 1
+
+
 def test_group_timing_counts_only_members_that_changed(lamp_group, monkeypatch):
     gw, lamps, payload, send, _, directory = lamp_group
     for lamp in lamps[:-1]:

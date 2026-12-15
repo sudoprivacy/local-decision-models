@@ -57,6 +57,67 @@ def test_live_reader_rejects_writes_before_opening_a_connection(monkeypatch):
         YeelightReader("127.0.0.1").query("gateway_set.prop")
 
 
+@pytest.mark.parametrize("compatibility_mode", [False, True])
+def test_ordered_room_read_matches_only_explicit_replies_and_falls_back(compatibility_mode):
+    seen = []
+    topology = [{"id": 5, "nt": 2, "roomid": 19}]
+    nodes = [{"id": 5, "params": {"p": False}}]
+
+    class Gateway(socketserver.StreamRequestHandler):
+        def handle(self):
+            calls = []
+            seen.append(calls)
+            self.request.settimeout(1)
+            for _ in range(2):
+                line = self.rfile.readline()
+                if not line:
+                    break
+                request = json.loads(line)
+                calls.append(request["method"])
+                reply = {"id": request["id"]}
+                if request["method"] == "gateway_get.topology":
+                    reply.update(method="gateway_post.topology", nodes=topology)
+                else:
+                    assert request["method"] == "gateway_get.node" and request["params"] == {"id": 0}
+                    reply["nodes"] = nodes
+                frame = (json.dumps(reply) + "\r\n").encode()
+                self.wfile.write(frame[:4])
+                self.wfile.write(frame[4:])
+                if len(calls) == 1 and request["method"] == "gateway_get.topology":
+                    # Even a prop notification carrying the next request ID cannot confirm a node read.
+                    self.wfile.write(b'{"id":2,"method":"gateway_post.prop","nodes":[{"id":5,"params":{"p":true}}]}\r\n')
+                self.wfile.flush()
+                if compatibility_mode:
+                    break
+
+    with socketserver.TCPServer(("127.0.0.1", 0), Gateway) as server:
+        worker = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+        worker.start()
+        try:
+            reader = YeelightReader(*server.server_address)
+            for _ in range(2):
+                assert reader.read_room_after_write() == (topology, nodes)
+        finally:
+            server.shutdown()
+            worker.join(2)
+    full = ["gateway_get.topology", "gateway_get.node"]
+    fallback = [[full[0]], [full[1]]]
+    assert seen == ([[full[0]], *fallback, *fallback] if compatibility_mode else [full, full])
+
+
+def test_ordered_room_read_propagates_gateway_rejection_without_retry():
+    requests = []
+
+    def rejected(request):
+        requests.append(request)
+        return [b'{"id":1,"error":"read_denied"}\r\n']
+
+    with scripted_gateway(rejected) as reader:
+        with pytest.raises(DomainError, match="gateway_request_rejected"):
+            reader.read_room_after_write()
+    assert requests == [{"id": 1, "method": "gateway_get.topology"}]
+
+
 def test_low_confidence_wrong_space_and_offline_leave_mock_state_unchanged():
     with MockGateway() as gateway:
         before = gateway.reader().query("gateway_get.node", 101)
