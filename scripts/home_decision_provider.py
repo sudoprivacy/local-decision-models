@@ -671,6 +671,7 @@ class Scorer:
                         lamp_members=getattr(args, "score_lamp_members", False),
                         review_inventory=getattr(args, "review_room_inventory", False),
                         score_reads_together=getattr(args, "score_room_reads_together", False),
+                        compact_reads=getattr(args, "compact_room_reads", False),
                         member_batch=members if getattr(args, "member_adapter", None) else None,
                         complete_group_power=getattr(args, "recover_complete_group_power", False),
                         review_group_effect=getattr(args, "review_selected_group_effect", False),
@@ -1082,6 +1083,8 @@ def main():
                         help="Score the two independent Kelvin questions in one model forward.")
     parser.add_argument("--score-room-reads-together", action="store_true",
                         help="Rank all registered read targets in a single V4 target vote after read intent.")
+    parser.add_argument("--compact-room-reads", action="store_true",
+                        help="Use per-device-type tables for the read-only target vote.")
     parser.add_argument("--review-room-inventory", action="store_true",
                         help="Corroborate a possible inventory read when a V4 purpose vote selects help or hold.")
     args = parser.parse_args()
@@ -1089,6 +1092,8 @@ def main():
         parser.error("--review-selected-group-effect requires --recover-catalog-power")
     if args.recover_complete_group_power and not args.recover_catalog_power:
         parser.error("--recover-complete-group-power requires --recover-catalog-power")
+    if args.compact_room_reads and not args.score_room_reads_together:
+        parser.error("--compact-room-reads needs --score-room-reads-together")
     if args.score_room_reads_together and not args.score_request_purpose:
         parser.error("--score-room-reads-together needs --score-request-purpose")
     shared = (args.group_review_manifest, args.group_review_weights, args.group_review_sha256)
