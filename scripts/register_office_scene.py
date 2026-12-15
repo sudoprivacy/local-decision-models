@@ -7,11 +7,11 @@ from pathlib import Path
 
 from activate_office_named_lamps import current_room, site
 from check_office_room_read import check_registration, probe
-from office_scene_plan import catalog
+from office_scene_plan import catalog, direct_approval_key
 from provision_office_lamp_credentials import require_private_paths
 
 
-def register(binding_path, scene, *, apply=False):
+def register(binding_path, scene, *, apply=False, direct=None):
     if not isinstance(scene, dict) or set(scene) != {"id", "name", "description", "steps"}:
         raise ValueError("Expected a named and described scene with device goals")
     _, profile, configs, original = current_room(binding_path)
@@ -52,6 +52,16 @@ def register(binding_path, scene, *, apply=False):
     else:
         entries.append(entry)
     updated = {**binding, "registered_scenes": entries}
+    grants = dict(binding.get("direct_scene_approvals", {}))
+    if direct is True:
+        grants[entry["id"]] = direct_approval_key(binding, entry["id"], entry["revision"], entry["description"])
+    elif direct is False or entry["id"] in grants and grants[entry["id"]] != direct_approval_key(
+            binding, entry["id"], entry["revision"], entry["description"]):
+        grants.pop(entry["id"], None)
+    if grants:
+        updated["direct_scene_approvals"] = grants
+    else:
+        updated.pop("direct_scene_approvals", None)
     revision = catalog(updated)["revision"]
     if binding_path.read_bytes() != original:
         raise ValueError("Employee binding changed during registration")
@@ -71,7 +81,7 @@ def register(binding_path, scene, *, apply=False):
         site.store(binding_path, updated)
     return {"registered": bool(apply or (not changed and motor_ready)), "binding_updated": bool(apply and changed),
             "field_registration_created": bool(apply and not motor_ready),
-            "catalog_revision": revision, "scene_revision": entry["revision"],
+            "direct_execution": entry["id"] in grants, "catalog_revision": revision, "scene_revision": entry["revision"],
             "members": measured["scene_members"], "curtain_scoring": "site" if motor_record is not None else (
                 "employee" if "position_percent" in measured["scene_members"] else None), "device_commands_sent": 0}
 
@@ -79,12 +89,24 @@ def register(binding_path, scene, *, apply=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binding", type=Path, required=True)
-    parser.add_argument("--scene-file", type=Path, required=True, help="Private site-authored scene JSON")
+    scenes = parser.add_mutually_exclusive_group(required=True)
+    scenes.add_argument("--scene-file", type=Path, help="Private site-authored scene JSON")
+    scenes.add_argument("--registered-id", help="Use the scene already installed in this employee binding")
+    parser.add_argument("--direct", action=argparse.BooleanOptionalAction, default=None,
+                        help="Approve this revision for direct employee requests, or require confirmation again")
     parser.add_argument("--apply", action="store_true", help="Publish this revision to the employee binding")
     args = parser.parse_args()
-    scene = json.loads(args.scene_file.read_text(encoding="utf-8-sig"))
     with site.installation_lock():
-        print(json.dumps(register(args.binding.absolute(), scene, apply=args.apply)))
+        if args.scene_file:
+            scene = json.loads(args.scene_file.read_text(encoding="utf-8-sig"))
+        else:
+            binding = json.loads(args.binding.read_bytes())
+            catalog(binding)
+            matches = [s for s in binding["registered_scenes"] if s["id"] == args.registered_id]
+            if len(matches) != 1:
+                parser.error("No matching registered scene")
+            scene = {k: matches[0][k] for k in ("id", "name", "description", "steps")}
+        print(json.dumps(register(args.binding.absolute(), scene, apply=args.apply, direct=args.direct)))
 
 
 if __name__ == "__main__":
