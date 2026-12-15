@@ -23,9 +23,17 @@ def score_group_power(observation, text, infer):
     responses = infer([model_request(ballot(text, order)) for order in orders])
     forward, reverse = [decision(reply, order)[2] for reply, order in zip(responses, orders, strict=True)]
     elapsed = round((perf_counter() - start) * 1000)
-    agreed = forward is not None and reverse is not None and forward == reverse[::-1]
-    states = {"+":"on", "-":"off", ".":"keep"}
+    return group_power_advice(observation["observed_at"], labels, forward, reverse, elapsed)
+
+
+def group_power_advice(observed_at, labels, forward, reverse, elapsed_ms):
+    """Format two scored plans, each expressed in its own device order."""
+    states = {"+": "on", "-": "off", ".": "keep"}
+    for plan in (forward, reverse):
+        if plan is not None and (not isinstance(plan, str) or len(plan) != len(labels) or set(plan) - states.keys()):
+            raise ValueError("Plan does not match the registered lamp list")
+    agreed = forward is not None and reverse is not None and forward == reverse[::-1] and set(forward) != {"."}
     goals = {label: states[s] for label, s in zip(labels, forward, strict=True)} if agreed else {}
-    return {"schema":"residential.room.group_power_plan.v1", "mode":"advice", "model":"home-decision-9b",
-            "executed":False, "observed_at":observation["observed_at"], "inference_ms":elapsed,
-            "scope":"immediate" if agreed else "unverified", "goals":goals}
+    return {"schema": "residential.room.group_power_plan.v1", "mode": "advice", "model": "home-decision-9b",
+            "executed": False, "observed_at": observed_at, "inference_ms": elapsed_ms,
+            "scope": "immediate" if agreed else "unverified", "goals": goals}
