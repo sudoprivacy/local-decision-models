@@ -11,6 +11,84 @@ preview = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(preview)
 
 
+def test_group_question_reuse_requires_a_fresh_matching_one_time_reference(monkeypatch):
+    from copy import deepcopy
+    from types import SimpleNamespace
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    import home_target_score
+
+    scorer = object.__new__(preview.Scorer)
+    scorer.engine = SimpleNamespace(template=SimpleNamespace(truncation_strategy="left"))
+    scorer.args = SimpleNamespace(reuse_group_questions=True, score_request_purpose=True, purpose_adapter="intent")
+    calls = []
+
+    def single(engine, state, question):
+        calls.append(question["question"])
+        return {"probabilities": [0.75, 0.25], "latency_ms": 7}
+
+    def batch(engine, rows):
+        calls.append("members")
+        return [[0.75, 0.25] for _ in rows], 9
+
+    monkeypatch.setattr(home_target_score, "score_options", single)
+    monkeypatch.setattr(home_target_score, "score_option_rows", batch)
+    monkeypatch.setattr(home_target_score, "option_probabilities", lambda r: r)
+    now = [50]
+    monkeypatch.setattr(preview, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    frame = {"observed_at": "t1", "devices": ["a", "b"], "completed_power_changes": []}
+    text = "  把所有灯打开  "
+    role = ["member"]
+
+    def score(raw, current):
+        for name, state in [("purpose", raw), ("direction", raw), ("live", current)]:
+            scorer.choose({"raw": state}, {"question": name, "options": ["A", "B"]},
+                          ["on", "off"], require_full_input=True, purpose=name == "purpose")
+        specs = [({"text": raw}, name, {"on": "A", "off": "B"}) for name in current["devices"]]
+        answers, _ = scorer.option_votes(specs, role[0])
+        assert list(answers) == ["on", "on"]
+        return {"target": "group", "action": "turn_on"}
+
+    scorer.observed_room = score
+    def start():
+        result = scorer.room_request(text, frame, None)
+        calls.clear()
+        return result["group_review_ref"]
+
+    fresh = {**frame, "observed_at": "t2"}
+    ref = start()
+    assert scorer.room_request(text, fresh, ref)["reused_question_count"] == 3
+    assert calls == ["purpose", "live"]
+    assert scorer.room_request(text, fresh, ref)["reused_question_count"] == 0
+    for raw, observation in [(text.strip(), fresh), (text, {**fresh, "devices": ["b", "a"]}),
+                             (text, {**fresh, "completed_power_changes": ["new"]})]:
+        ref = start()
+        assert scorer.room_request(raw, deepcopy(observation), ref)["reused_question_count"] == 0
+    ref = start()
+    role[0] = "default"
+    assert scorer.room_request(text, fresh, ref)["reused_question_count"] == 1
+    assert calls == ["purpose", "live", "members"]
+    ref = start()
+    now[0] += 11
+    assert scorer.room_request(text, fresh, ref)["reused_question_count"] == 0
+    ref = start()
+    assert scorer.room_request(text, fresh, "e" * 32)["reused_question_count"] == 0
+    ref = start()
+    scorer.room_with_scenes = lambda raw, data: score(raw, data["room"])
+    scene = {"room": frame, "scene_catalog": {"revision": "a"}}
+    assert "group_review_ref" not in scorer.room_request(text, scene, None)
+    assert scorer.room_request(text, fresh, ref)["reused_question_count"] == 0
+    scorer.args.scene_intent_adapter = "scene"
+    ref = scorer.room_request(text, scene, None)["group_review_ref"]
+    changed = {"room": fresh, "scene_catalog": {"revision": "b"}}
+    assert scorer.room_request(text, changed, ref)["reused_question_count"] == 0
+    scorer.args.purpose_adapter = None
+    assert "group_review_ref" not in scorer.room_request(text, frame, None)
+    scorer.args.purpose_adapter = "intent"
+    scorer.args.reuse_group_questions = False
+    assert scorer.room_request(text, fresh, None) == {"target": "group", "action": "turn_on"}
+
+
 def test_scene_request_keeps_original_text_revision_and_role_boundaries(monkeypatch):
     from types import SimpleNamespace
 

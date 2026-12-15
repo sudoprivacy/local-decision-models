@@ -3,6 +3,7 @@
 import argparse
 import copy
 import gc
+import hashlib
 import hmac
 import json
 import logging
@@ -231,8 +232,16 @@ def last_token_readout(model, args, kwargs):
     return None
 
 
+def input_digest(value):
+    # Key by the ordered model inputs, including options, without retaining household data.
+    return hashlib.sha256(json.dumps(value, ensure_ascii=False, allow_nan=False).encode()).digest()
+
+
 class Scorer:
     room_adapters = None
+    _pending_group = None
+    _prior_scores = None
+    _new_scores = None
 
     def __init__(self, args):
         from home_brightness_preview import BrightnessPreview
@@ -271,6 +280,7 @@ class Scorer:
             import torch
 
             self.room_adapters = None
+            self._pending_group = None
             self.engine = None
             gc.collect()
             torch.cuda.empty_cache()
@@ -328,6 +338,12 @@ class Scorer:
         if self.room_adapters is not None:
             self.room_adapters.select("purpose" if purpose and getattr(self.args, "purpose_adapter", None) else "default")
         self.last_use = time.monotonic()
+        key = None
+        if require_full_input and not purpose and self._new_scores is not None:
+            key = input_digest(("single", state, question))
+            if key in self._prior_scores:
+                self._reused_rows += 1
+                return self.winning_action(self._prior_scores[key], actions, 0), 0
         if require_full_input:
             template = self.engine.template
             previous = template.truncation_strategy
@@ -339,7 +355,10 @@ class Scorer:
         else:
             score = score_options(self.engine, state, question)
         elapsed = round(score["latency_ms"])
-        return self.winning_action(score["probabilities"], actions, elapsed), elapsed
+        winner = self.winning_action(score["probabilities"], actions, elapsed)
+        if key is not None:
+            self._new_scores[key] = tuple(score["probabilities"])
+        return winner, elapsed
 
     @staticmethod
     def winning_action(probabilities, actions, elapsed):
@@ -384,6 +403,44 @@ class Scorer:
         return {**scene, "observed_at": room["observed_at"],
                 "target": "scene" if scene["action"] == "run_scene" else "clarify"}
 
+    def room_request(self, text, observation, review_ref):
+        """The serial provider can reuse exact subquestions on one immediate group recheck."""
+        combined = "scene_catalog" in observation
+        score = self.room_with_scenes if combined else self.observed_room
+        room = observation["room"] if combined else observation
+        previous, self._pending_group = self._pending_group, None
+        # Without dedicated intent adapters, an intent vote would be indistinguishable
+        # from a cacheable default-role question. Always rescore in that configuration.
+        if (not getattr(self.args, "reuse_group_questions", False)
+                or not getattr(self.args, "score_request_purpose", False)
+                or not getattr(self.args, "purpose_adapter", None)
+                or (combined and not getattr(self.args, "scene_intent_adapter", None))
+                or "completed_power_changes" not in room):
+            return score(text, observation)
+        self.ensure_loaded()
+        # The sample time is validated separately. Any question that actually consumes
+        # the time has it in its own digest and will get new probabilities.
+        fields = {k: v for k, v in room.items() if k != "observed_at"}
+        signature = input_digest((text, fields, observation.get("scene_catalog")))
+        self._prior_scores = {}
+        self._new_scores = {}
+        self._reused_rows = 0
+        try:
+            if previous is not None:
+                nonce, expires, prior_signature, scores = previous
+                if review_ref == nonce and time.monotonic() < expires and signature == prior_signature:
+                    self._prior_scores = scores
+            result = score(text, observation)
+            if review_ref is not None:
+                result["reused_question_count"] = self._reused_rows
+            elif result.get("target") == "group" and result.get("action") in ("turn_on", "turn_off"):
+                nonce = uuid.uuid4().hex
+                self._pending_group = (nonce, time.monotonic() + 10, signature, self._new_scores)
+                result["group_review_ref"] = nonce
+            return result
+        finally:
+            self._prior_scores = self._new_scores = None
+
     def score_group_power_review(self, text, frame):
         from home_resident_group_review import trained_group_review
 
@@ -413,6 +470,13 @@ class Scorer:
             self.room_adapters.select(role)
         self.last_use = time.monotonic()
         rows = [(state, {"question": q, "options": list(options.values())}) for state, q, options in specs]
+        key = None
+        if self._new_scores is not None and role in ("default", "member"):
+            key = input_digest(("batch", role, rows))
+            if key in self._prior_scores:
+                self._reused_rows += len(rows)
+                return (self.winning_action(probs, list(spec[2]), 0)
+                        for probs, spec in zip(self._prior_scores[key], specs, strict=True)), 0
         template = self.engine.template
         previous = template.truncation_strategy
         try:
@@ -422,9 +486,17 @@ class Scorer:
             template.truncation_strategy = previous
         # Read the speculative second vote only if the first vote requires it.
         # Its GPU cost is already counted, including when a consumed row ties.
-        votes = (self.winning_action(option_probabilities(response), list(spec[2]), 0)
-                 for spec, response in zip(specs, responses, strict=True))
-        return votes, round(elapsed)
+        def votes():
+            captured = []
+            for spec, response in zip(specs, responses, strict=True):
+                probabilities = option_probabilities(response)
+                choice = self.winning_action(probabilities, list(spec[2]), 0)
+                if key is not None:
+                    captured.append(tuple(probabilities))
+                    if len(captured) == len(rows):
+                        self._new_scores[key] = captured
+                yield choice
+        return votes(), round(elapsed)
 
     def brightness_choice(self, text, step, override):
         from home_brightness_preview import CHOICES
@@ -815,16 +887,14 @@ class Handler(BaseHTTPRequestHandler):
                 result = self.server.score(text, reference)
             elif "group_power_review" in observation:
                 result = self.server.score.score_group_power_review(text, observation["group_power_review"])
-            elif "scene_catalog" in observation:
-                result = self.server.score.room_with_scenes(text, observation)
+            elif "scene_catalog" in observation or "devices" in observation:
+                result = self.server.score.room_request(text, observation, query.get("group_review_ref"))
             elif "scene_steps" in observation:
                 result = self.server.score.score_scene_steps(text, observation["scene_steps"])
             elif "scenes" in observation:
                 result = self.server.score.registered_scene(text, observation)
             elif observation.get("request_purpose_only") is True:
                 result = self.server.score.request_purpose(text)
-            elif "devices" in observation:
-                result = self.server.score.observed_room(text, observation)
             elif "contact_closed" in observation:
                 result = self.server.score.observed_channel(text, observation)
             elif "device_kind" in observation:
@@ -921,6 +991,8 @@ def main():
                         help="Consider a complete registered group plan when separate direction votes are inconclusive")
     parser.add_argument("--trained-group-review-socket", type=Path,
                         help="Read per-lamp advice from the local trained group reviewer")
+    parser.add_argument("--reuse-group-questions", action="store_true",
+                        help="Reuse identical model subquestions during a single lamp-group recheck")
     parser.add_argument("--review-selected-group-effect", action="store_true",
                         help="Re-score the requested end state with the selected and spared lamps visible")
     parser.add_argument("--defer-lamp-reference", action="store_true",
