@@ -91,7 +91,7 @@ def select_purpose_action(text, room, completed, latest, choose, *, choose_purpo
                           use_member_direction=False, score_reads_together=False, brightness_request=None, group_pair=None,
                           direction_pair=None, model_kelvin=False, catalog_power_batch=None, complete_group_power=False,
                           review_group_effect=False, independent_group_review=None, reuse_positions=None,
-                          mixed_power=False, compact_reads=False):
+                          mixed_power=False, compact_reads=False, defer_uniform_ballot=False):
     room_state(room)
     devices, receipts = indexed_power_changes(room["devices"], completed, latest)
     intent = choose_purpose or choose
@@ -129,7 +129,9 @@ def select_purpose_action(text, room, completed, latest, choose, *, choose_purpo
         from home_group_ballot import GroupPowerReview
 
         group_review = GroupPowerReview(text, room, independent_group_review, reuse_positions)
-        proposal, cost = group_review.propose(catalog_power_batch, mixed_power=mixed_power)
+        proposal, cost = group_review.propose(
+            catalog_power_batch, mixed_power=mixed_power, defer_uniform_ballot=defer_uniform_ballot,
+        )
         elapsed += cost
         if proposal is not None:
             return {**proposal, "inference_ms": elapsed}
@@ -139,7 +141,10 @@ def select_purpose_action(text, room, completed, latest, choose, *, choose_purpo
                               panel_purpose=purpose if ground_panel else None, lamp_members=lamp_members,
                               member_batch=member_batch if purpose == "operate" else None,
                               use_member_direction=use_member_direction, group_pair=group_pair, direction_pair=direction_pair)
-    conflict = group_review.fallback_conflict(plan) if mixed_power and group_review is not None else None
+    conflict = None
+    if mixed_power and group_review is not None:
+        conflict, cost = group_review.fallback_conflict(plan, catalog_power_batch)
+        elapsed += cost
     if conflict == "clarify":
         return {"target": "clarify", "action": "clarify", "inference_ms": elapsed + plan["inference_ms"]}
     if purpose == "operate" and (plan["action"] == "clarify" or conflict == "review_sets") and catalog_power_batch is not None:

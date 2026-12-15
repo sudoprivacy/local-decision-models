@@ -150,23 +150,27 @@ class GroupPowerReview:
         self._positions = None
         self._scope_selected = False
 
-    def fallback_conflict(self, plan):
-        """A failed group vote must not silently become an unrelated single-lamp answer."""
+    def fallback_conflict(self, plan, batch):
+        """Keep the lamp-read veto even when the uniform ballot was deferred."""
         if self._positions is None:
-            return None
+            return None, 0
         group = sum(v in ("on", "off") for v in self._positions) > 1
         lamp = any(r["label"] == plan.get("target") for r in self.lamps)
-        if lamp and plan["action"] == "read" and (group or self._scope_selected):
-            return "clarify"
+        if lamp and plan["action"] == "read":
+            cost = 0
+            if not group and self._scope_selected is None:
+                _, scope, cost = _votes(self.text, self.snapshot, batch)
+                self._scope_selected = scope is not None
+            return ("clarify" if group or self._scope_selected else None), cost
         if not group:
-            return None
+            return None, 0
         if (lamp and plan["action"] == "keep") or (
             plan["action"] == "unsupported" and (lamp or plan.get("target") in (None, "unsupported"))
         ):
-            return "review_sets"
+            return "review_sets", 0
         if lamp and plan["action"] in ("turn_on", "turn_off"):
-            return "clarify"
-        return None
+            return "clarify", 0
+        return None, 0
 
     def positions(self):
         from home_resident_group_review import validate_inventory
@@ -200,23 +204,33 @@ class GroupPowerReview:
                 return {**plan, "inference_ms": elapsed}
         return {"target": "clarify", "action": "clarify", "inference_ms": elapsed}
 
-    def propose(self, batch, *, mixed_power=False):
+    def propose(self, batch, *, mixed_power=False, defer_uniform_ballot=False):
         from home_lamp_catalog_power import directional_sets
 
-        direction, scope, elapsed = _votes(self.text, self.snapshot, batch)
-        self._scope_selected = scope is not None
         lamps = self.lamps
-        if not 2 <= len(lamps) <= 13 or (scope is None and not mixed_power):
-            return None, elapsed
-        if not mixed_power and any(r.get("online") is not True for r in lamps if r["label"] in scope[1]):
-            return None, elapsed
-
+        if not 2 <= len(lamps) <= 13:
+            return None, 0
+        deferred = mixed_power and defer_uniform_ballot
+        elapsed = 0
+        if not deferred:
+            direction, scope, elapsed = _votes(self.text, self.snapshot, batch)
+            self._scope_selected = scope is not None
         if mixed_power:
             positions, cost = self.positions()
             elapsed += cost
             if "on" in positions and "off" in positions:
                 proposal, cost = mixed_proposal(self.text, lamps, positions, batch)
                 return proposal, elapsed + cost
+            if deferred:
+                # Every uniform choice covers at least two lamps. A shorter
+                # selection can never pass the exact position comparison.
+                # Only a later lamp read can still need the scope vote.
+                if sum(v in ("on", "off") for v in positions) < 2:
+                    self._scope_selected = None
+                    return None, elapsed
+                direction, scope, cost = _votes(self.text, self.snapshot, batch)
+                self._scope_selected = scope is not None
+                elapsed += cost
         if scope is None:
             return None, elapsed
         group, labels = scope

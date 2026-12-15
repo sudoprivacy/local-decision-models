@@ -679,6 +679,7 @@ class Scorer:
                                                   if getattr(args, "check_group_ballot", False) else None),
                         reuse_positions=(self.ballot_positions if getattr(args, "reuse_group_questions", False) else None),
                         mixed_power=getattr(args, "mixed_group_power", False),
+                        defer_uniform_ballot=getattr(args, "defer_uniform_ballot", False),
                         catalog_power_batch=(partial(self.option_votes, role="default")
                                              if getattr(args, "recover_catalog_power", False) else None),
                         use_member_direction=(getattr(args, "scope_only_members", False)
@@ -1073,6 +1074,8 @@ def main():
                         help="Compare a separate scope and direction ballot with a trained per-lamp reviewer")
     parser.add_argument("--mixed-group-power", action="store_true",
                         help="Allow opposite lamp goals only after two complete independent model answers agree")
+    parser.add_argument("--defer-uniform-ballot", action="store_true",
+                        help="Score uniform group scope only when the per-lamp plan or a read veto needs it")
     parser.add_argument("--review-selected-group-effect", action="store_true",
                         help="Re-score the requested end state with the selected and spared lamps visible")
     parser.add_argument("--defer-lamp-reference", action="store_true",
@@ -1104,6 +1107,8 @@ def main():
             parser.error("The serial lamp adapter cannot use parallel or socket review")
     if args.parallel_group_review and not (args.reuse_group_questions and args.check_group_ballot):
         parser.error("--parallel-group-review needs --reuse-group-questions and --check-group-ballot")
+    if args.defer_uniform_ballot and not args.mixed_group_power:
+        parser.error("--defer-uniform-ballot needs --mixed-group-power")
     if args.mixed_group_power and not args.check_group_ballot:
         parser.error("--mixed-group-power needs --check-group-ballot")
     if args.check_group_ballot and not (args.score_request_purpose and args.recover_catalog_power

@@ -391,3 +391,133 @@ def test_multi_lamp_disagreement_does_not_execute_one_member_or_mask_as_a_read(
     )
     assert answer["action"] == expected
     assert answer["inference_ms"] == 28
+
+
+@pytest.mark.parametrize("scope", [None, ("全部走廊灯", ("0", "2"))])
+@pytest.mark.parametrize("target,action", [
+    ("门帘", "position"), ("3", "turn_on"), ("0", "read"), ("0", "brighten"), ("group", "turn_on")
+])
+@pytest.mark.parametrize("goals", [{}, {"0": "keep", "1": "keep", "2": "keep", "3": "on"}])
+def test_deferred_ballot_only_revisits_scope_for_a_lamp_read(monkeypatch, scope, target, action, goals):
+    import home_room_request_purpose as route
+
+    raw = "  把窗帘移到50%\n" if action == "position" else "  保留原话。\n"
+    data = ready()
+    data["devices"][-1]["state"].update(travel_calibrated=True, target_position_percent=0)
+    plan = dict(target=target, action=action, inference_ms=7)
+    if target == "group":
+        plan.update(group="全部走廊灯", members=["0", "2"])
+    monkeypatch.setattr(route, "select_room_action", lambda *a, **kw: dict(plan))
+
+    def run(defer):
+        calls = []
+        def batch(specs):
+            assert specs == group_ballot(raw, ready())
+            calls.append("ballot")
+            return ("turn_on", scope), 3
+
+        def review(text, frame):
+            assert text == raw
+            calls.append("review")
+            return {**receipt(frame), "goals": goals}
+
+        answers = iter(["operate", 0, "move", "move"] if action == "position" else ["operate"])
+        result = route.select_purpose_action(
+            raw, data, [], None, lambda *_: (next(answers), 2), catalog_power_batch=batch,
+            independent_group_review=review, mixed_power=True, defer_uniform_ballot=defer,
+        )
+        assert list(answers) == []
+        if action == "position":
+            assert result["curtain_position"] == {"before": 0, "goal": 50}
+        return result, calls
+
+    old, before = run(False)
+    new, after = run(True)
+    assert before == ["ballot", "review"]
+    if action == "read":
+        assert after == ["review", "ballot"]
+        assert new == old
+        assert new["action"] == ("clarify" if scope else "read")
+    else:
+        assert after == ["review"]
+        assert new == {**old, "inference_ms": old["inference_ms"] - 3}
+        assert new["action"] == ("clarify" if target == "group" else action)
+
+
+@pytest.mark.parametrize("mixed", [True, False])
+@pytest.mark.parametrize("disagree", [True, False])
+def test_deferred_ballot_never_promotes_a_lone_prediction(mixed, disagree):
+    from home_group_ballot import GroupPowerReview
+
+    calls = []
+    def review(raw, frame):
+        calls.append("review")
+        ans = receipt(frame)
+        if mixed:
+            ans["goals"]["2"] = "off"
+        return ans
+
+    def batch(specs):
+        if mixed:
+            assert specs != group_ballot("原文", ready())
+            calls.append("sets")
+            return (("走廊灯1",), ("壁灯" if disagree else "走廊灯2",)), 5
+        assert specs == group_ballot("原文", ready())
+        calls.append("ballot")
+        return ("turn_off" if disagree else "turn_on", ("全部走廊灯", ("0", "2"))), 5
+
+    gate = GroupPowerReview("原文", ready(), review)
+    result, cost = gate.propose(batch, mixed_power=True, defer_uniform_ballot=True)
+    assert calls == ["review", "sets" if mixed else "ballot"]
+    assert cost == 18
+    if disagree:
+        assert result == ({"action": "clarify", "target": "clarify"} if mixed else None)
+    else:
+        assert result["members"] == ["0", "2"]
+        assert result["action"] == ("set_member_power" if mixed else "turn_on")
+
+
+def test_deferred_and_eager_group_votes_agree_on_every_four_lamp_assignment():
+    from itertools import product
+    from home_group_ballot import GroupPowerReview
+
+    data = ready()
+    raw = "  保持原话。\n"
+    # Four distinct families give all 15 nonempty subsets a catalog slot.
+    data["devices"][0]["display_name"] = "吊灯"
+    data["devices"][2]["display_name"] = "走廊灯"
+    ballot = group_ballot(raw, data)
+    labels = [r["label"] for r in data["devices"] if r["product_type"] == 3]
+    names = [r["display_name"] for r in data["devices"] if r["product_type"] == 3]
+    for positions in product(("keep", "on", "off"), repeat=len(labels)):
+        goals = dict(zip(labels, positions, strict=True))
+        sets = [tuple(sorted(n for n, v in zip(names, positions, strict=True) if v == goal))
+                for goal in ("on", "off")]
+
+        def review(text, frame):
+            assert text == raw
+            return {**receipt(frame), "goals": goals}
+
+        for direction, scope in product(ballot[0][2], ballot[1][2]):
+            def batch(specs):
+                if specs == ballot:
+                    return (direction, scope), 3
+                assert len(specs) == 2
+                assert all(v in spec[2] for v, spec in zip(sets, specs, strict=True))
+                return sets, 5
+
+            eager, lazy = (GroupPowerReview(raw, data, review) for _ in range(2))
+            before, baseline = eager.propose(batch, mixed_power=True)
+            after, elapsed = lazy.propose(batch, mixed_power=True, defer_uniform_ballot=True)
+            assert after == before, (positions, direction, scope)
+            assert elapsed <= baseline
+            if before is None:
+                read = {"target": labels[0], "action": "read"}
+                original, cost = eager.fallback_conflict(read, batch)
+                delayed, extra = lazy.fallback_conflict(read, batch)
+                assert delayed == original
+                # An unresolved direction formerly also scored explicit on/off
+                # sets. Only the scope matters for a subsequent lamp read.
+                skipped_sets = (direction is None and scope is not None
+                                and sum(p != "keep" for p in positions) < 2)
+                assert elapsed + extra == baseline + cost - (5 if skipped_sets else 0)
