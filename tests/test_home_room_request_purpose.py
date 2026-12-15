@@ -286,3 +286,17 @@ def test_invalid_direct_read_vote_cannot_fall_through_to_write():
     with pytest.raises(ValueError, match="compact tables"):
         select_room_action(RAW, ROOM, choose, compact_read=True)
     assert choose.call_count == 1
+
+
+def test_employee_read_preserves_original_room_context_for_multiple_sensors():
+    sensors = {"observed_at": ROOM["observed_at"], "devices": [
+        {"label": f"传感器{n}", "display_name": f"采光点{3 - n}", "product_type": 138, "online": True,
+         "state": {"illuminance_lux": value}} for n, value in [(1, 7), (2, 0)]
+    ]}
+    raw = "现在房间的光线如何？"
+    inputs, _ = purpose.room_state(sensors)
+    votes = Mock(side_effect=[("传感器2", 3), ("read_lux", 4)])
+    result = purpose.select_purpose_action(raw, sensors, [], None, votes, score_reads_together=True,
+                                           choose_purpose=Mock(return_value=("read", 2)))
+    assert votes.call_args_list[0].args[0] == {**inputs, "用户原话": raw}
+    assert result == {"target": "传感器2", "action": "read_lux", "inference_ms": 9}
