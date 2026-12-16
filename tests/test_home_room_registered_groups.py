@@ -7,6 +7,61 @@ def device(label, kind, alias=None):
     return {"label": label, "product_type": kind, **({"display_name": alias} if alias else {})}
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize(("review", "menu", "accepted"), [
+    ("exact", ("线灯1", "线灯2"), True),
+    ("different", ("线灯1", "线灯2"), False),
+    ("exact", (), False),
+    ("exact", ("线灯1", "门灯"), False),
+    ("exact", ("线灯1", "线灯2", "门灯", "壁灯"), False),
+])
+def test_family_review_requires_the_same_independent_selection(reverse, review, menu, accepted):
+    from itertools import combinations
+
+    names = ["线灯1", "门灯", "线灯2", "壁灯"]
+    if reverse:
+        names.reverse()
+    raw = "  员工的原话  "
+    room = {"devices": [device(str(i), 3, n) for i, n in enumerate(names)]}
+    selected = {"线灯1", "线灯2"}
+    calls = []
+
+    def pair(first, second):
+        if not calls:
+            calls.append("scope")
+            return iter(["lamp", "turn_on"]), 4
+        calls.append("review")
+        assert first[0]["员工原话"] == raw
+        assert set(first[0]["登记的同类灯具"]["线灯"]) == selected
+        assert set(first[0]["将被操作的全部设备"]) == selected
+        assert set(first[0]["其余会保持原状的灯"]) == set(names) - selected
+        assert second[0] == {"员工原话": raw, "已登记灯具": names}
+        assert set(second[2]) == {frozenset(c) for k in (0, 2, 3, 4) for c in combinations(names, k)}
+        return iter([review, frozenset(menu)]), 5
+
+    def members(text, inventory, *, direction):
+        assert text == raw and inventory == names
+        action = direction()
+        return [action if name in selected else "preserve" for name in inventory], 7
+
+    result = select_power_group(raw, room, None, review_all_lamps=True, use_member_direction=True,
+                                member_batch=members, direction_pair=pair)
+    assert calls == ["scope", "review"]
+    assert result["inference_ms"] == 16
+    assert result["action"] == ("turn_on" if accepted else "clarify")
+    assert {names[int(i)] for i in result.get("members", [])} == (selected if accepted else set())
+
+
+def test_family_review_does_not_signal_the_selected_family_or_drop_candidates():
+    from home_lamp_relation import family_scope_review
+
+    names = ["桌灯1", "壁灯2", "壁灯1", "桌灯2"]
+    assert family_scope_review("原话", names, names[1:3]) == family_scope_review("原话", names, names[::3])
+    assert family_scope_review("原话", names, names[:2]) is None
+    assert family_scope_review("原话", names + ["夜灯"], names[1:3]) is None
+    assert family_scope_review("原话", names[:3] + [names[0]], names[1:3]) is None
+
+
 @pytest.mark.parametrize(("member_votes", "verification", "expected"), [
     (["turn_off", "turn_off", "preserve"], "exact", ["甲", "乙"]),
     (["turn_off", "turn_off", "preserve"], "different", []),

@@ -306,7 +306,25 @@ def select_power_group(text, snapshot, choose, *, lamp_members=False, review_all
         question = "同时检查操作清单和保持清单。这样划分房间内每一盏灯，是否与员工原话完全一致？"
         choices = {"exact": "两栏都正确。需要动的灯全部列在操作栏，要求保留的灯全部列在保持栏。",
                    "different": "至少一盏灯分错了栏，或者员工并没有明确要求现在操作这组灯。"}
-    verification, cost = choose(verification_state, question, choices)
+    review = None
+    if (member_batch and review_all_lamps and use_member_direction and direction_pair is not None
+            and members[0]["product_type"] == 3 and selected != "全部灯具"):
+        from home_lamp_relation import family_scope_review
+
+        names = [row.get("display_name", row["label"]) for row in snapshot["devices"]
+                 if row["product_type"] == 3]
+        review = family_scope_review(text, names, inventory)
+    if review is None:
+        verification, cost = choose(verification_state, question, choices)
+    else:
+        # The first question checks the proposed partition. The second has
+        # only the original words and inventory and must recover the same set.
+        menu, families = review
+        verification_state["登记的同类灯具"] = families
+        votes, cost = direction_pair((verification_state, question, choices), menu)
+        verification, independent = votes
+        if independent != frozenset(inventory):
+            verification = "different"
     elapsed += cost
     if verification != "exact":
         return {"target": "clarify", "action": "clarify", "inference_ms": elapsed}

@@ -58,6 +58,43 @@ def resolve(names, relation, reference):
     return set()
 
 
+def family_scope_review(text, names, selected):
+    """Build an independent menu without marking the proposed set as preferred.
+
+    Include every possible multi-lamp set, not just the named groups. Five
+    lamps already require more than the head's sixteen available choices.
+    """
+    if not 3 <= len(names) <= 4 or len(set(names)) != len(names):
+        return None
+    by_name = {}
+    for name in names:
+        family = re.sub(r"[\s_-]*[0-9]+$", "", name).strip()
+        if family:
+            by_name.setdefault(family, []).append(name)
+    families = {frozenset(values): key for key, values in by_name.items() if len(values) > 1}
+    if len(selected) >= len(names) or frozenset(selected) not in families:
+        return None
+    choices = {}
+    for length in range(len(names), 1, -1):
+        for group in itertools.combinations(names, length):
+            key = frozenset(group)
+            inside = "、".join(group)
+            if length == len(names):
+                description = "全部灯具（" + inside + "）"
+            elif key in families:
+                description = "所有" + families[key] + "（" + inside + "）"
+            elif length == len(names) - 1:
+                outside, = (n for n in names if n not in key)
+                description = "保留" + outside + "，改变其余灯"
+            else:
+                description = "只操作" + inside
+            choices[key] = description
+    choices[frozenset()] = "其他，单灯或不执行"
+    return ({"员工原话": text, "已登记灯具": names}, "原话要求同时操作的灯是哪一组？", choices), {
+        family: [n for n in names if n in key] for key, family in families.items()
+    }
+
+
 def subset_key(lamps, selected_labels):
     """Describe an exact subset by positions in the sorted, identified lamp inventory."""
     inventory = sorted(lamps.items())
