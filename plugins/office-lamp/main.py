@@ -2256,7 +2256,9 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
                     entry, = (e for e in context["catalog"]["scenes"] if e["id"] == result["scene_id"])
                     if purpose in ("help", "read"):
                         return chat_reply(f"「{entry['name']}」：{entry['description']}。", history_read=True)
-                    if purpose != "hold" or not office_booking.confirm_scene_now(text, entry, booking_context, policy):
+                    if purpose != "hold" or not timed_call(
+                            timings, "scene_mentor_review", office_booking.confirm_scene_now,
+                            text, entry, booking_context, policy):
                         return chat_reply("已保持设备现状。", history_read=True)
             if not with_history or not groups_enabled or not room_sample_current(snapshot):
                 return chat_reply("当前会话无法核对这套场景的设备和批量控制登记。", history_read=True)
@@ -2351,6 +2353,11 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
             offer = {"batch": plan, "raw_digest": lamp_review.raw_digest(text)}
             saved = lamp_review.lookup(policy, message, offer=offer)
             return finish_review(request, policy, message, text, history, saved)
+        if (with_history and groups_enabled and catalog_vote is not None
+                and action in ("list_devices", "read", "read_lux", "read_motion")
+                and not independent_request and not office_booking.pending_reply(history)
+                and lamp_review.interactive() and room_sample_current(snapshot)):
+            office_booking.prepare_scene_name(booking_context, policy)
         if (target, action) == ("room", "list_devices"):
             rows = snapshot["devices"]
             if snapshot.get("primary_only"):

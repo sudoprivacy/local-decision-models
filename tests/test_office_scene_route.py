@@ -950,3 +950,55 @@ def test_direct_scene_grant_respects_nonexecuting_model_decisions(employee_room,
     assert reply.content
     assert frames == ["residential.room.with_scenes.v1"]
     assert not room.questions and not room.writes
+
+
+def test_inventory_can_prepare_only_the_registered_name_without_touching_the_room(employee_room, monkeypatch):
+    from langchain_core.messages import AIMessage, HumanMessage
+    from employee_scene_plugin.office_scene_plan import direct_approval_key
+    import employee_scene_plugin as app
+    from threading import Event
+
+    room = employee_room
+    policy = enable_catalog_overlap(room)
+    entry, = policy["registered_scenes"]
+    policy["direct_scene_approvals"] = {
+        entry["id"]: direct_approval_key(policy, entry["id"], entry["revision"], entry["description"])
+    }
+    room.binding.write_text(json.dumps(policy))
+    raw = "列出这里的设备"
+    seen = []
+    ready, release = Event(), Event()
+
+    def invoke(messages, **kwargs):
+        system, original = messages
+        assert original.content == raw
+        schema, value = system.content.split("\n", 1)
+        seen.append(schema)
+        if schema == "residential.scene.catalog.v1":
+            return catalog_response(entry, raw, messages, action="delegate", scene_id=None)
+        observation = json.loads(value)
+        return AIMessage(content=json.dumps(dict(model="home-decision-9b", mode="advice", action="list_devices",
+                         target="room", inference_ms=30, executed=False, observed_at=observation["observed_at"])))
+
+    def mentor(messages, **kwargs):
+        assert messages[-1]["content"] == entry["name"]
+        ready.set()
+        assert release.wait(3)
+        return AIMessage(content="", tool_calls=[{"id": "1", "name": "start_now", "args": {}}])
+
+    room.model.invoke.side_effect = invoke
+    ctx = Mock()
+    call = ctx.model_factory.get_chat_model.return_value.bind_tools.return_value.invoke
+    call.side_effect = mentor
+    req = SimpleNamespace(model=room.model, state={"messages": [HumanMessage(content=raw, id="query")]})
+    try:
+        response = app.route(req, ctx).result[0]
+        assert "已登记设备" in response.content
+        assert ready.wait(3)
+        future, = app.office_booking._PRIMING.values()
+    finally:
+        release.set()
+    assert future.result(timeout=3)
+    assert seen == ["residential.scene.catalog.v1", "residential.room.lamp_goals.v1"]
+    assert call.call_count == 1
+    assert room.read_count == 1 and not room.writes and not room.questions

@@ -6,10 +6,12 @@ import json
 import logging
 import sqlite3
 from collections import OrderedDict
+from concurrent.futures import Future
 from contextlib import closing
+from contextvars import Context
 from dataclasses import dataclass
 from datetime import datetime
-from threading import Lock
+from threading import Lock, Thread
 from time import monotonic
 from zoneinfo import ZoneInfo
 
@@ -174,6 +176,9 @@ def mentor_chat(model, messages, schema):
 _NAME_REVIEWS = OrderedDict()
 _REVIEW_LOCK = Lock()
 _REVIEW_SECONDS = 600
+# One optional interpretation at a time, never a field command or a booking.
+_PRIMING = {}
+_NEXT_PRIME = OrderedDict()
 
 
 def _review_key(raw, scene, policy):
@@ -211,16 +216,9 @@ def _remember_review(key):
             _NAME_REVIEWS.popitem(last=False)
 
 
-def confirm_scene_now(raw, scene, context, policy):
-    """Resolve a disagreement between the scene selection and a hold vote."""
-    if context is None or context.model_factory is None:
-        return False
+def _interpret_scene_name(model, raw, scene):
     from .booking_plan import _function
 
-    model = context.model_factory.get_chat_model(policy["scene_booking"]["mentor_model"], max_retries=0)
-    key = _review_key(raw, scene, policy)
-    if key is not None and _reviewed(key):
-        return True
     messages = [
         {"role": "system", "content": "判断这句话是否明确要求现在运行所列场景。查询、讨论、等待、"
          "安排以后执行或取消时保持现场原样。只调用一个工具。\n" + json.dumps(scene, ensure_ascii=False)},
@@ -233,7 +231,84 @@ def confirm_scene_now(raw, scene, context, policy):
     if len(calls) != 1:
         return False
     call = calls[0]["function"]
-    confirmed = call["name"] == "start_now" and json.loads(call["arguments"]) == {}
+    return call["name"] == "start_now" and json.loads(call["arguments"]) == {}
+
+
+def _prime_name(factory, mentor, scene, key, pending):
+    # Only the catalog and model client enter this context. No user text, history,
+    # execution callback, approval, gateway credentials or LangGraph configuration.
+    result = None
+    try:
+        model = factory.get_chat_model(mentor, max_retries=0)
+        result = _interpret_scene_name(model, scene["name"], scene)
+        if result:
+            _remember_review(key)
+    except Exception:
+        logging.getLogger(__name__).info("Scene name preflight unavailable")
+    finally:
+        with _REVIEW_LOCK:
+            _PRIMING.pop(key, None)
+        pending.set_result(result)
+
+
+def prepare_scene_name(context, policy):
+    """After an interactive read, interpret the sole approved title off the request path."""
+    if (context is None or not policy.get("scene_booking") or not policy.get("direct_scene_approvals")
+            or policy.get("prime_scene_name_review", True) is not True):
+        return False
+    try:
+        factory = context.model_factory
+        if factory is None:
+            return False
+        scenes = catalog(policy)["scenes"]
+        if len(scenes) != 1:
+            return False
+        scene = scenes[0]
+        key = _review_key(scene["name"], scene, policy)
+        if key is None or _reviewed(key):
+            return False
+        mentor = policy["scene_booking"]["mentor_model"]
+        pending = Future()
+        worker = Thread(target=Context().run, args=(_prime_name, factory, mentor, scene, key, pending),
+                        name="office-scene-name", daemon=True)
+        with _REVIEW_LOCK:
+            now = monotonic()
+            if _PRIMING or _NEXT_PRIME.get(key, 0) > now or _NAME_REVIEWS.get(key, 0) > now:
+                return False
+            _NEXT_PRIME.pop(key, None)
+            _NEXT_PRIME[key] = now + _REVIEW_SECONDS
+            if len(_NEXT_PRIME) > 64:
+                _NEXT_PRIME.popitem(last=False)
+            _PRIMING[key] = pending
+            try:
+                worker.start()
+            except RuntimeError:
+                _PRIMING.pop(key, None)
+                raise
+        return True
+    except (AttributeError, KeyError, RuntimeError, TypeError, ValueError):
+        return False
+
+
+def confirm_scene_now(raw, scene, context, policy):
+    """Resolve a disagreement between the scene selection and a hold vote."""
+    if context is None or context.model_factory is None:
+        return False
+    model = context.model_factory.get_chat_model(policy["scene_booking"]["mentor_model"], max_retries=0)
+    key = _review_key(raw, scene, policy)
+    if key is not None:
+        with _REVIEW_LOCK:
+            pending = _PRIMING.get(key)
+        if _reviewed(key):
+            return True
+        if pending is not None:
+            try:
+                reviewed = pending.result(timeout=12)
+            except TimeoutError:
+                return False
+            if reviewed is not None:
+                return reviewed and _review_key(raw, scene, policy) == key and _reviewed(key)
+    confirmed = _interpret_scene_name(model, raw, scene)
     if confirmed and key is not None and _review_key(raw, scene, policy) == key:
         _remember_review(key)
     return confirmed

@@ -419,7 +419,10 @@ async def test_employee_booking_survives_chat_switch_and_retry(plugin, monkeypat
 
 def _registered_review(plugin):
     booking = plugin.office_booking
-    booking._NAME_REVIEWS.clear()
+    with booking._REVIEW_LOCK:
+        assert not booking._PRIMING
+        booking._NAME_REVIEWS.clear()
+        booking._NEXT_PRIME.clear()
     from importlib import import_module
     plan = import_module(f"{plugin.__name__}.office_scene_plan")
     scene = {"id": "closing", "name": "晚间闭馆", "description": "按登记计划闭馆"}
@@ -502,3 +505,117 @@ def test_scene_review_storage_is_bounded_and_contains_no_raw_text(plugin):
         booking._remember_review(bytes([k]) * 32)
     assert len(booking._NAME_REVIEWS) == 64
     assert not booking._reviewed(first)
+
+
+def test_prepare_isolated_name_only_once_and_does_not_extend_ttl(plugin, monkeypatch):
+    from contextvars import ContextVar
+    from threading import Event
+
+    booking, scene, policy, ctx, call = _registered_review(plugin)
+    now = [5.0]
+    monkeypatch.setattr(booking, "monotonic", lambda: now[0])
+    local = ContextVar("raw_turn", default=None)
+    local.set("employee utterance")
+    seen = []
+    started, release = Event(), Event()
+
+    def score(messages, *a, **kw):
+        seen.append((messages[-1], local.get()))
+        started.set()
+        assert release.wait(3)
+        return call.return_value
+
+    call.side_effect = score
+    assert booking.prepare_scene_name(ctx, policy)
+    try:
+        assert started.wait(3)
+        assert not booking.prepare_scene_name(ctx, policy)
+        key = booking._review_key(scene["name"], scene, policy)
+        future = booking._PRIMING[key]
+        assert not booking._reviewed(key)
+    finally:
+        release.set()
+    assert future.result(timeout=3)
+    assert seen == [({"role": "user", "content": scene["name"]}, None)]
+    now[0] += 599
+    assert booking.confirm_scene_now(scene["name"], scene, ctx, policy)
+    assert not booking.prepare_scene_name(ctx, policy)
+    assert call.call_count == 1
+    now[0] += 1
+    call.side_effect = None
+    call.return_value = AIMessage(content="", tool_calls=[])
+    assert not booking.confirm_scene_now(scene["name"], scene, ctx, policy)
+    assert call.call_count == 2
+
+
+@pytest.mark.parametrize("mode", ["no_booking", "disabled", "no_reuse", "revoked", "ambiguous", "no_context"])
+def test_no_background_request_without_scope(plugin, mode):
+    booking, _, policy, ctx, call = _registered_review(plugin)
+    if mode == "no_booking":
+        policy.pop("scene_booking")
+    elif mode == "disabled":
+        policy["prime_scene_name_review"] = False
+    elif mode == "no_reuse":
+        policy["reuse_scene_name_review"] = False
+    elif mode == "revoked":
+        policy["direct_scene_approvals"].clear()
+    elif mode == "ambiguous":
+        policy["registered_scenes"].append(dict(policy["registered_scenes"][0], name="另一套", id="second"))
+    else:
+        ctx = None
+    assert not booking.prepare_scene_name(ctx, policy)
+    assert not booking._PRIMING and not booking._NAME_REVIEWS and not call.called
+
+
+@pytest.mark.parametrize("mode", ["positive", "veto", "malformed", "failed", "revoked"])
+def test_first_request_can_join_preparation_without_replaying_or_enlarging_it(plugin, mode, monkeypatch):
+    from threading import Event
+
+    booking, scene, policy, ctx, call = _registered_review(plugin)
+    hold, started = Event(), Event()
+    attempts = []
+
+    def score(messages, **kw):
+        attempts.append(messages[-1]["content"])
+        started.set()
+        assert hold.wait(3)
+        if mode == "failed":
+            raise ValueError("mentor unavailable")
+        if mode == "veto":
+            return AIMessage(content="", tool_calls=[{"id": "no", "name": "leave_unchanged", "args": {}}])
+        if mode == "malformed":
+            return AIMessage(content="", tool_calls=[])
+        return call.return_value
+
+    call.side_effect = score
+    assert booking.prepare_scene_name(ctx, policy)
+    try:
+        assert started.wait(3)
+        future, = booking._PRIMING.values()
+        wait = future.result
+
+        def join(**kw):
+            if mode == "revoked":
+                policy["direct_scene_approvals"].clear()
+            hold.set()
+            return wait(**kw)
+
+        monkeypatch.setattr(future, "result", join)
+        if mode == "failed":
+            with pytest.raises(ValueError, match="mentor unavailable"):
+                booking.confirm_scene_now(scene["name"], scene, ctx, policy)
+        else:
+            assert booking.confirm_scene_now(scene["name"], scene, ctx, policy) is (mode == "positive")
+    finally:
+        hold.set()
+    assert len(attempts) == (2 if mode == "failed" else 1)
+    assert not booking.prepare_scene_name(ctx, policy)
+
+
+def test_prime_start_failure_cannot_block_a_read_or_create_a_positive(plugin, monkeypatch):
+    booking, scene, policy, ctx, call = _registered_review(plugin)
+    monkeypatch.setattr(booking.Thread, "start", Mock(side_effect=RuntimeError("thread unavailable")))
+    assert not booking.prepare_scene_name(ctx, policy)
+    assert not booking._PRIMING and not booking._NAME_REVIEWS and not call.called
+    assert booking.confirm_scene_now(scene["name"], scene, ctx, policy)
+    assert call.call_count == 1
