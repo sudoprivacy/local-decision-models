@@ -46,7 +46,7 @@ def test_raw_request_reaches_all_checks_and_cost_is_counted_once(direction, scop
     scorer = model("turn_on")
     raw = "  把落地灯点亮一下。  "
     scorer.option_votes = Mock(side_effect=[
-        (iter(["only"]), 5), (iter([("落地灯",)]), 6), (iter([direction, scope, forward, reverse]), 7),
+        (iter(["only"]), 5), (iter([("落地灯",)] * 2), 6), (iter([direction, scope, forward, reverse]), 7),
     ])
     answer = scorer.observed_room(raw, sample())
     assert answer["action"] == expected and answer["executed"] is False
@@ -57,6 +57,10 @@ def test_raw_request_reaches_all_checks_and_cost_is_counted_once(direction, scop
     calls = scorer.option_votes.call_args_list
     assert [c.args[1] for c in calls] == ["member", "member", "default"]
     assert all(state["员工原话"] == raw for c in calls for state, _, _ in c.args[0])
+    direct, reverse_order = calls[1].args[0]
+    assert direct[0]["已登记灯具"] == list(reversed(reverse_order[0]["已登记灯具"]))
+    assert direct[1] == reverse_order[1] and "不要选要求保持原状的灯" in direct[1]
+    assert direct[2].keys() == reverse_order[2].keys()
     first, independent, normal, reversed_order = calls[-1].args[0]
     assert first[0]["选中灯具"] == "落地灯"
     assert independent[0] == {"员工原话": raw}
@@ -64,10 +68,47 @@ def test_raw_request_reaches_all_checks_and_cost_is_counted_once(direction, scop
     assert list(normal[2].items()) == list(reversed(reversed_order[2].items()))
 
 
+@pytest.mark.parametrize("names", [("壁灯",), ("壁灯", "落地灯"), ("壁灯", "顶灯")])
+@pytest.mark.parametrize("action", ["turn_on", "turn_off"])
+def test_single_selection_never_becomes_a_different_lamp_or_a_group(names, action):
+    scorer = model(action)
+    scorer.choose = Mock(side_effect=[("operate", 1), (False, 2), ("B", 3), (action, 4), (action, 7)])
+    scorer.option_votes = Mock(side_effect=[
+        (iter(["only"]), 5), (iter([names, names]), 6), (iter([action, "power", "power", "power"]), 7),
+    ])
+    raw = ("只开落地灯就行，壁灯保持原样" if action == "turn_on" else "只关落地灯，壁灯不动")
+    result = scorer.observed_room(raw, sample(power=action == "turn_off"))
+    assert result["action"] == "clarify" and result["target"] is None
+    assert result["executed"] is False and "members" not in result
+    assert result["inference_ms"] == (28 if len(names) == 1 else 21)
+    assert scorer.choose.call_count == 4
+
+
+@pytest.mark.parametrize("other", [("壁灯",), ("落地灯", "顶灯"), ()])
+def test_order_dependent_single_scope_stops_before_direction(other):
+    scorer = model("turn_on")
+    scorer.option_votes = Mock(side_effect=[(iter(["only"]), 5), (iter([("落地灯",), other]), 6)])
+    result = scorer.observed_room("落地灯打开，壁灯和顶灯别动", sample())
+    assert result["action"] == "clarify" and result["target"] is None
+    assert result["executed"] is False and result["inference_ms"] == 21
+    assert scorer.choose.call_count == 4 and scorer.option_votes.call_count == 2
+
+
+def test_explicit_group_selection_still_uses_full_group_review():
+    scorer = model("turn_off")
+    scorer.choose = Mock(side_effect=[("operate", 1), (True, 2), ("lamp", 3), ("turn_off", 4), ("exact", 5)])
+    scorer.option_votes = Mock(side_effect=[(iter(["only"]), 6), (iter([("壁灯", "落地灯")]), 7)])
+    result = scorer.observed_room("落地灯和壁灯一起关掉", sample(power=True))
+    assert result["target"] == "group" and result["action"] == "turn_off"
+    assert result["members"] == ["B", "C"] and result["executed"] is False
+    assert result["inference_ms"] == 28
+    assert "exact" in scorer.choose.call_args.args[-1]
+
+
 def test_members_must_agree_on_the_selected_lamp_before_power_can_proceed():
     scorer = model("turn_on")
     scorer.option_votes = Mock(side_effect=[
-        (iter(["only"]), 5), (iter([("壁灯",)]), 6), (iter(["turn_on", "power", "power", "power"]), 7),
+        (iter(["only"]), 5), (iter([("壁灯",)] * 2), 6), (iter(["turn_on", "power", "power", "power"]), 7),
     ])
     assert scorer.observed_room("请开灯", sample())["action"] == "clarify"
 

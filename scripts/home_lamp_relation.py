@@ -48,6 +48,12 @@ def relation_questions(text, names, references):
     ]
 
 
+def operated_lamp_question(text, names, references):
+    """When the model chose inclusion, ask for the action set, not all mentions."""
+    state = {"员工原话": text, "已登记灯具": names}
+    return state, "本次要操作哪一盏、哪一类或哪几盏灯？不要选要求保持原状的灯。", references
+
+
 def resolve(names, relation, reference):
     if relation == "all":
         return set(names)

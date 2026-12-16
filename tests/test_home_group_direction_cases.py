@@ -81,6 +81,21 @@ def test_family_replays_distinguish_partial_writes_from_non_operating_intents(su
         list(suite.family_replays(pair, ("线灯1", "主灯"), "线灯"))
 
 
+def test_protected_pairs_distinguish_mentioned_lamps_from_targets(suite):
+    names = ("壁灯", "灯带1", "床头灯", "灯带2")
+    rows = list(suite.protected_pairs(names))
+    assert len({text for _, text, _, _ in rows}) == len(rows) == 32
+    for i in range(0, len(rows), 4):
+        first, reverse, both, swap = rows[i:i+4]
+        assert first[3] == reverse[3] and first[3].isdisjoint(swap[3])
+        assert first[3] | swap[3] == both[3] and len(both[3]) == 2
+        assert all(action == first[2] and all(n in text for n in both[3])
+                   for _, text, action, _ in rows[i:i+4])
+    for bad in (("A", "B"), ("A", "A", "B"), ("A", "", "B")):
+        with pytest.raises(ValueError):
+            list(suite.protected_pairs(bad))
+
+
 def test_only_exact_member_sets_and_directions_pass(suite):
     bound = {"a": "A", "b": "B", "c": "C"}
     reply = dict(action="turn_on", target="group", executed=False, members=["b", "a"])

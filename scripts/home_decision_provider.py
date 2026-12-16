@@ -514,7 +514,7 @@ class Scorer:
             elapsed += cost
             return votes, cost
 
-        def members(raw, names, *, direction=None):
+        def members(raw, names, *, direction=None, single_target=False):
             from home_room_selection import lamp_member_question, lamp_relation_vote, lamp_scope_vote
 
             choose_direction = choose if direction is None else lambda *_: (direction(), 0)
@@ -523,7 +523,7 @@ class Scorer:
                          if row["product_type"] == 3 and row.get("demo_lamp") is True]
                 demo_name = bound[0] if len(bound) == 1 else None
                 return lamp_relation_vote(raw, names, member_votes, choose_direction, demo_name=demo_name,
-                                          single_review=single_review if direction is None else None,
+                                          single_review=single_review if single_target else None,
                                           defer_reference=getattr(self.args, "defer_lamp_reference", False))
             if getattr(self.args, "scope_only_members", False):
                 return lamp_scope_vote(raw, names, member_votes, choose_direction)

@@ -124,7 +124,7 @@ def lamp_direction_vote(text, roles, elapsed, choose):
 
 def lamp_relation_vote(text, names, batch, choose, *, demo_name=None, defer_reference=False,
                        single_review=None):
-    from home_lamp_relation import reference_options, relation_questions, resolve
+    from home_lamp_relation import operated_lamp_question, reference_options, relation_questions, resolve
 
     # Keep canonical binding names for resolution; expose the registered role
     # in the two model questions that have no access to the full room snapshot.
@@ -134,6 +134,8 @@ def lamp_relation_vote(text, names, batch, choose, *, demo_name=None, defer_refe
     if references is None:
         return lamp_scope_vote(text, descriptions, batch, choose)
     questions = relation_questions(text, descriptions, references)
+    # The second question depends on the model's inclusion/exclusion decision.
+    defer_reference = defer_reference or single_review is not None
     votes, elapsed = batch(questions[:1] if defer_reference else questions)
     ordered = iter(votes)
     relation = next(ordered)
@@ -144,19 +146,24 @@ def lamp_relation_vote(text, names, batch, choose, *, demo_name=None, defer_refe
         # An exclusion can silently drop an extra lamp even after the final
         # set review. Ask the member head for the protected identities in both
         # inventory orders. The keys are canonical names, not option indices.
-        compare_exclusions = defer_reference and relation == "except" and len(names) > 2
+        check_inclusion = single_review is not None and relation == "only"
+        compare_orders = check_inclusion or (defer_reference and relation == "except" and len(names) > 2)
         if defer_reference:
             reference_specs = questions[1:]
-            if compare_exclusions:
+            if compare_orders:
                 reverse = reference_options(names[::-1], display=display)
                 if reverse is None or reverse.keys() != references.keys():
                     raise ValueError("Inconsistent lamp reference inventory")
-                reference_specs.append(relation_questions(text, descriptions[::-1], reverse)[1])
+                if check_inclusion:
+                    reference_specs = [operated_lamp_question(text, descriptions, references),
+                                       operated_lamp_question(text, descriptions[::-1], reverse)]
+                else:
+                    reference_specs.append(relation_questions(text, descriptions[::-1], reverse)[1])
             votes, cost = batch(reference_specs)
             ordered = iter(votes)
             elapsed += cost
         reference = next(ordered)
-        if compare_exclusions:
+        if compare_orders:
             other = next(ordered)
             if reference not in references or other not in references:
                 raise ValueError("Unknown lamp scope reference")
@@ -165,9 +172,9 @@ def lamp_relation_vote(text, names, batch, choose, *, demo_name=None, defer_refe
     if reference not in references:
         raise ValueError("Unknown lamp scope reference")
     members = resolve(names, relation, reference)
-    if not members:
+    if not members or (single_review is not None and len(members) != 1):
         return ["unclear"] * len(names), elapsed
-    if single_review is not None and len(members) == 1:
+    if single_review is not None:
         name, = members
         direction, cost = single_review.power(text, name)
         if direction not in ("turn_on", "turn_off", "unclear"):
@@ -570,7 +577,7 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
                        completed_power_changes=None, latest_change=None, ground_kelvin=False, choose_pair=None,
                        panel_purpose=None, lamp_members=False, member_batch=None, use_member_direction=False,
                        direct_read_target=False, group_pair=None, direction_pair=None, model_kelvin=False,
-                       compact_read=False):
+                       compact_read=False, lock_single_target=False):
     state, kinds = room_state(snapshot)
     if direct_read_target and (not include_inventory or panel_purpose != "read" or include_groups
                                or completed_power_changes is not None):
@@ -729,19 +736,28 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
     if (use_member_direction and member_batch and groups_available and kinds.get(target) == 3
             and action in ("turn_on", "turn_off")):
         # A missed group at the initial routing stage must not become a partial single write.
-        return verify_single_lamp_scope(text, snapshot, choose, member_batch, target, action, scope_ms + elapsed)
+        return verify_single_lamp_scope(text, snapshot, choose, member_batch, target, action, scope_ms + elapsed,
+                                        lock_single_target=lock_single_target)
     return {"target": target, "action": action, "inference_ms": scope_ms + elapsed}
 
 
-def verify_single_lamp_scope(text, snapshot, choose, member_batch, target, action, elapsed):
+def verify_single_lamp_scope(text, snapshot, choose, member_batch, target, action, elapsed, *, lock_single_target=False):
     lamps = [row for row in snapshot["devices"] if row["product_type"] == 3]
     names = [row.get("display_name", row["label"]) for row in lamps]
-    votes, cost = member_batch(text, names)
+    if lock_single_target:
+        votes, cost = member_batch(text, names, single_target=True)
+    else:
+        votes, cost = member_batch(text, names)
     votes = list(votes)
     elapsed += cost
     proposed = {row["label"]: role for row, role in zip(lamps, votes, strict=True) if role != "preserve"}
     if proposed == {target: action}:
         return {"target": target, "action": action, "inference_ms": elapsed}
+    if lock_single_target:
+        # Mentioned lamps can include protected ones. A review of a single
+        # action may veto it, but cannot promote it to a new group instruction.
+        # Null target makes the disagreement terminal for the employee plugin.
+        return {"target": None, "action": "clarify", "inference_ms": elapsed}
     if len(proposed) >= 2 and set(proposed.values()) == {action}:
         # The original model votes belong to this request and ordered inventory.
         # Reuse them and go through the same exact-membership review as other group requests.

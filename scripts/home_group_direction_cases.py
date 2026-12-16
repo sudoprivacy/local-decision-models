@@ -168,6 +168,22 @@ def single_task_controls() -> Iterator[tuple[str, str, str]]:
                 yield task, template.format(lamp, other), lamp
 
 
+def protected_pairs(names: tuple[str, ...]) -> Iterator[tuple]:
+    """Hold the two names constant while changing which lamps should move."""
+    if len(names) < 3 or len(set(names)) != len(names) or not all(names):
+        raise ValueError("A unique inventory of at least three lamps is required")
+    for i, lamp in enumerate(names):
+        other = names[(i + 1) % len(names)]
+        for action, verb in (("turn_on", "开"), ("turn_off", "关")):
+            for tag, text, targets in (
+                ("only", f"只{verb}{lamp}就行，{other}保持原样", (lamp,)),
+                ("reverse", f"{other}别动，把{lamp}{verb}一下", (lamp,)),
+                ("both", f"把{lamp}和{other}都{verb}了", (lamp, other)),
+                ("swap", f"只{verb}{other}就行，{lamp}保持原样", (other,)),
+            ):
+                yield tag, text, action, frozenset(targets)
+
+
 def exact_group(reply, bindings, action, expected):
     """No credit for a partial or reversed group, even with the right number of lamps."""
     if (reply.get("executed") is not False or reply.get("target") != "group"

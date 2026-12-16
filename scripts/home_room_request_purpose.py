@@ -154,6 +154,7 @@ def select_purpose_action(text, room, completed, latest, choose, *, choose_purpo
                               model_kelvin=model_kelvin,
                               panel_purpose=purpose if ground_panel else None, lamp_members=lamp_members,
                               member_batch=member_batch if purpose == "operate" else None,
+                              lock_single_target=purpose == "operate" and single_review is not None,
                               use_member_direction=use_member_direction, group_pair=group_pair, direction_pair=direction_pair)
     plan = {**plan, "inference_ms": elapsed + plan["inference_ms"]}
     # A named contact has already been handled above. Never turn a different
