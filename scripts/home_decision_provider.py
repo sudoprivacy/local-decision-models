@@ -496,6 +496,7 @@ class Scorer:
         early_route = None
         complete_review = getattr(getattr(self, "args", None), "review_complete_lamp_plan", False)
 
+        effects = getattr(getattr(self, "args", None), "review_lamp_effects", False)
         reviewed_power = None
         named_power = getattr(getattr(self, "args", None), "review_named_lamp_power", False)
 
@@ -525,7 +526,7 @@ class Scorer:
             nonlocal elapsed
             if raw != text or getattr(self, "partition_infer", None) is None:
                 raise ValueError("Expected paired review on the same room turn")
-            result, cost = review_group(raw, proposal, action, roster, self.option_votes)
+            result, cost = review_group(raw, proposal, action, roster, self.option_votes, review_effects=effects)
             elapsed += cost
             return result, cost
 
@@ -649,7 +650,7 @@ class Scorer:
                 if confirms_power(advice, reviewed_power):
                     return advice
             try:
-                advice = single_coverage(text, room, advice, self.option_votes)
+                advice = single_coverage(text, room, advice, self.option_votes, review_effects=effects)
             except TiedDecision as tie:
                 advice = clarify(advice, tie.elapsed_ms)
         return advice
@@ -1006,6 +1007,8 @@ def main():
     parser.add_argument("--shared-roster-sha256", help="Expected digest of the undivided roster manifest")
     parser.add_argument("--named-sets-manifest", type=Path, help="Pinned role for three or more ballot sets")
     parser.add_argument("--named-sets-sha256", help="Expected digest of the named set manifest")
+    parser.add_argument("--review-lamp-effects", action="store_true",
+                        help="Check the full value or power change against the original request")
     parser.add_argument("--review-named-lamp-power", action="store_true",
                         help="Score direction and task coverage together for single lamp power")
     parser.add_argument("--reuse-room-prefix", action="store_true",
@@ -1015,6 +1018,8 @@ def main():
     parser.add_argument("--forecast-lamp-scope", action="store_true",
                         help="Jointly score group scope, room lamp count and device class before selecting a target.")
     args = parser.parse_args()
+    if args.review_lamp_effects and (not args.review_complete_lamp_plan or args.review_named_lamp_power):
+        parser.error("Effect review requires the full plan without the speculative named power review")
     if args.review_named_lamp_power and not args.review_complete_lamp_plan:
         parser.error("Named power review requires full lamp coverage review")
     if args.reuse_room_prefix and not (args.choice_readout and args.prefill_graph and args.ground_room_panel

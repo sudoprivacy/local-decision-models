@@ -2,7 +2,8 @@ from copy import deepcopy
 
 import pytest
 
-from audit_lamp_value_review import classify_one, describe_goal, goal_specs, measure, power_specs
+from audit_lamp_value_review import classify_one, measure
+from home_lamp_effects import describe_goal, goal_specs, power_specs
 
 
 RAW = "  请把台灯调成六成亮。  "

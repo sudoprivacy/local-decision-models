@@ -26,10 +26,13 @@ def complete_group_specs(text, state, action):
     return audit, contrast, alternatives
 
 
-def review_group(text, state, action, roster, option_votes):
+def review_group(text, state, action, roster, option_votes, *, review_effects=False):
     specs = complete_group_specs(text, state, action)
     if Counter(roster) != Counter(specs[1][0]["房间每盏灯的拟执行动作"].keys()):
         raise ValueError("Incomplete room coverage")
+    if review_effects:
+        from home_lamp_effects import uniform_power_spec
+        specs += (uniform_power_spec(text),)
     return _review(specs, option_votes)
 
 
@@ -63,7 +66,7 @@ def single_specs(text, name, action, *, also_on=False):
     )
 
 
-def single_coverage(text, room, advice, option_votes):
+def single_coverage(text, room, advice, option_votes, *, review_effects=False):
     action = advice["action"]
     if action not in FIELDS or advice.get("target") == "group":
         return advice
@@ -73,8 +76,16 @@ def single_coverage(text, room, advice, option_votes):
     if len(rows) != 1:
         raise ValueError("Duplicate lamp")
     row = rows[0]
-    specs = single_specs(text, row.get("display_name", row["label"]), action,
-                         also_on=advice.get("same_lamp_open") is True)
+    if review_effects:
+        from home_lamp_effects import effect_specs
+
+        try:
+            specs = effect_specs(text, row, advice)
+        except (KeyError, TypeError, ValueError):
+            return clarify(advice, 0)
+    else:
+        specs = single_specs(text, row.get("display_name", row["label"]), action,
+                             also_on=advice.get("same_lamp_open") is True)
     verdict, cost = _review(specs, option_votes)
     if verdict == "exact":
         return {**advice, "inference_ms": advice["inference_ms"] + cost}
