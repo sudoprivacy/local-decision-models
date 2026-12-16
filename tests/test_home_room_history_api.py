@@ -129,3 +129,63 @@ def test_switching_on_a_dark_lamp_requires_agreement_about_power(votes, expected
     result = ground_brightness(plan, raw, room, {}, None, pair)
     assert result["action"] == expected and result["inference_ms"] == 13
     assert bool(result.get("power_confirmation_required")) == (expected == "clarify")
+
+
+@pytest.mark.parametrize("checks,expected", [
+    (("single", "single", "single"), "brighten"),
+    (("other", "single", "single"), "mixed"),
+    (("single", "other", "single"), "mixed"),
+    (("single", "single", "other"), "mixed"),
+    (("single", "single"), "clarify"),
+    (("single", "single", "unknown"), "clarify"),
+    (("single", "single", "single", "single"), "clarify"),
+])
+def test_brightness_scope_uses_full_original_request_in_one_batch(monkeypatch, checks, expected):
+    from types import SimpleNamespace
+
+    import home_room_request_purpose as purpose
+
+    raw = "  上半句，接着下半句。  "
+    snapshot = observation()
+    row = snapshot["devices"][0]
+    row["display_name"] = "书桌灯"
+    row["state"]["brightness_percent"] = 40
+    snapshot["brightness_request"] = {"step_pp": 5, "amounts": []}
+    select = Mock(return_value={"target": "A", "action": "brighten", "inference_ms": 7})
+    monkeypatch.setattr(purpose, "select_room_action", select)
+    model = object.__new__(provider.Scorer)
+    model.args = SimpleNamespace(score_request_purpose=True, review_brightness_scope=True)
+    model.choose = Mock(return_value=("operate", 3))
+    model.option_votes = Mock(return_value=(iter(("up_default", *checks)), 13))
+    reply = model.observed_room(raw, snapshot)
+    model.choose.assert_called_once()
+    model.option_votes.assert_called_once()
+    questions, role = model.option_votes.call_args.args
+    assert role == "default" and len(questions) == 4
+    assert all(state["员工原话"] == raw for state, _, _ in questions)
+    assert questions[0][0]["网关当前亮度百分比"] == 40
+    assert questions[1][0] == questions[2][0] == {"员工原话": raw}
+    assert questions[3][0] == {"员工原话": raw, "选中灯具": "书桌灯"}
+    assert reply["inference_ms"] == 23 and reply["executed"] is False
+    if expected == "brighten":
+        assert reply["action"] == "brighten" and reply["target"] == "A"
+        assert reply["room_brightness"]["goal"] == 45
+    else:
+        assert reply["action"] == "clarify" and reply["target"] is None
+        assert "room_brightness" not in reply
+        assert reply.get("request_purpose") == ("mixed" if expected == "mixed" else None)
+
+
+def test_brightness_scope_no_adjustment_does_not_consume_speculative_ties():
+    from home_room_brightness import ground_brightness
+
+    def votes():
+        yield "none"
+        raise AssertionError("unrelated speculative vote consumed")
+
+    room = observation()
+    room["devices"][0]["state"]["brightness_percent"] = 75
+    plan = {"target": "A", "action": "keep", "inference_ms": 3}
+    result = ground_brightness(plan, "不动", room, {"step_pp": 5, "amounts": []}, None,
+                               brightness_votes=lambda _: (votes(), 11))
+    assert result == {**plan, "inference_ms": 14}

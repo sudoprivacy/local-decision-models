@@ -40,6 +40,18 @@ def test_mixed_power_contrasts_keep_goals_distinct(suite):
     assert sum(action == "unclear" for _, _, action, _ in cases) == 24
 
 
+def test_brightness_scope_controls_include_both_clause_orders(suite):
+    cases = list(suite.brightness_scope_pairs())
+    assert len(cases) == len({raw for _, raw, _, _ in cases}) == 88
+    assert Counter((group, accept) for group, _, _, accept in cases) == {
+        ("initial", True): 24, ("initial", False): 24,
+        ("additional", True): 20, ("additional", False): 20,
+    }
+    assert all(name in raw for _, raw, name, _ in cases)
+    assert ("additional", "不用调整书桌灯了，只把门灯调暗一点", "门灯", True) in cases
+    assert ("additional", "查下书桌灯的亮度，门灯再调暗", "门灯", False) in cases
+
+
 def test_family_replays_distinguish_partial_writes_from_non_operating_intents(suite):
     pair = ("线灯1", "线灯2")
     other = ("壁灯", "主灯")

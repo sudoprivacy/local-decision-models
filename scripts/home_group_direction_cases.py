@@ -107,6 +107,46 @@ def family_replays(family: tuple[str, str], other: tuple[str, str], category: st
         yield "hold", f"今晚先别{word}所有{category}", "hold", frozenset()
 
 
+def brightness_scope_pairs() -> Iterator[tuple[str, str, str, bool]]:
+    """Synthetic controls for scope only. A single task can still lack a numeric goal."""
+    for lamp, other in (("主灯", "夜灯"), ("落地灯", "阅读灯"), ("射灯2", "吸顶灯"), ("玄关灯", "壁灯")):
+        for text in (
+            f"把{lamp}调暗一点",
+            f"只要把{lamp}的亮度增加十个百分点，{other}保持原样",
+            f"{lamp}亮度设成75%",
+            f"{lamp}调到原来的一半",
+            f"请把{lamp}调亮些",
+            f"麻烦{lamp}再暗一点点，其他灯别动。",
+        ):
+            yield "initial", text, lamp, True
+        for text in (
+            f"把{lamp}调暗一点再打开{other}",
+            f"先让{lamp}的亮度提高十个百分点，然后关{other}",
+            f"{lamp}设成六成亮，再把窗帘合上",
+            f"{lamp}亮度增加15%，再查一下{other}的状态",
+            f"请把{lamp}和{other}都调亮些",
+            f"麻烦{lamp}再暗一点点，还要把{other}关掉。",
+        ):
+            yield "initial", text, lamp, False
+    for lamp, other in (("书桌灯", "门灯"), ("壁灯", "台灯"), ("灯带3", "筒灯"), ("吧台灯", "门厅灯")):
+        for text, selected in (
+            (f"{lamp}的亮度减去5个点，{other}先不要动", lamp),
+            (f"不用调整{lamp}了，只把{other}调暗一点", other),
+            (f"请只调暗{lamp}，不要关闭它", lamp),
+            (f"把{lamp}的亮度从三成调到五成", lamp),
+            (f"{lamp}不要开太亮，降到百分之四十", lamp),
+        ):
+            yield "additional", text, selected, True
+        for text, selected in (
+            (f"{lamp}调亮点，再看看{other}开着没", lamp),
+            (f"{lamp}亮度调成三成，{other}也一样", lamp),
+            (f"查下{lamp}的亮度，{other}再调暗", other),
+            (f"调暗{lamp}，顺便帮我把窗帘拉上", lamp),
+            (f"我想先关掉{lamp}，然后{other}调到一半亮度", other),
+        ):
+            yield "additional", text, selected, False
+
+
 def exact_group(reply, bindings, action, expected):
     """No credit for a partial or reversed group, even with the right number of lamps."""
     if (reply.get("executed") is not False or reply.get("target") != "group"

@@ -97,7 +97,7 @@ def select_purpose_action(text, room, completed, latest, choose, *, choose_purpo
                           ground_panel=False, lamp_members=False, review_inventory=False, member_batch=None,
                           use_member_direction=False, score_reads_together=False, brightness_request=None, group_pair=None,
                           direction_pair=None, model_kelvin=False, compact_reads=False, contact_votes=None,
-                          review_mixed=False):
+                          review_mixed=False, brightness_votes=None):
     room_state(room)
     devices, receipts = indexed_power_changes(room["devices"], completed, latest)
     intent = choose_purpose or choose
@@ -173,5 +173,6 @@ def select_purpose_action(text, room, completed, latest, choose, *, choose_purpo
             return {**plan, "action": "keep"}
     if purpose == "operate" and brightness_request is not None:
         from home_room_brightness import ground_brightness
-        plan = ground_brightness(plan, text, room, brightness_request, choose, choose_pair)
+        plan = ground_brightness(plan, text, room, brightness_request, choose, choose_pair,
+                                 brightness_votes=brightness_votes)
     return ground_curtain_position(plan, text, room, intent)

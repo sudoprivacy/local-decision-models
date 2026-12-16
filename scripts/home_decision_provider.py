@@ -494,11 +494,13 @@ class Scorer:
             elapsed += cost
             return votes, cost
 
-        def member_votes(questions):
+        def batch_votes(questions, role):
             nonlocal elapsed
-            votes, cost = self.option_votes(questions, "member")
+            votes, cost = self.option_votes(questions, role)
             elapsed += cost
             return votes, cost
+
+        member_votes = partial(batch_votes, role="member")
 
         def contact_votes(questions, role):
             nonlocal elapsed
@@ -532,6 +534,8 @@ class Scorer:
                     from home_room_request_purpose import select_purpose_action
                     selected = select_purpose_action(
                         *history, brightness_request=snapshot.get("brightness_request"),
+                        brightness_votes=(partial(batch_votes, role="default")
+                                          if getattr(args, "review_brightness_scope", False) else None),
                         model_kelvin="lamp_kelvin_choices" in snapshot,
                         ground_kelvin=getattr(args, "ground_room_kelvin", False),
                         choose_purpose=partial(choose, purpose=True) if getattr(args, "purpose_adapter", None) else None,
@@ -920,6 +924,8 @@ def main():
                         help="Evaluate single-output contact requests in the employee room scoring pass.")
     parser.add_argument("--review-mixed-tasks", action="store_true",
                         help="Ask the purpose adapter about combined reads and operations before resolving one target.")
+    parser.add_argument("--review-brightness-scope", action="store_true",
+                        help="Check that one brightness change covers the request in the same batch as its quantity.")
     parser.add_argument("--ground-room-panel", action="store_true",
                         help="score the addressed panel part and desired state from the employee utterance")
     parser.add_argument("--ground-room-kelvin", action="store_true",
@@ -943,6 +949,8 @@ def main():
         parser.error("--review-room-contacts requires --ground-room-panel and --purpose-adapter")
     if args.review_mixed_tasks and not (args.purpose_adapter and args.score_request_purpose):
         parser.error("--review-mixed-tasks requires --purpose-adapter and --score-request-purpose")
+    if args.review_brightness_scope and not args.score_request_purpose:
+        parser.error("--review-brightness-scope requires --score-request-purpose")
     if args.ground_room_panel and not args.score_request_purpose:
         parser.error("--ground-room-panel requires --score-request-purpose")
     if args.purpose_adapter and not args.score_request_purpose:

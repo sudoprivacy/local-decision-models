@@ -53,7 +53,19 @@ def confirm_power_on(plan, text, choose, choose_pair):
     return result
 
 
-def ground_brightness(plan, text, room, request, choose, choose_pair=None):
+def brightness_questions(inputs):
+    """Score the quantity and the scope independently, without suggesting a second target."""
+    raw = {"员工原话": inputs["员工原话"]}
+    target = {**raw, "选中灯具": inputs["选中灯具"]}
+    return (
+        (inputs, "员工是要把最终亮度设到某个值、改变多少、还是只改变默认的一步？", MODES),
+        (raw, "原话有没有要求打开或关闭某个设备？", {"single": "没有", "other": "有"}),
+        (raw, "这句话的要求分为几种？", {"single": "只调亮度", "other": "同时开关或其他要求"}),
+        (target, "这次还要处理别的设备吗？", {"single": "不用，只调亮度", "other": "需要查询或操作别的设备"}),
+    )
+
+
+def ground_brightness(plan, text, room, request, choose, choose_pair=None, *, brightness_votes=None):
     action = plan["action"]
     if action not in ("turn_on", "brighten", "dim", "keep") or any(k in plan for k in ("room_kelvin", "room_backlight", "room_contact")):
         return plan
@@ -72,7 +84,22 @@ def ground_brightness(plan, text, room, request, choose, choose_pair=None):
     inputs = {"员工原话": text, "选中灯具": row.get("display_name") or row["label"],
               "网关当前亮度百分比": before, "家庭默认每小步百分点": step}
     elapsed = plan["inference_ms"]
-    mode, cost = choose(inputs, "员工是要把最终亮度设到某个值、改变多少、还是只改变默认的一步？", MODES)
+    questions = brightness_questions(inputs)
+    if brightness_votes is None:
+        mode, cost = choose(*questions[0])
+    else:
+        # Consume only the quantity when it rules out an adjustment. The
+        # remaining speculative votes may tie on a simple keep request.
+        votes, cost = brightness_votes(questions)
+        votes = iter(votes)
+        mode = next(votes, None)
+        if mode in MODES and mode != "none":
+            checks = tuple(votes)
+            if checks != ("single", "single", "single"):
+                result = {"action": "clarify", "target": None, "inference_ms": elapsed + cost}
+                if len(checks) == 3 and "other" in checks and set(checks) <= {"single", "other"}:
+                    result["request_purpose"] = "mixed"
+                return result
     elapsed += cost
     plan = {**plan, "inference_ms": elapsed}
     if mode == "none":
