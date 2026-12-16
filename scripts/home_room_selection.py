@@ -115,6 +115,17 @@ def lamp_direction_question(text):
     )
 
 
+def uniform_power_question(text):
+    return ({"员工原话": text}, "对要求操作的灯，用户的电源动作是？",
+            {"turn_off": "关掉", "turn_on": "打开", "unclear": "非单纯开关灯"})
+
+
+def immediate_power_question(text):
+    # The intent vote never sees the proposed action or lamp names from the plan.
+    return ({"员工原话": text}, "用户是在要求执行灯具开关，还是要求不要执行？",
+            {"no": "禁止、暂缓、仅询问，或没有执行要求", "yes": "确实要现在开灯或关灯"})
+
+
 def lamp_direction_vote(text, roles, elapsed, choose):
     direction, cost = choose(*lamp_direction_question(text))
     if direction not in {"turn_on", "turn_off", "unclear"}:
@@ -201,7 +212,7 @@ def group_device_class_question(text):
 
 
 def select_power_group(text, snapshot, choose, *, lamp_members=False, review_all_lamps=False, member_batch=None,
-                       use_member_direction=False, device_class=None, direction_pair=None):
+                       use_member_direction=False, device_class=None, direction_pair=None, review_pair=None):
     """Score all registered scopes, then score the requested action on that scope."""
     groups = room_power_groups(snapshot)
     if not groups:
@@ -210,7 +221,8 @@ def select_power_group(text, snapshot, choose, *, lamp_members=False, review_all
     if direction_pair is not None and member_batch and use_member_direction and device_class is None:
         # The operational adapter scores both questions. Read the second vote only
         # after the member adapter identifies lamps that really need a direction.
-        votes, class_ms = direction_pair(group_device_class_question(text), lamp_direction_question(text))
+        direction_spec = uniform_power_question(text) if review_all_lamps else lamp_direction_question(text)
+        votes, class_ms = direction_pair(group_device_class_question(text), direction_spec)
         votes = iter(votes)
         requested = next(votes)
         if requested == "lamp":
@@ -290,8 +302,18 @@ def select_power_group(text, snapshot, choose, *, lamp_members=False, review_all
         question = "同时检查操作清单和保持清单。这样划分房间内每一盏灯，是否与员工原话完全一致？"
         choices = {"exact": "两栏都正确。需要动的灯全部列在操作栏，要求保留的灯全部列在保持栏。",
                    "different": "至少一盏灯分错了栏，或者员工并没有明确要求现在操作这组灯。"}
-    verification, cost = choose(verification_state, question, choices)
-    elapsed += cost
+    review = review_pair or (direction_pair if review_all_lamps else None)
+    if review is not None and member_batch and use_member_direction and members[0]["product_type"] == 3:
+        votes, cost = review((verification_state, question, choices), immediate_power_question(text))
+        verification, immediate = votes
+        elapsed += cost
+        if immediate == "no":
+            return {"target": None, "action": "hold", "inference_ms": elapsed}
+        if immediate != "yes":
+            raise ValueError("Unknown group power intent")
+    else:
+        verification, cost = choose(verification_state, question, choices)
+        elapsed += cost
     if verification != "exact":
         return {"target": "clarify", "action": "clarify", "inference_ms": elapsed}
     lamp = members[0]["product_type"] == 3
@@ -688,11 +710,12 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
     if (use_member_direction and member_batch and groups_available and kinds.get(target) == 3
             and action in ("turn_on", "turn_off")):
         # A missed group at the initial routing stage must not become a partial single write.
-        return verify_single_lamp_scope(text, snapshot, choose, member_batch, target, action, scope_ms + elapsed)
+        return verify_single_lamp_scope(text, snapshot, choose, member_batch, target, action, scope_ms + elapsed,
+                                        review_pair=direction_pair if panel_purpose == "operate" else None)
     return {"target": target, "action": action, "inference_ms": scope_ms + elapsed}
 
 
-def verify_single_lamp_scope(text, snapshot, choose, member_batch, target, action, elapsed):
+def verify_single_lamp_scope(text, snapshot, choose, member_batch, target, action, elapsed, *, review_pair=None):
     lamps = [row for row in snapshot["devices"] if row["product_type"] == 3]
     names = [row.get("display_name", row["label"]) for row in lamps]
     votes, cost = member_batch(text, names)
@@ -709,7 +732,8 @@ def verify_single_lamp_scope(text, snapshot, choose, member_batch, target, actio
                 raise ValueError("Lamp scope review does not match this inventory")
             return votes, 0
 
-        group = select_power_group(text, snapshot, choose, member_batch=reviewed_members, use_member_direction=True)
+        group = select_power_group(text, snapshot, choose, member_batch=reviewed_members, use_member_direction=True,
+                                   review_pair=review_pair)
         group["inference_ms"] += elapsed
         return group
     return {"target": "clarify", "action": "clarify", "inference_ms": elapsed}
