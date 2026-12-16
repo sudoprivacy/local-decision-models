@@ -1,6 +1,9 @@
 """Inference-only vocabulary projection for the office Qwen JEV decision service."""
 
+from contextvars import ContextVar
 from functools import wraps
+
+purpose_collector = ContextVar("purpose_collector", default=None)
 
 
 def compact_choice_scores(head, projection, hidden, meta):
@@ -46,6 +49,9 @@ def enable_choice_readout(model):
         inputs["return_dict"] = True
         # The JEV head selects the last position for every left-padded row.
         hidden = core.model(*args, **inputs).last_hidden_state
+        collect = purpose_collector.get()
+        if collect is not None:
+            collect(hidden)
         return compact_choice_scores(head, projection, hidden, meta)
 
     core.forward = decision_forward

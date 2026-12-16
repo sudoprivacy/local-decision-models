@@ -237,12 +237,20 @@ def last_token_readout(model, args, kwargs):
 
 class Scorer:
     room_adapters = None
+    power_veto = None
 
     def __init__(self, args):
         from home_brightness_preview import BrightnessPreview
         from home_target_score import digest
 
         self.args = args
+        if getattr(args, "power_veto", None) is not None or getattr(args, "power_veto_sha256", None) is not None:
+            from home_power_veto import load_veto
+
+            if not all(getattr(args, key, None) for key in ("power_veto", "power_veto_sha256", "choice_readout",
+                                                            "score_request_purpose", "purpose_adapter")):
+                raise ValueError("Power veto requires a pinned projection and the original compact purpose pass")
+            self.power_veto = load_veto(args.power_veto, args.power_veto_sha256)
         self.engine = None
         self.last_use = 0
         self.brightness = BrightnessPreview(args.demo_database)
@@ -497,6 +505,17 @@ class Scorer:
         from home_room_selection import select_room_action
 
         elapsed = 0
+        features = []
+        purpose_review = False
+
+        def initial_purpose(state, question, options):
+            from home_power_veto import capture_one
+            from home_room_request_purpose import purpose_question
+
+            if (state, question, options) == purpose_question(text):
+                with capture_one(features):
+                    return choose(state, question, options, purpose=True)
+            return choose(state, question, options, purpose=True)
 
         def choose(inputs, question, options, **role):
             nonlocal elapsed
@@ -545,12 +564,14 @@ class Scorer:
                 history = (text, room, snapshot["completed_power_changes"], snapshot["latest_change"], choose)
                 if getattr(args, "score_request_purpose", False):
                     from home_room_request_purpose import select_purpose_action
+                    purpose_review = self.power_veto is not None
                     pair_options = {"room_pair": pair_factory} if getattr(args, "reuse_room_prefix", False) else {}
                     selected = select_purpose_action(
                         *history, brightness_request=snapshot.get("brightness_request"),
                         model_kelvin="lamp_kelvin_choices" in snapshot,
                         ground_kelvin=getattr(args, "ground_room_kelvin", False),
-                        choose_purpose=partial(choose, purpose=True) if getattr(args, "purpose_adapter", None) else None,
+                        choose_purpose=(initial_purpose if self.power_veto is not None else
+                                        partial(choose, purpose=True) if getattr(args, "purpose_adapter", None) else None),
                         choose_pair=paired if getattr(args, "batch_kelvin_roles", False) else None,
                         group_pair=paired if getattr(args, "batch_group_class", False) else None,
                         direction_pair=paired if getattr(args, "batch_group_direction", False) else None,
@@ -597,6 +618,10 @@ class Scorer:
                 reviewed, extra_ms = None, tie.elapsed_ms
             advice = reviewed or advice
             advice["inference_ms"] += extra_ms
+        if purpose_review:
+            from home_power_veto import review_power
+
+            return review_power(advice, features, self.power_veto)
         return advice
 
     def observed_power(self, text, obs):
@@ -901,6 +926,8 @@ def main():
     for flag in ("base-model", "adapter", "bundle", "socket", "key-file"):
         parser.add_argument("--" + flag, required=True, type=Path)
     parser.add_argument("--row-id", required=True)
+    parser.add_argument("--power-veto", type=Path, help="Optional frozen purpose abstention projection")
+    parser.add_argument("--power-veto-sha256", help="SHA-256 of the evaluated projection")
     parser.add_argument("--demo-database", type=Path, default=Path("/cache/brightness-preview.sqlite3"))
     parser.add_argument("--idle-seconds", type=int, default=900,
                         help="Seconds before releasing the checkpoint. Zero loads it at startup and keeps it resident.")
