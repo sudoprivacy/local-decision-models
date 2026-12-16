@@ -166,9 +166,17 @@ def _graph_prefill(
     initial_state=None,
     output_final_state=False,
     use_qk_l2norm_in_kernel=False,
+    *,
+    prefix_layer=None,
 ):
+    prefix = None
+    if prefix_layer is not None:
+        from compare_room_prefix import _ACTIVE
+
+        prefix = _ACTIVE.get()
+    cached = initial_state is not None or output_final_state
     if (
-        torch.is_grad_enabled() or initial_state is not None or output_final_state or chunk_size != 64
+        torch.is_grad_enabled() or (cached and prefix is None) or chunk_size != 64
         or not query.is_cuda or query.dtype != torch.bfloat16 or not 1 <= query.shape[0] <= 4
         or not 1 <= query.shape[1] <= 2048
     ):
@@ -213,6 +221,10 @@ def _graph_prefill(
     value = attn @ v_beta
     k_cumdecay = attn @ (k_beta * g.exp().unsqueeze(-1))
     last_recurrent_state = value.new_zeros((batch_size, num_heads, k_head_dim, v_head_dim))
+    if initial_state is not None:
+        if initial_state.shape != last_recurrent_state.shape or initial_state.dtype != last_recurrent_state.dtype:
+            raise ValueError("Unexpected precision or shape in GDN continuation")
+        last_recurrent_state = initial_state
     core_attn_out = torch.zeros_like(value)
 
     # for each chunk
@@ -228,10 +240,13 @@ def _graph_prefill(
             + (k_i * (g[:, :, i, -1, None] - g[:, :, i]).exp()[..., None]).transpose(-1, -2) @ v_new
         )
 
+        if prefix is not None and output_final_state:
+            prefix.save_recurrent(prefix_layer, (i + 1) * chunk_size, last_recurrent_state)
+
     core_attn_out = core_attn_out.reshape(core_attn_out.shape[0], core_attn_out.shape[1], -1, core_attn_out.shape[-1])
     core_attn_out = core_attn_out[:, :, :sequence_length]
     core_attn_out = core_attn_out.transpose(1, 2).contiguous().to(initial_dtype)
-    return core_attn_out, None
+    return core_attn_out, last_recurrent_state if output_final_state else None
 
 
 def enable_prefill_graph(model):

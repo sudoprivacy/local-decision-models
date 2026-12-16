@@ -55,3 +55,45 @@ def test_launch_diff_only_changes_the_selected_arguments(tmp_path, monkeypatch):
 def test_reject_ambiguous_or_incompatible_options(bad):
     with pytest.raises(ValueError):
         review_flags(bad)
+
+
+@pytest.mark.parametrize("missing", ["room_selection", "prefill_graph", "choice_readout", "last_token_readout",
+                                     "room_history_package", "non_boolean"])
+def test_prefix_requires_the_verified_profile(tmp_path, monkeypatch, missing):
+    env = SimpleNamespace(getuid=lambda: 123, getgid=lambda: 456, execvp=lambda *_: pytest.fail("launched"))
+    monkeypatch.setitem(main.__globals__, "os", env)
+    monkeypatch.setitem(main.__globals__, "__file__", str(tmp_path / "worker.py"))
+    config = dict(fixture="fixture", inference="inference", image="image", row_id="row",
+                  room_history_package=HISTORY, curtain_adapter="intent", member_adapter="member",
+                  room_selection=True, choice_readout=True, last_token_readout=True, prefill_graph=True,
+                  reuse_room_prefix=True)
+    if missing == "non_boolean":
+        config["reuse_room_prefix"] = "true"
+    else:
+        del config[missing]
+    (tmp_path / "worker.json").write_text(json.dumps(config), encoding="utf-8")
+    with pytest.raises(ValueError, match="prefix"):
+        main()
+
+
+def test_prefix_profile_adds_only_two_read_only_modules_and_argument(tmp_path, monkeypatch):
+    calls = []
+    env = SimpleNamespace(getuid=lambda: 123, getgid=lambda: 456, execvp=lambda _, args: calls.append(args))
+    monkeypatch.setitem(main.__globals__, "os", env)
+    monkeypatch.setitem(main.__globals__, "__file__", str(tmp_path / "worker.py"))
+    profile = dict(fixture="fixture", inference="inference", image="image", row_id="row",
+                   room_history_package=HISTORY, curtain_adapter="intent", member_adapter="member",
+                   room_selection=True, choice_readout=True, last_token_readout=True, prefill_graph=True)
+    for options in [{}, {"reuse_room_prefix": False}, {"reuse_room_prefix": True}]:
+        (tmp_path / "worker.json").write_text(json.dumps({**profile, **options}), encoding="utf-8")
+        main()
+    original, disabled, accelerated = calls
+    assert disabled == original
+    remainder = accelerated.copy()
+    remainder.remove("--reuse-room-prefix")
+    for module in ["compare_room_prefix.py", "home_room_request_purpose.py"]:
+        mount = f"type=bind,src={tmp_path / module},dst=/app/{module},readonly"
+        index = remainder.index(mount)
+        assert remainder[index - 1] == "--mount"
+        del remainder[index - 1:index + 1]
+    assert remainder == original

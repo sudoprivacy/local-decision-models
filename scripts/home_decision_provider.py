@@ -480,6 +480,10 @@ class Scorer:
             elapsed += cost
             return votes, cost
 
+        def pair_factory():
+            from compare_room_prefix import pinned_prefix_pair
+            return pinned_prefix_pair(self.engine.model)
+
         def members(raw, names, *, direction=None):
             from home_room_selection import lamp_member_question, lamp_relation_vote, lamp_scope_vote
 
@@ -504,6 +508,7 @@ class Scorer:
                 history = (text, room, snapshot["completed_power_changes"], snapshot["latest_change"], choose)
                 if getattr(args, "score_request_purpose", False):
                     from home_room_request_purpose import select_purpose_action
+                    pair_options = {"room_pair": pair_factory} if getattr(args, "reuse_room_prefix", False) else {}
                     selected = select_purpose_action(
                         *history, brightness_request=snapshot.get("brightness_request"),
                         model_kelvin="lamp_kelvin_choices" in snapshot,
@@ -519,6 +524,7 @@ class Scorer:
                         member_batch=members if getattr(args, "member_adapter", None) else None,
                         use_member_direction=(getattr(args, "scope_only_members", False)
                                               or getattr(args, "relation_members", False)),
+                        **pair_options,
                     )
                 elif review_adjustments:
                     from home_room_write_intent import select_adjustment_aware_action
@@ -902,7 +908,12 @@ def main():
                         help="Rank all registered read targets in a single V4 target vote after read intent.")
     parser.add_argument("--review-room-inventory", action="store_true",
                         help="Corroborate a possible inventory read when a V4 purpose vote selects help or hold.")
+    parser.add_argument("--reuse-room-prefix", action="store_true",
+                        help="Share identical prefixes within a serial room target/action pair")
     args = parser.parse_args()
+    if args.reuse_room_prefix and not (args.choice_readout and args.prefill_graph and args.ground_room_panel
+                                       and args.score_request_purpose and args.last_token_readout):
+        parser.error("Prefix reuse requires serial room selection, prefill graph and choice readout")
     if args.score_room_reads_together and not args.score_request_purpose:
         parser.error("--score-room-reads-together needs --score-request-purpose")
     if args.review_room_inventory and not args.score_request_purpose:

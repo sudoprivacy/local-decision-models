@@ -32,6 +32,10 @@ def main():
                                 or not config.get("member_adapter") or not config.get("curtain_adapter")):
         raise ValueError("Incomplete history-aware room profile")
     flags = review_flags(config)
+    reuse = config.get("reuse_room_prefix", False)
+    if type(reuse) is not bool or (reuse and (not history or not all(
+            config.get(k) is True for k in ("room_selection", "prefill_graph", "choice_readout", "last_token_readout")))):
+        raise ValueError("Room prefix reuse requires the history-aware serial choice and graph profile")
     socket = root / "wire" / "model.sock"
     if socket.exists():
         if not stat.S_ISSOCK(socket.lstat().st_mode):
@@ -81,6 +85,9 @@ def main():
         *([(root / history, "/opt/room-v4", False),
            (Path(config["member_adapter"]), "/fixture/lamp-members", False)]
           if history else []),
+        *([(root / "compare_room_prefix.py", "/app/compare_room_prefix.py", False),
+           (root / "home_room_request_purpose.py", "/app/home_room_request_purpose.py", False)]
+          if reuse else []),
         (root / "channel.key", "/app/channel.key", False),
         (root / "wire", "/wire", True),
         (root / "cache", "/cache", True),
@@ -144,6 +151,8 @@ def main():
         argv.append("--prefill-graph")
     if config.get("choice_readout") is True:
         argv.append("--choice-readout")
+    if reuse:
+        argv.append("--reuse-room-prefix")
     if history:
         argv.extend(["--retain-room-v3", "--score-request-purpose", "--purpose-adapter", "/fixture/curtain-intent",
                      "--member-adapter", "/fixture/lamp-members", "--relation-members", "--review-room-inventory",

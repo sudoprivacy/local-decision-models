@@ -1,6 +1,7 @@
 """Build the registered room context and score target and action without any device transport."""
 
 import re
+from contextlib import nullcontext
 from datetime import datetime
 
 # Product types and field names are from the Yeelight normalizer. A channel's
@@ -529,7 +530,7 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
                        completed_power_changes=None, latest_change=None, ground_kelvin=False, choose_pair=None,
                        panel_purpose=None, lamp_members=False, member_batch=None, use_member_direction=False,
                        direct_read_target=False, group_pair=None, direction_pair=None, model_kelvin=False,
-                       compact_read=False):
+                       compact_read=False, room_pair=None):
     state, kinds = room_state(snapshot)
     if direct_read_target and (not include_inventory or panel_purpose != "read" or include_groups
                                or completed_power_changes is not None):
@@ -611,80 +612,84 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
             return read_selected_device(text, scope, state, kinds, choose, scope_ms)
         if scope not in scopes:
             raise ValueError("unknown room scope")
-    target, elapsed = choose(inputs, question, {**devices, **SPECIAL})
-    action = target
-    declined_kelvin = False
-    if target in kinds:
-        if panel_purpose is not None and kinds[target] in (7, 13):
-            from home_room_contact import select_panel_part
+    # Scope the cache to target and action within this call. Different tokens, adapter
+    # changes, speculative batches and all subsequent calls use their full inputs.
+    use_pair = room_pair is not None and panel_purpose == "operate" and not include_inventory
+    with room_pair() if use_pair else nullcontext():
+        target, elapsed = choose(inputs, question, {**devices, **SPECIAL})
+        action = target
+        declined_kelvin = False
+        if target in kinds:
+            if panel_purpose is not None and kinds[target] in (7, 13):
+                from home_room_contact import select_panel_part
 
-            selected = select_panel_part(text, target, state["设备"][target], choose,
-                                         read_only=panel_purpose == "read")
-            selected["inference_ms"] += elapsed + scope_ms
-            return selected
-        options = {**OPERATIONS[kinds[target]], "keep": "保持当前状态", **SPECIAL}
-        context = {**inputs, "选中的设备": target}
-        question = "接下来应做什么？"
-        if kinds[target] == 3:
-            device = state["设备"][target]
-            if ground_kelvin and (model_kelvin or not OPEN_KELVIN.fullmatch(text.strip())):
-                from home_room_kelvin import select_room_kelvin
+                selected = select_panel_part(text, target, state["设备"][target], choose,
+                                             read_only=panel_purpose == "read")
+                selected["inference_ms"] += elapsed + scope_ms
+                return selected
+            options = {**OPERATIONS[kinds[target]], "keep": "保持当前状态", **SPECIAL}
+            context = {**inputs, "选中的设备": target}
+            question = "接下来应做什么？"
+            if kinds[target] == 3:
+                device = state["设备"][target]
+                if ground_kelvin and (model_kelvin or not OPEN_KELVIN.fullmatch(text.strip())):
+                    from home_room_kelvin import select_room_kelvin
 
-                decision, cost = select_room_kelvin(text, target, device, choose, choose_pair=choose_pair)
-                elapsed += cost
-                if decision is not None:
-                    declined_kelvin = decision["action"] == "other"
-                    if not declined_kelvin:
-                        return {**decision, "inference_ms": elapsed + scope_ms}
-            lamp = None if model_kelvin else named_lamp_power_observation(text, target, state["设备"])
-            power = device.get("power")
-            can_compare = power is True or (power is False and not model_kelvin and OPEN_KELVIN.fullmatch(text.strip()))
-            if setting and target == named and device["在线"] is True and can_compare:
-                name, prop, goal = setting
-                current = device.get(prop)
-                brightness = prop == "brightness_percent"
-                if type(current) is int and (1 <= current <= 100 if brightness else 2700 <= current <= 6500):
-                    metric = "亮度（百分比）" if brightness else "色温（开尔文）"
-                    context = {"用户原话": text, "设备": name, "属性": metric, "当前数值": current, "目标数值": goal}
-                    question = "比较这盏灯的当前值和目标值，应采取哪个动作？"
+                    decision, cost = select_room_kelvin(text, target, device, choose, choose_pair=choose_pair)
+                    elapsed += cost
+                    if decision is not None:
+                        declined_kelvin = decision["action"] == "other"
+                        if not declined_kelvin:
+                            return {**decision, "inference_ms": elapsed + scope_ms}
+                lamp = None if model_kelvin else named_lamp_power_observation(text, target, state["设备"])
+                power = device.get("power")
+                can_compare = power is True or (power is False and not model_kelvin and OPEN_KELVIN.fullmatch(text.strip()))
+                if setting and target == named and device["在线"] is True and can_compare:
+                    name, prop, goal = setting
+                    current = device.get(prop)
+                    brightness = prop == "brightness_percent"
+                    if type(current) is int and (1 <= current <= 100 if brightness else 2700 <= current <= 6500):
+                        metric = "亮度（百分比）" if brightness else "色温（开尔文）"
+                        context = {"用户原话": text, "设备": name, "属性": metric, "当前数值": current, "目标数值": goal}
+                        question = "比较这盏灯的当前值和目标值，应采取哪个动作？"
+                        options = {
+                            ("brighten" if brightness else "cooler"): ("提高亮度" if brightness else "提高色温，调冷"),
+                            ("dim" if brightness else "warmer"): ("降低亮度" if brightness else "降低色温，调暖"),
+                            "keep": "当前数值等于目标数值，保持不变",
+                            "clarify": "用户没有说清楚要调整的属性或目标值",
+                        }
+                elif lamp is not None:
+                    context = lamp
+                    question = "根据原话和这盏灯的当前电源状态，应如何处理？"
                     options = {
-                        ("brighten" if brightness else "cooler"): ("提高亮度" if brightness else "提高色温，调冷"),
-                        ("dim" if brightness else "warmer"): ("降低亮度" if brightness else "降低色温，调暖"),
-                        "keep": "当前数值等于目标数值，保持不变",
-                        "clarify": "用户没有说清楚要调整的属性或目标值",
+                        "turn_on": "将这盏灯的电源从关改为开",
+                        "turn_off": "将这盏灯的电源从开改为关",
+                        "keep": "当前电源已处于要求的状态，保持不变",
+                        "clarify": "请用户明确所需操作",
                     }
-            elif lamp is not None:
-                context = lamp
-                question = "根据原话和这盏灯的当前电源状态，应如何处理？"
-                options = {
-                    "turn_on": "将这盏灯的电源从关改为开",
-                    "turn_off": "将这盏灯的电源从开改为关",
-                    "keep": "当前电源已处于要求的状态，保持不变",
-                    "clarify": "请用户明确所需操作",
-                }
-        elif backlight and kinds[target] in (7, 13):
-            device = state["设备"][target]
-            # A request about indicator lighting must never choose a load contact.
-            options = {**BACKLIGHT_OPERATIONS, "keep": "保持当前背光", **SPECIAL}
-            if type(device.get("backlight_on")) is bool:
-                context = {"用户原话": text, "选中的设备": target, "背光当前开启": device["backlight_on"]}
-                question = "根据原话和当前背光状态，应如何处理这个设备的背光？"
-            else:
-                options = {"read": "查询背光状态", **SPECIAL}
-        elif kinds[target] in (7, 13):
-            contact = contact_observation(text, target, kinds[target], state["设备"][target])
-            if contact is not None:
-                context = contact
-                question = "根据原话和当前触点状态，下一步应如何处理这一通道？"
-                options.update(
-                    close_contact="将指定通道的触点从断开改为闭合",
-                    open_contact="将指定通道的触点从闭合改为断开",
-                    keep="当前触点已处于要求的状态，保持不变",
-                )
-        action, t = choose(context, question, options)
-        if declined_kelvin and action in ("warmer", "cooler"):
-            action = "clarify"
-        elapsed += t
+            elif backlight and kinds[target] in (7, 13):
+                device = state["设备"][target]
+                # A request about indicator lighting must never choose a load contact.
+                options = {**BACKLIGHT_OPERATIONS, "keep": "保持当前背光", **SPECIAL}
+                if type(device.get("backlight_on")) is bool:
+                    context = {"用户原话": text, "选中的设备": target, "背光当前开启": device["backlight_on"]}
+                    question = "根据原话和当前背光状态，应如何处理这个设备的背光？"
+                else:
+                    options = {"read": "查询背光状态", **SPECIAL}
+            elif kinds[target] in (7, 13):
+                contact = contact_observation(text, target, kinds[target], state["设备"][target])
+                if contact is not None:
+                    context = contact
+                    question = "根据原话和当前触点状态，下一步应如何处理这一通道？"
+                    options.update(
+                        close_contact="将指定通道的触点从断开改为闭合",
+                        open_contact="将指定通道的触点从闭合改为断开",
+                        keep="当前触点已处于要求的状态，保持不变",
+                    )
+            action, t = choose(context, question, options)
+            if declined_kelvin and action in ("warmer", "cooler"):
+                action = "clarify"
+            elapsed += t
     if (use_member_direction and member_batch and groups_available and kinds.get(target) == 3
             and action in ("turn_on", "turn_off")):
         # A missed group at the initial routing stage must not become a partial single write.
