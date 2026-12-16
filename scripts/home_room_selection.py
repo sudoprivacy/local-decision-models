@@ -158,6 +158,38 @@ def family_scope_questions(raw, names):
     ]
 
 
+def scope_intent_questions(raw, families):
+    """Review who should act and whether the scope is a class or the entire room."""
+    state = {"员工原话": raw}
+    return [
+        (state, "请判断用户的说话目的。",
+         {"yes": "命令你控制设备", "no": "请你向他人传话", "other": "咨询或其他用途"}),
+        (state, "你是屋里的灯光控制器，这句话是说给谁执行的？",
+         {"other": "没有现在的操作任务", "yes": "你这个控制器", "no": "其他人"}),
+        (state, "该由谁现在去操作灯？",
+         {"yes": "由你这个设备助手直接控制", "other": "现在没有要求任何人操作", "relay": "用户、同事、前台等其他人"}),
+        (state, "用户提及的灯具类别是哪种？",
+         {"family": "、".join(families), "room": "灯或照明，未单独指定种类"}),
+    ]
+
+
+def review_whole_scope(text, names, reference, action, *, intent_votes, agree, paired):
+    """A class vote may veto an all-room proposal, never supply missing members."""
+    families = catalog_families(names)
+    if not families:
+        return None, 0
+    votes, elapsed = intent_votes(scope_intent_questions(text, families))
+    purpose, actor, now, scope = votes
+    if (purpose, actor, now) != ("yes", "yes", "yes"):
+        return (), elapsed
+    if scope == "room" and not reference:
+        return None, elapsed
+    if scope != "family" or reference not in families.values():
+        return (), elapsed
+    selected, extra = verify_family(text, names, reference, action, agree, paired)
+    return selected, elapsed + extra
+
+
 def verify_family(text, names, reference, action, agree, paired):
     """Resolve a conflict between all-room scope and a named family, never a larger set."""
     if reference not in catalog_families(names).values():
@@ -206,7 +238,7 @@ def lamp_relation_vote(text, names, batch, choose, *, demo_name=None, defer_refe
         return ["unclear"] * len(names), elapsed
     roles = ["included" if name in members else "unchanged" for name in names]
     actions, elapsed = lamp_direction_vote(text, roles, elapsed, choose)
-    if relation == "all" and reference and review_family is not None and actions[0] in ("turn_on", "turn_off"):
+    if relation == "all" and review_family is not None and not defer_reference and actions[0] in ("turn_on", "turn_off"):
         selected, cost = review_family(text, names, reference, actions[0])
         elapsed += cost
         if selected is not None:

@@ -563,10 +563,16 @@ class Scorer:
                 if (direction is not None and getattr(self.args, "review_named_family", False)
                         and self.power_veto is not None and self.utterance_readouts is not None):
                     from home_power_veto import agrees_on_power
-                    from home_room_selection import verify_family
+                    from home_room_selection import review_whole_scope
 
                     agree = partial(agrees_on_power, features, self.power_veto, self.utterance_readouts)
-                    review = partial(verify_family, agree=agree, paired=paired)
+                    def intent_votes(questions):
+                        nonlocal elapsed
+                        votes, cost = self.option_votes(questions, "purpose")
+                        elapsed += cost
+                        return votes, cost
+
+                    review = partial(review_whole_scope, intent_votes=intent_votes, agree=agree, paired=paired)
                 return lamp_relation_vote(raw, names, member_votes, choose_direction, demo_name=demo_name,
                                           defer_reference=getattr(self.args, "defer_lamp_reference", False),
                                           review_family=review)
@@ -996,7 +1002,7 @@ def main():
     parser.add_argument("--batch-group-direction", action="store_true",
                         help="Score group device class and uniform lamp power direction together")
     parser.add_argument("--review-named-family", action="store_true",
-                        help="Cross-check an all-room vote that also names a complete family of lamps")
+                        help="Review the requested actor and scope before accepting all-room lamp votes")
     parser.add_argument("--batch-kelvin-roles", action="store_true",
                         help="Score the two independent Kelvin questions in one model forward.")
     parser.add_argument("--score-room-reads-together", action="store_true",

@@ -8,7 +8,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
 from home_lamp_catalog_probe import contrasts, delegated_and_direct, families, questions
-from home_room_selection import lamp_relation_vote, select_power_group, verify_family
+from home_room_selection import lamp_relation_vote, review_whole_scope, select_power_group, verify_family
 
 
 def test_catalog_options_are_prompt_independent_and_have_the_same_domain():
@@ -101,7 +101,7 @@ def test_reconciled_family_requires_unchanged_scope_review_and_direction(directi
         assert set(plan["members"]) == {n + "标签" for n in FAMILY}
 
 
-@pytest.mark.parametrize("relation,ref", [("all", ()), ("none", FAMILY), ("only", FAMILY), ("except", FAMILY)])
+@pytest.mark.parametrize("relation,ref", [("none", FAMILY), ("only", FAMILY), ("except", FAMILY)])
 def test_no_conflict_does_not_consume_an_extra_review(relation, ref):
     def baseline(_):
         return iter([relation, ref]), 3
@@ -126,3 +126,65 @@ def test_delegation_holdout_has_matched_targets_and_directions():
     for block in range(0, len(rows), 24):
         assert len({tag for tag, _ in rows[block:block + 8]}) == 1
         assert all(tag == "no" for tag, _ in rows[block + 8:block + 24])
+
+
+@pytest.mark.parametrize("answers,reference,expected,ms", [
+    (["yes", "yes", "yes", "family"], FAMILY, FAMILY, 23),
+    (["yes", "yes", "yes", "room"], (), None, 10),
+    (["yes", "yes", "yes", "family"], (), (), 10),
+    (["yes", "yes", "yes", "family"], ("吊灯1",), (), 10),
+    (["yes", "yes", "yes", "room"], FAMILY, (), 10),
+    (["yes", "yes", "yes", "unknown"], (), (), 10),
+    (["no", "yes", "yes", "family"], FAMILY, (), 10),
+    (["yes", "no", "yes", "family"], FAMILY, (), 10),
+    (["yes", "yes", "relay", "room"], (), (), 10),
+])
+def test_review_constrains_scope_and_direct_intent(answers, reference, expected, ms):
+    raw = "  任意原话  "
+
+    def purpose(specs):
+        assert len(specs) == 4 and all(q[0] == {"员工原话": raw} for q in specs)
+        assert specs[-1][2]["family"] == "吊灯"
+        return iter(answers), 10
+
+    paired = Mock(return_value=(iter([FAMILY, FAMILY]), 13))
+    actual = review_whole_scope(raw, NAMES, reference, "turn_on", intent_votes=purpose,
+                                agree=lambda _: True, paired=paired)
+    assert actual == (expected, ms)
+    assert paired.call_count == int(ms == 23)
+
+
+def test_all_without_reference_cannot_ignore_a_class_conflict():
+    called = Mock(return_value=((), 10))
+    result = lamp_relation_vote("原话", NAMES, lambda _: (iter(["all", ()]), 5), lambda *_: ("turn_on", 4),
+                                review_family=called)
+    assert result == (["unclear"] * 4, 19)
+    called.assert_called_once_with("原话", NAMES, (), "turn_on")
+
+
+def test_no_named_subset_does_not_run_the_actor_head():
+    unexpected = Mock(side_effect=AssertionError("no registered family to review"))
+    assert review_whole_scope("打开所有灯", ["窗边灯", "阅读灯"], (), "turn_on",
+                              intent_votes=unexpected, agree=unexpected, paired=unexpected) == (None, 0)
+    unexpected.assert_not_called()
+
+
+def test_deferred_reference_never_triggers_the_new_check():
+    unexpected = Mock(side_effect=AssertionError("no reference computed"))
+    chosen, elapsed = lamp_relation_vote(
+        "原话", NAMES, lambda questions: (iter(["all"]), 5), lambda *_: ("turn_off", 4),
+        defer_reference=True, review_family=unexpected,
+    )
+    assert chosen == ["turn_off"] * 4
+    assert elapsed == 9
+    unexpected.assert_not_called()
+
+
+def test_family_actor_vote_cannot_create_a_new_reference():
+    wrong = Mock(return_value=(("桌灯", "壁灯"), 10))
+    chosen, elapsed = lamp_relation_vote(
+        "原话", NAMES, lambda _: (iter(["all", FAMILY]), 5), lambda *_: ("turn_on", 4),
+        review_family=wrong,
+    )
+    assert chosen == ["unclear"] * 4
+    assert elapsed == 19
