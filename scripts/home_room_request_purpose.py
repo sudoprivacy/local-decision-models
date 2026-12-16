@@ -22,6 +22,65 @@ def purpose_question(text):
     return {"员工原话": text}, "这一轮交付什么才算完成员工的原话？", PURPOSES
 
 
+def scene_name_questions(raw, scenes):
+    """Supply competing verbatim spans. Text matching alone never selects a scene."""
+    names = [scene["name"] for scene in scenes]
+    matches = [i for i, name in enumerate(names) if name in raw]
+    if len(matches) != 1:
+        return None
+    index, = matches
+    name = names[index]
+    if raw.count(name) != 1:
+        return None
+    start = raw.index(name)
+    end = start + len(name)
+    spans = {name: name}
+    for size in range(1, 6):
+        for phrase in (raw[start:end + size], raw[max(0, start - size):end]):
+            spans[phrase] = phrase
+    spans[None] = "没有明确指定执行的场景名称"
+    state = {"用户原话": raw, "本地登记场景": names}
+    specs = [
+        (state, "用户明确点名了哪个已登记的场景？", {**dict(enumerate(names)), -1: "都不是或没有指定"}),
+        (state, "助手应该如何处理用户的本次请求？",
+         {"text": "传话或者写文字", "modify": "设置修改或者预约", "query": "查询咨询或解释",
+          "none": "其他或不要执行", "yes": "立刻执行用户指定的整个场景"}),
+        ({"用户原话": raw}, "原话里说出的完整场景名称是哪一个？注意区分名称和前后动词、语气词。", spans),
+        ({"用户原话": raw, "候选登记名称": name}, "用户要求的场景全名与登记名称完全一致吗？",
+         {"exact": "场景名称完全一致", "other": "名字只是相似、包含其他限定或没有指定"}),
+        ({"员工原话": raw, "已登记的场景名称": names}, "员工这句话中说的场景名是哪个？",
+         {**{i: "「" + n + "」" for i, n in enumerate(names)}, -1: "其他名称或无法确认"}),
+    ]
+    return index, specs
+
+
+def ground_scene_selection(raw, scenes, action, proposed, batch):
+    """Review an immediate scene intent, before any execution or booking logic."""
+    if action not in {"run_scene", "clarify_scene"}:
+        return action, proposed, 0
+    evidence = scene_name_questions(raw, scenes)
+    if not evidence:
+        return "clarify_scene", None, 0
+    index, specs = evidence
+    scene = scenes[index]
+    if action == "run_scene":
+        if proposed != scene["id"]:
+            return "clarify_scene", None, 0
+        # The original name-only request still has its dedicated second check.
+        if raw == scene["name"]:
+            return action, proposed, 0
+    else:
+        # A recovered name must never send a request straight into scheduling.
+        specs.append(purpose_question(raw))
+    votes, cost = batch(specs, "purpose")
+    required = [index, "yes", scene["name"], "exact", index]
+    if action == "clarify_scene":
+        required.append("operate")
+    if list(votes) != required:
+        return "clarify_scene", None, cost
+    return "run_scene", scene["id"], cost
+
+
 def inventory_question(text):
     return {"员工原话": text}, "员工希望现在收到这里实际登记的设备清单吗？", {
         True: "需要查看本房间实际有哪些设备、可用设备或设备种类",

@@ -97,3 +97,33 @@ def test_prefix_profile_adds_only_two_read_only_modules_and_argument(tmp_path, m
         assert remainder[index - 1] == "--mount"
         del remainder[index - 1:index + 1]
     assert remainder == original
+
+
+@pytest.mark.parametrize("missing", ["room_history_package", "curtain_adapter", "scene_intent_adapter", "non_boolean"])
+def test_scene_name_review_requires_both_adapters(tmp_path, monkeypatch, missing):
+    config = dict(fixture="fixture", inference="engine", room_history_package=HISTORY, curtain_adapter="purpose",
+                  member_adapter="member", scene_intent_adapter="scene", ground_scene_name=True)
+    if missing == "non_boolean":
+        config["ground_scene_name"] = 1
+    else:
+        config.pop(missing)
+    monkeypatch.setitem(main.__globals__, "__file__", str(tmp_path / "worker.py"))
+    (tmp_path / "worker.json").write_text(json.dumps(config), encoding="utf-8")
+    with pytest.raises(ValueError, match="(history-aware|Scene name review)"):
+        main()
+
+
+def test_scene_name_review_is_opt_in_and_does_not_change_original_profile(tmp_path, monkeypatch):
+    calls = []
+    env = SimpleNamespace(getuid=lambda: 123, getgid=lambda: 456, execvp=lambda name, args: calls.append(args))
+    monkeypatch.setitem(main.__globals__, "os", env)
+    monkeypatch.setitem(main.__globals__, "__file__", str(tmp_path / "worker.py"))
+    profile = dict(fixture="fixture", inference="inference", image="image-digest", row_id="row",
+                   room_history_package=HISTORY, curtain_adapter="intent", member_adapter="member",
+                   score_room_reads_together=True, scene_intent_adapter="scenes", room_selection=True)
+    for change in ({}, {"ground_scene_name": False}, {"ground_scene_name": True}):
+        (tmp_path / "worker.json").write_text(json.dumps({**profile, **change}), encoding="utf-8")
+        main()
+    old, disabled, enabled = calls
+    assert old == disabled and "--ground-scene-name" not in old
+    assert enabled == [*old, "--ground-scene-name"]

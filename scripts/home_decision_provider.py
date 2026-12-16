@@ -382,17 +382,35 @@ class Scorer:
     def registered_scene(self, text, catalog):
         from home_registered_scene import scene_route
 
+        tied = False
+
         def choose(role, state, question, options):
+            nonlocal tied
             votes, elapsed = self.option_votes(((state, question, options),), role)
             try:
                 return next(votes), elapsed
             except TiedDecision:
+                tied = True
                 return None, elapsed
 
         intent_role = "scene_intent" if getattr(self.args, "scene_intent_adapter", None) is not None else "default"
         action, scene_id, elapsed = scene_route(
             text, catalog["scenes"], partial(choose, "default"), choose_intent=partial(choose, intent_role),
         )
+        if getattr(self.args, "ground_scene_name", False) and not tied:
+            from home_room_request_purpose import ground_scene_selection
+
+            def review(specs, role):
+                votes, cost = self.option_votes(specs, role)
+                try:
+                    return list(votes), cost
+                except TiedDecision:
+                    return [], cost
+
+            action, scene_id, extra = ground_scene_selection(
+                text, catalog["scenes"], action, scene_id, review,
+            )
+            elapsed += extra
         return {"mode": "advice", "model": MODEL, "revision": catalog["revision"], "scene_id": scene_id,
                 "action": action,
                 "inference_ms": elapsed, "executed": False}
@@ -994,7 +1012,11 @@ def main():
                         help="Corroborate a possible inventory read when a V4 purpose vote selects help or hold.")
     parser.add_argument("--reuse-room-prefix", action="store_true",
                         help="Share identical prefixes within a serial room target/action pair")
+    parser.add_argument("--ground-scene-name", action="store_true",
+                        help="Check the complete scene title, intended actor and immediate purpose")
     args = parser.parse_args()
+    if args.ground_scene_name and not (args.scene_intent_adapter and args.purpose_adapter):
+        parser.error("--ground-scene-name requires the scene intent and purpose adapters")
     if args.reuse_room_prefix and not (args.choice_readout and args.prefill_graph and args.ground_room_panel
                                        and args.score_request_purpose and args.last_token_readout):
         parser.error("Prefix reuse requires serial room selection, prefill graph and choice readout")

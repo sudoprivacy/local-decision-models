@@ -7,7 +7,6 @@ import re
 import stat
 from pathlib import Path
 
-
 POWER_VIEWS = ("decision", "utterance_end", "utterance_mean")
 POWER_MODULES = ("home_power_veto.py", "home_power_purpose_probe.py", "home_utterance_pool.py")
 
@@ -63,6 +62,9 @@ def main():
     if history is not None and (not re.fullmatch(r"room-v4-[0-9a-f]{64}", history)
                                 or not config.get("member_adapter") or not config.get("curtain_adapter")):
         raise ValueError("Incomplete history-aware room profile")
+    grounding = config.get("ground_scene_name", False)
+    if type(grounding) is not bool or (grounding and not (history and config.get("scene_intent_adapter"))):
+        raise ValueError("Scene name review requires a room profile with scene and purpose adapters")
     flags = review_flags(config)
     reuse = config.get("reuse_room_prefix", False)
     if type(reuse) is not bool or (reuse and (not history or not all(
@@ -198,6 +200,8 @@ def main():
         argv.extend(["--curtain-adapter", "/fixture/curtain-intent"])
     if config.get("scene_intent_adapter"):
         argv.extend(["--scene-intent-adapter", "/fixture/scene-intent"])
+    if grounding:
+        argv.append("--ground-scene-name")
     argv.extend(power_flags)
     os.execvp(argv[0], argv)
 
