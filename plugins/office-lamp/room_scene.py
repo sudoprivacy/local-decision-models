@@ -5,7 +5,7 @@ import json
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from itertools import groupby
-from time import perf_counter_ns
+from time import perf_counter_ns, sleep
 from contextlib import closing
 from datetime import datetime, timedelta
 
@@ -146,7 +146,7 @@ def run(policy, message, approved, *, read, fresh, score, write, write_lamps=Non
 
         def observe(phase):
             nonlocal last_sample, received_ns
-            for _ in range(2):
+            for attempt_number in range(2):
                 server_ms = {}
                 begin = perf_counter_ns()
                 try:
@@ -166,6 +166,11 @@ def run(policy, message, approved, *, read, fresh, score, write, write_lamps=Non
                     break
                 if submitted and stamp > last_sample and stamp >= earliest_after_dispatch:
                     break
+                if attempt_number == 0:
+                    # Two immediate reads can land on the same Windows clock tick.
+                    # Wait before the one existing retry. Never replay the field action
+                    # or accept a sample that predates dispatch.
+                    sleep(0.020)
             else:
                 report["observation_order_failed"] = True
                 raise ValueError("Room observation predates the scene step")

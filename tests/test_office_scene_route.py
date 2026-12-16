@@ -581,6 +581,31 @@ def test_scene_keeps_original_values_before_first_field_request(employee_room):
     assert "initial" not in result
 
 
+def test_scene_does_not_exhaust_its_only_reread_on_the_same_clock_tick(employee_room, monkeypatch):
+    from employee_scene_plugin import room_scene
+    room = employee_room
+    samples, waits = [], []
+    origin = datetime.now(UTC)
+
+    def sample_time():
+        # Keep the reader's clock on its initial tick until the retry yields.
+        if not waits:
+            samples.append(len(room.writes))
+            return origin.isoformat()
+        return datetime.now(UTC).isoformat()
+
+    def advance(delay):
+        assert 0.016 <= delay <= 0.025
+        waits.append(len(room.writes))
+        time.sleep(delay)
+
+    room.sample_time = sample_time
+    monkeypatch.setattr(room_scene, "sleep", advance)
+    report = room.submit().response_metadata["office_scene"]
+    assert samples[-1] == 1 and waits[0] == 1
+    assert report["complete"] and report["verified_writes"] == len(room.writes) == 12
+
+
 def test_scene_repeats_only_the_read_when_source_returns_one_old_sample(employee_room):
     room = employee_room
     stamps = []
