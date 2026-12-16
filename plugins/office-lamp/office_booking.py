@@ -5,9 +5,12 @@ import hashlib
 import json
 import logging
 import sqlite3
+from collections import OrderedDict
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime
+from threading import Lock
+from time import monotonic
 from zoneinfo import ZoneInfo
 
 from openai import APIError
@@ -166,6 +169,48 @@ def mentor_chat(model, messages, schema):
     ]
 
 
+# A catalog name can require the identical mentor interpretation on every use.
+# Only its interpretation is reusable. Never store a plan, device state or permission.
+_NAME_REVIEWS = OrderedDict()
+_REVIEW_LOCK = Lock()
+_REVIEW_SECONDS = 600
+
+
+def _review_key(raw, scene, policy):
+    if (policy.get("reuse_scene_name_review", True) is not True or not isinstance(raw, str)
+            or not raw or raw != scene.get("name") or not policy.get("direct_scene_approvals")):
+        return None
+    from .office_scene_plan import approved_directly
+
+    visible = catalog(policy)
+    matches = [item for item in visible["scenes"] if item == scene]
+    if len(matches) != 1:
+        return None
+    entry, = (item for item in policy["registered_scenes"] if item["id"] == scene["id"])
+    approval = {"scene_id": entry["id"], "plan_revision": entry["revision"], "description": entry["description"]}
+    if not approved_directly(policy, approval):
+        return None
+    identity = [policy["actor"], policy["thread"], policy["scene_booking"]["mentor_model"],
+                visible["revision"], scene, raw]
+    return hashlib.sha256(json.dumps(identity, sort_keys=True, ensure_ascii=False).encode()).digest()
+
+
+def _reviewed(key):
+    with _REVIEW_LOCK:
+        now = monotonic()
+        while _NAME_REVIEWS and next(iter(_NAME_REVIEWS.values())) <= now:
+            _NAME_REVIEWS.popitem(last=False)
+        return key in _NAME_REVIEWS
+
+
+def _remember_review(key):
+    with _REVIEW_LOCK:
+        _NAME_REVIEWS.pop(key, None)
+        _NAME_REVIEWS[key] = monotonic() + _REVIEW_SECONDS
+        while len(_NAME_REVIEWS) > 64:
+            _NAME_REVIEWS.popitem(last=False)
+
+
 def confirm_scene_now(raw, scene, context, policy):
     """Resolve a disagreement between the scene selection and a hold vote."""
     if context is None or context.model_factory is None:
@@ -173,6 +218,9 @@ def confirm_scene_now(raw, scene, context, policy):
     from .booking_plan import _function
 
     model = context.model_factory.get_chat_model(policy["scene_booking"]["mentor_model"], max_retries=0)
+    key = _review_key(raw, scene, policy)
+    if key is not None and _reviewed(key):
+        return True
     messages = [
         {"role": "system", "content": "判断这句话是否明确要求现在运行所列场景。查询、讨论、等待、"
          "安排以后执行或取消时保持现场原样。只调用一个工具。\n" + json.dumps(scene, ensure_ascii=False)},
@@ -185,7 +233,10 @@ def confirm_scene_now(raw, scene, context, policy):
     if len(calls) != 1:
         return False
     call = calls[0]["function"]
-    return call["name"] == "start_now" and json.loads(call["arguments"]) == {}
+    confirmed = call["name"] == "start_now" and json.loads(call["arguments"]) == {}
+    if confirmed and key is not None and _review_key(raw, scene, policy) == key:
+        _remember_review(key)
+    return confirmed
 
 
 async def handle(turn, request, context, run_config):

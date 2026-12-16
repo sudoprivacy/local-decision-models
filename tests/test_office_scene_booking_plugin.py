@@ -415,3 +415,90 @@ async def test_employee_booking_survives_chat_switch_and_retry(plugin, monkeypat
         await manager.shutdown()
         await asyncio.sleep(0)
         db.close()
+
+
+def _registered_review(plugin):
+    booking = plugin.office_booking
+    booking._NAME_REVIEWS.clear()
+    from importlib import import_module
+    plan = import_module(f"{plugin.__name__}.office_scene_plan")
+    scene = {"id": "closing", "name": "晚间闭馆", "description": "按登记计划闭馆"}
+    entry = dict(scene, revision="d" * 64, steps=[])
+    policy = {"actor": "a", "thread": "t", "registered_scenes": [entry],
+              "scene_booking": {"mentor_model": "local/mentor"}}
+    policy["direct_scene_approvals"] = {scene["id"]: plan.direct_approval_key(
+        policy, entry["id"], entry["revision"], entry["description"])}
+    ctx = Mock()
+    call = ctx.model_factory.get_chat_model.return_value.bind_tools.return_value.invoke
+    call.return_value = AIMessage(content="", tool_calls=[{"name": "start_now", "args": {}, "id": "fresh"}])
+    return booking, scene, policy, ctx, call
+
+
+def test_scene_name_review_is_short_lived_and_cannot_extend_itself(plugin, monkeypatch):
+    booking, scene, policy, ctx, call = _registered_review(plugin)
+    now = [10.]
+    monkeypatch.setattr(booking, "monotonic", lambda: now[0])
+    assert booking.confirm_scene_now(scene["name"], scene, ctx, policy)
+    call.return_value = AIMessage(content="", tool_calls=[{"name": "leave_unchanged", "args": {}, "id": "veto"}])
+    now[0] += booking._REVIEW_SECONDS - 0.5
+    assert booking.confirm_scene_now(scene["name"], scene, ctx, policy)
+    assert not booking.confirm_scene_now(scene["name"], scene, None, policy)
+    assert call.call_count == 1
+    now[0] += 0.5
+    assert not booking.confirm_scene_now(scene["name"], scene, ctx, policy)
+    assert not booking.confirm_scene_now(scene["name"], scene, ctx, policy)
+    assert call.call_count == 3
+
+
+@pytest.mark.parametrize("text", ["晚间闭馆？", "晚间闭馆，别动", "晚间闭馆，筒灯别关", "预约晚间闭馆", " 晚间闭馆", "晚间闭馆。"])
+def test_no_reuse_for_any_change_to_the_original_words(plugin, text):
+    booking, scene, policy, ctx, call = _registered_review(plugin)
+    assert booking.confirm_scene_now(scene["name"], scene, ctx, policy)
+    call.return_value = AIMessage(content="", tool_calls=[])
+    assert not booking.confirm_scene_now(text, scene, ctx, policy)
+    assert call.call_count == 2
+    assert call.call_args.args[0][-1]["content"] == text
+
+
+@pytest.mark.parametrize("change", ["actor", "thread", "grant", "mentor", "disabled", "revision", "catalog", "description"])
+def test_name_review_does_not_cross_a_registration_boundary(plugin, change):
+    booking, scene, policy, ctx, call = _registered_review(plugin)
+    assert booking.confirm_scene_now(scene["name"], scene, ctx, policy)
+    call.return_value = AIMessage(content="", tool_calls=[])
+    if change in ("actor", "thread"):
+        policy[change] = "something-else"
+    elif change == "grant":
+        policy["direct_scene_approvals"].clear()
+    elif change == "mentor":
+        policy["scene_booking"]["mentor_model"] = "local/other"
+    elif change == "revision":
+        policy["registered_scenes"][0]["revision"] = "e" * 64
+    elif change == "description":
+        scene["description"] = "不同的说明"
+    elif change == "catalog":
+        policy["registered_scenes"].append(dict(policy["registered_scenes"][0], id="second", name="另一套"))
+    elif change == "disabled":
+        policy["reuse_scene_name_review"] = False
+    assert not booking.confirm_scene_now(scene["name"], scene, ctx, policy)
+    assert call.call_count == 2
+
+
+def test_only_a_single_positive_empty_tool_decision_can_be_reused(plugin):
+    booking, scene, policy, ctx, call = _registered_review(plugin)
+    action = {"name": "start_now", "args": {}, "id": "yes"}
+    for tools in ([], [dict(action, args={"wrong": 1})], [action, action], [dict(action, name="leave_unchanged")]):
+        call.return_value = AIMessage(content="", tool_calls=tools)
+        assert not booking.confirm_scene_now(scene["name"], scene, ctx, policy)
+    assert not booking._NAME_REVIEWS
+    assert call.call_count == 4
+
+
+def test_scene_review_storage_is_bounded_and_contains_no_raw_text(plugin):
+    booking, scene, policy, ctx, call = _registered_review(plugin)
+    assert booking.confirm_scene_now(scene["name"], scene, ctx, policy)
+    first, = booking._NAME_REVIEWS
+    assert isinstance(first, bytes) and len(first) == 32
+    for k in range(64):
+        booking._remember_review(bytes([k]) * 32)
+    assert len(booking._NAME_REVIEWS) == 64
+    assert not booking._reviewed(first)
