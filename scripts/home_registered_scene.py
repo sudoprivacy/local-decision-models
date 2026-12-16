@@ -40,7 +40,7 @@ def select_scene_by_intent_then_name(text, scenes, choose, *, choose_intent=None
     return scene_id, elapsed
 
 
-def scene_route(text, scenes, choose, *, choose_intent=None):
+def scene_route(text, scenes, choose, *, choose_intent=None, choose_name=None):
     """Delegate ordinary requests. An ambiguous scene remains a clarification."""
     catalog = scene_catalog(scenes)
     if not catalog:
@@ -57,7 +57,8 @@ def scene_route(text, scenes, choose, *, choose_intent=None):
     if run is not True:
         return "clarify_scene", None, intent_ms
     names[None] = "没有唯一匹配的登记名称"
-    scene_id, name_ms = choose({"用户原话": text}, "用户最终选定的是本场地哪一个现有场景？", names)
+    name_vote = choose if choose_name is None else choose_name
+    scene_id, name_ms = name_vote({"用户原话": text}, "用户最终选定的是本场地哪一个现有场景？", names)
     elapsed = intent_ms + name_ms
     if scene_id in catalog:
         return "run_scene", scene_id, elapsed

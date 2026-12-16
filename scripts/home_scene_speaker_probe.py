@@ -103,3 +103,65 @@ def speaker_contrasts(name):
     for direct, phrases in ((True, immediate), (False, indirect)):
         for phrase in phrases:
             yield direct, phrase.format(name)
+
+
+def compact_scene_review(scorer, raw, scenes):
+    """Offline comparison of one batched name/actor question with the original scene vote."""
+    from functools import partial
+
+    from home_decision_provider import TiedDecision
+    from home_registered_scene import scene_route
+    from home_room_request_purpose import purpose_question, scene_name_questions
+
+    evidence = None
+    tied = False
+
+    def vote(role, specs):
+        nonlocal tied
+        answers, ms = scorer.option_votes(specs, role)
+        try:
+            return list(answers), ms
+        except TiedDecision:
+            tied = True
+            return [None] * len(specs), ms
+
+    def one(role, state, prompt, options):
+        values, ms = vote(role, [(state, prompt, options)])
+        return values[0], ms
+
+    def named(state, prompt, options):
+        nonlocal evidence
+        data = scene_name_questions(raw, scenes)
+        if data is None:
+            return one("default", state, prompt, options)
+        index, checks = data
+        scene = scenes[index]
+        name = scene["name"]
+        if raw == name:
+            evidence = scene["id"]
+            return one("default", state, prompt, options)
+        speaker = speaker_questions(raw, name)[0]
+        full = checks[2]
+        match = ({"登记名称": name, "用户原话": raw},
+                 "原话提到的是原登记名本身，还是另一个名称？不能省略编号、版本或额外限定。",
+                 {"other": "另一个名称，或不能确定", "exact": "原登记名本身"})
+        choices, ms = vote("default", [(state, prompt, options), speaker, full, match])
+        if choices[1:] == ["direct", name, "exact"]:
+            evidence = scene["id"]
+        return choices[0], ms
+
+    action, selected, total = scene_route(raw, scenes, partial(one, "default"),
+                                           choose_intent=partial(one, "scene_intent"), choose_name=named)
+    if action == "delegate":
+        return action, selected, total
+    if tied or not evidence:
+        return "clarify_scene", None, total
+    if action == "run_scene":
+        if selected == evidence:
+            return action, selected, total
+    elif action == "clarify_scene" and raw != next(s["name"] for s in scenes if s["id"] == evidence):
+        purpose, ms = one("purpose", *purpose_question(raw))
+        total += ms
+        if purpose == "operate":
+            return "run_scene", evidence, total
+    return "clarify_scene", None, total

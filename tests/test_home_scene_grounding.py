@@ -121,3 +121,43 @@ def test_speaker_questions_see_complete_turns_and_no_label():
             assert {"direct", "relate"} <= options.keys()
     with pytest.raises(ValueError):
         list(speaker_contrasts(" "))
+
+
+@pytest.mark.parametrize("answers, expected, cost", [
+    (([False],), "delegate", 1),
+    (([True], [SCENE["id"], "direct", SCENE["name"], "exact"]), "run_scene", 3),
+    (([True], [OTHER["id"], "direct", SCENE["name"], "exact"]), "clarify_scene", 3),
+    (([True], [SCENE["id"], "relate", SCENE["name"], "exact"]), "clarify_scene", 3),
+    (([True], [SCENE["id"], "direct", "午后阅读副本", "exact"]), "clarify_scene", 3),
+    (([True], [SCENE["id"], "direct", SCENE["name"], "other"]), "clarify_scene", 3),
+    (([True], [None, "direct", SCENE["name"], "exact"], ["devices"]), "delegate", 6),
+    (([True], [None, "direct", SCENE["name"], "exact"], ["scene"], ["operate"]), "run_scene", 10),
+    (([True], [None, "direct", SCENE["name"], "exact"], ["scene"], ["rule"]), "clarify_scene", 10),
+    (([True], [None, "direct", SCENE["name"], "exact"], ["scene"], tie()), "clarify_scene", 10),
+    (([True], tie(), ["scene"]), "clarify_scene", 6),
+    ((tie(),), "clarify_scene", 1),
+])
+def test_compact_scene_questions_are_scored_together(answers, expected, cost):
+    from home_scene_speaker_probe import compact_scene_review
+
+    s = scorer(*answers)
+    action, scene_id, ms = compact_scene_review(s, RAW, CATALOG["scenes"])
+    assert (action, scene_id, ms) == (expected, SCENE["id"] if expected == "run_scene" else None, cost)
+    assert s.option_votes.call_count == len(answers)
+    if len(answers) > 1:
+        specs, role = s.option_votes.call_args_list[1].args
+        assert len(specs) == 4 and role == "default"
+        assert all(RAW in state.values() for state, _, _ in specs)
+
+
+@pytest.mark.parametrize("raw, expected", [
+    (SCENE["name"], "run_scene"), ("我没说名称", "clarify_scene"),
+    ("切到午后阅读和茶室待客", "clarify_scene"), ("午后阅读，午后阅读", "clarify_scene"),
+])
+def test_compact_does_not_guess_missing_or_conflicting_titles(raw, expected):
+    from home_scene_speaker_probe import compact_scene_review
+
+    s = scorer([True], [SCENE["id"]])
+    action, scene_id, ms = compact_scene_review(s, raw, CATALOG["scenes"])
+    assert (action, scene_id, ms) == (expected, SCENE["id"] if expected == "run_scene" else None, 3)
+    assert len(s.option_votes.call_args_list[1].args[0]) == 1
