@@ -69,6 +69,12 @@ def main():
             config.get(k) is True for k in ("room_selection", "prefill_graph", "choice_readout", "last_token_readout")))):
         raise ValueError("Room prefix reuse requires the history-aware serial choice and graph profile")
     power_mounts, power_flags = power_review(root, config)
+    family = config.get("review_named_family", False)
+    if type(family) is not bool or (family and (
+            not power_flags or "--batch-group-direction" not in flags or "--defer-lamp-reference" in flags)):
+        raise ValueError("Named family review requires pinned power views and simultaneous group references")
+    if family:
+        power_flags.append("--review-named-family")
     socket = root / "wire" / "model.sock"
     if socket.exists():
         if not stat.S_ISSOCK(socket.lstat().st_mode):

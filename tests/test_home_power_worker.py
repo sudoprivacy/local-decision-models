@@ -18,6 +18,32 @@ def prepare(root):
     return pinned
 
 
+def test_family_resolution_requires_pinned_model_and_two_reference_votes(tmp_path, monkeypatch):
+    calls = []
+    env = SimpleNamespace(getuid=lambda: 123, getgid=lambda: 456, execvp=lambda _, args: calls.append(args))
+    monkeypatch.setattr(worker, "os", env)
+    monkeypatch.setattr(worker, "__file__", str(tmp_path / "worker.py"))
+    profile = dict(fixture="fixture", inference="inference", image="image", row_id="row",
+                   room_history_package="room-v4-" + "0"*64, curtain_adapter="intent", member_adapter="member",
+                   room_selection=True, choice_readout=True, last_token_readout=True, prefill_graph=True,
+                   reuse_room_prefix=True, batch_group_direction=True, power_review=prepare(tmp_path))
+    config = tmp_path / "worker.json"
+    for opts in ({}, {"review_named_family": False}, {"review_named_family": True}):
+        config.write_text(json.dumps({**profile, **opts}), encoding="utf-8")
+        worker.main()
+    original, disabled, tested = calls
+    assert original == disabled and tested == [*original, "--review-named-family"]
+    for change in ({"defer_lamp_reference": True}, {"batch_group_direction": False}, {"review_named_family": 1},
+                   {"power_review": None}):
+        cfg = {**profile, "review_named_family": True, **change}
+        if cfg["power_review"] is None:
+            del cfg["power_review"]
+        config.write_text(json.dumps(cfg), encoding="utf-8")
+        with pytest.raises(ValueError, match="Named family review"):
+            worker.main()
+    assert len(calls) == 3
+
+
 def test_profile_keeps_every_prior_argument_and_adds_only_pinned_read_only_inputs(tmp_path, monkeypatch):
     calls = []
     env = SimpleNamespace(getuid=lambda: 123, getgid=lambda: 456, execvp=lambda _, args: calls.append(args))

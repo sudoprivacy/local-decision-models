@@ -123,7 +123,57 @@ def lamp_direction_vote(text, roles, elapsed, choose):
     return [direction if role == "included" else "preserve" for role in roles], elapsed + cost
 
 
-def lamp_relation_vote(text, names, batch, choose, *, demo_name=None, defer_reference=False):
+def catalog_families(names):
+    """Propose named subsets using only the registered catalog, never the prompt."""
+    if not names or not all(isinstance(n, str) and n.strip() for n in names) or len(set(names)) != len(names):
+        raise ValueError("Expected unique names")
+    groups = {}
+    for name in names:
+        stem = re.sub(r"[\s_-]*[0-9]+$", "", name).strip()
+        if stem:
+            groups.setdefault(stem, []).append(name)
+    return {key: tuple(sorted(group)) for key, group in groups.items() if 1 < len(group) < len(names)}
+
+
+def family_scope_questions(raw, names):
+    """Contrast the entire room with an entire class, in opposite option orders."""
+    groups = catalog_families(names)
+    if not groups or len(groups) + 2 > 16:
+        return []
+    room = tuple(sorted(names))
+    brief = {room: "所有灯具，涵盖每一种灯"}
+    explicit = {(): "其他范围、需分别处理、或没有要求现在开关"}
+    for kind, members in groups.items():
+        brief[members] = f"只操作全部{kind}，不涉及其他种类"
+        others = [n for n in names if n not in members]
+        explicit[members] = "操作" + "、".join(members) + "，保留" + "、".join(others)
+    brief[()] = "其他要求，包括只操作个别灯、保留某一盏、查询、否定、推迟"
+    explicit[room] = "操作房间里的每一盏灯，无需保留任何灯"
+    description = {key: list(group) for key, group in groups.items()}
+    return [
+        ({"员工原话": raw, "全部灯具": list(names), "同类灯具": description},
+         "哪项准确描述这次要统一开关的完整范围？注意全部某类与全屋的区别。", brief),
+        ({"员工原话": raw, "同类灯具": description, "全屋清单": list(names)},
+         "哪一行名单恰好满足用户现在的操作要求？不多选也不漏选。", explicit),
+    ]
+
+
+def verify_family(text, names, reference, action, agree, paired):
+    """Resolve a conflict between all-room scope and a named family, never a larger set."""
+    if reference not in catalog_families(names).values():
+        return None, 0
+    if not agree(action):
+        return (), 0
+    checks = family_scope_questions(text, names)
+    if not checks:
+        return (), 0
+    votes, cost = paired(*checks)
+    first, second = votes
+    return (reference if first == second == reference else ()), cost
+
+
+def lamp_relation_vote(text, names, batch, choose, *, demo_name=None, defer_reference=False,
+                       review_family=None):
     from home_lamp_relation import reference_options, relation_questions, resolve
 
     # Keep canonical binding names for resolution; expose the registered role
@@ -146,13 +196,24 @@ def lamp_relation_vote(text, names, batch, choose, *, demo_name=None, defer_refe
             ordered = iter(votes)
             elapsed += cost
         reference = next(ordered)
+    if relation == "all" and review_family is not None and not defer_reference:
+        # These votes were already scored together. A named class can qualify “all”.
+        reference = next(ordered)
     if reference not in references:
         raise ValueError("Unknown lamp scope reference")
     members = resolve(names, relation, reference)
     if not members:
         return ["unclear"] * len(names), elapsed
     roles = ["included" if name in members else "unchanged" for name in names]
-    return lamp_direction_vote(text, roles, elapsed, choose)
+    actions, elapsed = lamp_direction_vote(text, roles, elapsed, choose)
+    if relation == "all" and reference and review_family is not None and actions[0] in ("turn_on", "turn_off"):
+        selected, cost = review_family(text, names, reference, actions[0])
+        elapsed += cost
+        if selected is not None:
+            if not selected or selected != reference:
+                return ["unclear"] * len(names), elapsed
+            actions = [actions[0] if name in selected else "preserve" for name in names]
+    return actions, elapsed
 
 
 def lamp_group_by_member(text, snapshot, groups, choose, member_batch=None, *, allow_subsets=False):

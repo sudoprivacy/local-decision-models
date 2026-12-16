@@ -559,8 +559,17 @@ class Scorer:
                 bound = [row.get("display_name", row["label"]) for row in snapshot["devices"]
                          if row["product_type"] == 3 and row.get("demo_lamp") is True]
                 demo_name = bound[0] if len(bound) == 1 else None
+                review = None
+                if (direction is not None and getattr(self.args, "review_named_family", False)
+                        and self.power_veto is not None and self.utterance_readouts is not None):
+                    from home_power_veto import agrees_on_power
+                    from home_room_selection import verify_family
+
+                    agree = partial(agrees_on_power, features, self.power_veto, self.utterance_readouts)
+                    review = partial(verify_family, agree=agree, paired=paired)
                 return lamp_relation_vote(raw, names, member_votes, choose_direction, demo_name=demo_name,
-                                          defer_reference=getattr(self.args, "defer_lamp_reference", False))
+                                          defer_reference=getattr(self.args, "defer_lamp_reference", False),
+                                          review_family=review)
             if getattr(self.args, "scope_only_members", False):
                 return lamp_scope_vote(raw, names, member_votes, choose_direction)
             return member_votes([lamp_member_question(raw, names, name) for name in names])
@@ -986,6 +995,8 @@ def main():
                         help="Score a named lamp reference only when the member model needs one")
     parser.add_argument("--batch-group-direction", action="store_true",
                         help="Score group device class and uniform lamp power direction together")
+    parser.add_argument("--review-named-family", action="store_true",
+                        help="Cross-check an all-room vote that also names a complete family of lamps")
     parser.add_argument("--batch-kelvin-roles", action="store_true",
                         help="Score the two independent Kelvin questions in one model forward.")
     parser.add_argument("--score-room-reads-together", action="store_true",
@@ -1014,6 +1025,10 @@ def main():
         parser.error("--member-adapter requires --purpose-adapter and replaces --score-lamp-members")
     if (args.scope_only_members or args.relation_members) and not args.member_adapter:
         parser.error("Lamp scope scoring requires --member-adapter")
+    if args.review_named_family and not (
+            args.relation_members and args.batch_group_direction and not args.defer_lamp_reference
+            and args.power_veto and args.utterance_veto and args.power_veto_sha256 and args.utterance_veto_sha256):
+        parser.error("--review-named-family requires simultaneous relation votes and all three pinned power views")
     if args.batch_kelvin_roles and not args.ground_room_kelvin:
         parser.error("--batch-kelvin-roles requires --ground-room-kelvin")
     if args.ground_room_kelvin and not args.score_request_purpose:

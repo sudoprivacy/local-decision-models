@@ -49,13 +49,21 @@ def capture_one(buff, raw=None, tokenizer=None):
 
 def unanimous_on(captured, readout, utterance_readouts):
     """Corroborate an already-on observation. This never supplies a power action."""
+    return agrees_on_power(captured, readout, utterance_readouts, "turn_on")
+
+
+def agrees_on_power(captured, readout, utterance_readouts, action):
+    """Require three same-request views of a separately proposed direction."""
     from home_power_purpose_probe import classify
 
+    if action not in ("turn_on", "turn_off"):
+        return False
     if len(captured) != 1 or readout is None or not utterance_readouts or len(utterance_readouts) != 2:
         return False
     if captured[0].shape != (3, 4096):
         return False
-    return all(classify([row], projection)[0][0] == "on"
+    expected = "on" if action == "turn_on" else "off"
+    return all(classify([row], projection)[0][0] == expected
                for row, projection in zip(captured[0], (readout, *utterance_readouts), strict=True))
 
 
