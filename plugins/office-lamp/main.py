@@ -1962,6 +1962,70 @@ def room_capability_context(policy, text):
     return context
 
 
+def initial_scene_vote(request, text, catalog):
+    """Ask only the catalog question that precedes the resident room decision."""
+    frame = "residential.scene.catalog.v1\n" + json.dumps(catalog, ensure_ascii=False)
+    try:
+        answer = score_advice(request, frame, text)
+    except BadRequestError as exc:
+        if isinstance(exc.body, dict) and exc.body.get("message") == "unsupported residential observation schema":
+            # Older providers may support only the combined room contract.
+            return None
+        raise
+    vote = json.loads(answer.text)
+    if (not isinstance(vote, dict)
+            or set(vote) != {"mode", "model", "revision", "action", "scene_id", "executed", "inference_ms"}
+            or vote["mode"] != "advice" or vote["model"] != "home-decision-9b" or vote["executed"] is not False
+            or vote["revision"] != catalog["revision"] or type(vote["inference_ms"]) is not int
+            or vote["inference_ms"] < 0):
+        raise ValueError("Scene response does not match this catalog")
+    if vote["action"] == "run_scene":
+        if vote["scene_id"] not in {item["id"] for item in catalog["scenes"]}:
+            raise ValueError("Unregistered scene")
+    elif vote["action"] not in ("delegate", "clarify_scene") or vote["scene_id"] is not None:
+        raise ValueError("Unknown scene routing decision")
+    return vote
+
+
+def first_room_read(request, policy, text, timings, server_ms, *, with_history):
+    read = partial(timed_call, timings, "room_read", read_status, policy, room=True, room_properties=True,
+                   timing_out=server_ms)
+    if not (with_history and policy.get("registered_scenes") and policy.get("scene_booking")
+            and policy.get("room_property_receipts") is True and policy.get("property_control") is True
+            and policy.get("property_web_score_key_file") and policy.get("lamp_kelvin_choices")
+            and not policy.get("legacy_field_transport") and policy.get("parallel_scene_read", True) is True):
+        return read(), None
+    from . import office_scene_plan
+
+    catalog = office_scene_plan.catalog(policy)
+    # Only the authenticated, read-only observation runs in the worker.
+    # Keep LangGraph's model call and cancellation context on its original thread.
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(read)
+        vote = timed_call(timings, "scene_catalog", initial_scene_vote, request, text, catalog)
+        return pending.result(), vote
+
+
+def score_initial_room(request, snapshot, text, vote, *, require_groups, events, latest, legacy_writer, **context):
+    if vote is None:
+        return score_room(request, snapshot, text, require_groups=require_groups, events=events, latest=latest,
+                          legacy_writer=legacy_writer, **context)
+    catalog = context.pop("catalog")
+    if vote["revision"] != catalog["revision"] or legacy_writer:
+        raise ValueError("Scene catalog changed during observation")
+    if vote["action"] != "delegate":
+        # The catalog vote carries no device timestamp. The registered scene
+        # planner must still bind its steps to the independently validated read.
+        return {**vote, "target": "scene" if vote["action"] == "run_scene" else "clarify"}
+    result = score_room(request, snapshot, text, require_groups=require_groups, events=events, latest=latest,
+                        reviewed_format="lamp_goals", **context)
+    if result.get("target") == "scene" or result["action"] in ("run_scene", "clarify_scene", "delegate"):
+        raise ValueError("A device-only reply cannot select a scene")
+    # A later employee approval rechecks both scene and device choices together.
+    return {**result, "scene_routing_ms": vote["inference_ms"],
+            "inference_ms": result["inference_ms"] + vote["inference_ms"]}
+
+
 def score_room(request, snapshot, text, *, require_groups, events=None, latest=None, legacy_writer=False,
                brightness=None, catalog=None, reviewed_format=None, kelvin_choices=None):
     model_room = {"devices": snapshot["devices"], "observed_at": snapshot["observed_at"]}
@@ -2123,9 +2187,13 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
     groups_enabled = policy.get("room_batch_control") is True
     if not registered_model(request, policy):
         return chat_reply("此会话尚未连接登记的住宅模型。")
-    phases["before_room_read"] = round((time.perf_counter() - started) * 1000)
+    decision_started = time.perf_counter()
+    phases["before_room_read"] = round((decision_started - started) * 1000)
     server_ms = {}
-    snapshot = timed_call(timings, "room_read", read_status, policy, room=True, room_properties=True, timing_out=server_ms)
+    try:
+        snapshot, catalog_vote = first_room_read(request, policy, text, timings, server_ms, with_history=with_history)
+    except (APIError, OSError, KeyError, TypeError, ValueError, RuntimeError, http.client.HTTPException):
+        return chat_reply("未取得与本次整房间读数匹配的模型回执。")
     if server_ms:
         phases["room_read_server_ms"] = server_ms
     if not isinstance(snapshot, dict):
@@ -2153,10 +2221,14 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
     try:
         events, latest = current_room_history(policy, snapshot, message, history) if with_history else (None, None)
         context = room_capability_context(policy, text)
-        result = timed_call(timings, "room_model", score_room, request, snapshot, text, require_groups=groups_enabled,
+        result = timed_call(timings, "room_model", score_initial_room, request, snapshot, text, catalog_vote,
+                            require_groups=groups_enabled,
                             events=events, latest=latest, legacy_writer=policy.get("legacy_field_transport") is True,
                             **context)
-        # Nested measurement from the provider; room_model is the full client round trip.
+        if catalog_vote is not None:
+            # Wall time includes both legs, without double counting the overlap.
+            phases["room_read_to_decision_ms"] = round((time.perf_counter() - decision_started) * 1000)
+            phases["scene_catalog_inference_ms"] = catalog_vote["inference_ms"]
         phases["room_model_inference_ms"] = result["inference_ms"]
         target, action = result["target"], result["action"]
         if policy.get("scene_booking") and not independent_request:
@@ -2254,7 +2326,8 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
                     return chat_reply("这组灯的现场绑定尚未全部核实，整批未发送。")
                 plan["lamp_handles"] = handles
                 plan["decision_source"] = "room"
-                plan["room_model_format"] = result["room_model_format"]
+                plan["room_model_format"] = ("scenes/lamp_goals" if catalog_vote is not None
+                                             else result["room_model_format"])
                 if with_history:
                     plan["room_history"] = True
             if batch.at_goal_count(plan, rows) == len(targets) and room_sample_current(snapshot):

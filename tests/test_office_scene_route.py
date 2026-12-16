@@ -715,6 +715,163 @@ def test_scene_name_vote_cannot_override_booking_or_query(employee_room, monkeyp
     assert room.writes == []
 
 
+def enable_catalog_overlap(room):
+    policy = json.loads(room.binding.read_bytes())
+    policy.update(scene_booking={"timezone": "Asia/Shanghai", "mentor_model": "local/mentor"},
+                  property_control=True, room_property_receipts=True,
+                  property_web_score_key_file=policy["web_score_key_file"],
+                  lamp_kelvin_choices=[2700, 4000, 6500])
+    room.binding.write_text(json.dumps(policy))
+    return policy
+
+
+def catalog_response(scene, raw, messages, **extra):
+    from langchain_core.messages import AIMessage
+
+    system, original = messages
+    assert original.content == raw
+    schema, value = system.content.split("\n", 1)
+    assert schema == "residential.scene.catalog.v1"
+    catalog = json.loads(value)
+    assert [x["id"] for x in catalog["scenes"]] == [scene["id"]]
+    response = dict(mode="advice", model="home-decision-9b", executed=False, inference_ms=8,
+                    scene_id=scene["id"], revision=catalog["revision"], action="run_scene")
+    return AIMessage(content=json.dumps({**response, **extra}))
+
+
+@pytest.mark.parametrize("invalid", [
+    {"action": "delegate"}, {"action": "turn_on"}, {"revision": "wrong"}, {"scene_id": "not-registered"},
+    {"executed": True}, {"inference_ms": True}, {"observed_at": "untrusted"}, {"members": ["fake"]},
+])
+def test_parallel_scene_rejects_invalid_votes_before_execution(employee_room, invalid):
+    room = employee_room
+    scene, = enable_catalog_overlap(room)["registered_scenes"]
+    raw = "  按之前存的收工场景办吧  "
+    room.model.invoke.side_effect = lambda messages, **kw: catalog_response(scene, raw, messages, **invalid)
+    assert "模型回执" in room.submit().content
+    assert room.read_count == 1 and room.model.invoke.call_count == 1
+    assert not room.writes and not room.questions
+
+
+def test_overlapped_scene_still_needs_its_purpose_and_member_votes(employee_room, monkeypatch):
+    from threading import Event, get_ident
+    import employee_scene_plugin as app
+
+    room = employee_room
+    scene, = enable_catalog_overlap(room)["registered_scenes"]
+    raw = "  按之前存的收工场景办吧  "
+    started, selected = Event(), Event()
+    caller = get_ident()
+    previous_invoke = room.model.invoke.side_effect
+    previous_read = app.read_status
+
+    def read(*args, **kwargs):
+        if not started.is_set():
+            assert get_ident() != caller
+            started.set()
+            assert selected.wait(3)
+        return previous_read(*args, **kwargs)
+
+    def invoke(messages, **kwargs):
+        assert get_ident() == caller
+        if messages[0].content.startswith("residential.scene.catalog.v1\n"):
+            assert started.wait(3)
+            selected.set()
+            return catalog_response(scene, raw, messages)
+        return previous_invoke(messages, **kwargs)
+
+    monkeypatch.setattr(app, "read_status", read)
+    intent = Mock(return_value=dict(model="home-decision-9b", mode="advice", purpose="operate",
+                                    operation="unsupported", executed=False, inference_ms=5))
+    monkeypatch.setattr(app, "scoped_advice", intent)
+    room.model.invoke.side_effect = invoke
+    result = room.submit()
+    assert intent.call_count == 1 and intent.call_args.args[2] == raw
+    assert selected.is_set() and "scene_catalog" in result.response_metadata["office_room_timing"]
+    assert result.response_metadata["office_scene"]["at_goal"] == 15
+    assert [f[0] for f in room.frames] == ["residential.scene.steps.v1"]
+    assert len(room.writes) == 12
+    saved = list(room.writes)
+    room.submit()
+    assert room.writes == saved and intent.call_count == 1
+
+
+def test_parallel_scene_does_not_run_future_booking_early(employee_room, monkeypatch):
+    from langchain_core.messages import HumanMessage
+    import employee_scene_plugin as app
+
+    room = employee_room
+    scene, = enable_catalog_overlap(room)["registered_scenes"]
+    raw = f"  明天下午四点执行{scene['name']}。 "
+    room.model.invoke.side_effect = lambda messages, **kw: catalog_response(scene, raw, messages)
+    monkeypatch.setattr(app, "scoped_advice", lambda *args: dict(model="home-decision-9b", mode="advice",
+                        purpose="rule", operation="rule", executed=False, inference_ms=7))
+    result = app.route(SimpleNamespace(model=room.model, state={"messages": [HumanMessage(content=raw, id="later")]}))
+    assert isinstance(result, app.office_booking.BookingTurn) and result.raw == raw
+    assert room.read_count == 1 and not room.questions and not room.writes
+
+
+def test_parallel_scene_delegates_to_original_room_and_preserves_raw_text(employee_room):
+    from langchain_core.messages import AIMessage, HumanMessage
+    import employee_scene_plugin as app
+
+    room = employee_room
+    scene, = enable_catalog_overlap(room)["registered_scenes"]
+    raw = "  咱们这儿装了哪些东西？\n"
+    records = []
+
+    def invoke(messages, **kwargs):
+        system, original = messages
+        assert original.content == raw
+        schema, value = system.content.split("\n", 1)
+        records.append(schema)
+        if schema == "residential.scene.catalog.v1":
+            return catalog_response(scene, raw, messages, action="delegate", scene_id=None)
+        assert schema == "residential.room.lamp_goals.v1"
+        observation = json.loads(value)
+        assert len(observation["devices"]) == len(room.rows)
+        assert observation["lamp_kelvin_choices"] == [2700, 4000, 6500]
+        return AIMessage(content=json.dumps(dict(model="home-decision-9b", mode="advice", action="list_devices",
+                         target="room", inference_ms=30, executed=False, observed_at=observation["observed_at"])))
+
+    room.model.invoke.side_effect = invoke
+    req = SimpleNamespace(model=room.model, state={"messages": [HumanMessage(content=raw, id="inventory")]})
+    response = app.route(req).result[0]
+    assert "已登记设备" in response.content
+    assert response.response_metadata["office_room_timing"]["room_model_inference_ms"] == 38
+    assert records == ["residential.scene.catalog.v1", "residential.room.lamp_goals.v1"]
+    assert room.read_count == 1 and not room.questions and not room.writes
+
+
+def test_parallel_catalog_cannot_mask_an_expired_room_observation(employee_room, monkeypatch):
+    import employee_scene_plugin as app
+
+    room = employee_room
+    scene, = enable_catalog_overlap(room)["registered_scenes"]
+    room.sample_time = lambda: (datetime.now(UTC) - timedelta(hours=1)).isoformat()
+    room.model.invoke.side_effect = lambda msgs, **kw: catalog_response(scene, "  按之前存的收工场景办吧  ", msgs)
+    monkeypatch.setattr(app, "scoped_advice", lambda *args: dict(model="home-decision-9b", mode="advice",
+                        purpose="operate", operation="unsupported", executed=False, inference_ms=7))
+    result = room.submit()
+    assert "office_scene" not in result.response_metadata
+    assert not room.writes and not room.questions
+
+
+def test_parallel_disabled_preserves_one_combined_first_call(employee_room, monkeypatch):
+    import employee_scene_plugin as app
+
+    room = employee_room
+    policy = enable_catalog_overlap(room)
+    policy["parallel_scene_read"] = False
+    room.binding.write_text(json.dumps(policy))
+    monkeypatch.setattr(app, "scoped_advice", lambda *args: dict(model="home-decision-9b", mode="advice",
+                        purpose="operate", operation="unsupported", executed=False, inference_ms=7))
+    result = room.submit()
+    assert result.response_metadata["office_scene"]["at_goal"] == 15
+    assert [entry[0] for entry in room.frames] == ["residential.room.with_scenes.v1", "residential.scene.steps.v1"]
+    assert "scene_catalog" not in result.response_metadata["office_room_timing"]
+
+
 @pytest.mark.parametrize("during_read", ["unchanged", "lamp_reached_goal", "lamp_offline", "wrong_vote"])
 def test_direct_scene_reconciles_overlapped_score(employee_room, during_read):
     from employee_scene_plugin.office_scene_plan import direct_approval_key
