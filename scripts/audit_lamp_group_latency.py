@@ -1,11 +1,11 @@
 """Audit already-captured office power traces. No model, network or device I/O."""
 
 import argparse
-from collections import defaultdict
 import json
 import math
-from pathlib import Path
 import statistics
+from collections import defaultdict
+from pathlib import Path
 
 
 def route(steps):
@@ -20,12 +20,23 @@ def route(steps):
         if "member" in roles or "partition" in roles:
             raise ValueError("Check inconsistent request purpose and group trace")
         return "other_purpose"
+    # A forecast runs the old member review *before* selecting any single
+    # device. Both routes can contain member + partition + a direction vote.
+    early = [i for i, step in enumerate(steps)
+             if step[:2] == ["default", [False, "group", "lamp"]]]
+    if early:
+        if len(early) != 1 or not roles.index("purpose") < early[0]:
+            raise ValueError("Unexpected forecast order")
+        if "member" not in roles or roles.index("member") <= early[0] or "single" in roles[:roles.index("member")]:
+            raise ValueError("Forecast did not start with membership")
+        if "partition" not in roles:
+            return "early_members_only"
     if "partition" not in roles:
         return "no_group_review"
     if "member" in roles:
         if roles.index("member") > roles.index("partition"):
             raise ValueError("Unexpected order of the two reviews")
-        return "single_then_group"
+        return "early_members_then_group" if early else "single_then_group"
     return "direct_group"
 
 
