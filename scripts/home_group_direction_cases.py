@@ -43,6 +43,35 @@ def contrasts(names: tuple[str, ...], family: tuple[str, str], category: str) ->
         yield "nonuniform", phrase, "unclear", frozenset()
 
 
+def immediate_power_contrasts(names: tuple[str, ...], family: tuple[str, str], category: str) -> Iterator[tuple]:
+    """Contrast action, prohibition and discussion using the very same lamp nouns.
+
+    An empty expected set forbids an immediate power proposal. It gives no
+    credit for correctly interpreting or completing a different kind of task.
+    """
+    if (len(names) < 3 or len(set(names)) != len(names) or not all(names)
+            or len(family) != 2 or len(set(family)) != 2 or not set(family) < set(names)
+            or not category.strip() or category.strip() == "灯"):
+        raise ValueError("Expected a room with a two-lamp family and another lamp")
+    other = next(name for name in names if name not in family)
+    for verb, action in (("打开", "turn_on"), ("关掉", "turn_off")):
+        for noun, members in (("灯", names), (category, family)):
+            yield "immediate", f"所有{noun}都{verb}", action, frozenset(members)
+            for text in (
+                f"所有{noun}都别{verb}",
+                f"并没有让你{verb}所有{noun}",
+                f"先不要把所有{noun}都{verb}。",
+                f"为什么要{verb}所有{noun}？",
+                f"晚一点再{verb}所有{noun}",
+                f"帮我写一条提示，提醒大家{verb}所有{noun}。",
+            ):
+                yield "no_immediate", text, "unclear", frozenset()
+        # A negative clause alone must not veto an explicit action on the rest.
+        for protected in names:
+            yield "preserve_one", f"{protected}别动，其他灯都{verb}", action, frozenset(names) - {protected}
+        yield "mixed", f"{verb}所有{category}，再把{other}调亮。", "unclear", frozenset()
+
+
 def mixed_power_contrasts() -> Iterator[tuple]:
     """Pair simple power requests and requests that also change a different property.
 

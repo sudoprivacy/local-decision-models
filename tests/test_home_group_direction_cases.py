@@ -96,6 +96,28 @@ def test_protected_pairs_distinguish_mentioned_lamps_from_targets(suite):
             list(suite.protected_pairs(bad))
 
 
+def test_no_immediate_action_and_preserve_one_have_different_expectations(suite):
+    room = ("吊灯", "线灯1", "壁灯", "线灯2")
+    family = room[1::2]
+    rows = list(suite.immediate_power_contrasts(room, family, "线灯"))
+    assert len(rows) == len({raw for _, raw, *_ in rows}) == 38
+    assert Counter(tag for tag, *_ in rows) == {
+        "immediate": 4, "no_immediate": 24, "preserve_one": 8, "mixed": 2,
+    }
+    for action in ("turn_on", "turn_off"):
+        active = [(kind, text, expected) for kind, text, op, expected in rows if op == action]
+        assert {expected for kind, _, expected in active if kind == "immediate"} == {
+            frozenset(room), frozenset(family),
+        }
+        excluded = {text.split("别动")[0]: targets for kind, text, targets in active if kind == "preserve_one"}
+        assert excluded == {name: set(room) - {name} for name in room}
+    assert all(not targets and op == "unclear" for kind, _, op, targets in rows
+               if kind in ("no_immediate", "mixed"))
+    for bad in (room[:1], room[:3], ("线灯1", "线灯1"), ("线灯1", "缺失")):
+        with pytest.raises(ValueError):
+            list(suite.immediate_power_contrasts(room, bad, "线灯"))
+
+
 def test_only_exact_member_sets_and_directions_pass(suite):
     bound = {"a": "A", "b": "B", "c": "C"}
     reply = dict(action="turn_on", target="group", executed=False, members=["b", "a"])
