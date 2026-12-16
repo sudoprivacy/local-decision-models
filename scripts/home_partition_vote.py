@@ -89,10 +89,6 @@ def group_members(text, names, infer):
 
 def load_partition_role(engine, adapters, manifest, expected, *, shared_manifest=None, shared_digest=None,
                         named_manifest=None, named_digest=None):
-    from home_joint_choice_readout import enable_joint_choice_readout
-    from home_joint_swift_plugin import JointEngine, JointHead
-    from swift.infer_engine import RequestConfig
-
     checkpoint = checked_checkpoint(Path(manifest), expected)
     if (shared_manifest is None) != (shared_digest is None):
         raise ValueError("Incomplete shared roster binding")
@@ -103,6 +99,35 @@ def load_partition_role(engine, adapters, manifest, expected, *, shared_manifest
         raise ValueError("Incomplete named set binding")
     if named_manifest is not None:
         checkpoints[NAMED] = checked_checkpoint(Path(named_manifest), named_digest)
+    run = _review_engine(engine, adapters, checkpoints)
+
+    def infer(questions):
+        return run(questions, ballot_role(questions, SHARED in checkpoints, NAMED in checkpoints))
+
+    return infer
+
+
+def load_plan_contrast(engine, adapters, parent, candidate):
+    """Offline paired evaluation only. Each arm requires a separately pinned manifest."""
+    paths = {role: checked_checkpoint(Path(manifest), expected)
+             for role, (manifest, expected) in ((ROLE, parent), (NAMED, candidate))}
+    if paths[ROLE] == paths[NAMED]:
+        raise ValueError("Contrast requires distinct checkpoints")
+    run = _review_engine(engine, adapters, paths)
+
+    def compare(questions, *, trained):
+        if type(trained) is not bool or len(questions) != 2:
+            raise ValueError("Expected a comparison arm and two inventory orders")
+        return run(questions, NAMED if trained else ROLE)
+
+    return compare
+
+
+def _review_engine(engine, adapters, checkpoints):
+    from home_joint_choice_readout import enable_joint_choice_readout
+    from home_joint_swift_plugin import JointEngine, JointHead
+    from swift.infer_engine import RequestConfig
+
     model = engine.model
     if adapters is None or model is not adapters.model or set(checkpoints).intersection(model.peft_config):
         raise ValueError("Expected the original serial room engine")
@@ -122,8 +147,10 @@ def load_partition_role(engine, adapters, manifest, expected, *, shared_manifest
     model.eval()
     enable_joint_choice_readout(model, review_head=heads.pop(ROLE), review_role=ROLE, additional_heads=heads)
 
-    def infer(questions):
-        with reviewing(adapters, ballot_role(questions, SHARED in checkpoints, NAMED in checkpoints)):
+    def infer(questions, role):
+        if role not in checkpoints:
+            raise ValueError("Unregistered review role")
+        with reviewing(adapters, role):
             replies = reviewer.infer(questions, RequestConfig(stream=False), use_tqdm=False)
             contents = []
             for reply in replies:
