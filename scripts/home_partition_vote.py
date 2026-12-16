@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 from time import perf_counter
 
-from lamp_reference_partitions import paired_questions, score_views
+from lamp_reference_partitions import ordered_questions, score_views
 
 ROLE = "lamp_partition"
 SHARED = "lamp_shared_roster"
@@ -73,7 +73,7 @@ def group_members(text, names, infer):
     if not 2 <= len(names) <= 13:
         return unknown, 0
     try:
-        questions = paired_questions(text, names)
+        questions = ordered_questions(text, names, "name")
     except ValueError:
         return unknown, 0
     start = perf_counter()

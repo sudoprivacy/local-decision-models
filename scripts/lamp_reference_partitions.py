@@ -104,3 +104,19 @@ def score_views(text, names, contents):
         views.append({"scope": scope, "members": expanded, "plan": expanded if plan else None})
     left, right = [v["plan"] for v in views]
     return {"views": views, "stable": left if left == right else None, "order_changed": left != right}
+
+
+def ordered_questions(text, names, order):
+    """Use two opposite roster views, then project votes back to the caller's roster.
+
+    Registered names index the questions. The model still decides which sets to
+    change, their direction, and whether the request is immediate.
+    """
+    groups = partitions(text, names)
+    if order not in ("reference", "name"):
+        raise ValueError("Unknown inventory order")
+    if len(groups) < 3:
+        return paired_questions(text, names)
+    roster = ([name for group in groups for name in group.names]
+              if order == "reference" else sorted(names))
+    return paired_questions(text, roster)
