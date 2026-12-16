@@ -108,6 +108,36 @@ def lamp_scope_vote(text, names, batch, choose):
     return lamp_direction_vote(text, roles, elapsed, choose)
 
 
+def lamp_reference_review(text, lamps):
+    """Ask for an independent name and speaker vote. Only the registry supplies aliases."""
+    names = [row.get("display_name", row["label"]) for row in lamps]
+    descriptions = []
+    seen = set()
+    for row, name in zip(lamps, names, strict=True):
+        aliases = [name]
+        match = re.fullmatch(r"(.*\D)([1-9])", name)
+        if match:
+            stem, digit = match.groups()
+            number = "一二三四五六七八九"[int(digit) - 1]
+            aliases.extend((number + "号" + stem, stem + number))
+        if row.get("demo_lamp") and name != "办公室演示灯":
+            aliases.append("办公室演示灯")
+        if seen.intersection(aliases):
+            return None
+        seen.update(aliases)
+        descriptions.append(name if len(aliases) == 1 else f"{name}（{'、'.join(aliases[1:])}）")
+    options = {row["label"]: name for row, name in zip(lamps, names, strict=True)}
+    # A registered label is always a string. Neither sentinel can point to a device.
+    options.update({False: "同时要求改变多盏灯", None: "未登记的灯或意图不明确"})
+    return [
+        ({"用户原话": text}, "这句话是谁在向谁下达执行指令？",
+         {"relate": "引用、描述或转述的话", "direct": "当前用户直接要求本助手执行", "other": "其他情况或无法确定"}),
+        ({"员工原话": text, "登记灯名与别名": descriptions}, "原话中点名要求操作或查询的目标是哪一项？", options),
+        ({"用户原话": text}, "原话有没有在引用、转述或说明别人说过、写过或问过的内容？",
+         {"relate": "有", "direct": "没有"}),
+    ]
+
+
 def lamp_direction_question(text):
     return (
         {"员工原话": text},

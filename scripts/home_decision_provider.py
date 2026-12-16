@@ -552,6 +552,42 @@ class Scorer:
         return {"mode": "advice", "model": MODEL, "purpose": purpose, "operation": operation,
                 "executed": False, "inference_ms": elapsed}
 
+    def review_lamp_reference(self, text, room, advice):
+        """A contradictory reference may veto a lamp plan, never nominate a replacement."""
+        from home_room_selection import lamp_reference_review
+
+        action, target = advice["action"], advice.get("target")
+        if action not in {"turn_off", "turn_on", "keep", "read"}:
+            return advice
+        lamps = [row for row in room["devices"] if row["product_type"] == 3]
+        labels = {row["label"] for row in lamps}
+        group = target == "group"
+        members = set(advice.get("members", ())) if group else {target}
+        if not members.intersection(labels):
+            return advice
+        cost = 0
+        specs = lamp_reference_review(text, lamps)
+        if specs and members <= labels:
+            try:
+                answers, cost = self.option_votes(specs, "purpose")
+                speaker, reference, quotation = list(answers)
+            except TiedDecision as tie:
+                cost = cost or tie.elapsed_ms
+            else:
+                if group:
+                    # Exclusions can name the lamp that stays untouched. A vote
+                    # for one lamp inside the proposed write set is a conflict.
+                    consistent = (reference is False or reference in labels - members)
+                    consistent = consistent and quotation == "direct"
+                else:
+                    consistent = reference == target and (action in {"read", "keep"} or
+                                                           speaker == quotation == "direct")
+                if consistent:
+                    return {**advice, "inference_ms": advice["inference_ms"] + cost}
+        return {"mode": advice["mode"], "model": advice["model"], "observed_at": advice["observed_at"],
+                "executed": False, "target": None, "action": "clarify",
+                "inference_ms": advice["inference_ms"] + cost}
+
     def observed_room(self, text, snapshot):
         from home_room_selection import select_room_action
 
@@ -677,7 +713,9 @@ class Scorer:
         if purpose_review:
             from home_power_veto import review_power
 
-            return review_power(advice, features, self.power_veto, self.utterance_readouts)
+            advice = review_power(advice, features, self.power_veto, self.utterance_readouts)
+            if getattr(self.args, "review_lamp_reference", False):
+                return self.review_lamp_reference(text, room, advice)
         return advice
 
     def observed_power(self, text, obs):
@@ -1024,6 +1062,8 @@ def main():
                         help="Let the room scorer select an absolute Kelvin value and direction from the original text.")
     parser.add_argument("--defer-lamp-reference", action="store_true",
                         help="Score a named lamp reference only when the member model needs one")
+    parser.add_argument("--review-lamp-reference", action="store_true",
+                        help="Veto conflicting lamp references or reported instructions after power review")
     parser.add_argument("--batch-group-direction", action="store_true",
                         help="Score group device class and uniform lamp power direction together")
     parser.add_argument("--batch-kelvin-roles", action="store_true",
@@ -1054,6 +1094,8 @@ def main():
         parser.error("--member-adapter requires --purpose-adapter and replaces --score-lamp-members")
     if (args.scope_only_members or args.relation_members) and not args.member_adapter:
         parser.error("Lamp scope scoring requires --member-adapter")
+    if args.review_lamp_reference and not (args.power_veto and args.relation_members):
+        parser.error("--review-lamp-reference requires --power-veto and --relation-members")
     if args.batch_kelvin_roles and not args.ground_room_kelvin:
         parser.error("--batch-kelvin-roles requires --ground-room-kelvin")
     if args.ground_room_kelvin and not args.score_request_purpose:
