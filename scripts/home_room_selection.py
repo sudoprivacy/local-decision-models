@@ -296,6 +296,10 @@ def select_power_group(text, snapshot, choose, *, lamp_members=False, review_all
         if member_action not in ("turn_on", "turn_off"):
             return {"target": "clarify", "action": "clarify", "inference_ms": elapsed}
         roster = [row.get("display_name", row["label"]) for row in snapshot["devices"] if row["product_type"] == 3]
+        # A registered product family can have only one member. A group
+        # forecast cannot turn that disagreement into a single device write.
+        if len(members) < 2 or len(set(roster)) != len(roster):
+            return {"target": "clarify", "action": "clarify", "inference_ms": elapsed}
         verification, cost = review_group(text, verification_state, member_action, roster)
     else:
         verification, cost = choose(verification_state, question, choices)

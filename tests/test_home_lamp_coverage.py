@@ -107,3 +107,14 @@ def test_held_out_turns_are_distinct_and_cover_each_lamp_in_both_directions():
         for a in NAMES:
             assert sum(op == action and ids == (a,) for _, _, op, ids in cases) == 1
     assert sum(not ids and not op for _, _, op, ids in cases) == 48
+
+
+def test_single_member_product_group_requires_clarification_without_dispatch():
+    mock = Mock(side_effect=AssertionError("No complete group to validate"))
+    reply = select_power_group(
+        "开一盏灯再拉帘子", ROOM, mock, device_class="lamp", use_member_direction=True,
+        member_batch=lambda *_: (["turn_on", "preserve", "preserve", "preserve"], 13),
+        review_group=mock,
+    )
+    assert reply == {"target": "clarify", "action": "clarify", "inference_ms": 13}
+    mock.assert_not_called()
