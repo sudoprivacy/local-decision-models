@@ -115,6 +115,22 @@ def lamp_direction_question(text):
     )
 
 
+def group_power_question(text):
+    return (
+        {"员工原话": text},
+        "对要求操作的灯，用户的电源动作是？",
+        {"turn_off": "关掉", "turn_on": "打开", "unclear": "非单纯开关灯"},
+    )
+
+
+def group_execution_question(text):
+    return (
+        {"员工原话": text},
+        "用户是在要求执行灯具开关，还是要求不要执行？",
+        {"no": "禁止、暂缓、仅询问，或没有执行要求", "yes": "确实要现在开灯或关灯"},
+    )
+
+
 def lamp_direction_vote(text, roles, elapsed, choose):
     direction, cost = choose(*lamp_direction_question(text))
     if direction not in {"turn_on", "turn_off", "unclear"}:
@@ -122,7 +138,7 @@ def lamp_direction_vote(text, roles, elapsed, choose):
     return [direction if role == "included" else "preserve" for role in roles], elapsed + cost
 
 
-def lamp_relation_vote(text, names, batch, choose, *, demo_name=None, defer_reference=False):
+def lamp_relation_vote(text, names, batch, choose, *, demo_name=None, defer_reference=False, group_request=False):
     from home_lamp_relation import reference_options, relation_questions, resolve
 
     # Keep canonical binding names for resolution; expose the registered role
@@ -133,6 +149,13 @@ def lamp_relation_vote(text, names, batch, choose, *, demo_name=None, defer_refe
     if references is None:
         return lamp_scope_vote(text, descriptions, batch, choose)
     questions = relation_questions(text, descriptions, references)
+    if group_request:
+        state, question, rules = questions[0]
+        questions[0] = state, question, {
+            **rules,
+            "all": "房间内所有种类的灯都要操作。",
+            "only": "只对指定灯或指定类型操作，即使包括了这一类的所有灯。",
+        }
     votes, elapsed = batch(questions[:1] if defer_reference else questions)
     ordered = iter(votes)
     relation = next(ordered)
@@ -210,7 +233,8 @@ def select_power_group(text, snapshot, choose, *, lamp_members=False, review_all
     if direction_pair is not None and member_batch and use_member_direction and device_class is None:
         # The operational adapter scores both questions. Read the second vote only
         # after the member adapter identifies lamps that really need a direction.
-        votes, class_ms = direction_pair(group_device_class_question(text), lamp_direction_question(text))
+        power_spec = group_power_question(text) if review_all_lamps else lamp_direction_question(text)
+        votes, class_ms = direction_pair(group_device_class_question(text), power_spec)
         votes = iter(votes)
         requested = next(votes)
         if requested == "lamp":
@@ -290,8 +314,20 @@ def select_power_group(text, snapshot, choose, *, lamp_members=False, review_all
         question = "同时检查操作清单和保持清单。这样划分房间内每一盏灯，是否与员工原话完全一致？"
         choices = {"exact": "两栏都正确。需要动的灯全部列在操作栏，要求保留的灯全部列在保持栏。",
                    "different": "至少一盏灯分错了栏，或者员工并没有明确要求现在操作这组灯。"}
-    verification, cost = choose(verification_state, question, choices)
-    elapsed += cost
+    if (direction_pair is not None and review_all_lamps and use_member_direction and member_batch
+            and members[0]["product_type"] == 3):
+        # A correct list of devices does not establish intent to change them.
+        # The independent vote must see the raw words without the proposed action.
+        votes, cost = direction_pair((verification_state, question, choices), group_execution_question(text))
+        elapsed += cost
+        verification, execution = votes
+        if execution == "no":
+            return {"target": None, "action": "hold", "inference_ms": elapsed}
+        if execution != "yes":
+            raise ValueError("Unknown group execution vote")
+    else:
+        verification, cost = choose(verification_state, question, choices)
+        elapsed += cost
     if verification != "exact":
         return {"target": "clarify", "action": "clarify", "inference_ms": elapsed}
     lamp = members[0]["product_type"] == 3

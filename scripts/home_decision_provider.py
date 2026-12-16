@@ -489,6 +489,7 @@ class Scorer:
                          if row["product_type"] == 3 and row.get("demo_lamp") is True]
                 demo_name = bound[0] if len(bound) == 1 else None
                 return lamp_relation_vote(raw, names, member_votes, choose_direction, demo_name=demo_name,
+                                          group_request=direction is not None,
                                           defer_reference=getattr(self.args, "defer_lamp_reference", False))
             if getattr(self.args, "scope_only_members", False):
                 return lamp_scope_vote(raw, names, member_votes, choose_direction)
