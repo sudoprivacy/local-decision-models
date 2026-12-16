@@ -310,6 +310,14 @@ def test_native_employee_scene_and_same_message_replay(employee_room, case, expe
     assert report["targets"] == 15 and len(room.writes) == expected
     if complete:
         assert report["at_goal"] == 15 and report["other_properties_unchanged"]
+    assert ("本次未发送设备指令" in first.content) == (case == "all_satisfied")
+    assert ("写入回执不完整" in first.content) == (case == "motor_ack_lost")
+    assert ("场景目标之外" in first.content) == (case == "unrelated_drift")
+    assert ("已完成" in first.content) == (complete and verified > 0)
+    if case == "all_satisfied":
+        assert "执行前就已到位" in first.content and "15/15" in first.content
+    if case == "motor_ack_lost":
+        assert "15/15" in first.content and "请勿重复执行" in first.content
     if case == "unrelated_drift":
         assert report["at_goal"] == 15 and not report["other_properties_unchanged"]
     if case in ("only_motor", "motor_ack_lost"):

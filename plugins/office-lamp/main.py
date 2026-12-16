@@ -1896,8 +1896,12 @@ def execute_scene(request, policy, message, text, history, proposal, *, selectio
 
 def scene_reply(proposal, report):
     if report["complete"]:
-        body = (f"「{proposal['name']}」已完成。房间复读 {report['at_goal']}/{report['targets']} 项到位，"
-                f"其中 {report['verified_writes']} 项有本次写入的网关确认。")
+        if report["verified_writes"] == 0 and report.get("initially_at_goal") == report["targets"]:
+            body = (f"「{proposal['name']}」的 {report['targets']} 项在执行前就已到位。"
+                    f"再次读取确认 {report['at_goal']}/{report['targets']} 项到位，本次未发送设备指令。")
+        else:
+            body = (f"「{proposal['name']}」已完成。房间复读 {report['at_goal']}/{report['targets']} 项到位，"
+                    f"其中 {report['verified_writes']} 项有本次写入的网关确认。")
     else:
         body = f"「{proposal['name']}」尚未完成。有 {report['verified_writes']} 项取得网关写入确认。"
         if report.get("field_group_status") == "pending_reconciliation":
@@ -1913,6 +1917,10 @@ def scene_reply(proposal, report):
             body += f"请核对{'、'.join(names)}的状态。"
         if report.get("at_goal") is not None:
             body += f"房间复读 {report['at_goal']}/{report['targets']} 项到位。"
+        if report.get("other_properties_unchanged") is False:
+            body += "场景目标之外的设备状态也有变化，请核对现场。"
+        elif report.get("at_goal") == report["targets"] and report.get("status") == "requires_review":
+            body += "读数已达到目标，但写入回执不完整，请勿重复执行。"
     reply = chat_reply(body)
     reply.result[0].response_metadata["office_scene"] = report
     return reply
