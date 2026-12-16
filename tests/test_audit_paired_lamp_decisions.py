@@ -7,7 +7,7 @@ import sys
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from audit_paired_lamp_decisions import audit_suite, compare, verify_row
+from audit_paired_lamp_decisions import audit_suite, compare, unique_requests, verify_row
 from evaluate_paired_lamp_turns import score_views
 
 
@@ -73,3 +73,19 @@ def test_comparison_rejects_changed_corpus_and_reports_gains_and_losses():
     after["results"]["trial"].pop()
     with pytest.raises(ValueError):
         compare(corpus, before, after)
+
+
+def test_unique_preserves_punctuation_and_rejects_votes_changed_on_repeat():
+    shared = case()
+    variant = dict(shared, text=shared["text"] + "。")
+    corpus = json.dumps({"a": [shared, variant], "b": [shared]}).encode()
+    r = row(0, "+.-", "-.+")
+    run = {"summary": {"corpus": sha256(corpus).hexdigest()},
+           "results": {"a": [r, row(1, "+.-", "+.-")], "b": [dict(r, ms=77.1)]}}
+    report = unique_requests(corpus, run, run)
+    assert report["distinct"] == 2 and report["repeated_inputs"] == 1
+    assert report["after"]["requests"] == {"exact": 1, "miss": 1}
+    assert report["before"]["miss_with_one_correct_order"] == 1
+    run["results"]["b"] = [row(0, "+.-", "...")]
+    with pytest.raises(ValueError, match="Conflicting"):
+        unique_requests(corpus, run, run)

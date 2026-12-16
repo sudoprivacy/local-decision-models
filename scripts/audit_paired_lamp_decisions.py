@@ -88,13 +88,52 @@ def audit_suite(items, rows):
             "scope": dict(routes)}
 
 
-def compare(corpus, before, after):
-    """Use a frozen corpus and paired decisions, never private text in the output."""
+def verify_corpus(corpus, before, after):
     digest = sha256(corpus).hexdigest()
     suites = json.loads(corpus)
     for run in (before, after):
         if run["summary"]["corpus"] != digest or set(run["results"]) != set(suites):
             raise ValueError("Replay corpus mismatch")
+    return suites
+
+
+def unique_requests(corpus, before, after):
+    """Deduplicate exact text and ordered names only if repeated views agree."""
+    suites = verify_corpus(corpus, before, after)
+    examples = {}
+    repeated = set()
+    for key, items in suites.items():
+        runs = [run["results"][key] for run in (before, after)]
+        for i, (item, left, right) in enumerate(zip(items, *runs, strict=True)):
+            for r in (left, right):
+                verify_row(item, r, i)
+            identity = (item["text"], tuple(item["names"]))
+            if identity in examples:
+                ref, a, b = examples[identity]
+                if (ref["want"] != item["want"] or a["views"] != left["views"]
+                        or b["views"] != right["views"]
+                        or ("scope" in ref and "scope" in item and ref["scope"] != item["scope"])):
+                    raise ValueError("Conflicting repetitions cannot be collapsed")
+                if "scope" in item:
+                    examples[identity] = (item, a, b)
+                repeated.add(identity)
+            else:
+                examples[identity] = (item, left, right)
+    out = {"distinct": len(examples), "repeated_inputs": len(repeated)}
+    for n, stage in enumerate(("before", "after"), 1):
+        rows = [dict(record[n], i=i) for i, record in enumerate(examples.values())]
+        items = [record[0] for record in examples.values()]
+        out[stage] = audit_suite(items, rows)
+        out[stage]["miss_with_one_correct_order"] = sum(
+            item["want"] is not None and r["stable"] is None
+            and any(view["plan"] == item["want"] for view in r["views"])
+            for item, r in zip(items, rows, strict=True))
+    return out
+
+
+def compare(corpus, before, after):
+    """Use a frozen corpus and paired decisions, never private text in the output."""
+    suites = verify_corpus(corpus, before, after)
     report = {}
     for key, items in suites.items():
         a, b = (run["results"][key] for run in (before, after))
@@ -110,8 +149,10 @@ def compare(corpus, before, after):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--unique", action="store_true", help="Collapse matching repeats across suites")
     for name in ("corpus", "before", "after"):
         parser.add_argument(name, type=Path)
     args = parser.parse_args()
-    print(json.dumps(compare(args.corpus.read_bytes(), json.loads(args.before.read_bytes()),
-                             json.loads(args.after.read_bytes())), indent=2))
+    audit = unique_requests if args.unique else compare
+    print(json.dumps(audit(args.corpus.read_bytes(), json.loads(args.before.read_bytes()),
+                           json.loads(args.after.read_bytes())), indent=2))
