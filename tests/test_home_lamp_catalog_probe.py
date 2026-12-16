@@ -7,7 +7,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
-from home_lamp_catalog_probe import contrasts, families, questions
+from home_lamp_catalog_probe import contrasts, delegated_and_direct, families, questions
 from home_room_selection import lamp_relation_vote, select_power_group, verify_family
 
 
@@ -115,3 +115,14 @@ def test_no_conflict_does_not_consume_an_extra_review(relation, ref):
     result = lamp_relation_vote("原话", NAMES, baseline, choose, review_family=review)
     assert result == expected
     review.assert_not_called()
+
+
+def test_delegation_holdout_has_matched_targets_and_directions():
+    from collections import Counter
+
+    rows = list(delegated_and_direct())
+    assert len(rows) == len({text for _, text in rows}) == 96
+    assert Counter(tag for tag, _ in rows) == {"no": 64, "strip_on": 8, "strip_off": 8, "all_on": 8, "all_off": 8}
+    for block in range(0, len(rows), 24):
+        assert len({tag for tag, _ in rows[block:block + 8]}) == 1
+        assert all(tag == "no" for tag, _ in rows[block + 8:block + 24])

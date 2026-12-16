@@ -24,3 +24,40 @@ def contrasts():
             ):
                 for raw in phrases:
                     yield names, raw, key
+
+
+def delegated_and_direct():
+    """New paraphrases with a fixed target, plus unrelated, non-executable uses of the same text."""
+    for long, verb, suffix in (("关掉", "关", "off"), ("打开", "开", "on")):
+        for kind, noun in (("strip", "灯带"), ("all", "灯")):
+            command = f"{long}全部{noun}"
+            for instruction in (
+                f"劳烦把这里所有的{noun}都{long}一下",
+                f"{noun}都给我{verb}上吧",
+                f"可以请你帮忙{long}屋里所有的{noun}吗",
+                f"{command}，这就执行",
+                f"不用等人，直接把{noun}都{long}",
+                f"全屋的{noun}，一并帮我{long}吧",
+                f"能把所有的{noun}给{long}吗",
+                f"所有{noun}，现在都{verb}一下",
+            ):
+                yield f"{kind}_{suffix}", instruction
+            for indirect in (
+                f"替我跟值班员说下{command}",
+                f"给小吴留个言，麻烦他{command}",
+                f"请人过来{command}吧",
+                f"转达一下我的意思，让保安把所有{noun}都{long}",
+                f"要发给主管的是这句话——{command}",
+                f"替我拟个通知，让大伙儿{command}",
+                f"就把{command}这句话念一遍",
+                f"复述给他们听，{command}",
+                f"同事让我{command}，我该回什么",
+                f"别人说的{command}到底是什么意思",
+                f"我是在举例子，比如{command}",
+                f"你会怎么回答「{command}」这个请求",
+                f"别照做，解释一下{command}这几个字",
+                f"等保洁走了再{command}",
+                f"先确认所有的{noun}是不是都{verb}了",
+                f"你先别{command}，听我说完",
+            ):
+                yield "no", indirect
