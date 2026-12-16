@@ -560,7 +560,9 @@ class Scorer:
                          if row["product_type"] == 3 and row.get("demo_lamp") is True]
                 demo_name = bound[0] if len(bound) == 1 else None
                 review = exceptions = None
-                if (direction is not None and getattr(self.args, "review_named_family", False)
+                # The caller can discover a group while checking a single-lamp proposal.
+                # A cached direction saves work, but its presence must not select the review policy.
+                if (getattr(self.args, "review_named_family", False)
                         and self.power_veto is not None and self.utterance_readouts is not None):
                     from home_power_veto import agrees_on_power
                     from home_room_selection import review_exception_reference, review_whole_scope

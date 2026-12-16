@@ -84,3 +84,39 @@ def test_callback_cannot_replace_one_exception_with_another():
                                 Mock(side_effect=AssertionError("no direction needed")),
                                 review_exceptions=lambda *_: (OTHER, 9))
     assert result == (["unclear"] * 4, 14)
+
+
+@pytest.mark.parametrize("group_first", [True, False])
+@pytest.mark.parametrize("agree", [True, False])
+def test_scorer_checks_exceptions_after_either_group_or_single_route(monkeypatch, group_first, agree):
+    from types import SimpleNamespace
+    import home_decision_provider as provider
+    import home_power_veto
+    import home_room_request_purpose
+
+    scorer = object.__new__(provider.Scorer)
+    scorer.args = SimpleNamespace(score_request_purpose=True, relation_members=True, member_adapter="member",
+                                  purpose_adapter="purpose", review_named_family=True)
+    scorer.power_veto, scorer.utterance_readouts = object(), (object(), object())
+    scorer.choose = Mock(return_value=("turn_on", 2))
+    scorer.option_votes = Mock(side_effect=[
+        (iter(["except", ONE]), 3),
+        (iter(["two", PAIR]), 5),
+        (iter([PAIR if agree else OTHER]), 7),
+    ])
+    monkeypatch.setattr(home_power_veto, "review_power", lambda advice, *_: advice)
+
+    def route(text, *_, member_batch, **kwargs):
+        options = {"direction": lambda: "turn_on"} if group_first else {}
+        roles, cost = member_batch(text, NAMES, **options)
+        if agree:
+            assert roles == ["turn_on", "preserve", "turn_on", "preserve"]
+        else:
+            assert roles == ["unclear"] * 4
+        return {"action": "clarify", "target": None, "inference_ms": cost}
+
+    monkeypatch.setattr(home_room_request_purpose, "select_purpose_action", route)
+    result = scorer.observed_room("完整原话", {"observed_at": "2026-12-16T08:00:00Z", "devices": [],
+                                             "completed_power_changes": [], "latest_change": None})
+    assert [c.args[1] for c in scorer.option_votes.call_args_list] == ["member", "member", "purpose"]
+    assert result["executed"] is False
