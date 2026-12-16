@@ -29,13 +29,93 @@ def validate_brightness_request(request, text):
     return request
 
 
-def confirm_power_on(plan, text, choose, choose_pair):
+def power_on_questions(text):
     state = {"员工原话": text, "设备当前电源": "关"}
     question = "这句话现在是否要求改变灯的电源状态？"
     choices = {"power": "现在明确要求打开这盏灯的电源，把关闭状态改为点亮",
                "other": "本次只调亮度、提问、暂缓或谈及开灯，没有要求现在接通电源"}
     first = (state, question, choices)
     second = (state, question, dict(reversed(list(choices.items()))))
+    return first, second
+
+
+def task_question(text):
+    return ({"员工原话": text}, "要求调节的是哪一类？", {
+        "brightness": "明暗、亮度百分比", "tone": "光色冷暖、色温",
+        "power": "打开或关闭灯具", "other": "不止一种，或无操作",
+    })
+
+
+def power_task_questions(text, name):
+    return (({"员工原话": text, "选中灯具": name}, "请判断原话针对这一盏灯的电源操作。", {
+        "turn_off": "关掉", "turn_on": "打开", "unclear": "不只操作这盏灯的电源或没有要求开关",
+    }), task_question(text))
+
+
+def tone_task_questions(text, name):
+    return (({"员工原话": text, "选中灯具": name}, "员工现在需要怎样改变这盏灯的光色？", {
+        "warmer": "调暖", "cooler": "调冷", "other": "没有要求调整色温，或者有其他任务",
+    }), task_question(text))
+
+
+class SingleLampReview:
+    """Bundle the direction and optional power checks within one observed room request."""
+
+    def __init__(self, raw, devices, batch):
+        self.raw = raw
+        self.lamps = [d for d in devices if d["product_type"] == 3]
+        self.batch = batch
+        self.pending = None
+
+    def power(self, text, name):
+        self.pending = None
+        matches = [d for d in self.lamps if (d.get("display_name") or d["label"]) == name]
+        if self.raw != text or len(matches) != 1 or matches[0]["online"] is not True:
+            return "unclear", 0
+        row = matches[0]
+        before = row["state"].get("power")
+        if type(before) is not bool:
+            return "unclear", 0
+        specs = power_task_questions(text, name)
+        if not before:
+            specs += power_on_questions(text)
+        votes, cost = self.batch(specs)
+        votes = iter(votes)
+        action, scope = next(votes, None), next(votes, None)
+        if scope != "power" or action not in ("turn_on", "turn_off"):
+            return "unclear", cost
+        if not before and action == "turn_on":
+            self.pending = (row["label"], votes)
+        return action, cost
+
+    def power_pair(self, target):
+        # Never substitute a precomputed answer for different options, even
+        # if a dict equality comparison would ignore their order.
+        def paired(first, second):
+            pending, self.pending = self.pending, None
+            if pending is not None and pending[0] == target:
+                for supplied, original in zip((first, second), power_on_questions(self.raw), strict=True):
+                    if supplied != original or list(supplied[2]) != list(original[2]):
+                        raise ValueError("Power confirmation changed within the request")
+                return pending[1], 0
+            return self.batch((first, second))
+
+        return paired
+
+    def check_tone(self, plan):
+        rows = [d for d in self.lamps if d["label"] == plan["target"]]
+        if len(rows) != 1 or rows[0]["online"] is not True:
+            return {"target": None, "action": "clarify", "inference_ms": plan["inference_ms"]}
+        name = rows[0].get("display_name") or rows[0]["label"]
+        answers, cost = self.batch(tone_task_questions(self.raw, name))
+        elapsed = plan["inference_ms"] + cost
+        if tuple(answers) != (plan["action"], "tone"):
+            return {"target": None, "action": "clarify", "inference_ms": elapsed}
+        return {**plan, "inference_ms": elapsed}
+
+
+def confirm_power_on(plan, text, choose, choose_pair):
+    first, second = power_on_questions(text)
     if choose_pair is not None:
         votes, elapsed = choose_pair(first, second)
         first_vote, second_vote = votes

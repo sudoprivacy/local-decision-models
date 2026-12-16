@@ -501,6 +501,12 @@ class Scorer:
             return votes, cost
 
         member_votes = partial(batch_votes, role="member")
+        single_review = None
+        if (getattr(getattr(self, "args", None), "review_single_lamp", False)
+                and "completed_power_changes" in snapshot and "brightness_request" in snapshot):
+            from home_room_brightness import SingleLampReview
+
+            single_review = SingleLampReview(text, snapshot["devices"], partial(batch_votes, role="default"))
 
         def contact_votes(questions, role):
             nonlocal elapsed
@@ -517,6 +523,7 @@ class Scorer:
                          if row["product_type"] == 3 and row.get("demo_lamp") is True]
                 demo_name = bound[0] if len(bound) == 1 else None
                 return lamp_relation_vote(raw, names, member_votes, choose_direction, demo_name=demo_name,
+                                          single_review=single_review if direction is None else None,
                                           defer_reference=getattr(self.args, "defer_lamp_reference", False))
             if getattr(self.args, "scope_only_members", False):
                 return lamp_scope_vote(raw, names, member_votes, choose_direction)
@@ -533,7 +540,7 @@ class Scorer:
                 if getattr(args, "score_request_purpose", False):
                     from home_room_request_purpose import select_purpose_action
                     selected = select_purpose_action(
-                        *history, brightness_request=snapshot.get("brightness_request"),
+                        *history, brightness_request=snapshot.get("brightness_request"), single_review=single_review,
                         brightness_votes=(partial(batch_votes, role="default")
                                           if getattr(args, "review_brightness_scope", False) else None),
                         model_kelvin="lamp_kelvin_choices" in snapshot,
@@ -926,6 +933,8 @@ def main():
                         help="Ask the purpose adapter about combined reads and operations before resolving one target.")
     parser.add_argument("--review-brightness-scope", action="store_true",
                         help="Check that one brightness change covers the request in the same batch as its quantity.")
+    parser.add_argument("--review-single-lamp", action="store_true",
+                        help="Use a request-scoped single-lamp review for power and relative color decisions.")
     parser.add_argument("--ground-room-panel", action="store_true",
                         help="score the addressed panel part and desired state from the employee utterance")
     parser.add_argument("--ground-room-kelvin", action="store_true",
@@ -951,6 +960,8 @@ def main():
         parser.error("--review-mixed-tasks requires --purpose-adapter and --score-request-purpose")
     if args.review_brightness_scope and not args.score_request_purpose:
         parser.error("--review-brightness-scope requires --score-request-purpose")
+    if args.review_single_lamp and not (args.relation_members and args.score_request_purpose):
+        parser.error("--review-single-lamp requires --relation-members and --score-request-purpose")
     if args.ground_room_panel and not args.score_request_purpose:
         parser.error("--ground-room-panel requires --score-request-purpose")
     if args.purpose_adapter and not args.score_request_purpose:

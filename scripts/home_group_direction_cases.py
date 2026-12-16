@@ -147,6 +147,27 @@ def brightness_scope_pairs() -> Iterator[tuple[str, str, str, bool]]:
             yield "additional", text, selected, False
 
 
+def single_task_controls() -> Iterator[tuple[str, str, str]]:
+    """Characterize the model's second look at a proposed single-lamp action."""
+    patterns = {
+        "turn_on": ("{}现在点亮一下", "请打开{}。", "把{}开一下，{}保持原样", "麻烦点亮{}",
+                    "{}亮起来吧", "能帮忙把{}打开吗？"),
+        "turn_off": ("请把{}关掉", "把{}熄灭吧", "关闭{}，不用动{}", "{}帮忙关一下",
+                     "关掉{}就行", "帮我把{}灭了"),
+        "warmer": ("把{}的色温降低一点", "{}再暖一点", "{}的光调黄些", "让{}的光暖一些，别改{}"),
+        "cooler": ("把{}的色温调高一点", "{}冷一点", "把{}的灯光调白些", "让{}偏冷一些，{}别动"),
+        "brightness": ("把{}亮度调到60%", "请把{}调暗点", "帮我把{}调亮一点", "{}的亮度减十个百分点"),
+        "mixed": ("把{}调到60%，{}也要关掉。", "打开{}并设到60%，{}不用动。", "打开{}，再把窗帘合上",
+                  "{}关掉，然后再查一下{}的状态", "{}和{}都打开", "把{}打开，调到暖白色"),
+        "passive": ("{}先不要打开", "告诉我怎么关闭{}", "明天再把{}关掉", "{}已经打开了吗？",
+                    "帮我写一句关掉{}的示范", "别改{}的色温"),
+    }
+    for lamp, other in (("书房灯", "走廊灯"), ("床头灯2", "落地灯"), ("灯带1", "筒灯"), ("射灯", "灯带2")):
+        for task, templates in patterns.items():
+            for template in templates:
+                yield task, template.format(lamp, other), lamp
+
+
 def exact_group(reply, bindings, action, expected):
     """No credit for a partial or reversed group, even with the right number of lamps."""
     if (reply.get("executed") is not False or reply.get("target") != "group"

@@ -40,6 +40,16 @@ def test_mixed_power_contrasts_keep_goals_distinct(suite):
     assert sum(action == "unclear" for _, _, action, _ in cases) == 24
 
 
+def test_single_task_controls_balance_actions_and_alternatives(suite):
+    cases = list(suite.single_task_controls())
+    assert len(cases) == len({raw for _, raw, _ in cases}) == 144
+    assert all(name in raw for _, raw, name in cases)
+    assert Counter(kind for kind, _, _ in cases) == {
+        "turn_on": 24, "turn_off": 24, "warmer": 16, "cooler": 16,
+        "brightness": 16, "mixed": 24, "passive": 24,
+    }
+
+
 def test_brightness_scope_controls_include_both_clause_orders(suite):
     cases = list(suite.brightness_scope_pairs())
     assert len(cases) == len({raw for _, raw, _, _ in cases}) == 88

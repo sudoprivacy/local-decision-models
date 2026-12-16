@@ -122,7 +122,8 @@ def lamp_direction_vote(text, roles, elapsed, choose):
     return [direction if role == "included" else "preserve" for role in roles], elapsed + cost
 
 
-def lamp_relation_vote(text, names, batch, choose, *, demo_name=None, defer_reference=False):
+def lamp_relation_vote(text, names, batch, choose, *, demo_name=None, defer_reference=False,
+                       single_review=None):
     from home_lamp_relation import reference_options, relation_questions, resolve
 
     # Keep canonical binding names for resolution; expose the registered role
@@ -166,6 +167,12 @@ def lamp_relation_vote(text, names, batch, choose, *, demo_name=None, defer_refe
     members = resolve(names, relation, reference)
     if not members:
         return ["unclear"] * len(names), elapsed
+    if single_review is not None and len(members) == 1:
+        name, = members
+        direction, cost = single_review.power(text, name)
+        if direction not in ("turn_on", "turn_off", "unclear"):
+            raise ValueError("Unknown single lamp decision")
+        return [direction if lamp == name else "preserve" for lamp in names], elapsed + cost
     roles = ["included" if name in members else "unchanged" for name in names]
     return lamp_direction_vote(text, roles, elapsed, choose)
 
