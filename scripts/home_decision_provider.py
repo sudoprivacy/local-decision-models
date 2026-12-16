@@ -474,6 +474,12 @@ class Scorer:
             elapsed += cost
             return votes, cost
 
+        def group_intent_votes(questions):
+            nonlocal elapsed
+            votes, cost = self.option_votes(questions, "default")
+            elapsed += cost
+            return votes, cost
+
         def member_votes(questions):
             nonlocal elapsed
             votes, cost = self.option_votes(questions, "member")
@@ -512,6 +518,7 @@ class Scorer:
                         choose_pair=paired if getattr(args, "batch_kelvin_roles", False) else None,
                         group_pair=paired if getattr(args, "batch_group_class", False) else None,
                         direction_pair=paired if getattr(args, "batch_group_direction", False) else None,
+                        group_intent_batch=group_intent_votes if getattr(args, "batch_group_intent", False) else None,
                         ground_panel=getattr(args, "ground_room_panel", False),
                         lamp_members=getattr(args, "score_lamp_members", False),
                         review_inventory=getattr(args, "review_room_inventory", False),
@@ -896,6 +903,8 @@ def main():
                         help="Score a named lamp reference only when the member model needs one")
     parser.add_argument("--batch-group-direction", action="store_true",
                         help="Score group device class and uniform lamp power direction together")
+    parser.add_argument("--batch-group-intent", action="store_true",
+                        help="Check device class, immediate intent and direction before group membership")
     parser.add_argument("--batch-kelvin-roles", action="store_true",
                         help="Score the two independent Kelvin questions in one model forward.")
     parser.add_argument("--score-room-reads-together", action="store_true",
@@ -917,6 +926,8 @@ def main():
         args.purpose_adapter = args.curtain_adapter
     if args.member_adapter and (not args.purpose_adapter or args.score_lamp_members):
         parser.error("--member-adapter requires --purpose-adapter and replaces --score-lamp-members")
+    if args.batch_group_intent and (not args.relation_members or not args.ground_room_panel):
+        parser.error("--batch-group-intent requires --relation-members and --ground-room-panel")
     if (args.scope_only_members or args.relation_members) and not args.member_adapter:
         parser.error("Lamp scope scoring requires --member-adapter")
     if args.batch_kelvin_roles and not args.ground_room_kelvin:

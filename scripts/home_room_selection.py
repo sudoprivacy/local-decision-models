@@ -115,6 +115,17 @@ def lamp_direction_question(text):
     )
 
 
+def group_power_questions(text):
+    """Separate immediate intent from direction, without proposing a device or action."""
+    return (
+        group_device_class_question(text),
+        ({"员工原话": text}, "用户是在要求执行灯具开关，还是要求不要执行？",
+         {"no": "禁止、暂缓、仅询问，或没有执行要求", "yes": "确实要现在开灯或关灯"}),
+        ({"员工原话": text}, "对要求操作的灯，用户的电源动作是？",
+         {"turn_off": "关掉", "turn_on": "打开", "unclear": "非单纯开关灯"}),
+    )
+
+
 def lamp_direction_vote(text, roles, elapsed, choose):
     direction, cost = choose(*lamp_direction_question(text))
     if direction not in {"turn_on", "turn_off", "unclear"}:
@@ -201,13 +212,31 @@ def group_device_class_question(text):
 
 
 def select_power_group(text, snapshot, choose, *, lamp_members=False, review_all_lamps=False, member_batch=None,
-                       use_member_direction=False, device_class=None, direction_pair=None):
+                       use_member_direction=False, device_class=None, direction_pair=None, group_intent_batch=None):
     """Score all registered scopes, then score the requested action on that scope."""
     groups = room_power_groups(snapshot)
     if not groups:
         return {"target": "clarify", "action": "clarify", "inference_ms": 0}
     direction = None
-    if direction_pair is not None and member_batch and use_member_direction and device_class is None:
+    if group_intent_batch is not None:
+        if not member_batch or not use_member_direction or device_class is not None:
+            raise ValueError("Group intent requires a fresh classification and member review")
+        votes, class_ms = group_intent_batch(group_power_questions(text))
+        votes = iter(votes)
+        requested = next(votes)
+        if requested == "lamp":
+            execute = next(votes)
+            if execute == "no":
+                return {"target": None, "action": "hold", "inference_ms": class_ms}
+            if execute != "yes":
+                raise ValueError("Unknown immediate group request vote")
+            action = next(votes)
+            if action == "unclear":
+                return {"target": "clarify", "action": "clarify", "inference_ms": class_ms}
+            if action not in ("turn_on", "turn_off"):
+                raise ValueError("Unexpected group direction")
+            direction = lambda: action
+    elif direction_pair is not None and member_batch and use_member_direction and device_class is None:
         # The operational adapter scores both questions. Read the second vote only
         # after the member adapter identifies lamps that really need a direction.
         votes, class_ms = direction_pair(group_device_class_question(text), lamp_direction_question(text))
@@ -229,6 +258,8 @@ def select_power_group(text, snapshot, choose, *, lamp_members=False, review_all
         selected, member_action, elapsed = lamp_group_by_member(
             text, snapshot, groups, choose, member_batch, allow_subsets=use_member_direction
         )
+        if group_intent_batch is not None and member_action != action:
+            return {"target": "clarify", "action": "clarify", "inference_ms": class_ms + elapsed}
     else:
         # The scoring head accepts 16 alternatives including clarification.
         # Larger inventories are split by model-selected scope, never by matching the user's words.
@@ -529,7 +560,7 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
                        completed_power_changes=None, latest_change=None, ground_kelvin=False, choose_pair=None,
                        panel_purpose=None, lamp_members=False, member_batch=None, use_member_direction=False,
                        direct_read_target=False, group_pair=None, direction_pair=None, model_kelvin=False,
-                       compact_read=False):
+                       compact_read=False, group_intent_batch=None):
     state, kinds = room_state(snapshot)
     if direct_read_target and (not include_inventory or panel_purpose != "read" or include_groups
                                or completed_power_changes is not None):
@@ -568,7 +599,8 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
         if scope == "group" and groups_available:
             answer = select_power_group(text, snapshot, choose, lamp_members=lamp_members,
                                         review_all_lamps=panel_purpose == "operate", member_batch=member_batch,
-                                       use_member_direction=use_member_direction, direction_pair=direction_pair)
+                                        use_member_direction=use_member_direction, direction_pair=direction_pair,
+                                        group_intent_batch=group_intent_batch)
             answer["inference_ms"] += scope_ms
             return answer
         if scope != "ordinary":
@@ -577,7 +609,7 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
         # Use the member-trained scope prompt only on the member-scoring path.
         question_spec = group_scope_question(text, lamp_members and panel_purpose is not None)
         group_votes = None
-        if group_pair is not None and panel_purpose == "operate":
+        if group_pair is not None and group_intent_batch is None and panel_purpose == "operate":
             votes, scope_ms = group_pair(question_spec, group_device_class_question(text))
             group_votes = iter(votes)
             batch_scope = next(group_votes)
@@ -591,7 +623,7 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
                                        review_all_lamps=panel_purpose == "operate", member_batch=member_batch,
                                        use_member_direction=use_member_direction,
                                        device_class=next(group_votes) if group_votes is not None else None,
-                                       direction_pair=direction_pair)
+                                       direction_pair=direction_pair, group_intent_batch=group_intent_batch)
             batch["inference_ms"] += scope_ms
             return batch
     if include_inventory:
@@ -688,11 +720,12 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
     if (use_member_direction and member_batch and groups_available and kinds.get(target) == 3
             and action in ("turn_on", "turn_off")):
         # A missed group at the initial routing stage must not become a partial single write.
-        return verify_single_lamp_scope(text, snapshot, choose, member_batch, target, action, scope_ms + elapsed)
+        return verify_single_lamp_scope(text, snapshot, choose, member_batch, target, action, scope_ms + elapsed,
+                                        allow_widening=group_intent_batch is None)
     return {"target": target, "action": action, "inference_ms": scope_ms + elapsed}
 
 
-def verify_single_lamp_scope(text, snapshot, choose, member_batch, target, action, elapsed):
+def verify_single_lamp_scope(text, snapshot, choose, member_batch, target, action, elapsed, *, allow_widening=True):
     lamps = [row for row in snapshot["devices"] if row["product_type"] == 3]
     names = [row.get("display_name", row["label"]) for row in lamps]
     votes, cost = member_batch(text, names)
@@ -701,7 +734,7 @@ def verify_single_lamp_scope(text, snapshot, choose, member_batch, target, actio
     proposed = {row["label"]: role for row, role in zip(lamps, votes, strict=True) if role != "preserve"}
     if proposed == {target: action}:
         return {"target": target, "action": action, "inference_ms": elapsed}
-    if len(proposed) >= 2 and set(proposed.values()) == {action}:
+    if allow_widening and len(proposed) >= 2 and set(proposed.values()) == {action}:
         # The original model votes belong to this request and ordered inventory.
         # Reuse them and go through the same exact-membership review as other group requests.
         def reviewed_members(raw, ordered_names):

@@ -89,7 +89,7 @@ def select_read_action(text, room, choose, *, compact=False):
 def select_purpose_action(text, room, completed, latest, choose, *, choose_purpose=None, ground_kelvin=False, choose_pair=None,
                           ground_panel=False, lamp_members=False, review_inventory=False, member_batch=None,
                           use_member_direction=False, score_reads_together=False, brightness_request=None, group_pair=None,
-                          direction_pair=None, model_kelvin=False, compact_reads=False):
+                          direction_pair=None, model_kelvin=False, compact_reads=False, group_intent_batch=None):
     room_state(room)
     devices, receipts = indexed_power_changes(room["devices"], completed, latest)
     intent = choose_purpose or choose
@@ -122,12 +122,14 @@ def select_purpose_action(text, room, completed, latest, choose, *, choose_purpo
     if purpose == "read" and score_reads_together:
         plan = select_read_action(text, room, choose, compact=compact_reads)
         return {**plan, "inference_ms": elapsed + plan["inference_ms"]}
+    intent_checks = {"group_intent_batch": group_intent_batch} if purpose == "operate" and group_intent_batch else {}
     plan = select_room_action(text, room, choose, include_inventory=purpose == "read", include_groups=True,
                               ground_kelvin=(ground_kelvin or model_kelvin) and purpose == "operate", choose_pair=choose_pair,
                               model_kelvin=model_kelvin,
                               panel_purpose=purpose if ground_panel else None, lamp_members=lamp_members,
                               member_batch=member_batch if purpose == "operate" else None,
-                              use_member_direction=use_member_direction, group_pair=group_pair, direction_pair=direction_pair)
+                              use_member_direction=use_member_direction, group_pair=group_pair, direction_pair=direction_pair,
+                              **intent_checks)
     plan = {**plan, "inference_ms": elapsed + plan["inference_ms"]}
     if purpose == "read" and plan["action"] not in READ_ACTIONS:
         return {"target": None, "action": "clarify", "inference_ms": plan["inference_ms"]}
