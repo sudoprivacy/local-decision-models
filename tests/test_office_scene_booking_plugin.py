@@ -1,16 +1,16 @@
 """Scheduled scene requests through the employee middleware with native MossWork jobs."""
 
 import asyncio
-from datetime import datetime, timedelta, timezone
 import importlib.util
 import json
-from pathlib import Path
 import sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
+from zoneinfo import ZoneInfo
 
 import pytest
-from zoneinfo import ZoneInfo
 
 pytest.importorskip("moss_harness")
 pytest.importorskip("recognizers_date_time")
@@ -34,6 +34,35 @@ def test_explicit_office_zone_between_day_and_time(plugin):
     now = datetime(2030, 3, 5, 14, 10, tzinfo=ZoneInfo("Asia/Shanghai"))
     assert dates.dated_times("今天北京时间14点22分运行闭馆", now) == ("2030-03-05T14:22",)
     assert not dates.dated_times("今天北京时间14点02分运行闭馆", now)
+
+
+@pytest.mark.parametrize("initial", ["message_only", "add_run"])
+def test_relay_is_not_a_schedule_even_with_a_complete_date(plugin, initial):
+    from importlib import import_module
+
+    plan = import_module(f"{plugin.__name__}.booking_plan")
+    now = datetime(2030, 3, 5, 14, 10, tzinfo=ZoneInfo("Asia/Shanghai"))
+    scenes = [{"id": "open", "name": "开馆", "description": "开放阅览室"}]
+    raw = "请转达给管理员，明天上午九点运行开馆。"
+    calls = []
+
+    def chat(messages, tools):
+        assert messages[-1] == {"role": "user", "content": raw}
+        options = {tool["function"]["name"] for tool in tools}
+        assert not any(name.startswith("cronjob_") for name in options)
+        if not calls:
+            assert {"message_only", "add_run", "replace_run"} <= options
+            choice = initial
+        else:
+            assert {"answer_in_words", "schedule_once"} <= options
+            choice = "answer_in_words"
+        calls.append(choice)
+        args = {"scene_id": "open"} if choice == "add_run" else {}
+        return [{"type": "function", "function": {"name": choice, "arguments": json.dumps(args)}}]
+
+    result = plan.booking_time_turn(raw, ("staff", "thread"), now, scenes, [], chat)
+    assert result == ("handoff", None, None)
+    assert calls == (["message_only"] if initial == "message_only" else ["add_run", "answer_in_words"])
 
 
 def test_schedule_review_offers_complete_date_and_clock_from_employee_text(plugin):

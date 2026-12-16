@@ -1,10 +1,16 @@
 """Bind a mentor decision to the office catalog and a future local time."""
 
+import json
 from dataclasses import dataclass
 from datetime import datetime, tzinfo
-import json
 
-from .booking_dates import calendar_matches, dated_times, future_instant, reply_clock_evidence, _consistent_times
+from .booking_dates import (
+    _consistent_times,
+    calendar_matches,
+    dated_times,
+    future_instant,
+    reply_clock_evidence,
+)
 
 
 def scene_catalog(scenes):
@@ -172,7 +178,9 @@ def scope_request(raw, scenes, now):
         {
             "role": "system",
             "content": "你在替员工决定是否办理未来一次场景执行。先判断用户要的是实际办理还是解释、写作。"
-            "委托在未来再执行一次场景，应新增独立的执行；只有用户明确指向要被替换的旧预约，才可改动那一笔。"
+            "先认清员工把什么工作交给了本助手。若要求把话带给另一个人、提醒别人操作、转述他人的话，"
+            "员工委托的是传话。即使消息里有完整的场景和时间，也只能选 message_only。"
+            "直接委托本系统在未来运行一次场景，应新增独立的执行；只有用户明确指向要被替换的旧预约，才可改动那一笔。"
             "一个已登记场景是可复用的配置，场景名本身不能指认有一笔旧预约要改。"
             "如果要改期，请摘录用户原话里指向那笔原预约的文字。询问方法、代写、取消或其他请求交回完整对话。"
             "用户提供了具体场景和时刻，也可能只是希望你教他怎么操作。"
@@ -182,7 +190,8 @@ def scope_request(raw, scenes, now):
         {"role": "user", "content": raw},
     ]
     return messages, [
-        _function("add_run", "以后到点再运行一次已登记场景", {"scene_id": field}),
+        _function("message_only", "用户在转述或请人传话。仅识别用途，不发消息，不改预约", {}),
+        _function("add_run", "用户委托本系统到点自动运行一次已登记场景", {"scene_id": field}),
         _function(
             "replace_run",
             "变更原已预订的一次执行",
@@ -269,7 +278,8 @@ def review_new_run(raw, now, scenes, chat):
     messages = [
         {"role": "system", "content": "读员工原话，识别这次要求交付什么。委托在将来执行已登记场景一次，"
          "请选择 schedule_once，独立识别场景，并逐字摘录员工说的日期和时间。由日历换算这个时刻。"
-         "咨询方法、请你写文字或举例，交付的是文字，请选 answer_in_words。"
+         "区分要求你安排设备动作与要求你通知某人。把动作和时间告诉别人就已完成的任务，"
+         "以及转述、咨询、写作或举例，请选 answer_in_words。时间和动作可以只是消息的内容。"
          "改动或取消旧预约、没有委托、时间或对象不清楚，请选 other。"
          "工具只记录你的判断。\n" + json.dumps(context, ensure_ascii=False)},
         {"role": "user", "content": raw},
@@ -280,6 +290,8 @@ def review_new_run(raw, now, scenes, chat):
         ("请把后天下午两点的迎宾运行安排好。", "schedule_once"),
         ("请教我如何把后天下午两点的迎宾运行安排好。", "answer_in_words"),
         ("替我拟个通知，告诉大家后天下午两点运行迎宾。", "answer_in_words"),
+        ("请提醒前台后天下午两点开迎宾。", "answer_in_words"),
+        ("请让系统在后天下午两点自动开迎宾。", "schedule_once"),
     ]
     messages[0]["content"] += "\n以下对照只展示原话要求交付的结果，例句里的场景、时刻不参与本次预约：" + json.dumps(examples, ensure_ascii=False)
     fields = {
@@ -287,7 +299,7 @@ def review_new_run(raw, now, scenes, chat):
         "time_quote": {"type": "string", "enum": quotes, "description": "从员工原话完整引用日期和时刻，包括二者之间的时区。"},
     }
     tools = [_function("schedule_once", "替员工安排一次将来的执行", fields),
-             _function("answer_in_words", "回答问题、写文字或说明方法", {}),
+             _function("answer_in_words", "传话、转述、通知他人、回答问题、写文字或说明方法", {}),
              _function("other", "没有明确委托新增一次执行", {})]
     verdict, args = _call(chat(messages, tools))
     scene = args.get("scene_id")
@@ -393,6 +405,7 @@ def review_time_proposal(raw, prior, proposal, now, scenes, bookings, chat):
         {
             "role": "system",
             "content": "独立核对员工现在是否委托了这次数据库变更。"
+            "要求向他人传话、提醒别人去做、转述别人的话都应移交。补充消息中的时刻也不能据此办理。"
             "先理解整句是咨询、举例、要求文字，还是现在委托办理。若员工在最新答复中改为新增或改动，"
             "也要核对类型与提议一致。只有实际委托的操作、时刻与对象逐项符合才接受。有疑义只移交。"
             "以下是待复核的实际操作：" + json.dumps(description, ensure_ascii=False),
