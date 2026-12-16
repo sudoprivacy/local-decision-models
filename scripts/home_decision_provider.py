@@ -488,9 +488,10 @@ class Scorer:
             elapsed += latency
             return choice, latency
 
-        def paired(first, second):
+        def paired(first, second, *extra):
             nonlocal elapsed
-            votes, cost = self.kelvin_votes(first, second)
+            votes, cost = (self.option_votes((first, second, *extra), "default") if extra
+                           else self.kelvin_votes(first, second))
             elapsed += cost
             return votes, cost
 

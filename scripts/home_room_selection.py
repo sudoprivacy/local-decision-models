@@ -115,6 +115,14 @@ def lamp_direction_question(text):
     )
 
 
+def group_execution_question(text):
+    return (
+        {"员工原话": text},
+        "用户是在要求执行灯具开关，还是要求不要执行？",
+        {"no": "禁止、暂缓、仅询问，或没有执行要求", "yes": "确实要现在开灯或关灯"},
+    )
+
+
 def lamp_direction_vote(text, roles, elapsed, choose):
     direction, cost = choose(*lamp_direction_question(text))
     if direction not in {"turn_on", "turn_off", "unclear"}:
@@ -324,26 +332,35 @@ def select_power_group(text, snapshot, choose, *, lamp_members=False, review_all
         question = "同时检查操作清单和保持清单。这样划分房间内每一盏灯，是否与员工原话完全一致？"
         choices = {"exact": "两栏都正确。需要动的灯全部列在操作栏，要求保留的灯全部列在保持栏。",
                    "different": "至少一盏灯分错了栏，或者员工并没有明确要求现在操作这组灯。"}
-    review = None
     if (member_batch and review_all_lamps and use_member_direction and direction_pair is not None
-            and members[0]["product_type"] == 3 and selected != "全部灯具"):
+            and members[0]["product_type"] == 3):
         from home_lamp_relation import family_scope_review
 
         names = [row.get("display_name", row["label"]) for row in snapshot["devices"]
                  if row["product_type"] == 3]
         review = family_scope_review(text, names, inventory)
-    if review is None:
-        verification, cost = choose(verification_state, question, choices)
+        # Keep the execution vote blind to both the suggested action and the
+        # preselected lamps. Score all required checks in one forward pass.
+        partition = verification_state, question, choices
+        immediate = group_execution_question(text)
+        if review is None:
+            votes, cost = direction_pair(partition, immediate)
+            verification, execution = votes
+        else:
+            menu, families = review
+            verification_state["登记的同类灯具"] = families
+            votes, cost = direction_pair(partition, menu, immediate)
+            verification, independent, execution = votes
+            if independent != frozenset(inventory):
+                verification = "different"
+        elapsed += cost
+        if execution == "no":
+            return {"target": None, "action": "hold", "inference_ms": elapsed}
+        if execution != "yes":
+            raise ValueError("Unknown group execution vote")
     else:
-        # The first question checks the proposed partition. The second has
-        # only the original words and inventory and must recover the same set.
-        menu, families = review
-        verification_state["登记的同类灯具"] = families
-        votes, cost = direction_pair((verification_state, question, choices), menu)
-        verification, independent = votes
-        if independent != frozenset(inventory):
-            verification = "different"
-    elapsed += cost
+        verification, cost = choose(verification_state, question, choices)
+        elapsed += cost
     if verification != "exact":
         return {"target": "clarify", "action": "clarify", "inference_ms": elapsed}
     lamp = members[0]["product_type"] == 3

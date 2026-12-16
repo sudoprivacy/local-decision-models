@@ -26,7 +26,7 @@ def test_family_review_requires_the_same_independent_selection(reverse, review, 
     selected = {"线灯1", "线灯2"}
     calls = []
 
-    def pair(first, second):
+    def pair(first, second, immediate=None):
         if not calls:
             calls.append("scope")
             return iter(["lamp", "turn_on"]), 4
@@ -37,7 +37,8 @@ def test_family_review_requires_the_same_independent_selection(reverse, review, 
         assert set(first[0]["其余会保持原状的灯"]) == set(names) - selected
         assert second[0] == {"员工原话": raw, "已登记灯具": names}
         assert set(second[2]) == {frozenset(c) for k in (0, 2, 3, 4) for c in combinations(names, k)}
-        return iter([review, frozenset(menu)]), 5
+        assert immediate[0] == {"员工原话": raw} and set(immediate[2]) == {"yes", "no"}
+        return iter([review, frozenset(menu), "yes"]), 5
 
     def members(text, inventory, *, direction):
         assert text == raw and inventory == names
@@ -562,3 +563,83 @@ def test_deferred_reference_uses_the_same_member_questions_only_when_needed(rela
     assert actions == goals
     assert seen == list(expected[:2 if relation in ("only", "except") else 1])
     assert ms == 5 * len(seen) + (0 if relation == "none" else 2)
+
+
+@pytest.mark.parametrize("direction", ["turn_off", "turn_on"])
+@pytest.mark.parametrize("membership,permission,outcome", [
+    ("exact", "yes", "propose"), ("different", "yes", "clarify"),
+    ("exact", "no", "hold"), ("different", "no", "hold"),
+])
+def test_group_needs_both_the_requested_set_and_an_immediate_command(direction, membership, permission, outcome):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from home_decision_provider import Scorer
+    from home_room_selection import group_execution_question, lamp_direction_question
+
+    # Identical wording with conflicting model votes: no command phrase may override the votes.
+    raw = "  请把所有壁灯都打开。  "
+    room = dict(observed_at="2026-12-01T08:00:00Z", completed_power_changes=[], latest_change=None,
+                devices=[dict(label=label, display_name=name, product_type=3, online=True, state={"power": False})
+                         for label, name in [("甲", "壁灯1"), ("乙", "壁灯2"), ("丙", "顶灯")]])
+    model = object.__new__(Scorer)
+    model.args = SimpleNamespace(score_request_purpose=True, batch_group_direction=True,
+                                 ground_room_panel=True, member_adapter="member", relation_members=True,
+                                 defer_lamp_reference=True)
+    model.choose = Mock(side_effect=[("operate", 1), (True, 2)])
+    model.option_votes = Mock(side_effect=[
+        (iter(["lamp", direction]), 3), (iter(["only"]), 4),
+        (iter([("壁灯1", "壁灯2")]), 5), (iter([membership, frozenset({"壁灯1", "壁灯2"}), permission]), 6),
+    ])
+    answer = model.observed_room(raw, room)
+    assert answer["executed"] is False and answer["inference_ms"] == 21
+    calls = model.option_votes.call_args_list
+    assert [c.args[1] for c in calls] == ["default", "member", "member", "default"]
+    assert all(spec[0]["员工原话"] == raw for call in calls for spec in call.args[0])
+    assert calls[0].args[0][1] == lamp_direction_question(raw)
+    assert "指定类型" in calls[1].args[0][0][2]["only"]
+    partition, menu, imperative = calls[-1].args[0]
+    assert frozenset({"壁灯1", "壁灯2"}) in menu[2]
+    assert partition[0]["将被操作的全部设备"] == ["壁灯1", "壁灯2"]
+    assert partition[0]["其余会保持原状的灯"] == ["顶灯"]
+    assert imperative == group_execution_question(raw) and imperative[0] == {"员工原话": raw}
+    if outcome == "propose":
+        assert answer["action"] == direction and answer["members"] == ["甲", "乙"]
+    else:
+        assert answer["action"] == outcome and "members" not in answer
+
+
+@pytest.mark.parametrize("execution,expected", [("yes", "turn_off"), ("no", "hold"), ("?", None)])
+def test_whole_room_operation_still_needs_a_raw_intent_vote(execution, expected):
+    from home_room_selection import group_execution_question
+
+    raw = "  所有灯都别打开  "
+    room = {"devices": [device("lamp-a", 3, "壁灯1"), device("lamp-b", 3, "壁灯2"),
+                        device("lamp-c", 3, "顶灯")]}
+    calls = []
+
+    def batch(first, second):
+        calls.append((first, second))
+        if len(calls) == 1:
+            return iter(["lamp", "turn_off"]), 3
+        assert second == group_execution_question(raw)
+        assert first[0]["将被操作的全部设备"] == ["壁灯1", "壁灯2", "顶灯"]
+        return iter(["exact", execution]), 7
+
+    def members(text, names, *, direction):
+        assert text == raw
+        return [direction()] * len(names), 5
+
+    def score():
+        return select_power_group(raw, room, None, review_all_lamps=True, member_batch=members,
+                                  use_member_direction=True, direction_pair=batch)
+
+    if expected is None:
+        with pytest.raises(ValueError, match="Unknown group execution"):
+            score()
+    else:
+        answer = score()
+        assert answer["action"] == expected and answer["inference_ms"] == 15
+        if execution == "no":
+            assert answer["target"] is None and "members" not in answer
+    assert len(calls) == 2
