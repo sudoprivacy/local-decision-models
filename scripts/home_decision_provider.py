@@ -393,9 +393,49 @@ class Scorer:
         action, scene_id, elapsed = scene_route(
             text, catalog["scenes"], partial(choose, "default"), choose_intent=partial(choose, intent_role),
         )
+        if (action == "run_scene" and intent_role == "scene_intent"
+                and getattr(self.args, "purpose_adapter", None) is not None):
+            title = next(scene["name"] for scene in catalog["scenes"] if scene["id"] == scene_id)
+            if text != title:
+                accepted, extra = self.review_scene_command(text, title)
+                elapsed += extra
+                if not accepted:
+                    action, scene_id = "clarify_scene", None
         return {"mode": "advice", "model": MODEL, "revision": catalog["revision"], "scene_id": scene_id,
                 "action": action,
                 "inference_ms": elapsed, "executed": False}
+
+    def review_scene_command(self, text, title):
+        """Veto only. Never infer a missing target, promote a delegation or dispatch a scene."""
+        from home_room_request_purpose import scene_command_review
+
+        questions = scene_command_review(text, title)
+        if not questions:
+            return False, 0
+        votes, cost = self.option_votes(questions, "default")
+        try:
+            answers = list(votes)
+        except TiedDecision:
+            return False, cost
+        expected = ["direct", title, "run"]
+        if len(questions) == 4:
+            expected.append("plain")
+        if answers == expected:
+            return True, cost
+        if len(answers) != len(questions):
+            return False, cost
+        # Preserve the existing plugin's separate routes for non-executing requests.
+        # A second speaker vote cannot rescue an immediate action.
+        from home_room_request_purpose import purpose_question
+
+        extra, elapsed = self.option_votes([purpose_question(text), questions[0]], "purpose")
+        try:
+            intent, speaker = extra
+        except TiedDecision:
+            return False, cost + elapsed
+        passive = intent in {"text", "help", "read"}
+        scheduled = intent == "rule" and speaker != "relate" and answers[1] == title
+        return passive or scheduled, cost + elapsed
 
     def review_scene_name(self, text, frame):
         """Interpret a name after the scene vote. No device action or permission is returned."""

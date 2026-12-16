@@ -22,6 +22,33 @@ def purpose_question(text):
     return {"员工原话": text}, "这一轮交付什么才算完成员工的原话？", PURPOSES
 
 
+def scene_command_review(text, title):
+    """Check a nominated title against the unmodified turn, including longer alternatives."""
+    if not title or text.count(title) != 1:
+        return None
+    start = text.index(title)
+    end = start + len(title)
+    spans = {title: title}
+    for size in range(1, 6):
+        for part in (text[start:end + size], text[max(0, start - size):end]):
+            spans[part] = part
+    spans[None] = "没有明确指定执行的场景名称"
+    checks = [
+        ({"用户原话": text, "登记场景": title}, "这句话是谁在向谁下达执行指令？",
+         {"relate": "引用、描述或转述的话", "direct": "当前用户直接要求本助手执行", "other": "其他情况或无法确定"}),
+        ({"用户原话": text}, "原话里说出的完整场景名称是哪一个？注意区分名称和前后动词、语气词。", spans),
+        ({"原话": text, "登记名称": title}, "用户要求按原样真正运行已保存的场景吗？",
+         {"other": "测试、试验、模拟、改版、不同名称或所指不明", "run": "按原名实际启动原场景"}),
+    ]
+    if end < len(text):
+        checks.append((
+            {"整句": text, "原名": title, "原名后面的原文": text[end:]},
+            "单看场景名之后的文字，是否还有限定、不同版本、测试或模拟的意思？",
+            {"changed": "有额外限定或并非要求实际执行", "plain": "只补充了语气、动作或通用称呼，没有改变场景"},
+        ))
+    return checks
+
+
 def inventory_question(text):
     return {"员工原话": text}, "员工希望现在收到这里实际登记的设备清单吗？", {
         True: "需要查看本房间实际有哪些设备、可用设备或设备种类",
