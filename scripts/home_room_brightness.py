@@ -88,18 +88,11 @@ def ground_brightness(plan, text, room, request, choose, choose_pair=None, *, br
     if brightness_votes is None:
         mode, cost = choose(*questions[0])
     else:
-        # Consume only the quantity when it rules out an adjustment. The
-        # remaining speculative votes may tie on a simple keep request.
+        # The remaining votes are speculative. Do not infer a second task
+        # from them unless there is a valid brightness proposal to review.
         votes, cost = brightness_votes(questions)
         votes = iter(votes)
         mode = next(votes, None)
-        if mode in MODES and mode != "none":
-            checks = tuple(votes)
-            if checks != ("single", "single", "single"):
-                result = {"action": "clarify", "target": None, "inference_ms": elapsed + cost}
-                if len(checks) == 3 and "other" in checks and set(checks) <= {"single", "other"}:
-                    result["request_purpose"] = "mixed"
-                return result
     elapsed += cost
     plan = {**plan, "inference_ms": elapsed}
     if mode == "none":
@@ -133,5 +126,12 @@ def ground_brightness(plan, text, room, request, choose, choose_pair=None, *, br
                                    or (before == 1 and action == "dim" and mode in ("down_default", "down_by")))
     if direction != action and not at_limit:
         return {**rejected, "inference_ms": elapsed}
+    if brightness_votes is not None:
+        checks = tuple(votes)
+        if checks != ("single", "single", "single"):
+            result = {"action": "clarify", "target": None, "inference_ms": elapsed}
+            if len(checks) == 3 and "other" in checks and set(checks) <= {"single", "other"}:
+                result["request_purpose"] = "mixed"
+            return result
     return {**plan, "action": direction, "inference_ms": elapsed,
             "room_brightness": {"before": before, "goal": goal, "mode": mode, "amount": amount, "literal": literal}}

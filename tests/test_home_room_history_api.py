@@ -189,3 +189,15 @@ def test_brightness_scope_no_adjustment_does_not_consume_speculative_ties():
     result = ground_brightness(plan, "不动", room, {"step_pp": 5, "amounts": []}, None,
                                brightness_votes=lambda _: (votes(), 11))
     assert result == {**plan, "inference_ms": 14}
+
+
+@pytest.mark.parametrize("mode", ["up_default", "set"])
+def test_inconsistent_brightness_cannot_relabel_a_keep_as_multiple_tasks(mode):
+    from home_room_brightness import ground_brightness
+
+    room = observation()
+    room["devices"][0]["state"]["brightness_percent"] = 40
+    base = {"target": "A", "action": "keep", "inference_ms": 8}
+    result = ground_brightness(base, "请打开书桌灯。", room, {"step_pp": 5, "amounts": []}, None,
+                               brightness_votes=lambda _: (iter((mode, "other", "other", "single")), 21))
+    assert result == {"target": "A", "action": "clarify", "inference_ms": 29}
