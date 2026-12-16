@@ -216,7 +216,7 @@ def last_token_readout(model, args, kwargs):
     meta = kwargs.get("decision_meta")
     tokens = kwargs.get("input_ids")
     if (not model.training and tokens is not None and tokens.shape[-1] >= 900
-            and isinstance(meta, dict) and meta.get("left_padding") is True
+            and isinstance(meta, dict) and meta.get("left_padding") is True and "readout_positions" not in meta
             and kwargs.get("labels") is None and "logits_to_keep" not in kwargs):
         return args, {**kwargs, "logits_to_keep": 1}
     return None
@@ -230,6 +230,7 @@ class Scorer:
         from home_target_score import digest
 
         self.args = args
+        self.partition_infer = None
         self.engine = None
         self.last_use = 0
         self.brightness = BrightnessPreview(args.demo_database)
@@ -261,6 +262,7 @@ class Scorer:
                 and time.monotonic() - self.last_use >= self.args.idle_seconds):
             import torch
 
+            self.partition_infer = None
             self.room_adapters = None
             self.engine = None
             gc.collect()
@@ -308,6 +310,12 @@ class Scorer:
             from home_jev_choice_readout import enable_choice_readout
 
             enable_choice_readout(engine.model)
+        if getattr(self.args, "lamp_partition_manifest", None) is not None:
+            from home_partition_vote import load_partition_role
+
+            self.partition_infer = load_partition_role(
+                engine, self.room_adapters, self.args.lamp_partition_manifest, self.args.lamp_partition_sha256
+            )
         self.engine = engine
         self.last_use = time.monotonic()
         logging.info("Checkpoint load completed in %.0f ms", (time.perf_counter() - start) * 1000)
@@ -483,13 +491,34 @@ class Scorer:
         def members(raw, names, *, direction=None):
             from home_room_selection import lamp_member_question, lamp_relation_vote, lamp_scope_vote
 
+            nonlocal elapsed
+            infer = getattr(self, "partition_infer", None)
+            if infer is not None and direction is not None:
+                # The general models already selected an immediate group of lamps.
+                # Their speculative uniform direction has not selected any devices.
+                from home_partition_vote import group_members
+
+                votes, cost = group_members(raw, names, infer)
+                elapsed += cost
+                return votes, cost
             choose_direction = choose if direction is None else lambda *_: (direction(), 0)
             if getattr(self.args, "relation_members", False):
                 bound = [row.get("display_name", row["label"]) for row in snapshot["devices"]
                          if row["product_type"] == 3 and row.get("demo_lamp") is True]
                 demo_name = bound[0] if len(bound) == 1 else None
-                return lamp_relation_vote(raw, names, member_votes, choose_direction, demo_name=demo_name,
-                                          defer_reference=getattr(self.args, "defer_lamp_reference", False))
+                votes, cost = lamp_relation_vote(raw, names, member_votes, choose_direction, demo_name=demo_name,
+                                                 defer_reference=getattr(self.args, "defer_lamp_reference", False))
+                if infer is not None and sum(v in ("turn_on", "turn_off") for v in votes) >= 2:
+                    # The old single-device route can discover a missed group.
+                    # Never expand a single write unless both full plans agree.
+                    from home_partition_vote import group_members
+
+                    checked, extra = group_members(raw, names, infer)
+                    elapsed += extra
+                    cost += extra
+                    if votes != checked:
+                        votes = ["unclear"] * len(names)
+                return votes, cost
             if getattr(self.args, "scope_only_members", False):
                 return lamp_scope_vote(raw, names, member_votes, choose_direction)
             return member_votes([lamp_member_question(raw, names, name) for name in names])
@@ -902,7 +931,16 @@ def main():
                         help="Rank all registered read targets in a single V4 target vote after read intent.")
     parser.add_argument("--review-room-inventory", action="store_true",
                         help="Corroborate a possible inventory read when a V4 purpose vote selects help or hold.")
+    parser.add_argument("--lamp-partition-manifest", type=Path, help="Pinned paired lamp review run")
+    parser.add_argument("--lamp-partition-sha256", help="Expected digest of the paired lamp run manifest")
     args = parser.parse_args()
+    if (args.lamp_partition_manifest is None) != (args.lamp_partition_sha256 is None):
+        parser.error("Supply both the paired lamp manifest and its digest")
+    if args.lamp_partition_manifest is not None and not (
+        args.score_request_purpose and args.relation_members and args.batch_group_direction
+        and args.choice_readout
+    ):
+        parser.error("Paired lamp review requires room purpose, relation members, batched group direction and choice readout")
     if args.score_room_reads_together and not args.score_request_purpose:
         parser.error("--score-room-reads-together needs --score-request-purpose")
     if args.review_room_inventory and not args.score_request_purpose:

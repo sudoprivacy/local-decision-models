@@ -1,0 +1,108 @@
+"""Paired lamp-role inference on the serial residential engine. No device transport."""
+from contextlib import contextmanager
+from copy import copy
+import hashlib
+import json
+from pathlib import Path
+from time import perf_counter
+
+from lamp_reference_partitions import paired_questions, score_views
+
+ROLE = "lamp_partition"
+
+
+@contextmanager
+def reviewing(adapters):
+    """Restore both the original PEFT role and its scoring head on failure."""
+    active = adapters.active
+    model = adapters.model
+    if active is None or model.active_adapters != [active] or active == ROLE:
+        raise ValueError("Expected one active room adapter")
+    adapters.active = None
+    try:
+        model.set_adapter(ROLE)
+        if model.active_adapters != [ROLE]:
+            raise ValueError("Failed to select the lamp partition adapter")
+        yield
+    finally:
+        adapters.select(active)
+        if model.active_adapters != [active]:
+            adapters.active = None
+            raise ValueError("Failed to restore the original room adapter")
+
+
+def checked_checkpoint(manifest, expected):
+    data = manifest.read_bytes()
+    if hashlib.sha256(data).hexdigest() != expected:
+        raise ValueError("Unexpected lamp partition manifest")
+    meta = json.loads(data)
+    adapter = (manifest.parent / meta["checkpoint"]).resolve(strict=True)
+    if not adapter.is_relative_to(manifest.parent.resolve()):
+        raise ValueError("Checkpoint outside registered run")
+    files = {"adapter_model.safetensors", "adapter_config.json", "scoring_head.safetensors", "scoring_head.json"}
+    if set(meta["candidate"]) != files:
+        raise ValueError("Missing lamp partition artifact")
+    for name, digest in meta["candidate"].items():
+        path = (adapter / name).resolve(strict=True)
+        if path.parent != adapter:
+            raise ValueError("Artifact outside registered checkpoint")
+        with path.open("rb") as f:
+            if hashlib.file_digest(f, "sha256").hexdigest() != digest:
+                raise ValueError("Lamp partition artifact mismatch")
+    return adapter
+
+
+def group_members(text, names, infer):
+    """Preserve all groups. Never collapse a mixed plan to a single direction."""
+    unknown = ["unclear"] * len(names)
+    if not 2 <= len(names) <= 13:
+        return unknown, 0
+    try:
+        questions = paired_questions(text, names)
+    except ValueError:
+        return unknown, 0
+    start = perf_counter()
+    answers = infer(questions)
+    vote = score_views(text, names, answers)
+    elapsed = round((perf_counter() - start) * 1000)
+    plan = vote["stable"]
+    if not plan or len(plan.replace(".", "")) < 2 or len(set(plan) - {"."}) != 1:
+        return unknown, elapsed
+    actions = {"+": "turn_on", "-": "turn_off", ".": "preserve"}
+    return [actions[symbol] for symbol in plan], elapsed
+
+
+def load_partition_role(engine, adapters, manifest, expected):
+    from home_joint_choice_readout import enable_joint_choice_readout
+    from home_joint_swift_plugin import JointEngine, JointHead
+    from swift.infer_engine import RequestConfig
+
+    checkpoint = checked_checkpoint(Path(manifest), expected)
+    model = engine.model
+    if adapters is None or model is not adapters.model or ROLE in model.peft_config:
+        raise ValueError("Expected the original serial room engine")
+    reviewer = copy(engine)
+    reviewer.template = JointEngine._get_template(reviewer, engine.processor)
+    reviewer.template_type = reviewer.template.template_meta.template_type
+    reviewer.template.max_length = engine.template.max_length
+    reviewer.template.truncation_strategy = "raise"
+    reviewer.max_batch_size = 2
+    head = JointHead.from_tokenizer(reviewer.template.tokenizer, config=model.config)
+    if not head.load_pretrained(str(checkpoint)):
+        raise ValueError("Missing lamp partition scoring head")
+    head.to(model.device).eval()
+    model.load_adapter(str(checkpoint), adapter_name=ROLE, is_trainable=False)
+    model.eval()
+    enable_joint_choice_readout(model, review_head=head, review_role=ROLE)
+
+    def infer(questions):
+        with reviewing(adapters):
+            replies = reviewer.infer(questions, RequestConfig(stream=False), use_tqdm=False)
+            contents = []
+            for reply in replies:
+                if isinstance(reply, Exception):
+                    raise reply
+                contents.append(reply.choices[0].message.content)
+            return contents
+
+    return infer
