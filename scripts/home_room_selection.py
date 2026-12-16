@@ -116,27 +116,69 @@ def _numbered_lamp(name):
     return None
 
 
-def lamp_number_conflicts(text, lamps, target):
-    """Veto a conflicting literal identifier after both models. Never infer an action or a target."""
+def _lamp_numbers(text, lamps, *, tokenizer=None):
+    """Yield all bindings for each complete numeric identifier. An empty set means unknown."""
+    offsets = None
     families = {}
     for row in lamps:
-        number = _numbered_lamp(row.get("display_name", row["label"]))
-        if number:
-            stem, digit, word = number
-            names = families.setdefault(stem, {})
-            names[digit] = names[word] = row["label"]
+        for name in {row["label"], row.get("display_name", row["label"])}:
+            number = _numbered_lamp(name)
+            if number:
+                stem, digit, word = number
+                names = families.setdefault(stem, {})
+                for value in (digit, word):
+                    names.setdefault(value, set()).add(row["label"])
     # Compare the entire adjacent numeral, including unregistered longer IDs.
     # No match is inconclusive. It cannot turn a declined read into a lookup.
-    numeral = r"[\d零〇一二三四五六七八九十百千万两]+"
+    # 两 may begin a number, but cannot be its final digit after
+    # another digit. For example, 设备2两盏 ends the identifier at 2.
+    digits = r"\d零〇一二三四五六七八九十百千万"
+    numeral = rf"[{digits}两][{digits}]*"
     for stem, labels in families.items():
         name = re.escape(stem)
         for pattern in (name + rf"({numeral})", rf"({numeral})号" + name):
-            if any(labels.get(value) != target for value in re.findall(pattern, text)):
-                return True
-    return False
+            for match in re.finditer(pattern, text):
+                value = match[1]
+                # 一 may belong to a larger token (e.g. 一起). Only the
+                # suffix is ambiguous. Keep explicit ordinals and full IDs.
+                end = match.end(1)
+                ambiguous = value == "一" or (value.endswith("一") and value[:-1].isdecimal())
+                if (ambiguous and end == match.end() and end < len(text)
+                        and text[end] != "号" and tokenizer is not None and tokenizer.is_fast):
+                    if offsets is None:
+                        offsets = tokenizer(text, add_special_tokens=False, return_offsets_mapping=True)["offset_mapping"]
+                    if any(a == end - 1 and b > end for a, b in offsets):
+                        value = value[:-1]
+                        if not value:
+                            continue
+                yield labels.get(value, set())
 
 
-def lamp_reference_review(text, lamps, *, read_only=False):
+def lamp_number_conflicts(text, lamps, target):
+    """Veto a conflicting literal identifier after both models. Never infer an action or a target."""
+    return any(labels != {target} for labels in _lamp_numbers(text, lamps))
+
+
+def lamp_group_conflicts(text, lamps, members, *, tokenizer=None):
+    """One explicit member cannot establish a whole-group write.
+
+    Other lamps may be named as exclusions, so do not interpret any of these
+    mentions as positive instructions. The model still has to select the set.
+    """
+    numbered = list(_lamp_numbers(text, lamps, tokenizer=tokenizer))
+    if any(len(labels) != 1 for labels in numbered):
+        return True
+    named = set().union(*numbered)
+    for row in lamps:
+        aliases = {row["label"], row.get("display_name", row["label"])}
+        if row.get("demo_lamp"):
+            aliases.add("办公室演示灯")
+        if any(name and name in text for name in aliases):
+            named.add(row["label"])
+    return len(named.intersection(members)) == 1
+
+
+def lamp_reference_review(text, lamps, *, read_only=False, group=False):
     """Ask for an independent name and speaker vote. Only the registry supplies aliases."""
     names = [row.get("display_name", row["label"]) for row in lamps]
     descriptions = []
@@ -155,11 +197,29 @@ def lamp_reference_review(text, lamps, *, read_only=False):
         descriptions.append(name if len(aliases) == 1 else f"{name}（{'、'.join(aliases[1:])}）")
     options = {row["label"]: name for row, name in zip(lamps, names, strict=True)}
     if read_only:
+        # Preserve gateway aliases. When the employee uses a registry
+        # identifier, expose the complete binding table, never a shortlist.
+        registry = [{"label": name} for name in options]
+        if any(label in text for label in options) or next(_lamp_numbers(text, registry), None) is not None:
+            descriptions = dict(zip(options, descriptions, strict=True))
+            options = {label: label for label in options}
         return [({"员工原话": text, "登记灯名与别名": descriptions},
                  "用户在问哪一盏灯的情况？如果名称或编号不在清单，选没有对应的灯。",
                  {**options, None: "没有对应的灯"})]
     # A registered label is always a string. Neither sentinel can point to a device.
     options.update({False: "同时要求改变多盏灯", None: "未登记的灯或意图不明确"})
+    if group:
+        families = {
+            name: [r.get("display_name", r["label"]) for r in rows]
+            for name, rows in room_power_groups({"devices": lamps}).items()
+            if len(rows) >= 2 and not name.startswith("灯具保留")
+        }
+        return [
+            ({"员工原话": text, "逐盏名称": names, "登记灯组": families}, "用户明确只要求操作单独的一盏灯吗？",
+             {"one": "是，只需要改变一盏", "many": "否，实际改变至少两盏", "other": "未要求立即改变灯"}),
+            ({"用户原话": text}, "原话有没有在引用、转述或说明别人说过、写过或问过的内容？",
+             {"relate": "有", "direct": "没有"}),
+        ]
     return [
         ({"用户原话": text}, "这句话是谁在向谁下达执行指令？",
          {"relate": "引用、描述或转述的话", "direct": "当前用户直接要求本助手执行", "other": "其他情况或无法确定"}),

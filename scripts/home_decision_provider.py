@@ -554,7 +554,7 @@ class Scorer:
 
     def review_lamp_reference(self, text, room, advice):
         """A contradictory reference may veto a lamp plan, never nominate a replacement."""
-        from home_room_selection import lamp_number_conflicts, lamp_reference_review
+        from home_room_selection import lamp_group_conflicts, lamp_number_conflicts, lamp_reference_review
 
         action, target = advice["action"], advice.get("target")
         if action not in {"turn_off", "turn_on", "keep", "read"}:
@@ -567,7 +567,7 @@ class Scorer:
             return advice
         cost = 0
         read_only = not group and action == "read"
-        specs = lamp_reference_review(text, lamps, read_only=read_only)
+        specs = lamp_reference_review(text, lamps, read_only=read_only, group=group)
         if specs and members <= labels:
             try:
                 answers, cost = self.option_votes(specs, "purpose")
@@ -578,11 +578,8 @@ class Scorer:
                 if read_only:
                     consistent = votes == [target] and not lamp_number_conflicts(text, lamps, target)
                 elif group:
-                    _, reference, quotation = votes
-                    # Exclusions can name the lamp that stays untouched. A vote
-                    # for one lamp inside the proposed write set is a conflict.
-                    consistent = (reference is False or reference in labels - members)
-                    consistent = consistent and quotation == "direct"
+                    consistent = (len(members) >= 2 and votes == ["many", "direct"]
+                                  and not lamp_group_conflicts(text, lamps, members, tokenizer=self.utterance_tokenizer))
                 else:
                     speaker, reference, quotation = votes
                     consistent = reference == target and (action == "keep" or speaker == quotation == "direct")

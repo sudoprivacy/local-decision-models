@@ -9,7 +9,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import home_decision_provider as hp
-from home_room_selection import lamp_number_conflicts, lamp_reference_review
+from home_room_selection import lamp_group_conflicts, lamp_number_conflicts, lamp_reference_review
 
 LAMPS = [
     {"label": "a", "display_name": "走廊灯1", "product_type": 3},
@@ -23,16 +23,17 @@ ADVICE = {"mode": "advice", "model": hp.MODEL, "observed_at": "2026-01-01T00:00:
 PAIR = {**ADVICE, "target": "group", "members": ["a", "b"], "group": "sample"}
 
 
-def run(advice, answers, room=ROOM):
+def run(advice, answers, room=ROOM, raw=TEXT, tokenizer=None):
     scorer = object.__new__(hp.Scorer)
+    scorer.utterance_tokenizer = tokenizer
     scorer.option_votes = Mock(return_value=(answers, 19))
     original = advice.copy()
-    result = scorer.review_lamp_reference(TEXT, room, advice)
+    result = scorer.review_lamp_reference(raw, room, advice)
     assert advice == original
     if scorer.option_votes.called:
         scorer.option_votes.assert_called_once()
         questions, role = scorer.option_votes.call_args.args
-        assert role == "purpose" and all(TEXT in row.values() for row, _, _ in questions)
+        assert role == "purpose" and all(raw in row.values() for row, _, _ in questions)
     return result, scorer.option_votes.called
 
 
@@ -47,8 +48,6 @@ def test_aliases_come_from_the_registered_names_only():
 
 @pytest.mark.parametrize("advice,answers", [
     (ADVICE, ["direct", "a", "direct"]),
-    (PAIR, ["direct", False, "direct"]),
-    (PAIR, ["relate", "c", "direct"]),  # exclusions can name the preserved lamp
     ({**ADVICE, "action": "read"}, ["a"]),
 ])
 def test_consistent_result_only_adds_elapsed_time(advice, answers):
@@ -69,9 +68,10 @@ def tied():
     (ADVICE, ["direct", False, "direct"]),
     (ADVICE, ["direct", None, "direct"]),
     (ADVICE, tied()),
-    (PAIR, ["direct", "b", "direct"]),
-    (PAIR, ["direct", None, "direct"]),
-    (PAIR, ["direct", False, "relate"]),
+    (PAIR, ["one", "direct"]),
+    (PAIR, ["other", "direct"]),
+    (PAIR, ["many", "relate"]),
+    (PAIR, ["many", "direct"]),
     ({**ADVICE, "action": "keep"}, ["direct", "b", "direct"]),
     ({**ADVICE, "action": "read"}, [None]),
 ])
@@ -99,9 +99,69 @@ def test_no_promotion_or_unrelated_checks(changes):
     ("十一号走廊灯呢", True), ("走廊灯十一亮不亮", True), ("走廊灯12亮没亮", True),
     ("二号走廊灯的读数", True), ("走廊灯一怎么样", False), ("1号走廊灯的状态", False),
     ("昨天十一点走廊灯1开着吗", False), ("那盏灯呢", False),
+    ("走廊灯1两盏", False), ("走廊灯一两盏", False), ("走廊灯两百一", True),
+    ("走廊灯两", True), ("走廊灯1一", True), ("两百一号走廊灯", True),
 ])
 def test_numeric_check_only_uses_complete_adjacent_identifiers(raw, conflict):
     assert lamp_number_conflicts(raw, LAMPS, "a") is conflict
+
+
+def test_numbered_registry_and_gateway_names_can_have_different_numbers():
+    lamps = [{**LAMPS[0], "label": "设备2"}, {**LAMPS[1], "label": "设备3"}]
+    assert not lamp_number_conflicts("设备3的状态", lamps, "设备3")
+    assert not lamp_number_conflicts("走廊灯二亮着没", lamps, "设备3")
+    assert lamp_number_conflicts("设备2亮不亮", lamps, "设备3")
+    assert lamp_number_conflicts("十二号设备现在开着吗", lamps, "设备2")
+    ambiguous = [lamps[0], {**lamps[1], "display_name": "设备2"}]
+    assert lamp_number_conflicts("设备2的状态", ambiguous, "设备2")
+
+
+@pytest.mark.parametrize("raw", ["我只想打开走廊灯1跟走廊灯2两盏", "请把两盏走廊灯一起关上", "别动台灯，剩下的灯全关", "关走廊灯一和二号走廊灯"])
+def test_group_vote_can_only_keep_the_existing_plan(raw):
+    start = raw.find("一起")
+    offsets = [(start, start + 2)] if start >= 0 else []
+    tokenizer = Mock(is_fast=True, return_value={"offset_mapping": offsets})
+    result, called = run(PAIR, ["many", "direct"], raw=raw, tokenizer=tokenizer)
+    if start >= 0:
+        tokenizer.assert_called_once_with(raw, add_special_tokens=False, return_offsets_mapping=True)
+    assert called and result == {**PAIR, "inference_ms": 30}
+    questions = lamp_reference_review(raw, LAMPS, group=True)
+    assert questions[0][0]["登记灯组"]["全部走廊灯"] == ["走廊灯1", "走廊灯2"]
+    assert run(PAIR, ["one", "direct"], raw=raw)[0]["action"] == "clarify"
+    assert run(PAIR, ["many", "relate"], raw=raw)[0]["action"] == "clarify"
+
+
+@pytest.mark.parametrize("raw", ["关走廊灯一", "关十一号走廊灯", "关走廊灯2", "关一号走廊灯，别动台灯"])
+def test_identifiers_cannot_expand_to_a_numbered_family(raw):
+    assert lamp_group_conflicts(raw, LAMPS, {"a", "b"})
+    assert run(PAIR, ["many", "direct"], raw=raw)[0]["action"] == "clarify"
+
+
+def test_compound_word_after_arabic_suffix_does_not_extend_a_registered_id():
+    for text, conflict in (("走廊灯1和走廊灯2一块儿关掉", False), ("走廊灯1和走廊灯22一块儿关掉", True),
+                           ("把走廊灯2一块儿关掉", True), ("走廊灯1和走廊灯十一块儿关掉", True)):
+        start = text.index("一块")
+        tokenizer = Mock(is_fast=True, return_value={"offset_mapping": [(start, start + 2)]})
+        assert lamp_group_conflicts(text, LAMPS, {"a", "b"}, tokenizer=tokenizer) is conflict
+
+
+def test_single_named_member_or_explicit_ordinal_cannot_expand_even_with_compound_token():
+    assert lamp_group_conflicts("关闭台灯", LAMPS, {"a", "c"})
+    assert lamp_group_conflicts("关闭办公室演示灯", LAMPS, {"b", "c"})
+    tokenizer = Mock(is_fast=True, return_value={"offset_mapping": [(3, 5)]})
+    assert lamp_group_conflicts("走廊灯一号", LAMPS, {"a", "b"}, tokenizer=tokenizer)
+    assert lamp_group_conflicts("一号走廊灯", LAMPS, {"a", "b"}, tokenizer=tokenizer)
+    tokenizer.assert_not_called()
+
+
+@pytest.mark.parametrize("raw", ["色温设备3的状态", "三号色温设备亮着吗", "色温设备十一的状态"])
+def test_registry_query_exposes_all_bindings_without_selecting_the_answer(raw):
+    lamps = [{**LAMPS[0], "label": "色温设备2"}, {**LAMPS[1], "label": "色温设备3"}]
+    state, _, opts = lamp_reference_review(raw, lamps, read_only=True)[0]
+    assert state["员工原话"] == raw
+    assert state["登记灯名与别名"] == {"色温设备2": "走廊灯1（一号走廊灯、走廊灯一）", "色温设备3": "走廊灯2（二号走廊灯、走廊灯二）"}
+    assert opts == {"色温设备2": "色温设备2", "色温设备3": "色温设备3", None: "没有对应的灯"}
+    assert isinstance(lamp_reference_review("走廊灯一的状态", lamps, read_only=True)[0][0]["登记灯名与别名"], list)
 
 
 def test_read_review_cannot_rescue_or_substitute_an_identifier():
