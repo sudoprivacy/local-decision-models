@@ -9,7 +9,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import home_decision_provider as hp
-from home_room_selection import lamp_reference_review
+from home_room_selection import lamp_number_conflicts, lamp_reference_review
 
 LAMPS = [
     {"label": "a", "display_name": "走廊灯1", "product_type": 3},
@@ -49,7 +49,7 @@ def test_aliases_come_from_the_registered_names_only():
     (ADVICE, ["direct", "a", "direct"]),
     (PAIR, ["direct", False, "direct"]),
     (PAIR, ["relate", "c", "direct"]),  # exclusions can name the preserved lamp
-    ({**ADVICE, "action": "read"}, ["other", "a", "direct"]),
+    ({**ADVICE, "action": "read"}, ["a"]),
 ])
 def test_consistent_result_only_adds_elapsed_time(advice, answers):
     result, called = run(advice, answers)
@@ -73,7 +73,7 @@ def tied():
     (PAIR, ["direct", None, "direct"]),
     (PAIR, ["direct", False, "relate"]),
     ({**ADVICE, "action": "keep"}, ["direct", "b", "direct"]),
-    ({**ADVICE, "action": "read"}, ["relate", None, "direct"]),
+    ({**ADVICE, "action": "read"}, [None]),
 ])
 def test_conflict_drops_the_entire_plan(advice, answers):
     result, called = run(advice, answers)
@@ -93,6 +93,29 @@ def test_no_promotion_or_unrelated_checks(changes):
     advice = {**ADVICE, **changes}
     result, called = run(advice, [])
     assert not called and result is advice
+
+
+@pytest.mark.parametrize("raw,conflict", [
+    ("十一号走廊灯呢", True), ("走廊灯十一亮不亮", True), ("走廊灯12亮没亮", True),
+    ("二号走廊灯的读数", True), ("走廊灯一怎么样", False), ("1号走廊灯的状态", False),
+    ("昨天十一点走廊灯1开着吗", False), ("那盏灯呢", False),
+])
+def test_numeric_check_only_uses_complete_adjacent_identifiers(raw, conflict):
+    assert lamp_number_conflicts(raw, LAMPS, "a") is conflict
+
+
+def test_read_review_cannot_rescue_or_substitute_an_identifier():
+    scorer = object.__new__(hp.Scorer)
+    scorer.option_votes = Mock(return_value=(["a"], 21))
+    advice = {**ADVICE, "action": "read"}
+    result = scorer.review_lamp_reference("走廊灯十一现在亮吗", ROOM, advice)
+    assert result["action"] == "clarify" and result["target"] is None
+    questions, role = scorer.option_votes.call_args.args
+    assert len(questions) == 1 and questions[0][0]["员工原话"] == "走廊灯十一现在亮吗"
+    assert role == "purpose"
+    scorer.option_votes.return_value = ([None], 17)
+    result = scorer.review_lamp_reference("一号走廊灯状态", ROOM, advice)
+    assert result["action"] == "clarify" and result["target"] is None
 
 
 @pytest.mark.parametrize("enabled,prior,expected,called", [

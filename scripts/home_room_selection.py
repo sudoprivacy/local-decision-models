@@ -108,17 +108,44 @@ def lamp_scope_vote(text, names, batch, choose):
     return lamp_direction_vote(text, roles, elapsed, choose)
 
 
-def lamp_reference_review(text, lamps):
+def _numbered_lamp(name):
+    match = re.fullmatch(r"(.*\D)([1-9])", name)
+    if match:
+        stem, digit = match.groups()
+        return stem, digit, "一二三四五六七八九"[int(digit) - 1]
+    return None
+
+
+def lamp_number_conflicts(text, lamps, target):
+    """Veto a conflicting literal identifier after both models. Never infer an action or a target."""
+    families = {}
+    for row in lamps:
+        number = _numbered_lamp(row.get("display_name", row["label"]))
+        if number:
+            stem, digit, word = number
+            names = families.setdefault(stem, {})
+            names[digit] = names[word] = row["label"]
+    # Compare the entire adjacent numeral, including unregistered longer IDs.
+    # No match is inconclusive. It cannot turn a declined read into a lookup.
+    numeral = r"[\d零〇一二三四五六七八九十百千万两]+"
+    for stem, labels in families.items():
+        name = re.escape(stem)
+        for pattern in (name + rf"({numeral})", rf"({numeral})号" + name):
+            if any(labels.get(value) != target for value in re.findall(pattern, text)):
+                return True
+    return False
+
+
+def lamp_reference_review(text, lamps, *, read_only=False):
     """Ask for an independent name and speaker vote. Only the registry supplies aliases."""
     names = [row.get("display_name", row["label"]) for row in lamps]
     descriptions = []
     seen = set()
     for row, name in zip(lamps, names, strict=True):
         aliases = [name]
-        match = re.fullmatch(r"(.*\D)([1-9])", name)
+        match = _numbered_lamp(name)
         if match:
-            stem, digit = match.groups()
-            number = "一二三四五六七八九"[int(digit) - 1]
+            stem, _, number = match
             aliases.extend((number + "号" + stem, stem + number))
         if row.get("demo_lamp") and name != "办公室演示灯":
             aliases.append("办公室演示灯")
@@ -127,6 +154,10 @@ def lamp_reference_review(text, lamps):
         seen.update(aliases)
         descriptions.append(name if len(aliases) == 1 else f"{name}（{'、'.join(aliases[1:])}）")
     options = {row["label"]: name for row, name in zip(lamps, names, strict=True)}
+    if read_only:
+        return [({"员工原话": text, "登记灯名与别名": descriptions},
+                 "用户在问哪一盏灯的情况？如果名称或编号不在清单，选没有对应的灯。",
+                 {**options, None: "没有对应的灯"})]
     # A registered label is always a string. Neither sentinel can point to a device.
     options.update({False: "同时要求改变多盏灯", None: "未登记的灯或意图不明确"})
     return [

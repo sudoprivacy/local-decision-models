@@ -554,7 +554,7 @@ class Scorer:
 
     def review_lamp_reference(self, text, room, advice):
         """A contradictory reference may veto a lamp plan, never nominate a replacement."""
-        from home_room_selection import lamp_reference_review
+        from home_room_selection import lamp_number_conflicts, lamp_reference_review
 
         action, target = advice["action"], advice.get("target")
         if action not in {"turn_off", "turn_on", "keep", "read"}:
@@ -566,22 +566,26 @@ class Scorer:
         if not members.intersection(labels):
             return advice
         cost = 0
-        specs = lamp_reference_review(text, lamps)
+        read_only = not group and action == "read"
+        specs = lamp_reference_review(text, lamps, read_only=read_only)
         if specs and members <= labels:
             try:
                 answers, cost = self.option_votes(specs, "purpose")
-                speaker, reference, quotation = list(answers)
+                votes = list(answers)
             except TiedDecision as tie:
                 cost = cost or tie.elapsed_ms
             else:
-                if group:
+                if read_only:
+                    consistent = votes == [target] and not lamp_number_conflicts(text, lamps, target)
+                elif group:
+                    _, reference, quotation = votes
                     # Exclusions can name the lamp that stays untouched. A vote
                     # for one lamp inside the proposed write set is a conflict.
                     consistent = (reference is False or reference in labels - members)
                     consistent = consistent and quotation == "direct"
                 else:
-                    consistent = reference == target and (action in {"read", "keep"} or
-                                                           speaker == quotation == "direct")
+                    speaker, reference, quotation = votes
+                    consistent = reference == target and (action == "keep" or speaker == quotation == "direct")
                 if consistent:
                     return {**advice, "inference_ms": advice["inference_ms"] + cost}
         return {"mode": advice["mode"], "model": advice["model"], "observed_at": advice["observed_at"],
