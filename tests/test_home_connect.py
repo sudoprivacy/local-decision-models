@@ -35,10 +35,14 @@ def test_appliance_rechecks_wired_dhcp_and_withdraws_readiness(tmp_path, monkeyp
 
     def connect(root, address):
         bound.append(address)
-        return {"status": "read_only_connected", "gateways_connected": 1,
-                "gateways": [{"configuration": {"mosswork_setup": template}}]}
+        return {
+            "status": "read_only_connected",
+            "gateways_connected": 1,
+            "gateways": [{"configuration": {"mosswork_setup": template}}],
+        }
 
     monkeypatch.setattr(autoscan, "home_connect", connect)
+
     def check():
         wait = autoscan.scan_once(tmp_path, "wired")
         return wait, json.loads((tmp_path / "readiness.json").read_bytes())["status"]

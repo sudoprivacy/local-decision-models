@@ -21,7 +21,9 @@ def scan_once(root, adapter=None):
     try:
         address = None
         if adapter:
-            addresses = [r.address for r in psutil.net_if_addrs().get(adapter, ()) if r.family == socket.AF_INET]
+            addresses = [
+                r.address for r in psutil.net_if_addrs().get(adapter, ()) if r.family == socket.AF_INET
+            ]
             if len(addresses) != 1:
                 raise DomainError("configured_adapter_has_no_unique_ipv4")
             address = addresses[0]
@@ -31,8 +33,10 @@ def scan_once(root, adapter=None):
         snapshot["rooms"] = sum(c.get("rooms", 0) for c in configs)
         snapshot["unresolved"] = sum(c.get("unresolved_items", 0) for c in configs)
         snapshot["gateways"] = result["gateways_connected"]
-        ready = result["status"] == "read_only_connected" and configs and all(
-            c.get("read_targets") and not c.get("oversized_rooms") for c in configs
+        ready = (
+            result["status"] == "read_only_connected"
+            and configs
+            and all(c.get("read_targets") and not c.get("oversized_rooms") for c in configs)
         )
         status = "ready" if ready and not snapshot["unresolved"] else result["status"]
         if status == "read_only_connected":
