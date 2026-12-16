@@ -204,8 +204,47 @@ def verify_family(text, names, reference, action, agree, paired):
     return (reference if first == second == reference else ()), cost
 
 
+def exception_questions(raw, names):
+    """Pose independent cardinality and pair questions over the same registered lamps."""
+    from itertools import combinations
+
+    state = {"员工原话": raw, "已登记灯具": list(names)}
+    pairs = {tuple(sorted(p)): "、".join(sorted(p)) for p in combinations(names, 2)}
+    if len(pairs) + 1 > 16:
+        raise ValueError("Too many lamp pairs")
+    pairs[()] = "没有要求保留两盏灯"
+    return [
+        (state, "只看明确要求保持不动的例外，原话要保留几盏灯？",
+         {"one": "保留一盏", "two": "保留两盏", "other": "其他或没有例外"}),
+        (state, "如果要求保留两盏灯不变，原话中的这两盏是哪一对？", pairs),
+    ]
+
+
+def review_exception_reference(raw, names, original, *, member_votes, purpose_votes):
+    """An independent pair may only keep more lamps unchanged. Never drop an exclusion."""
+    if not original or len(original) > 2 or len(names) < 4:
+        return original, 0
+    checks = exception_questions(raw, names)
+    votes, cost = member_votes(checks)
+    answers = iter(votes)
+    count = next(answers)
+    if count == "one" and len(original) == 1:
+        return original, cost
+    if count != "two":
+        return (), cost
+    pair = next(answers)
+    if not pair or pair not in checks[1][2] or not set(original).issubset(pair):
+        return (), cost
+    if pair == original:
+        return original, cost
+    # Refuse to infer a second exception from a single model ranking.
+    second, extra = purpose_votes([checks[1]])
+    checked, = second
+    return (pair if checked == pair else ()), cost + extra
+
+
 def lamp_relation_vote(text, names, batch, choose, *, demo_name=None, defer_reference=False,
-                       review_family=None):
+                       review_family=None, review_exceptions=None):
     from home_lamp_relation import reference_options, relation_questions, resolve
 
     # Keep canonical binding names for resolution; expose the registered role
@@ -233,6 +272,12 @@ def lamp_relation_vote(text, names, batch, choose, *, demo_name=None, defer_refe
         reference = next(ordered)
     if reference not in references:
         raise ValueError("Unknown lamp scope reference")
+    if relation == "except" and reference and review_exceptions is not None:
+        checked, cost = review_exceptions(text, names, reference)
+        elapsed += cost
+        if not checked or checked not in references or not set(reference).issubset(checked):
+            return ["unclear"] * len(names), elapsed
+        reference = checked
     members = resolve(names, relation, reference)
     if not members:
         return ["unclear"] * len(names), elapsed

@@ -559,13 +559,14 @@ class Scorer:
                 bound = [row.get("display_name", row["label"]) for row in snapshot["devices"]
                          if row["product_type"] == 3 and row.get("demo_lamp") is True]
                 demo_name = bound[0] if len(bound) == 1 else None
-                review = None
+                review = exceptions = None
                 if (direction is not None and getattr(self.args, "review_named_family", False)
                         and self.power_veto is not None and self.utterance_readouts is not None):
                     from home_power_veto import agrees_on_power
-                    from home_room_selection import review_whole_scope
+                    from home_room_selection import review_exception_reference, review_whole_scope
 
                     agree = partial(agrees_on_power, features, self.power_veto, self.utterance_readouts)
+
                     def intent_votes(questions):
                         nonlocal elapsed
                         votes, cost = self.option_votes(questions, "purpose")
@@ -573,9 +574,11 @@ class Scorer:
                         return votes, cost
 
                     review = partial(review_whole_scope, intent_votes=intent_votes, agree=agree, paired=paired)
+                    exceptions = partial(review_exception_reference, member_votes=member_votes,
+                                         purpose_votes=intent_votes)
                 return lamp_relation_vote(raw, names, member_votes, choose_direction, demo_name=demo_name,
                                           defer_reference=getattr(self.args, "defer_lamp_reference", False),
-                                          review_family=review)
+                                          review_family=review, review_exceptions=exceptions)
             if getattr(self.args, "scope_only_members", False):
                 return lamp_scope_vote(raw, names, member_votes, choose_direction)
             return member_votes([lamp_member_question(raw, names, name) for name in names])
@@ -1002,7 +1005,7 @@ def main():
     parser.add_argument("--batch-group-direction", action="store_true",
                         help="Score group device class and uniform lamp power direction together")
     parser.add_argument("--review-named-family", action="store_true",
-                        help="Review the requested actor and scope before accepting all-room lamp votes")
+                        help="Review who should act, the intended lamp family, and the full list of exceptions")
     parser.add_argument("--batch-kelvin-roles", action="store_true",
                         help="Score the two independent Kelvin questions in one model forward.")
     parser.add_argument("--score-room-reads-together", action="store_true",
