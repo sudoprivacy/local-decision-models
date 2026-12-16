@@ -21,6 +21,23 @@ def test_training_keeps_gold_for_every_named_lamp():
     assert len(later["questions"]) == len(later["target_probs"]) == 1
 
 
+def test_training_order_contrasts_keep_every_negative_lamp_label():
+    from prepare_lamp_order_contrasts import order_examples, training_item
+
+    prepare = JointPreprocessor().preprocess
+    counts = [0, 0, 0, 0]
+    for item in order_examples(held=False):
+        row = training_item(item)
+        result = prepare(row)
+        expected = [item["scope"]]
+        expected.extend(".+-".index(c) for c in (item["want"] or "." * len(item["names"])))
+        actual = [p.index(max(p)) for p in result["target_probs"]]
+        assert actual == expected
+        assert result["messages"][0]["content"] == row["state"]
+        counts[item["scope"]] += 1
+    assert counts == [192, 32, 64, 32]
+
+
 @pytest.mark.parametrize("left,expected", [(False, [4, 9, 3]), (True, [4, 9, 8])])
 def test_position_stays_with_field_and_batch_record(left, expected):
     meta = {"seq_lens": [10, 5], "left_padding": left, "readout_positions": [4, 9, 3]}
