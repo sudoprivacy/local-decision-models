@@ -46,18 +46,19 @@ def test_raw_request_reaches_all_checks_and_cost_is_counted_once(direction, scop
     scorer = model("turn_on")
     raw = "  把落地灯点亮一下。  "
     scorer.option_votes = Mock(side_effect=[
-        (iter(["only"]), 5), (iter([("落地灯",)] * 2), 6), (iter([direction, scope, forward, reverse]), 7),
+        (iter(["only", ("落地灯",), ("落地灯",)]), 8), (iter([direction, scope, forward, reverse]), 7),
     ])
     answer = scorer.observed_room(raw, sample())
     assert answer["action"] == expected and answer["executed"] is False
     if expected == "turn_on":
         assert answer["target"] == "B"
-    assert answer["inference_ms"] == 28
+    assert answer["inference_ms"] == 25
     assert scorer.choose.call_count == 4
     calls = scorer.option_votes.call_args_list
-    assert [c.args[1] for c in calls] == ["member", "member", "default"]
+    assert [c.args[1] for c in calls] == ["member", "default"]
     assert all(state["员工原话"] == raw for c in calls for state, _, _ in c.args[0])
-    direct, reverse_order = calls[1].args[0]
+    relation, direct, reverse_order = calls[0].args[0]
+    assert set(relation[2]) == {"all", "only", "except", "none"}
     assert direct[0]["已登记灯具"] == list(reversed(reverse_order[0]["已登记灯具"]))
     assert direct[1] == reverse_order[1] and "不要选要求保持原状的灯" in direct[1]
     assert direct[2].keys() == reverse_order[2].keys()
@@ -74,26 +75,46 @@ def test_single_selection_never_becomes_a_different_lamp_or_a_group(names, actio
     scorer = model(action)
     scorer.choose = Mock(side_effect=[("operate", 1), (False, 2), ("B", 3), (action, 4), (action, 7)])
     scorer.option_votes = Mock(side_effect=[
-        (iter(["only"]), 5), (iter([names, names]), 6), (iter([action, "power", "power", "power"]), 7),
+        (iter(["only", names, names]), 8), (iter([action, "power", "power", "power"]), 7),
     ])
     raw = ("只开落地灯就行，壁灯保持原样" if action == "turn_on" else "只关落地灯，壁灯不动")
     result = scorer.observed_room(raw, sample(power=action == "turn_off"))
     assert result["action"] == "clarify" and result["target"] is None
     assert result["executed"] is False and "members" not in result
     assert result["request_purpose"] == "operate"
-    assert result["inference_ms"] == (28 if len(names) == 1 else 21)
+    assert result["inference_ms"] == (25 if len(names) == 1 else 18)
     assert scorer.choose.call_count == 4
 
 
 @pytest.mark.parametrize("other", [("壁灯",), ("落地灯", "顶灯"), ()])
 def test_order_dependent_single_scope_stops_before_direction(other):
     scorer = model("turn_on")
-    scorer.option_votes = Mock(side_effect=[(iter(["only"]), 5), (iter([("落地灯",), other]), 6)])
+    scorer.option_votes = Mock(side_effect=[(iter(["only", ("落地灯",), other]), 8)])
     result = scorer.observed_room("落地灯打开，壁灯和顶灯别动", sample())
     assert result["action"] == "clarify" and result["target"] is None
-    assert result["executed"] is False and result["inference_ms"] == 21
+    assert result["executed"] is False and result["inference_ms"] == 18
     assert result["request_purpose"] == "operate"
-    assert scorer.choose.call_count == 4 and scorer.option_votes.call_count == 2
+    assert scorer.choose.call_count == 4 and scorer.option_votes.call_count == 1
+
+
+@pytest.mark.parametrize("relation", ["except", "all", "none"])
+def test_speculative_members_cannot_change_other_relations(relation):
+    def votes():
+        yield relation
+        raise AssertionError("Unexpected inclusion vote")
+
+    scorer = model("turn_on")
+    scorer.option_votes = Mock(side_effect=[
+        (votes(), 8), (iter([("顶灯",), ("顶灯",)]), 6),
+    ])
+    result = scorer.observed_room("除顶灯外都打开", sample())
+    assert result["action"] == "clarify" and result["target"] is None
+    assert result["executed"] is False and result["inference_ms"] == (24 if relation == "except" else 18)
+    assert scorer.option_votes.call_count == (2 if relation == "except" else 1)
+    if relation == "except":
+        specs, role = scorer.option_votes.call_args.args
+        assert role == "member" and len(specs) == 2
+        assert all("保持原状的灯也算点名" in spec[1] for spec in specs)
 
 
 def test_explicit_group_selection_still_uses_full_group_review():
@@ -110,7 +131,7 @@ def test_explicit_group_selection_still_uses_full_group_review():
 def test_members_must_agree_on_the_selected_lamp_before_power_can_proceed():
     scorer = model("turn_on")
     scorer.option_votes = Mock(side_effect=[
-        (iter(["only"]), 5), (iter([("壁灯",)] * 2), 6), (iter(["turn_on", "power", "power", "power"]), 7),
+        (iter(["only", ("壁灯",), ("壁灯",)]), 8), (iter(["turn_on", "power", "power", "power"]), 7),
     ])
     assert scorer.observed_room("请开灯", sample())["action"] == "clarify"
 

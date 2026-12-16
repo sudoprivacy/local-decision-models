@@ -134,9 +134,17 @@ def lamp_relation_vote(text, names, batch, choose, *, demo_name=None, defer_refe
     if references is None:
         return lamp_scope_vote(text, descriptions, batch, choose)
     questions = relation_questions(text, descriptions, references)
-    # The second question depends on the model's inclusion/exclusion decision.
+    # For a single target, score both orders for the common inclusion case
+    # alongside the relation. Only consume them if the model chose inclusion.
     defer_reference = defer_reference or single_review is not None
-    votes, elapsed = batch(questions[:1] if defer_reference else questions)
+    initial = questions[:1] if defer_reference else questions
+    if single_review is not None:
+        reverse = reference_options(names[::-1], display=display)
+        if reverse is None or reverse.keys() != references.keys():
+            raise ValueError("Inconsistent lamp reference inventory")
+        initial += [operated_lamp_question(text, descriptions, references),
+                    operated_lamp_question(text, descriptions[::-1], reverse)]
+    votes, elapsed = batch(initial)
     ordered = iter(votes)
     relation = next(ordered)
     if relation not in ("all", "only", "except", "none"):
@@ -148,17 +156,13 @@ def lamp_relation_vote(text, names, batch, choose, *, demo_name=None, defer_refe
         # inventory orders. The keys are canonical names, not option indices.
         check_inclusion = single_review is not None and relation == "only"
         compare_orders = check_inclusion or (defer_reference and relation == "except" and len(names) > 2)
-        if defer_reference:
+        if defer_reference and not check_inclusion:
             reference_specs = questions[1:]
             if compare_orders:
                 reverse = reference_options(names[::-1], display=display)
                 if reverse is None or reverse.keys() != references.keys():
                     raise ValueError("Inconsistent lamp reference inventory")
-                if check_inclusion:
-                    reference_specs = [operated_lamp_question(text, descriptions, references),
-                                       operated_lamp_question(text, descriptions[::-1], reverse)]
-                else:
-                    reference_specs.append(relation_questions(text, descriptions[::-1], reverse)[1])
+                reference_specs.append(relation_questions(text, descriptions[::-1], reverse)[1])
             votes, cost = batch(reference_specs)
             ordered = iter(votes)
             elapsed += cost
