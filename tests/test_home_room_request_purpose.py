@@ -113,6 +113,35 @@ def test_satisfied_scored_power_goal_does_not_reopen_brightness_selection(monkey
     assert plan == {"target": "床头灯", "action": "keep", "inference_ms": 7}
 
 
+@pytest.mark.parametrize("votes,agree,quantity,expected", [
+    (["turn_on", "preserve"], True, False, "keep"),
+    (["turn_on", "turn_on"], True, False, "clarify"),
+    (["preserve", "turn_on"], True, False, "clarify"),
+    (["turn_off", "preserve"], True, False, "clarify"),
+    (["turn_on"], True, False, "clarify"),
+    (["turn_on", "preserve"], False, False, "clarify"),
+    (["turn_on", "preserve"], True, True, "clarify"),
+])
+def test_repeated_power_only_preserves_the_same_lit_lamp(monkeypatch, votes, agree, quantity, expected):
+    room = {"observed_at": ROOM["observed_at"], "devices": [
+        {"label": name, "product_type": 3, "online": True, "state": {"power": True, "brightness_percent": 70}}
+        for name in ("灯甲", "灯乙")]}
+    monkeypatch.setattr(purpose, "select_room_action", Mock(return_value={
+        "target": "灯甲", "action": "keep", "inference_ms": 5}))
+    members = Mock(return_value=(votes, 13))
+    amounts = [{"literal": "20%", "value": 20}] if quantity else []
+    raw = "灯甲调高20%" if quantity else "灯甲帮我开一下"
+    plan = purpose.select_purpose_action(
+        raw, room, [], None, Mock(return_value=("up_default", 3)), choose_purpose=Mock(return_value=("operate", 2)),
+        use_member_direction=True, member_batch=members, brightness_request={"step_pp": 10, "amounts": amounts},
+        corroborate_on=lambda: agree)
+    if agree and not quantity:
+        members.assert_called_once_with(raw, ["灯甲", "灯乙"])
+    else:
+        members.assert_not_called()
+    assert plan == {"target": "灯甲", "action": expected, "inference_ms": 23 if agree and not quantity else 10}
+
+
 def test_training_is_reproducible_and_rejects_holdout_overlap(tmp_path):
     from home_request_purpose_training import prepare
 

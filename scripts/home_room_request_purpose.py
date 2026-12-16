@@ -89,7 +89,8 @@ def select_read_action(text, room, choose, *, compact=False):
 def select_purpose_action(text, room, completed, latest, choose, *, choose_purpose=None, ground_kelvin=False, choose_pair=None,
                           ground_panel=False, lamp_members=False, review_inventory=False, member_batch=None,
                           use_member_direction=False, score_reads_together=False, brightness_request=None, group_pair=None,
-                          direction_pair=None, model_kelvin=False, compact_reads=False, room_pair=None):
+                          direction_pair=None, model_kelvin=False, compact_reads=False, room_pair=None,
+                          corroborate_on=None):
     room_state(room)
     devices, receipts = indexed_power_changes(room["devices"], completed, latest)
     intent = choose_purpose or choose
@@ -142,5 +143,18 @@ def select_purpose_action(text, room, completed, latest, choose, *, choose_purpo
             return {**plan, "action": "keep"}
     if purpose == "operate" and brightness_request is not None:
         from home_room_brightness import ground_brightness
-        plan = ground_brightness(plan, text, room, brightness_request, choose, choose_pair)
+        initial = plan
+        plan = ground_brightness(initial, text, room, brightness_request, choose, choose_pair)
+        # "Keep" may already be the correct answer to a repeated power request.
+        # A conflicting brightness guess must not be treated as a new command.
+        if (initial["action"] == "keep" and plan["action"] == "clarify" and not brightness_request["amounts"]
+                and use_member_direction and member_batch is not None and corroborate_on is not None):
+            lamps = [d for d in room["devices"] if d["product_type"] == 3]
+            target = devices.get(initial["target"])
+            if (target and target["product_type"] == 3 and target["online"] is True
+                    and target["state"].get("power") is True and corroborate_on()):
+                votes, cost = member_batch(text, [d.get("display_name", d["label"]) for d in lamps])
+                expected = ["turn_on" if d["label"] == initial["target"] else "preserve" for d in lamps]
+                kept = initial if list(votes) == expected else plan
+                plan = {**kept, "inference_ms": plan["inference_ms"] + cost}
     return ground_curtain_position(plan, text, room, intent)

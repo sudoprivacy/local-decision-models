@@ -577,6 +577,11 @@ class Scorer:
                     from home_room_request_purpose import select_purpose_action
                     purpose_review = self.power_veto is not None
                     pair_options = {"room_pair": pair_factory} if getattr(args, "reuse_room_prefix", False) else {}
+                    if purpose_review and self.utterance_readouts is not None and getattr(args, "relation_members", False):
+                        from home_power_veto import unanimous_on
+
+                        pair_options["corroborate_on"] = partial(
+                            unanimous_on, features, self.power_veto, self.utterance_readouts)
                     selected = select_purpose_action(
                         *history, brightness_request=snapshot.get("brightness_request"),
                         model_kelvin="lamp_kelvin_choices" in snapshot,

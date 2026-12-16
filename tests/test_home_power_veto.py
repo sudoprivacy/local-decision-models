@@ -26,6 +26,21 @@ def vector():
     return x
 
 
+@pytest.mark.parametrize("labels,answer", [
+    ((0, 0, 0), True), ((0, 0, 1), False), ((0, 2, 0), False), ((3, 0, 0), False),
+    ((1, 1, 1), False),
+])
+def test_already_on_requires_three_power_views(labels, answer):
+    head, *rest = map(projection, labels)
+    features = [np.tile(vector(), (3, 1))]
+    assert veto.unanimous_on(features, head, rest) is answer
+    assert not veto.unanimous_on([], head, rest)
+    assert not veto.unanimous_on(features, head, None)
+    assert not veto.unanimous_on(features, head, rest[:1])
+    assert not veto.unanimous_on([vector()], head, rest)
+    assert not veto.unanimous_on(features, projection(0, 0), rest)
+
+
 def test_only_the_last_position_is_copied_and_cleared_even_after_failure():
     buff = []
     x = torch.zeros(1, 3, 4096)

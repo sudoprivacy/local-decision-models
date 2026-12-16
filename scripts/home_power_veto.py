@@ -47,6 +47,18 @@ def capture_one(buff, raw=None, tokenizer=None):
         purpose_collector.reset(token)
 
 
+def unanimous_on(captured, readout, utterance_readouts):
+    """Corroborate an already-on observation. This never supplies a power action."""
+    from home_power_purpose_probe import classify
+
+    if len(captured) != 1 or readout is None or not utterance_readouts or len(utterance_readouts) != 2:
+        return False
+    if captured[0].shape != (3, 4096):
+        return False
+    return all(classify([row], projection)[0][0] == "on"
+               for row, projection in zip(captured[0], (readout, *utterance_readouts), strict=True))
+
+
 def review_power(advice, captured, readout, utterance_readouts=None):
     """Reject a conflicting power operation; never add a member or change direction."""
     if advice["action"] not in ("turn_on", "turn_off"):
