@@ -437,6 +437,32 @@ def _registered_review(plugin):
     return booking, scene, policy, ctx, call
 
 
+@pytest.mark.parametrize("case", ["unregistered", "disabled", "question", "negated", "time", "cancel", "legacy"])
+def test_local_review_only_for_exact_preapproved_titles(plugin, case):
+    booking, scene, policy, ctx, call = _registered_review(plugin)
+    raw = {"question": "晚间闭馆？", "negated": "晚间闭馆先别执行", "time": "八点晚间闭馆",
+           "cancel": "取消晚间闭馆"}.get(case, scene["name"])
+    if case == "disabled":
+        policy["local_scene_name_review"] = False
+    if case == "unregistered":
+        policy["direct_scene_approvals"].clear()
+    call.return_value = AIMessage(content="", tool_calls=[])
+    local = Mock(return_value=None if case == "legacy" else True)
+    assert not booking.confirm_scene_now(raw, scene, ctx, policy, local_review=local)
+    assert call.call_count == 1 and call.call_args.args[0][-1]["content"] == raw
+    assert local.call_count == int(case == "legacy")
+
+
+def test_local_vote_does_not_outlive_or_replace_the_grant(plugin):
+    booking, scene, policy, ctx, call = _registered_review(plugin)
+    def revoke():
+        policy["direct_scene_approvals"].clear()
+        return True
+    assert booking.confirm_scene_now(scene["name"], scene, ctx, policy, local_review=lambda: True)
+    assert not booking.confirm_scene_now(scene["name"], scene, ctx, policy, local_review=revoke)
+    assert not call.called and not booking._NAME_REVIEWS
+
+
 def test_scene_name_review_is_short_lived_and_cannot_extend_itself(plugin, monkeypatch):
     booking, scene, policy, ctx, call = _registered_review(plugin)
     now = [10.]

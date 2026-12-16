@@ -1962,6 +1962,33 @@ def room_capability_context(policy, text):
     return context
 
 
+def local_scene_name_review(request, policy, text, entry):
+    """Review an exact catalog label only. None means a legacy model contract."""
+    if not registered_model(request, policy):
+        return None
+    from .office_scene_plan import catalog
+
+    visible = catalog(policy)
+    if text != entry["name"] or visible["scenes"].count(entry) != 1:
+        return False
+    frame = "residential.scene.name_review.v1\n" + json.dumps(
+        {"catalog": visible, "scene_id": entry["id"]}, ensure_ascii=False)
+    try:
+        answer = score_advice(request, frame, text)
+    except BadRequestError as exc:
+        if isinstance(exc.body, dict) and exc.body.get("message") == "unsupported residential observation schema":
+            return None
+        raise
+    vote = json.loads(answer.text)
+    if (not isinstance(vote, dict)
+            or set(vote) != {"mode", "model", "revision", "scene_id", "purpose", "executed", "inference_ms"}
+            or vote["mode"] != "advice" or vote["model"] != "home-decision-9b" or vote["executed"] is not False
+            or vote["revision"] != visible["revision"] or vote["scene_id"] != entry["id"]
+            or type(vote["inference_ms"]) is not int or vote["inference_ms"] < 0):
+        return False
+    return vote["purpose"] == "operate"
+
+
 def initial_scene_vote(request, text, catalog):
     """Ask only the catalog question that precedes the resident room decision."""
     frame = "residential.scene.catalog.v1\n" + json.dumps(catalog, ensure_ascii=False)
@@ -2257,8 +2284,10 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
                     if purpose in ("help", "read"):
                         return chat_reply(f"「{entry['name']}」：{entry['description']}。", history_read=True)
                     if purpose != "hold" or not timed_call(
-                            timings, "scene_mentor_review", office_booking.confirm_scene_now,
-                            text, entry, booking_context, policy):
+                            timings, "scene_name_resolution", office_booking.confirm_scene_now,
+                            text, entry, booking_context, policy,
+                            local_review=partial(timed_call, timings, "scene_name_model",
+                                                 local_scene_name_review, request, policy, text, entry)):
                         return chat_reply("已保持设备现状。", history_read=True)
             if not with_history or not groups_enabled or not room_sample_current(snapshot):
                 return chat_reply("当前会话无法核对这套场景的设备和批量控制登记。", history_read=True)

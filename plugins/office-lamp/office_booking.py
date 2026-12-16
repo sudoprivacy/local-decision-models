@@ -290,11 +290,10 @@ def prepare_scene_name(context, policy):
         return False
 
 
-def confirm_scene_now(raw, scene, context, policy):
+def confirm_scene_now(raw, scene, context, policy, *, local_review=None):
     """Resolve a disagreement between the scene selection and a hold vote."""
     if context is None or context.model_factory is None:
         return False
-    model = context.model_factory.get_chat_model(policy["scene_booking"]["mentor_model"], max_retries=0)
     key = _review_key(raw, scene, policy)
     if key is not None:
         with _REVIEW_LOCK:
@@ -308,6 +307,13 @@ def confirm_scene_now(raw, scene, context, policy):
                 return False
             if reviewed is not None:
                 return reviewed and _review_key(raw, scene, policy) == key and _reviewed(key)
+        if local_review is not None and policy.get("local_scene_name_review", True) is True:
+            # An inconclusive local answer cannot turn into an operation by retrying
+            # the mentor. Only a provider lacking this protocol returns None.
+            local = local_review()
+            if local is not None:
+                return local is True and _review_key(raw, scene, policy) == key
+    model = context.model_factory.get_chat_model(policy["scene_booking"]["mentor_model"], max_retries=0)
     confirmed = _interpret_scene_name(model, raw, scene)
     if confirmed and key is not None and _review_key(raw, scene, policy) == key:
         _remember_review(key)

@@ -65,6 +65,8 @@ def employee_room(site, tmp_path, monkeypatch, request):
     rows = {row["label"]: row for row in snapshot["devices"]}
     control = SimpleNamespace(bad_vote=False, no_ack=False, drift=False, writes=[], frames=[], questions=[])
     raw = "  按之前存的收工场景办吧  "
+    if getattr(request, "param", None) == "catalog_name":
+        raw = recipe["name"]
     user = HumanMessage(content=raw, id="fixture-turn")
     model = Mock(model_name="home-decision-9b", openai_api_base="http://127.0.0.1:18769/v1")
     control.model = model
@@ -751,6 +753,62 @@ def test_parallel_scene_rejects_invalid_votes_before_execution(employee_room, in
     assert "模型回执" in room.submit().content
     assert room.read_count == 1 and room.model.invoke.call_count == 1
     assert not room.writes and not room.questions
+
+
+@pytest.mark.parametrize("employee_room", ["catalog_name"], indirect=True)
+@pytest.mark.parametrize("change", [
+    {}, {"purpose": "unresolved"}, {"purpose": "hold"}, {"scene_id": "foreign"},
+    {"revision": "0" * 64}, {"executed": True}, {"model": "other"}, {"inference_ms": True},
+    {"inference_ms": -1}, {"execute": True}, {"mode": "execution"}, "malformed", "member_veto",
+])
+def test_local_name_review_preserves_field_and_member_checks(employee_room, monkeypatch, change):
+    import employee_scene_plugin as app
+    from employee_scene_plugin.office_scene_plan import catalog, direct_approval_key
+    from langchain_core.messages import AIMessage, HumanMessage
+
+    room = employee_room
+    policy = enable_catalog_overlap(room)
+    entry, = policy["registered_scenes"]
+    policy["direct_scene_approvals"] = {
+        entry["id"]: direct_approval_key(policy, entry["id"], entry["revision"], entry["description"])
+    }
+    room.binding.write_text(json.dumps(policy))
+    raw = entry["name"]
+    ctx = Mock()
+    room.bad_vote = change == "member_veto"
+    delegate = room.model.invoke.side_effect
+    reviews = []
+
+    def invoke(messages, **kwargs):
+        assert messages[1].content == raw
+        schema, payload = messages[0].content.split("\n", 1)
+        if schema == "residential.scene.catalog.v1":
+            return catalog_response(entry, raw, messages)
+        if schema == "residential.scene.name_review.v1":
+            assert not room.writes
+            reviews.append(json.loads(payload))
+            response = dict(mode="advice", model="home-decision-9b", executed=False, inference_ms=4,
+                            scene_id=entry["id"], revision=catalog(policy)["revision"], purpose="operate")
+            if isinstance(change, dict):
+                response.update(change)
+            return AIMessage(content="{" if change == "malformed" else json.dumps(response))
+        return delegate(messages, **kwargs)
+
+    room.model.invoke.side_effect = invoke
+    hold = dict(mode="advice", model="home-decision-9b", executed=False, inference_ms=7,
+                purpose="hold", operation="hold")
+    monkeypatch.setattr(app, "scoped_advice", Mock(return_value=hold))
+    request = SimpleNamespace(model=room.model, state={"messages": [HumanMessage(content=raw, id="local-title")]})
+    result = app.route(request, ctx).result[0]
+    assert reviews == [{"catalog": catalog(policy), "scene_id": entry["id"]}]
+    assert not ctx.model_factory.get_chat_model.called and not room.questions
+    if change:
+        assert not room.writes
+    else:
+        assert len(room.writes) == 12 and result.response_metadata["office_scene"]["at_goal"] == 15
+        assert "scene_name_model" in result.response_metadata["office_room_timing"]
+        app.route(request, ctx)
+        assert len(room.writes) == 12 and len(reviews) == 1
 
 
 def test_overlapped_scene_still_needs_its_purpose_and_member_votes(employee_room, monkeypatch):
