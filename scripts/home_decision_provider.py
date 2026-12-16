@@ -317,6 +317,8 @@ class Scorer:
                 engine, self.room_adapters, self.args.lamp_partition_manifest, self.args.lamp_partition_sha256,
                 shared_manifest=getattr(self.args, "shared_roster_manifest", None),
                 shared_digest=getattr(self.args, "shared_roster_sha256", None),
+                named_manifest=getattr(self.args, "named_sets_manifest", None),
+                named_digest=getattr(self.args, "named_sets_sha256", None),
             )
         self.engine = engine
         self.last_use = time.monotonic()
@@ -490,12 +492,27 @@ class Scorer:
             elapsed += cost
             return votes, cost
 
+        # Local to this room turn. Never retain a forecast across users or observations.
+        early_route = None
+
+        def scope_forecast(scope, category):
+            nonlocal elapsed, early_route
+            from home_lamp_scope_forecast import forecast
+
+            roster = [r.get("display_name", r["label"]) for r in snapshot["devices"] if r["product_type"] == 3]
+            if len(roster) < 2 or len(roster) != len(set(roster)):
+                result, ms = choose(*scope)
+                return (result, None), ms
+            early_route, kind, cost = forecast(self.option_votes, text, roster, scope, category)
+            elapsed += cost
+            return (early_route != "ordinary", kind), cost
+
         def members(raw, names, *, direction=None):
             from home_room_selection import lamp_member_question, lamp_relation_vote, lamp_scope_vote
 
             nonlocal elapsed
             infer = getattr(self, "partition_infer", None)
-            if infer is not None and direction is not None:
+            if infer is not None and (direction is not None or early_route == "primary"):
                 # The general models already selected an immediate group of lamps.
                 # Their speculative uniform direction has not selected any devices.
                 from home_partition_vote import group_members
@@ -541,7 +558,8 @@ class Scorer:
                         ground_kelvin=getattr(args, "ground_room_kelvin", False),
                         choose_purpose=partial(choose, purpose=True) if getattr(args, "purpose_adapter", None) else None,
                         choose_pair=paired if getattr(args, "batch_kelvin_roles", False) else None,
-                        group_pair=paired if getattr(args, "batch_group_class", False) else None,
+                        group_pair=(scope_forecast if getattr(args, "forecast_lamp_scope", False)
+                                    else paired if getattr(args, "batch_group_class", False) else None),
                         direction_pair=paired if getattr(args, "batch_group_direction", False) else None,
                         ground_panel=getattr(args, "ground_room_panel", False),
                         lamp_members=getattr(args, "score_lamp_members", False),
@@ -937,7 +955,17 @@ def main():
     parser.add_argument("--lamp-partition-sha256", help="Expected digest of the paired lamp run manifest")
     parser.add_argument("--shared-roster-manifest", type=Path, help="Paired role for an undivided lamp roster")
     parser.add_argument("--shared-roster-sha256", help="Expected digest of the undivided roster manifest")
+    parser.add_argument("--named-sets-manifest", type=Path, help="Pinned role for three or more ballot sets")
+    parser.add_argument("--named-sets-sha256", help="Expected digest of the named set manifest")
+    parser.add_argument("--forecast-lamp-scope", action="store_true",
+                        help="Jointly score group scope, room lamp count and device class before selecting a target.")
     args = parser.parse_args()
+    if (args.named_sets_manifest is None) != (args.named_sets_sha256 is None):
+        parser.error("Supply both the named set manifest and its digest")
+    if args.named_sets_manifest is not None and args.lamp_partition_manifest is None:
+        parser.error("The named set role requires paired lamp review")
+    if args.forecast_lamp_scope and not (args.lamp_partition_manifest and args.ground_room_panel):
+        parser.error("Lamp scope forecasts require paired review and room panel grounding")
     if (args.shared_roster_manifest is None) != (args.shared_roster_sha256 is None):
         parser.error("Supply both the shared roster manifest and its digest")
     if args.shared_roster_manifest is not None and args.lamp_partition_manifest is None:

@@ -3,6 +3,7 @@
 from time import perf_counter
 
 from home_room_selection import group_scope_question
+from home_lamp_scope_forecast import count_question
 from lamp_reference_partitions import paired_questions, score_views
 
 
@@ -14,10 +15,7 @@ def scope_questions(text, names):
     inventory = {"员工原话": text, "登记照明": list(names)}
     return {
         "baseline": group_scope_question(text, False),
-        "count": (inventory,
-                  "按整句话，用户要同时改变多盏灯的开关，还是只改一盏或另有要求？只看需要操作的灯，不计要保留的灯。",
-                  {"group": "现在对两盏或更多灯统一开或关，包括指定一类、点名多盏和排除某些灯后操作其余",
-                   "other": "只需操作一盏灯，没有要求现在操作，或整句话不能只靠同时开关多盏灯完成"}),
+        "count": count_question(text, names),
         "task": (inventory, "如果严格照办，需要对哪些灯做什么？整句话只能选一项。",
                  {"group": "同一个开关动作，作用于两盏或更多灯。保留某盏不动时也要考虑剩下的灯",
                   "single": "只开或关一盏灯。其他都不需要改变",

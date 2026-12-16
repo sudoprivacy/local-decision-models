@@ -10,15 +10,18 @@ from lamp_reference_partitions import paired_questions, score_views
 
 ROLE = "lamp_partition"
 SHARED = "lamp_shared_roster"
+NAMED = "lamp_named_sets"
 
 
-def ballot_role(questions, has_shared_role):
+def ballot_role(questions, has_shared_role, has_named_role=False):
     """Route by the number of target sets in the ballot, never by an action word."""
     if len(questions) != 2:
         raise ValueError("Two inventory views required")
     counts = [len(view["questions"]) for view in questions]
     if counts[0] < 2 or counts[0] != counts[1]:
         raise ValueError("Inconsistent lamp ballot sizes")
+    if has_named_role and counts[0] >= 4:
+        return NAMED
     return SHARED if has_shared_role and counts[0] == 2 else ROLE
 
 
@@ -27,7 +30,8 @@ def reviewing(adapters, role=ROLE):
     """Restore both the original PEFT role and its scoring head on failure."""
     active = adapters.active
     model = adapters.model
-    if active is None or model.active_adapters != [active] or active in (ROLE, SHARED) or role not in (ROLE, SHARED):
+    review_roles = (ROLE, SHARED, NAMED)
+    if active is None or model.active_adapters != [active] or active in review_roles or role not in review_roles:
         raise ValueError("Expected one active room adapter")
     adapters.active = None
     try:
@@ -83,7 +87,8 @@ def group_members(text, names, infer):
     return [actions[symbol] for symbol in plan], elapsed
 
 
-def load_partition_role(engine, adapters, manifest, expected, *, shared_manifest=None, shared_digest=None):
+def load_partition_role(engine, adapters, manifest, expected, *, shared_manifest=None, shared_digest=None,
+                        named_manifest=None, named_digest=None):
     from home_joint_choice_readout import enable_joint_choice_readout
     from home_joint_swift_plugin import JointEngine, JointHead
     from swift.infer_engine import RequestConfig
@@ -94,6 +99,10 @@ def load_partition_role(engine, adapters, manifest, expected, *, shared_manifest
     checkpoints = {ROLE: checkpoint}
     if shared_manifest is not None:
         checkpoints[SHARED] = checked_checkpoint(Path(shared_manifest), shared_digest)
+    if (named_manifest is None) != (named_digest is None):
+        raise ValueError("Incomplete named set binding")
+    if named_manifest is not None:
+        checkpoints[NAMED] = checked_checkpoint(Path(named_manifest), named_digest)
     model = engine.model
     if adapters is None or model is not adapters.model or set(checkpoints).intersection(model.peft_config):
         raise ValueError("Expected the original serial room engine")
@@ -114,7 +123,7 @@ def load_partition_role(engine, adapters, manifest, expected, *, shared_manifest
     enable_joint_choice_readout(model, review_head=heads.pop(ROLE), review_role=ROLE, additional_heads=heads)
 
     def infer(questions):
-        with reviewing(adapters, ballot_role(questions, SHARED in checkpoints)):
+        with reviewing(adapters, ballot_role(questions, SHARED in checkpoints, NAMED in checkpoints)):
             replies = reviewer.infer(questions, RequestConfig(stream=False), use_tqdm=False)
             contents = []
             for reply in replies:
