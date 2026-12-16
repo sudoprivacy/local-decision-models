@@ -157,6 +157,10 @@ def select_purpose_action(text, room, completed, latest, choose, *, choose_purpo
                               lock_single_target=purpose == "operate" and single_review is not None,
                               use_member_direction=use_member_direction, group_pair=group_pair, direction_pair=direction_pair)
     plan = {**plan, "inference_ms": elapsed + plan["inference_ms"]}
+    if single_review is not None and purpose == "operate" and plan["target"] is None and plan["action"] == "clarify":
+        # Preserve the purpose vote so the employee UI can distinguish an
+        # unresolved action from recovery with no eligible receipt.
+        return {**plan, "request_purpose": purpose}
     # A named contact has already been handled above. Never turn a different
     # scoped operation into a single contact, or restart the same purpose vote
     # through the legacy room-clarification retry in the employee plugin.

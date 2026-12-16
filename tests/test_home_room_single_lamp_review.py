@@ -80,6 +80,7 @@ def test_single_selection_never_becomes_a_different_lamp_or_a_group(names, actio
     result = scorer.observed_room(raw, sample(power=action == "turn_off"))
     assert result["action"] == "clarify" and result["target"] is None
     assert result["executed"] is False and "members" not in result
+    assert result["request_purpose"] == "operate"
     assert result["inference_ms"] == (28 if len(names) == 1 else 21)
     assert scorer.choose.call_count == 4
 
@@ -91,6 +92,7 @@ def test_order_dependent_single_scope_stops_before_direction(other):
     result = scorer.observed_room("落地灯打开，壁灯和顶灯别动", sample())
     assert result["action"] == "clarify" and result["target"] is None
     assert result["executed"] is False and result["inference_ms"] == 21
+    assert result["request_purpose"] == "operate"
     assert scorer.choose.call_count == 4 and scorer.option_votes.call_count == 2
 
 
