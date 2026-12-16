@@ -2843,6 +2843,36 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
                         self.assertIn("本次未改变设备", reply.content)
                         blocked.assert_not_called()
 
+    def test_inconclusive_lamp_scope_does_not_offer_recovery_retry_or_write(self):
+        from datetime import UTC, datetime
+        from unittest.mock import Mock
+        from langchain_core.messages import AIMessage, HumanMessage
+
+        self.binding.write_text(json.dumps(dict(actor="test-user", thread="test-thread", room_advice=True,
+                                                channel_control=True, room_batch_control=True)))
+        lamps = [dict(label=name, display_name=name, product_type=3, online=True, state=dict(power=False))
+                 for name in ("台灯", "壁灯", "主灯")]
+        snapshot = dict(devices=lamps, observed_at=datetime.now(UTC).isoformat())
+        raw = "只开台灯就行，壁灯保持原样"
+        message = HumanMessage(content=raw, id="scope-disagreement")
+        request = SimpleNamespace(state={"messages": [message]})
+        result = dict(mode="advice", model="home-decision-9b", observed_at=snapshot["observed_at"],
+                      target=None, action="clarify", inference_ms=30, executed=False, request_purpose="operate")
+        score = Mock(return_value=AIMessage(content=json.dumps(result)))
+        read = Mock(return_value=snapshot)
+        blocked = Mock(side_effect=AssertionError("unexpected fallback or command"))
+        with patch.dict(self.route.__globals__, registered_model=lambda *_: True, score_advice=score,
+                        read_status=read, scoped_advice=blocked, scoped_contact_turn=blocked,
+                        request_lamp=blocked, room_power_turn=blocked, request_channel_change=blocked,
+                        dispatch_lamp_group=blocked, finish_review=blocked):
+            reply = self.route(request).result[0]
+        read.assert_called_once()
+        score.assert_called_once()
+        self.assertEqual(score.call_args.args[-1], raw)
+        self.assertIn("本次没有操作设备", reply.content)
+        self.assertNotIn("恢复", reply.content)
+        blocked.assert_not_called()
+
     def test_room_clarifies_the_model_selected_task_without_retrying_a_single_part(self):
         from datetime import UTC, datetime
         from unittest.mock import Mock
