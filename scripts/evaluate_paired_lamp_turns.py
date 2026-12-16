@@ -66,7 +66,7 @@ def pair_counts(rows, results):
     return dict(counts)
 
 
-def run(root, parent, base, arm, expected):
+def run(root, parent, base, arm, expected, *, references=False):
     import torch
     import home_joint_swift_plugin as joint
     from home_joint_choice_readout import enable_joint_choice_readout
@@ -94,7 +94,11 @@ def run(root, parent, base, arm, expected):
     cfg = RequestConfig(stream=False)
 
     def predict(text, names):
-        questions = paired_questions(text, names)
+        if references:
+            import lamp_reference_partitions
+            questions = lamp_reference_partitions.paired_questions(text, names)
+        else:
+            questions = paired_questions(text, names)
         torch.cuda.synchronize()
         start = perf_counter()
         answers = engine.infer(questions, cfg, use_tqdm=False)
@@ -103,7 +107,10 @@ def run(root, parent, base, arm, expected):
         for answer in answers:
             if isinstance(answer, Exception):
                 raise answer
-        return {**score_views(names, [a.choices[0].message.content for a in answers]), "ms": elapsed}
+        contents = [a.choices[0].message.content for a in answers]
+        result = (lamp_reference_partitions.score_views(text, names, contents)
+                  if references else score_views(names, contents))
+        return {**result, "ms": elapsed}
 
     predict("现在有哪些照明设备", ["主照明", "地脚灯", "副照明", "灯槽"])
     summary = {}
@@ -123,7 +130,8 @@ def run(root, parent, base, arm, expected):
             summary[key]["pairs"] = pair_counts(items, rows)
         print(arm, key, summary[key], flush=True)
     with (root / f"{arm}.summary.json").open("x") as f:
-        json.dump({"checkpoint": meta["candidate"], "corpus": expected, "scores": summary}, f)
+        json.dump({"checkpoint": meta["candidate"], "corpus": expected, "scores": summary,
+                   "references": references}, f)
 
 
 if __name__ == "__main__":
@@ -133,5 +141,6 @@ if __name__ == "__main__":
     parser.add_argument("--base", type=Path, required=True)
     parser.add_argument("--parent", type=Path, required=True)
     parser.add_argument("--root", type=Path, required=True)
+    parser.add_argument("--references", action="store_true", help="Score distinct referenced sets and the remainder")
     args = parser.parse_args()
-    run(args.root, args.parent, args.base, args.arm, args.expected)
+    run(args.root, args.parent, args.base, args.arm, args.expected, references=args.references)
