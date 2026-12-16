@@ -23,14 +23,22 @@ def load_veto(path, expected):
 
 
 @contextmanager
-def capture_one(buff):
+def capture_one(buff, raw=None, tokenizer=None):
     from home_jev_choice_readout import purpose_collector
 
     if buff or purpose_collector.get() is not None:
         raise ValueError("Purpose capture must be unique to one request")
-    def collect(hidden):
+    def collect(hidden, input_ids=None):
         if buff or hidden.ndim != 3 or hidden.shape[0] != 1 or hidden.shape[-1] != 4096:
             raise ValueError("Unexpected purpose feature batch")
+        if tokenizer is not None:
+            from home_utterance_pool import pool, span
+
+            if input_ids is None or input_ids.shape != hidden.shape[:2]:
+                raise ValueError("Missing aligned purpose inputs")
+            bounds = span(tokenizer, input_ids[0].detach().cpu().tolist(), raw)
+            buff.append(pool(hidden, bounds)[:3])
+            return
         buff.append(hidden[:, -1, :].detach().float().cpu().numpy().copy())
     token = purpose_collector.set(collect)
     try:
@@ -39,7 +47,7 @@ def capture_one(buff):
         purpose_collector.reset(token)
 
 
-def review_power(advice, captured, readout):
+def review_power(advice, captured, readout, utterance_readouts=None):
     """Reject a conflicting power operation; never add a member or change direction."""
     if advice["action"] not in ("turn_on", "turn_off"):
         return advice
@@ -47,9 +55,17 @@ def review_power(advice, captured, readout):
         raise ValueError("No unique purpose feature for this lamp suggestion")
     from home_power_purpose_probe import classify
 
-    ((vote, margin),) = classify(captured[0], readout)
-    if vote != "hold":
+    projections = [readout]
+    if utterance_readouts is not None:
+        if len(utterance_readouts) != 2:
+            raise ValueError("Expected two independent utterance views")
+        projections.extend(utterance_readouts)
+    votes = [classify([v], head)[0] for v, head in zip(captured[0], projections, strict=True)]
+    margins = sorted((gap for vote, gap in votes if vote == "hold"), reverse=True)
+    quorum = len(projections) // 2 + 1
+    if len(margins) < quorum:
         return advice
+    margin = margins[quorum - 1]
     # A conflicting vote cannot be used as a positive command, even with a small margin.
     return {"mode": advice["mode"], "model": advice["model"], "observed_at": advice["observed_at"],
             "executed": False, "target": None, "action": "hold" if margin >= 0.1 else "clarify",

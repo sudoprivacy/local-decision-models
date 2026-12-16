@@ -115,3 +115,33 @@ def test_only_the_first_purpose_pass_supplies_a_vector(monkeypatch, branch):
         assert result["action"] == ("turn_off" if branch == "disabled" else "hold")
         assert result["executed"] is False
     assert calls == [dict(require_full_input=True, purpose=True)]
+
+
+@pytest.mark.parametrize("indices,result", [
+    ((0, 0, 0), "turn_off"), ((1, 2, 3), "turn_off"), ((2, 1, 1), "turn_off"),
+    ((2, 2, 0), "hold"), ((2, 0, 2), "hold"), ((1, 2, 2), "hold"), ((2, 2, 2), "hold"),
+])
+def test_agreement_can_only_block_the_original_power_proposal(indices, result):
+    a = dict(mode="advice", model=hp.MODEL, executed=False, target="A", action="turn_off",
+             observed_at="sample", inference_ms=42)
+    features = np.tile(vector(), (3, 1))
+    head, *views = map(projection, indices)
+    r = veto.review_power(a, [features], head, views)
+    assert r["action"] == result
+    assert r["executed"] is False
+    assert r["target"] == (None if result == "hold" else "A")
+    with pytest.raises(ValueError):
+        veto.review_power(a, [features[:2]], head, views)
+    with pytest.raises(ValueError):
+        veto.review_power(a, [features], head, views[1:])
+
+
+def test_span_observer_rejects_missing_ids_and_mismatched_text():
+    hidden = torch.zeros(1, 4, 4096)
+    tokenizer = SimpleNamespace(decode=lambda *a, **kw: "not the original frame")
+    for ids in (None, torch.arange(5)[None, :], torch.arange(4)[None, :]):
+        buf = []
+        with pytest.raises(ValueError), veto.capture_one(buf, "user", tokenizer):
+            readout.purpose_collector.get()(hidden, ids)
+        assert not buf
+        assert readout.purpose_collector.get() is None

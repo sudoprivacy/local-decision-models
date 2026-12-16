@@ -51,7 +51,7 @@ def enable_choice_readout(model):
         hidden = core.model(*args, **inputs).last_hidden_state
         collect = purpose_collector.get()
         if collect is not None:
-            collect(hidden)
+            collect(hidden, inputs.get("input_ids"))
         return compact_choice_scores(head, projection, hidden, meta)
 
     core.forward = decision_forward

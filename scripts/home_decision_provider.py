@@ -238,6 +238,8 @@ def last_token_readout(model, args, kwargs):
 class Scorer:
     room_adapters = None
     power_veto = None
+    utterance_readouts = None
+    utterance_tokenizer = None
 
     def __init__(self, args):
         from home_brightness_preview import BrightnessPreview
@@ -251,6 +253,15 @@ class Scorer:
                                                             "score_request_purpose", "purpose_adapter")):
                 raise ValueError("Power veto requires a pinned projection and the original compact purpose pass")
             self.power_veto = load_veto(args.power_veto, args.power_veto_sha256)
+        if getattr(args, "utterance_veto", None) is not None or getattr(args, "utterance_veto_sha256", None) is not None:
+            paths = getattr(args, "utterance_veto", None) or ()
+            digests = getattr(args, "utterance_veto_sha256", None) or ()
+            if self.power_veto is None or len(paths) != 2 or len(digests) != 2 or len(set(digests) | {args.power_veto_sha256}) != 3:
+                raise ValueError("Pin the three distinct feature projections together")
+            from transformers import AutoTokenizer
+
+            self.utterance_readouts = [load_veto(path, digest) for path, digest in zip(paths, digests, strict=True)]
+            self.utterance_tokenizer = AutoTokenizer.from_pretrained(str(args.base_model), local_files_only=True)
         self.engine = None
         self.last_use = 0
         self.brightness = BrightnessPreview(args.demo_database)
@@ -513,7 +524,7 @@ class Scorer:
             from home_room_request_purpose import purpose_question
 
             if (state, question, options) == purpose_question(text):
-                with capture_one(features):
+                with capture_one(features, text, self.utterance_tokenizer):
                     return choose(state, question, options, purpose=True)
             return choose(state, question, options, purpose=True)
 
@@ -621,7 +632,7 @@ class Scorer:
         if purpose_review:
             from home_power_veto import review_power
 
-            return review_power(advice, features, self.power_veto)
+            return review_power(advice, features, self.power_veto, self.utterance_readouts)
         return advice
 
     def observed_power(self, text, obs):
@@ -928,6 +939,8 @@ def main():
     parser.add_argument("--row-id", required=True)
     parser.add_argument("--power-veto", type=Path, help="Optional frozen purpose abstention projection")
     parser.add_argument("--power-veto-sha256", help="SHA-256 of the evaluated projection")
+    parser.add_argument("--utterance-veto", nargs=2, type=Path, help="Last utterance token and normalized span projections")
+    parser.add_argument("--utterance-veto-sha256", nargs=2, help="Matching evaluated digests in feature order")
     parser.add_argument("--demo-database", type=Path, default=Path("/cache/brightness-preview.sqlite3"))
     parser.add_argument("--idle-seconds", type=int, default=900,
                         help="Seconds before releasing the checkpoint. Zero loads it at startup and keeps it resident.")
