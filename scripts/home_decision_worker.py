@@ -1,10 +1,42 @@
 """Launch the residential scorer in the existing Spark image, with local-only model I/O."""
 
+import hashlib
 import json
 import os
 import re
 import stat
 from pathlib import Path
+
+
+POWER_VIEWS = ("decision", "utterance_end", "utterance_mean")
+POWER_MODULES = ("home_power_veto.py", "home_power_purpose_probe.py", "home_utterance_pool.py")
+
+
+def power_review(root, config):
+    """Pin the evaluated feature order and files before touching the model socket."""
+    if "power_review" not in config:
+        return [], []
+    digests = config["power_review"]
+    if (config.get("reuse_room_prefix") is not True or not isinstance(digests, dict)
+            or set(digests) != set(POWER_VIEWS)
+            or any(not isinstance(v, str) or not re.fullmatch("[0-9a-f]{64}", v) for v in digests.values())
+            or len(set(digests.values())) != len(POWER_VIEWS)):
+        raise ValueError("Expected the three pinned room power review projections")
+    mounts = []
+    for module in POWER_MODULES:
+        src = root / module
+        if src.is_symlink() or not src.is_file():
+            raise ValueError("Missing power review module")
+        mounts.append((src, f"/app/{module}", False))
+    files = []
+    for key in POWER_VIEWS:
+        src = root / f"power-{key}.npz"
+        if src.is_symlink() or not src.is_file() or hashlib.sha256(src.read_bytes()).hexdigest() != digests[key]:
+            raise ValueError("Missing or changed power review projection")
+        files.append(f"/app/{src.name}")
+        mounts.append((src, files[-1], False))
+    return mounts, ["--power-veto", files[0], "--power-veto-sha256", digests[POWER_VIEWS[0]],
+                    "--utterance-veto", *files[1:], "--utterance-veto-sha256", *[digests[k] for k in POWER_VIEWS[1:]]]
 
 
 def review_flags(config):
@@ -36,6 +68,7 @@ def main():
     if type(reuse) is not bool or (reuse and (not history or not all(
             config.get(k) is True for k in ("room_selection", "prefill_graph", "choice_readout", "last_token_readout")))):
         raise ValueError("Room prefix reuse requires the history-aware serial choice and graph profile")
+    power_mounts, power_flags = power_review(root, config)
     socket = root / "wire" / "model.sock"
     if socket.exists():
         if not stat.S_ISSOCK(socket.lstat().st_mode):
@@ -88,6 +121,7 @@ def main():
         *([(root / "compare_room_prefix.py", "/app/compare_room_prefix.py", False),
            (root / "home_room_request_purpose.py", "/app/home_room_request_purpose.py", False)]
           if reuse else []),
+        *power_mounts,
         (root / "channel.key", "/app/channel.key", False),
         (root / "wire", "/wire", True),
         (root / "cache", "/cache", True),
@@ -164,6 +198,7 @@ def main():
         argv.extend(["--curtain-adapter", "/fixture/curtain-intent"])
     if config.get("scene_intent_adapter"):
         argv.extend(["--scene-intent-adapter", "/fixture/scene-intent"])
+    argv.extend(power_flags)
     os.execvp(argv[0], argv)
 
 

@@ -145,3 +145,17 @@ def test_span_observer_rejects_missing_ids_and_mismatched_text():
             readout.purpose_collector.get()(hidden, ids)
         assert not buf
         assert readout.purpose_collector.get() is None
+
+
+@pytest.mark.parametrize("direction,opposite,agree", [("turn_off", 0, 1), ("turn_on", 1, 0)])
+def test_inverted_group_direction_is_never_rewritten_as_an_operation(direction, opposite, agree):
+    proposal = dict(mode="advice", model=hp.MODEL, executed=False, target="group", members=["A", "B"],
+                    action=direction, observed_at="sample", inference_ms=83)
+    vector_set = [np.tile(vector(), (3, 1))]
+    for left, right in [(opposite, 3), (3, opposite), (opposite, opposite)]:
+        result = veto.review_power(proposal, vector_set, projection(opposite), [projection(left), projection(right)])
+        assert result == dict(mode="advice", model=hp.MODEL, executed=False, target=None, action="clarify",
+                              observed_at="sample", inference_ms=83)
+    for primary, left, right in [(agree, opposite, opposite), (opposite, 3, 3), (agree, 3, agree)]:
+        assert veto.review_power(proposal, vector_set, projection(primary),
+                                 [projection(left), projection(right)]) is proposal

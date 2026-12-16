@@ -63,9 +63,15 @@ def review_power(advice, captured, readout, utterance_readouts=None):
     votes = [classify([v], head)[0] for v, head in zip(captured[0], projections, strict=True)]
     margins = sorted((gap for vote, gap in votes if vote == "hold"), reverse=True)
     quorum = len(projections) // 2 + 1
-    if len(margins) < quorum:
+    # An exclusion can cause the group direction scorer to invert the request.
+    # If the full purpose pass and an utterance view agree on the opposite
+    # direction, abstain; these scores may neither rewrite nor authorize a plan.
+    opposite = "on" if advice["action"] == "turn_off" else "off"
+    conflict = (advice.get("target") == "group" and utterance_readouts is not None
+                and votes[0][0] == opposite and any(v == opposite for v, _ in votes[1:]))
+    if len(margins) < quorum and not conflict:
         return advice
-    margin = margins[quorum - 1]
+    margin = margins[quorum - 1] if len(margins) >= quorum else 0
     # A conflicting vote cannot be used as a positive command, even with a small margin.
     return {"mode": advice["mode"], "model": advice["model"], "observed_at": advice["observed_at"],
             "executed": False, "target": None, "action": "hold" if margin >= 0.1 else "clarify",
