@@ -45,13 +45,17 @@ FIELDS = {"turn_on": "打开电源", "turn_off": "关闭电源", "brighten": "�
           "cooler": "调冷", "warmer": "调暖", "set_brightness": "设定亮度", "set_kelvin": "设定色温"}
 
 
+def device_scope_spec(text):
+    return ({"员工原话": text}, "请找出原话中所有要动的对象。有几种设备需要实际改变？",
+         {"exact": "只有照明灯具需要变化，不必动窗帘、开关或别的设备",
+          "passive": "未要求此刻执行任何操作",
+          "other": "还要求控制窗帘、面板、其他设备，或者要求改变灯具以外的对象"})
+
+
 def single_specs(text, name, action, *, also_on=False):
     operation = ("打开电源并" if also_on else "") + FIELDS[action]
     return (
-        ({"员工原话": text}, "请找出原话中所有要动的对象。有几种设备需要实际改变？",
-         {"exact": "只有照明灯具需要变化，不必动窗帘、开关或别的设备",
-          "passive": "未要求此刻执行任何操作",
-          "other": "还要求控制窗帘、面板、其他设备，或者要求改变灯具以外的对象"}),
+        device_scope_spec(text),
         ({"员工原话": text, "这次只处理": name, "准备执行": operation},
          "把礼貌请求理解为委托操作。检查是否漏了另一项操作要求。只要求保持原样的对象不算遗漏。",
          {"other": "还需要实际执行别的动作，或只是转述、询问做法、明确不让执行",

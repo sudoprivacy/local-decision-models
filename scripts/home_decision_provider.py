@@ -496,6 +496,29 @@ class Scorer:
         early_route = None
         complete_review = getattr(getattr(self, "args", None), "review_complete_lamp_plan", False)
 
+        reviewed_power = None
+        named_power = getattr(getattr(self, "args", None), "review_named_lamp_power", False)
+
+        def review_single(raw, name):
+            from home_single_power_review import review, target_name
+
+            nonlocal elapsed, reviewed_power
+            if raw != text:
+                raise ValueError("The reviewed request changed")
+            rows = [r for r in snapshot["devices"] if r["product_type"] == 3
+                    and r.get("display_name", r["label"]) == name]
+            if len(rows) != 1:
+                return "unclear", 0
+            result, cost = review(text, target_name(rows[0]), self.option_votes)
+            elapsed += cost
+            reviewed_power = (rows[0]["label"], result)
+            return result, cost
+
+        def pair_factory():
+            from compare_room_prefix import pinned_prefix_pair
+
+            return pinned_prefix_pair(self.engine.model)
+
         def final_group(raw, proposal, action, roster):
             from home_lamp_coverage import review_group
 
@@ -537,7 +560,8 @@ class Scorer:
                          if row["product_type"] == 3 and row.get("demo_lamp") is True]
                 demo_name = bound[0] if len(bound) == 1 else None
                 votes, cost = lamp_relation_vote(raw, names, member_votes, choose_direction, demo_name=demo_name,
-                                                 defer_reference=getattr(self.args, "defer_lamp_reference", False))
+                                                 defer_reference=getattr(self.args, "defer_lamp_reference", False),
+                                                 review_single=review_single if named_power else None)
                 if infer is not None and sum(v in ("turn_on", "turn_off") for v in votes) >= 2:
                     # The old single-device route can discover a missed group.
                     # Never expand a single write unless both full plans agree.
@@ -578,6 +602,7 @@ class Scorer:
                         score_reads_together=getattr(args, "score_room_reads_together", False),
                         member_batch=members if getattr(args, "member_adapter", None) else None,
                         review_group=final_group if complete_review else None,
+                        room_pair=pair_factory if getattr(args, "reuse_room_prefix", False) else None,
                         use_member_direction=(getattr(args, "scope_only_members", False)
                                               or getattr(args, "relation_members", False)),
                     )
@@ -618,6 +643,11 @@ class Scorer:
         if complete_review:
             from home_lamp_coverage import clarify, single_coverage
 
+            if named_power:
+                from home_single_power_review import confirms_power
+
+                if confirms_power(advice, reviewed_power):
+                    return advice
             try:
                 advice = single_coverage(text, room, advice, self.option_votes)
             except TiedDecision as tie:
@@ -976,11 +1006,20 @@ def main():
     parser.add_argument("--shared-roster-sha256", help="Expected digest of the undivided roster manifest")
     parser.add_argument("--named-sets-manifest", type=Path, help="Pinned role for three or more ballot sets")
     parser.add_argument("--named-sets-sha256", help="Expected digest of the named set manifest")
+    parser.add_argument("--review-named-lamp-power", action="store_true",
+                        help="Score direction and task coverage together for single lamp power")
+    parser.add_argument("--reuse-room-prefix", action="store_true",
+                        help="Reuse only identical token prefixes within one room target/action pair")
     parser.add_argument("--review-complete-lamp-plan", action="store_true",
                         help="Verify the proposed direction and coverage of the whole request")
     parser.add_argument("--forecast-lamp-scope", action="store_true",
                         help="Jointly score group scope, room lamp count and device class before selecting a target.")
     args = parser.parse_args()
+    if args.review_named_lamp_power and not args.review_complete_lamp_plan:
+        parser.error("Named power review requires full lamp coverage review")
+    if args.reuse_room_prefix and not (args.choice_readout and args.prefill_graph and args.ground_room_panel
+                                       and args.score_request_purpose):
+        parser.error("Room prefix reuse requires the pinned serial choice, prefill and room-purpose path")
     if args.review_complete_lamp_plan and not (args.forecast_lamp_scope and args.relation_members
                                                and args.score_request_purpose):
         parser.error("Complete lamp review requires paired scope forecast, member relations and purpose")
