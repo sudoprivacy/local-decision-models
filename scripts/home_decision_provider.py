@@ -314,7 +314,9 @@ class Scorer:
             from home_partition_vote import load_partition_role
 
             self.partition_infer = load_partition_role(
-                engine, self.room_adapters, self.args.lamp_partition_manifest, self.args.lamp_partition_sha256
+                engine, self.room_adapters, self.args.lamp_partition_manifest, self.args.lamp_partition_sha256,
+                shared_manifest=getattr(self.args, "shared_roster_manifest", None),
+                shared_digest=getattr(self.args, "shared_roster_sha256", None),
             )
         self.engine = engine
         self.last_use = time.monotonic()
@@ -933,7 +935,13 @@ def main():
                         help="Corroborate a possible inventory read when a V4 purpose vote selects help or hold.")
     parser.add_argument("--lamp-partition-manifest", type=Path, help="Pinned paired lamp review run")
     parser.add_argument("--lamp-partition-sha256", help="Expected digest of the paired lamp run manifest")
+    parser.add_argument("--shared-roster-manifest", type=Path, help="Paired role for an undivided lamp roster")
+    parser.add_argument("--shared-roster-sha256", help="Expected digest of the undivided roster manifest")
     args = parser.parse_args()
+    if (args.shared_roster_manifest is None) != (args.shared_roster_sha256 is None):
+        parser.error("Supply both the shared roster manifest and its digest")
+    if args.shared_roster_manifest is not None and args.lamp_partition_manifest is None:
+        parser.error("The shared roster role requires paired lamp review")
     if (args.lamp_partition_manifest is None) != (args.lamp_partition_sha256 is None):
         parser.error("Supply both the paired lamp manifest and its digest")
     if args.lamp_partition_manifest is not None and not (

@@ -9,19 +9,30 @@ from time import perf_counter
 from lamp_reference_partitions import paired_questions, score_views
 
 ROLE = "lamp_partition"
+SHARED = "lamp_shared_roster"
+
+
+def ballot_role(questions, has_shared_role):
+    """Route by the number of target sets in the ballot, never by an action word."""
+    if len(questions) != 2:
+        raise ValueError("Two inventory views required")
+    counts = [len(view["questions"]) for view in questions]
+    if counts[0] < 2 or counts[0] != counts[1]:
+        raise ValueError("Inconsistent lamp ballot sizes")
+    return SHARED if has_shared_role and counts[0] == 2 else ROLE
 
 
 @contextmanager
-def reviewing(adapters):
+def reviewing(adapters, role=ROLE):
     """Restore both the original PEFT role and its scoring head on failure."""
     active = adapters.active
     model = adapters.model
-    if active is None or model.active_adapters != [active] or active == ROLE:
+    if active is None or model.active_adapters != [active] or active in (ROLE, SHARED) or role not in (ROLE, SHARED):
         raise ValueError("Expected one active room adapter")
     adapters.active = None
     try:
-        model.set_adapter(ROLE)
-        if model.active_adapters != [ROLE]:
+        model.set_adapter(role)
+        if model.active_adapters != [role]:
             raise ValueError("Failed to select the lamp partition adapter")
         yield
     finally:
@@ -72,14 +83,19 @@ def group_members(text, names, infer):
     return [actions[symbol] for symbol in plan], elapsed
 
 
-def load_partition_role(engine, adapters, manifest, expected):
+def load_partition_role(engine, adapters, manifest, expected, *, shared_manifest=None, shared_digest=None):
     from home_joint_choice_readout import enable_joint_choice_readout
     from home_joint_swift_plugin import JointEngine, JointHead
     from swift.infer_engine import RequestConfig
 
     checkpoint = checked_checkpoint(Path(manifest), expected)
+    if (shared_manifest is None) != (shared_digest is None):
+        raise ValueError("Incomplete shared roster binding")
+    checkpoints = {ROLE: checkpoint}
+    if shared_manifest is not None:
+        checkpoints[SHARED] = checked_checkpoint(Path(shared_manifest), shared_digest)
     model = engine.model
-    if adapters is None or model is not adapters.model or ROLE in model.peft_config:
+    if adapters is None or model is not adapters.model or set(checkpoints).intersection(model.peft_config):
         raise ValueError("Expected the original serial room engine")
     reviewer = copy(engine)
     reviewer.template = JointEngine._get_template(reviewer, engine.processor)
@@ -87,16 +103,18 @@ def load_partition_role(engine, adapters, manifest, expected):
     reviewer.template.max_length = engine.template.max_length
     reviewer.template.truncation_strategy = "raise"
     reviewer.max_batch_size = 2
-    head = JointHead.from_tokenizer(reviewer.template.tokenizer, config=model.config)
-    if not head.load_pretrained(str(checkpoint)):
-        raise ValueError("Missing lamp partition scoring head")
-    head.to(model.device).eval()
-    model.load_adapter(str(checkpoint), adapter_name=ROLE, is_trainable=False)
+    heads = {}
+    for name, path in checkpoints.items():
+        head = JointHead.from_tokenizer(reviewer.template.tokenizer, config=model.config)
+        if not head.load_pretrained(str(path)):
+            raise ValueError("Missing lamp partition scoring head")
+        heads[name] = head.to(model.device).eval()
+        model.load_adapter(str(path), adapter_name=name, is_trainable=False)
     model.eval()
-    enable_joint_choice_readout(model, review_head=head, review_role=ROLE)
+    enable_joint_choice_readout(model, review_head=heads.pop(ROLE), review_role=ROLE, additional_heads=heads)
 
     def infer(questions):
-        with reviewing(adapters):
+        with reviewing(adapters, ballot_role(questions, SHARED in checkpoints)):
             replies = reviewer.infer(questions, RequestConfig(stream=False), use_tqdm=False)
             contents = []
             for reply in replies:
