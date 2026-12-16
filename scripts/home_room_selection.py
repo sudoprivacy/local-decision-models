@@ -201,7 +201,7 @@ def group_device_class_question(text):
 
 
 def select_power_group(text, snapshot, choose, *, lamp_members=False, review_all_lamps=False, member_batch=None,
-                       use_member_direction=False, device_class=None, direction_pair=None):
+                       use_member_direction=False, device_class=None, direction_pair=None, review_group=None):
     """Score all registered scopes, then score the requested action on that scope."""
     groups = room_power_groups(snapshot)
     if not groups:
@@ -290,7 +290,15 @@ def select_power_group(text, snapshot, choose, *, lamp_members=False, review_all
         question = "同时检查操作清单和保持清单。这样划分房间内每一盏灯，是否与员工原话完全一致？"
         choices = {"exact": "两栏都正确。需要动的灯全部列在操作栏，要求保留的灯全部列在保持栏。",
                    "different": "至少一盏灯分错了栏，或者员工并没有明确要求现在操作这组灯。"}
-    verification, cost = choose(verification_state, question, choices)
+    if review_group is not None and members[0]["product_type"] == 3 and member_batch and use_member_direction:
+        # The paired member model already reconstructed the complete roster in both
+        # orders. Independently verify the actual direction and every member here.
+        if member_action not in ("turn_on", "turn_off"):
+            return {"target": "clarify", "action": "clarify", "inference_ms": elapsed}
+        roster = [row.get("display_name", row["label"]) for row in snapshot["devices"] if row["product_type"] == 3]
+        verification, cost = review_group(text, verification_state, member_action, roster)
+    else:
+        verification, cost = choose(verification_state, question, choices)
     elapsed += cost
     if verification != "exact":
         return {"target": "clarify", "action": "clarify", "inference_ms": elapsed}
@@ -529,7 +537,7 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
                        completed_power_changes=None, latest_change=None, ground_kelvin=False, choose_pair=None,
                        panel_purpose=None, lamp_members=False, member_batch=None, use_member_direction=False,
                        direct_read_target=False, group_pair=None, direction_pair=None, model_kelvin=False,
-                       compact_read=False):
+                       compact_read=False, review_group=None):
     state, kinds = room_state(snapshot)
     if direct_read_target and (not include_inventory or panel_purpose != "read" or include_groups
                                or completed_power_changes is not None):
@@ -568,7 +576,7 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
         if scope == "group" and groups_available:
             answer = select_power_group(text, snapshot, choose, lamp_members=lamp_members,
                                         review_all_lamps=panel_purpose == "operate", member_batch=member_batch,
-                                       use_member_direction=use_member_direction, direction_pair=direction_pair)
+                                       use_member_direction=use_member_direction, direction_pair=direction_pair, review_group=review_group)
             answer["inference_ms"] += scope_ms
             return answer
         if scope != "ordinary":
@@ -591,7 +599,7 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
                                        review_all_lamps=panel_purpose == "operate", member_batch=member_batch,
                                        use_member_direction=use_member_direction,
                                        device_class=next(group_votes) if group_votes is not None else None,
-                                       direction_pair=direction_pair)
+                                       direction_pair=direction_pair, review_group=review_group)
             batch["inference_ms"] += scope_ms
             return batch
     if include_inventory:
@@ -688,11 +696,12 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
     if (use_member_direction and member_batch and groups_available and kinds.get(target) == 3
             and action in ("turn_on", "turn_off")):
         # A missed group at the initial routing stage must not become a partial single write.
-        return verify_single_lamp_scope(text, snapshot, choose, member_batch, target, action, scope_ms + elapsed)
+        return verify_single_lamp_scope(text, snapshot, choose, member_batch, target, action, scope_ms + elapsed,
+                                        review_group=review_group)
     return {"target": target, "action": action, "inference_ms": scope_ms + elapsed}
 
 
-def verify_single_lamp_scope(text, snapshot, choose, member_batch, target, action, elapsed):
+def verify_single_lamp_scope(text, snapshot, choose, member_batch, target, action, elapsed, *, review_group=None):
     lamps = [row for row in snapshot["devices"] if row["product_type"] == 3]
     names = [row.get("display_name", row["label"]) for row in lamps]
     votes, cost = member_batch(text, names)
@@ -709,7 +718,8 @@ def verify_single_lamp_scope(text, snapshot, choose, member_batch, target, actio
                 raise ValueError("Lamp scope review does not match this inventory")
             return votes, 0
 
-        group = select_power_group(text, snapshot, choose, member_batch=reviewed_members, use_member_direction=True)
+        group = select_power_group(text, snapshot, choose, member_batch=reviewed_members, use_member_direction=True,
+                                   review_group=review_group)
         group["inference_ms"] += elapsed
         return group
     return {"target": "clarify", "action": "clarify", "inference_ms": elapsed}

@@ -39,20 +39,9 @@ def questions(text, snapshot, members, action):
     preserve = state.get("其余会保持原状的灯", [])
     if len(targets) != len(members) or len(set(targets + preserve)) != len(targets) + len(preserve):
         raise ValueError("Inconsistent room names")
-    verb = {"turn_on": "打开", "turn_off": "关闭"}[action]
-    plan = {"员工原话": text, "准备立即执行": {verb: targets, "不动": preserve}}
-    audit = (plan, "逐一比较，原话要求的动作、每一盏灯和执行时间是否和这个方案全部吻合？",
-             {"exact": "现在就应按此方案操作，目标、方向都正确，所有要求完整无遗漏",
-              "different": "不应执行，改错灯、改错方向、有遗漏、需要等候或根本没有委托操作"})
-    table = {"员工原话": text, "房间每盏灯的拟执行动作":
-             {**{name: verb for name in targets}, **{name: "保持不变" for name in preserve}}}
-    contrast = (table, "根据用户要求，逐个核对本次操作。这张表有错误吗？",
-                {"different": "有错误，或没有要求立即这样做",
-                 "exact": "准确无误地满足了全部要求"})
-    alternatives = ({**state, "统一动作": verb}, "这个方案是否完整地执行了原话要求的即时开关操作？",
-                    {"exact": "应当立即执行，操作和保留的设备、开关方向都正确",
-                     "different": "有设备分错、动作错误、遗漏，或者没有要现在执行"})
-    return initial, audit, contrast, alternatives
+    from home_lamp_coverage import complete_group_specs
+
+    return initial, *complete_group_specs(text, state, action)
 
 
 def counterexamples(roster, members, action):

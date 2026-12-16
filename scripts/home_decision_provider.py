@@ -494,6 +494,17 @@ class Scorer:
 
         # Local to this room turn. Never retain a forecast across users or observations.
         early_route = None
+        complete_review = getattr(getattr(self, "args", None), "review_complete_lamp_plan", False)
+
+        def final_group(raw, proposal, action, roster):
+            from home_lamp_coverage import review_group
+
+            nonlocal elapsed
+            if raw != text or getattr(self, "partition_infer", None) is None:
+                raise ValueError("Expected paired review on the same room turn")
+            result, cost = review_group(raw, proposal, action, roster, self.option_votes)
+            elapsed += cost
+            return result, cost
 
         def scope_forecast(scope, category):
             nonlocal elapsed, early_route
@@ -566,6 +577,7 @@ class Scorer:
                         review_inventory=getattr(args, "review_room_inventory", False),
                         score_reads_together=getattr(args, "score_room_reads_together", False),
                         member_batch=members if getattr(args, "member_adapter", None) else None,
+                        review_group=final_group if complete_review else None,
                         use_member_direction=(getattr(args, "scope_only_members", False)
                                               or getattr(args, "relation_members", False)),
                     )
@@ -603,6 +615,13 @@ class Scorer:
                 reviewed, extra_ms = None, tie.elapsed_ms
             advice = reviewed or advice
             advice["inference_ms"] += extra_ms
+        if complete_review:
+            from home_lamp_coverage import clarify, single_coverage
+
+            try:
+                advice = single_coverage(text, room, advice, self.option_votes)
+            except TiedDecision as tie:
+                advice = clarify(advice, tie.elapsed_ms)
         return advice
 
     def observed_power(self, text, obs):
@@ -957,9 +976,14 @@ def main():
     parser.add_argument("--shared-roster-sha256", help="Expected digest of the undivided roster manifest")
     parser.add_argument("--named-sets-manifest", type=Path, help="Pinned role for three or more ballot sets")
     parser.add_argument("--named-sets-sha256", help="Expected digest of the named set manifest")
+    parser.add_argument("--review-complete-lamp-plan", action="store_true",
+                        help="Verify the proposed direction and coverage of the whole request")
     parser.add_argument("--forecast-lamp-scope", action="store_true",
                         help="Jointly score group scope, room lamp count and device class before selecting a target.")
     args = parser.parse_args()
+    if args.review_complete_lamp_plan and not (args.forecast_lamp_scope and args.relation_members
+                                               and args.score_request_purpose):
+        parser.error("Complete lamp review requires paired scope forecast, member relations and purpose")
     if (args.named_sets_manifest is None) != (args.named_sets_sha256 is None):
         parser.error("Supply both the named set manifest and its digest")
     if args.named_sets_manifest is not None and args.lamp_partition_manifest is None:
