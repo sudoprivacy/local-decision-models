@@ -2803,6 +2803,46 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
             else:
                 self.assertEqual(dispatch.call_count, calls)
 
+    def test_room_never_applies_a_color_direction_without_a_target_temperature(self):
+        from datetime import UTC, datetime
+        from unittest.mock import Mock
+        from langchain_core.messages import AIMessage, HumanMessage
+
+        scene = dict(id="end", name="离场", description="收工", steps=[], revision="a" * 64)
+        lamp = dict(label="A", product_type=3, display_name="阅读灯", online=True,
+                    state=dict(power=True, brightness_percent=40, color_temperature_kelvin=4000))
+        snapshot = dict(devices=[lamp], observed_at=datetime.now(UTC).isoformat())
+        for scenes in (False, True):
+            for receipts in (False, True):
+                policy = dict(actor="test-user", thread="test-thread", room_advice=True, channel_control=True,
+                              room_batch_control=True, property_control=True, property_web_score_key_file="fixture",
+                              room_property_receipts=receipts, lamp_kelvin_choices={"A": "device_range"},
+                              registered_scenes=[scene] if scenes else [])
+                self.binding.write_text(json.dumps(policy))
+                for action, raw in (("cooler", "阅读灯冷一些"), ("warmer", "  阅读灯调暖些。  ")):
+                    with self.subTest(scenes=scenes, receipts=receipts, action=action):
+                        message = HumanMessage(content=raw, id=f"{action}-{scenes}-{receipts}")
+                        request = SimpleNamespace(state={"messages": [message]})
+                        result = dict(mode="advice", model="home-decision-9b", observed_at=snapshot["observed_at"],
+                                      target="A", action=action, inference_ms=30, executed=False)
+                        score = Mock(return_value=AIMessage(content=json.dumps(result)))
+                        blocked = Mock(side_effect=AssertionError("unexpected fallback or command"))
+                        with patch.dict(self.route.__globals__, registered_model=lambda *_: True, score_advice=score,
+                                        read_status=Mock(return_value=snapshot), scoped_advice=blocked,
+                                        scoped_contact_turn=blocked, request_lamp=blocked, request_property=blocked,
+                                        room_power_turn=blocked, request_channel_change=blocked):
+                            reply = self.route(request).result[0]
+                        score.assert_called_once()
+                        self.assertEqual(score.call_args.args[-1], raw)
+                        schema, frame = score.call_args.args[-2].split("\n", 1)
+                        if scenes:
+                            self.assertEqual(schema, "residential.room.with_scenes.v1")
+                            self.assertEqual(json.loads(frame)["room_schema"], "lamp_goals")
+                        else:
+                            self.assertEqual(schema, "residential.room.observation.v6")
+                        self.assertIn("本次未改变设备", reply.content)
+                        blocked.assert_not_called()
+
     def test_room_clarifies_the_model_selected_task_without_retrying_a_single_part(self):
         from datetime import UTC, datetime
         from unittest.mock import Mock
