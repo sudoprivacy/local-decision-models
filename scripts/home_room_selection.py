@@ -219,55 +219,42 @@ def group_device_class_question(text):
     return {"员工原话": text}, "仅从原话判断：要同时操作的是哪一类实体设备？即使现场没有也按原话选。", categories
 
 
-def _family_question(text, names):
-    """Return the same catalog task in either order, scored by stable member identities."""
-    families = {}
-    for name in names:
-        family = re.sub(r"[\s_-]*[0-9]+$", "", name).strip()
-        if not family:
-            return None
-        families.setdefault(family, []).append(name)
-    if len(families) < 3 or 2 * len(families) + 2 > 16:
-        return None
-    inventory = frozenset(names)
-    options = {frozenset(v): "仅" + k for k, v in families.items()}
-    options.update({inventory.difference(v): "除" + k + "以外的其他灯" for k, v in families.items()})
-    options[inventory] = "房间内的所有灯，无一例外"
-    options[frozenset()] = "只有一盏、不是同向立即开关或其他情况"
-    listed = {k: "、".join(v) for k, v in families.items()}
-    return ({"员工原话": text, "按种类列出已登记的成员": listed},
-            "按原话选择立即同向开关的灯具类别。若只针对一个编号，不可扩展到整类。", options)
-
-
 def review_whole_lamp_selection(text, groups, choose, pair):
-    """Challenge a whole-room vote against a narrower catalog reference.
+    """Challenge a whole-room proposal against a named family in the inventory.
 
-    Only a consistent model selection of the *same numbered family* may replace
-    that vote. Every proposal still goes through the ordinary exact-list check.
+    Keep the request untouched and provide a second rendering in which the family
+    has a neutral name. Score both option orders. An agreed family proposal still
+    needs the ordinary member-list check before it can leave the scorer.
     """
     from unicodedata import normalize
-
-    names = [row.get("display_name", row["label"]) for row in groups["全部灯具"]]
 
     def key(value):
         return "".join(normalize("NFKC", value).casefold().split())
 
+    names = [row.get("display_name", row["label"]) for row in groups["全部灯具"]]
+    normalized = key(text)
     mentions = {}
     for name in names:
         family = re.sub(r"[\s_-]*[0-9]+$", "", name).strip()
-        if family and key(family) in key(text):
+        if family and key(family) in normalized:
             mentions.setdefault(family, []).append(name)
     if len(mentions) != 1:
         return "全部灯具", 0
     family, mentioned = next(iter(mentions.items()))
     if len(mentioned) < 2 or len(mentioned) == len(names):
         return "全部灯具", 0
-    if (len({key(n) for n in names}) != len(names) or any(key(n) in key(text) for n in names)
-            or any(n == family for n in mentioned)):
+    if (len({key(n) for n in names}) != len(names) or any(key(n) in normalized for n in names)
+            or family not in text or "甲类设备" in normalized):
         return "clarify", 0
-    first, second = (_family_question(text, order) for order in (names, names[::-1]))
-    if not first or not second:
+    candidate = "全部" + family
+    actual = {d.get("display_name", d["label"]) for d in groups.get(candidate, ())}
+    if actual != set(mentioned):
         return "clarify", 0
+    state = {"员工原话": text, "同类灯": family, "用甲类代称后的原话": text.replace(family, "甲类设备")}
+    question = "员工要求的设备范围是哪一种？"
+    choices = {"narrow": "仅甲类设备", "wide": "还含甲类以外的设备"}
+    first = state, question, choices
+    second = state, question, dict(reversed(list(choices.items())))
     if pair:
         votes, cost = pair(first, second)
         left, right = votes
@@ -275,14 +262,10 @@ def review_whole_lamp_selection(text, groups, choose, pair):
         left, cost = choose(*first)
         right, more = choose(*second)
         cost += more
-    if left == right == frozenset(names):
-        # The normal room-wide verification (and the independent client veto) still apply.
-        return "全部灯具", cost
-    agreed = frozenset(mentioned)
-    candidate = "全部" + family
-    actual = {d.get("display_name", d["label"]) for d in groups.get(candidate, ())}
-    if left == right == agreed and actual == agreed:
+    if left == right == "narrow":
         return candidate, cost
+    if left == right == "wide":
+        return "全部灯具", cost
     return "clarify", cost
 
 

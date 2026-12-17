@@ -28,19 +28,18 @@ def test_shrink_requires_same_model_vote_and_then_an_exact_partition(together, d
         if "exact" in options:
             assert set(state["将被操作的全部设备"]) == FAMILY
             assert set(state["其余会保持原状的灯"]) == {"投射灯", "阅读灯"}
-            assert calls == [["边柜灯", "投射灯", "阅读灯"], ["边柜灯", "阅读灯", "投射灯"]]
+            assert calls == [["narrow", "wide"], ["wide", "narrow"]]
             return verdict, 3
-        calls.append(list(state["按种类列出已登记的成员"]))
-        assert set(options) == {FAMILY, frozenset(CATALOG), frozenset({"投射灯"}), frozenset({"阅读灯"}),
-                                frozenset(CATALOG) - FAMILY, FAMILY | {"阅读灯"}, FAMILY | {"投射灯"}, frozenset()}
-        return FAMILY, 5
+        assert state["同类灯"] == "边柜灯" and state["用甲类代称后的原话"] == "  只处理全部甲类设备  "
+        assert set(options) == {"narrow", "wide"}
+        calls.append(list(options))
+        return "narrow", 5
 
     def pair(first, second):
         assert first[0]["员工原话"] == second[0]["员工原话"] == raw
         if "lamp" in first[2]:
             return iter(["lamp", direction]), 2
-        assert first[0]["按种类列出已登记的成员"]["边柜灯"] == "边柜灯1、边柜灯2"
-        assert second[0]["按种类列出已登记的成员"]["边柜灯"] == "边柜灯2、边柜灯1"
+        assert first[:2] == second[:2] and list(first[2]) == list(reversed(second[2]))
         return iter((choose(*first)[0], choose(*second)[0])), 6
 
     def members(user, names, **opts):
@@ -59,11 +58,11 @@ def test_shrink_requires_same_model_vote_and_then_an_exact_partition(together, d
         assert result["action"] == "clarify" and "members" not in result
 
 
-@pytest.mark.parametrize("second", [frozenset(), frozenset(CATALOG), frozenset(("投射灯",)), None])
+@pytest.mark.parametrize("second", ["wide", "undecided", None, ""])
 def test_conflicting_or_missing_vote_never_switches_to_an_unmentioned_set(second):
     groups = room_power_groups(room(*CATALOG))
     unused = Mock(side_effect=AssertionError)
-    for answers in ((FAMILY, second), (second, FAMILY)):
+    for answers in (("narrow", second), (second, "narrow")):
         assert review_whole_lamp_selection("全部边柜灯", groups, unused,
                                            lambda *args: (answers, 9)) == ("clarify", 9)
     unused.assert_not_called()
@@ -75,8 +74,8 @@ def test_conflicting_or_missing_vote_never_switches_to_an_unmentioned_set(second
     ("所有边柜灯１", CATALOG, "clarify"),
     ("开边柜灯 2", CATALOG, "clarify"),
     ("边柜灯", ("边柜灯1", "边柜灯1", "阅读灯", "吸顶灯"), "clarify"),
-    ("边柜灯", ("边柜灯1", "边柜灯2", "吸顶灯"), "clarify"),
-    ("边柜灯", ("边柜灯1", "边柜灯2", "甲", "乙", "丙", "丁", "戊", "己", "庚"), "clarify"),
+    ("甲类设备还有边柜灯", ("边柜灯1", "边柜灯2", "吸顶灯"), "clarify"),
+    ("边柜 灯", CATALOG, "clarify"),
 ])
 def test_numbered_targets_unrepresentable_partitions_and_full_room_do_not_guess(text, names, expected):
     unused = Mock(side_effect=AssertionError)
@@ -88,9 +87,43 @@ def test_numbered_targets_unrepresentable_partitions_and_full_room_do_not_guess(
     ((frozenset(), frozenset()), "clarify"),
     ((frozenset(("投射灯",)), frozenset(("投射灯",))), "clarify"),
     ((None, None), "clarify"),
-    ((frozenset(CATALOG), frozenset(CATALOG)), "全部灯具"),
+    (("wide", "wide"), "全部灯具"),
 ])
 def test_other_consensus_must_not_substitute_an_unmentioned_group(votes, verdict):
     groups = room_power_groups(room(*CATALOG))
     result = review_whole_lamp_selection("全屋都开，包括边柜灯", groups, None, lambda *args: (votes, 8))
     assert result == (verdict, 8)
+
+
+@pytest.mark.parametrize("names", [
+    ("边柜灯1", "边柜灯2", "吸顶灯"),
+    ("边柜灯1", "边柜灯2", "甲", "乙", "丙", "丁", "戊", "己", "庚"),
+    ("边柜灯1", "边柜灯2", "灯罩3", "灯罩4"),
+])
+def test_binary_scope_does_not_depend_on_number_of_other_families(names):
+    groups = room_power_groups(room(*names))
+    votes = Mock(return_value=(iter(["narrow", "narrow"]), 8))
+    assert review_whole_lamp_selection("边柜灯", groups, None, votes) == ("全部边柜灯", 8)
+    first, second = votes.call_args.args
+    assert len(first[2]) == len(second[2]) == 2
+    assert list(first[2]) == list(reversed(second[2]))
+    groups["全部边柜灯"] = groups["全部灯具"]
+    assert review_whole_lamp_selection("边柜灯", groups, None, votes) == ("clarify", 0)
+    votes.assert_called_once()
+
+
+def test_full_inventory_also_needs_an_exact_vote_after_both_scope_reviews():
+    raw = "把所有灯都关掉，边柜灯也包括在内。"
+    inventory = room(*CATALOG)
+    def choose(state, question, choices):
+        assert state["员工原话"] == raw
+        if "lamp" in choices:
+            return "lamp", 3
+        if "wide" in choices:
+            return "wide", 5
+        assert "exact" in choices and set(state["将被操作的全部设备"]) == set(CATALOG)
+        return "different", 7
+    actual = select_power_group(raw, inventory, choose, use_member_direction=True,
+                                member_batch=lambda *_: (["turn_off"] * 4, 2))
+    assert actual["action"] == "clarify" and "members" not in actual
+    assert actual["inference_ms"] == 22
