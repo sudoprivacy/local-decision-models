@@ -4,7 +4,13 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
-from compare_room_prefix import PrefixPair, _ACTIVE, cut_for, eligible, same_prefix
+from compare_room_prefix import (  # noqa: E402 - needs torch
+    _ACTIVE,
+    PrefixPair,
+    cut_for,
+    eligible,
+    same_prefix,
+)
 
 
 def row(n=960):
@@ -16,9 +22,22 @@ def row(n=960):
 def test_room_cut_stays_on_a_complete_recurrent_chunk(n):
     k = cut_for(n)
     if 640 <= n <= 2048:
-        assert k % 64 == 0 and n - 288 < k <= n - 224
+        assert k % 64 == 0 and n - 352 < k <= n - 288
     else:
         assert k == 0
+
+
+@pytest.mark.parametrize("length,expected", [(1118, 768), (1120, 832), (1121, 832), (1127, 832)])
+def test_room_action_reuses_only_the_matching_part_of_the_target_question(length, expected):
+    target = row(length)
+    action = row(length - 123)
+    action["input_ids"][..., length - 230:] += 1
+    cut = cut_for(length)
+    assert cut == expected
+    saved = {k: v[..., :cut].clone() for k, v in target.items()}
+    assert same_prefix(saved, action, cut)
+    action["input_ids"][..., cut - 1] += 1
+    assert not same_prefix(saved, action, cut)
 
 
 @torch.inference_mode()

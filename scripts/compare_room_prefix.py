@@ -18,7 +18,10 @@ _SOURCE = "641da34484f6b9769e28615c680cc4e3202afbf5bdbf1da7d56d5a3d678918c7"
 
 
 def cut_for(n):
-    return ((n - 224) // 64) * 64 if 640 <= n <= 2048 else 0
+    # The target and action questions can differ over the last 230 tokens.
+    # Leave one more recurrent chunk than the old 224-token reserve so adding
+    # a few words to the request won't push the cut into the first question.
+    return ((n - 288) // 64) * 64 if 640 <= n <= 2048 else 0
 
 
 def eligible(args, inputs):
@@ -146,8 +149,9 @@ class PrefixPair:
 
 @contextmanager
 def pinned_prefix_pair(model):
-    from transformers.models.qwen3_5 import modeling_qwen3_5 as module
     from home_prefill_graph import _graph_prefill
+    from transformers.models.qwen3_5 import modeling_qwen3_5 as module
+
     if sha256(Path(module.__file__).read_bytes()).hexdigest() != _SOURCE:
         raise ValueError("Unverified Qwen3.5 cache format")
     target = model.get_base_model().model
