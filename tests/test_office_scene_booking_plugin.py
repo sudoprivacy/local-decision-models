@@ -136,6 +136,35 @@ def test_relay_is_not_a_schedule_even_with_a_complete_date(plugin, initial):
     assert calls == (["message_only"] if initial == "message_only" else ["add_run", "answer_in_words"])
 
 
+@pytest.mark.parametrize("raw,passive", [
+    ("同事刚说后天中午十二点运行开馆。", "reported_speech"),
+    ("打个比方，后天中午十二点帮我启动开馆。", "example_only"),
+])
+@pytest.mark.parametrize("first_pass", [True, False])
+def test_speaker_scope_can_stop_a_booking_at_either_review(plugin, raw, passive, first_pass):
+    from importlib import import_module
+
+    plan = import_module(f"{plugin.__name__}.booking_plan")
+    now = datetime(2030, 3, 5, 14, 10, tzinfo=ZoneInfo("Asia/Shanghai"))
+    scene = {"id": "open", "name": "开馆", "description": "合成测试"}
+    seen = []
+
+    def choose(messages, tools):
+        assert messages[-1] == {"role": "user", "content": raw}
+        shapes = {t["function"]["name"]: t["function"]["parameters"] for t in tools}
+        assert not shapes[passive]["properties"]
+        assert not any(name.startswith("cronjob_") for name in shapes)
+        assert ("schedule_once" if seen else "add_run") in shapes
+        choice = passive if first_pass or seen else "add_run"
+        seen.append(choice)
+        args = {"scene_id": "open"} if choice == "add_run" else {}
+        return [{"type": "function", "function": {"name": choice, "arguments": json.dumps(args)}}]
+
+    result = plan.booking_time_turn(raw, ("employee", "chat"), now, [scene], [], choose)
+    assert result == ("handoff", None, None)
+    assert seen == ([passive] if first_pass else ["add_run", passive])
+
+
 def test_schedule_review_offers_complete_date_and_clock_from_employee_text(plugin):
     from importlib import import_module
     plan = import_module(f"{plugin.__name__}.booking_plan")
