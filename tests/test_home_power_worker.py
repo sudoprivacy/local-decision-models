@@ -3,8 +3,8 @@ import hashlib
 import json
 from types import SimpleNamespace
 
-import pytest
 import home_decision_worker as worker
+import pytest
 
 
 def prepare(root):
@@ -16,6 +16,45 @@ def prepare(root):
         (root / f"power-{view}.npz").write_bytes(payload)
         pinned[view] = hashlib.sha256(payload).hexdigest()
     return pinned
+
+
+@pytest.mark.parametrize("enabled", [True, False, None])
+def test_direction_review_is_opt_in_and_keeps_mounts_and_existing_checks(tmp_path, monkeypatch, enabled):
+    calls = []
+    env = SimpleNamespace(getuid=lambda: 123, getgid=lambda: 456, execvp=lambda _, args: calls.append(args))
+    monkeypatch.setattr(worker, "os", env)
+    monkeypatch.setattr(worker, "__file__", str(tmp_path / "worker.py"))
+    profile = dict(fixture="fixture", inference="inference", image="image", row_id="row",
+                   room_history_package="room-v4-" + "0"*64, curtain_adapter="intent", member_adapter="member",
+                   room_selection=True, choice_readout=True, last_token_readout=True, prefill_graph=True,
+                   reuse_room_prefix=True, batch_group_direction=True, power_review=prepare(tmp_path))
+    config = tmp_path / "worker.json"
+    config.write_text(json.dumps(profile), encoding="utf-8")
+    worker.main()
+    config.write_text(json.dumps({**profile, "review_unclear_lamp_direction": enabled}), encoding="utf-8")
+    if enabled is None:
+        with pytest.raises(ValueError, match="boolean"):
+            worker.main()
+        assert len(calls) == 1
+        return
+    worker.main()
+    old, new = calls
+    flag = "--review-unclear-lamp-direction"
+    assert flag not in old and new.count(flag) == int(enabled)
+    assert [arg for arg in new if arg != flag] == old
+
+
+@pytest.mark.parametrize("missing", ["batch_group_direction", "power_review"])
+def test_direction_review_needs_the_pinned_profile_before_launch(tmp_path, monkeypatch, missing):
+    monkeypatch.setattr(worker, "__file__", str(tmp_path / "worker.py"))
+    profile = dict(fixture="fixture", inference="inference", room_history_package="room-v4-" + "0"*64,
+                   curtain_adapter="intent", member_adapter="member", room_selection=True, choice_readout=True,
+                   last_token_readout=True, prefill_graph=True, reuse_room_prefix=True, batch_group_direction=True,
+                   power_review=prepare(tmp_path), review_unclear_lamp_direction=True)
+    del profile[missing]
+    (tmp_path / "worker.json").write_text(json.dumps(profile), encoding="utf-8")
+    with pytest.raises(ValueError, match="Direction review requires"):
+        worker.main()
 
 
 def test_profile_keeps_every_prior_argument_and_adds_only_pinned_read_only_inputs(tmp_path, monkeypatch):

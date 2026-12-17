@@ -7,7 +7,6 @@ import re
 import stat
 from pathlib import Path
 
-
 POWER_VIEWS = ("decision", "utterance_end", "utterance_mean")
 POWER_MODULES = ("home_power_veto.py", "home_power_purpose_probe.py", "home_utterance_pool.py")
 
@@ -69,6 +68,13 @@ def main():
             config.get(k) is True for k in ("room_selection", "prefill_graph", "choice_readout", "last_token_readout")))):
         raise ValueError("Room prefix reuse requires the history-aware serial choice and graph profile")
     power_mounts, power_flags = power_review(root, config)
+    direction_review = config.get("review_unclear_lamp_direction", False)
+    if type(direction_review) is not bool:
+        raise ValueError("The lamp direction review switch must be boolean")
+    if direction_review:
+        if not history or "--batch-group-direction" not in flags or not power_flags:
+            raise ValueError("Direction review requires a history profile, batched direction and pinned power review")
+        flags.append("--review-unclear-lamp-direction")
     socket = root / "wire" / "model.sock"
     if socket.exists():
         if not stat.S_ISSOCK(socket.lstat().st_mode):
