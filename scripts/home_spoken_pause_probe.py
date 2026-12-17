@@ -68,3 +68,21 @@ def fit(features, labels):
 
     code = {"operate": "direct", "pause": "relay"}
     return fit_binary(features, [code[label] for label in labels])
+
+
+def review_single(advice, lamp_labels, captured, projections):
+    """Reproduce the isolated power-only veto. Never resolve an ambiguous target or add a write."""
+    if (advice.get("action") not in ("turn_on", "turn_off")
+            or advice.get("target") in (None, "group") or advice.get("target") not in lamp_labels
+            or advice.get("members")):
+        return advice
+    if advice.get("mode") != "advice" or advice.get("executed") is not False:
+        raise ValueError("Expected unexecuted advice")
+    if len(captured) != 1 or captured[0].shape != (3, 4096):
+        raise ValueError("Expected three aligned feature rows from one utterance")
+    from home_power_speech_probe import flags_reported, margins
+
+    if not flags_reported(margins(captured[0], projections)):
+        return advice
+    return {**{k: advice[k] for k in ("mode", "model", "observed_at", "executed", "inference_ms")},
+            "target": None, "action": "clarify"}
