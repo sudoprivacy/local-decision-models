@@ -5,7 +5,7 @@ from contextlib import closing
 
 import pytest
 
-from scripts.audit_office_scene_receipts import classify, confirmed, summarize, timing
+from scripts.audit_office_scene_receipts import classify, confirmed, phase_summary, summarize, timing
 
 
 def item(code, seq=0):
@@ -57,6 +57,30 @@ def test_missing_ledger_never_created(tmp_path):
     with pytest.raises(sqlite3.OperationalError):
         summarize(ledger, dict(actor="emp", thread="thread"), "demo", 1)
     assert not ledger.exists()
+
+
+def test_optional_phase_coverage_and_median_of_individual_fractions():
+    rows = [
+        dict(to_final_result=100, field_calls=10, member_scoring=15),
+        dict(to_final_result=200, field_calls=180),
+        dict(to_final_result=1000, field_calls=200),
+        dict(to_final_result=1000),
+    ]
+    result = phase_summary(rows)
+    assert result["phases"] == {"field_calls": dict(runs=3, median_ms=180),
+                                "member_scoring": dict(runs=1, median_ms=15)}
+    assert result["field_calls_share"] == dict(runs=3, median_percent=20)
+    assert phase_summary([dict(to_final_result=0, field_calls=0)])["field_calls_share"] == {
+        "runs": 0, "median_percent": None}
+
+
+@pytest.mark.parametrize("invalid", [True, -1, 236, float("inf"), None, "40"])
+def test_invalid_optional_phase_never_alters_total_or_exposes_unlisted_info(invalid):
+    report = journal()["report"]
+    report["timings_ms"].update(field_calls=invalid, private=15, initial_room_read=10)
+    row = timing(report, True)
+    assert row == dict(to_first_field_call=15, to_first_verified_receipt=170,
+                       to_final_result=235, initial_room_read=10)
 
 
 def test_bound_history_separates_scheduled_and_direct_and_does_not_leak_ids(tmp_path):

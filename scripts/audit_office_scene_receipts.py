@@ -63,7 +63,34 @@ def timing(report, changed):
     values = [(report.get("timings_ms") or {}).get(key) for key in keys]
     if any(type(v) not in (float, int) or not math.isfinite(v) or v < 0 for v in values):
         return {}
-    return dict(zip(keys, values, strict=True)) if values == sorted(values) else {}
+    if values != sorted(values):
+        return {}
+    result = dict(zip(keys, values, strict=True))
+    # Phase timers can overlap. Do not add them up or impute missing measurements.
+    for phase in ("field_calls", "member_scoring", "initial_room_read",
+                  "between_writes_room_reads", "final_room_read"):
+        ms = report["timings_ms"].get(phase)
+        if type(ms) in (float, int) and math.isfinite(ms) and 0 <= ms <= result["to_final_result"]:
+            result[phase] = ms
+    return result
+
+
+def phase_summary(runs):
+    """Per-phase coverage can vary even for successful runs from the same version."""
+    phases = defaultdict(list)
+    fractions = []
+    for row in runs:
+        for key, ms in row.items():
+            if not key.startswith("to_"):
+                phases[key].append(ms)
+        if "field_calls" in row and row["to_final_result"] > 0:
+            fractions.append(100 * row["field_calls"] / row["to_final_result"])
+    return {
+        "phases": {key: dict(runs=len(samples), median_ms=round(median(samples), 1))
+                   for key, samples in sorted(phases.items())},
+        "field_calls_share": dict(runs=len(fractions), median_percent=round(median(fractions), 1)
+                                  if fractions else None),
+    }
 
 
 def summarize(database, binding, name, since):
@@ -90,9 +117,10 @@ def summarize(database, binding, name, since):
     results = []
     for (mode, outcome, size), runs in sorted(groups.items()):
         valid = [run for run in runs if run]
-        times = {key: round(median(v[key] for v in valid), 1) for key in valid[0]} if valid else {}
+        times = {key: round(median(v[key] for v in valid), 1)
+                 for key in valid[0] if key.startswith("to_")} if valid else {}
         results.append(dict(source=mode, result=outcome, verified_per_run=size, runs=len(runs),
-                            timed_runs=len(valid), executor_median_ms=times))
+                            timed_runs=len(valid), executor_median_ms=times, **phase_summary(valid)))
     return results
 
 
