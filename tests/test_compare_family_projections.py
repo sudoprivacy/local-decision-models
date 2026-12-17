@@ -2,7 +2,7 @@ from collections import Counter
 from unittest.mock import patch
 
 import pytest
-from compare_family_projections import compare, paired_metrics
+from compare_family_projections import compare, opposite_requests, paired_metrics
 from home_family_review_cases import TEST, TRAIN, assert_disjoint, challenge_cases
 from home_family_review_pairs import AUGMENT, BLIND, augment, partitions
 
@@ -51,3 +51,17 @@ def test_both_models_share_each_input_once():
     assert traces == [[raw, "baseline", "candidate"] for _, _, raw in held]
     assert report["before"] == report["after"]
     assert report["changes"]["changed"] == 0
+    assert report["baseline_pairs"] == report["candidate_pairs"]
+    assert report["candidate_pairs"]["only_pairs"] == 32
+    assert report["candidate_pairs"]["only_both"] == 0
+
+
+def test_two_correct_turns_on_different_pairs_do_not_make_a_success():
+    pair = [("only", "on", "a"), ("only", "off", "b")]
+    marks = opposite_requests(pair * 2, ["only/on", None, "all/on", "only/off"])
+    assert marks == {"only_pairs": 2, "only_both": 0}
+    assert opposite_requests(pair, ["only/on", "only/off"])["only_both"] == 1
+    for invalid in (pair[:1], pair[::-1], pair[:1] + [("all", "off", "c")],
+                    pair[:1] + [("hold", "hold", "d")], [("hold", "hold", "d")]):
+        with pytest.raises(ValueError):
+            opposite_requests(invalid, [None] * len(invalid))
