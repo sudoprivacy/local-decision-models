@@ -1,6 +1,7 @@
 """Re-evaluate a disputed group against the registered families. No dispatch."""
 
 import itertools
+import re
 
 from home_lamp_relation import reference_options, relation_questions
 
@@ -24,6 +25,38 @@ def _menu(text, names, families):
             choices[key] = description
     choices[frozenset()] = "其他，单灯或不执行"
     return {"员工原话": text, "已登记灯具": names}, "原话要求同时操作的灯是哪一组？", choices
+
+
+def scope_check(text, groups, selected):
+    """Choose an independent coverage question from the inventory, never from the wording."""
+    rows = groups.get("全部灯具", ())
+    names = [r.get("display_name", r["label"]) for r in rows]
+    if not 3 <= len(rows) <= 4 or len(set(names)) != len(rows):
+        return None
+    types = {}
+    for name in names:
+        category = re.sub(r"[\s_-]*[0-9]+$", "", name).strip()
+        if not category:
+            return None
+        types.setdefault(category, []).append(name)
+    families = {frozenset(v): k for k, v in types.items() if len(v) > 1}
+    if len(families) != 1:
+        return None
+    family, = families
+    name = families[family]
+    if len(family) == len(names) or "全部" + name not in groups:
+        return None
+    chosen = frozenset(r.get("display_name", r["label"]) for r in groups[selected])
+    if chosen == family or chosen == frozenset(names):
+        spec = ({"员工原话": text, "房间内的各类灯具": types}, "这次操作要包括哪些类型的灯？",
+                {"all": "整个房间每一盏灯都需要操作，不限种类。",
+                 "family": "仅要求操作" + name + "这一类的所有灯，不包括其他灯具。",
+                 "mixed": "指定部分灯具、排除部分或不同类型的组合。",
+                 "none": "不要求现在操作电源。"})
+        return spec, "family" if chosen == family else "all"
+    if chosen & family and not family <= chosen:
+        return _menu(text, names, families), chosen
+    return None
 
 
 def review_family(text, groups, rejected, direction, member_votes, paired):
@@ -68,10 +101,12 @@ def review_family(text, groups, rejected, direction, member_votes, paired):
     if check != "exact" or complete != chosen:
         return None, elapsed
     # Do not turn a compound request into a partial operation.
-    kind = ({"员工原话": text, "要一起改变电源的灯": inventory[families[chosen]]},
-            "仅同时开关这些灯能否完成员工委托的全部任务？",
-            {"complete": "能，本次只要求这些灯做同一个电源动作。",
-             "other": "不能，另有其他任务、范围不符、不同动作，或没有直接委托现在执行。"})
+    kind = ({"员工原话": text, "核对的灯具类别": families[chosen], "该类包含的灯": inventory[families[chosen]]},
+            "员工现在委托的完整任务是什么？",
+            {"complete": "只要求把这一类灯全部打开或全部关闭，其他设备无需操作。",
+             "more": "还有其他任务，或者要调节亮度、色温等属性。",
+             "scope": "操作的灯不完全是这一类，或者这些灯的开关要求不同。",
+             "other": "只是举例、询问、转述、预约或没有直接要求现在执行。"})
     pure = ({"员工原话": text}, "对要求操作的灯，用户的电源动作是？",
             {"turn_off": "关掉", "turn_on": "打开", "unclear": "非单纯开关灯"})
     answers, cost = paired(kind, pure)

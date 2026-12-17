@@ -292,10 +292,23 @@ def select_power_group(text, snapshot, choose, *, lamp_members=False, review_all
         question = "同时检查操作清单和保持清单。这样划分房间内每一盏灯，是否与员工原话完全一致？"
         choices = {"exact": "两栏都正确。需要动的灯全部列在操作栏，要求保留的灯全部列在保持栏。",
                    "different": "至少一盏灯分错了栏，或者员工并没有明确要求现在操作这组灯。"}
-    verification, cost = choose(verification_state, question, choices)
-    elapsed += cost
-    if (verification == "different" and requested == "lamp" and review_all_lamps and direction is not None
-            and family_votes is not None and member_action in ("turn_on", "turn_off")):
+    coverage = None
+    if (requested == "lamp" and review_all_lamps and direction is not None and family_votes is not None
+            and member_action in ("turn_on", "turn_off")):
+        from home_lamp_family_review import scope_check
+
+        coverage = scope_check(text, groups, selected)
+    if coverage is None:
+        verification, cost = choose(verification_state, question, choices)
+        elapsed += cost
+    else:
+        spec, expected = coverage
+        checks, cost = direction_pair((verification_state, question, choices), spec)
+        elapsed += cost
+        verification, extent = checks
+        if verification == "exact" and extent != expected:
+            return {"target": "clarify", "action": "clarify", "inference_ms": elapsed}
+    if coverage is not None and verification == "different" and extent == "family":
         from home_lamp_family_review import review_family
 
         replacement, extra = review_family(text, groups, selected, member_action, family_votes, direction_pair)

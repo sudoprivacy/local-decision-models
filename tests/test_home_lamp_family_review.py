@@ -1,5 +1,5 @@
 import pytest
-from home_lamp_family_review import review_family
+from home_lamp_family_review import review_family, scope_check
 from home_room_selection import room_power_groups, select_power_group
 
 
@@ -15,6 +15,9 @@ def fixture(*names):
     ("family", "exact", "全部台灯", 9),
     ("all", "unknown", None, 9),
     ("all", "except", None, 9),
+    ("all", "disputed", None, 9),
+    ("family", "disputed", None, 9),
+    ("all", "unresolved", None, 9),
 ])
 def test_only_a_disputed_set_is_reconsidered(label, verdict, expected, elapsed):
     text = "  把书房台灯都关上。  "
@@ -33,8 +36,16 @@ def test_only_a_disputed_set_is_reconsidered(label, verdict, expected, elapsed):
         assert first[0]["员工原话"] == second[0]["员工原话"] == text
         if "lamp" in first[2]:
             return iter(["lamp", "turn_off"]), 3
+        if "family" in second[2]:
+            assert second[0]["房间内的各类灯具"] == {"台灯": ["台灯9", "台灯1"], "廊灯": ["廊灯"], "顶灯": ["顶灯"]}
+            if verdict == "disputed":
+                return iter(["exact", "family" if label == "all" else "all"]), 3
+            if verdict == "unresolved":
+                return iter(["different", "mixed"]), 3
+            return iter([verdict, "family" if verdict == "different" else label]), 3
         if "complete" in first[2]:
-            assert first[0]["要一起改变电源的灯"] == ["台灯9", "台灯1"]
+            assert first[0]["该类包含的灯"] == ["台灯9", "台灯1"]
+            assert set(first[2]) == {"complete", "more", "scope", "other"}
             return iter(["complete", "turn_off"]), 5
         assert "选中的组" not in second[0] and len(second[2]) == 12
         assert first[0]["其余会保持原状的灯"] == ["廊灯", "顶灯"]
@@ -87,3 +98,18 @@ def test_no_cross_family_substitution():
 def test_no_partial_menu_or_unregistered_family(names):
     groups = room_power_groups(fixture(*names))
     assert review_family("原话", groups, "全部灯具", "turn_off", None, None) == (None, 0)
+    assert scope_check("原话", groups, "全部灯具") is None
+
+
+def test_a_split_family_scores_the_entire_menu_and_does_not_supply_the_answer():
+    room = fixture("灯带1", "台灯", "灯带2", "吊灯")
+    groups = room_power_groups(room)
+    groups["subset"] = room["devices"][:2]
+    spec, required = scope_check("原话", groups, "subset")
+    assert spec[0] == {"员工原话": "原话", "已登记灯具": ["灯带1", "台灯", "灯带2", "吊灯"]}
+    assert required == frozenset(["灯带1", "台灯"])
+    assert required in spec[2] and frozenset(["灯带1", "台灯", "灯带2"]) in spec[2]
+    groups["outside"] = room["devices"][1::2]
+    assert scope_check("原话", groups, "outside") is None
+    groups = room_power_groups(fixture("壁灯1", "壁灯2", "台灯1", "台灯2"))
+    assert scope_check("原话", groups, "全部灯具") is None
