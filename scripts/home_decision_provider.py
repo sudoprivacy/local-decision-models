@@ -276,6 +276,11 @@ class Scorer:
             required = ("score_request_purpose", "ground_room_panel", "member_adapter", "relation_members")
             if self.utterance_readouts is None or not all(getattr(args, name, None) for name in required):
                 raise ValueError("Task review needs the original attributed purpose and room adapters")
+            if option == "channel_review":
+                from home_power_veto import AttributedPower
+
+                if not isinstance(self.power_veto, AttributedPower):
+                    raise ValueError("Channel review requires the pinned speech attribution weights")
             if task_digests.intersection(digests or ()):
                 raise ValueError("Contact and lamp task projections must be distinct")
             setattr(self, destination, load_task_views(paths or (), digests or ()))
@@ -709,9 +714,10 @@ class Scorer:
             reviewed = review_power(advice, features, self.power_veto, self.utterance_readouts)
             reviewed = review_single_pause(reviewed, features, self.power_veto, room["devices"])
             if self.channel_readouts is not None:
-                from home_action_completeness import review_channel_advice
+                from home_action_completeness import review_channel_advice, review_contact_speech
 
                 reviewed = review_channel_advice(reviewed, features, self.channel_readouts)
+                reviewed = review_contact_speech(reviewed, features, self.power_veto)
             if self.lamp_task_readouts is not None:
                 from home_action_completeness import review_lamp_advice
 

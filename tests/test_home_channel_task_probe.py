@@ -2,8 +2,9 @@ from copy import deepcopy
 
 import numpy as np
 import pytest
-from home_action_completeness import reject_one_step, review_channel_advice
+from home_action_completeness import reject_one_step, review_channel_advice, review_contact_speech
 from home_channel_task_probe import fit, samples
+from home_power_veto import AttributedPower
 
 
 def test_balanced_and_disjoint_and_never_train_on_reserved():
@@ -14,6 +15,38 @@ def test_balanced_and_disjoint_and_never_train_on_reserved():
         assert sum(label == "single" for label, _ in split) == len(split) // 2
         with pytest.raises(ValueError):
             samples([split[-1][1]])
+
+
+@pytest.mark.parametrize("action", ["close_contact", "open_contact"])
+@pytest.mark.parametrize("scope", [
+    {"target": "panel", "room_contact": {"channel": 2, "before": False, "goal": True}},
+    {"target": "group", "group": "panels", "members": ["a", "b"]},
+])
+def test_contact_attribution_only_withdraws_an_existing_proposal(action, scope):
+    values = np.ones((3, 4096))
+    model = AttributedPower((), np.zeros_like(values), values)
+    meta = dict(mode="advice", model="test", executed=False, inference_ms=8, observed_at="sample")
+    proposal = dict(meta, **scope, action=action)
+    original = deepcopy(proposal)
+    features = -values
+    features[2] *= -1
+    assert review_contact_speech(proposal, [features], model) is proposal
+    features[0] *= -1
+    assert review_contact_speech(proposal, [features], model) == dict(meta, action="clarify", target=None)
+    assert original == proposal
+    for batch in ([], [features, features], [features[:2]]):
+        with pytest.raises(ValueError):
+            review_contact_speech(proposal, batch, model)
+    with pytest.raises(ValueError):
+        review_contact_speech(proposal, [features], None)
+    with pytest.raises(ValueError):
+        review_contact_speech({**proposal, "executed": True}, [features], model)
+
+
+@pytest.mark.parametrize("action", ["read", "clarify", "hold", "turn_on", "dim", "run_scene"])
+def test_contact_attribution_does_not_touch_other_decisions(action):
+    other = {"action": action}
+    assert review_contact_speech(other, [], None) is other
 
 
 def test_three_views_only_abstain_with_a_majority():

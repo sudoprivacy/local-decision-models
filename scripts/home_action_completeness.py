@@ -37,6 +37,20 @@ def review_channel_advice(proposal, captured, readouts):
     return _review(proposal, captured[0], readouts)
 
 
+def review_contact_speech(proposal, captured, attribution):
+    """Remove a surviving single or group contact action attributed to another person."""
+    if proposal["action"] not in ("close_contact", "open_contact"):
+        return proposal
+    from home_power_veto import AttributedPower, reported_speech
+
+    if (proposal.get("mode") != "advice" or proposal.get("executed") is not False
+            or len(captured) != 1 or not isinstance(attribution, AttributedPower)):
+        raise ValueError("Contact attribution requires unexecuted advice and a single frozen purpose pass")
+    if reported_speech(captured[0], attribution):
+        return _abstain(proposal)
+    return proposal
+
+
 def review_lamp_advice(proposal, captured, readouts):
     """Abstain when a uniform power change would omit another part of the request."""
     if proposal["action"] not in ("turn_on", "turn_off"):
@@ -50,5 +64,9 @@ def review_lamp_advice(proposal, captured, readouts):
 def _review(proposal, features, readouts):
     if not reject_one_step(features, readouts):
         return proposal
+    return _abstain(proposal)
+
+
+def _abstain(proposal):
     return {**{k: proposal[k] for k in ("mode", "model", "observed_at", "executed", "inference_ms")},
             "target": None, "action": "clarify"}
