@@ -3,11 +3,14 @@
 
 def role_questions(raw, names, power):
     """Ask who should change. Give no hint which lamp the first scorer chose."""
-    if (type(power) is not bool or len(names) != 2 or names[0] == names[1]
+    states = (power, power) if type(power) is bool else power
+    if (not isinstance(states, tuple) or len(states) != 2 or any(type(p) is not bool for p in states)
+            or len(names) != 2 or names[0] == names[1]
             or not all(isinstance(n, str) and n.strip() and raw.count(n) == 1 for n in names)
             or any(a in b for a, b in (names, names[::-1]))):
         raise ValueError("Need two distinct names and an observed power state")
-    state = {"员工原话": raw, "当前开关状态": {n: "开" if power else "关" for n in sorted(names)}}
+    observed = dict(zip(names, states, strict=True))
+    state = {"员工原话": raw, "当前开关状态": {n: "开" if observed[n] else "关" for n in sorted(names)}}
     left, right = names
     question = "根据员工原话，现在要改变哪盏灯的电源状态？要求不动的灯不选。"
     options = {"first": "只改变" + left, "second": "只改变" + right,
