@@ -18,6 +18,82 @@ def prepare(root):
     return pinned
 
 
+def task_profile(root, names):
+    profile = dict(fixture="fixture", inference="inference", image="image", row_id="row",
+                   room_history_package="room-v4-" + "0"*64, curtain_adapter="intent", member_adapter="member",
+                   room_selection=True, choice_readout=True, last_token_readout=True, prefill_graph=True,
+                   reuse_room_prefix=True, batch_group_direction=True, power_review=prepare(root))
+    for module in worker.TASK_MODULES + (worker.CHANNEL_MODULES if "channel_review" in names else ()):
+        (root / module).write_text("# test module", encoding="utf-8")
+    for name in names:
+        profile[name] = {}
+        for view in reversed(worker.POWER_VIEWS):
+            path = root / f"{name.replace('_', '-')}-{view}.npz"
+            data = path.name.encode()
+            path.write_bytes(data)
+            profile[name][view] = hashlib.sha256(data).hexdigest()
+    return profile
+
+
+@pytest.mark.parametrize("names", [("channel_review",), ("lamp_task_veto",), ("lamp_task_veto", "channel_review")])
+def test_task_review_mounts_only_the_selected_modules_and_pinned_files(tmp_path, monkeypatch, names):
+    profile = task_profile(tmp_path, names)
+    baseline = {k: v for k, v in profile.items() if k not in names}
+    calls = []
+    env = SimpleNamespace(getuid=lambda: 123, getgid=lambda: 456, execvp=lambda _, args: calls.append(args))
+    monkeypatch.setattr(worker, "os", env)
+    monkeypatch.setattr(worker, "__file__", str(tmp_path / "worker.py"))
+    for config in (baseline, profile):
+        (tmp_path / "worker.json").write_text(json.dumps(config), encoding="utf-8")
+        worker.main()
+    old, current = calls
+    modules = list(worker.TASK_MODULES)
+    if "channel_review" in names:
+        modules.extend(worker.CHANNEL_MODULES)
+    for name in names:
+        flag = name.replace("_", "-")
+        paths = [f"{flag}-{k}.npz" for k in worker.POWER_VIEWS]
+        modules.extend(paths)
+        start = current.index(f"--{flag}")
+        assert current[start:start + 8] == [f"--{flag}", *(f"/app/{p}" for p in paths), f"--{flag}-sha256",
+                                            *(profile[name][k] for k in worker.POWER_VIEWS)]
+        del current[start:start + 8]
+    for module in modules:
+        index = current.index(f"type=bind,src={tmp_path / module},dst=/app/{module},readonly")
+        assert current[index - 1] == "--mount"
+        del current[index - 1:index + 1]
+    assert current == old
+
+
+@pytest.mark.parametrize("fault", ["missing", "invalid", "swapped", "shared", "changed", "module", "power"])
+def test_invalid_task_config_fails_before_touching_model_socket(tmp_path, monkeypatch, fault):
+    profile = task_profile(tmp_path, ("channel_review", "lamp_task_veto"))
+    views = profile["lamp_task_veto"]
+    if fault == "missing":
+        del views["utterance_end"]
+    elif fault == "invalid":
+        profile["channel_review"] = True
+    elif fault == "swapped":
+        views["utterance_mean"], views["decision"] = views["decision"], views["utterance_mean"]
+    elif fault == "shared":
+        (tmp_path / "lamp-task-veto-decision.npz").write_bytes((tmp_path / "channel-review-decision.npz").read_bytes())
+        views["decision"] = profile["channel_review"]["decision"]
+    elif fault == "changed":
+        (tmp_path / "channel-review-utterance_mean.npz").write_bytes(b"other")
+    elif fault == "module":
+        (tmp_path / "home_missed_contact_probe.py").rename(tmp_path / "other.py")
+    elif fault == "power":
+        del profile["power_review"]
+    monkeypatch.setattr(worker, "__file__", str(tmp_path / "worker.py"))
+    (tmp_path / "worker.json").write_text(json.dumps(profile), encoding="utf-8")
+    socket = tmp_path / "wire" / "model.sock"
+    socket.parent.mkdir()
+    socket.write_bytes(b"untouched")
+    with pytest.raises(ValueError, match="[Tt]ask review"):
+        worker.main()
+    assert socket.read_bytes() == b"untouched"
+
+
 @pytest.mark.parametrize("enabled", [True, False, None])
 def test_direction_review_is_opt_in_and_keeps_mounts_and_existing_checks(tmp_path, monkeypatch, enabled):
     calls = []
