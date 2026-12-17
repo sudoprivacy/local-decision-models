@@ -41,6 +41,33 @@ def scene_request_questions(text, title):
     ]
 
 
+def scene_qualifier_questions(text, title):
+    before, _, after = text.partition(title)
+    return [
+        ({"用户原话": text, "已登记的原名": title, "原名后紧跟着": after},
+         "原名以后的部分，会不会把要求变成运行原场景以外的事情？",
+         {"other": "要运行的对象被限定、附加内容或另有所指", "same": "明确就是原场景本身", "unclear": "不能确认"}),
+        ({"场景": title, "前文": before, "后文": after, "原话": text},
+         "这个场景名称后面附加了什么？",
+         {"part": "名称的一部分或另一个对象", "end": "普通语气、动作或标点，用户要运行原场景", "none": "没有要求运行原场景"}),
+        ({"员工原话": text, "候选": title, "余下的原文": after},
+         "员工是直接操作这个已登记场景，还是指从它派生的另一个东西？",
+         {"derived": "以它为基础的其他事物", "base": "原来这一套场景本身", "none": "无法判断或无关"}),
+    ]
+
+
+def scene_delivery_questions(text, title):
+    state = {"用户原话": text, "已登记场景": title}
+    return [
+        (state, "根据这句话，要把本次场景委托给谁？",
+         {"me": "要求你本人现在执行", "person": "转述、引用或委托其他人", "empty": "没有要求执行"}),
+        (state, "是约定将来满足某个条件再启动，还是现在执行？没有明确未来的时间或条件时不要创建自动化。",
+         {"future": "有具体将来时间或条件，要求到时执行", "now": "直接运行现有场景", "none": "没有委托任何执行"}),
+        (state, "用户想要怎么处理已登记的整套场景？",
+         {"rule": "安排预约、修改下次运行规则", "run": "马上启动一次，沿用当前设定", "other": "查看、咨询、引用、转达或不运行"}),
+    ]
+
+
 def scene_command_review(text, title):
     """Check a nominated title against the unmodified turn, including longer alternatives."""
     if not title or text.count(title) != 1:

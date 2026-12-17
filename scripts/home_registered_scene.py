@@ -40,7 +40,7 @@ def select_scene_by_intent_then_name(text, scenes, choose, *, choose_intent=None
     return scene_id, elapsed
 
 
-def scene_route(text, scenes, choose, *, choose_intent=None):
+def scene_route(text, scenes, choose, *, choose_intent=None, check_identity=None):
     """Delegate ordinary requests. An ambiguous scene remains a clarification."""
     catalog = scene_catalog(scenes)
     if not catalog:
@@ -71,7 +71,24 @@ def scene_route(text, scenes, choose, *, choose_intent=None):
          "scene": "保存好的整套场景，但要运行的是哪一套仍不确定。",
          "unclear": "无法确定所指对象，需要追问。"},
     )
-    return ("delegate" if subject == "devices" else "clarify_scene"), None, elapsed + review_ms
+    elapsed += review_ms
+    if subject == "scene" and check_identity is not None:
+        selected, cost = check_identity(text, scenes)
+        elapsed += cost
+        if selected in catalog:
+            return "run_scene", selected, elapsed
+    return ("delegate" if subject == "devices" else "clarify_scene"), None, elapsed
+
+
+def scene_identity_questions(text, names):
+    """Ask for a full registered title from two views, then an actual execution request."""
+    catalog = dict(enumerate(names))
+    state = {"员工原话": text, "已登记场景名称": names}
+    return [
+        (state, "仅辨认原话中点名的现有场景，未提供完整名称或说的是另一个版本时不选。", {**catalog, -1: "没有唯一匹配的场景"}),
+        ({"用户原话": text}, "员工明确说出了以下哪个登记名称？只选择原文所指的完整场景名。", {-1: "无对应登记名称", **catalog}),
+        (state, "本次员工要求助手现在执行哪个场景？若要延后、查询、转告他人或没有指明场景则不选择。", {**catalog, -1: "没有要求立即执行指定场景"}),
+    ]
 
 
 def validate_scene_steps(frame):
