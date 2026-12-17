@@ -430,7 +430,13 @@ async def test_employee_booking_survives_chat_switch_and_retry(plugin, monkeypat
     )
     session = registry.dashboard_key(agent_id=aid, user_id=uid)
     gateway = SimpleNamespace(thread_registry=registry, require_session=lambda a, s: registry.get_session(s))
-    delivery = CronDeliveryService(gateway=gateway, agent_manager=SimpleNamespace(), repos=repos)
+    agent_manager = SimpleNamespace(
+        get_row=lambda agent: None,
+        default_mcp_servers=lambda agent: [],
+        merge_turn_mcp_servers=lambda *args, **kwargs: [],
+        default_knowledge_base_ids=lambda agent: [],
+    )
+    delivery = CronDeliveryService(gateway=gateway, agent_manager=agent_manager, repos=repos)
     manager = CronManager(gateway=gateway, delivery_service=delivery, repos=repos, timezone="Asia/Shanghai")
     await manager.boot(paused=True)
     config = {"configurable": {"agent_id": aid, "thread_id": tid, "user": str(uid), "session_key": session}}
@@ -592,7 +598,15 @@ async def test_employee_booking_survives_chat_switch_and_retry(plugin, monkeypat
         fired = asyncio.Event()
 
         async def accept_delivery(dispatch, destination):
+            from moss_harness.request import ChatRequest
+
             assert dispatch.prompt == jobs[0].prompt and destination.thread_id == tid
+            parsed = ChatRequest.coerce(await delivery._build_agent_request(dispatch, destination))
+            assert parsed.thread_id == tid and parsed.user == str(uid)
+            message, = parsed.normalize_messages()
+            assert isinstance(message, HumanMessage) and message.content == "执行闭馆测试"
+            stamp = parsed.to_runnable_config()["configurable"]["mosswork_cron_occurrence"]
+            assert plugin.field_message_id(message) == "cron:" + stamp
             fired.set()
 
         delivered = AsyncMock(side_effect=accept_delivery)
