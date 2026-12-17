@@ -21,7 +21,7 @@ from langchain.agents.middleware import ModelResponse
 from langchain_core.messages import AIMessage
 from langgraph.constants import TAG_NOSTREAM
 
-from .booking_plan import PendingTime, booking_time_turn, is_new_request, scene_prompt, time_reply_request
+from .booking_plan import PendingTime, booked_scene, booking_time_turn, is_new_request, time_reply_request
 from .lamp_review import _database
 from .office_scene_plan import catalog
 
@@ -130,11 +130,10 @@ def pending_time(data, owner, revision, zone):
 
 
 def scoped_jobs(rows, session, thread, scenes, now):
-    by_prompt = {scene_prompt(scene["name"]): scene["id"] for scene in scenes}
     jobs = []
     for row in rows:
         trigger = row.get("trigger", "")
-        scene = by_prompt.get(row.get("prompt"))
+        scene = booked_scene(row, scenes)
         if (
             row.get("session_key") != session
             or row.get("origin_thread_id") != thread
@@ -448,13 +447,15 @@ async def _handle(turn, request, context, run_config):
     else:
         raise ValueError("unsupported booking proposal")
     saved = await call("cronjob_get", {"cron_id": ident})
+    scene_id = booked_scene(saved, scenes)
     if (
         saved.get("origin_thread_id") != owner[1]
         or saved["session_key"] != session
         or not saved["enabled"]
         or saved["task_type"] != "agent"
         or saved["fresh_thread"] is not False
-        or not any(scene_prompt(s["name"]) == saved["prompt"] for s in scenes)
+        or scene_id is None
+        or (name == "cronjob_update" and scene_id != record["expected"]["scene_id"])
         or any(saved.get(k) != v for k, v in args.items() if k != "cron_id")
     ):
         raise ValueError("booking readback differs from proposal")
@@ -467,7 +468,7 @@ async def _handle(turn, request, context, run_config):
             {
                 "job_id": ident,
                 "local_time": when.astimezone(zone).isoformat(timespec="minutes"),
-                "scene_id": next(s["id"] for s in scenes if scene_prompt(s["name"]) == saved["prompt"]),
+                "scene_id": scene_id,
                 "text": f"{verb}「{saved['name']}」于 {local}（{zone.key}）执行一次。任务编号 {ident}。",
             },
         )

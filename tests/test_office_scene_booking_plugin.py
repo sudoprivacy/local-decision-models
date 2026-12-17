@@ -264,6 +264,26 @@ def plugin(monkeypatch, tmp_path):
     return mod
 
 
+def test_scheduled_scene_prompt_and_scope_across_versions(plugin):
+    from importlib import import_module
+
+    book = plugin.office_booking
+    plan = import_module(f"{plugin.__name__}.booking_plan")
+    scenes = [{"id": "leave", "name": "下班离场"}, {"id": "copy", "name": "下班离场副本"}]
+    now = datetime(2030, 1, 1, tzinfo=timezone.utc)
+    prompt = plan.scene_prompt("下班离场")
+    assert prompt == "执行下班离场"
+    job = dict(id="one", name="下班离场", prompt=prompt, trigger="date:2030-01-02T12:00:00+00:00",
+               session_key="session", origin_thread_id="thread", task_type="agent", enabled=True, fresh_thread=False)
+    legacy = dict(job, id="old", prompt="现在运行已登记的「下班离场」场景。")
+    invalid = [dict(job, **change) for change in (
+        {"name": "另一个任务"}, {"prompt": "执行下班离场副本"}, {"prompt": "执行下班离场，再开灯"},
+        {"origin_thread_id": "other"}, {"session_key": "other"}, {"enabled": False},
+    )]
+    jobs = book.scoped_jobs([job, legacy, *invalid], "session", "thread", scenes, now)
+    assert [(row["id"], row["scene_id"]) for row in jobs] == [("one", "leave"), ("old", "leave")]
+
+
 @pytest.mark.parametrize(
     ("name", "args", "accepted"),
     [
@@ -530,7 +550,7 @@ async def test_employee_booking_survives_chat_switch_and_retry(plugin, monkeypat
         jobs = manager.list_by_agent(aid)
         assert len(jobs) == 1 and jobs[0].cron_id in r.content and "19:00" in r.content
         assert jobs[0].origin_thread_id == tid
-        assert jobs[0].prompt == "现在运行已登记的「闭馆测试」场景。"
+        assert jobs[0].prompt == "执行闭馆测试"
         assert (await turn("下午七点", "second", [q])).content == r.content
         direct = await turn(explicit, "third")
         both = manager.list_by_agent(aid)

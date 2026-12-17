@@ -148,7 +148,20 @@ def finish_reply(calls, raw, pending, owner, now, scenes, bookings):
 
 
 def scene_prompt(name):
-    return f"现在运行已登记的「{name}」场景。"
+    # Cron sends this as a new ordinary turn. The scorer can interpret a
+    # quoted title as a reference requiring clarification at delivery time.
+    return f"执行{name}"
+
+
+def booked_scene(row, scenes):
+    """Match the exact saved title and prompt, including pre-0.9.17 jobs."""
+    for scene in scenes:
+        name = scene["name"]
+        if row.get("name") == name[:80] and row.get("prompt") in (
+            scene_prompt(name), f"现在运行已登记的「{name}」场景。"
+        ):
+            return scene["id"]
+    return None
 
 
 def dated_proposal(operation, target, clock, scenes, bookings, now):
