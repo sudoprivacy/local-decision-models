@@ -29,6 +29,7 @@ ROOM_BRIGHTNESS_PREFIX = "residential.room.observation.v5\n"
 ROOM_LAMP_GOALS_PREFIX = "residential.room.lamp_goals.v1\n"
 REQUEST_PURPOSE_PREFIX = "residential.request.purpose.v1\n"
 SCENE_CATALOG_PREFIX = "residential.scene.catalog.v1\n"
+SCENE_COMMAND_PREFIX = "residential.scene.command_review.v1\n"
 SCENE_NAME_REVIEW_PREFIX = "residential.scene.name_review.v1\n"
 ROOM_WITH_SCENES_PREFIX = "residential.room.with_scenes.v1\n"
 SCENE_STEPS_PREFIX = "residential.scene.steps.v1\n"
@@ -49,14 +50,16 @@ def read_observation(messages):
     if len(messages) != 2 or len(frames) != 1:
         raise ValueError("one observation and one user turn required")
     if not frames[0].startswith((
-        REQUEST_PURPOSE_PREFIX, SCENE_CATALOG_PREFIX, SCENE_NAME_REVIEW_PREFIX, ROOM_WITH_SCENES_PREFIX, SCENE_STEPS_PREFIX,
+        REQUEST_PURPOSE_PREFIX, SCENE_CATALOG_PREFIX, SCENE_NAME_REVIEW_PREFIX, SCENE_COMMAND_PREFIX,
+        ROOM_WITH_SCENES_PREFIX, SCENE_STEPS_PREFIX,
         OBSERVATION_PREFIX, CURTAIN_OBSERVATION_PREFIX, DEVICE_QUERY_PREFIX,
         CHANNEL_OBSERVATION_PREFIX, ROOM_OBSERVATION_PREFIX, ROOM_INVENTORY_PREFIX, ROOM_GROUP_PREFIX,
         ROOM_HISTORY_PREFIX, ROOM_BRIGHTNESS_PREFIX, ROOM_LAMP_GOALS_PREFIX,
     )):
         raise ValueError("unsupported residential observation schema")
-    if frames[0].startswith(SCENE_NAME_REVIEW_PREFIX):
-        data = json.loads(frames[0][len(SCENE_NAME_REVIEW_PREFIX):])
+    if frames[0].startswith((SCENE_NAME_REVIEW_PREFIX, SCENE_COMMAND_PREFIX)):
+        prefix = SCENE_COMMAND_PREFIX if frames[0].startswith(SCENE_COMMAND_PREFIX) else SCENE_NAME_REVIEW_PREFIX
+        data = json.loads(frames[0][len(prefix):])
         if (messages[0].get("role") != "system" or messages[1].get("role") != "user"
                 or not isinstance(data, dict) or set(data) != {"catalog", "scene_id"}
                 or not isinstance(data["scene_id"], str)):
@@ -64,6 +67,13 @@ def read_observation(messages):
         catalog = read_observation([
             {"role": "system", "content": SCENE_CATALOG_PREFIX + json.dumps(data["catalog"])}, messages[1]])
         selected = [s for s in catalog["scenes"] if s["id"] == data["scene_id"]]
+        if prefix == SCENE_COMMAND_PREFIX:
+            text = messages[1].get("content")
+            if (len(selected) != 1 or not isinstance(text, str) or text == selected[0]["name"]
+                    or text.count(selected[0]["name"]) != 1
+                    or any(s["name"] in text for s in catalog["scenes"] if s != selected[0])):
+                raise ValueError("Expected a command with one unambiguous registered title")
+            return {"scene_command": {"revision": catalog["revision"], "scene": selected[0]}}
         if len(selected) != 1 or messages[1].get("content") != selected[0]["name"]:
             raise ValueError("This review only supports the exact selected catalog name")
         return {"scene_name_review": {"revision": catalog["revision"], "scene": selected[0]}}
@@ -405,7 +415,7 @@ class Scorer:
                 "action": action,
                 "inference_ms": elapsed, "executed": False}
 
-    def review_scene_command(self, text, title):
+    def review_scene_command(self, text, title, *, direct_only=False):
         """Veto only. Never infer a missing target, promote a delegation or dispatch a scene."""
         from home_room_request_purpose import scene_command_review
 
@@ -422,7 +432,7 @@ class Scorer:
             expected.append("plain")
         if answers == expected:
             return True, cost
-        if len(answers) != len(questions):
+        if direct_only or len(answers) != len(questions):
             return False, cost
         # Preserve the existing plugin's separate routes for non-executing requests.
         # A second speaker vote cannot rescue an immediate action.
@@ -436,6 +446,39 @@ class Scorer:
         passive = intent in {"text", "help", "read"}
         scheduled = intent == "rule" and speaker != "relate" and answers[1] == title
         return passive or scheduled, cost + elapsed
+
+    def review_scene_request(self, text, frame):
+        """For an already nominated scene, interpret the complete turn without executing it."""
+        from home_room_request_purpose import scene_request_questions
+
+        scene = frame["scene"]
+        if not (getattr(self.args, "scene_intent_adapter", None) and getattr(self.args, "purpose_adapter", None)):
+            raise ValueError("Requires trained scene and purpose models")
+        questions = scene_request_questions(text, scene["name"])
+        votes, elapsed = self.option_votes(questions, "purpose")
+        try:
+            answers = list(votes)
+        except TiedDecision:
+            answers = []
+        purpose = "unresolved"
+        if len(answers) == len(questions):
+            original, contextual, immediate, speaker, when = answers
+            if original in {"help", "read", "text"}:
+                purpose = original
+            elif original == "rule" and speaker == "self":
+                purpose = "rule"
+            elif original == "operate" and (immediate, speaker, when) == ("now", "self", "now"):
+                purpose = "operate"
+            elif (original == "hold" and contextual == "operate"
+                  and (immediate, speaker, when) == ("now", "self", "now")):
+                # A hold conflicts with the earlier nomination. Require the strict
+                # title and speaker checks, never the passive or scheduled fallback.
+                accepted, extra = self.review_scene_command(text, scene["name"], direct_only=True)
+                elapsed += extra
+                if accepted:
+                    purpose = "operate"
+        return {"mode": "advice", "model": MODEL, "revision": frame["revision"], "scene_id": scene["id"],
+                "purpose": purpose, "inference_ms": elapsed, "executed": False}
 
     def review_scene_name(self, text, frame):
         """Interpret a name after the scene vote. No device action or permission is returned."""
@@ -916,6 +959,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if observation is None:
                 result = self.server.score(text, reference)
+            elif "scene_command" in observation:
+                result = self.server.score.review_scene_request(text, observation["scene_command"])
             elif "scene_name_review" in observation:
                 result = self.server.score.review_scene_name(text, observation["scene_name_review"])
             elif "scene_catalog" in observation:

@@ -22,6 +22,25 @@ def purpose_question(text):
     return {"员工原话": text}, "这一轮交付什么才算完成员工的原话？", PURPOSES
 
 
+def scene_request_questions(text, title):
+    """Ask about the recipient and timing alongside the original, unscoped purpose."""
+    if not title or text == title or text.count(title) != 1:
+        raise ValueError("Expected the full utterance and a single nominated title")
+    original = purpose_question(text)
+    state = {"员工原话": text, "场景名称": title,
+             "说明": "这是已登记的完整场景。只有要求本助手现在切换时才按立即执行理解，暂缓、转述、改写和预约需分开判断。"}
+    return [
+        original,
+        (state, original[1], original[2]),
+        (state, "原话是委托助手现在就执行这个场景吗？",
+         {"now": "要求当前助手立即启用这套场景", "wait": "不要求现在就运行这套场景"}),
+        ({"原话": text, "已保存的场景": title}, "谁在要求执行场景？",
+         {"relay": "是在引用或转达他人的要求", "self": "用户本人给当前助手的明确请求", "none": "并没有委托助手去执行"}),
+        ({"员工原话": text, "已登记场景": title}, "这句话对执行时间的要求是什么？",
+         {"later": "在将来或其他条件下再触发", "now": "说完就执行，不要再等", "none": "本次并未要求助手执行"}),
+    ]
+
+
 def scene_command_review(text, title):
     """Check a nominated title against the unmodified turn, including longer alternatives."""
     if not title or text.count(title) != 1:
