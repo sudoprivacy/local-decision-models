@@ -219,6 +219,73 @@ def group_device_class_question(text):
     return {"员工原话": text}, "仅从原话判断：要同时操作的是哪一类实体设备？即使现场没有也按原话选。", categories
 
 
+def _family_question(text, names):
+    """Return the same catalog task in either order, scored by stable member identities."""
+    families = {}
+    for name in names:
+        family = re.sub(r"[\s_-]*[0-9]+$", "", name).strip()
+        if not family:
+            return None
+        families.setdefault(family, []).append(name)
+    if len(families) < 3 or 2 * len(families) + 2 > 16:
+        return None
+    inventory = frozenset(names)
+    options = {frozenset(v): "仅" + k for k, v in families.items()}
+    options.update({inventory.difference(v): "除" + k + "以外的其他灯" for k, v in families.items()})
+    options[inventory] = "房间内的所有灯，无一例外"
+    options[frozenset()] = "只有一盏、不是同向立即开关或其他情况"
+    listed = {k: "、".join(v) for k, v in families.items()}
+    return ({"员工原话": text, "按种类列出已登记的成员": listed},
+            "按原话选择立即同向开关的灯具类别。若只针对一个编号，不可扩展到整类。", options)
+
+
+def review_whole_lamp_selection(text, groups, choose, pair):
+    """Challenge a whole-room vote against a narrower catalog reference.
+
+    Only a consistent model selection of the *same numbered family* may replace
+    that vote. Every proposal still goes through the ordinary exact-list check.
+    """
+    from unicodedata import normalize
+
+    names = [row.get("display_name", row["label"]) for row in groups["全部灯具"]]
+
+    def key(value):
+        return "".join(normalize("NFKC", value).casefold().split())
+
+    mentions = {}
+    for name in names:
+        family = re.sub(r"[\s_-]*[0-9]+$", "", name).strip()
+        if family and key(family) in key(text):
+            mentions.setdefault(family, []).append(name)
+    if len(mentions) != 1:
+        return "全部灯具", 0
+    family, mentioned = next(iter(mentions.items()))
+    if len(mentioned) < 2 or len(mentioned) == len(names):
+        return "全部灯具", 0
+    if (len({key(n) for n in names}) != len(names) or any(key(n) in key(text) for n in names)
+            or any(n == family for n in mentioned)):
+        return "clarify", 0
+    first, second = (_family_question(text, order) for order in (names, names[::-1]))
+    if not first or not second:
+        return "clarify", 0
+    if pair:
+        votes, cost = pair(first, second)
+        left, right = votes
+    else:
+        left, cost = choose(*first)
+        right, more = choose(*second)
+        cost += more
+    if left == right == frozenset(names):
+        # The normal room-wide verification (and the independent client veto) still apply.
+        return "全部灯具", cost
+    agreed = frozenset(mentioned)
+    candidate = "全部" + family
+    actual = {d.get("display_name", d["label"]) for d in groups.get(candidate, ())}
+    if left == right == agreed and actual == agreed:
+        return candidate, cost
+    return "clarify", cost
+
+
 def select_power_group(text, snapshot, choose, *, lamp_members=False, review_all_lamps=False, member_batch=None,
                        use_member_direction=False, device_class=None, direction_pair=None, channel_review=None):
     """Score all registered scopes, then score the requested action on that scope."""
@@ -297,6 +364,11 @@ def select_power_group(text, snapshot, choose, *, lamp_members=False, review_all
                 return {"target": plan["target"], "action": plan["action"],
                         "room_contact": plan["room_contact"], "inference_ms": elapsed}
         return {"target": "clarify", "action": "clarify", "inference_ms": elapsed}
+    if selected == "全部灯具" and member_batch and use_member_direction:
+        selected, cost = review_whole_lamp_selection(text, groups, choose, direction_pair)
+        elapsed += cost
+        if selected == "clarify":
+            return {"target": "clarify", "action": "clarify", "inference_ms": elapsed}
     if selected not in groups:
         raise ValueError("unknown model-selected group")
     kinds = {3: "灯具", 7: "继电器", 13: "开关面板"}
