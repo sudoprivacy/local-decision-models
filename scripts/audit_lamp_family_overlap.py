@@ -41,3 +41,42 @@ def audit(ballots, extents, controls):
     if not counts["total"]:
         raise ValueError("Empty audit")
     return dict(counts)
+
+
+def reviewed_extent_breakdown(ballots, extents, controls):
+    """Separate possible scope errors *after* the archived route's final checks.
+
+    A stand-alone vote can agree on a quoted command. Only count a proposal
+    that passed the original intent, member and task checks in the actual trial.
+    Neither category here is a grant to operate devices.
+    """
+    a, b, c = list(ballots), list(extents), list(controls)
+    audit(a, b, c)
+    counts = Counter()
+    for ballot, extent, control in zip(a, b, c, strict=True):
+        if not control["events"]:
+            continue
+        counts["reviewed"] += 1
+        op, members, target = control["out"]
+        if op not in POWER:
+            counts["abstained"] += 1
+            continue
+        event, = control["events"]
+        if (event.get("confirmed") is not True or target != "group" or len(set(members)) != len(members)
+                or len(members) < 2 or ballot["out"] != [op]
+                or any(event.get(k) != op for k in ("direction", "before", "power"))):
+            raise ValueError("Cannot establish which proposal survived the reviews")
+        votes = extent["answers"]
+        if any(v not in ("family", "none", "trio", "all", "others") for v in votes):
+            raise ValueError("Unrecognized archived inventory answer")
+        if votes == ["family", "family"]:
+            scope = "both"
+        elif "family" in votes and "none" in votes:
+            scope = "one_abstention"
+        elif votes == ["none", "none"]:
+            scope = "two_abstentions"
+        else:
+            scope = "competing_extent"
+        correct = control["tag"] == "family" and op == control["goal"]
+        counts[scope + ("_correct" if correct else "_wrong")] += 1
+    return dict(counts)
