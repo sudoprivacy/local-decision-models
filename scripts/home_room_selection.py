@@ -202,7 +202,7 @@ def group_device_class_question(text):
 
 
 def select_power_group(text, snapshot, choose, *, lamp_members=False, review_all_lamps=False, member_batch=None,
-                       use_member_direction=False, device_class=None, direction_pair=None):
+                       use_member_direction=False, device_class=None, direction_pair=None, family_votes=None):
     """Score all registered scopes, then score the requested action on that scope."""
     groups = room_power_groups(snapshot)
     if not groups:
@@ -215,7 +215,8 @@ def select_power_group(text, snapshot, choose, *, lamp_members=False, review_all
         votes = iter(votes)
         requested = next(votes)
         if requested == "lamp":
-            direction = lambda: next(votes)
+            def direction():
+                return next(votes)
     else:
         requested, class_ms = choose(*group_device_class_question(text)) if device_class is None else (device_class, 0)
     types = {"lamp": 3, "panel": 13, "relay": 7}
@@ -293,6 +294,15 @@ def select_power_group(text, snapshot, choose, *, lamp_members=False, review_all
                    "different": "至少一盏灯分错了栏，或者员工并没有明确要求现在操作这组灯。"}
     verification, cost = choose(verification_state, question, choices)
     elapsed += cost
+    if (verification == "different" and requested == "lamp" and review_all_lamps and direction is not None
+            and family_votes is not None and member_action in ("turn_on", "turn_off")):
+        from home_lamp_family_review import review_family
+
+        replacement, extra = review_family(text, groups, selected, member_action, family_votes, direction_pair)
+        elapsed += extra
+        if replacement is not None:
+            selected, members = replacement, groups[replacement]
+            verification = "exact"
     if verification != "exact":
         return {"target": "clarify", "action": "clarify", "inference_ms": elapsed}
     lamp = members[0]["product_type"] == 3
@@ -530,7 +540,7 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
                        completed_power_changes=None, latest_change=None, ground_kelvin=False, choose_pair=None,
                        panel_purpose=None, lamp_members=False, member_batch=None, use_member_direction=False,
                        direct_read_target=False, group_pair=None, direction_pair=None, model_kelvin=False,
-                       compact_read=False, room_pair=None):
+                       compact_read=False, room_pair=None, family_votes=None):
     state, kinds = room_state(snapshot)
     if direct_read_target and (not include_inventory or panel_purpose != "read" or include_groups
                                or completed_power_changes is not None):
@@ -592,7 +602,7 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
                                        review_all_lamps=panel_purpose == "operate", member_batch=member_batch,
                                        use_member_direction=use_member_direction,
                                        device_class=next(group_votes) if group_votes is not None else None,
-                                       direction_pair=direction_pair)
+                                       direction_pair=direction_pair, family_votes=family_votes)
             batch["inference_ms"] += scope_ms
             return batch
     if include_inventory:

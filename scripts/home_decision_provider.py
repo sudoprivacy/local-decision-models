@@ -619,10 +619,14 @@ class Scorer:
                     purpose_review = self.power_veto is not None
                     pair_options = {"room_pair": pair_factory} if getattr(args, "reuse_room_prefix", False) else {}
                     if purpose_review and self.utterance_readouts is not None and getattr(args, "relation_members", False):
-                        from home_power_veto import unanimous_on
+                        from home_power_veto import AttributedPower, unanimous_on
 
                         pair_options["corroborate_on"] = partial(
                             unanimous_on, features, self.power_veto, self.utterance_readouts)
+                        if (getattr(args, "review_lamp_families", False)
+                                and getattr(args, "batch_group_direction", False)
+                                and isinstance(self.power_veto, AttributedPower)):
+                            pair_options["family_votes"] = member_votes
                     selected = select_purpose_action(
                         *history, brightness_request=snapshot.get("brightness_request"),
                         model_kelvin="lamp_kelvin_choices" in snapshot,
@@ -1027,6 +1031,8 @@ def main():
                         help="Score a named lamp reference only when the member model needs one")
     parser.add_argument("--batch-group-direction", action="store_true",
                         help="Score group device class and uniform lamp power direction together")
+    parser.add_argument("--review-lamp-families", action="store_true",
+                        help="Recheck a disputed lamp family using the original request and full inventory")
     parser.add_argument("--batch-kelvin-roles", action="store_true",
                         help="Score the two independent Kelvin questions in one model forward.")
     parser.add_argument("--score-room-reads-together", action="store_true",
@@ -1055,6 +1061,9 @@ def main():
         parser.error("--member-adapter requires --purpose-adapter and replaces --score-lamp-members")
     if (args.scope_only_members or args.relation_members) and not args.member_adapter:
         parser.error("Lamp scope scoring requires --member-adapter")
+    if args.review_lamp_families and not (args.batch_group_direction and args.relation_members
+                                         and args.utterance_veto and args.ground_room_panel):
+        parser.error("Family review requires batched direction, relation members, attribution and device grounding")
     if args.batch_kelvin_roles and not args.ground_room_kelvin:
         parser.error("--batch-kelvin-roles requires --ground-room-kelvin")
     if args.ground_room_kelvin and not args.score_request_purpose:
