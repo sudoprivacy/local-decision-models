@@ -219,6 +219,56 @@ def group_device_class_question(text):
     return {"员工原话": text}, "仅从原话判断：要同时操作的是哪一类实体设备？即使现场没有也按原话选。", categories
 
 
+def review_whole_lamp_selection(text, groups, choose, pair):
+    """Challenge a whole-room proposal against a named family in the inventory.
+
+    Keep the request untouched and provide a second rendering in which the family
+    has a neutral name. Score both option orders. An agreed family proposal still
+    needs the ordinary member-list check before it can leave the scorer.
+    """
+    from unicodedata import normalize
+
+    def key(value):
+        return "".join(normalize("NFKC", value).casefold().split())
+
+    names = [row.get("display_name", row["label"]) for row in groups["全部灯具"]]
+    normalized = key(text)
+    mentions = {}
+    for name in names:
+        family = re.sub(r"[\s_-]*[0-9]+$", "", name).strip()
+        if family and key(family) in normalized:
+            mentions.setdefault(family, []).append(name)
+    if len(mentions) != 1:
+        return "全部灯具", 0
+    family, mentioned = next(iter(mentions.items()))
+    if len(mentioned) < 2 or len(mentioned) == len(names):
+        return "全部灯具", 0
+    if (len({key(n) for n in names}) != len(names) or any(key(n) in normalized for n in names)
+            or family not in text or "甲类设备" in normalized):
+        return "clarify", 0
+    candidate = "全部" + family
+    actual = {d.get("display_name", d["label"]) for d in groups.get(candidate, ())}
+    if actual != set(mentioned):
+        return "clarify", 0
+    state = {"员工原话": text, "同类灯": family, "用甲类代称后的原话": text.replace(family, "甲类设备")}
+    question = "员工要求的设备范围是哪一种？"
+    choices = {"narrow": "仅甲类设备", "wide": "还含甲类以外的设备"}
+    first = state, question, choices
+    second = state, question, dict(reversed(list(choices.items())))
+    if pair:
+        votes, cost = pair(first, second)
+        left, right = votes
+    else:
+        left, cost = choose(*first)
+        right, more = choose(*second)
+        cost += more
+    if left == right == "narrow":
+        return candidate, cost
+    if left == right == "wide":
+        return "全部灯具", cost
+    return "clarify", cost
+
+
 def select_power_group(text, snapshot, choose, *, lamp_members=False, review_all_lamps=False, member_batch=None,
                        use_member_direction=False, device_class=None, direction_pair=None, channel_review=None):
     """Score all registered scopes, then score the requested action on that scope."""
@@ -297,6 +347,11 @@ def select_power_group(text, snapshot, choose, *, lamp_members=False, review_all
                 return {"target": plan["target"], "action": plan["action"],
                         "room_contact": plan["room_contact"], "inference_ms": elapsed}
         return {"target": "clarify", "action": "clarify", "inference_ms": elapsed}
+    if selected == "全部灯具" and member_batch and use_member_direction:
+        selected, cost = review_whole_lamp_selection(text, groups, choose, direction_pair)
+        elapsed += cost
+        if selected == "clarify":
+            return {"target": "clarify", "action": "clarify", "inference_ms": elapsed}
     if selected not in groups:
         raise ValueError("unknown model-selected group")
     kinds = {3: "灯具", 7: "继电器", 13: "开关面板"}
