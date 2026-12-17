@@ -1889,6 +1889,24 @@ def history_bindings(policy, snapshot):
     return bindings
 
 
+def lamp_limit_reply(row, action):
+    """Explain an ungrounded decision using a fresh read only. Never infer the user intent."""
+    if row.get("product_type") != 3 or row.get("online") is not True or action not in ("clarify", "dim", "brighten"):
+        return None
+    state = row["state"]
+    name = row.get("display_name") or row["label"]
+    if state.get("power") is False:
+        return f"{name}目前关着，本次没有开灯。如果要调光，请先打开{name}。"
+    value = state.get("brightness_percent")
+    if state.get("power") is not True or type(value) is not int:
+        return None
+    if value == 100 and action in ("clarify", "brighten"):
+        return f"{name}当前亮度为 100%，已是最高亮度。本次没有改变设置。"
+    if value == 1 and action in ("clarify", "dim"):
+        return f"{name}当前亮度为 1%，已是最低亮度。本次没有改变设置。"
+    return None
+
+
 def adjustment_help(row, about):
     name = row.get("display_name") or row["label"]
     state = row["state"] if row.get("online") is True else {}
@@ -2455,6 +2473,13 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
                 and row["product_type"] == 3 and row["online"] is True and row["state"].get("power") is False):
             name = row.get("display_name") or target
             return chat_reply(f"{name}当前关着。如果要先开灯，请说「打开{name}」。", history_read=True)
+        if (action == "clarify" or (action in ("dim", "brighten") and policy.get("property_control") is True
+                                    and (policy.get("room_property_receipts") is True or result.get("compound_kelvin_supported")))):
+            # Numeric goals, including deliberate no-ops, follow the existing signed property path above.
+            if "room_kelvin" not in result and room_sample_current(snapshot):
+                detail = lamp_limit_reply(row, action)
+                if detail:
+                    return chat_reply(detail, history_read=True)
         if action == "clarify" and row["product_type"] in (7, 13) and room_sample_current(snapshot):
             choices = registered_channels([row], target)
             if choices:

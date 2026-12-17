@@ -3347,6 +3347,51 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
             fresh.assert_called_once_with({}, room=True, room_properties=True, timing_out={})
             writer.assert_not_called()
 
+    def test_unresolved_lamp_replies_use_only_fresh_selected_readings_without_changing_power(self):
+        from datetime import datetime, timezone
+        from langchain_core.messages import AIMessage
+        from unittest.mock import Mock
+
+        ns = self.route.__globals__
+        stamp = datetime.now(timezone.utc).isoformat()
+        lamp = dict(product_type=3, online=True, label="灯甲", display_name="阅读灯")
+        other = dict(lamp, label="灯乙", display_name="投影灯", state=dict(power=True, brightness_percent=1))
+        model = SimpleNamespace(model_name="home-decision-9b", openai_api_base="http://127.0.0.1:18769/v1")
+        policy = dict(property_control=True, room_property_receipts=True)
+        write = Mock(side_effect=AssertionError("Unexpected write"))
+        for action, power, value, fragment in (
+            ("clarify", False, 100, "目前关着"), ("dim", False, 30, "目前关着"),
+            ("brighten", False, 100, "目前关着"), ("clarify", True, 100, "最高亮度"),
+            ("clarify", True, 1, "最低亮度"), ("brighten", True, 100, "最高亮度"),
+            ("dim", True, 1, "最低亮度"), ("clarify", True, 90, None),
+            ("brighten", True, 1, None), ("dim", True, 100, None),
+        ):
+            for fresh in (True, False):
+                with self.subTest(action=action, power=power, value=value, fresh=fresh):
+                    selected = dict(lamp, state=dict(power=power, brightness_percent=value))
+                    observation = dict(devices=[other, selected], observed_at=stamp)
+                    receipt = dict(mode="advice", model="home-decision-9b", executed=False, target=lamp["label"],
+                                   action=action, observed_at=stamp, inference_ms=8)
+                    model.invoke = Mock(return_value=AIMessage(content=json.dumps(receipt)))
+                    with patch.dict(ns, {"read_status": Mock(return_value=observation), "request_property": write,
+                                         "room_sample_current": Mock(return_value=fresh), "room_power_turn": write}):
+                        reply = ns["route_room"](SimpleNamespace(model=model), policy, "  用户原话  ", "m", []).result[0].content
+                    self.assertNotIn("投影灯", reply)
+                    if fresh and fragment:
+                        self.assertIn("阅读灯", reply)
+                        self.assertIn(fragment, reply)
+                    else:
+                        self.assertNotIn("阅读灯", reply)
+                    write.assert_not_called()
+
+    def test_lamp_limit_messages_reject_unknown_or_invalid_state(self):
+        detail = self.route.__globals__["lamp_limit_reply"]
+        lamp = dict(product_type=3, online=True, label="A", state={"power": True, "brightness_percent": 1})
+        for changes in (dict(online=False), dict(product_type=6), dict(state={"power": None, "brightness_percent": 1}),
+                        dict(state={"power": True, "brightness_percent": True}), dict(state={})):
+            self.assertIsNone(detail({**lamp, **changes}, "clarify"))
+        self.assertIsNone(detail(lamp, "turn_on"))
+
     def test_room_clarification_lists_only_the_selected_online_panels_channels(self):
         from datetime import datetime, timezone
         from langchain_core.messages import AIMessage
