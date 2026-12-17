@@ -14,12 +14,17 @@ def fit_pair_roles(features, labels):
     return _fit(features, labels, ("first", "second", "both"))
 
 
-def _fit(features, labels, roles):
+def fit_references(features, labels):
+    from home_lamp_reference_review import FIELDS, KINDS
+    return _fit(features, labels, KINDS, operations=FIELDS)
+
+
+def _fit(features, labels, roles, *, operations=("on", "off")):
     """Read layers 16, 24 and final, each in final-token, last-word, pooled order."""
     labels = list(labels)
     if features.shape != (len(labels), 3, 3, 4096):
         raise ValueError("Expected three training layers with three views per row")
-    expected = {(g, d) for g in roles for d in ("on", "off")} | {("hold", "hold")}
+    expected = {(g, d) for g in roles for d in operations} | {("hold", "hold")}
     if set(labels) != expected:
         raise ValueError("Incomplete or unexpected joint classes")
     targets = ([g for g, d in labels], [d for g, d in labels], [g + "/" + d for g, d in labels])

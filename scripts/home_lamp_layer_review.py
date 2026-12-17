@@ -18,14 +18,19 @@ def load_pair_roles(path, digest):
     return _load(path, digest, ("first", "second", "both"))
 
 
-def _load(path, digest, roles):
+def load_references(path, digest):
+    from home_lamp_reference_review import FIELDS, KINDS
+    return _load(path, digest, KINDS, operations=FIELDS)
+
+
+def _load(path, digest, roles, *, operations=("on", "off")):
     payload = Path(path).read_bytes()
     if sha256(payload).hexdigest() != digest:
         raise ValueError("Unexpected scope readout")
     with np.load(BytesIO(payload), allow_pickle=False) as data:
         result = dict(data)
-    labels = [sorted([*roles, "hold"]), sorted(["on", "off", "hold"]),
-              sorted(["hold/hold"] + [s + "/" + d for s in roles for d in ("on", "off")])]
+    labels = [sorted([*roles, "hold"]), sorted([*operations, "hold"]),
+              sorted(["hold/hold"] + [s + "/" + d for s in roles for d in operations])]
     for i, items in enumerate(labels):
         if list(result[f"n{i}"]) != items:
             raise ValueError("Unexpected class order")
@@ -48,7 +53,7 @@ def majority(items):
     return next((item for item, count in picks.items() if count >= 2), None)
 
 
-def review_layers(features, model):
+def component_votes(features, model):
     if np.shape(features) != (3, 3, 4096) or not np.isfinite(features).all():
         raise ValueError("Invalid scope features")
     layer_votes = []
@@ -68,7 +73,11 @@ def review_layers(features, model):
                 row.append(str(model[f"n{k}"][top.item()]) if len(top) == 1 else None)
             ballots.append(row)
         layer_votes.append([majority(group) for group in zip(*ballots, strict=True)])
-    scope, direction, joint = [majority(group) for group in zip(*layer_votes, strict=True)]
+    return tuple(majority(group) for group in zip(*layer_votes, strict=True))
+
+
+def review_layers(features, model):
+    scope, direction, joint = component_votes(features, model)
     return joint if scope and direction and joint == scope + "/" + direction else None
 
 
