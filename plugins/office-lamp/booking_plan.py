@@ -170,6 +170,14 @@ def dated_proposal(operation, target, clock, scenes, bookings, now):
     }
 
 
+def _passive_tools():
+    """These readings describe words, never an instruction to schedule equipment."""
+    return [
+        _function("reported_speech", "员工只是在复述别人的原话、计划或建议，没有另行委托我办理", {}),
+        _function("example_only", "员工给出例句、假设、样例或演示内容，句内的命令仅用于说明", {}),
+    ]
+
+
 def scope_request(raw, scenes, now):
     choices = list(scene_catalog(scenes))
     field = {"type": "string", "enum": choices}
@@ -177,8 +185,11 @@ def scope_request(raw, scenes, now):
     messages = [
         {
             "role": "system",
-            "content": "你在替员工决定是否办理未来一次场景执行。先判断用户要的是实际办理还是解释、写作。"
-            "先认清员工把什么工作交给了本助手。若要求把话带给另一个人、提醒别人操作、转述他人的话，"
+            "content": "只判断当前说话人本人是否委托本系统在未来运行一次已有场景。先判断整句话在做什么。"
+            "说话人转述别人的安排选 reported_speech，举例或假设选 example_only。"
+            "被引用的命令即使带有时间、请托或自动执行要求，也只属于引用内容。"
+            "只有说话人另行明确要求你照办，才考虑办理。"
+            "若要求把话带给另一个人或提醒别人操作，"
             "员工委托的是传话。即使消息里有完整的场景和时间，也只能选 message_only。"
             "直接委托本系统在未来运行一次场景，应新增独立的执行；只有用户明确指向要被替换的旧预约，才可改动那一笔。"
             "一个已登记场景是可复用的配置，场景名本身不能指认有一笔旧预约要改。"
@@ -190,7 +201,8 @@ def scope_request(raw, scenes, now):
         {"role": "user", "content": raw},
     ]
     return messages, [
-        _function("message_only", "用户在转述或请人传话。仅识别用途，不发消息，不改预约", {}),
+        *_passive_tools(),
+        _function("message_only", "用户请人传话或提醒他人操作。仅识别用途，不发消息，不改预约", {}),
         _function("add_run", "用户委托本系统到点自动运行一次已登记场景", {"scene_id": field}),
         _function(
             "replace_run",
@@ -276,10 +288,12 @@ def review_new_run(raw, now, scenes, chat):
         return None
     context = {"当地参考时刻": now.isoformat(timespec="minutes"), "已有场景": scenes}
     messages = [
-        {"role": "system", "content": "读员工原话，识别这次要求交付什么。委托在将来执行已登记场景一次，"
+        {"role": "system", "content": "辨认原话中是谁给谁下指令。原话只是在讲他人的安排选 reported_speech，"
+         "只是在举例、假设或展示说法选 example_only。引文内的请求不能代表用户本人的委托。"
+         "员工本人确实让本系统在将来执行已登记场景一次，"
          "请选择 schedule_once，独立识别场景，并逐字摘录员工说的日期和时间。由日历换算这个时刻。"
          "区分要求你安排设备动作与要求你通知某人。把动作和时间告诉别人就已完成的任务，"
-         "以及转述、咨询、写作或举例，请选 answer_in_words。时间和动作可以只是消息的内容。"
+         "以及咨询或写作，请选 answer_in_words。时间和动作可以只是消息的内容。"
          "改动或取消旧预约、没有委托、时间或对象不清楚，请选 other。"
          "工具只记录你的判断。\n" + json.dumps(context, ensure_ascii=False)},
         {"role": "user", "content": raw},
@@ -287,6 +301,9 @@ def review_new_run(raw, now, scenes, chat):
     # The examples distinguish asking someone to act from asking for words about acting.
     # They use a separate fixture clock and scene. The actual request stays in its original role.
     examples = [
+        ("前台说周一上午九点开迎宾。", "reported_speech"),
+        ("打个比方，周一上午九点替我开迎宾。", "example_only"),
+        ("前台说过这个安排，请你替我订好周一上午九点的迎宾。", "schedule_once"),
         ("请把后天下午两点的迎宾运行安排好。", "schedule_once"),
         ("请教我如何把后天下午两点的迎宾运行安排好。", "answer_in_words"),
         ("替我拟个通知，告诉大家后天下午两点运行迎宾。", "answer_in_words"),
@@ -298,8 +315,8 @@ def review_new_run(raw, now, scenes, chat):
         "scene_id": {"type": "string", "enum": list(catalog)},
         "time_quote": {"type": "string", "enum": quotes, "description": "从员工原话完整引用日期和时刻，包括二者之间的时区。"},
     }
-    tools = [_function("schedule_once", "替员工安排一次将来的执行", fields),
-             _function("answer_in_words", "传话、转述、通知他人、回答问题、写文字或说明方法", {}),
+    tools = [*_passive_tools(), _function("schedule_once", "替员工安排一次将来的执行", fields),
+             _function("answer_in_words", "传话、通知他人、回答问题、写文字或说明方法", {}),
              _function("other", "没有明确委托新增一次执行", {})]
     verdict, args = _call(chat(messages, tools))
     scene = args.get("scene_id")

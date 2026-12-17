@@ -1,26 +1,56 @@
 """Office-local calendar evidence for a future scene run."""
 
-from datetime import datetime, time, timezone
 import re
+from datetime import datetime, time, timezone
+
+# The recognizer can stop at 零 in 零五, or take 三十 in a minute as a day of the month.
+_MINUTE = re.compile(
+    r"(?<=[点时])([零〇0][零〇一二两三四五六七八九0-9]|[二三四五]十[一二三四五六七八九]?)(?![零〇一二两三四五六七八九十\d])"
+)
+_DIGITS = str.maketrans("零〇一二两三四五六七八九", "001223456789")
+_UNREAD_DIGIT = re.compile(r"\s*[零〇一二两三四五六七八九十\d]")
+_INVALID_MINUTE = re.compile(r"[点时:：](?:[六七八九]十|[6-9]\d)")
 
 
-def office_calendar_text(text, reference):
+def _calendar_input(text, reference):
+    """Normalize only the parser input. Map each boundary back to the employee's exact text."""
     if getattr(reference.tzinfo, "key", None) == "Asia/Shanghai":
-        # Keep offsets aligned with the employee message so quoted evidence includes the zone.
-        return text.replace("北京时间", " " * len("北京时间"))
-    return text
+        text = text.replace("北京时间", " " * len("北京时间"))
+    parts, offsets, last = [], [0], 0
+    for match in _MINUTE.finditer(text):
+        start, end = match.span()
+        parts.append(text[last:start])
+        offsets.extend(range(last + 1, start + 1))
+        digits = match[0].translate(_DIGITS)
+        parts.append(digits[0] + (digits[1:].replace("十", "") or "0"))
+        offsets.extend((start + 1, end))
+        last = end
+    parts.append(text[last:])
+    offsets.extend(range(last + 1, len(text) + 1))
+    return "".join(parts), offsets
+
+
+def _incomplete_clock(text, entity):
+    if entity.type_name not in {"datetimeV2.datetime", "datetimeV2.time"}:
+        return False
+    # Do not accept a shorter quote when the unconsumed suffix still contains digits.
+    return bool(_UNREAD_DIGIT.match(text, entity.end + 1)
+                or _INVALID_MINUTE.search(text[entity.start:entity.end + 1]))
 
 
 def calendar_matches(text, reference):
     from recognizers_date_time import recognize_datetime
 
+    normalized, offsets = _calendar_input(text, reference)
     entities = recognize_datetime(
-        office_calendar_text(text, reference), "zh-cn",
+        normalized, "zh-cn",
         reference=reference.replace(tzinfo=None), fallback_to_default_culture=False
     )
+    if any(_incomplete_clock(normalized, entity) for entity in entities):
+        return []
     return [
         {
-            "text": text[item.start:item.end + 1],
+            "text": text[offsets[item.start]:offsets[item.end + 1]],
             "times": sorted(
                 {
                     v["value"]
@@ -93,7 +123,8 @@ def dated_times(raw, now):
     instants = [value for value in instants if value.date() >= now.date()]
     if not instants or len({v.date() for v in instants}) != 1:
         return ()
-    clocks = _clock_alternatives(office_calendar_text(raw, now), instants[0], now)
+    normalized_text, _ = _calendar_input(raw, now)
+    clocks = _clock_alternatives(normalized_text, instants[0], now)
     normalized = sorted({v for v in instants if v.time() in clocks})
     if not normalized or any(v.second or future_instant(v, now) is None for v in normalized):
         return ()
@@ -109,9 +140,12 @@ def reply_clock_evidence(raw, now):
     from recognizers_date_time import recognize_datetime
     from recognizers_number import recognize_ordinal
 
+    normalized, _ = _calendar_input(raw, now)
     entities = recognize_datetime(
-        raw, "zh-cn", reference=now.replace(tzinfo=None), fallback_to_default_culture=False
+        normalized, "zh-cn", reference=now.replace(tzinfo=None), fallback_to_default_culture=False
     )
+    if any(_incomplete_clock(normalized, entity) for entity in entities):
+        return None
     facts = []
     for entity in entities:
         if entity.type_name not in {"datetimeV2.datetime", "datetimeV2.time", "datetimeV2.date"}:
@@ -126,6 +160,8 @@ def reply_clock_evidence(raw, now):
 
 
 def _consistent_times(times, facts):
+    if facts is None:
+        return []
     result = []
     for i, stamp in enumerate(times, 1):
         local = datetime.fromisoformat(stamp)
