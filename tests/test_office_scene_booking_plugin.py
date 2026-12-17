@@ -28,6 +28,77 @@ from octop.infra.utils.paths import PathLayout
 from octop.infra.utils.ulid import new_ulid
 
 
+@pytest.mark.parametrize("quote", [
+    "今天十六点零五分", "今天十六点〇五分", "今天十六时零五分", "今天十六点零五", "今天16点05分",
+    "今天北京时间十六点零五分",
+])
+def test_padded_minute_is_kept_in_both_proposal_and_independent_quote(plugin, quote):
+    from importlib import import_module
+    dates = import_module(f"{plugin.__name__}.booking_dates")
+    plan = import_module(f"{plugin.__name__}.booking_plan")
+    scene = {"id": "end", "name": "闭馆", "description": "闭馆设置"}
+    now = datetime(2030, 3, 5, 16, 1, tzinfo=ZoneInfo("Asia/Shanghai"))
+    raw = f"请在{quote}运行闭馆"
+    assert dates.dated_times(raw, now) == ("2030-03-05T16:05",)
+
+    def choose(messages, tools):
+        assert messages[-1]["content"] == raw
+        choice = next(t["function"] for t in tools if t["function"]["name"] == "schedule_once")
+        assert choice["parameters"]["properties"]["time_quote"]["enum"] == [quote]
+        return [{"type": "function", "function": {"name": "schedule_once", "arguments": json.dumps(
+            {"scene_id": "end", "time_quote": quote})}}]
+
+    assert plan.review_new_run(raw, now, [scene], choose) == ("闭馆", "2030-03-05T16:05")
+    assert not dates.dated_times(raw, now.replace(minute=5))
+
+
+@pytest.mark.parametrize("clock", [
+    "十六点零 五分", "十六点70分", "十六点005分", "十六点二三分", "十六点六十分", "16:70", "十六点零五分五秒",
+])
+def test_incomplete_or_unsupported_clock_does_not_become_an_earlier_booking(plugin, clock):
+    from importlib import import_module
+    dates = import_module(f"{plugin.__name__}.booking_dates")
+    plan = import_module(f"{plugin.__name__}.booking_plan")
+    now = datetime(2030, 3, 5, 10, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
+    raw = f"明天{clock}运行闭馆"
+    assert not dates.dated_times(raw, now)
+    assert plan.review_new_run(raw, now, [{"id": "x", "name": "闭馆", "description": "闭馆设置"}], Mock(
+        return_value=[])) is None
+    assert not dates._consistent_times(["2030-03-06T16:00"], dates.reply_clock_evidence(raw, now))
+
+
+def test_padded_minutes_preserve_am_pm_ambiguity_and_followup(plugin):
+    from importlib import import_module
+    dates = import_module(f"{plugin.__name__}.booking_dates")
+    now = datetime(2030, 3, 5, 10, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
+    times = dates.dated_times("明天七点零五分运行闭馆", now)
+    assert times == ("2030-03-06T07:05", "2030-03-06T19:05")
+    assert dates._consistent_times(times, dates.reply_clock_evidence("晚上七点零五分", now)) == [times[1]]
+    assert not dates._consistent_times(times, dates.reply_clock_evidence("晚上七点整", now))
+
+
+@pytest.mark.parametrize("minute,n", [("三十", "30"), ("三十五", "35"), ("三十九", "39"), ("五十九", "59")])
+def test_minutes_never_become_a_day_of_month(plugin, minute, n):
+    from importlib import import_module
+    dates = import_module(f"{plugin.__name__}.booking_dates")
+    now = datetime(2026, 12, 17, 10, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
+    quote = f"明早七点{minute}分"
+    raw = f"请在{quote}运行闭馆"
+    assert dates.dated_times(raw, now) == (f"2026-12-18T07:{n}",)
+    assert dates.calendar_matches(raw, now)[0]["text"] == quote
+    assert dates.reply_clock_evidence(raw, now) == [("datetime", [f"2026-12-18 07:{n}:00"])]
+
+
+def test_multiple_clocks_keep_original_boundaries_without_picking_one(plugin):
+    from importlib import import_module
+    dates = import_module(f"{plugin.__name__}.booking_dates")
+    now = datetime(2026, 12, 17, 10, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
+    quotes = ["明早七点三十五分", "后天下午四点零五分"]
+    raw = f"我说的是{quotes[0]}还是{quotes[1]}运行闭馆？"
+    assert [m["text"] for m in dates.calendar_matches(raw, now)] == quotes
+    assert not dates.dated_times(raw, now)
+
+
 def test_explicit_office_zone_between_day_and_time(plugin):
     from importlib import import_module
     dates = import_module(f"{plugin.__name__}.booking_dates")
@@ -322,6 +393,8 @@ async def test_employee_booking_survives_chat_switch_and_retry(plugin, monkeypat
     mentor = Mock()
     raw = "明天七点再运行闭馆测试"
     explicit = "明天下午七点再运行闭馆测试"
+    clock_checks = {"明天下午四点零五分": (16, 5), "明早七点三十五分": (7, 35)}
+    quotes = {f"{label}再运行闭馆测试": label for label in clock_checks}
     trace = []
 
     def chat(schema, *, tool_choice):
@@ -335,7 +408,8 @@ async def test_employee_booking_survives_chat_switch_and_retry(plugin, monkeypat
                 else:
                     name, args = "select_time", {"position": 2}
             elif "schedule_once" in names:
-                name, args = "schedule_once", {"scene_id": "leave", "time_quote": "明天下午七点"}
+                quote = quotes.get(messages[-1]["content"], "明天下午七点")
+                name, args = "schedule_once", {"scene_id": "leave", "time_quote": quote}
             elif "accept" in names:
                 name, args = "accept", {}
             else:
@@ -387,6 +461,21 @@ async def test_employee_booking_survives_chat_switch_and_retry(plugin, monkeypat
         assert raw in trace and explicit in trace and "下午七点" in trace
         direct = await turn(explicit, "third")
         assert len(manager.list_by_agent(aid)) == 2 and raw_inputs == [raw, "这里有哪些设备", "先不约了", separate, separate, "下午七点", explicit]
+        # Check the persisted UTC trigger, including the date, before any test jobs can run.
+        zone = ZoneInfo("Asia/Shanghai")
+        for i, (text, quote) in enumerate(quotes.items()):
+            prev = {job.cron_id for job in manager.list_by_agent(aid)}
+            next_date = datetime.now(zone).date() + timedelta(days=1)
+            mid = f"minute-{i}"
+            reply = await turn(text, mid)
+            added, = [job for job in manager.list_by_agent(aid) if job.cron_id not in prev]
+            assert added.cron_id in reply.content and added.origin_thread_id == tid
+            assert added.trigger.startswith("date:")
+            local = datetime.fromisoformat(added.trigger[5:]).astimezone(zone)
+            assert local.date() == next_date and (local.hour, local.minute) == clock_checks[quote]
+            assert (await turn(text, mid)).content == reply.content
+            assert len(manager.list_by_agent(aid)) == len(prev) + 1
+            await manager.delete(added.cron_id)
         other = "another-thread"
         repos.thread_repo.insert(
             thread_id=other, agent_id=aid, user_id=uid, channel_type="dashboard", session_key=session
