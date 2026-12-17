@@ -146,3 +146,36 @@ def test_real_scorer_never_rewrites_or_repeats_the_utterance(monkeypatch):
         assert out == ({**baseline, "target": None, "action": "clarify"} if sign > 0 else baseline)
         assert purpose_collector.get() is None
     assert len(calls) == 3
+
+
+@pytest.mark.parametrize("field", ["lamp_feature_veto", "lamp_feature_veto_sha256"])
+def test_feature_review_requires_existing_review_and_pinned_files(field):
+    from types import SimpleNamespace
+
+    from home_decision_provider import Scorer
+
+    with pytest.raises(ValueError, match="Task review needs"):
+        Scorer(SimpleNamespace(**{field: ["a", "b", "c"]}))
+
+
+def test_context_is_request_scoped_on_failed_inference():
+    torch = pytest.importorskip("torch")
+    from home_jev_choice_readout import purpose_collector
+    from home_power_veto import capture_one
+
+    raw = "关掉床头灯"
+    ids = torch.tensor([list(map(ord, json.dumps({"员工原话": raw}, ensure_ascii=False)))])
+    x = torch.ones((1, ids.shape[1], 4096))
+    mentions, buff = [], []
+    with pytest.raises(RuntimeError, match="interrupted"):
+        with capture_one(buff, raw, CharacterTokens(), mentions=mentions):
+            purpose_collector.get()(x, ids)
+            raise RuntimeError("interrupted")
+    assert purpose_collector.get() is None
+    assert len(mentions) == len(buff) == 1
+    with pytest.raises(ValueError, match="fresh lamp context"):
+        with capture_one([], raw, CharacterTokens(), mentions=mentions):
+            pytest.fail("reused a stale capture")
+    with capture_one([], raw, CharacterTokens(), mentions=[]):
+        purpose_collector.get()(x, ids)
+    assert purpose_collector.get() is None
