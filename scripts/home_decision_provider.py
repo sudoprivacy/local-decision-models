@@ -624,6 +624,12 @@ class Scorer:
             elapsed += cost
             return votes, cost
 
+        def review_exclusion(questions):
+            nonlocal elapsed
+            votes, cost = self.option_votes(questions, "purpose")
+            elapsed += cost
+            return votes, cost
+
         def pair_factory():
             from compare_room_prefix import pinned_prefix_pair
             return pinned_prefix_pair(self.engine.model)
@@ -636,7 +642,9 @@ class Scorer:
                 bound = [row.get("display_name", row["label"]) for row in snapshot["devices"]
                          if row["product_type"] == 3 and row.get("demo_lamp") is True]
                 demo_name = bound[0] if len(bound) == 1 else None
+                check_pair = getattr(self.args, "review_lamp_exclusion", False)
                 return lamp_relation_vote(raw, names, member_votes, choose_direction, demo_name=demo_name,
+                                          review_exclusion=review_exclusion if check_pair else None,
                                           defer_reference=getattr(self.args, "defer_lamp_reference", False))
             if getattr(self.args, "scope_only_members", False):
                 return lamp_scope_vote(raw, names, member_votes, choose_direction)
@@ -675,6 +683,7 @@ class Scorer:
                         member_batch=members if getattr(args, "member_adapter", None) else None,
                         use_member_direction=(getattr(args, "scope_only_members", False)
                                               or getattr(args, "relation_members", False)),
+                        route_lamp_exclusion=getattr(args, "route_lamp_exclusion", False),
                         **pair_options,
                     )
                 elif review_adjustments:
@@ -1021,6 +1030,10 @@ def main():
     for flag in ("base-model", "adapter", "bundle", "socket", "key-file"):
         parser.add_argument("--" + flag, required=True, type=Path)
     parser.add_argument("--row-id", required=True)
+    parser.add_argument("--route-lamp-exclusion", action="store_true",
+                        help="Offer an explicit reserved-pair scope requiring independent exact verification.")
+    parser.add_argument("--review-lamp-exclusion", action="store_true",
+                        help="Independently reconstruct a two-lamp exclusion before returning a group plan.")
     parser.add_argument("--power-veto", type=Path, help="Optional frozen purpose abstention projection")
     parser.add_argument("--power-veto-sha256", help="SHA-256 of the evaluated projection")
     parser.add_argument("--utterance-veto", nargs=2, type=Path, help="Last utterance token and normalized span projections")
@@ -1095,6 +1108,10 @@ def main():
         parser.error("--member-adapter requires --purpose-adapter and replaces --score-lamp-members")
     if (args.scope_only_members or args.relation_members) and not args.member_adapter:
         parser.error("Lamp scope scoring requires --member-adapter")
+    if args.route_lamp_exclusion and not args.review_lamp_exclusion:
+        parser.error("--route-lamp-exclusion requires --review-lamp-exclusion")
+    if args.review_lamp_exclusion and not args.review_lamp_reference:
+        parser.error("--review-lamp-exclusion requires --review-lamp-reference")
     if args.review_lamp_reference and not (args.power_veto and args.relation_members):
         parser.error("--review-lamp-reference requires --power-veto and --relation-members")
     if args.batch_kelvin_roles and not args.ground_room_kelvin:

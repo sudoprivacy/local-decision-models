@@ -2,7 +2,9 @@
 
 import re
 from contextlib import nullcontext
+from dataclasses import dataclass
 from datetime import datetime
+from itertools import combinations
 
 # Product types and field names are from the Yeelight normalizer. A channel's
 # contact state does not identify the downstream load.
@@ -244,7 +246,43 @@ def lamp_direction_vote(text, roles, elapsed, choose):
     return [direction if role == "included" else "preserve" for role in roles], elapsed + cost
 
 
-def lamp_relation_vote(text, names, batch, choose, *, demo_name=None, defer_reference=False):
+@dataclass(frozen=True)
+class ReviewedExclusion:
+    """An independently reconstructed partition, bound to this request and ordered catalog."""
+
+    text: str
+    names: tuple[str, ...]
+    reserved: frozenset[str]
+    direction: str
+
+    def __iter__(self):
+        return ("preserve" if name in self.reserved else self.direction for name in self.names)
+
+    def matches(self, raw, ordered, selected, action):
+        return (self.text == raw and self.names == tuple(ordered) and len(set(ordered)) == len(ordered)
+                and self.direction == action and action in {"turn_on", "turn_off"}
+                and len(self.reserved) == 2 and self.reserved < set(ordered)
+                and len(selected) >= 2 and set(ordered) - self.reserved == set(selected))
+
+
+def exclusion_questions(text, names):
+    """Ask for the reserved pair without revealing the first adapter's proposed set."""
+    state = {"员工原话": text, "本房间的灯": list(names)}
+    pairs = {frozenset(pair): "、".join(pair) for pair in combinations(names, 2)}
+    if len(pairs) > 15 or len(set(names)) != len(names):
+        raise ValueError("Ambiguous or oversized exclusion catalog")
+    return [
+        ({"原话": text}, "排除需要保持不变的灯后，实际要求操作的灯要开还是要关？",
+         {"turn_on": "打开电源", "turn_off": "关闭电源", "other": "未要求此刻只做同一个开关动作"}),
+        (state, "有哪两盏灯被要求留着不动？只选择明确排除在操作之外的两盏。",
+         {**pairs, None: "没有明确排除两盏"}),
+        (state, "辨认员工用什么方式说明了需要操作的灯。",
+         {"only": "点名哪些灯要改变", "except": "指定保留哪些灯，操作其余灯", "other": "没有即时操作多盏灯的要求或还另有任务"}),
+    ]
+
+
+def lamp_relation_vote(text, names, batch, choose, *, demo_name=None, defer_reference=False,
+                       review_exclusion=None):
     from home_lamp_relation import reference_options, relation_questions, resolve
 
     # Keep canonical binding names for resolution; expose the registered role
@@ -272,6 +310,13 @@ def lamp_relation_vote(text, names, batch, choose, *, demo_name=None, defer_refe
     members = resolve(names, relation, reference)
     if not members:
         return ["unclear"] * len(names), elapsed
+    if review_exclusion and relation == "except" and len(reference) == 2 and len(members) >= 2:
+        answers, cost = review_exclusion(exclusion_questions(text, names))
+        direction, reserved, policy = answers
+        elapsed += cost
+        if policy != relation or reserved != frozenset(reference) or direction not in ("turn_on", "turn_off"):
+            return ["unclear"] * len(names), elapsed
+        return ReviewedExclusion(text, tuple(names), reserved, direction), elapsed
     roles = ["included" if name in members else "unchanged" for name in names]
     return lamp_direction_vote(text, roles, elapsed, choose)
 
@@ -290,27 +335,28 @@ def lamp_group_by_member(text, snapshot, groups, choose, member_batch=None, *, a
             response, cost = choose(*lamp_member_question(text, names, name))
             elapsed += cost
             if response == "unclear":
-                return "clarify", None, elapsed
+                return "clarify", None, elapsed, None
             votes.append(response)
     for label, response in zip(lamps, votes, strict=True):
         if response not in {"turn_on", "turn_off", "preserve", "unclear"}:
             raise ValueError("unknown model-selected lamp membership")
         if response == "unclear":
-            return "clarify", None, elapsed
+            return "clarify", None, elapsed, None
         if response != "preserve":
             selected[label] = response
+    review = votes if isinstance(votes, ReviewedExclusion) else None
     actions = set(selected.values())
     if len(actions) == 1:
         for group, rows in groups.items():
             if selected.keys() == {row["label"] for row in rows}:
-                return group, next(iter(actions)), elapsed
+                return group, next(iter(actions)), elapsed, review
         if allow_subsets and 2 <= len(selected) < len(lamps) and len(set(names)) == len(names):
             from home_lamp_relation import subset_key
 
             group = subset_key(lamps, set(selected))
             groups[group] = [row for row in snapshot["devices"] if row["label"] in selected]
-            return group, next(iter(actions)), elapsed
-    return "clarify", None, elapsed
+            return group, next(iter(actions)), elapsed, review
+    return "clarify", None, elapsed, None
 
 
 def group_device_class_question(text):
@@ -323,7 +369,7 @@ def group_device_class_question(text):
 
 
 def select_power_group(text, snapshot, choose, *, lamp_members=False, review_all_lamps=False, member_batch=None,
-                       use_member_direction=False, device_class=None, direction_pair=None):
+                       use_member_direction=False, device_class=None, direction_pair=None, require_exclusion=False):
     """Score all registered scopes, then score the requested action on that scope."""
     groups = room_power_groups(snapshot)
     if not groups:
@@ -340,15 +386,18 @@ def select_power_group(text, snapshot, choose, *, lamp_members=False, review_all
     else:
         requested, class_ms = choose(*group_device_class_question(text)) if device_class is None else (device_class, 0)
     types = {"lamp": 3, "panel": 13, "relay": 7}
+    if require_exclusion and (requested != "lamp" or not member_batch or not use_member_direction):
+        return {"target": "clarify", "action": "clarify", "inference_ms": class_ms}
     groups = {name: rows for name, rows in groups.items() if rows[0]["product_type"] == types.get(requested)}
     if not groups:
         return {"target": "clarify", "action": "clarify", "inference_ms": class_ms}
     member_action = None
+    review = None
     if (lamp_members or member_batch) and requested == "lamp":
         if direction is not None:
             from functools import partial
             member_batch = partial(member_batch, direction=direction)
-        selected, member_action, elapsed = lamp_group_by_member(
+        selected, member_action, elapsed, review = lamp_group_by_member(
             text, snapshot, groups, choose, member_batch, allow_subsets=use_member_direction
         )
     else:
@@ -386,7 +435,7 @@ def select_power_group(text, snapshot, choose, *, lamp_members=False, review_all
                                     "原话要操作的完整设备集合对应哪个分组？", options)
             elapsed += cost
     elapsed += class_ms
-    if selected == "clarify":
+    if selected == "clarify" or (require_exclusion and review is None):
         return {"target": "clarify", "action": "clarify", "inference_ms": elapsed}
     if selected not in groups:
         raise ValueError("unknown model-selected group")
@@ -412,8 +461,14 @@ def select_power_group(text, snapshot, choose, *, lamp_members=False, review_all
         question = "同时检查操作清单和保持清单。这样划分房间内每一盏灯，是否与员工原话完全一致？"
         choices = {"exact": "两栏都正确。需要动的灯全部列在操作栏，要求保留的灯全部列在保持栏。",
                    "different": "至少一盏灯分错了栏，或者员工并没有明确要求现在操作这组灯。"}
-    verification, cost = choose(verification_state, question, choices)
-    elapsed += cost
+    if review is not None:
+        # Compare the independently chosen complement to the exact plan that
+        # would be returned, including when a single-target request is rerouted.
+        ordered = [row.get("display_name", row["label"]) for row in snapshot["devices"] if row["product_type"] == 3]
+        verification = "exact" if review.matches(text, ordered, inventory, member_action) else "different"
+    else:
+        verification, cost = choose(verification_state, question, choices)
+        elapsed += cost
     if verification != "exact":
         return {"target": "clarify", "action": "clarify", "inference_ms": elapsed}
     lamp = members[0]["product_type"] == 3
@@ -599,7 +654,7 @@ def power_history_scope(text, groups_available):
     return {"用户原话": text}, "按这句话，用户希望从哪里确定这次的目标状态？", options
 
 
-def group_scope_question(text, ground_panel):
+def group_scope_question(text, ground_panel, *, offer_exclusion=False):
     if ground_panel:
         scope_question = "只看这次要实际改变的设备数量。是单台或它的某一路，还是要一起改变多台同类设备？另外要求保持原状的设备不计入。"
         scopes = {False: "一台具体设备、它内部的通道或指示灯，或没有要求一起改变多台设备",
@@ -608,6 +663,8 @@ def group_scope_question(text, ground_panel):
         scope_question = "请求属于哪一种操作范围？"
         scopes = {True: "批量操作：开关全部同类灯具；闭合或断开多个面板或继电器的触点",
                   False: "其他请求：单个设备、查询、否定、将来执行或没有要求立即操作"}
+    if offer_exclusion:
+        scopes["except"] = "明确点名两盏灯要保持原状，要求其余灯统一打开或关闭。"
     return {"用户原话": text}, scope_question, scopes
 
 
@@ -651,7 +708,7 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
                        completed_power_changes=None, latest_change=None, ground_kelvin=False, choose_pair=None,
                        panel_purpose=None, lamp_members=False, member_batch=None, use_member_direction=False,
                        direct_read_target=False, group_pair=None, direction_pair=None, model_kelvin=False,
-                       compact_read=False, room_pair=None):
+                       compact_read=False, room_pair=None, route_lamp_exclusion=False):
     state, kinds = room_state(snapshot)
     if direct_read_target and (not include_inventory or panel_purpose != "read" or include_groups
                                or completed_power_changes is not None):
@@ -697,7 +754,10 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
             return {"target": None, "action": "clarify", "inference_ms": scope_ms}
     elif groups_available:
         # Use the member-trained scope prompt only on the member-scoring path.
-        question_spec = group_scope_question(text, lamp_members and panel_purpose is not None)
+        offer_exclusion = bool(route_lamp_exclusion and panel_purpose == "operate" and member_batch
+                               and use_member_direction and 4 <= sum(pt == 3 for pt in kinds.values()) <= 5)
+        question_spec = group_scope_question(text, lamp_members and panel_purpose is not None,
+                                             offer_exclusion=offer_exclusion)
         group_votes = None
         if group_pair is not None and panel_purpose == "operate":
             votes, scope_ms = group_pair(question_spec, group_device_class_question(text))
@@ -708,10 +768,12 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
         # A fully qualified contact address bounds the request to one channel.
         # Keep target and action scoring on the original utterance for that address.
         exact_contact = panel_purpose is None and CONTACT_REQUEST.fullmatch(text.strip())
-        if batch_scope is True and not exact_contact:
+        require_exclusion = offer_exclusion and batch_scope == "except"
+        if (batch_scope is True or require_exclusion) and not exact_contact:
             batch = select_power_group(text, snapshot, choose, lamp_members=lamp_members,
                                        review_all_lamps=panel_purpose == "operate", member_batch=member_batch,
                                        use_member_direction=use_member_direction,
+                                       require_exclusion=require_exclusion,
                                        device_class=next(group_votes) if group_votes is not None else None,
                                        direction_pair=direction_pair)
             batch["inference_ms"] += scope_ms
@@ -822,7 +884,8 @@ def verify_single_lamp_scope(text, snapshot, choose, member_batch, target, actio
     lamps = [row for row in snapshot["devices"] if row["product_type"] == 3]
     names = [row.get("display_name", row["label"]) for row in lamps]
     votes, cost = member_batch(text, names)
-    votes = list(votes)
+    if not isinstance(votes, ReviewedExclusion):
+        votes = list(votes)
     elapsed += cost
     proposed = {row["label"]: role for row, role in zip(lamps, votes, strict=True) if role != "preserve"}
     if proposed == {target: action}:

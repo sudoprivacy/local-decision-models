@@ -117,7 +117,7 @@ def select_purpose_action(text, room, completed, latest, choose, *, choose_purpo
                           ground_panel=False, lamp_members=False, review_inventory=False, member_batch=None,
                           use_member_direction=False, score_reads_together=False, brightness_request=None, group_pair=None,
                           direction_pair=None, model_kelvin=False, compact_reads=False, room_pair=None,
-                          corroborate_on=None):
+                          corroborate_on=None, route_lamp_exclusion=False):
     room_state(room)
     devices, receipts = indexed_power_changes(room["devices"], completed, latest)
     intent = choose_purpose or choose
@@ -151,6 +151,8 @@ def select_purpose_action(text, room, completed, latest, choose, *, choose_purpo
         plan = select_read_action(text, room, choose, compact=compact_reads)
         return {**plan, "inference_ms": elapsed + plan["inference_ms"]}
     checks = {"room_pair": room_pair} if room_pair is not None and purpose == "operate" else {}
+    if route_lamp_exclusion and purpose == "operate":
+        checks["route_lamp_exclusion"] = True
     plan = select_room_action(text, room, choose, include_inventory=purpose == "read", include_groups=True,
                               ground_kelvin=(ground_kelvin or model_kelvin) and purpose == "operate", choose_pair=choose_pair,
                               model_kelvin=model_kelvin,
