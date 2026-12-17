@@ -1,7 +1,9 @@
-from itertools import product
+from itertools import combinations, product
+from unicodedata import normalize
 
 import numpy as np
 import pytest
+from compare_lamp_preserve_pairs import CASES, REPHRASED
 from home_lamp_layer_review import load_pair_roles, load_review, review_layers
 from home_lamp_layer_training import fit_pair_roles, fit_review, save_review
 from home_lamp_pair_cases import TRAIN, UNSEEN, batches
@@ -62,6 +64,19 @@ def test_ordered_pair_tasks_have_unseen_names_and_separate_examples():
     for group in data.values():
         assert all(s.index(a) < s.index(b) for _, _, a, b, s in group)
         assert len({(scope, direction) for scope, direction, *_ in group}) == 7
+
+
+def test_replacing_names_cannot_leak_phrases_across_the_four_sets():
+    def skeleton(raw, first, second):
+        text = normalize("NFKC", raw.replace(first, "Q").replace(second, "X"))
+        return "".join(c for c in text.casefold() if c.isalnum())
+
+    patterns = [{skeleton(s, a, b) for _, _, a, b, s in rows} for rows in batches().values()]
+    patterns.extend({skeleton(s.format("Q", "X"), "Q", "X") for _, _, s in rows}
+                    for rows in (CASES, REPHRASED))
+    assert [len(group) for group in patterns] == [158, 60, 16, 20]
+    for left, right in combinations(patterns, 2):
+        assert left.isdisjoint(right)
 
 
 def test_scope_and_pair_heads_are_not_interchangeable(tmp_path):

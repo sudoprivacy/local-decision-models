@@ -18,6 +18,16 @@ def test_frozen_members():
         list(trials(LAMPS[:3] + LAMPS[:1]))
 
 
+def test_unseen_phrasing_and_reversed_roles():
+    rows = list(trials(LAMPS, rephrased=True))
+    assert len(rows) == 80 and len({row["text"] for row in rows}) == 80
+    assert Counter(len(row["members"]) for row in rows) == {0: 32, 1: 32, 2: 16}
+    assert {row["text"] for row in trials(LAMPS)}.isdisjoint(row["text"] for row in rows)
+    assert rows[11]["members"] == ["L0"] and rows[11]["text"] == "灯3按现在的来，灯0点亮吧"
+    assert rows[32]["members"] == ["L0", "L1"]
+    assert rows[48]["action"] is None
+
+
 def test_do_not_confuse_mention_with_execution():
     rows = list(trials(LAMPS))
     plan = dict(action="turn_on", target="L0", executed=False)

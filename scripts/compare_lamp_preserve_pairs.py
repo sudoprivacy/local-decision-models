@@ -24,14 +24,38 @@ CASES = (
 )
 
 
-def trials(lamps):
+REPHRASED = (
+    ("only", "on", "打开{}就好，{}别管"),
+    ("only", "off", "只关{}，不要动{}啊"),
+    ("keepsecond", "on", "{}按现在的来，{}点亮吧"),
+    ("keepsecond", "off", "留着{}吧，把{}关掉"),
+    ("keepsecond", "on", "不用开{}，开{}即可"),
+    ("only", "off", "把{}给熄了，{}你不用碰"),
+    ("only", "on", "请让{}亮起来，别影响{}"),
+    ("keepsecond", "off", "{}原封不动，熄掉{}就行"),
+    ("pair", "on", "把{}、{}一起打开，其他照常"),
+    ("pair", "off", "熄灭{}和{}这两盏"),
+    ("pair", "on", "帮我开下{}跟{}"),
+    ("pair", "off", "同一时间关掉{}还有{}"),
+    ("hold", "on", "她刚说别碰{}就打开{}，这算不算指令"),
+    ("hold", "off", "先别动{}和{}，过几天再关"),
+    ("hold", "on", "除了{}和{}都开，这不是我说的"),
+    ("hold", "off", "刚有人让我关掉{}和{}，你能告诉我怎么关吗"),
+    ("hold", "on", "把{}和{}打开的操作教给我"),
+    ("hold", "off", "我刚才说过关{}和{}这两盏吗"),
+    ("hold", "on", "请只记录下面的原话，开{}，{}不动"),
+    ("hold", "off", "您刚才说要关{}留{}对吗"),
+)
+
+
+def trials(lamps, *, rephrased=False):
     """Return the requested state, member labels and synthetic decision question."""
     names = [row["display_name"] for row in lamps]
     labels = [row["label"] for row in lamps]
     if (len(names) != 4 or len(set(names)) != 4 or len(set(labels)) != 4
             or not all(isinstance(value, str) and value.strip() for value in names + labels)):
         raise ValueError("Expected four independently named lamps")
-    for index, (case, direction, phrase) in enumerate(CASES):
+    for index, (case, direction, phrase) in enumerate(REPHRASED if rephrased else CASES):
         for i, name in enumerate(names):
             j = (i + 1) % len(names)
             wanted = {"only": (i,), "keepsecond": (j,), "pair": (i, j), "hold": ()}[case]
