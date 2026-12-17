@@ -23,6 +23,9 @@ _FIELDS = {
 
 
 def confirmed(code, seq, receipt):
+    if (type(seq) is not int or seq < 0 or not isinstance(receipt, dict)
+            or not isinstance(receipt.get("status"), str)):
+        return False
     key = "group-" + hashlib.sha256(f"{code}/{seq}".encode()).hexdigest()
     if (receipt.get("message") != key or receipt.get("executed") is not True
             or receipt.get("gateway_ack") is not True or receipt.get("status") not in _FIELDS):
@@ -51,7 +54,8 @@ def classify(state, record, code, items):
             or not isinstance(steps, list) or len(steps) != count or count > total
             or report["initially_at_goal"] != total - count):
         return "unresolved"
-    if any(not 0 <= seq < total or not confirmed(code, seq, data) for seq, data in items):
+    if (any(not confirmed(code, seq, data) or seq >= total for seq, data in items)
+            or len({seq for seq, _ in items}) != count or not matched_goals(steps, items)):
         return "unresolved"
     return "changed" if items else "already_at_goal"
 
@@ -98,6 +102,40 @@ _UNIT_PROPERTIES = {
     "power_observed": "power",
     "position_observed": "position_percent",
 }
+
+
+def matched_goals(steps, items):
+    """Check the multiset of property/goal pairs, even when dispatch order changed."""
+    types = {_UNIT_PROPERTIES[k]: kind for k, (_, _, kind) in _FIELDS.items()}
+    expected = Counter()
+    for step in steps:
+        if not isinstance(step, dict):
+            return False
+        prop, goal = step.get("property"), step.get("goal")
+        if not isinstance(prop, str) or type(goal) is not types.get(prop):
+            return False
+        expected[prop, goal] += 1
+    actual = Counter((_UNIT_PROPERTIES[data["status"]], data[_FIELDS[data["status"]][0]])
+                     for _, data in items)
+    return expected == actual
+
+
+def partial_evidence(record, code, items):
+    """Summarize child evidence on incomplete runs without assuming an unsent command."""
+    total = (record.get("report") or {}).get("targets")
+    multiplicity = Counter(seq for seq, _ in items)
+    valid = Counter()
+    started = 0
+    for seq, data in items:
+        if type(total) is not int or type(seq) is not int or not 0 <= seq < total or multiplicity[seq] != 1:
+            continue
+        if confirmed(code, seq, data):
+            valid[_UNIT_PROPERTIES[data["status"]]] += 1
+        elif (isinstance(data, dict) and data.get("status") == "started"
+              and data.get("message") == "group-" + hashlib.sha256(f"{code}/{seq}".encode()).hexdigest()):
+            started += 1
+    return (valid["power"], valid["position_percent"], valid["channel_power"],
+            started, len(items) - sum(valid.values()) - started)
 
 
 def unit_sample(report, items, measures):
@@ -149,6 +187,7 @@ def summarize(database, binding, name, since):
         raise ValueError("Missing employee, thread or scene")
     samples = defaultdict(list)
     groups = defaultdict(list)
+    partial = defaultdict(Counter)
     with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)) as db:
         db.execute("PRAGMA query_only=ON")
         db.execute("BEGIN")
@@ -162,6 +201,8 @@ def summarize(database, binding, name, since):
                 "SELECT seq,data FROM batch_items WHERE code=?", (code,))]
             outcome = classify(state, record, code, items)
             mode = "scheduled" if source.startswith("cron:") else "message"
+            if outcome == "unresolved":
+                partial[mode][partial_evidence(record, code, items)] += 1
             size = len(items) if outcome != "unresolved" else None
             measures = timing(record["report"], bool(size)) if size is not None else {}
             groups[mode, outcome, size].append(measures)
@@ -175,6 +216,12 @@ def summarize(database, binding, name, since):
         results.append(dict(source=mode, result=outcome, verified_per_run=size, runs=len(runs),
                             timed_runs=len(valid), executor_median_ms=times, **phase_summary(valid),
                             field_units=unit_summary(samples[mode, outcome, size])))
+        if outcome == "unresolved":
+            results[-1]["partial_evidence"] = [
+                dict(runs=n, confirmed_power=power, confirmed_position=position, confirmed_contact=contact,
+                     started_only=started, other_unverified=missing)
+                for (power, position, contact, started, missing), n in sorted(partial[mode].items())
+            ]
     return results
 
 

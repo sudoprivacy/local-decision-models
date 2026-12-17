@@ -8,6 +8,7 @@ import pytest
 from scripts.audit_office_scene_receipts import (
     classify,
     confirmed,
+    partial_evidence,
     phase_summary,
     summarize,
     timing,
@@ -22,7 +23,7 @@ def item(code, seq=0):
 
 
 def journal(n=1):
-    return dict(scene={"name": "demo"}, initial={"changes": [{}] * n},
+    return dict(scene={"name": "demo"}, initial={"changes": [dict(property="power", goal=False) for _ in range(n)]},
                 report=dict(status="verified", complete=True, at_goal=3, targets=3, initially_at_goal=3 - n,
                             verified_writes=n, other_properties_unchanged=True,
                             timings_ms=dict(to_first_field_call=15, to_first_verified_receipt=170,
@@ -58,6 +59,26 @@ def test_noop_and_unresolved_are_excluded_from_changed_timings():
     assert timing(j["report"], False) == {"to_final_result": 235}
     j["report"]["other_properties_unchanged"] = False
     assert classify("verified", j, "a", [(0, item("a"))]) == "unresolved"
+
+
+def test_echoing_a_different_goal_or_property_is_not_full_verification():
+    for step in (dict(property="power", goal=True), dict(property="channel_power", goal=False),
+                 dict(property="power", goal=0), {}, None):
+        j = journal()
+        j["initial"]["changes"] = [step]
+        assert classify("verified", j, "a", [(0, item("a"))]) == "unresolved"
+    receipt = item("a")
+    assert classify("verified", journal(2), "a", [(0, receipt), (0, receipt)]) == "unresolved"
+    assert classify("verified", journal(2), "a", [(2, item("a", 2)), (0, receipt)]) == "changed"
+
+
+def test_partial_receipts_are_counted_only_for_bound_children():
+    started = dict(status="started", message=item("a", 1)["message"])
+    rows = [(0, item("a")), (1, started), (2, {"status": "private"}), (4, item("a", 4))]
+    assert partial_evidence(journal(3), "a", rows) == (1, 0, 0, 1, 2)
+    assert partial_evidence(journal(3), "b", rows) == (0, 0, 0, 0, 4)
+    assert partial_evidence(journal(3), "a", rows + [rows[0]]) == (0, 0, 0, 1, 4)
+    assert partial_evidence(journal(3), "a", [(0, None), (1, {"status": []})]) == (0, 0, 0, 0, 2)
 
 
 def test_missing_ledger_never_created(tmp_path):
@@ -117,6 +138,10 @@ def test_bound_history_separates_scheduled_and_direct_and_does_not_leak_ids(tmp_
     assert ledger.read_bytes() == before
     assert "private" not in json.dumps(rows)
     assert sum(r["field_units"]["covered_runs"] for r in rows) == 1
+    pending, = [r for r in rows if r["result"] == "unresolved"]
+    assert pending["partial_evidence"] == [dict(runs=1, confirmed_power=0, confirmed_position=0,
+                                              confirmed_contact=0, started_only=0, other_unverified=0)]
+    assert all("partial_evidence" not in r for r in rows if r is not pending)
     counts = {(r["source"], r["result"]): (r["runs"], r["timed_runs"]) for r in rows}
     assert counts == {("message", "changed"): (2, 1), ("message", "already_at_goal"): (1, 1),
                       ("message", "unresolved"): (1, 0), ("scheduled", "changed"): (1, 1)}
