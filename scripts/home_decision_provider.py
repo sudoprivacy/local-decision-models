@@ -241,6 +241,7 @@ class Scorer:
     utterance_readouts = None
     utterance_tokenizer = None
     channel_readouts = None
+    lamp_task_readouts = None
 
     def __init__(self, args):
         from home_brightness_preview import BrightnessPreview
@@ -264,15 +265,21 @@ class Scorer:
 
             self.utterance_readouts = [load_veto(path, digest) for path, digest in zip(paths, digests, strict=True)]
             self.utterance_tokenizer = AutoTokenizer.from_pretrained(str(args.base_model), local_files_only=True)
-        channel_paths = getattr(args, "channel_review", None)
-        channel_hashes = getattr(args, "channel_review_sha256", None)
-        if channel_paths is not None or channel_hashes is not None:
-            from home_channel_task_probe import load_channel_views
+        task_digests = set()
+        for option, destination in (("channel_review", "channel_readouts"), ("lamp_task_veto", "lamp_task_readouts")):
+            paths = getattr(args, option, None)
+            digests = getattr(args, option + "_sha256", None)
+            if paths is None and digests is None:
+                continue
+            from home_action_completeness import load_task_views
 
             required = ("score_request_purpose", "ground_room_panel", "member_adapter", "relation_members")
             if self.utterance_readouts is None or not all(getattr(args, name, None) for name in required):
-                raise ValueError("Channel review needs the original attributed purpose and room adapters")
-            self.channel_readouts = load_channel_views(channel_paths or (), channel_hashes or ())
+                raise ValueError("Task review needs the original attributed purpose and room adapters")
+            if task_digests.intersection(digests or ()):
+                raise ValueError("Contact and lamp task projections must be distinct")
+            setattr(self, destination, load_task_views(paths or (), digests or ()))
+            task_digests.update(digests)
         self.engine = None
         self.last_use = 0
         self.brightness = BrightnessPreview(args.demo_database)
@@ -702,9 +709,13 @@ class Scorer:
             reviewed = review_power(advice, features, self.power_veto, self.utterance_readouts)
             reviewed = review_single_pause(reviewed, features, self.power_veto, room["devices"])
             if self.channel_readouts is not None:
-                from home_channel_task_probe import review_channel_advice
+                from home_action_completeness import review_channel_advice
 
                 reviewed = review_channel_advice(reviewed, features, self.channel_readouts)
+            if self.lamp_task_readouts is not None:
+                from home_action_completeness import review_lamp_advice
+
+                reviewed = review_lamp_advice(reviewed, features, self.lamp_task_readouts)
             return reviewed
         return advice
 
@@ -1017,6 +1028,9 @@ def main():
     parser.add_argument("--channel-review", nargs=3, type=Path,
                         help="Opt into single-channel review with purpose, last-token and mean-token projections")
     parser.add_argument("--channel-review-sha256", nargs=3, help="Pinned contact review digests in feature order")
+    parser.add_argument("--lamp-task-veto", nargs=3, type=Path,
+                        help="Abstain on incomplete lamp power proposals using three frozen purpose views")
+    parser.add_argument("--lamp-task-veto-sha256", nargs=3, help="Pinned lamp task digests in feature order")
     parser.add_argument("--demo-database", type=Path, default=Path("/cache/brightness-preview.sqlite3"))
     parser.add_argument("--idle-seconds", type=int, default=900,
                         help="Seconds before releasing the checkpoint. Zero loads it at startup and keeps it resident.")

@@ -2,7 +2,8 @@ from copy import deepcopy
 
 import numpy as np
 import pytest
-from home_channel_task_probe import fit, reject_one_step, review_channel_advice, samples
+from home_action_completeness import reject_one_step, review_channel_advice
+from home_channel_task_probe import fit, samples
 
 
 def test_balanced_and_disjoint_and_never_train_on_reserved():
@@ -37,3 +38,28 @@ def test_three_views_only_abstain_with_a_majority():
         review_channel_advice(plan, [], views)
     for skip in ({"action": "read"}, {"action": "turn_on"}, {"action": "close_contact", "members": ["a"]}):
         assert review_channel_advice(skip, [], views) is skip
+
+
+@pytest.mark.parametrize("action", ["turn_on", "turn_off"])
+@pytest.mark.parametrize("group", [True, False])
+def test_lamp_veto_only_abstains_and_discards_indexed_members(action, group):
+    from home_action_completeness import review_lamp_advice
+
+    x = np.ones((3, 4096))
+    views = fit(np.stack([-x, x]), ["single", "other"])
+    plan = {"mode": "advice", "target": "group" if group else "a", "action": action, "model": "test",
+            "observed_at": "synthetic", "inference_ms": 22, "executed": False}
+    if group:
+        plan.update(members=["a", "b"], group="synthetic")
+    before = deepcopy(plan)
+    veto = review_lamp_advice(plan, [x], views)
+    assert veto["action"] == "clarify" and veto["target"] is None and not veto["executed"]
+    assert "members" not in veto and "group" not in veto and plan == before
+    assert review_lamp_advice(plan, [-x], views) is plan
+    for other in ("open_contact", "keep", "close_contact", "dim", "run_scene", "future_rule", "read"):
+        keep = {**plan, "action": other}
+        assert review_lamp_advice(keep, [], views) is keep
+    with pytest.raises(ValueError):
+        review_lamp_advice(plan, [], views)
+    with pytest.raises(ValueError):
+        review_lamp_advice({**plan, "executed": True}, [x], views)

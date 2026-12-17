@@ -1,7 +1,6 @@
 """Learn a veto for incomplete contact proposals from frozen 9B features, offline only."""
 
 from home_power_speech_probe import fit as fit_balanced
-from home_power_speech_probe import flags_reported, margins
 
 
 def _pairs(held):
@@ -67,41 +66,3 @@ def samples(reserved=()):
 def fit(features, labels):
     encoding = {"single": "direct", "other": "relay"}
     return fit_balanced(features, [encoding[tag] for tag in labels])
-
-
-def reject_one_step(features, readouts):
-    return flags_reported(margins(features, readouts))
-
-
-def load_channel_views(paths, digests):
-    """Load the three pinned projections in purpose, last-token, mean-token order."""
-    import numpy as np
-    from pack_power_attribution import read_view
-
-    if len(paths) != 3 or len(digests) != 3 or len(set(digests)) != 3:
-        raise ValueError("Expected three distinct pinned contact views")
-    result = []
-    for path, digest in zip(paths, digests, strict=True):
-        center, weight = read_view(path, digest)
-        for array in (center, weight):
-            if array.shape != (4096,) or array.dtype != np.float64 or not np.isfinite(array).all():
-                raise ValueError("Invalid contact projection")
-            array.setflags(write=False)
-        if not np.any(weight):
-            raise ValueError("Empty contact projection")
-        result.append((center, weight))
-    return tuple(result)
-
-
-def review_channel_advice(proposal, captured, readouts):
-    """May abstain from one channel proposal, but never supplies a target or action."""
-    if proposal["action"] not in ("close_contact", "open_contact") or not proposal.get("room_contact"):
-        return proposal
-    if (proposal.get("mode") != "advice" or proposal.get("executed") is not False
-            or proposal.get("target") in (None, "group") or proposal.get("members")
-            or len(captured) != 1 or captured[0].shape != (3, 4096)):
-        raise ValueError("Expected one unexecuted proposal and a matching purpose feature")
-    if not reject_one_step(captured[0], readouts):
-        return proposal
-    return {**{k: proposal[k] for k in ("mode", "model", "observed_at", "executed", "inference_ms")},
-            "target": None, "action": "clarify"}

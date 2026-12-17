@@ -3,7 +3,7 @@ from unittest.mock import Mock
 
 import numpy as np
 import pytest
-from home_channel_task_probe import load_channel_views
+from home_action_completeness import load_task_views
 from home_room_selection import select_power_group
 
 
@@ -20,18 +20,18 @@ def store(tmp_path, *, n=4096, dtype=np.float64, last=3):
 
 def test_load_pins_all_views_in_order(tmp_path):
     paths, digests = store(tmp_path)
-    views = load_channel_views(paths, digests)
+    views = load_task_views(paths, digests)
     assert [v[1][0] for v in views] == [1, 2, 3]
     assert all(not a.flags.writeable for view in views for a in view)
     for inputs in ((paths, digests[::-1]), (paths[:-1], digests), (paths, []), (paths, digests[:1] * 3)):
         with pytest.raises(ValueError):
-            load_channel_views(*inputs)
+            load_task_views(*inputs)
 
 
 @pytest.mark.parametrize("invalid", [{"n": 64}, {"dtype": np.float32}, {"last": 0}, {"last": np.nan}])
 def test_invalid_channel_projections_rejected(tmp_path, invalid):
     with pytest.raises(ValueError):
-        load_channel_views(*store(tmp_path, **invalid))
+        load_task_views(*store(tmp_path, **invalid))
 
 
 ROOM = {"devices": [
@@ -76,8 +76,9 @@ def test_provider_rejects_unpaired_configuration():
 
     from home_decision_provider import Scorer
 
-    for option in ({"channel_review": ["a", "b", "c"]}, {"channel_review_sha256": ["a", "b", "c"]}):
-        with pytest.raises(ValueError, match="Channel review needs"):
+    for key in ("channel_review", "channel_review_sha256", "lamp_task_veto", "lamp_task_veto_sha256"):
+        option = {key: ["a", "b", "c"]}
+        with pytest.raises(ValueError, match="Task review needs"):
             Scorer(SimpleNamespace(**option))
 
 
