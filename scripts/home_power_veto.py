@@ -10,6 +10,7 @@ class AttributedPower(NamedTuple):
     base: tuple
     centers: object
     weights: object
+    pause: tuple | None = None
 
 
 def load_veto(path, expected, *, allow_attribution=False):
@@ -20,15 +21,20 @@ def load_veto(path, expected, *, allow_attribution=False):
         raise ValueError("Frozen purpose projection mismatch")
     with np.load(BytesIO(payload), allow_pickle=False) as data:
         fields = sorted(data.files)
-        attributed = allow_attribution and fields == ["center", "speech_centers", "speech_weights", "weights"]
+        speech_fields = ["center", "speech_centers", "speech_weights", "weights"]
+        interrupted = fields == sorted([*speech_fields, "pause_centers", "pause_weights"])
+        attributed = allow_attribution and (fields == speech_fields or interrupted)
         if not attributed and fields != ["center", "weights"]:
             raise ValueError("Expected a centered four-class projection")
         center, weights = data["center"], data["weights"]
         if attributed:
             speech = data["speech_centers"], data["speech_weights"]
+        pause = (data["pause_centers"], data["pause_weights"]) if interrupted else None
     arrays = [(center, (4096,)), (weights, (4096, 4))]
     if attributed:
         arrays.extend((view, (3, 4096)) for view in speech)
+    if pause is not None:
+        arrays.extend((view, (3, 4096)) for view in pause)
     for a, shape in arrays:
         if a.shape != shape or a.dtype != np.float64 or not np.isfinite(a).all():
             raise ValueError("Invalid frozen purpose projection")
@@ -36,22 +42,44 @@ def load_veto(path, expected, *, allow_attribution=False):
     if attributed:
         if not np.any(speech[1] != 0, axis=1).all():
             raise ValueError("Empty speech projection")
-        return AttributedPower((center, weights), *speech)
+        if pause is not None and not np.any(pause[1] != 0, axis=1).all():
+            raise ValueError("Empty pause projection")
+        return AttributedPower((center, weights), *speech, pause)
     return center, weights
 
 
 def reported_speech(features, readout):
     """Only veto a proposed power action. Never infer direction, membership or consent."""
+    return _majority(features, readout.centers, readout.weights)
+
+
+def _majority(features, centers, weights):
     import numpy as np
     from home_power_purpose_probe import normalized
 
     if features.shape != (3, 4096):
         raise ValueError("Speech attribution requires all three purpose views")
-    rows = normalized(features, readout.centers)
-    votes = (rows * readout.weights).sum(axis=1)
+    rows = normalized(features, centers)
+    votes = (rows * weights).sum(axis=1)
     if not np.isfinite(votes).all():
         raise ValueError("Invalid speech projection")
     return np.count_nonzero(votes > 0) >= 2
+
+
+def review_single_pause(advice, captured, readout, devices):
+    """Apply a withdrawal veto only to a surviving proposal for one known lamp."""
+    if (not isinstance(readout, AttributedPower) or readout.pause is None
+            or advice["action"] not in ("turn_on", "turn_off")
+            or advice.get("target") in (None, "group") or advice.get("members")):
+        return advice
+    if not any(d["product_type"] == 3 and d["label"] == advice["target"] for d in devices):
+        return advice
+    if advice.get("mode") != "advice" or advice.get("executed") is not False or len(captured) != 1:
+        raise ValueError("Expected unexecuted single-lamp advice and one purpose feature")
+    if not _majority(captured[0], *readout.pause):
+        return advice
+    return {**{k: advice[k] for k in ("mode", "model", "observed_at", "executed", "inference_ms")},
+            "target": None, "action": "clarify"}
 
 
 @contextmanager

@@ -683,9 +683,10 @@ class Scorer:
             advice = reviewed or advice
             advice["inference_ms"] += extra_ms
         if purpose_review:
-            from home_power_veto import review_power
+            from home_power_veto import review_power, review_single_pause
 
-            return review_power(advice, features, self.power_veto, self.utterance_readouts)
+            reviewed = review_power(advice, features, self.power_veto, self.utterance_readouts)
+            return review_single_pause(reviewed, features, self.power_veto, room["devices"])
         return advice
 
     def observed_power(self, text, obs):
