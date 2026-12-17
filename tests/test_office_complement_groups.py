@@ -44,3 +44,22 @@ def test_exact_subset_is_rebuilt_from_current_inventory_before_acting():
             members({**decision, **change}, {"devices": lamps}, grant)
     with pytest.raises(ValueError):
         members(decision, {"devices": lamps}, {})
+
+
+@pytest.mark.parametrize("action", ["turn_on", "turn_off"])
+def test_room_scope_uses_live_inventory_for_expansion_veto(action):
+    check = members.__globals__["whole_room_extras"]
+    names = ["边柜灯-１", "边柜灯-2", "阅读灯", "投射灯"]
+    devices = [dict(product_type=3, label=str(i), display_name=name) for i, name in enumerate(names)]
+    snapshot = {"devices": devices + [dict(label="relay", product_type=7)]}
+    proposal = dict(action=action, members=["0", "1", "2", "3"])
+    assert check(proposal, snapshot, "先处理所有边柜灯") == names[2:]
+    assert check(proposal, snapshot, "阅读灯处理一下") == [names[0], names[1], names[3]]
+    assert check(proposal, snapshot, "全部灯") == []
+    assert check(proposal, snapshot, "边柜灯、阅读灯和投射灯一起") == []
+    assert check(dict(proposal, members=["0", "1"]), snapshot, "先处理所有边柜灯") == []
+    assert check(dict(proposal, action="open_contact"), snapshot, "触点操作") == []
+    assert check(proposal, snapshot, "所有灯带") == []  # No catalog entity with that name.
+    assert check(dict(proposal, members=["0", "1"]), {"devices": devices[:2]}, "先处理所有边柜灯") == []
+    with pytest.raises(ValueError):
+        check(proposal, snapshot, None)

@@ -541,6 +541,56 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
         self.assertEqual(len(set(child for _,child in seen)), len(expected))
         self.assertEqual(model.invoke.call_count, 1 if room_score else len(names))
 
+    def test_room_family_cannot_expand_to_all_before_offer_or_on_a_saved_plan(self):
+        from datetime import UTC, datetime
+        from unittest.mock import Mock
+        from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
+        from langgraph.checkpoint.memory import InMemorySaver
+        from langgraph.graph import END, START, MessagesState, StateGraph
+
+        ns = self.route.__globals__
+        names = ["展台灯1", "顶灯", "展台灯2", "壁灯"]
+        policy = dict(actor="test-user", thread="test-thread", room_advice=True, room_batch_control=True,
+                      room_named_lamp_control=True, web_score_key_file="test-key")
+        self.binding.write_text(json.dumps(policy))
+        rows = [dict(label=str(i), display_name=name, online=True, product_type=3, state={"power": False})
+                for i, name in enumerate(names)]
+        snap = dict(devices=rows, observed_at=datetime.now(UTC).isoformat())
+        raw = "把所有展台灯都打开吧"
+        model = Mock(model_name="home-decision-9b", openai_api_base="http://127.0.0.1:18769/v1")
+        decision = dict(mode="advice", executed=False, model="home-decision-9b", observed_at=snap["observed_at"],
+                        inference_ms=10, target="group", action="turn_on", group="全部灯具",
+                        members=[row["label"] for row in rows])
+        model.invoke.return_value = AIMessage(content=json.dumps(decision))
+        graph = StateGraph(MessagesState)
+        def handle(state):
+            return {"messages": self.route(SimpleNamespace(model=model, state=state)).result}
+        graph.add_node("test", handle)
+        graph.add_edge(START, "test")
+        graph.add_edge("test", END)
+        app = graph.compile(checkpointer=InMemorySaver())
+        denied = Mock(side_effect=AssertionError("Expanded scope must stop before a write"))
+        with patch.dict(ns, read_status=Mock(return_value=snap), group_lamp_observations=denied,
+                        request_lamp=denied, dispatch_lamp_group=denied):
+            answer = app.invoke({"messages": [HumanMessage(content=raw, id="m1")]},
+                                {"configurable": {"thread_id": "test-thread"}})
+            model.invoke.assert_called_once()
+            system, user = model.invoke.call_args.args[0]
+            self.assertIsInstance(system, SystemMessage)
+            self.assertEqual(raw, user.content)
+            self.assertFalse(answer.get("__interrupt__"))
+            first = answer["messages"][-1].content
+            self.assertIn("没有发送指令", first)
+            self.assertIn("顶灯", first)
+            self.assertIn("壁灯", first)
+            plan = dict(text=raw, action="turn_on", group="全部灯具", decision_source="room",
+                        members=[dict(label=row["label"], name=row["display_name"]) for row in rows])
+            request = SimpleNamespace(model=model)
+            second = ns["execute_room_batch"](request, policy, "previous", [], reviewed_plan=plan)
+            self.assertEqual(first, second.result[0].content)
+            model.invoke.assert_called_once()
+            denied.assert_not_called()
+
     def test_native_employee_group_needs_no_confirmation_when_every_member_is_already_at_goal(self):
         from copy import deepcopy
         from datetime import UTC, datetime, timedelta

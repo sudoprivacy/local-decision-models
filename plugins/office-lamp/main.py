@@ -1430,7 +1430,12 @@ def _execute_room_batch(request, policy, reference, history, plan, timing, start
                 batch.finish(db, code, "held")
                 return chat_reply("确认时未取得新的房间读数，整批未发送。")
             try:
-                refreshed = batch.members({**plan, "members": labels}, snapshot, policy)
+                decision = {**plan, "members": labels}
+                refreshed = batch.members(decision, snapshot, policy)
+                extras = batch.whole_room_extras(decision, snapshot, employee_text)
+                if extras:
+                    batch.finish(db, code, "held")
+                    return chat_reply(batch.scope_message(extras))
                 if refreshed != targets:
                     raise ValueError("Group membership changed")
                 lights = plan["action"] in ("turn_on", "turn_off")
@@ -2339,6 +2344,9 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
 
             try:
                 targets = batch.members(result, snapshot, policy)
+                extras = batch.whole_room_extras(result, snapshot, text)
+                if extras:
+                    return chat_reply(batch.scope_message(extras), history_read=True)
             except (KeyError, TypeError, ValueError):
                 return chat_reply("这组设备的授权、成员或在线状态尚未全部核实，未发送批量指令。")
             plan = {"group": result["group"], "action": action, "members": targets, "text": text}

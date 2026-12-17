@@ -79,6 +79,42 @@ def selected_lamps(group, rows):
     return {label for i, (label, _) in enumerate(inventory) if bits & (1 << i)}
 
 
+def whole_room_extras(decision, snapshot, raw):
+    """Veto an all-lamp expansion that conflicts with catalog names in the user turn.
+
+    Applies to direct room batches after a model decision. It cannot choose a
+    different target or authorize anything. Scenes have their own exact plans.
+    """
+    from unicodedata import normalize
+
+    if decision["action"] not in ("turn_on", "turn_off"):
+        return []
+    lamps = [r for r in snapshot["devices"] if r["product_type"] == 3]
+    if len(lamps) < 2 or {r["label"] for r in lamps} != set(decision["members"]):
+        return []
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("Original group request required")
+    utterance = normalize("NFKC", raw).casefold()
+    names = [r["display_name"] for r in lamps]
+    referents = {}
+    for name in names:
+        alias = normalize("NFKC", name).casefold()
+        referents.setdefault(alias, set()).add(name)
+        family = re.sub(r"[\s_-]*[0-9]+$", "", alias).strip()
+        if family and family != alias:
+            referents.setdefault(family, set()).add(name)
+    mentioned = set()
+    for term, members_in_catalog in referents.items():
+        if term and term in utterance:
+            mentioned.update(members_in_catalog)
+    return [name for name in names if name not in mentioned] if mentioned else []
+
+
+def scope_message(extra):
+    return ("模型选中了全部灯具，还会操作「" + "」「".join(extra)
+            + "」。本次没有发送指令。请分别点名要操作的灯，或明确要求操作整屋灯具。")
+
+
 def members(decision, snapshot, policy):
     """Resolve every selected label or reject the whole group before suggesting it."""
     action = decision["action"]
