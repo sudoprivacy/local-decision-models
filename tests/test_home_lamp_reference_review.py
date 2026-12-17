@@ -137,6 +137,36 @@ def test_identifiers_cannot_expand_to_a_numbered_family(raw):
     assert run(PAIR, ["many", "direct"], raw=raw)[0]["action"] == "clarify"
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("sibling", ["l1", "l2"])
+def test_an_unnumbered_group_cannot_be_split_by_inventory_order(reverse, sibling):
+    lamps = [{"label": k, "product_type": 3, "display_name": name}
+             for k, name in zip(("l1", "t", "l2", "f"), ("吊灯1", "台灯", "吊灯2", "落地灯"), strict=True)]
+    if reverse:
+        lamps.reverse()
+    original = "吊灯别动，其他灯都关了"
+    wrong = {**PAIR, "members": ["t", "f", sibling]}
+    result, called = run(wrong, ["many", "direct"], room={"devices": lamps}, raw=original)
+    assert called and result["action"] == "clarify" and "members" not in result and not result["executed"]
+    right = {**PAIR, "members": ["t", "f"]}
+    assert run(right, ["many", "direct"], room={"devices": lamps}, raw=original)[0] == {
+        **right, "inference_ms": 30}
+
+
+@pytest.mark.parametrize("name", ["走廊灯1", "一号走廊灯", "走廊灯一"])
+def test_excluding_an_identified_sibling_still_allows_the_rest(name):
+    raw = f"{name}不动，其他灯打开"
+    assert not lamp_group_conflicts(raw, LAMPS, {"b", "c"})
+    assert lamp_group_conflicts(raw, LAMPS, {"a", "c"})
+
+
+def test_one_name_cannot_be_used_to_pick_one_of_two_unnamed_siblings():
+    lamps = [*LAMPS, {"label": "d", "display_name": "走廊灯3", "product_type": 3}]
+    assert lamp_group_conflicts("除了走廊灯1其他都关了", lamps, {"b", "c"})
+    assert not lamp_group_conflicts("除了走廊灯1其他都关了", lamps, {"b", "c", "d"})
+    assert not lamp_group_conflicts("走廊灯1和走廊灯2别动，其他灯都关了", lamps, {"c", "d"})
+
+
 def test_compound_word_after_arabic_suffix_does_not_extend_a_registered_id():
     for text, conflict in (("走廊灯1和走廊灯2一块儿关掉", False), ("走廊灯1和走廊灯22一块儿关掉", True),
                            ("把走廊灯2一块儿关掉", True), ("走廊灯1和走廊灯十一块儿关掉", True)):

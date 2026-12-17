@@ -45,6 +45,11 @@ SPECIAL = {
 ROOM_INVENTORY = ("room", "list_devices")
 
 
+def _lamp_family(name):
+    """Use the same inventory definition for proposing and verifying groups."""
+    return re.sub(r"[\s_-]*[0-9]+$", "", name).strip()
+
+
 def room_power_groups(snapshot):
     """Named sets from the registered inventory; keep offline members visible."""
     devices = snapshot["devices"]
@@ -56,7 +61,7 @@ def room_power_groups(snapshot):
     families = {}
     for row in devices:
         if row["product_type"] == 3 and row.get("display_name"):
-            name = re.sub(r"[\s_-]*[0-9]+$", "", row["display_name"]).strip()
+            name = _lamp_family(row["display_name"])
             if name:
                 families.setdefault("全部" + name, []).append(row)
     groups.update({name: group for name, group in families.items() if name not in groups})
@@ -177,7 +182,22 @@ def lamp_group_conflicts(text, lamps, members, *, tokenizer=None):
             aliases.add("办公室演示灯")
         if any(name and name in text for name in aliases):
             named.add(row["label"])
-    return len(named.intersection(members)) == 1
+    if len(named.intersection(members)) == 1:
+        return True
+    # Swapping two unnamed siblings must not change the chosen effect.
+    # A catalog position cannot identify one member of a numbered family.
+    # Check only the proposed partition, never substitute a group or action.
+    unnamed = {}
+    for row in lamps:
+        label = row["label"]
+        if label in named:
+            continue
+        family = _lamp_family(row.get("display_name") or label)
+        if family:
+            included = label in members
+            if unnamed.setdefault(family, included) != included:
+                return True
+    return False
 
 
 def lamp_reference_review(text, lamps, *, read_only=False, group=False):
