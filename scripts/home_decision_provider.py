@@ -595,7 +595,14 @@ class Scorer:
         def members(raw, names, *, direction=None):
             from home_room_selection import lamp_member_question, lamp_relation_vote, lamp_scope_vote
 
-            choose_direction = choose if direction is None else lambda *_: (direction(), 0)
+            def choose_direction(*spec):
+                answer, cost = choose(*spec) if direction is None else (direction(), 0)
+                if not getattr(self.args, "review_unclear_lamp_direction", False):
+                    return answer, cost
+                from home_room_selection import review_unclear_direction
+
+                return review_unclear_direction(raw, answer, cost, paired)
+
             if getattr(self.args, "relation_members", False):
                 bound = [row.get("display_name", row["label"]) for row in snapshot["devices"]
                          if row["product_type"] == 3 and row.get("demo_lamp") is True]
@@ -1027,6 +1034,8 @@ def main():
                         help="Score a named lamp reference only when the member model needs one")
     parser.add_argument("--batch-group-direction", action="store_true",
                         help="Score group device class and uniform lamp power direction together")
+    parser.add_argument("--review-unclear-lamp-direction", action="store_true",
+                        help="Use two further model votes on an unclear uniform power direction")
     parser.add_argument("--batch-kelvin-roles", action="store_true",
                         help="Score the two independent Kelvin questions in one model forward.")
     parser.add_argument("--score-room-reads-together", action="store_true",
@@ -1055,6 +1064,10 @@ def main():
         parser.error("--member-adapter requires --purpose-adapter and replaces --score-lamp-members")
     if (args.scope_only_members or args.relation_members) and not args.member_adapter:
         parser.error("Lamp scope scoring requires --member-adapter")
+    if args.review_unclear_lamp_direction and not (args.batch_group_direction and args.relation_members
+                                                  and args.utterance_veto and args.ground_room_panel
+                                                  and args.score_request_purpose):
+        parser.error("Direction review requires batched group direction, attribution, grounding and purpose")
     if args.batch_kelvin_roles and not args.ground_room_kelvin:
         parser.error("--batch-kelvin-roles requires --ground-room-kelvin")
     if args.ground_room_kelvin and not args.score_request_purpose:
