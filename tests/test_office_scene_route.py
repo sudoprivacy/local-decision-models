@@ -15,6 +15,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from test_office_scene_ingress import paired_scene_service as paired_scene_service
 from test_office_scene_plan import site
 
 
@@ -67,6 +68,8 @@ def employee_room(site, tmp_path, monkeypatch, request):
     raw = "  按之前存的收工场景办吧  "
     if getattr(request, "param", None) == "catalog_name":
         raw = recipe["name"]
+    if getattr(request, "param", None) == "scene_request":
+        raw = f"  咱们{recipe['name']}吧  "
     user = HumanMessage(content=raw, id="fixture-turn")
     model = Mock(model_name="home-decision-9b", openai_api_base="http://127.0.0.1:18769/v1")
     control.model = model
@@ -832,6 +835,129 @@ def test_local_name_review_preserves_field_and_member_checks(employee_room, monk
     else:
         assert len(room.writes) == 12 and result.response_metadata["office_scene"]["at_goal"] == 15
         assert "scene_name_model" in result.response_metadata["office_room_timing"]
+        app.route(request, ctx)
+        assert len(room.writes) == 12 and len(reviews) == 1
+
+
+@pytest.mark.parametrize("employee_room", ["scene_request"], indirect=True)
+@pytest.mark.parametrize("case", ["direct", "relay", "later", "legacy"])
+def test_employee_command_through_ingress_and_provider(employee_room, paired_scene_service, monkeypatch, case):
+    import employee_scene_plugin as app
+    from employee_scene_plugin.office_scene_plan import direct_approval_key
+    from langchain_core.messages import HumanMessage
+
+    room = employee_room
+    policy = enable_catalog_overlap(room)
+    entry, = policy["registered_scenes"]
+    policy["local_scene_command_review"] = True
+    policy["direct_scene_approvals"] = {entry["id"]: direct_approval_key(
+        policy, entry["id"], entry["revision"], entry["description"])}
+    room.binding.write_text(json.dumps(policy))
+    ingress, scorer, sdk = paired_scene_service
+    scorer.args = SimpleNamespace(scene_intent_adapter="fixture", purpose_adapter="fixture")
+    if case == "legacy":
+        monkeypatch.setattr(ingress, "RESIDENTIAL_SCHEMAS",
+                            ingress.RESIDENTIAL_SCHEMAS - {"residential.scene.command_review.v1"})
+    raw = f"  咱们{entry['name']}吧  "
+    calls = []
+
+    def vote(specs, role):
+        calls.append((role, len(specs)))
+        assert all(raw in state.values() for state, _, _ in specs)
+        if role == "scene_intent":
+            choices = [True]
+        elif role == "purpose":
+            choices = ["hold", "operate", "now", "self", "now"]
+            if case == "relay":
+                choices[3] = "relay"
+            elif case == "later":
+                choices[4] = "later"
+        elif entry["id"] in specs[0][2]:
+            choices = [entry["id"]]
+        elif "direct" in specs[0][2]:
+            choices = ["direct", entry["name"], "run", "plain"]
+        else:
+            actions = {"power": "turn_off", "position_percent": "position", "channel_power": "open_contact"}
+            choices = [actions[state["属性"]] for state, _, _ in specs]
+        assert all(choice in options for choice, (_, _, options) in zip(choices, specs, strict=True))
+        return iter(choices), 3
+
+    scorer.option_votes = vote
+    room.model.invoke.side_effect = sdk.invoke
+    ctx = Mock()
+    request = SimpleNamespace(model=room.model, state={"messages": [HumanMessage(content=raw, id="through-http")]})
+    result = app.route(request, ctx)
+    expected = [("scene_intent", 1), ("default", 1), ("default", 4)]
+    if case != "legacy":
+        expected.append(("purpose", 5))
+    if case == "direct":
+        expected.extend([("default", 4), ("default", 12)])
+        assert result.result[0].response_metadata["office_scene"]["at_goal"] == 15, calls
+        assert len(room.writes) == 12
+        app.route(request, ctx)
+        assert len(room.writes) == 12
+    else:
+        assert not room.writes
+    assert not ctx.model_factory.get_chat_model.called and not room.questions
+    assert calls == expected
+
+
+@pytest.mark.parametrize("employee_room", ["scene_request"], indirect=True)
+@pytest.mark.parametrize("change", [
+    {}, {"purpose": "unresolved"}, {"purpose": "hold"}, {"purpose": "text"}, {"purpose": "rule"},
+    {"scene_id": "foreign"}, {"executed": True}, {"mode": "execution"}, {"model": "other"},
+    {"revision": "0" * 64}, {"inference_ms": True}, {"inference_ms": -1}, {"execute": True},
+    "malformed", "member_veto", "no_grant",
+])
+def test_ordered_scene_request_is_bound_to_the_grant_and_cannot_retry_through_the_mentor(
+        employee_room, monkeypatch, change):
+    import employee_scene_plugin as app
+    from employee_scene_plugin.office_scene_plan import catalog, direct_approval_key
+    from langchain_core.messages import AIMessage, HumanMessage
+
+    room = employee_room
+    policy = enable_catalog_overlap(room)
+    entry, = policy["registered_scenes"]
+    policy["local_scene_command_review"] = True
+    if change != "no_grant":
+        policy["direct_scene_approvals"] = {entry["id"]: direct_approval_key(
+            policy, entry["id"], entry["revision"], entry["description"])}
+    room.binding.write_text(json.dumps(policy))
+    raw = f"  咱们{entry['name']}吧  "
+    ctx = Mock()
+    room.bad_vote = change == "member_veto"
+    delegate = room.model.invoke.side_effect
+    reviews = []
+
+    def invoke(messages, **kwargs):
+        assert messages[1].content == raw
+        schema, payload = messages[0].content.split("\n", 1)
+        if schema == "residential.scene.catalog.v1":
+            return catalog_response(entry, raw, messages)
+        if schema == "residential.scene.command_review.v1":
+            assert not room.writes
+            reviews.append(json.loads(payload))
+            response = dict(mode="advice", model="home-decision-9b", executed=False, inference_ms=4,
+                            scene_id=entry["id"], revision=catalog(policy)["revision"], purpose="operate")
+            if isinstance(change, dict):
+                response.update(change)
+            return AIMessage(content="{" if change == "malformed" else json.dumps(response))
+        return delegate(messages, **kwargs)
+
+    room.model.invoke.side_effect = invoke
+    monkeypatch.setattr(app, "scoped_advice", Mock(side_effect=AssertionError("no generic retry")))
+    request = SimpleNamespace(model=room.model, state={"messages": [HumanMessage(content=raw, id="local-command")]})
+    result = app.route(request, ctx)
+    assert reviews == ([] if change == "no_grant" else [{"catalog": catalog(policy), "scene_id": entry["id"]}])
+    assert not ctx.model_factory.get_chat_model.called and not room.questions
+    if change:
+        assert not room.writes
+        if change == {"purpose": "rule"}:
+            assert isinstance(result, app.office_booking.BookingTurn)
+    else:
+        output = result.result[0]
+        assert len(room.writes) == 12 and output.response_metadata["office_scene"]["at_goal"] == 15
+        assert "scene_command_model" in output.response_metadata["office_room_timing"]
         app.route(request, ctx)
         assert len(room.writes) == 12 and len(reviews) == 1
 

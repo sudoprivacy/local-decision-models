@@ -1971,8 +1971,12 @@ def local_scene_name_review(request, policy, text, entry):
     visible = catalog(policy)
     if text != entry["name"] or visible["scenes"].count(entry) != 1:
         return False
-    frame = "residential.scene.name_review.v1\n" + json.dumps(
-        {"catalog": visible, "scene_id": entry["id"]}, ensure_ascii=False)
+    result = _local_scene_review(request, text, entry, visible, "residential.scene.name_review.v1")
+    return None if result is None else result == "operate"
+
+
+def _local_scene_review(request, text, entry, visible, schema):
+    frame = schema + "\n" + json.dumps({"catalog": visible, "scene_id": entry["id"]}, ensure_ascii=False)
     try:
         answer = score_advice(request, frame, text)
     except BadRequestError as exc:
@@ -1986,7 +1990,32 @@ def local_scene_name_review(request, policy, text, entry):
             or vote["revision"] != visible["revision"] or vote["scene_id"] != entry["id"]
             or type(vote["inference_ms"]) is not int or vote["inference_ms"] < 0):
         return False
-    return vote["purpose"] == "operate"
+    return vote["purpose"] if isinstance(vote["purpose"], str) else "unresolved"
+
+
+def scene_request_purpose(request, policy, text, message, result, timings):
+    """Resolve a nominated command only for a site opting into the separate local protocol."""
+    if policy.get("local_scene_command_review") is True:
+        from .office_scene_plan import approved_directly, catalog
+
+        visible = catalog(policy)
+        entry, = (e for e in visible["scenes"] if e["id"] == result["scene_id"])
+        if text != entry["name"]:
+            stored, = (e for e in policy["registered_scenes"] if e["id"] == entry["id"])
+            approval = {"scene_id": entry["id"], "plan_revision": stored["revision"],
+                        "description": entry["description"]}
+            if (not registered_model(request, policy) or visible["revision"] != result["revision"]
+                    or not approved_directly(policy, approval) or text.count(entry["name"]) != 1
+                    or any(other["name"] in text for other in visible["scenes"] if other != entry)):
+                return "unresolved"
+            purpose = timed_call(timings, "scene_command_model", _local_scene_review, request, text,
+                                 entry, visible, "residential.scene.command_review.v1")
+            if (purpose not in {"operate", "help", "read", "rule", "text"}
+                    or not approved_directly(policy, approval) or catalog(policy) != visible):
+                return "unresolved"
+            return purpose
+    return scoped_operation(timed_call(timings, "scene_request_purpose", scoped_advice,
+                                       request, policy, text, message))[0]
 
 
 def initial_scene_vote(request, text, catalog):
@@ -2275,8 +2304,7 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
             from . import room_scene
             from .office_scene_plan import approved_directly
             if policy.get("scene_booking"):
-                purpose, _ = scoped_operation(timed_call(timings, "scene_request_purpose", scoped_advice,
-                                                         request, policy, text, message))
+                purpose = scene_request_purpose(request, policy, text, message, result, timings)
                 if purpose == "rule":
                     return office_booking.BookingTurn(policy, text, message, history)
                 if purpose != "operate":
