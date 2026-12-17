@@ -38,13 +38,14 @@ def _incomplete_clock(text, entity):
                 or _INVALID_MINUTE.search(text[entity.start:entity.end + 1]))
 
 
-def _present_reference(entity):
-    """A deictic 'now' is context for the planner, never a future clock option."""
+def _reference_only(entity, move_context):
+    """A relative reference can describe the request, not a proposed clock time."""
     values = entity.resolution.get("values", [])
-    return bool(values) and all(value.get("timex") == "PRESENT_REF" for value in values)
+    allowed = {"PRESENT_REF", "PAST_REF"} if move_context else {"PRESENT_REF"}
+    return bool(values) and all(value.get("timex") in allowed for value in values)
 
 
-def calendar_matches(text, reference):
+def calendar_matches(text, reference, *, move_context=False):
     from recognizers_date_time import recognize_datetime
 
     normalized, offsets = _calendar_input(text, reference)
@@ -66,11 +67,11 @@ def calendar_matches(text, reference):
             ),
         }
         for item in entities
-        if item.type_name == "datetimeV2.datetime" and not _present_reference(item)
+        if item.type_name == "datetimeV2.datetime" and not _reference_only(item, move_context)
     ]
 
 
-def _clock_alternatives(text, proposed, now):
+def _clock_alternatives(text, proposed, now, *, move_context=False):
     from recognizers_date_time import recognize_datetime
 
     entities = recognize_datetime(
@@ -78,7 +79,7 @@ def _clock_alternatives(text, proposed, now):
     )
     relevant = [
         e for e in entities
-        if e.type_name in {"datetimeV2.time", "datetimeV2.datetime"} and not _present_reference(e)
+        if e.type_name in {"datetimeV2.time", "datetimeV2.datetime"} and not _reference_only(e, move_context)
     ]
     if len(relevant) != 1:
         return set()
@@ -121,8 +122,8 @@ def future_instant(local, now):
     return None
 
 
-def dated_times(raw, now):
-    entities = calendar_matches(raw, now)
+def dated_times(raw, now, *, move_context=False):
+    entities = calendar_matches(raw, now, move_context=move_context)
     if len(entities) != 1:
         return ()
     instants = [datetime.fromisoformat(value) for value in entities[0]["times"]]
@@ -133,7 +134,7 @@ def dated_times(raw, now):
     if not instants or len({v.date() for v in instants}) != 1:
         return ()
     normalized_text, _ = _calendar_input(raw, now)
-    clocks = _clock_alternatives(normalized_text, instants[0], now)
+    clocks = _clock_alternatives(normalized_text, instants[0], now, move_context=move_context)
     normalized = sorted({v for v in instants if v.time() in clocks})
     if not normalized or any(v.second or future_instant(v, now) is None for v in normalized):
         return ()

@@ -317,6 +317,62 @@ def test_parallel_new_booking_keeps_both_independent_checks(plugin, mismatch):
     plan._REVIEW_SLOT.release()
 
 
+@pytest.mark.parametrize("case", ["move", "decline", "add", "wrong_ref", "missing", "multiple", "ambiguous"])
+def test_relative_past_reference_can_only_retime_an_identified_job(plugin, case):
+    from importlib import import_module
+
+    plan = import_module(f"{plugin.__name__}.booking_plan")
+    now = datetime(2030, 1, 2, 10, 5, tzinfo=ZoneInfo("Asia/Shanghai"))
+    scenes = [{"id": "close", "name": "闭馆", "description": "晚班"}]
+    clock = "明天六点" if case == "ambiguous" else "明天北京时间19:25"
+    raw = f"请把刚才预约的闭馆改到{clock}执行。"
+    jobs = [{"id": "job", "scene_id": "close", "local_time": "2030-01-03T18:15+08:00"}]
+    if case == "multiple":
+        jobs.append(dict(jobs[0], id="another"))
+    if case == "missing":
+        jobs.clear()
+    seen = []
+
+    def chat(messages, tools):
+        assert messages[-1] == {"role": "user", "content": raw}
+        names = {tool["function"]["name"] for tool in tools}
+        if not seen:
+            name, args = "add_run", {"scene_id": "close"}
+            if case != "add":
+                name = "replace_run"
+                args["booking_reference"] = "上周" if case == "wrong_ref" else "刚才预约的"
+        else:
+            name, args = ("handoff" if case == "decline" else "accept"), {}
+        assert name in names
+        seen.append(name)
+        return [{"type": "function", "function": {"name": name, "arguments": json.dumps(args)}}]
+
+    outcome, pending, proposal = plan.booking_time_turn(
+        raw, ("staff", "thread"), now, scenes, jobs, chat, parallel_review=True
+    )
+    if case == "move":
+        assert seen == ["replace_run", "accept"] and (outcome, pending) == ("propose", None)
+        assert proposal == plan.dated_proposal("move_booking", "job", "2030-01-03T19:25", scenes, jobs, now)
+    elif case == "ambiguous":
+        assert outcome == "clarify" and proposal is None and pending.target == "job"
+        assert pending.operation == "move_booking" and pending.original == raw
+    else:
+        assert (outcome, pending, proposal) == ("handoff", None, None)
+        assert len(seen) == (0 if case in ("missing", "multiple") else 2 if case == "decline" else 1)
+
+
+@pytest.mark.parametrize("raw", [
+    "刚才的闭馆改下", "把昨天下午三点的闭馆改到明天下午三点", "刚才的闭馆改到今天上午八点",
+    "刚刚订的闭馆改到明天下午三点或后天上午十点", "把刚才的闭馆改到明天十六点七十分",
+])
+def test_past_context_keeps_concrete_clocks_and_rejects_invalid_times(plugin, raw):
+    from importlib import import_module
+
+    dates = import_module(f"{plugin.__name__}.booking_dates")
+    now = datetime(2030, 1, 2, 10, 5, tzinfo=ZoneInfo("Asia/Shanghai"))
+    assert not dates.dated_times(raw, now, move_context=True)
+
+
 @pytest.mark.parametrize("reason", ["occupied", "old_job", "ambiguous", "opted_out", "no_time"])
 def test_no_speculative_call_when_ineligible(plugin, reason):
     from importlib import import_module

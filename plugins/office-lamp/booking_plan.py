@@ -278,12 +278,14 @@ def scope_target(calls, raw, scenes, bookings, chat):
     return None
 
 
-def _scope_booking(raw, owner, now, scenes, bookings, chat, times):
+def _scope_booking(raw, owner, now, scenes, bookings, chat, times, *, move_only=False):
     messages, tools = scope_request(raw, scenes, now)
     scope = scope_target(chat(messages, tools), raw, scenes, bookings, chat)
     if scope is None:
         return "handoff", None, None
     op, target = scope
+    if move_only and op != "move_booking":
+        return "handoff", None, None
     if len(times) == 2:
         snapshot, _ = _targets(scenes, bookings)[op, target]
         return "clarify", PendingTime(tuple(owner), raw, op, target, snapshot, times, now.tzinfo), None
@@ -482,6 +484,11 @@ def booking_time_turn(raw, owner, now, scenes, bookings, chat, *, pending=None, 
         if len(owner) != 2 or not all(isinstance(x, str) and x.strip() for x in owner):
             raise ValueError("missing conversation owner")
         times = dated_times(raw, now)
+        # A reference to when the employee made the booking (e.g. 刚才) can
+        # coexist with a new time. Never use the relaxed parse to create a job.
+        move_only = not times and len(bookings) == 1
+        if move_only:
+            times = dated_times(raw, now, move_context=True)
         if not times:
             return "handoff", None, None
         if parallel_review is True and len(times) == 1 and not bookings and _REVIEW_SLOT.acquire(blocking=False):
@@ -489,7 +496,7 @@ def booking_time_turn(raw, owner, now, scenes, bookings, chat, *, pending=None, 
                 return _parallel_create(raw, owner, now, scenes, chat, times)
             finally:
                 _REVIEW_SLOT.release()
-        outcome, waiting, proposal = _scope_booking(raw, owner, now, scenes, bookings, chat, times)
+        outcome, waiting, proposal = _scope_booking(raw, owner, now, scenes, bookings, chat, times, move_only=move_only)
     else:
         error = _state_error(pending, owner, now, scenes, bookings)
         if error:
