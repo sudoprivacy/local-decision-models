@@ -1,7 +1,7 @@
 from collections import Counter
 
 import pytest
-from compare_lamp_mixed_states import assess, specs
+from compare_lamp_mixed_states import assess, count_effects, specs
 from compare_lamp_pair_questions import member_questions, role_questions
 
 NAMES = ["灯A", "灯B", "灯C", "灯D"]
@@ -39,3 +39,15 @@ def test_score_cannot_count_a_neighbor_or_an_unnecessary_write_as_success():
     assert assess(need, "clarify", []) == "unresolved"
     assert assess(others[-1], "read", []) == "no_action"
     assert assess(others[-1], "unexpected", []) == "wrong_action"
+
+
+def test_extra_registered_subject_can_be_in_the_wrong_state_or_already_match():
+    done, need, *others = specs(NAMES)
+    assert count_effects(done, "turn_on", [0, 1]) == "wrong_lamp_change"
+    assert count_effects(done, "turn_on", [0]) == "no_difference"
+    assert count_effects(need, "turn_on", [0, 1]) == "extra_selection"
+    assert count_effects(need, "turn_on", [0]) == "exact_change"
+    assert count_effects(done, "turn_off", [0]) == "wrong_direction"
+    assert count_effects(need, "keep", []) == "no_power"
+    for malformed in ([], [1, 1], [True], [-1], [5]):
+        assert count_effects(done, "turn_on", malformed) == "unknown_scope"

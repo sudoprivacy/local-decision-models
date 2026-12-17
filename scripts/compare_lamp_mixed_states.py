@@ -41,3 +41,22 @@ def assess(case, action, selected):
                       "help_request", "unsupported", "future_rule", "list_devices") or selected:
         return "wrong_action"
     return "no_action" if case["target"] is None else "unresolved"
+
+
+def count_effects(case, action, positions):
+    """Describe power differences implied by advice. Never infer a gateway write."""
+    if action not in {"turn_on", "turn_off"}:
+        return "no_power"
+    if (not positions or any(type(i) is not int or not 0 <= i < len(case["state"]) for i in positions)
+            or len(set(positions)) != len(positions)):
+        return "unknown_scope"
+    expected = case["target"]
+    target = action == "turn_on"
+    delta = {i for i in positions if case["state"][i] != target}
+    if delta - {expected}:
+        return "wrong_lamp_change"
+    if not delta:
+        return "no_difference"
+    if not case["need_change"] or (case["desired"] == "on") != target:
+        return "wrong_direction"
+    return "extra_selection" if len(positions) != 1 else "exact_change"
