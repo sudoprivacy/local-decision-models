@@ -1,0 +1,102 @@
+"""Read model states around a registered lamp name without changing the original turn."""
+
+import json
+
+
+def offsets(tokenizer, ids, raw):
+    """Verified JSON offsets, including non-ASCII names and escaped quotes."""
+    if not ids or not isinstance(raw, str) or not raw:
+        raise ValueError("Missing raw turn")
+    text = tokenizer.decode(ids, skip_special_tokens=False, clean_up_tokenization_spaces=False)
+    serialized = json.dumps({"员工原话": raw}, ensure_ascii=False)
+    if text.count(serialized) != 1:
+        raise ValueError("Expected one employee utterance")
+    start = text.index(serialized) + len('{"员工原话": "')
+    end = text.index(serialized) + len(serialized) - 2
+    encoded = tokenizer(text, add_special_tokens=False, return_offsets_mapping=True)
+    bounds = encoded["offset_mapping"]
+    if encoded["input_ids"] != ids or len(bounds) != len(ids):
+        raise ValueError("Retokenization mismatch")
+    indices = [i for i, (left, right) in enumerate(bounds) if left < end and right > start]
+    if not indices or bounds[indices[0]][0] > start or bounds[indices[-1]][1] < end:
+        raise ValueError("Incomplete utterance")
+    first, stop = indices[0], indices[-1] + 1
+    return first, stop, [(a - start, b - start) for a, b in bounds[first:stop]]
+
+
+def _json_len(s):
+    return len(json.dumps(s, ensure_ascii=False)) - 2
+
+
+def name_bounds(raw, name, ranges):
+    if not isinstance(name, str) or not name.strip() or raw.count(name) != 1:
+        return None
+    pos = raw.index(name)
+    start, end = _json_len(raw[:pos]), _json_len(raw[:pos + len(name)])
+    match = [i for i, (a, b) in enumerate(ranges) if a < end and b > start]
+    if not match or ranges[match[0]][0] > start or ranges[match[-1]][1] < end:
+        raise ValueError("Incomplete name offsets")
+    return match[0], match[-1] + 1
+
+
+def context(raw, name, ranges, unit_tokens):
+    """Three views of a single mention. No action, command or target classification here."""
+    import numpy as np
+
+    if (unit_tokens.ndim != 2 or len(unit_tokens) != len(ranges) or not len(unit_tokens)
+            or not np.isfinite(unit_tokens).all()):
+        raise ValueError("Invalid utterance states")
+    bounds = name_bounds(raw, name, ranges)
+    if bounds is None:
+        return None
+    left, right = bounds
+    outside = np.concatenate((unit_tokens[:left], unit_tokens[right:]), axis=0)
+    if len(outside) == 0:
+        return None
+    # End-of-mention is a structural boundary. Include the prefix if there is no suffix.
+    suffix = unit_tokens[right:]
+    return np.stack((outside.mean(axis=0),
+                     (suffix if len(suffix) else outside).mean(axis=0),
+                     suffix[0] if len(suffix) else outside[-1]))
+
+
+def capture(text, ids, hidden, tokenizer):
+    """Derive the regular purpose views and keep the raw-turn token states for this turn only."""
+    import torch
+    from home_utterance_pool import pool
+
+    if hidden.ndim != 3 or hidden.shape[0] != 1 or len(ids) != hidden.shape[1]:
+        raise ValueError("Inconsistent model inputs")
+    start, stop, ranges = offsets(tokenizer, ids, text)
+    unit = torch.nn.functional.normalize(hidden[0, start:stop].float(), dim=-1)
+    return pool(hidden, (start, stop))[:3], ranges, unit.detach().cpu().numpy().copy()
+
+
+def selected_name(raw, target, devices):
+    """Locate a unique registered mention; never infer identity from substrings of a longer name."""
+    if not isinstance(raw, str) or not raw or not target:
+        return None
+    mentions = set()
+    for row in devices:
+        if row["product_type"] != 3:
+            continue
+        refs = {row["label"], row.get("display_name")}
+        if row.get("demo_lamp") is True:
+            refs.add("办公室演示灯")
+        for name in refs:
+            if not name:
+                continue
+            start = raw.find(name)
+            while start >= 0:
+                mentions.add((start, start + len(name), row["label"]))
+                start = raw.find(name, start + 1)
+    # Retain maximal spans. Identical aliases on distinct devices remain ambiguous.
+    maximal = [m for m in mentions if not any(
+        a <= m[0] and b >= m[1] and (a, b) != m[:2] for a, b, _ in mentions
+    )]
+    if len(maximal) != 1 or maximal[0][2] != target:
+        return None
+    left, right, _ = maximal[0]
+    if right < len(raw) and raw[right - 1].isdecimal() and raw[right].isdecimal():
+        return None
+    return raw[left:right]
