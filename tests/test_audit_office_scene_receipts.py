@@ -5,7 +5,15 @@ from contextlib import closing
 
 import pytest
 
-from scripts.audit_office_scene_receipts import classify, confirmed, phase_summary, summarize, timing
+from scripts.audit_office_scene_receipts import (
+    classify,
+    confirmed,
+    phase_summary,
+    summarize,
+    timing,
+    unit_sample,
+    unit_summary,
+)
 
 
 def item(code, seq=0):
@@ -92,6 +100,8 @@ def test_bound_history_separates_scheduled_and_direct_and_does_not_leak_ids(tmp_
         for i, tag in enumerate(("regular", "cron:event", "bad", "noop", "wrong-actor", "wrong-thread",
                                  "wrong-scene", "old", "missing-time")):
             j = journal(0 if tag == "noop" else 1)
+            if tag == "regular":
+                j["report"]["field_units"] = [dict(property="power", members=1, verified=1, elapsed_ms=90)]
             if tag == "wrong-scene":
                 j["scene"]["name"] = "other"
             if tag == "missing-time":
@@ -106,6 +116,43 @@ def test_bound_history_separates_scheduled_and_direct_and_does_not_leak_ids(tmp_
     rows = summarize(ledger, binding, "demo", 1)
     assert ledger.read_bytes() == before
     assert "private" not in json.dumps(rows)
+    assert sum(r["field_units"]["covered_runs"] for r in rows) == 1
     counts = {(r["source"], r["result"]): (r["runs"], r["timed_runs"]) for r in rows}
     assert counts == {("message", "changed"): (2, 1), ("message", "already_at_goal"): (1, 1),
                       ("message", "unresolved"): (1, 0), ("scheduled", "changed"): (1, 1)}
+
+
+def test_measurement_requires_matching_verified_counts_and_finite_times():
+    report = journal()["report"]
+    receipt = [(0, item("x"))]
+    measurements = timing(report, True)
+    unit = dict(property="power", members=1, verified=1, elapsed_ms=100)
+    assert unit_sample(report, receipt, measurements) is None
+    for override in (None, {"property": "private"}, {"property": []}, {"members": True},
+                     {"verified": 0}, {"verified": True}, {"elapsed_ms": float("nan")},
+                     {"elapsed_ms": True}, {"elapsed_ms": -1}, {"elapsed_ms": 236},
+                     {"members": 2, "verified": 2}):
+        report["field_units"] = [unit | override if override is not None else None]
+        assert unit_sample(report, receipt, measurements) is None
+    report["field_units"] = [unit]
+    assert unit_sample(report, receipt, measurements) == ((("power", 1),), [100])
+    assert unit_sample(report, [], measurements) is None
+    assert unit_sample(report, receipt, {}) is None
+
+
+def test_median_of_whole_runs_keeps_different_wave_shapes_separate():
+    receipts = [(i, {"status": "contact_observed"}) for i in range(4)]
+
+    def sample(widths, times):
+        units = [dict(property="channel_power", members=n, verified=n, elapsed_ms=t)
+                 for n, t in zip(widths, times, strict=True)]
+        return unit_sample({"field_units": units}, receipts, {"to_final_result": 1000})
+
+    two = [sample([3, 1], t) for t in ([10, 100], [100, 10], [40, 40])]
+    report = unit_summary([*two, sample([2, 2], [10, 10])])
+    assert report["covered_runs"] == 4
+    other, majority = report["layouts"]
+    assert (other["runs"], other["median_total_ms"]) == (1, 20)
+    assert majority["median_total_ms"] == 110
+    assert [u["median_ms"] for u in majority["units"]] == [40, 40]
+    assert [u["members"] for u in majority["units"]] == [3, 1]

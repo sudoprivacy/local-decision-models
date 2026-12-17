@@ -9,7 +9,7 @@ import hashlib
 import json
 import math
 import sqlite3
-from collections import defaultdict
+from collections import Counter, defaultdict
 from contextlib import closing
 from pathlib import Path
 from statistics import median
@@ -93,10 +93,61 @@ def phase_summary(runs):
     }
 
 
+_UNIT_PROPERTIES = {
+    "contact_observed": "channel_power",
+    "power_observed": "power",
+    "position_observed": "position_percent",
+}
+
+
+def unit_sample(report, items, measures):
+    """Count only timed waves whose per-property totals match the confirmed receipts."""
+    units = report.get("field_units")
+    if not items or not measures or not isinstance(units, list) or not units:
+        return None
+    expected = Counter(_UNIT_PROPERTIES[receipt["status"]] for _, receipt in items)
+    observed = Counter()
+    durations = []
+    layout = []
+    for unit in units:
+        if not isinstance(unit, dict):
+            return None
+        prop, size, verified, ms = (unit.get(k) for k in ("property", "members", "verified", "elapsed_ms"))
+        if (not isinstance(prop, str) or prop not in expected or type(size) is not int or size <= 0
+                or type(verified) is not int or verified != size
+                or type(ms) not in (int, float) or not math.isfinite(ms) or ms < 0):
+            return None
+        observed[prop] += size
+        layout.append((prop, size))
+        durations.append(ms)
+    # Elapsed time here includes receipt handling. These windows are disjoint.
+    # Rounding each nanosecond timer to 0.001 ms can add a small rounding error.
+    if observed != expected or sum(durations) > measures["to_final_result"] + (len(units) + 1) * 0.0005:
+        return None
+    return tuple(layout), durations
+
+
+def unit_summary(samples):
+    layouts = defaultdict(list)
+    for layout, durations in samples:
+        layouts[layout].append(durations)
+    return {
+        "covered_runs": len(samples),
+        "layouts": [
+            dict(runs=len(rows), units=[
+                dict(property=prop, members=size, median_ms=round(median(row[i] for row in rows), 1))
+                for i, (prop, size) in enumerate(layout)],
+                median_total_ms=round(median(sum(row) for row in rows), 1))
+            for layout, rows in sorted(layouts.items())
+        ],
+    }
+
+
 def summarize(database, binding, name, since):
     """Require exact actor/thread and scene. Read headers and children in one transaction."""
     if any(not isinstance(x, str) or not x.strip() for x in (binding["actor"], binding["thread"], name)):
         raise ValueError("Missing employee, thread or scene")
+    samples = defaultdict(list)
     groups = defaultdict(list)
     with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)) as db:
         db.execute("PRAGMA query_only=ON")
@@ -114,13 +165,16 @@ def summarize(database, binding, name, since):
             size = len(items) if outcome != "unresolved" else None
             measures = timing(record["report"], bool(size)) if size is not None else {}
             groups[mode, outcome, size].append(measures)
+            if size and (sample := unit_sample(record["report"], items, measures)):
+                samples[mode, outcome, size].append(sample)
     results = []
     for (mode, outcome, size), runs in sorted(groups.items()):
         valid = [run for run in runs if run]
         times = {key: round(median(v[key] for v in valid), 1)
                  for key in valid[0] if key.startswith("to_")} if valid else {}
         results.append(dict(source=mode, result=outcome, verified_per_run=size, runs=len(runs),
-                            timed_runs=len(valid), executor_median_ms=times, **phase_summary(valid)))
+                            timed_runs=len(valid), executor_median_ms=times, **phase_summary(valid),
+                            field_units=unit_summary(samples[mode, outcome, size])))
     return results
 
 
