@@ -272,6 +272,10 @@ def select_power_group(text, snapshot, choose, *, lamp_members=False, review_all
         raise ValueError("unknown model-selected group")
     kinds = {3: "灯具", 7: "继电器", 13: "开关面板"}
     members = groups[selected]
+    # The employee scope vote explicitly requested multiple devices. A named
+    # family may contain only one lamp, which cannot fulfill that vote.
+    if requested == "lamp" and family_votes is not None and len(members) < 2:
+        return {"target": "clarify", "action": "clarify", "inference_ms": elapsed}
     inventory = [row.get("display_name", row["label"]) for row in members]
     choices = {
         "exact": "确实要求全部列出的成员同做一项立即操作，清单没有漏选或多选",

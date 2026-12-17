@@ -8,6 +8,30 @@ def fixture(*names):
                         for i, name in enumerate(names)]}
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("action", ["turn_on", "turn_off"])
+def test_multi_device_scope_cannot_resolve_to_a_singleton_family(action, reverse):
+    room = fixture("柜灯1", "阅读灯", "柜灯2", "顶灯")
+    if reverse:
+        room["devices"].reverse()
+
+    def members(raw, names, *, direction):
+        assert direction() == action
+        return [action if n == "阅读灯" else "preserve" for n in names], 7
+
+    def pair(first, second):
+        assert "lamp" in first[2]
+        return iter(["lamp", action]), 5
+
+    def unexpected(*_):
+        pytest.fail("A cardinality conflict should stop before further scoring")
+
+    advice = select_power_group("柜灯和阅读灯一起操作", room, unexpected, member_batch=members,
+                                use_member_direction=True, review_all_lamps=True, direction_pair=pair,
+                                family_votes=unexpected)
+    assert advice == {"target": "clarify", "action": "clarify", "inference_ms": 12}
+
+
 @pytest.mark.parametrize(("label", "verdict", "expected", "elapsed"), [
     ("all", "different", "全部台灯", 24),
     ("family", "different", "全部台灯", 24),
