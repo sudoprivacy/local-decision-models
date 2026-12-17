@@ -306,6 +306,14 @@ def select_power_group(text, snapshot, choose, *, lamp_members=False, review_all
         checks, cost = direction_pair((verification_state, question, choices), spec)
         elapsed += cost
         verification, extent = checks
+        if verification == "exact" and expected == "family" and extent == "mixed":
+            from home_lamp_family_review import named_family_agrees
+
+            names = [row.get("display_name", row["label"]) for row in groups["全部灯具"]]
+            matched, extra = named_family_agrees(spec, names, inventory, direction_pair)
+            elapsed += extra
+            if matched:
+                extent = expected
         if verification == "exact" and extent != expected:
             return {"target": "clarify", "action": "clarify", "inference_ms": elapsed}
     if coverage is not None and verification == "different" and extent == "family":

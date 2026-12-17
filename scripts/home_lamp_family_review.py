@@ -59,6 +59,41 @@ def scope_check(text, groups, selected):
     return None
 
 
+def named_family_agrees(scope, inventory, selected, paired):
+    """Resolve 'mixed' only when two independent readings identify this exact family."""
+    state, question, options = scope
+    types = state["房间内的各类灯具"]
+    target = frozenset(selected)
+    labels = [key for key, members in types.items() if len(members) > 1 and frozenset(members) == target]
+    if len(labels) != 1 or not 3 <= len(inventory) <= 4 or not target < set(inventory):
+        return False, 0
+    family, = labels
+    full = "、".join(types[family])
+    wording = {**options, "family": "仅要求操作" + family + "这一类的所有灯，包括逐盏点名" + full + "。不涉及其他设备和任务。",
+               "mixed": "指定部分灯具、排除部分、不同类型的组合或另有任务。"}
+    menu = {}
+    for size in range(len(inventory), 1, -1):
+        for group in itertools.combinations(inventory, size):
+            key = frozenset(group)
+            items = []
+            for name, members in types.items():
+                if len(members) > 1 and set(members) <= key:
+                    items.append("全部" + name)
+                else:
+                    items.extend(n for n in members if n in key)
+            if len(group) == len(inventory):
+                label = "所有灯具"
+            elif len(items) == len(group):
+                label = "、".join(items)
+            else:
+                label = "和".join(items) + "（" + "、".join(group) + "）"
+            menu[key] = label
+    menu[frozenset()] = "其他，单灯或不执行"
+    answers, cost = paired((state, question, wording), (state, "操作哪些灯才完整且准确？", menu))
+    category, members = answers
+    return category == "family" and members == target, cost
+
+
 def review_family(text, groups, rejected, direction, member_votes, paired):
     """Only narrow a rejected whole-room choice or recheck the same named family."""
     rows = groups.get("全部灯具", ())

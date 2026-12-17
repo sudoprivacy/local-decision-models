@@ -18,6 +18,11 @@ def fixture(*names):
     ("all", "disputed", None, 9),
     ("family", "disputed", None, 9),
     ("all", "unresolved", None, 9),
+    ("family", "listed", "全部台灯", 13),
+    ("family", "wider", None, 13),
+    ("family", "additional", None, 13),
+    ("family", "none", None, 13),
+    ("all", "listed", None, 9),
 ])
 def test_only_a_disputed_set_is_reconsidered(label, verdict, expected, elapsed):
     text = "  把书房台灯都关上。  "
@@ -42,7 +47,16 @@ def test_only_a_disputed_set_is_reconsidered(label, verdict, expected, elapsed):
                 return iter(["exact", "family" if label == "all" else "all"]), 3
             if verdict == "unresolved":
                 return iter(["different", "mixed"]), 3
+            if verdict in ("listed", "wider", "additional", "none"):
+                return iter(["exact", "mixed"]), 3
             return iter([verdict, "family" if verdict == "different" else label]), 3
+        if "family" in first[2]:
+            assert first[0] == second[0] and "选中的组" not in first[0]
+            assert len(second[2]) == 12 and "逐盏点名台灯9、台灯1" in first[2]["family"]
+            wide = target | {"顶灯"}
+            assert second[2][wide] == "全部台灯和顶灯（台灯9、台灯1、顶灯）"
+            return iter([{"none": "none", "additional": "mixed"}.get(verdict, "family"),
+                         wide if verdict == "wider" else target]), 4
         if "complete" in first[2]:
             assert first[0]["该类包含的灯"] == ["台灯9", "台灯1"]
             assert set(first[2]) == {"complete", "more", "scope", "other"}
