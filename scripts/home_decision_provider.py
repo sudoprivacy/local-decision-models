@@ -482,10 +482,35 @@ class Scorer:
                     elapsed += original["inference_ms"]
                     if original["purpose"] in ("text", "read", "help"):
                         purpose = original["purpose"]
+                    elif original["purpose"] == "rule":
+                        deferred, extra = self.deferred_scene_request(text, title)
+                        elapsed += extra
+                        if deferred:
+                            purpose = "rule"
             if purpose is None:
                 action, scene_id = "clarify_scene", None
         return {"mode": "advice", "model": MODEL, "revision": catalog["revision"], "scene_id": scene_id,
                 "action": action, "purpose": purpose, "inference_ms": elapsed, "executed": False}
+
+    def deferred_scene_request(self, text, title):
+        """Retain the original booking checks after an immediate-command veto. Never grant a live action."""
+        from home_room_request_purpose import scene_delivery_questions
+
+        # Preserve the original name/speaker check, including the review for reported speech.
+        # Only disputed rule requests pay for this additional pass.
+        accepted, elapsed = self.review_scene_command(text, title)
+        if not accepted:
+            return False, elapsed
+        votes, cost = self.option_votes(scene_delivery_questions(text, title), "purpose")
+        try:
+            decision = list(votes)
+        except TiedDecision:
+            return False, elapsed + cost
+        if len(decision) != 3:
+            return False, elapsed + cost
+        recipient, timing, operation = decision
+        return (recipient in {"me", "empty"} and timing == "future"
+                and operation in {"rule", "run", "other"}), elapsed + cost
 
     def resolve_scene_delivery(self, text, title):
         from home_room_request_purpose import (

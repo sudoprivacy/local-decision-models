@@ -130,14 +130,15 @@ def scene_step_options(text, frame):
     result = []
     for step in frame["steps"]:
         kind = step["property"]
-        options = {"turn_on": "打开这盏灯", "turn_off": "关闭这盏灯"}
+        options = {"turn_on": "开灯", "turn_off": "关灯"}
         if kind == "position_percent":
-            options = {"position": f"将窗帘移动到登记的目标开度 {step['goal']}%"}
+            options = {"position": f"移动至{step['goal']}%"}
         elif kind == "channel_power":
-            options = {"close_contact": "闭合指定通道", "open_contact": "断开指定通道"}
-        options.update(keep="保持当前状态", clarify="原话不支持执行本场景步骤，需要澄清")
+            options = {"close_contact": "闭合", "open_contact": "断开"}
+        options.update(keep="保持", clarify="原话不支持，澄清")
         state = {"用户原话": text, "已选场景": frame["scene"]["name"], "场景说明": frame["scene"]["description"],
                  "本步骤设备": step["label"], "属性": kind, "通道": step["channel"],
                  "网关当前值": step["before"], "登记目标值": step["goal"]}
-        result.append((state, "针对这个已登记场景的当前步骤，这次应采取哪个动作？", options))
+        question = "用户明确要求现在运行整套场景时才选目标动作；有例外或非执行请求则澄清。本步怎么做？"
+        result.append((state, question, options))
     return result

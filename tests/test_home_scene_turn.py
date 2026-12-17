@@ -122,3 +122,72 @@ def test_passive_turn_retains_its_purpose(kind):
 
 def test_future_time_keeps_a_separate_purpose():
     assert evaluate(initial="rule", follow=("rule", "wait", "self", "later"))[0] == ("run_scene", "late", "rule")
+
+
+@pytest.mark.parametrize("prior,delivery,expected", [
+    (True, ["me", "future", "rule"], "rule"),
+    (True, ["empty", "future", "run"], "rule"),
+    (True, ["empty", "future", "other"], "rule"),
+    (True, ["person", "future", "rule"], None),
+    (True, ["me", "now", "run"], None),
+    (True, ["me", "none", "run"], None),
+    (False, ["me", "future", "rule"], None),
+    (True, ["me", "future"], None),
+    (True, ["unknown", "future", "rule"], None),
+    (True, None, None),
+])
+def test_deferred_vote_can_only_reach_booking_after_the_old_speaker_review(prior, delivery, expected):
+    raw = "明天晚上八点执行晚间闭馆"
+    scorer = object.__new__(hp.Scorer)
+    scorer.args = SimpleNamespace(scene_intent_adapter="fixture", purpose_adapter="fixture")
+    calls = []
+
+    def vote(specs, role):
+        calls.append((role, len(specs)))
+        assert all(raw in state.values() for state, _, _ in specs)
+        if role == "scene_intent":
+            values = [True]
+        elif role == "default":
+            values = ["late"] if len(specs) == 1 else ["other", "晚间闭馆", "run"]
+        elif len(specs) == 2:
+            values = ["rule", "other" if prior else "relate"]
+        else:
+            assert len(specs) == 3
+            values = delivery
+
+        def stream():
+            if values is None:
+                raise hp.TiedDecision(0)
+            yield from values
+
+        return stream(), 2
+
+    scorer.option_votes = vote
+    scorer.request_purpose = lambda _: {"purpose": "rule", "inference_ms": 5}
+    out = scorer.scene_turn(raw, parse(raw)["scene_turn"])
+    assert out["purpose"] == expected and out["executed"] is False
+    assert out["action"] == ("run_scene" if expected else "clarify_scene")
+    assert out["inference_ms"] == 2 * len(calls) + 5
+    assert (("purpose", 3) in calls) is prior
+
+
+def test_turn_routing_keeps_released_member_prompts_and_raw_input():
+    from home_registered_scene import scene_step_options, validate_scene_steps
+
+    frame = {"revision": CAT["revision"], "scene": SCENES[0], "observed_at": "2026-12-17T00:00:00Z",
+             "steps": [
+                 dict(label="灯", property="power", channel=None, before=True, goal=False),
+                 dict(label="窗帘", property="position_percent", channel=None, before=50, goal=0),
+                 dict(label="开关", property="channel_power", channel=2, before=True, goal=False),
+             ]}
+    validate_scene_steps(frame)
+    specs = scene_step_options(RAW, frame)
+    for (state, question, choices), step, expected in zip(specs, frame["steps"], [
+        {"turn_on": "开灯", "turn_off": "关灯"}, {"position": "移动至0%"},
+        {"close_contact": "闭合", "open_contact": "断开"},
+    ], strict=True):
+        assert state["用户原话"] == RAW
+        assert state["本步骤设备"] == step["label"]
+        assert state["登记目标值"] == step["goal"]
+        assert question == "用户明确要求现在运行整套场景时才选目标动作；有例外或非执行请求则澄清。本步怎么做？"
+        assert list(choices.items()) == list(dict(expected, keep="保持", clarify="原话不支持，澄清").items())
