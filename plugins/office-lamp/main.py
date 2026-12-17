@@ -1994,8 +1994,9 @@ def _local_scene_review(request, text, entry, visible, schema):
 
 
 def scene_request_purpose(request, policy, text, message, result, timings):
-    """Resolve a nominated command only for a site opting into the separate local protocol."""
-    if policy.get("local_scene_command_review") is True:
+    """Validate local review before using a scene command in an approved employee turn."""
+    combined = policy.get("scene_catalog_version") == 2
+    if combined or policy.get("local_scene_command_review") is True:
         from .office_scene_plan import approved_directly, catalog
 
         visible = catalog(policy)
@@ -2008,29 +2009,40 @@ def scene_request_purpose(request, policy, text, message, result, timings):
                     or not approved_directly(policy, approval) or text.count(entry["name"]) != 1
                     or any(other["name"] in text for other in visible["scenes"] if other != entry)):
                 return "unresolved"
-            purpose = timed_call(timings, "scene_command_model", _local_scene_review, request, text,
-                                 entry, visible, "residential.scene.command_review.v1")
+            if combined:
+                purpose = result.get("purpose")
+            else:
+                purpose = timed_call(timings, "scene_command_model", _local_scene_review, request, text,
+                                     entry, visible, "residential.scene.command_review.v1")
             if (purpose not in {"operate", "help", "read", "rule", "text"}
                     or not approved_directly(policy, approval) or catalog(policy) != visible):
                 return "unresolved"
             return purpose
+        if combined and result.get("purpose") != "title":
+            return "unresolved"
     return scoped_operation(timed_call(timings, "scene_request_purpose", scoped_advice,
                                        request, policy, text, message))[0]
 
 
-def initial_scene_vote(request, text, catalog):
-    """Ask only the catalog question that precedes the resident room decision."""
-    frame = "residential.scene.catalog.v1\n" + json.dumps(catalog, ensure_ascii=False)
+def initial_scene_vote(request, text, catalog, *, combined=False):
+    """Score the original turn alongside the authenticated room read."""
+    schema = "residential.scene.catalog.v2" if combined else "residential.scene.catalog.v1"
+    frame = schema + "\n" + json.dumps(catalog, ensure_ascii=False)
     try:
         answer = score_advice(request, frame, text)
     except BadRequestError as exc:
         if isinstance(exc.body, dict) and exc.body.get("message") == "unsupported residential observation schema":
-            # Older providers may support only the combined room contract.
+            # Do not downgrade a site that requires the new recipient and time checks.
+            if combined:
+                raise ValueError("Scene catalog v2 is not supported") from exc
             return None
         raise
     vote = json.loads(answer.text)
+    fields = {"mode", "model", "revision", "action", "scene_id", "executed", "inference_ms"}
+    if combined:
+        fields.add("purpose")
     if (not isinstance(vote, dict)
-            or set(vote) != {"mode", "model", "revision", "action", "scene_id", "executed", "inference_ms"}
+            or set(vote) != fields
             or vote["mode"] != "advice" or vote["model"] != "home-decision-9b" or vote["executed"] is not False
             or vote["revision"] != catalog["revision"] or type(vote["inference_ms"]) is not int
             or vote["inference_ms"] < 0):
@@ -2040,6 +2052,15 @@ def initial_scene_vote(request, text, catalog):
             raise ValueError("Unregistered scene")
     elif vote["action"] not in ("delegate", "clarify_scene") or vote["scene_id"] is not None:
         raise ValueError("Unknown scene routing decision")
+    if combined:
+        purpose = vote["purpose"]
+        if vote["action"] == "run_scene":
+            scene, = (s for s in catalog["scenes"] if s["id"] == vote["scene_id"])
+            if (not isinstance(purpose, str) or purpose not in {"title", "operate", "help", "read", "text", "rule"}
+                    or (text == scene["name"]) != (purpose == "title")):
+                raise ValueError("Inconsistent scene request purpose")
+        elif purpose is not None:
+            raise ValueError("Unexpected purpose for an unselected scene")
     return vote
 
 
@@ -2058,7 +2079,10 @@ def first_room_read(request, policy, text, timings, server_ms, *, with_history):
     # Keep LangGraph's model call and cancellation context on its original thread.
     with ThreadPoolExecutor(max_workers=1) as pool:
         pending = pool.submit(read)
-        vote = timed_call(timings, "scene_catalog", initial_scene_vote, request, text, catalog)
+        ask = initial_scene_vote
+        if policy.get("scene_catalog_version") == 2:
+            ask = partial(ask, combined=True)
+        vote = timed_call(timings, "scene_catalog", ask, request, text, catalog)
         return pending.result(), vote
 
 

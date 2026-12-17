@@ -840,6 +840,123 @@ def test_local_name_review_preserves_field_and_member_checks(employee_room, monk
 
 
 @pytest.mark.parametrize("employee_room", ["scene_request"], indirect=True)
+@pytest.mark.parametrize("case", [
+    "direct", "second_name", "other_title", "relay", "future", "member_conflict", "missing_grant",
+    "derived", "unsupported", "bad_actor", "old_revision",
+])
+def test_combined_scene_vote_preserves_employee_and_member_checks(
+        employee_room, paired_scene_service, monkeypatch, case):
+    import employee_scene_plugin as app
+    from employee_scene_plugin.office_scene_plan import direct_approval_key
+    from langchain_core.messages import HumanMessage
+
+    room = employee_room
+    policy = enable_catalog_overlap(room)
+    entry, = policy["registered_scenes"]
+    policy["scene_catalog_version"] = 2
+    if case != "missing_grant":
+        scope = policy if case != "bad_actor" else {**policy, "actor": "someone-else"}
+        revision = entry["revision"] if case != "old_revision" else "0" * 64
+        policy["direct_scene_approvals"] = {entry["id"]: direct_approval_key(
+            scope, entry["id"], revision, entry["description"])}
+    room.binding.write_text(json.dumps(policy))
+    ingress, scorer, sdk = paired_scene_service
+    scorer.args = SimpleNamespace(scene_intent_adapter="fixture", purpose_adapter="fixture")
+    if case == "unsupported":
+        monkeypatch.setattr(ingress, "RESIDENTIAL_SCHEMAS",
+                            ingress.RESIDENTIAL_SCHEMAS - {"residential.scene.catalog.v2"})
+    raw = f"  咱们{entry['name']}吧  "
+    calls = []
+    protocols = []
+
+    def vote(specs, role):
+        calls.append((role, len(specs)))
+        assert all(raw in state.values() for state, _, _ in specs)
+        first = specs[0][2]
+        if role == "scene_intent":
+            choices = [True]
+        elif role == "purpose":
+            if len(specs) == 1:
+                choices = ["rule" if case == "future" else "operate"]
+            elif len(specs) == 4:
+                choices = ["operate", "now", "relay" if case == "relay" else "self",
+                           "later" if case == "future" else "now"]
+            else:
+                choices = ["same", "end", "derived" if case == "derived" else "base"]
+        elif entry["id"] in first:
+            choices = [None if case in {"second_name", "other_title"} else entry["id"]]
+        elif "devices" in first:
+            choices = ["scene"]
+        elif -1 in first:
+            choices = [0, 0, -1 if case == "other_title" else 0, "direct", entry["name"], "run", "plain"]
+        elif "direct" in first:
+            choices = ["direct", entry["name"], "run", "plain"]
+        else:
+            actions = {"power": "turn_off", "position_percent": "position", "channel_power": "open_contact"}
+            choices = [actions[state["属性"]] for state, _, _ in specs]
+            if case == "member_conflict":
+                choices[-1] = "keep"
+        assert all(choice in options for choice, (_, _, options) in zip(choices, specs, strict=True))
+        return iter(choices), 3
+
+    def invoke(messages, **kwargs):
+        assert messages[1].content == raw
+        protocols.append(messages[0].content.split("\n", 1)[0])
+        return sdk.invoke(messages, **kwargs)
+
+    scorer.option_votes = vote
+    room.model.invoke.side_effect = invoke
+    ctx = Mock()
+    request = SimpleNamespace(model=room.model, state={"messages": [HumanMessage(content=raw, id="combined")]})
+    result = app.route(request, ctx)
+    expected = ["residential.scene.catalog.v2"]
+    if case in {"direct", "second_name", "member_conflict"}:
+        expected.append("residential.scene.steps.v1")
+    assert protocols == expected, calls
+    if case in {"direct", "second_name"}:
+        evidence = result.result[0].response_metadata["office_scene"]
+        assert evidence["at_goal"] == 15 and evidence["verified_writes"] == 12
+        assert len(room.writes) == 12
+        app.route(request, ctx)
+        assert protocols == expected and len(room.writes) == 12
+    else:
+        assert not room.writes
+    if case == "future":
+        assert isinstance(result, app.office_booking.BookingTurn)
+    if case == "unsupported":
+        assert not calls
+    assert not ctx.model_factory.get_chat_model.called and not room.questions
+
+
+@pytest.mark.parametrize("employee_room", ["scene_request"], indirect=True)
+@pytest.mark.parametrize("change", [
+    {"purpose": None}, {"purpose": "title"}, {"purpose": "hold"}, {"purpose": []},
+    {"revision": "0" * 64}, {"scene_id": "missing"}, {"executed": True}, {"execute": True},
+    {"inference_ms": True}, {"model": "other"}, {"action": "delegate", "scene_id": None},
+    "missing",
+])
+def test_combined_scene_turn_rejects_downgrades_and_wrong_receipts(employee_room, change):
+    import employee_scene_plugin as app
+    from employee_scene_plugin.office_scene_plan import catalog
+    from langchain_core.messages import AIMessage
+
+    room = employee_room
+    directory = catalog(enable_catalog_overlap(room))
+    entry, = directory["scenes"]
+    raw = f"  咱们{entry['name']}吧  "
+    answer = dict(mode="advice", model="home-decision-9b", revision=directory["revision"], action="run_scene",
+                  purpose="operate", scene_id=entry["id"], executed=False, inference_ms=5)
+    if change == "missing":
+        del answer["purpose"]
+    else:
+        answer.update(change)
+    room.model.invoke.side_effect = lambda *a, **kw: AIMessage(content=json.dumps(answer))
+    with pytest.raises(ValueError):
+        app.initial_scene_vote(SimpleNamespace(model=room.model), raw, directory, combined=True)
+    assert room.model.invoke.call_count == 1 and not room.writes
+
+
+@pytest.mark.parametrize("employee_room", ["scene_request"], indirect=True)
 @pytest.mark.parametrize("case", ["direct", "relay", "later", "legacy"])
 def test_employee_command_through_ingress_and_provider(employee_room, paired_scene_service, monkeypatch, case):
     import employee_scene_plugin as app
