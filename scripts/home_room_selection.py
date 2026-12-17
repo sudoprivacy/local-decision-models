@@ -261,23 +261,27 @@ class ReviewedExclusion:
     def matches(self, raw, ordered, selected, action):
         return (self.text == raw and self.names == tuple(ordered) and len(set(ordered)) == len(ordered)
                 and self.direction == action and action in {"turn_on", "turn_off"}
-                and len(self.reserved) == 2 and self.reserved < set(ordered)
+                and len(self.reserved) in (1, 2) and self.reserved < set(ordered)
                 and len(selected) >= 2 and set(ordered) - self.reserved == set(selected))
 
 
-def exclusion_questions(text, names):
-    """Ask for the reserved pair without revealing the first adapter's proposed set."""
+def exclusion_questions(text, names, *, count=2):
+    """Reconstruct the exceptions without disclosing their names to the second adapter."""
     state = {"员工原话": text, "本房间的灯": list(names)}
-    pairs = {frozenset(pair): "、".join(pair) for pair in combinations(names, 2)}
-    if len(pairs) > 15 or len(set(names)) != len(names):
+    if count not in (1, 2) or not count + 2 <= len(names) <= 6 or len(set(names)) != len(names):
         raise ValueError("Ambiguous or oversized exclusion catalog")
+    options = {frozenset(group): "、".join(group) for group in combinations(names, count)}
+    how_many = "一盏" if count == 1 else "两盏"
+    which = "哪一盏" if count == 1 else "哪两盏"
     return [
         ({"原话": text}, "排除需要保持不变的灯后，实际要求操作的灯要开还是要关？",
          {"turn_on": "打开电源", "turn_off": "关闭电源", "other": "未要求此刻只做同一个开关动作"}),
-        (state, "有哪两盏灯被要求留着不动？只选择明确排除在操作之外的两盏。",
-         {**pairs, None: "没有明确排除两盏"}),
+        (state, f"有{which}灯被要求留着不动？只选择明确排除在操作之外的{how_many}。",
+         {**options, None: f"没有明确排除{how_many}"}),
         (state, "辨认员工用什么方式说明了需要操作的灯。",
          {"only": "点名哪些灯要改变", "except": "指定保留哪些灯，操作其余灯", "other": "没有即时操作多盏灯的要求或还另有任务"}),
+        ({"员工原话": text, "已登记灯具": list(names)}, "只看明确要求保持不动的例外，原话要保留几盏灯？",
+         {"one": "保留一盏", "two": "保留两盏", "other": "其他或没有例外"}),
     ]
 
 
@@ -310,11 +314,13 @@ def lamp_relation_vote(text, names, batch, choose, *, demo_name=None, defer_refe
     members = resolve(names, relation, reference)
     if not members:
         return ["unclear"] * len(names), elapsed
-    if review_exclusion and relation == "except" and len(reference) == 2 and len(members) >= 2:
-        answers, cost = review_exclusion(exclusion_questions(text, names))
-        direction, reserved, policy = answers
+    if review_exclusion and relation == "except" and len(reference) in (1, 2) and len(members) >= 2:
+        answers, cost = review_exclusion(exclusion_questions(text, names, count=len(reference)))
+        direction, reserved, policy, cardinality = answers
         elapsed += cost
-        if policy != relation or reserved != frozenset(reference) or direction not in ("turn_on", "turn_off"):
+        expected = "one" if len(reference) == 1 else "two"
+        if (cardinality != expected or policy != relation or reserved != frozenset(reference)
+                or direction not in ("turn_on", "turn_off")):
             return ["unclear"] * len(names), elapsed
         return ReviewedExclusion(text, tuple(names), reserved, direction), elapsed
     roles = ["included" if name in members else "unchanged" for name in names]
@@ -664,7 +670,7 @@ def group_scope_question(text, ground_panel, *, offer_exclusion=False):
         scopes = {True: "批量操作：开关全部同类灯具；闭合或断开多个面板或继电器的触点",
                   False: "其他请求：单个设备、查询、否定、将来执行或没有要求立即操作"}
     if offer_exclusion:
-        scopes["except"] = "明确点名两盏灯要保持原状，要求其余灯统一打开或关闭。"
+        scopes["except"] = "明确指定要保持原状的灯，要求其余灯统一打开或关闭。"
     return {"用户原话": text}, scope_question, scopes
 
 

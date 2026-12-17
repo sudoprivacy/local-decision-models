@@ -1031,9 +1031,9 @@ def main():
         parser.add_argument("--" + flag, required=True, type=Path)
     parser.add_argument("--row-id", required=True)
     parser.add_argument("--route-lamp-exclusion", action="store_true",
-                        help="Offer an explicit reserved-pair scope requiring independent exact verification.")
+                        help="Offer an explicit exclusion scope requiring independent exact verification.")
     parser.add_argument("--review-lamp-exclusion", action="store_true",
-                        help="Independently reconstruct a two-lamp exclusion before returning a group plan.")
+                        help="Independently reconstruct a one- or two-lamp exclusion before returning a group plan.")
     parser.add_argument("--power-veto", type=Path, help="Optional frozen purpose abstention projection")
     parser.add_argument("--power-veto-sha256", help="SHA-256 of the evaluated projection")
     parser.add_argument("--utterance-veto", nargs=2, type=Path, help="Last utterance token and normalized span projections")

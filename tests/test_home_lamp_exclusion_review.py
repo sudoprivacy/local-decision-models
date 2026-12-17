@@ -15,12 +15,12 @@ RAW = "  除了书灯和壁灯1以外，别的灯都打开  "
 ROOM = {"devices": [{"label": label, "display_name": name, "product_type": 3}
                     for label, name in zip("ABCD", NAMES, strict=True)]}
 PAIR = frozenset(NAMES[:2])
-GOOD = ["turn_on", PAIR, "except"]
+GOOD = ["turn_on", PAIR, "except", "two"]
 
 
 def classify(answers=GOOD):
     choose = Mock(side_effect=AssertionError("do not ask for a second direction"))
-    review = Mock(return_value=(iter(answers), 17))
+    review = Mock(return_value=(iter(answers if len(answers) == 4 else [*answers, "two"]), 17))
     primary = Mock(return_value=(iter(["except", tuple(sorted(PAIR))]), 3))
     result, cost = hrs.lamp_relation_vote(RAW, NAMES, primary, choose, review_exclusion=review)
     assert cost == 20
@@ -46,6 +46,8 @@ def test_review_returns_a_bound_complement():
 
 
 @pytest.mark.parametrize("answers", [
+    ["turn_on", PAIR, "except", "one"],
+    ["turn_on", PAIR, "except", "other"],
     ["turn_on", None, "except"],
     ["turn_on", frozenset(NAMES[-2:]), "except"],
     ["turn_on", frozenset(NAMES[1:3]), "except"],
@@ -82,7 +84,7 @@ def test_group_and_single_reroute_use_the_same_frozen_proof(single, change):
         assert plan["action"] == "clarify" and "members" not in plan
 
 
-@pytest.mark.parametrize("relation,ref", [("except", (NAMES[0],)), ("only", tuple(sorted(PAIR))), ("all", ())])
+@pytest.mark.parametrize("relation,ref", [("only", (NAMES[0],)), ("only", tuple(sorted(PAIR))), ("all", ())])
 def test_other_relations_keep_the_original_direction_and_review(relation, ref):
     check = Mock(side_effect=AssertionError("not a pair of reserved lamps"))
     batch = Mock(return_value=([relation, ref], 3))
@@ -139,3 +141,27 @@ def test_original_scope_options_remain_unchanged_without_opt_in():
     new_state, new_question, expanded = hrs.group_scope_question(RAW, False, offer_exclusion=True)
     assert new_state == state and new_question == question
     assert {k: expanded[k] for k in choices} == choices
+
+
+@pytest.mark.parametrize("count,selected,expect", [
+    ("one", "壁灯2", True), ("two", "壁灯2", False), ("other", "壁灯2", False), ("one", "壁灯1", False)
+])
+def test_count_and_reference_are_both_required_for_one_reserved_lamp(count, selected, expect):
+    raw = "壁灯2保留原样，别的灯都关了"
+    first = Mock(return_value=(["except", ("壁灯2",)], 9))
+    review = Mock(return_value=(["turn_off", frozenset([selected]), "except", count], 15))
+    result, elapsed = hrs.lamp_relation_vote(raw, NAMES, first, None, review_exclusion=review)
+    assert elapsed == 24
+    assert list(result) == (["turn_off", "turn_off", "preserve", "turn_off"] if expect else ["unclear"] * 4)
+    specs, = review.call_args.args
+    assert len(specs[1][2]) == 5
+    assert specs[-1] == hrs.exclusion_questions(raw, NAMES, count=2)[-1]
+    if expect:
+        assert result.matches(raw, NAMES, ["书灯", "壁灯1", "地灯"], "turn_off")
+
+
+def test_three_lamps_retain_a_single_exception_with_two_targets():
+    prompts = hrs.exclusion_questions(RAW, NAMES[:3], count=1)
+    assert len(prompts[1][2]) == 4
+    with pytest.raises(ValueError):
+        hrs.exclusion_questions(RAW, NAMES[:3], count=2)
