@@ -102,7 +102,7 @@ def selected_name(raw, target, devices):
     return raw[left:right]
 
 
-def review_single_feature(advice, raw, devices, mentions, readouts):
+def review_single_feature(advice, raw, devices, mentions, readouts, *, joint=False):
     """A model decision can only abstain on a surviving, explicitly named lamp power proposal."""
     if (advice["action"] not in ("turn_on", "turn_off") or advice.get("target") in (None, "group")
             or advice.get("members")):
@@ -120,6 +120,35 @@ def review_single_feature(advice, raw, devices, mentions, readouts):
     views = context(raw, name, ranges, tokens)
     if views is None:
         return advice
+    if joint:
+        from home_lamp_object_contrasts import functional
+        from home_power_speech_probe import margins
+
+        if not functional(margins(views, readouts)):
+            return advice
+        return {**{k: advice[k] for k in ("mode", "model", "observed_at", "executed", "inference_ms")},
+                "action": "clarify", "target": None}
     from home_action_completeness import review_lamp_advice
 
     return review_lamp_advice(advice, [views], readouts)
+
+
+def recheck_context(raw, devices, inputs, options, purpose, action):
+    """Include the gateway name only for a second vote on this exact, online lamp."""
+    if (purpose != "operate" or action != "unsupported" or inputs.get("用户原话") != raw
+            or not {"turn_off", "turn_on", "unsupported"} <= set(options)):
+        return None
+    target = inputs.get("选中的设备")
+    if not target:
+        return None
+    row = inputs.get("设备", {}).get(target)
+    if not row or row.get("在线") is not True or row.get("power") is not True:
+        return None
+    alias = row.get("网关名称")
+    if not alias or alias == target or selected_name(raw, target, devices) != alias:
+        return None
+    matches = [d for d in devices if d["label"] == target]
+    if (len(matches) != 1 or matches[0].get("display_name") != alias or matches[0].get("online") is not True
+            or matches[0].get("state", {}).get("power") is not True):
+        return None
+    return {**inputs, "选中的设备": f"{alias}（{target}）"}

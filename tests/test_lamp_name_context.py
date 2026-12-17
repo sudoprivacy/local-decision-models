@@ -179,3 +179,106 @@ def test_context_is_request_scoped_on_failed_inference():
     with capture_one([], raw, CharacterTokens(), mentions=[]):
         purpose_collector.get()(x, ids)
     assert purpose_collector.get() is None
+
+
+def test_name_review_does_not_change_evidence_or_expand_the_object():
+    from copy import deepcopy
+
+    from home_lamp_name_context import recheck_context
+
+    raw = "请把吊灯关掉"
+    devices = [dict(label="A", product_type=3, display_name="吊灯", online=True, state={"power": True})]
+    device = {"在线": True, "power": True, "网关名称": "吊灯"}
+    state = {"用户原话": raw, "选中的设备": "A", "设备": {"A": device}}
+    options = {"turn_off": "关", "turn_on": "开", "unsupported": "其他"}
+    original = deepcopy(state)
+
+    def check(s=state, lamps=devices, opts=options, role="operate", action="unsupported", text=raw):
+        return recheck_context(text, lamps, s, opts, role, action)
+
+    assert check() == {**state, "选中的设备": "吊灯（A）"}
+    assert original == state
+    assert check(role="read") is None
+    assert check(role=None) is None
+    assert check(text="关床头灯") is None
+    assert check(action="clarify") is None
+    assert check(action="keep") is None
+    assert check(s={**state, "选中的设备": "B"}) is None
+    assert check(opts={"turn_off", "unsupported"}) is None
+    assert check(lamps=devices * 2) is None
+    assert check(lamps=[*devices, {**devices[0], "label": "B"}]) is None
+    for fields in ({"在线": False}, {"power": False}, {"power": 1}, {"网关名称": "床头灯"}):
+        assert check({**state, "设备": {"A": {**device, **fields}}}) is None
+    for fields in ({"online": False}, {"state": {"power": False}}, {"product_type": 7}, {"label": "B"}):
+        assert check(lamps=[{**devices[0], **fields}]) is None
+
+
+@pytest.mark.parametrize("option", ["lamp_feature_joint", "named_lamp_recheck"])
+def test_review_requires_frozen_projections(option):
+    from types import SimpleNamespace
+
+    from home_decision_provider import Scorer
+
+    with pytest.raises(ValueError, match="lamp review|lamp recheck"):
+        Scorer(SimpleNamespace(**{option: True}))
+
+
+@pytest.mark.parametrize("answer, feature, expected", [
+    ("turn_off", False, "turn_off"), ("turn_off", True, "clarify"),
+    ("unsupported", False, "unsupported"), ("read", False, "unsupported"),
+    ("turn_on", False, "unsupported"), ("tie", False, "unsupported"),
+])
+def test_retry_is_counted_and_still_reviewed_by_the_original_pipeline(monkeypatch, answer, feature, expected):
+    np = pytest.importorskip("numpy")
+    torch = pytest.importorskip("torch")
+    from types import SimpleNamespace
+
+    import home_room_request_purpose as purpose
+    from home_decision_provider import Scorer, TiedDecision
+    from home_jev_choice_readout import purpose_collector
+
+    raw = "帮我把台灯给关了吧"
+    lamps = [dict(label="A", product_type=3, display_name="台灯", online=True, state={"power": True})]
+    snapshot = dict(observed_at="now", completed_power_changes=[], latest_change=None, devices=lamps)
+    scorer = object.__new__(Scorer)
+    scorer.args = SimpleNamespace(score_request_purpose=True, lamp_feature_joint=True, named_lamp_recheck=True)
+    scorer.utterance_tokenizer = CharacterTokens()
+    center = np.zeros(4096)
+    power = np.zeros((4096, 4))
+    power[:, 1] = 1
+    scorer.power_veto = center, power
+    scorer.utterance_readouts = [scorer.power_veto] * 2
+    scorer.lamp_task_readouts = [(center, -np.ones(4096))] * 3
+    scorer.lamp_feature_readouts = [(center, (1 if feature else -1) * np.ones(4096))] * 3
+    ids = torch.tensor([list(map(ord, json.dumps({"员工原话": raw}, ensure_ascii=False)))])
+    state = {"用户原话": raw, "选中的设备": "A", "设备": {"A": {"在线": True, "power": True, "网关名称": "台灯"}}}
+    calls = []
+
+    def choose(inputs, prompt, options, **roles):
+        calls.append(inputs)
+        if roles.get("purpose"):
+            purpose_collector.get()(torch.ones((1, ids.shape[1], 4096)), ids)
+            return "operate", 3
+        assert options == ["turn_off", "turn_on", "unsupported"]
+        if len(calls) == 2:
+            assert inputs == state
+            return "unsupported", 5
+        assert inputs == {**state, "选中的设备": "台灯（A）"}
+        assert roles == {"require_full_input": True}
+        if answer == "tie":
+            raise TiedDecision(9)
+        return answer, 9
+
+    def select(text, room, completed, latest, score, *, choose_purpose, **kw):
+        role, first = choose_purpose(*purpose.purpose_question(text))
+        assert role == "operate"
+        outcome, second = score(state, "动作", {"turn_off": "关", "turn_on": "开", "unsupported": "不支持"})
+        return dict(action=outcome, target="A", inference_ms=first + second)
+
+    scorer.choose = choose
+    monkeypatch.setattr(purpose, "select_purpose_action", select)
+    result = scorer.observed_room(raw, snapshot)
+    assert result["action"] == expected
+    assert result["inference_ms"] == 17 and result["executed"] is False
+    assert len(calls) == 3
+    assert (result["target"] is None) == (expected == "clarify")

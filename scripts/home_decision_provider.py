@@ -286,6 +286,10 @@ class Scorer:
                 raise ValueError("Contact and lamp task projections must be distinct")
             setattr(self, destination, load_task_views(paths or (), digests or ()))
             task_digests.update(digests)
+        if getattr(args, "lamp_feature_joint", False) and self.lamp_feature_readouts is None:
+            raise ValueError("Joint lamp review needs all three pinned feature projections")
+        if getattr(args, "named_lamp_recheck", False) and not getattr(args, "lamp_feature_joint", False):
+            raise ValueError("A named lamp recheck requires joint feature review")
         self.engine = None
         self.last_use = 0
         self.brightness = BrightnessPreview(args.demo_database)
@@ -602,13 +606,17 @@ class Scorer:
         purpose_review = False
         active_pair = None
 
+        request_role = None
+
         def initial_purpose(state, question, options):
+            nonlocal request_role
             from home_power_veto import capture_one
             from home_room_request_purpose import purpose_question
 
             if (state, question, options) == purpose_question(text):
                 with capture_one(features, text, self.utterance_tokenizer, mentions=mentions):
-                    return choose(state, question, options, purpose=True)
+                    request_role, cost = choose(state, question, options, purpose=True)
+                    return request_role, cost
             return choose(state, question, options, purpose=True)
 
         def choose(inputs, question, options, **role):
@@ -617,6 +625,22 @@ class Scorer:
                 role["lamp_pair"] = active_pair
             choice, latency = self.choose(inputs, {"question": question, "options": list(options.values())},
                                           list(options), require_full_input=True, **role)
+            if (choice == "unsupported" and mentions is not None
+                    and getattr(self.args, "named_lamp_recheck", False)):
+                from home_lamp_name_context import recheck_context
+
+                second = recheck_context(text, room["devices"], inputs, options, request_role, choice)
+                if second is not None:
+                    try:
+                        alternative, extra = self.choose(
+                            second, {"question": question, "options": list(options.values())},
+                            list(options), require_full_input=True,
+                        )
+                    except TiedDecision as tie:
+                        alternative, extra = None, tie.elapsed_ms
+                    latency += extra
+                    if alternative == "turn_off":
+                        choice = alternative
             elapsed += latency
             return choice, latency
 
@@ -757,7 +781,10 @@ class Scorer:
             if mentions is not None:
                 from home_lamp_name_context import review_single_feature
 
-                reviewed = review_single_feature(reviewed, text, room["devices"], mentions, self.lamp_feature_readouts)
+                reviewed = review_single_feature(
+                    reviewed, text, room["devices"], mentions, self.lamp_feature_readouts,
+                    joint=getattr(self.args, "lamp_feature_joint", False),
+                )
             return reviewed
         return advice
 
@@ -1076,6 +1103,10 @@ def main():
     parser.add_argument("--lamp-feature-veto", nargs=3, type=Path,
                         help="Single named lamp abstention only, in outside, suffix and boundary view order")
     parser.add_argument("--lamp-feature-veto-sha256", nargs=3, help="Pinned lamp feature digests in view order")
+    parser.add_argument("--lamp-feature-joint", action="store_true",
+                        help="Use the jointly trained lamp feature projections")
+    parser.add_argument("--named-lamp-recheck", action="store_true",
+                        help="Re-evaluate unsupported actions with the selected light's registered display name")
     parser.add_argument("--demo-database", type=Path, default=Path("/cache/brightness-preview.sqlite3"))
     parser.add_argument("--idle-seconds", type=int, default=900,
                         help="Seconds before releasing the checkpoint. Zero loads it at startup and keeps it resident.")
