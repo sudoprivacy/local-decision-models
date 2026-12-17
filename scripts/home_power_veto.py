@@ -3,23 +3,55 @@ from contextlib import contextmanager
 from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
+from typing import NamedTuple
 
 
-def load_veto(path, expected):
+class AttributedPower(NamedTuple):
+    base: tuple
+    centers: object
+    weights: object
+
+
+def load_veto(path, expected, *, allow_attribution=False):
     import numpy as np
 
     payload = Path(path).read_bytes()
     if sha256(payload).hexdigest() != expected:
         raise ValueError("Frozen purpose projection mismatch")
     with np.load(BytesIO(payload), allow_pickle=False) as data:
-        if sorted(data.files) != ["center", "weights"]:
+        fields = sorted(data.files)
+        attributed = allow_attribution and fields == ["center", "speech_centers", "speech_weights", "weights"]
+        if not attributed and fields != ["center", "weights"]:
             raise ValueError("Expected a centered four-class projection")
         center, weights = data["center"], data["weights"]
-    for a, shape in ((center, (4096,)), (weights, (4096, 4))):
+        if attributed:
+            speech = data["speech_centers"], data["speech_weights"]
+    arrays = [(center, (4096,)), (weights, (4096, 4))]
+    if attributed:
+        arrays.extend((view, (3, 4096)) for view in speech)
+    for a, shape in arrays:
         if a.shape != shape or a.dtype != np.float64 or not np.isfinite(a).all():
             raise ValueError("Invalid frozen purpose projection")
         a.setflags(write=False)
+    if attributed:
+        if not np.any(speech[1] != 0, axis=1).all():
+            raise ValueError("Empty speech projection")
+        return AttributedPower((center, weights), *speech)
     return center, weights
+
+
+def reported_speech(features, readout):
+    """Only veto a proposed power action. Never infer direction, membership or consent."""
+    import numpy as np
+    from home_power_purpose_probe import normalized
+
+    if features.shape != (3, 4096):
+        raise ValueError("Speech attribution requires all three purpose views")
+    rows = normalized(features, readout.centers)
+    votes = (rows * readout.weights).sum(axis=1)
+    if not np.isfinite(votes).all():
+        raise ValueError("Invalid speech projection")
+    return np.count_nonzero(votes > 0) >= 2
 
 
 @contextmanager
@@ -55,6 +87,9 @@ def unanimous_on(captured, readout, utterance_readouts):
         return False
     if captured[0].shape != (3, 4096):
         return False
+    if isinstance(readout, AttributedPower):
+        # Only the final review can abstain. Keep all candidate generation unchanged.
+        readout = readout.base
     return all(classify([row], projection)[0][0] == "on"
                for row, projection in zip(captured[0], (readout, *utterance_readouts), strict=True))
 
@@ -67,7 +102,8 @@ def review_power(advice, captured, readout, utterance_readouts=None):
         raise ValueError("No unique purpose feature for this lamp suggestion")
     from home_power_purpose_probe import classify
 
-    projections = [readout]
+    reported = isinstance(readout, AttributedPower) and reported_speech(captured[0], readout)
+    projections = [readout.base if isinstance(readout, AttributedPower) else readout]
     if utterance_readouts is not None:
         if len(utterance_readouts) != 2:
             raise ValueError("Expected two independent utterance views")
@@ -81,7 +117,7 @@ def review_power(advice, captured, readout, utterance_readouts=None):
     opposite = "on" if advice["action"] == "turn_off" else "off"
     conflict = (advice.get("target") == "group" and utterance_readouts is not None
                 and votes[0][0] == opposite and any(v == opposite for v, _ in votes[1:]))
-    if len(margins) < quorum and not conflict:
+    if len(margins) < quorum and not conflict and not reported:
         return advice
     margin = margins[quorum - 1] if len(margins) >= quorum else 0
     # A conflicting vote cannot be used as a positive command, even with a small margin.

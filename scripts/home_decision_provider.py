@@ -252,7 +252,8 @@ class Scorer:
             if not all(getattr(args, key, None) for key in ("power_veto", "power_veto_sha256", "choice_readout",
                                                             "score_request_purpose", "purpose_adapter")):
                 raise ValueError("Power veto requires a pinned projection and the original compact purpose pass")
-            self.power_veto = load_veto(args.power_veto, args.power_veto_sha256)
+            self.power_veto = load_veto(args.power_veto, args.power_veto_sha256,
+                                        allow_attribution=bool(getattr(args, "utterance_veto", None)))
         if getattr(args, "utterance_veto", None) is not None or getattr(args, "utterance_veto_sha256", None) is not None:
             paths = getattr(args, "utterance_veto", None) or ()
             digests = getattr(args, "utterance_veto_sha256", None) or ()

@@ -48,6 +48,66 @@ def training_rows(reserved):
     return rows
 
 
+def scope_pairs(held=False):
+    """Independent wording for exclusions, abrupt edits, short groups and attributed speech."""
+    names = ("画架灯", "休息区灯带", "灯箱", "铜吊灯") if held else (
+        "花架灯", "鱼池灯带", "吧台射灯", "靠门那盏灯", "台阶小灯", "玄关的灯", "灯带", "筒灯",
+    )
+    for name in names:
+        for verb, short in (("打开", "开"), ("关掉", "关")):
+            if held:
+                single = f"把{name}给{short}了"
+                group = f"除了{name}以外全部{short}一下"
+                pairs = (
+                    (f"就{short}{name}啊", f"转述一下，{group}"),
+                    (f"{name}不用管，另外的全{short}喽", f"请你通知保洁{single}"),
+                    (f"全都{short}吧，留着{name}", f"他在群里提过要{group}"),
+                    (f"刚才我说反了，请{single}", f"室友留的话是{single}"),
+                    (f"听好了，{group}", f"老周和我说现在{single}"),
+                    (f"你直接{single}行吗", f"他刚叮嘱：{group}"),
+                    (f"保安建议过了，我现在请你{single}", f"有人提议{single}"),
+                    (f"我的要求是{group}，立即操作", f"把这句话发给他们：{group}"),
+                    (f"我刚才说的是要你{single}呀", f"{single}，这是来客说的"),
+                    (f"{group}。你现在做就行", f"“{group}”——同事刚才的原话"),
+                )
+            else:
+                single = f"{verb}{name}"
+                group = f"除了{name}，其他灯都{short}了"
+                pairs = (
+                    (f"只{short}{name}", f"主管说要{single}"),
+                    (f"{name}都给我{short}上", f"我听他说{single}"),
+                    (f"{short}下{name}吧", f"她的消息是{single}"),
+                    (f"都{short}了，留一盏{name}别动", f"帮我转告阿姨{group}"),
+                    (f"除了{name}统统{short}", f"小张发消息让我{group}"),
+                    (f"其余的照明都{short}了，跳过{name}", f"保洁嘱咐要{single}"),
+                    (f"只要不是{name}就全{short}了吧", f"他说了，{group}"),
+                    (f"{group}，现在就做吧", f"“{single}”，是她说的"),
+                    (f"我让你立即{single}", f"转达一下他的话，{single}"),
+                    (f"是我说要{single}啊", f"领导要求他们{group}"),
+                    (f"小王是说过，但这次是我让你{group}", f"请给大家带句话，{single}"),
+                    (f"我改主意了，麻烦{single}", f"{group}，这是同事刚刚转述的"),
+                )
+            for direct, reported in pairs:
+                yield "direct", direct
+                yield "relay", reported
+
+
+def expanded_training(reserved):
+    """Check disjointness before extracting any features from the model."""
+    excluded = {t for _, t in scope_pairs(held=True)}
+    excluded.update(t for _, t in contrasts(held=True))
+    excluded.update(reserved)
+    rows = training_rows(excluded)
+    stream = iter(scope_pairs())
+    for direct, reported in zip(stream, stream, strict=True):
+        if direct[1] not in excluded and reported[1] not in excluded:
+            rows.extend([direct, reported])
+    texts = {text for _, text in rows}
+    if len(rows) != len(texts) or not texts.isdisjoint(excluded):
+        raise ValueError("Unexpected collision in the scope pairs")
+    return rows
+
+
 def fit(features, labels):
     """One independent ridge readout per view. Positive values indicate quoted speech."""
     import numpy as np
