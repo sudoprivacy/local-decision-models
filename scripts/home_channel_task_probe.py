@@ -73,6 +73,26 @@ def reject_one_step(features, readouts):
     return flags_reported(margins(features, readouts))
 
 
+def load_channel_views(paths, digests):
+    """Load the three pinned projections in purpose, last-token, mean-token order."""
+    import numpy as np
+    from pack_power_attribution import read_view
+
+    if len(paths) != 3 or len(digests) != 3 or len(set(digests)) != 3:
+        raise ValueError("Expected three distinct pinned contact views")
+    result = []
+    for path, digest in zip(paths, digests, strict=True):
+        center, weight = read_view(path, digest)
+        for array in (center, weight):
+            if array.shape != (4096,) or array.dtype != np.float64 or not np.isfinite(array).all():
+                raise ValueError("Invalid contact projection")
+            array.setflags(write=False)
+        if not np.any(weight):
+            raise ValueError("Empty contact projection")
+        result.append((center, weight))
+    return tuple(result)
+
+
 def review_channel_advice(proposal, captured, readouts):
     """May abstain from one channel proposal, but never supplies a target or action."""
     if proposal["action"] not in ("close_contact", "open_contact") or not proposal.get("room_contact"):

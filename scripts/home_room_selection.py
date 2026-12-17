@@ -220,7 +220,7 @@ def group_device_class_question(text):
 
 
 def select_power_group(text, snapshot, choose, *, lamp_members=False, review_all_lamps=False, member_batch=None,
-                       use_member_direction=False, device_class=None, direction_pair=None):
+                       use_member_direction=False, device_class=None, direction_pair=None, channel_review=None):
     """Score all registered scopes, then score the requested action on that scope."""
     groups = room_power_groups(snapshot)
     if not groups:
@@ -285,6 +285,17 @@ def select_power_group(text, snapshot, choose, *, lamp_members=False, review_all
             elapsed += cost
     elapsed += class_ms
     if selected == "clarify":
+        if (channel_review is not None and requested in ("panel", "relay") and review_all_lamps
+                and use_member_direction and member_batch):
+            plan, cost = channel_review(text, snapshot, requested)
+            elapsed += cost
+            if plan is not None:
+                from home_missed_contact_probe import confirm_channel
+
+                if not confirm_channel(snapshot, requested, plan):
+                    raise ValueError("Invalid independent channel result")
+                return {"target": plan["target"], "action": plan["action"],
+                        "room_contact": plan["room_contact"], "inference_ms": elapsed}
         return {"target": "clarify", "action": "clarify", "inference_ms": elapsed}
     if selected not in groups:
         raise ValueError("unknown model-selected group")
@@ -549,7 +560,7 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
                        completed_power_changes=None, latest_change=None, ground_kelvin=False, choose_pair=None,
                        panel_purpose=None, lamp_members=False, member_batch=None, use_member_direction=False,
                        direct_read_target=False, group_pair=None, direction_pair=None, model_kelvin=False,
-                       compact_read=False, room_pair=None):
+                       compact_read=False, room_pair=None, channel_review=None):
     state, kinds = room_state(snapshot)
     if direct_read_target and (not include_inventory or panel_purpose != "read" or include_groups
                                or completed_power_changes is not None):
@@ -611,7 +622,7 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
                                        review_all_lamps=panel_purpose == "operate", member_batch=member_batch,
                                        use_member_direction=use_member_direction,
                                        device_class=next(group_votes) if group_votes is not None else None,
-                                       direction_pair=direction_pair)
+                                       direction_pair=direction_pair, channel_review=channel_review)
             batch["inference_ms"] += scope_ms
             return batch
     if include_inventory:

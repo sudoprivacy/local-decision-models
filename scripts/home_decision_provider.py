@@ -240,6 +240,7 @@ class Scorer:
     power_veto = None
     utterance_readouts = None
     utterance_tokenizer = None
+    channel_readouts = None
 
     def __init__(self, args):
         from home_brightness_preview import BrightnessPreview
@@ -263,6 +264,15 @@ class Scorer:
 
             self.utterance_readouts = [load_veto(path, digest) for path, digest in zip(paths, digests, strict=True)]
             self.utterance_tokenizer = AutoTokenizer.from_pretrained(str(args.base_model), local_files_only=True)
+        channel_paths = getattr(args, "channel_review", None)
+        channel_hashes = getattr(args, "channel_review_sha256", None)
+        if channel_paths is not None or channel_hashes is not None:
+            from home_channel_task_probe import load_channel_views
+
+            required = ("score_request_purpose", "ground_room_panel", "member_adapter", "relation_members")
+            if self.utterance_readouts is None or not all(getattr(args, name, None) for name in required):
+                raise ValueError("Channel review needs the original attributed purpose and room adapters")
+            self.channel_readouts = load_channel_views(channel_paths or (), channel_hashes or ())
         self.engine = None
         self.last_use = 0
         self.brightness = BrightnessPreview(args.demo_database)
@@ -625,6 +635,10 @@ class Scorer:
                     from home_room_request_purpose import select_purpose_action
                     purpose_review = self.power_veto is not None
                     pair_options = {"room_pair": pair_factory} if getattr(args, "reuse_room_prefix", False) else {}
+                    if purpose_review and self.channel_readouts is not None:
+                        from home_missed_contact_probe import review_missed_channel
+
+                        pair_options["channel_review"] = partial(review_missed_channel, scorer=self)
                     if purpose_review and self.utterance_readouts is not None and getattr(args, "relation_members", False):
                         from home_power_veto import unanimous_on
 
@@ -686,7 +700,12 @@ class Scorer:
             from home_power_veto import review_power, review_single_pause
 
             reviewed = review_power(advice, features, self.power_veto, self.utterance_readouts)
-            return review_single_pause(reviewed, features, self.power_veto, room["devices"])
+            reviewed = review_single_pause(reviewed, features, self.power_veto, room["devices"])
+            if self.channel_readouts is not None:
+                from home_channel_task_probe import review_channel_advice
+
+                reviewed = review_channel_advice(reviewed, features, self.channel_readouts)
+            return reviewed
         return advice
 
     def observed_power(self, text, obs):
@@ -995,6 +1014,9 @@ def main():
     parser.add_argument("--power-veto-sha256", help="SHA-256 of the evaluated projection")
     parser.add_argument("--utterance-veto", nargs=2, type=Path, help="Last utterance token and normalized span projections")
     parser.add_argument("--utterance-veto-sha256", nargs=2, help="Matching evaluated digests in feature order")
+    parser.add_argument("--channel-review", nargs=3, type=Path,
+                        help="Opt into single-channel review with purpose, last-token and mean-token projections")
+    parser.add_argument("--channel-review-sha256", nargs=3, help="Pinned contact review digests in feature order")
     parser.add_argument("--demo-database", type=Path, default=Path("/cache/brightness-preview.sqlite3"))
     parser.add_argument("--idle-seconds", type=int, default=900,
                         help="Seconds before releasing the checkpoint. Zero loads it at startup and keeps it resident.")
