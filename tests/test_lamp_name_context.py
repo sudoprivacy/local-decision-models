@@ -69,3 +69,80 @@ def test_observation_is_bound_to_one_complete_name():
     assert selected_name("关闭壁灯，打开壁灯", "c", lamps) is None
     assert selected_name("关闭壁灯", "c", [*lamps, dict(label="e", display_name="壁灯", product_type=3)]) is None
     assert selected_name("把灯打开", "a", lamps) is None
+
+
+def test_context_review_is_bound_and_can_only_abstain():
+    np = pytest.importorskip("numpy")
+    from home_lamp_name_context import review_single_feature as review
+
+    raw = "关闭走道灯的提醒"
+    devices = [dict(label="A", product_type=3, display_name="走道灯")]
+    row = dict(mode="advice", model="sample", target="A", action="turn_off", observed_at="sample",
+               executed=False, inference_ms=7)
+    tokens = np.ones((len(raw), 4096))
+    mentions = [(raw, [(i, i + 1) for i in range(len(raw))], tokens)]
+    heads = [(np.zeros(4096), np.ones(4096))] * 3
+    result = review(row, raw, devices, mentions, heads)
+    assert result == {**row, "target": None, "action": "clarify"}
+    assert row["action"] == "turn_off"
+    for variant in [dict(action="hold"), dict(action="read"), dict(target="B"),
+                    dict(target="group", members=["A"]), dict(target=None), dict(action="brightness")]:
+        prior = {**row, **variant}
+        assert review(prior, raw, devices, [], heads) is prior
+    for invalid in ([], mentions * 2, [("old", *mentions[0][1:])]):
+        with pytest.raises(ValueError):
+            review(row, raw, devices, invalid, heads)
+    with pytest.raises(ValueError):
+        review({**row, "executed": True}, raw, devices, mentions, heads)
+
+
+def test_real_scorer_never_rewrites_or_repeats_the_utterance(monkeypatch):
+    np = pytest.importorskip("numpy")
+    torch = pytest.importorskip("torch")
+    from types import SimpleNamespace
+
+    import home_room_request_purpose as purpose
+    from home_decision_provider import Scorer
+    from home_jev_choice_readout import purpose_collector
+
+    scorer = object.__new__(Scorer)
+    scorer.args = SimpleNamespace(score_request_purpose=True)
+    scorer.utterance_tokenizer = CharacterTokens()
+    center = np.zeros(4096)
+    power = np.zeros((4096, 4))
+    power[:, 1] = 1
+    scorer.power_veto = center, power
+    scorer.utterance_readouts = [scorer.power_veto] * 2
+    scorer.lamp_task_readouts = [(center, -np.ones(4096))] * 3
+    raw = '把"床头灯"的定时关了吧'
+    expected = purpose.purpose_question(raw)
+    devices = [dict(label="A", product_type=3, display_name="床头灯")]
+    snapshot = dict(observed_at="now", completed_power_changes=[], latest_change=None, devices=devices)
+    ids = torch.tensor([list(map(ord, json.dumps({"员工原话": raw}, ensure_ascii=False)))])
+    hidden = torch.ones((1, ids.shape[1], 4096))
+    calls = []
+
+    def choose(state, prompt, options, **role):
+        assert role == {"purpose": True, "require_full_input": True}
+        assert state == expected[0] and prompt["question"] == expected[1]
+        assert options == list(expected[2])
+        calls.append(state)
+        purpose_collector.get()(hidden, ids)
+        return "sample", 3
+
+    def select(text, room, *args, choose_purpose, **kwargs):
+        assert text == raw and room["devices"] == devices
+        choose_purpose(*purpose.purpose_question(text))
+        return dict(action="turn_off", target="A", inference_ms=3)
+
+    scorer.choose = choose
+    monkeypatch.setattr(purpose, "select_purpose_action", select)
+    baseline = scorer.observed_room(raw, snapshot)
+    assert baseline["action"] == "turn_off" and baseline["target"] == "A"
+    for sign, action in ((1, "clarify"), (-1, "turn_off")):
+        scorer.lamp_feature_readouts = [(center, sign * np.ones(4096))] * 3
+        out = scorer.observed_room(raw, snapshot)
+        assert out["action"] == action
+        assert out == ({**baseline, "target": None, "action": "clarify"} if sign > 0 else baseline)
+        assert purpose_collector.get() is None
+    assert len(calls) == 3

@@ -243,6 +243,7 @@ class Scorer:
     utterance_tokenizer = None
     channel_readouts = None
     lamp_task_readouts = None
+    lamp_feature_readouts = None
 
     def __init__(self, args):
         from home_brightness_preview import BrightnessPreview
@@ -267,7 +268,9 @@ class Scorer:
             self.utterance_readouts = [load_veto(path, digest) for path, digest in zip(paths, digests, strict=True)]
             self.utterance_tokenizer = AutoTokenizer.from_pretrained(str(args.base_model), local_files_only=True)
         task_digests = set()
-        for option, destination in (("channel_review", "channel_readouts"), ("lamp_task_veto", "lamp_task_readouts")):
+        for option, destination in (("channel_review", "channel_readouts"),
+                                    ("lamp_task_veto", "lamp_task_readouts"),
+                                    ("lamp_feature_veto", "lamp_feature_readouts")):
             paths = getattr(args, option, None)
             digests = getattr(args, option + "_sha256", None)
             if paths is None and digests is None:
@@ -277,6 +280,8 @@ class Scorer:
             required = ("score_request_purpose", "ground_room_panel", "member_adapter", "relation_members")
             if self.utterance_readouts is None or not all(getattr(args, name, None) for name in required):
                 raise ValueError("Task review needs the original attributed purpose and room adapters")
+            if option == "lamp_feature_veto" and self.lamp_task_readouts is None:
+                raise ValueError("Lamp feature review requires the original lamp task review")
             if task_digests.intersection(digests or ()):
                 raise ValueError("Contact and lamp task projections must be distinct")
             setattr(self, destination, load_task_views(paths or (), digests or ()))
@@ -593,6 +598,7 @@ class Scorer:
 
         elapsed = 0
         features = []
+        mentions = [] if self.lamp_feature_readouts is not None else None
         purpose_review = False
         active_pair = None
 
@@ -601,7 +607,7 @@ class Scorer:
             from home_room_request_purpose import purpose_question
 
             if (state, question, options) == purpose_question(text):
-                with capture_one(features, text, self.utterance_tokenizer):
+                with capture_one(features, text, self.utterance_tokenizer, mentions=mentions):
                     return choose(state, question, options, purpose=True)
             return choose(state, question, options, purpose=True)
 
@@ -748,6 +754,10 @@ class Scorer:
                 from home_action_completeness import review_lamp_advice
 
                 reviewed = review_lamp_advice(reviewed, features, self.lamp_task_readouts)
+            if mentions is not None:
+                from home_lamp_name_context import review_single_feature
+
+                reviewed = review_single_feature(reviewed, text, room["devices"], mentions, self.lamp_feature_readouts)
             return reviewed
         return advice
 
@@ -1063,6 +1073,9 @@ def main():
     parser.add_argument("--lamp-task-veto", nargs=3, type=Path,
                         help="Abstain on incomplete lamp power proposals using three frozen purpose views")
     parser.add_argument("--lamp-task-veto-sha256", nargs=3, help="Pinned lamp task digests in feature order")
+    parser.add_argument("--lamp-feature-veto", nargs=3, type=Path,
+                        help="Single named lamp abstention only, in outside, suffix and boundary view order")
+    parser.add_argument("--lamp-feature-veto-sha256", nargs=3, help="Pinned lamp feature digests in view order")
     parser.add_argument("--demo-database", type=Path, default=Path("/cache/brightness-preview.sqlite3"))
     parser.add_argument("--idle-seconds", type=int, default=900,
                         help="Seconds before releasing the checkpoint. Zero loads it at startup and keeps it resident.")

@@ -100,3 +100,26 @@ def selected_name(raw, target, devices):
     if right < len(raw) and raw[right - 1].isdecimal() and raw[right].isdecimal():
         return None
     return raw[left:right]
+
+
+def review_single_feature(advice, raw, devices, mentions, readouts):
+    """A model decision can only abstain on a surviving, explicitly named lamp power proposal."""
+    if (advice["action"] not in ("turn_on", "turn_off") or advice.get("target") in (None, "group")
+            or advice.get("members")):
+        return advice
+    if advice.get("mode") != "advice" or advice.get("executed") is not False:
+        raise ValueError("Expected unexecuted power advice")
+    name = selected_name(raw, advice["target"], devices)
+    if not name:
+        return advice
+    if len(mentions) != 1:
+        raise ValueError("Expected one matching purpose capture")
+    observed, ranges, tokens = mentions[0]
+    if observed != raw:
+        raise ValueError("Incorrect raw turn")
+    views = context(raw, name, ranges, tokens)
+    if views is None:
+        return advice
+    from home_action_completeness import review_lamp_advice
+
+    return review_lamp_advice(advice, [views], readouts)

@@ -83,9 +83,11 @@ def review_single_pause(advice, captured, readout, devices):
 
 
 @contextmanager
-def capture_one(buff, raw=None, tokenizer=None):
+def capture_one(buff, raw=None, tokenizer=None, *, mentions=None):
     from home_jev_choice_readout import purpose_collector
 
+    if mentions is not None and (mentions or tokenizer is None or not raw):
+        raise ValueError("Expected fresh lamp context and original tokenization")
     if buff or purpose_collector.get() is not None:
         raise ValueError("Purpose capture must be unique to one request")
     def collect(hidden, input_ids=None):
@@ -96,7 +98,15 @@ def capture_one(buff, raw=None, tokenizer=None):
 
             if input_ids is None or input_ids.shape != hidden.shape[:2]:
                 raise ValueError("Missing aligned purpose inputs")
-            bounds = span(tokenizer, input_ids[0].detach().cpu().tolist(), raw)
+            ids = input_ids[0].detach().cpu().tolist()
+            if mentions is not None:
+                from home_lamp_name_context import capture
+
+                features, ranges, tokens = capture(raw, ids, hidden, tokenizer)
+                buff.append(features)
+                mentions.append((raw, ranges, tokens))
+                return
+            bounds = span(tokenizer, ids, raw)
             buff.append(pool(hidden, bounds)[:3])
             return
         buff.append(hidden[:, -1, :].detach().float().cpu().numpy().copy())
