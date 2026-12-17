@@ -12,6 +12,7 @@ import re
 import socketserver
 import time
 import uuid
+from contextlib import contextmanager
 from functools import partial
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
@@ -362,7 +363,7 @@ class Scorer:
         self.last_use = time.monotonic()
         logging.info("Checkpoint load completed in %.0f ms", (time.perf_counter() - start) * 1000)
 
-    def choose(self, state, question, actions, *, require_full_input=False, purpose=False):
+    def choose(self, state, question, actions, *, require_full_input=False, purpose=False, lamp_pair=None):
         from home_target_score import score_options
 
         self.ensure_loaded()
@@ -374,7 +375,24 @@ class Scorer:
             previous = template.truncation_strategy
             try:
                 template.truncation_strategy = "raise"
+                if lamp_pair is not None and "turn_on" in actions and "turn_off" in actions:
+                    lamp = state.get("设备", {}).get(state.get("选中的设备"), {})
+                    if lamp.get("在线") is True and type(lamp.get("power")) is bool:
+                        lamp_pair.review_power = lamp["power"]
                 score = score_options(self.engine, state, question)
+                if lamp_pair is not None and lamp_pair.reused:
+                    # A spent pair cannot supply the retry. Do not change the
+                    # prompt, input snapshot, adapter or any downstream vote.
+                    elapsed_ms = score["latency_ms"]
+                    probs = score["probabilities"]
+                    try:
+                        best = self.winning_action(probs, actions, round(elapsed_ms))
+                    except TiedDecision:
+                        best = None
+                    change = "turn_off" if lamp_pair.review_power else "turn_on"
+                    if best != change or max(probs) < 0.95:
+                        score = score_options(self.engine, state, question)
+                        score = {**score, "latency_ms": elapsed_ms + score["latency_ms"]}
             finally:
                 template.truncation_strategy = previous
         else:
@@ -576,6 +594,7 @@ class Scorer:
         elapsed = 0
         features = []
         purpose_review = False
+        active_pair = None
 
         def initial_purpose(state, question, options):
             from home_power_veto import capture_one
@@ -588,6 +607,8 @@ class Scorer:
 
         def choose(inputs, question, options, **role):
             nonlocal elapsed
+            if active_pair is not None and active_pair.phase == "second" and active_pair.changed_boundary:
+                role["lamp_pair"] = active_pair
             choice, latency = self.choose(inputs, {"question": question, "options": list(options.values())},
                                           list(options), require_full_input=True, **role)
             elapsed += latency
@@ -605,9 +626,20 @@ class Scorer:
             elapsed += cost
             return votes, cost
 
+        @contextmanager
         def pair_factory():
+            nonlocal active_pair
             from compare_room_prefix import pinned_prefix_pair
-            return pinned_prefix_pair(self.engine.model)
+
+            brightness = snapshot.get("brightness_request")
+            probe = (getattr(self.args, "guard_lamp_prefix", True)
+                     and brightness is not None and brightness["amounts"] == [])
+            with pinned_prefix_pair(self.engine.model, lamp_probe=probe) as pair:
+                active_pair = pair
+                try:
+                    yield pair
+                finally:
+                    active_pair = None
 
         def members(raw, names, *, direction=None):
             from home_room_selection import lamp_member_question, lamp_relation_vote, lamp_scope_vote

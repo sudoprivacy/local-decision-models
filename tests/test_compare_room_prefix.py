@@ -4,7 +4,13 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
-from compare_room_prefix import PrefixPair, _ACTIVE, cut_for, eligible, same_prefix
+from compare_room_prefix import (  # noqa: E402
+    _ACTIVE,
+    PrefixPair,
+    cut_for,
+    eligible,
+    same_prefix,
+)
 
 
 def row(n=960):
@@ -19,6 +25,32 @@ def test_room_cut_stays_on_a_complete_recurrent_chunk(n):
         assert k % 64 == 0 and n - 288 < k <= n - 224
     else:
         assert k == 0
+
+
+@pytest.mark.parametrize("n,original,candidate", [
+    (639, 0, 0), (1119, 832, 832), (1120, 896, 832), (1127, 896, 832), (1128, 896, 896), (2049, 0, 0),
+])
+def test_only_a_boundary_in_the_last_eight_tokens_moves(n, original, candidate):
+    assert cut_for(n) == original and cut_for(n, lamp_probe=True) == candidate
+
+
+@pytest.mark.parametrize("power,match", [(False, True), (True, True), (None, True), (False, False)])
+@torch.inference_mode()
+def test_new_boundary_requires_known_power_and_tensor_match(power, match):
+    pair = PrefixPair(SimpleNamespace(active_adapters=["default"], training=False), lamp_probe=True)
+    source = row(1121)
+    pair.phase, pair.changed_boundary, pair.adapter = "second", True, ("default",)
+    pair.cut = cut_for(1121, lamp_probe=True)
+    pair.inputs = {k: v[..., :pair.cut].clone() for k, v in source.items()}
+    pair.review_power = power
+    pair.cache = object()
+    later = row(998)
+    later["input_ids"][..., 891 if match else 831:] += 1
+    received = pair.apply(lambda **kw: kw, **later)
+    assert pair.phase == "spent"
+    assert pair.reused == (832 if match and power is not None else 0)
+    assert ("past_key_values" in received) == bool(pair.reused)
+    assert "past_key_values" not in pair.apply(lambda **kw: kw, **later)
 
 
 @torch.inference_mode()

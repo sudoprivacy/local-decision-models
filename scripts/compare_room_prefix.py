@@ -17,8 +17,11 @@ _ACTIVE = ContextVar("office_gdn_prefix", default=None)
 _SOURCE = "641da34484f6b9769e28615c680cc4e3202afbf5bdbf1da7d56d5a3d678918c7"
 
 
-def cut_for(n):
-    return ((n - 224) // 64) * 64 if 640 <= n <= 2048 else 0
+def cut_for(n, *, lamp_probe=False):
+    # The two room prompts can differ in their last 230 tokens. Keep the
+    # previous boundary except when those suffix tokens may cross it.
+    reserve = 232 if lamp_probe else 224
+    return ((n - reserve) // 64) * 64 if 640 <= n <= 2048 else 0
 
 
 def eligible(args, inputs):
@@ -50,8 +53,11 @@ def same_prefix(prefix, inputs, cut):
 
 
 class PrefixPair:
-    def __init__(self, model):
+    def __init__(self, model, *, lamp_probe=False):
         self.model = model
+        self.lamp_probe = lamp_probe
+        self.changed_boundary = False
+        self.review_power = None
         self.phase = "first"
         self.cut = 0
         self.reused = 0
@@ -110,7 +116,8 @@ class PrefixPair:
             return original(*args, **inputs)
         adapter = tuple(self.model.active_adapters)
         if self.phase == "first":
-            self.cut = cut_for(ids.shape[-1])
+            self.cut = cut_for(ids.shape[-1], lamp_probe=self.lamp_probe)
+            self.changed_boundary = self.cut != cut_for(ids.shape[-1])
             if not self.cut or len(adapter) != 1:
                 self.clear()
                 return original(*args, **inputs)
@@ -118,7 +125,8 @@ class PrefixPair:
             for k in ("input_ids", "position_ids", "attention_mask"):
                 x = inputs.get(k)
                 self.inputs[k] = None if x is None else x[..., :self.cut].clone()
-        elif self.adapter != adapter or not same_prefix(self.inputs, inputs, self.cut):
+        elif ((self.changed_boundary and type(self.review_power) is not bool)
+              or self.adapter != adapter or not same_prefix(self.inputs, inputs, self.cut)):
             self.clear()
             return original(*args, **inputs)
         else:
@@ -145,15 +153,15 @@ class PrefixPair:
 
 
 @contextmanager
-def pinned_prefix_pair(model):
-    from transformers.models.qwen3_5 import modeling_qwen3_5 as module
+def pinned_prefix_pair(model, *, lamp_probe=False):
     from home_prefill_graph import _graph_prefill
+    from transformers.models.qwen3_5 import modeling_qwen3_5 as module
     if sha256(Path(module.__file__).read_bytes()).hexdigest() != _SOURCE:
         raise ValueError("Unverified Qwen3.5 cache format")
     target = model.get_base_model().model
     if type(target) is not module.Qwen3_5Model or _ACTIVE.get() is not None:
         raise ValueError("Expected the pinned serial Qwen model")
-    pair = PrefixPair(model)
+    pair = PrefixPair(model, lamp_probe=lamp_probe)
     original = target.forward
     previous = vars(target).get("forward")
     with ExitStack() as stack:
