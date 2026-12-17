@@ -6,11 +6,20 @@ import numpy as np
 
 
 def fit_review(features, labels):
+    return _fit(features, labels, ("all", "except", "only"))
+
+
+def fit_pair_roles(features, labels):
+    """The two registered names are ordered by their appearance in the request."""
+    return _fit(features, labels, ("first", "second", "both"))
+
+
+def _fit(features, labels, roles):
     """Read layers 16, 24 and final, each in final-token, last-word, pooled order."""
     labels = list(labels)
     if features.shape != (len(labels), 3, 3, 4096):
         raise ValueError("Expected three training layers with three views per row")
-    expected = {(g, d) for g in ("all", "except", "only") for d in ("on", "off")} | {("hold", "hold")}
+    expected = {(g, d) for g in roles for d in ("on", "off")} | {("hold", "hold")}
     if set(labels) != expected:
         raise ValueError("Incomplete or unexpected joint classes")
     targets = ([g for g, d in labels], [d for g, d in labels], [g + "/" + d for g, d in labels])

@@ -10,13 +10,22 @@ import numpy as np
 
 
 def load_review(path, digest):
+    return _load(path, digest, ("all", "except", "only"))
+
+
+def load_pair_roles(path, digest):
+    """Reject scope projections even though they have the same dimensions."""
+    return _load(path, digest, ("first", "second", "both"))
+
+
+def _load(path, digest, roles):
     payload = Path(path).read_bytes()
     if sha256(payload).hexdigest() != digest:
         raise ValueError("Unexpected scope readout")
     with np.load(BytesIO(payload), allow_pickle=False) as data:
         result = dict(data)
-    labels = [sorted(["all", "except", "only", "hold"]), sorted(["on", "off", "hold"]),
-              sorted(["hold/hold"] + [s + "/" + d for s in ("all", "only", "except") for d in ("on", "off")])]
+    labels = [sorted([*roles, "hold"]), sorted(["on", "off", "hold"]),
+              sorted(["hold/hold"] + [s + "/" + d for s in roles for d in ("on", "off")])]
     for i, items in enumerate(labels):
         if list(result[f"n{i}"]) != items:
             raise ValueError("Unexpected class order")
