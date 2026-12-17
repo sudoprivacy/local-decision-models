@@ -38,6 +38,12 @@ def _incomplete_clock(text, entity):
                 or _INVALID_MINUTE.search(text[entity.start:entity.end + 1]))
 
 
+def _present_reference(entity):
+    """A deictic 'now' is context for the planner, never a future clock option."""
+    values = entity.resolution.get("values", [])
+    return bool(values) and all(value.get("timex") == "PRESENT_REF" for value in values)
+
+
 def calendar_matches(text, reference):
     from recognizers_date_time import recognize_datetime
 
@@ -60,7 +66,7 @@ def calendar_matches(text, reference):
             ),
         }
         for item in entities
-        if item.type_name == "datetimeV2.datetime"
+        if item.type_name == "datetimeV2.datetime" and not _present_reference(item)
     ]
 
 
@@ -70,7 +76,10 @@ def _clock_alternatives(text, proposed, now):
     entities = recognize_datetime(
         text, "zh-cn", reference=now.replace(tzinfo=None), fallback_to_default_culture=False
     )
-    relevant = [e for e in entities if e.type_name in {"datetimeV2.time", "datetimeV2.datetime"}]
+    relevant = [
+        e for e in entities
+        if e.type_name in {"datetimeV2.time", "datetimeV2.datetime"} and not _present_reference(e)
+    ]
     if len(relevant) != 1:
         return set()
     entity = relevant[0]

@@ -52,6 +52,56 @@ def test_padded_minute_is_kept_in_both_proposal_and_independent_quote(plugin, qu
     assert not dates.dated_times(raw, now.replace(minute=5))
 
 
+@pytest.mark.parametrize("raw, quote, expected", [
+    ("明天晚上六点再运行闭馆，现在先不要动", "明天晚上六点", "2030-03-06T18:00"),
+    ("现在别执行，明早六点零五分再帮我运行闭馆", "明早六点零五分", "2030-03-06T06:05"),
+    ("现在别执行，明天晚上六点也不要运行闭馆", "明天晚上六点", None),
+])
+def test_present_reference_is_context_for_both_reviews(plugin, raw, quote, expected):
+    from importlib import import_module
+
+    plan = import_module(f"{plugin.__name__}.booking_plan")
+    now = datetime(2030, 3, 5, 23, 59, 59, tzinfo=ZoneInfo("Asia/Shanghai"))
+    scenes = [{"id": "end", "name": "闭馆", "description": "闭馆设置"}]
+    seen = []
+
+    def chat(messages, tools):
+        assert messages[-1] == {"role": "user", "content": raw}
+        shapes = {tool["function"]["name"]: tool["function"]["parameters"] for tool in tools}
+        if not seen:
+            name, args = "add_run", {"scene_id": "end"}
+        else:
+            assert shapes["schedule_once"]["properties"]["time_quote"]["enum"] == [quote]
+            name, args = ("schedule_once", {"scene_id": "end", "time_quote": quote}) if expected else ("other", {})
+        assert name in shapes
+        seen.append(name)
+        return [{"type": "function", "function": {"name": name, "arguments": json.dumps(args)}}]
+
+    outcome, waiting, proposal = plan.booking_time_turn(raw, ("staff", "thread"), now, scenes, [], chat)
+    assert len(seen) == 2 and waiting is None
+    if expected is None:
+        assert outcome == "handoff" and proposal is None
+    else:
+        assert outcome == "propose" and proposal[0] == "cronjob_create"
+        instant = datetime.fromisoformat(proposal[1]["trigger"].removeprefix("date:"))
+        assert instant.astimezone(now.tzinfo).replace(tzinfo=None).isoformat(timespec="minutes") == expected
+
+
+@pytest.mark.parametrize("raw", [
+    "现在就运行闭馆",
+    "现在不动，明早六点或后天晚上六点运行闭馆",
+    "现在不动，明早六点或者下午三点运行闭馆",
+    "今天18:00和明天早上六点都运行闭馆",
+    "现在不动，明早六点七十分运行闭馆",
+])
+def test_present_reference_does_not_resolve_multiple_or_invalid_clocks(plugin, raw):
+    from importlib import import_module
+
+    dates = import_module(f"{plugin.__name__}.booking_dates")
+    now = datetime(2030, 3, 5, 18, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
+    assert not dates.dated_times(raw, now)
+
+
 @pytest.mark.parametrize("clock", [
     "十六点零 五分", "十六点70分", "十六点005分", "十六点二三分", "十六点六十分", "16:70", "十六点零五分五秒",
 ])
