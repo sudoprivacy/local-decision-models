@@ -69,3 +69,37 @@ def fit(features, labels):
     """Use the same balanced ridge estimator as attribution, with task-specific labels."""
     labels_by_role = {"uniform": "direct", "other": "relay"}
     return fit_binary(features, [labels_by_role[label] for label in labels])
+
+
+def load_task_views(paths, digests):
+    """Pin each independent task readout before allowing the family experiment."""
+    import numpy as np
+    from pack_power_attribution import read_view
+
+    if len(paths) != 3 or len(digests) != 3 or len(set(digests)) != 3:
+        raise ValueError("Expected three distinct pinned task views")
+    views = []
+    for path, digest in zip(paths, digests, strict=True):
+        center, weight = read_view(path, digest)
+        for data in (center, weight):
+            if data.shape != (4096,) or data.dtype != np.float64 or not np.isfinite(data).all():
+                raise ValueError("Invalid task projection")
+            data.setflags(write=False)
+        if not np.any(weight):
+            raise ValueError("Empty task projection")
+        views.append((center, weight))
+    return tuple(views)
+
+
+def review_task(advice, captured, views):
+    """Only suppress a group power proposal. Never broaden a target or add an operation."""
+    from home_power_speech_probe import flags_reported, margins
+
+    if advice.get("target") != "group" or advice["action"] not in ("turn_on", "turn_off"):
+        return advice
+    if len(captured) != 1 or captured[0].shape != (3, 4096):
+        raise ValueError("Expected one task feature triplet")
+    if not flags_reported(margins(captured[0], views)):
+        return advice
+    return {"mode": advice["mode"], "model": advice["model"], "observed_at": advice["observed_at"],
+            "executed": False, "target": None, "action": "clarify", "inference_ms": advice["inference_ms"]}

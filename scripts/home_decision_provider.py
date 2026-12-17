@@ -238,6 +238,7 @@ def last_token_readout(model, args, kwargs):
 class Scorer:
     room_adapters = None
     power_veto = None
+    task_views = None
     utterance_readouts = None
     utterance_tokenizer = None
 
@@ -263,6 +264,16 @@ class Scorer:
 
             self.utterance_readouts = [load_veto(path, digest) for path, digest in zip(paths, digests, strict=True)]
             self.utterance_tokenizer = AutoTokenizer.from_pretrained(str(args.base_model), local_files_only=True)
+        task_paths = getattr(args, "group_task_veto", None)
+        task_hashes = getattr(args, "group_task_veto_sha256", None)
+        if getattr(args, "review_lamp_families", False) or task_paths is not None or task_hashes is not None:
+            from home_power_task_probe import load_task_views
+            from home_power_veto import AttributedPower
+
+            if (not getattr(args, "review_lamp_families", False) or not isinstance(self.power_veto, AttributedPower)
+                    or not self.utterance_readouts or not task_paths or not task_hashes):
+                raise ValueError("Family review requires attribution and pinned task views together")
+            self.task_views = load_task_views(task_paths, task_hashes)
         self.engine = None
         self.last_use = 0
         self.brightness = BrightnessPreview(args.demo_database)
@@ -625,6 +636,7 @@ class Scorer:
                             unanimous_on, features, self.power_veto, self.utterance_readouts)
                         if (getattr(args, "review_lamp_families", False)
                                 and getattr(args, "batch_group_direction", False)
+                                and self.task_views is not None
                                 and isinstance(self.power_veto, AttributedPower)):
                             pair_options["family_votes"] = member_votes
                     selected = select_purpose_action(
@@ -682,7 +694,12 @@ class Scorer:
         if purpose_review:
             from home_power_veto import review_power
 
-            return review_power(advice, features, self.power_veto, self.utterance_readouts)
+            reviewed = review_power(advice, features, self.power_veto, self.utterance_readouts)
+            if self.task_views is not None:
+                from home_power_task_probe import review_task
+
+                return review_task(reviewed, features, self.task_views)
+            return reviewed
         return advice
 
     def observed_power(self, text, obs):
@@ -1033,6 +1050,8 @@ def main():
                         help="Score group device class and uniform lamp power direction together")
     parser.add_argument("--review-lamp-families", action="store_true",
                         help="Recheck a disputed lamp family using the original request and full inventory")
+    parser.add_argument("--group-task-veto", nargs=3, type=Path, help="Purpose, end and mean task readouts")
+    parser.add_argument("--group-task-veto-sha256", nargs=3, help="Pinned task digests in feature order")
     parser.add_argument("--batch-kelvin-roles", action="store_true",
                         help="Score the two independent Kelvin questions in one model forward.")
     parser.add_argument("--score-room-reads-together", action="store_true",
