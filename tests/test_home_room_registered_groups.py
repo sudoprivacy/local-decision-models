@@ -1,5 +1,4 @@
 import pytest
-
 from home_room_selection import lamp_scope_vote, select_power_group
 
 
@@ -226,9 +225,14 @@ def test_scope_adapter_reuses_uniform_direction_after_full_set_review(verificati
     names = ["壁灯1", "壁灯2", "门灯"]
     room = {"devices": [device(label, 3, name) for label, name in zip("甲乙丙", names)]}
     answers = iter(["lamp", verification])
+    scope_checks = []
 
     def choose(state, question, choices):
         assert state["员工原话"] == text
+        if "narrow" in choices:
+            assert state["同类灯"] == "壁灯"
+            scope_checks.append(list(choices))
+            return "narrow", 2
         answer = next(answers)
         if "exact" in choices:
             assert state["将被操作的全部设备"] == names[:2]
@@ -240,7 +244,9 @@ def test_scope_adapter_reuses_uniform_direction_after_full_set_review(verificati
                                   member_batch=lambda *_: (["turn_on", "turn_on", "preserve"], 7))
     assert decision["action"] == action
     assert decision.get("members", []) == (["甲", "乙"] if verification == "exact" else [])
-    assert decision["inference_ms"] == 11
+    assert scope_checks == ([["narrow", "wide"], ["wide", "narrow"]] if verification == "exact" else [])
+    assert decision["inference_ms"] == 11 + 2 * len(scope_checks)
+    assert list(answers) == []
 
 
 @pytest.mark.parametrize(("relation", "reference", "expected"), [

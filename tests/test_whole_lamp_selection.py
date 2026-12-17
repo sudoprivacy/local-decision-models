@@ -127,3 +127,73 @@ def test_full_inventory_also_needs_an_exact_vote_after_both_scope_reviews():
                                 member_batch=lambda *_: (["turn_off"] * 4, 2))
     assert actual["action"] == "clarify" and "members" not in actual
     assert actual["inference_ms"] == 22
+
+
+@pytest.mark.parametrize(("complement", "answer", "allowed"), [
+    (False, ("narrow", "narrow"), True),
+    (False, ("wide", "wide"), False),
+    (False, ("narrow", "wide"), False),
+    (True, ("preserve", "preserve"), True),
+    (True, ("include", "include"), False),
+    (True, ("preserve", "include"), False),
+    (True, ("narrow", "narrow"), False),
+])
+@pytest.mark.parametrize("operation", ["turn_on", "turn_off"])
+def test_partial_review_keeps_the_original_members_or_abstains(complement, answer, allowed, operation):
+    raw = "讨论到边柜灯时，保留整句原话"
+    request = room(*CATALOG)
+    indexes = [1, 2] if complement else [0, 3]
+    roles = [operation if i in indexes else "preserve" for i in range(4)]
+    events = []
+
+    def pair(first, second):
+        if "lamp" in first[2]:
+            return iter(["lamp", operation]), 4
+        assert events == ["checked"]
+        assert first[0]["员工原话"] == second[0]["员工原话"] == raw
+        assert first[0]["用甲类代称后的原话"] == raw.replace("边柜灯", "甲类设备")
+        assert set(first[2]) == ({"preserve", "include"} if complement else {"narrow", "wide"})
+        assert list(first[2]) == list(reversed(second[2]))
+        events.append("reviewed")
+        return iter(answer), 8
+
+    def verify(state, question, options):
+        assert "exact" in options
+        assert state["将被操作的全部设备"] == [CATALOG[i] for i in indexes]
+        events.append("checked")
+        return "exact", 2
+
+    result = select_power_group(raw, request, verify, use_member_direction=True, direction_pair=pair,
+                                member_batch=lambda *args, **kwargs: (roles, 5))
+    assert events == ["checked", "reviewed"]
+    assert result["inference_ms"] == 19
+    if allowed:
+        assert result["action"] == operation and result["members"] == [str(i) for i in indexes]
+    else:
+        assert result == {"action": "clarify", "target": "clarify", "inference_ms": 19}
+
+
+@pytest.mark.parametrize("phrase", [
+    "把边柜灯1和边柜灯2都打开",
+    "把边柜灯１和边柜灯２都关上",
+    "打开投射灯和阅读灯",
+])
+def test_existing_member_check_handles_explicit_names_without_a_family_review(phrase):
+    unused = Mock(side_effect=AssertionError)
+    groups = room_power_groups(room(*CATALOG))
+    for selection in ("全部边柜灯", "灯具保留：边柜灯"):
+        assert review_whole_lamp_selection(phrase, groups, unused, unused, proposal=selection) == (selection, 0)
+    unused.assert_not_called()
+
+
+def test_rejected_member_list_is_never_reconsidered_as_a_different_group():
+    def choose(state, question, choices):
+        if "lamp" in choices:
+            return "lamp", 4
+        assert "exact" in choices
+        return "different", 2
+
+    actual = select_power_group("把所有灯打开，边柜灯也开", room(*CATALOG), choose,
+                                member_batch=lambda *_: (["turn_on", "preserve", "preserve", "turn_on"], 3),
+                                use_member_direction=True)
+    assert actual == {"action": "clarify", "target": "clarify", "inference_ms": 9}

@@ -219,12 +219,12 @@ def group_device_class_question(text):
     return {"员工原话": text}, "仅从原话判断：要同时操作的是哪一类实体设备？即使现场没有也按原话选。", categories
 
 
-def review_whole_lamp_selection(text, groups, choose, pair):
-    """Challenge a whole-room proposal against a named family in the inventory.
+def review_whole_lamp_selection(text, groups, choose, pair, *, proposal="全部灯具"):
+    """Cross-check the proposed lamp list against an unnumbered family reference.
 
     Keep the request untouched and provide a second rendering in which the family
     has a neutral name. Score both option orders. An agreed family proposal still
-    needs the ordinary member-list check before it can leave the scorer.
+    needs the ordinary member-list check. A partial selection can only be vetoed.
     """
     from unicodedata import normalize
 
@@ -239,20 +239,34 @@ def review_whole_lamp_selection(text, groups, choose, pair):
         if family and key(family) in normalized:
             mentions.setdefault(family, []).append(name)
     if len(mentions) != 1:
-        return "全部灯具", 0
+        return proposal, 0
     family, mentioned = next(iter(mentions.items()))
     if len(mentioned) < 2 or len(mentioned) == len(names):
-        return "全部灯具", 0
-    if (len({key(n) for n in names}) != len(names) or any(key(n) in normalized for n in names)
-            or family not in text or "甲类设备" in normalized):
+        return proposal, 0
+    partial = proposal != "全部灯具"
+    explicit_member = any(key(n) in normalized for n in names)
+    if len({key(n) for n in names}) != len(names):
+        return "clarify", 0
+    # A precise member list may name two numbered devices. Do not replace
+    # it with a family-level question. Whole-room expansion still stops.
+    if partial and explicit_member:
+        return proposal, 0
+    if explicit_member or family not in text or "甲类设备" in normalized:
         return "clarify", 0
     candidate = "全部" + family
     actual = {d.get("display_name", d["label"]) for d in groups.get(candidate, ())}
     if actual != set(mentioned):
         return "clarify", 0
+    proposed = {d.get("display_name", d["label"]) for d in groups[proposal]}
+    complement = set(names) - actual
+    if partial and proposed != actual and proposed != complement:
+        return proposal, 0
     state = {"员工原话": text, "同类灯": family, "用甲类代称后的原话": text.replace(family, "甲类设备")}
     question = "员工要求的设备范围是哪一种？"
     choices = {"narrow": "仅甲类设备", "wide": "还含甲类以外的设备"}
+    if partial and proposed == complement:
+        question = "原话要怎样对待甲类设备？"
+        choices = {"preserve": "仅操作其余设备，甲类设备不动", "include": "甲类设备也要操作"}
     first = state, question, choices
     second = state, question, dict(reversed(list(choices.items())))
     if pair:
@@ -262,6 +276,9 @@ def review_whole_lamp_selection(text, groups, choose, pair):
         left, cost = choose(*first)
         right, more = choose(*second)
         cost += more
+    if partial:
+        expected = "narrow" if proposed == actual else "preserve"
+        return (proposal if left == right == expected else "clarify"), cost
     if left == right == "narrow":
         return candidate, cost
     if left == right == "wide":
@@ -347,7 +364,8 @@ def select_power_group(text, snapshot, choose, *, lamp_members=False, review_all
                 return {"target": plan["target"], "action": plan["action"],
                         "room_contact": plan["room_contact"], "inference_ms": elapsed}
         return {"target": "clarify", "action": "clarify", "inference_ms": elapsed}
-    if selected == "全部灯具" and member_batch and use_member_direction:
+    initial_whole = selected == "全部灯具"
+    if initial_whole and member_batch and use_member_direction:
         selected, cost = review_whole_lamp_selection(text, groups, choose, direction_pair)
         elapsed += cost
         if selected == "clarify":
@@ -384,6 +402,11 @@ def select_power_group(text, snapshot, choose, *, lamp_members=False, review_all
     # Scope-only adapters score the uniform direction separately from inclusion.
     # The model has now checked the exact selected set against the employee text.
     if lamp and use_member_direction and member_batch and member_action in ("turn_on", "turn_off"):
+        if not initial_whole and len(members) >= 2:
+            reviewed, cost = review_whole_lamp_selection(text, groups, choose, direction_pair, proposal=selected)
+            elapsed += cost
+            if reviewed != selected:
+                return {"target": "clarify", "action": "clarify", "inference_ms": elapsed}
         return {"target": "group", "action": member_action, "group": selected,
                 "members": [row["label"] for row in members], "inference_ms": elapsed}
     operations = ({"turn_on": "现在打开这一组灯具", "turn_off": "现在关闭这一组灯具"} if lamp else
