@@ -3,11 +3,12 @@
 import http.client
 import json
 import sqlite3
+from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from itertools import groupby
-from time import perf_counter_ns, sleep
 from contextlib import closing
 from datetime import datetime, timedelta
+from itertools import groupby
+from time import perf_counter_ns, sleep
 
 from openai import APIError
 
@@ -64,6 +65,35 @@ def other_properties(snapshot, members):
     return result
 
 
+def independent_waves(members, changed):
+    """Schedule the longest node queues first, retaining channel order within a node."""
+    queues = defaultdict(deque)
+    ordered = []
+    nodes = set()
+    for i in changed:
+        row = members[i]
+        node = row["room_id"], row["node_id"]
+        queues[node].append(i)
+        if not ordered or node in nodes or len(nodes) == 3:
+            ordered.append([])
+            nodes.clear()
+        ordered[-1].append(i)
+        nodes.add(node)
+    # Retain the previous order whenever reordering cannot save a wait.
+    minimum = max((len(changed) + 2) // 3, max(map(len, queues.values()), default=0))
+    if len(ordered) == minimum:
+        yield from ordered
+        return
+    while queues:
+        # One readback covers every sibling on its own node. Never send siblings
+        # together, even for a scene with explicit independent-node approval.
+        picked = sorted(queues, key=lambda node: (-len(queues[node]), queues[node][0]))[:3]
+        yield sorted(queues[node].popleft() for node in picked)
+        for node in picked:
+            if not queues[node]:
+                del queues[node]
+
+
 def execution_units(plan, group_lamps, member_goals=False):
     """Each unit finishes before the next. A contact node owns all of its sibling readbacks."""
     step_for_index = {i: start for start, stop in plan.get("named_lamp_steps", ()) for i in range(start, stop)}
@@ -80,18 +110,7 @@ def execution_units(plan, group_lamps, member_goals=False):
     for (kind, _), indices in groupby(range(len(plan["members"])), key=group_key):
         changed = [i for i in indices if plan["members"][i]["goal"] != plan["observations"][i]]
         if kind == "contacts":
-            wave = []
-            nodes = set()
-            for i in changed:
-                member = plan["members"][i]
-                node = (member["room_id"], member["node_id"])
-                if node in nodes or len(wave) == 3:
-                    yield wave
-                    wave, nodes = [], set()
-                wave.append(i)
-                nodes.add(node)
-            if wave:
-                yield wave
+            yield from independent_waves(plan["members"], changed)
             continue
         # The signed field contract accepts at most thirteen members per packet.
         for offset in range(0, len(changed), 13):
@@ -229,7 +248,8 @@ def run(policy, message, approved, *, read, fresh, score, write, write_lamps=Non
                 return {k: plan["members"][i][k] for k in ("label", "property", "channel")}
 
             can_group = write_lamps is not None and snapshot.get("group_lamp_power") is True
-            for indices in execution_units(plan, can_group, snapshot.get("group_lamp_member_goals") is True):
+            units = list(execution_units(plan, can_group, snapshot.get("group_lamp_member_goals") is True))
+            for offset, indices in enumerate(units):
                 first = indices[0]
                 report["unverified_member"] = identity(first)
                 if submitted:
@@ -242,9 +262,16 @@ def run(policy, message, approved, *, read, fresh, score, write, write_lamps=Non
                     if any(current["observations"][i] != original[i] for i in indices):
                         raise ValueError("State changed after scoring")
                 if not fresh({"observed_at": frame["observed_at"]}):
-                    remaining = {"members": plan["members"][first:], "observations": original[first:]}
-                    if current["observations"][first:] != original[first:]:
+                    # An earlier wave can already have completed a higher index.
+                    # Score only the remaining work in registration order, while
+                    # retaining the drift check on unchanged members in that tail.
+                    done = {i for unit in units[:offset] for i in unit}
+                    start = min(i for unit in units[offset:] for i in unit)
+                    tail = [i for i in range(start, len(original)) if i not in done]
+                    if any(current["observations"][i] != original[i] for i in tail):
                         raise ValueError("Remaining observations changed")
+                    remaining = {"members": [plan["members"][i] for i in tail],
+                                 "observations": [original[i] for i in tail]}
                     frame = planner.step_frame(meta, plan["revision"], remaining, snapshot["observed_at"])
                     decisions = planner.verified_actions(frame, timed("member_scoring", score, frame))
                 if not fresh(snapshot) or not fresh({"observed_at": frame["observed_at"]}):
@@ -271,6 +298,7 @@ def run(policy, message, approved, *, read, fresh, score, write, write_lamps=Non
                 elapsed_ms = (perf_counter_ns() - received_ns) // 1_000_000
                 earliest_after_dispatch = last_sample + timedelta(milliseconds=elapsed_ms)
                 contact_started = None
+                field_started = perf_counter_ns()
                 if len(jobs) > 1:
                     report["unverified_members"] = [identity(i) for i in indices]
                 if len(jobs) == 1:
@@ -310,6 +338,10 @@ def run(policy, message, approved, *, read, fresh, score, write, write_lamps=Non
                         missing.append(identity(i))
                 if contact_started is not None:
                     durations["field_calls"] = durations.get("field_calls", 0) + perf_counter_ns() - contact_started
+                report.setdefault("field_units", []).append({
+                    "property": jobs[0][1]["property"], "members": len(jobs), "verified": len(jobs) - len(missing),
+                    "elapsed_ms": round((perf_counter_ns() - field_started) / 1_000_000, 3),
+                })
                 if missing:
                     report["unverified_member"] = missing[0]
                     if len(jobs) > 1:

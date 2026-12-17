@@ -14,8 +14,9 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+import test_office_scene_plan
 
-from test_office_scene_plan import site
+site = test_office_scene_plan.site
 
 
 @pytest.fixture
@@ -29,7 +30,9 @@ def employee_room(site, tmp_path, monkeypatch, request):
     app = importlib.util.module_from_spec(spec)
     monkeypatch.setitem(sys.modules, spec.name, app)
     spec.loader.exec_module(app)
-    from employee_scene_plugin import lamp_review, lamp_score_receipt as sig, office_scene_plan as planner
+    from employee_scene_plugin import lamp_review
+    from employee_scene_plugin import lamp_score_receipt as sig
+    from employee_scene_plugin import office_scene_plan as planner
 
     recipe, status, policy, snapshot = site
     if getattr(request, "param", None) == "mixed_lamps":
@@ -394,9 +397,98 @@ def test_contact_waves_separate_siblings_and_stop_at_other_device_types(employee
     members = [contact(node) for node in (1, 2, 2, 3, 4, 5)]
     members += [dict(property="position_percent", goal=50), contact(6)]
     plan = dict(members=members, observations=[True] * 6 + [0, True], independent_contacts=True)
-    assert list(execution_units(plan, False)) == [[0, 1], [2, 3, 4], [5], [6], [7]]
+    assert list(execution_units(plan, False)) == [[0, 1, 3], [2, 4, 5], [6], [7]]
     plan["independent_contacts"] = False
     assert list(execution_units(plan, False)) == [[i] for i in range(8)]
+
+
+def test_contact_schedule_all_initial_states(employee_room):
+    from collections import Counter
+
+    from employee_scene_plugin.room_scene import execution_units
+
+    nodes = [1, 1, 2, 2, 3, 4, 5, 5, 6, 6]
+    rows = [dict(property="channel_power", goal=False, room_id=1, node_id=n) for n in nodes]
+    for mask in range(1 << len(rows)):
+        before = [bool(mask & 1 << i) for i in range(len(rows))]
+        plan = dict(members=rows, observations=before, independent_contacts=True)
+        required = [i for i, value in enumerate(before) if value]
+        busy = Counter(nodes[i] for i in required)
+        units = list(execution_units(plan, False))
+        assert len(units) == max((len(required) + 2) // 3, max(busy.values(), default=0))
+        assert all(1 <= len(group) <= 3 and len({nodes[i] for i in group}) == len(group) for group in units)
+        schedule = [i for group in units for i in group]
+        assert sorted(schedule) == required
+        for n in busy:
+            assert [i for i in schedule if nodes[i] == n] == [i for i in required if nodes[i] == n]
+        plan["independent_contacts"] = False
+        assert list(execution_units(plan, False)) == [[i] for i in required]
+
+
+@pytest.mark.parametrize("employee_room", ["independent_contacts"], indirect=True)
+@pytest.mark.parametrize("fault", ["none", "expired", "lost_ack", "drift"])
+def test_scene_wave_order_preserves_members_votes_and_replay(employee_room, monkeypatch, fault):
+    import employee_scene_plugin as app
+    from employee_scene_plugin import room_batch
+
+    room = employee_room
+    for row in room.rows.values():
+        state = row["state"]
+        if "power" in state:
+            state["power"] = False
+        if "position_percent" in state:
+            state.update(position_percent=50, target_position_percent=50)
+    calls = []
+    initial = {}
+    original_fresh = app.room_sample_current
+
+    def fresh(sample):
+        if fault in ("expired", "drift") and room.writes and sample.get("observed_at") == initial.get("time"):
+            return False
+        return original_fresh(sample)
+
+    def contact(label, channel):
+        if not calls:
+            initial["time"] = next(f["observed_at"] for name, f in room.frames if name == "residential.scene.steps.v1")
+        calls.append((label, channel))
+        return fault == "lost_ack" and label == "双路继电器1" and channel == 1
+
+    sample_time = room.sample_time
+
+    def sample():
+        if fault == "drift" and calls:
+            room.rows["开关面板4"]["state"]["channel_power"]["2"] = False
+        return sample_time()
+
+    monkeypatch.setattr(app, "room_sample_current", fresh)
+    room.on_contact = contact
+    room.sample_time = sample
+    report = room.submit().response_metadata["office_scene"]
+    successful = fault in ("none", "expired")
+    assert report["complete"] is successful
+    assert report["verified_writes"] == (10 if successful else 2 if fault == "lost_ack" else 3)
+    assert len(calls) == len(set(calls)) == (10 if successful else 3)
+    units = report["field_units"]
+    assert [u["members"] for u in units] == ([3, 3, 3, 1] if successful else [3])
+    assert sum(u["verified"] for u in units) == report["verified_writes"]
+    assert all(u["property"] == "channel_power" and u["elapsed_ms"] >= 0 for u in units)
+    frames = [f for name, f in room.frames if name == "residential.scene.steps.v1"]
+    if fault == "expired":
+        assert len(frames) == 2
+        assert frames[1]["steps"] == [s for s in frames[0]["steps"] if (s["label"], s["channel"]) not in calls[:3]]
+    else:
+        assert len(frames) == 1
+    with closing(room_batch.database()) as db:
+        items = db.execute("SELECT code,seq,data FROM batch_items").fetchall()
+        assert len(items) == len(calls)
+        for code, seq, raw in items:
+            receipt = json.loads(raw)
+            assert receipt["message"] == room_batch.child_id(code, seq)
+            if receipt["status"] == "contact_observed":
+                step = frames[0]["steps"][seq - 5]
+                assert (receipt["label"], receipt["channel"]) == (step["label"], step["channel"])
+    assert room.submit().response_metadata["office_scene"] == report
+    assert len(calls) == (10 if successful else 3)
 
 
 @pytest.mark.parametrize("employee_room", ["independent_contacts"], indirect=True)
@@ -838,6 +930,7 @@ def test_local_name_review_preserves_field_and_member_checks(employee_room, monk
 
 def test_overlapped_scene_still_needs_its_purpose_and_member_votes(employee_room, monkeypatch):
     from threading import Event, get_ident
+
     import employee_scene_plugin as app
 
     room = employee_room
@@ -880,8 +973,8 @@ def test_overlapped_scene_still_needs_its_purpose_and_member_votes(employee_room
 
 
 def test_parallel_scene_does_not_run_future_booking_early(employee_room, monkeypatch):
-    from langchain_core.messages import HumanMessage
     import employee_scene_plugin as app
+    from langchain_core.messages import HumanMessage
 
     room = employee_room
     scene, = enable_catalog_overlap(room)["registered_scenes"]
@@ -895,8 +988,8 @@ def test_parallel_scene_does_not_run_future_booking_early(employee_room, monkeyp
 
 
 def test_parallel_scene_delegates_to_original_room_and_preserves_raw_text(employee_room):
-    from langchain_core.messages import AIMessage, HumanMessage
     import employee_scene_plugin as app
+    from langchain_core.messages import AIMessage, HumanMessage
 
     room = employee_room
     scene, = enable_catalog_overlap(room)["registered_scenes"]
@@ -1006,8 +1099,8 @@ def test_direct_scene_reconciles_overlapped_score(employee_room, during_read):
 
 @pytest.mark.parametrize("action", ["help_request", "hold", "future_rule"])
 def test_direct_scene_grant_respects_nonexecuting_model_decisions(employee_room, action):
-    from langchain_core.messages import AIMessage
     from employee_scene_plugin.office_scene_plan import direct_approval_key
+    from langchain_core.messages import AIMessage
 
     room = employee_room
     policy = json.loads(room.binding.read_bytes())
@@ -1036,10 +1129,11 @@ def test_direct_scene_grant_respects_nonexecuting_model_decisions(employee_room,
 
 
 def test_inventory_can_prepare_only_the_registered_name_without_touching_the_room(employee_room, monkeypatch):
-    from langchain_core.messages import AIMessage, HumanMessage
-    from employee_scene_plugin.office_scene_plan import direct_approval_key
-    import employee_scene_plugin as app
     from threading import Event
+
+    import employee_scene_plugin as app
+    from employee_scene_plugin.office_scene_plan import direct_approval_key
+    from langchain_core.messages import AIMessage, HumanMessage
 
     room = employee_room
     policy = enable_catalog_overlap(room)
