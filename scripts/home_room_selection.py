@@ -123,6 +123,24 @@ def lamp_direction_vote(text, roles, elapsed, choose):
     return [direction if role == "included" else "preserve" for role in roles], elapsed + cost
 
 
+def review_unclear_direction(text, direction, elapsed, paired):
+    """Ask for polarity and a single immediate action only when power direction is uncertain."""
+    if direction != "unclear":
+        return direction, elapsed
+    state = {"员工原话": text}
+    polarity = (state, "只看这句话，用户此刻要求的开关动作是什么？口语中的简短请求也算操作。",
+                {"turn_on": "开，打开、点亮灯具。", "turn_off": "关，关闭、熄灭灯具。",
+                 "unclear": "没有要求立即操作，或同一句要求不同方向。"})
+    immediate = (state, "要立即操作，且从头到尾只要求打开或者只要求关闭吗？",
+                 {"unclear": "否，未要求立即操作、方向相反或还要做别的事。",
+                  "turn_off": "只有关灯要求。", "turn_on": "只有开灯要求。"})
+    responses, cost = paired(polarity, immediate)
+    first, second = responses
+    if first == second and first in ("turn_on", "turn_off"):
+        return first, elapsed + cost
+    return "unclear", elapsed + cost
+
+
 def lamp_relation_vote(text, names, batch, choose, *, demo_name=None, defer_reference=False):
     from home_lamp_relation import reference_options, relation_questions, resolve
 

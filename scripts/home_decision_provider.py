@@ -606,7 +606,14 @@ class Scorer:
         def members(raw, names, *, direction=None):
             from home_room_selection import lamp_member_question, lamp_relation_vote, lamp_scope_vote
 
-            choose_direction = choose if direction is None else lambda *_: (direction(), 0)
+            def choose_direction(*spec):
+                answer, cost = choose(*spec) if direction is None else (direction(), 0)
+                if not getattr(self.args, "review_unclear_lamp_direction", False):
+                    return answer, cost
+                from home_room_selection import review_unclear_direction
+
+                return review_unclear_direction(raw, answer, cost, paired)
+
             if getattr(self.args, "relation_members", False):
                 bound = [row.get("display_name", row["label"]) for row in snapshot["devices"]
                          if row["product_type"] == 3 and row.get("demo_lamp") is True]
@@ -1048,6 +1055,8 @@ def main():
                         help="Score a named lamp reference only when the member model needs one")
     parser.add_argument("--batch-group-direction", action="store_true",
                         help="Score group device class and uniform lamp power direction together")
+    parser.add_argument("--review-unclear-lamp-direction", action="store_true",
+                        help="Use two further model votes on an unclear uniform power direction")
     parser.add_argument("--review-lamp-families", action="store_true",
                         help="Recheck a disputed lamp family using the original request and full inventory")
     parser.add_argument("--group-task-veto", nargs=3, type=Path, help="Purpose, end and mean task readouts")
@@ -1080,6 +1089,10 @@ def main():
         parser.error("--member-adapter requires --purpose-adapter and replaces --score-lamp-members")
     if (args.scope_only_members or args.relation_members) and not args.member_adapter:
         parser.error("Lamp scope scoring requires --member-adapter")
+    if args.review_unclear_lamp_direction and not (args.batch_group_direction and args.relation_members
+                                                  and args.utterance_veto and args.ground_room_panel
+                                                  and args.score_request_purpose):
+        parser.error("Direction review requires batched group direction, attribution, grounding and purpose")
     if args.review_lamp_families and not (args.batch_group_direction and args.relation_members
                                          and args.utterance_veto and args.ground_room_panel):
         parser.error("Family review requires batched direction, relation members, attribution and device grounding")
