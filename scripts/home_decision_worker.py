@@ -9,6 +9,42 @@ from pathlib import Path
 
 POWER_VIEWS = ("decision", "utterance_end", "utterance_mean")
 POWER_MODULES = ("home_power_veto.py", "home_power_purpose_probe.py", "home_utterance_pool.py")
+TASK_MODULES = ("home_action_completeness.py", "home_power_speech_probe.py", "pack_power_attribution.py")
+CHANNEL_MODULES = ("home_contact_review.py", "home_missed_contact_probe.py")
+
+
+def task_review(root, config):
+    """Bind opt-in task readouts to the evaluated purpose, last-token and mean-token feature order."""
+    enabled = [name for name in ("channel_review", "lamp_task_veto") if name in config]
+    if not enabled:
+        return [], []
+    if not config.get("room_history_package") or not config.get("power_review"):
+        raise ValueError("Task review requires a history profile and pinned power review")
+    modules = TASK_MODULES + (CHANNEL_MODULES if "channel_review" in enabled else ())
+    mounts, flags = [], []
+    for module in modules:
+        src = root / module
+        if src.is_symlink() or not src.is_file():
+            raise ValueError("Missing task review module")
+        mounts.append((src, f"/app/{module}", False))
+    seen = set(config["power_review"].values())
+    for name in enabled:
+        digests = config[name]
+        if not isinstance(digests, dict) or set(digests) != set(POWER_VIEWS):
+            raise ValueError("Expected all three task review views")
+        prefix = name.replace("_", "-")
+        paths = []
+        for view in POWER_VIEWS:
+            src = root / f"{prefix}-{view}.npz"
+            digest = digests[view]
+            if (not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest) or digest in seen
+                    or src.is_symlink() or not src.is_file() or hashlib.sha256(src.read_bytes()).hexdigest() != digest):
+                raise ValueError("Missing, reused or changed task review projection")
+            seen.add(digest)
+            paths.append(f"/app/{src.name}")
+            mounts.append((src, paths[-1], False))
+        flags.extend([f"--{prefix}", *paths, f"--{prefix}-sha256", *(digests[k] for k in POWER_VIEWS)])
+    return mounts, flags
 
 
 def power_review(root, config):
@@ -68,6 +104,7 @@ def main():
             config.get(k) is True for k in ("room_selection", "prefill_graph", "choice_readout", "last_token_readout")))):
         raise ValueError("Room prefix reuse requires the history-aware serial choice and graph profile")
     power_mounts, power_flags = power_review(root, config)
+    task_mounts, task_flags = task_review(root, config)
     direction_review = config.get("review_unclear_lamp_direction", False)
     if type(direction_review) is not bool:
         raise ValueError("The lamp direction review switch must be boolean")
@@ -128,6 +165,7 @@ def main():
            (root / "home_room_request_purpose.py", "/app/home_room_request_purpose.py", False)]
           if reuse else []),
         *power_mounts,
+        *task_mounts,
         (root / "channel.key", "/app/channel.key", False),
         (root / "wire", "/wire", True),
         (root / "cache", "/cache", True),
@@ -205,6 +243,7 @@ def main():
     if config.get("scene_intent_adapter"):
         argv.extend(["--scene-intent-adapter", "/fixture/scene-intent"])
     argv.extend(power_flags)
+    argv.extend(task_flags)
     os.execvp(argv[0], argv)
 
 
