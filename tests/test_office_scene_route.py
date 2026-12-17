@@ -9,7 +9,7 @@ from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from pathlib import Path
-from threading import Barrier, Thread
+from threading import Barrier, Event, Thread, local
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -443,7 +443,8 @@ def test_scene_wave_order_preserves_members_votes_and_replay(employee_room, monk
     original_fresh = app.room_sample_current
 
     def fresh(sample):
-        if fault in ("expired", "drift") and room.writes and sample.get("observed_at") == initial.get("time"):
+        # Expire the first score between waves, after all three workers reached the field.
+        if fault in ("expired", "drift") and len(calls) >= 3 and sample.get("observed_at") == initial.get("time"):
             return False
         return original_fresh(sample)
 
@@ -489,6 +490,65 @@ def test_scene_wave_order_preserves_members_votes_and_replay(employee_room, monk
                 assert (receipt["label"], receipt["channel"]) == (step["label"], step["channel"])
     assert room.submit().response_metadata["office_scene"] == report
     assert len(calls) == (10 if successful else 3)
+
+
+@pytest.mark.parametrize("employee_room", ["independent_contacts"], indirect=True)
+def test_scene_expiry_during_wave_stops_and_reconciles_without_resending(employee_room, monkeypatch):
+    import employee_scene_plugin as app
+    from employee_scene_plugin import room_batch
+
+    room = employee_room
+    for row in room.rows.values():
+        state = row["state"]
+        if "power" in state:
+            state["power"] = False
+        if "position_percent" in state:
+            state.update(position_percent=50, target_position_percent=50)
+    original_fresh = app.room_sample_current
+    original_write = app.execute_room_contact
+    worker = local()
+    arrived = Event()
+    calls, rejected = [], []
+    order = iter(range(3))
+
+    def contact(label, channel):
+        calls.append((label, channel))
+        if len(calls) == 2:
+            arrived.set()
+        return False
+
+    def checked(*args, **kwargs):
+        worker.stale = next(order) == 2
+        try:
+            if worker.stale:
+                assert arrived.wait(5)
+            return original_write(*args, **kwargs)
+        finally:
+            worker.stale = False
+
+    def fresh(sample):
+        if getattr(worker, "stale", False):
+            rejected.append(True)
+            return False
+        return original_fresh(sample)
+
+    monkeypatch.setattr(app, "execute_room_contact", checked)
+    monkeypatch.setattr(app, "room_sample_current", fresh)
+    room.on_contact = contact
+    report = room.submit().response_metadata["office_scene"]
+    assert rejected == [True]
+    assert report["complete"] is False and report["status"] == "requires_review"
+    assert report["verified_writes"] == 2 and report["at_goal"] == 7
+    assert len(calls) == len(set(calls)) == 2
+    unit, = report["field_units"]
+    assert (unit["members"], unit["verified"]) == (3, 2)
+    missing, = report["unverified_members"]
+    assert (missing["label"], missing["channel"]) not in calls
+    with closing(room_batch.database()) as db:
+        statuses = [json.loads(data)["status"] for data, in db.execute("SELECT data FROM batch_items")]
+        assert sorted(statuses) == ["contact_observed", "contact_observed", "unverified"]
+    assert room.submit().response_metadata["office_scene"] == report
+    assert len(calls) == 2
 
 
 @pytest.mark.parametrize("employee_room", ["independent_contacts"], indirect=True)

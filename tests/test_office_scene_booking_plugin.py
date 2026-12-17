@@ -264,6 +264,87 @@ def plugin(monkeypatch, tmp_path):
     return mod
 
 
+@pytest.mark.parametrize("mismatch", ["none", "passive", "delegate", "wrong_scene", "wrong_time", "timeout"])
+def test_parallel_new_booking_keeps_both_independent_checks(plugin, mismatch):
+    from contextvars import ContextVar
+    from importlib import import_module
+    from threading import Barrier
+
+    plan = import_module(f"{plugin.__name__}.booking_plan")
+    now = datetime(2030, 1, 2, 10, 5, tzinfo=ZoneInfo("Asia/Shanghai"))
+    scenes = [{"id": "open", "name": "开馆", "description": "早班"},
+              {"id": "close", "name": "闭馆", "description": "晚班"}]
+    raw = "现在先不要动，帮我预约明天北京时间18:15执行闭馆。"
+    together = Barrier(2, timeout=6)
+    inherited = ContextVar("agent_state", default=None)
+    inherited.set("active")
+    seen = []
+
+    def interpret(messages, tools):
+        assert messages[-1] == {"role": "user", "content": raw}
+        names = {tool["function"]["name"] for tool in tools}
+        assert not any(name.startswith("cronjob_") for name in names)
+        first = "add_run" in names
+        assert inherited.get() == ("active" if first else None)
+        seen.append(first)
+        together.wait()
+        if first:
+            name, args = ("message_only", {}) if mismatch == "passive" else ("add_run", {"scene_id": "close"})
+        else:
+            if mismatch == "timeout":
+                raise TimeoutError
+            name = "schedule_once"
+            args = {"scene_id": "open" if mismatch == "wrong_scene" else "close",
+                    "time_quote": "明天北京时间18:16" if mismatch == "wrong_time" else "明天北京时间18:15"}
+            if mismatch == "delegate":
+                name, args = "reported_speech", {}
+        return [{"type": "function", "function": {"name": name, "arguments": json.dumps(args)}}]
+
+    def run():
+        return plan.booking_time_turn(raw, ("user", "chat"), now, scenes, [], interpret, parallel_review=True)
+
+    if mismatch == "timeout":
+        with pytest.raises(TimeoutError):
+            run()
+    elif mismatch == "none":
+        result, waiting, proposal = run()
+        assert (result, waiting) == ("propose", None)
+        assert proposal == plan.dated_proposal("create_booking", "close", "2030-01-03T18:15", scenes, [], now)
+    else:
+        assert run() == ("handoff", None, None)
+    assert sorted(seen) == [False, True]
+    assert plan._REVIEW_SLOT.acquire(blocking=False)
+    plan._REVIEW_SLOT.release()
+
+
+@pytest.mark.parametrize("reason", ["occupied", "old_job", "ambiguous", "opted_out", "no_time"])
+def test_no_speculative_call_when_ineligible(plugin, reason):
+    from importlib import import_module
+
+    plan = import_module(f"{plugin.__name__}.booking_plan")
+    now = datetime(2030, 1, 2, 10, 5, tzinfo=ZoneInfo("Asia/Shanghai"))
+    scenes = [{"id": "close", "name": "闭馆", "description": "晚班"}]
+    raw = {"no_time": "我想预约闭馆", "ambiguous": "明天六点运行闭馆"}.get(reason, "明天下午六点运行闭馆")
+    jobs = [{"id": "job", "scene_id": "close", "local_time": "2030-01-03T20:00+08:00"}] if reason == "old_job" else []
+    seen = []
+
+    def decline(messages, tools):
+        seen.append([tool["function"]["name"] for tool in tools])
+        return [{"type": "function", "function": {"name": "reported_speech", "arguments": "{}"}}]
+
+    if reason == "occupied":
+        plan._REVIEW_SLOT.acquire()
+    try:
+        outcome = plan.booking_time_turn(raw, ("user", "chat"), now, scenes, jobs, decline,
+                                         parallel_review=reason != "opted_out")
+    finally:
+        if reason == "occupied":
+            plan._REVIEW_SLOT.release()
+    assert outcome == ("handoff", None, None)
+    assert len(seen) == (0 if reason == "no_time" else 1)
+    assert all("add_run" in row and "schedule_once" not in row for row in seen)
+
+
 def test_scheduled_scene_prompt_and_scope_across_versions(plugin):
     from importlib import import_module
 

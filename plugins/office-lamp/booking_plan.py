@@ -1,8 +1,11 @@
 """Bind a mentor decision to the office catalog and a future local time."""
 
 import json
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import Context
 from dataclasses import dataclass
 from datetime import datetime, tzinfo
+from threading import BoundedSemaphore
 
 from .booking_dates import (
     _consistent_times,
@@ -275,13 +278,7 @@ def scope_target(calls, raw, scenes, bookings, chat):
     return None
 
 
-def start_dated_booking(raw, owner, now, scenes, bookings, chat):
-    """Offer a scoped date trigger or ask the one unresolved AM/PM question."""
-    if len(owner) != 2 or not all(isinstance(x, str) and x.strip() for x in owner):
-        raise ValueError("missing conversation owner")
-    times = dated_times(raw, now)
-    if not times:
-        return "handoff", None, None
+def _scope_booking(raw, owner, now, scenes, bookings, chat, times):
     messages, tools = scope_request(raw, scenes, now)
     scope = scope_target(chat(messages, tools), raw, scenes, bookings, chat)
     if scope is None:
@@ -390,6 +387,17 @@ def review_move_reply(raw, prior, scenes, bookings, chat):
     return None
 
 
+def _checked_creation(proposal, reviewed, now):
+    if reviewed is None:
+        return None
+    _, args = proposal
+    when = datetime.fromisoformat(args["trigger"].removeprefix("date:")).astimezone(now.tzinfo)
+    scene_name, local_time = reviewed
+    if scene_prompt(scene_name) != args["prompt"] or scene_name[:80] != args["name"]:
+        return None
+    return proposal if local_time == when.replace(tzinfo=None).isoformat(timespec="minutes") else None
+
+
 def review_time_proposal(raw, prior, proposal, now, scenes, bookings, chat):
     """Independently verify an already formed proposal. Review cannot introduce a write."""
     if proposal is None:
@@ -405,14 +413,7 @@ def review_time_proposal(raw, prior, proposal, now, scenes, bookings, chat):
         reviewed = review_move_reply(raw, prior, scenes, bookings, chat)
         return proposal if reviewed == (prior.target, local) else None
     if name == "cronjob_create" and prior is None:
-        when = datetime.fromisoformat(args["trigger"].removeprefix("date:")).astimezone(now.tzinfo)
-        reviewed = review_new_run(raw, now, scenes, chat)
-        if reviewed is None:
-            return None
-        scene_name, local_time = reviewed
-        if scene_prompt(scene_name) != args["prompt"] or scene_name[:80] != args["name"]:
-            return None
-        return proposal if local_time == when.replace(tzinfo=None).isoformat(timespec="minutes") else None
+        return _checked_creation(proposal, review_new_run(raw, now, scenes, chat), now)
     description = {
         "办理": "新增一笔、保留原预约" if name == "cronjob_create" else "变更一笔旧预约",
         "当地时间": datetime.fromisoformat(args["trigger"].removeprefix("date:"))
@@ -449,7 +450,27 @@ def review_time_proposal(raw, prior, proposal, now, scenes, bookings, chat):
     return proposal if verdict == "accept" and not arguments else None
 
 
-def booking_time_turn(raw, owner, now, scenes, bookings, chat, *, pending=None, reply_calls=None):
+# One extra read-only interpretation per process. Concurrent turns retain the
+# serial path rather than queueing behind another employee's request.
+_REVIEW_SLOT = BoundedSemaphore(1)
+
+
+def _parallel_create(raw, owner, now, scenes, chat, times):
+    # Both model calls see the original commission, not one another's result.
+    # The worker has no scheduler tools or inherited LangGraph callbacks.
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="scene-date") as pool:
+        second = pool.submit(Context().run, review_new_run, raw, now, scenes, chat)
+        outcome, _, proposal = _scope_booking(raw, owner, now, scenes, [], chat, times)
+        if outcome != "propose" or not proposal or proposal[0] != "cronjob_create":
+            return "handoff", None, None
+        checked = _checked_creation(proposal, second.result(), now)
+        if checked is None:
+            return "handoff", None, None
+        return "propose", None, checked
+
+
+def booking_time_turn(raw, owner, now, scenes, bookings, chat, *, pending=None, reply_calls=None,
+                      parallel_review=False):
     """Handle a routed future request or its next reply; chat returns actual tool_calls.
 
     The host keeps pending only for this employee/thread. A handoff carries the
@@ -458,7 +479,17 @@ def booking_time_turn(raw, owner, now, scenes, bookings, chat, *, pending=None, 
     if not isinstance(raw, str) or not raw.strip():
         raise ValueError("missing employee message")
     if pending is None:
-        outcome, waiting, proposal = start_dated_booking(raw, owner, now, scenes, bookings, chat)
+        if len(owner) != 2 or not all(isinstance(x, str) and x.strip() for x in owner):
+            raise ValueError("missing conversation owner")
+        times = dated_times(raw, now)
+        if not times:
+            return "handoff", None, None
+        if parallel_review is True and len(times) == 1 and not bookings and _REVIEW_SLOT.acquire(blocking=False):
+            try:
+                return _parallel_create(raw, owner, now, scenes, chat, times)
+            finally:
+                _REVIEW_SLOT.release()
+        outcome, waiting, proposal = _scope_booking(raw, owner, now, scenes, bookings, chat, times)
     else:
         error = _state_error(pending, owner, now, scenes, bookings)
         if error:

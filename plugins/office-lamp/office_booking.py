@@ -15,11 +15,10 @@ from threading import Lock, Thread
 from time import monotonic
 from zoneinfo import ZoneInfo
 
-from openai import APIError
-
 from langchain.agents.middleware import ModelResponse
 from langchain_core.messages import AIMessage
 from langgraph.constants import TAG_NOSTREAM
+from openai import APIError
 
 from .booking_plan import PendingTime, booked_scene, booking_time_turn, is_new_request, time_reply_request
 from .lamp_review import _database
@@ -395,13 +394,14 @@ async def _handle(turn, request, context, run_config):
         jobs = scoped_jobs(await call("cronjob_list", {}), session, owner[1], scenes, now)
         if context is None or context.model_factory is None:
             raise RuntimeError("mentor factory unavailable")
-        model = context.model_factory.get_chat_model(setting["mentor_model"], max_retries=0)
+        model = await asyncio.to_thread(context.model_factory.get_chat_model, setting["mentor_model"], max_retries=0)
 
         def chat(messages, schema):
             return mentor_chat(model, messages, schema)
 
         outcome, wait, proposal = await asyncio.to_thread(
-            booking_time_turn, turn.raw, owner, now, scenes, jobs, chat, pending=pending, reply_calls=turn.time_reply
+            booking_time_turn, turn.raw, owner, now, scenes, jobs, chat, pending=pending, reply_calls=turn.time_reply,
+            parallel_review=setting.get("parallel_new_booking_review", True),
         )
         if wait is not None:
             data = dict(
