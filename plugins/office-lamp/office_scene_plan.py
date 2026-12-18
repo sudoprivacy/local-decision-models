@@ -18,6 +18,37 @@ def contact_width(value):
     return value
 
 
+def check_contact_writer(policy):
+    """Check the live loopback writer separately from the room reader, without touching a device."""
+    import http.client
+    import uuid
+
+    if (policy.get("host") not in ("127.0.0.1", "localhost") or type(policy.get("port")) is not int
+            or not 1 <= policy["port"] <= 65535):
+        raise ValueError("A bounded contact scene requires the local site writer")
+    challenge = uuid.uuid4().hex
+    body = {"actor": policy["actor"], "thread": policy["thread"], "request_id": challenge,
+            "policy_sha256": policy["channel_policy_sha256"]}
+    connection = http.client.HTTPConnection("127.0.0.1", policy["port"], timeout=2)
+    try:
+        connection.request("POST", "/contact-capacity", json.dumps(body).encode(),
+                           {"Authorization": "Bearer " + policy["service_key"], "Content-Type": "application/json"})
+        response = connection.getresponse()
+        if response.status != 200:
+            raise ValueError("The site writer did not confirm bounded contact I/O")
+        raw = response.read(1025)
+        if len(raw) > 1024:
+            raise ValueError("Oversized contact capability response")
+        reply = json.loads(raw)
+        if (not isinstance(reply, dict) or reply.get("request_id") != challenge
+                or type(reply.get("io_limit")) is not int or not 1 <= reply["io_limit"] <= DEFAULT_CONTACT_WIDTH):
+            raise ValueError("Mismatched contact capability response")
+    except (OSError, http.client.HTTPException) as error:
+        raise ValueError("Could not reach the registered contact writer") from error
+    finally:
+        connection.close()
+
+
 def catalog(policy):
     """Return only model-visible metadata and a version pinning the registered plans."""
     entries = policy.get("registered_scenes", [])

@@ -7,7 +7,7 @@ from pathlib import Path
 
 from activate_office_named_lamps import current_room, site
 from check_office_room_read import check_registration, probe
-from office_scene_plan import catalog, direct_approval_key
+from office_scene_plan import DEFAULT_CONTACT_WIDTH, catalog, check_contact_writer, direct_approval_key
 from provision_office_lamp_credentials import require_private_paths
 
 
@@ -25,6 +25,8 @@ def register(binding_path, scene, *, apply=False, direct=None):
     if not measured["fresh_registered_room"] or not measured.get("scene_revision"):
         raise ValueError("No fresh read from the registered gateway")
     turn = configs["turn"]
+    if any(step.get("max_parallel_nodes", 0) > DEFAULT_CONTACT_WIDTH for step in recipe["steps"]):
+        check_contact_writer(binding)
     entry = {**scene, "revision": measured["scene_revision"]}
     motor_record = None
     for prop, family in (("position_percent", "curtain"), ("channel_power", "channel")):

@@ -28,7 +28,8 @@ READ_ERRORS = (OSError, DomainError, ValueError, TypeError, KeyError)
 # A scene may be waiting for more devices than the gateway can serve at
 # once. Bound actual contact/indicator I/O across handler threads. Release
 # every slot before waiting for the mesh or acquiring the ledger writer.
-_NODE_IO = threading.BoundedSemaphore(3)
+NODE_IO_LIMIT = 3
+_NODE_IO = threading.BoundedSemaphore(NODE_IO_LIMIT)
 
 
 def channel_policy_path(config):

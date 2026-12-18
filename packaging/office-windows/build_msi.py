@@ -13,7 +13,7 @@ import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-VERSION = "0.3.95"
+VERSION = "0.3.96"
 UPGRADE = uuid.UUID("9758f762-14a1-41b8-94f6-5ed5e1184786")
 PYTHON = (
     "https://www.python.org/ftp/python/3.13.17/python-3.13.17-embed-amd64.zip",
@@ -261,7 +261,7 @@ def main():
         )
         msi = work / f"MossWork-Office-Gateway-{VERSION}-x64.msi"
         subprocess.run(
-            [wix / "light.exe", "-nologo", "-spdb", "-out", msi, work / "gateway.wixobj"], check=True
+            [wix / "light.exe", "-nologo", "-ct", "1", "-spdb", "-out", msi, work / "gateway.wixobj"], check=True
         )
         final = output / msi.name
         shutil.copyfile(msi, final)

@@ -22,6 +22,51 @@ site = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(site)
 
 
+def test_contact_capacity_only_attests_running_enrolled_writer(tmp_path, monkeypatch):
+    from http.server import ThreadingHTTPServer
+    from unittest.mock import Mock
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "plugins" / "office-lamp"))
+    import office_scene_plan as planner
+
+    config = dict(actor="employee", thread="room", environment="fixture", expires_at=time.time() + 300,
+                  channel_policy_sha256="a" * 64)
+    path = tmp_path / "turn.json"
+    path.write_text(json.dumps(config))
+    with ThreadingHTTPServer(("127.0.0.1", 0), site.Handler) as server:
+        server.config_path, server.enrollment, server.environment = path, config, "fixture"
+        server.auth, server.stop_directory = b"Bearer fixture", tmp_path
+        server.call_device = server.connect_node = Mock(side_effect=AssertionError("unexpected device access"))
+        worker = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+        worker.start()
+        policy = dict(config, host="127.0.0.1", port=server.server_port, service_key="fixture")
+        try:
+            planner.check_contact_writer(policy)
+            for change in ({"actor": "other"}, {"service_key": "other"}, {"channel_policy_sha256": "b" * 64},
+                           {"host": "unregistered.invalid"}, {"thread": "other"}):
+                with pytest.raises(ValueError):
+                    planner.check_contact_writer({**policy, **change})
+            import site_channel_turn
+            validated = Mock(return_value=dict(status="checked"))
+            monkeypatch.setattr(site_channel_turn, "channel_turn", validated)
+            for route in ("/channel-turn", "/bounded-channel-turn"):
+                conn = http.client.HTTPConnection(*server.server_address, timeout=2)
+                try:
+                    conn.request("POST", route, "{}", {"Content-Type": "application/json", "Authorization": "Bearer fixture"})
+                    response = conn.getresponse()
+                    assert response.status == 200 and json.loads(response.read()) == {"status": "checked"}
+                finally:
+                    conn.close()
+            assert validated.call_count == 2
+            assert all(call.args[:2] == (config, {}) for call in validated.call_args_list)
+            path.write_text(json.dumps({**config, "expires_at": time.time() - 10}))
+            with pytest.raises(ValueError):
+                planner.check_contact_writer(policy)
+            server.call_device.assert_not_called()
+        finally:
+            server.shutdown()
+            worker.join()
+
+
 def test_purpose_relay_checks_enrollment_before_and_after_scoring(tmp_path, monkeypatch):
     from http.server import ThreadingHTTPServer
     from unittest.mock import Mock

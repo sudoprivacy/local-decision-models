@@ -42,6 +42,23 @@ def registration(site, tmp_path, monkeypatch):
     return cli, path, scene
 
 
+def test_wide_scene_checks_writer_before_publishing(registration, site, monkeypatch):
+    cli, path, scene = registration
+    site[3]["bounded_contact_io"] = True
+    scene["steps"][-1].update(execution="independent_nodes", max_parallel_nodes=5)
+    before = path.read_bytes()
+
+    def unavailable(_):
+        raise ValueError("old writer")
+
+    monkeypatch.setattr(cli, "check_contact_writer", unavailable)
+    with pytest.raises(ValueError, match="old writer"):
+        cli.register(path, scene, apply=True)
+    assert before == path.read_bytes()
+    monkeypatch.setattr(cli, "check_contact_writer", lambda _: None)
+    assert cli.register(path, scene, apply=True)["binding_updated"]
+
+
 def test_preflight_apply_and_idempotent_reenrollment(registration):
     cli, path, scene = registration
     original = path.read_bytes()

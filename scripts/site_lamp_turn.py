@@ -795,7 +795,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         self.connection.settimeout(5)
-        if self.path not in ("/request-purpose", "/lamp-turn", "/scored-lamp-turn", "/named-lamp-turn", "/absolute-lamp-turn", "/absolute-lamp-group", "/curtain-turn",
+        if self.path not in ("/contact-capacity", "/bounded-channel-turn", "/request-purpose", "/lamp-turn", "/scored-lamp-turn", "/named-lamp-turn", "/absolute-lamp-turn", "/absolute-lamp-group", "/curtain-turn",
                              "/room-curtain-turn", "/scene-curtain-request", "/curtain-request", "/channel-turn", "/property-turn", "/property-prepare-kelvin") or not hmac.compare_digest(
             self.headers.get("Authorization", "").encode(), self.server.auth
         ):
@@ -822,7 +822,19 @@ class Handler(BaseHTTPRequestHandler):
 
             request = json.loads(self.rfile.read(size))
             connect_node = getattr(self.server, "connect_node", registered_reader)
-            if self.path == "/request-purpose":
+            if self.path == "/contact-capacity":
+                # The independent status process cannot attest to this process's loaded code.
+                if (not isinstance(request, dict) or set(request) != {"actor", "thread", "request_id", "policy_sha256"}
+                        or any(request[k] != config[k] for k in ("actor", "thread"))
+                        or not config.get("channel_policy_sha256")
+                        or request["policy_sha256"] != config["channel_policy_sha256"]
+                        or not still_enrolled()):
+                    return self.send_error(403)
+                if not isinstance(request["request_id"], str) or not re.fullmatch("[a-f0-9]{32}", request["request_id"]):
+                    return self.send_error(400)
+                from site_channel_turn import NODE_IO_LIMIT
+                result = {"request_id": request["request_id"], "io_limit": NODE_IO_LIMIT}
+            elif self.path == "/request-purpose":
                 if (not isinstance(request, dict) or set(request) != {"actor", "thread", "message", "text"}
                         or any(request[k] != config[k] for k in ("actor", "thread")) or not still_enrolled()):
                     return self.send_error(403)
@@ -840,7 +852,7 @@ class Handler(BaseHTTPRequestHandler):
 
                 result = property_turn(config, request, still_enrolled, connect=connect_node,
                                        prepare_kelvin=self.path == "/property-prepare-kelvin")
-            elif self.path == "/channel-turn":
+            elif self.path in ("/channel-turn", "/bounded-channel-turn"):
                 if not config.get("channel_policy_sha256"):
                     return self.send_error(403)
                 from site_channel_turn import channel_turn
