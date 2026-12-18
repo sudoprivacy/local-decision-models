@@ -104,6 +104,30 @@ def power_review(root, config):
                     "--utterance-veto", *files[1:], "--utterance-veto-sha256", *[digests[k] for k in POWER_VIEWS[1:]]]
 
 
+SCENE_CONTEXT_FILES = ("home_scene_context.py", "scene_grounding_probe.py", "scene-context.npz")
+
+
+def scene_review(root, config):
+    """Bind the context modules and projection as a single opt-in set."""
+    if "scene_context" not in config:
+        return [], []
+    pins = config["scene_context"]
+    if (not config.get("room_history_package") or not config.get("power_review")
+            or not config.get("scene_intent_adapter") or config.get("reuse_room_prefix") is not True):
+        raise ValueError("Scene context requires the scene intent and attributed purpose profile")
+    if not isinstance(pins, dict) or set(pins) != set(SCENE_CONTEXT_FILES):
+        raise ValueError("Missing scene context pins")
+    mounts = []
+    for filename in SCENE_CONTEXT_FILES:
+        src, pin = root / filename, pins[filename]
+        if (not isinstance(pin, str) or not re.fullmatch(r"[0-9a-f]{64}", pin)
+                or src.is_symlink() or not src.is_file() or not 0 < src.stat().st_size <= 2_000_000
+                or hashlib.sha256(src.read_bytes()).hexdigest() != pin):
+            raise ValueError("Changed or missing scene context artifact")
+        mounts.append((src, f"/app/{filename}", False))
+    return mounts, ["--scene-context", "/app/scene-context.npz", "--scene-context-sha256", pins["scene-context.npz"]]
+
+
 def review_flags(config):
     """Support the original combined switch and independent, opt-in batches."""
     legacy = config.get("defer_group_reference") is True
@@ -135,6 +159,7 @@ def main():
         raise ValueError("Room prefix reuse requires the history-aware serial choice and graph profile")
     power_mounts, power_flags = power_review(root, config)
     task_mounts, task_flags = task_review(root, config)
+    scene_mounts, scene_flags = scene_review(root, config)
     direction_review = config.get("review_unclear_lamp_direction", False)
     if type(direction_review) is not bool:
         raise ValueError("The lamp direction review switch must be boolean")
@@ -196,6 +221,7 @@ def main():
           if reuse else []),
         *power_mounts,
         *task_mounts,
+        *scene_mounts,
         (root / "channel.key", "/app/channel.key", False),
         (root / "wire", "/wire", True),
         (root / "cache", "/cache", True),
@@ -274,6 +300,7 @@ def main():
         argv.extend(["--scene-intent-adapter", "/fixture/scene-intent"])
     argv.extend(power_flags)
     argv.extend(task_flags)
+    argv.extend(scene_flags)
     os.execvp(argv[0], argv)
 
 

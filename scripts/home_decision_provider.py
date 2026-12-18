@@ -246,6 +246,7 @@ class Scorer:
     lamp_object_models = None
     lamp_object_veto = None
     named_lamp_models = None
+    scene_context = None
 
     def __init__(self, args):
         from home_brightness_preview import BrightnessPreview
@@ -269,6 +270,13 @@ class Scorer:
 
             self.utterance_readouts = [load_veto(path, digest) for path, digest in zip(paths, digests, strict=True)]
             self.utterance_tokenizer = AutoTokenizer.from_pretrained(str(args.base_model), local_files_only=True)
+        path, pin = getattr(args, "scene_context", None), getattr(args, "scene_context_sha256", None)
+        if path is not None or pin is not None:
+            from home_scene_context import load_context
+
+            if self.utterance_tokenizer is None or not getattr(args, "scene_intent_adapter", None):
+                raise ValueError("Scene context needs the original intent and attributed purpose models")
+            self.scene_context = load_context(path, pin)
         task_digests = set()
         for option, destination in (
             ("channel_review", "channel_readouts"), ("lamp_task_veto", "lamp_task_readouts"),
@@ -446,17 +454,29 @@ class Scorer:
     def registered_scene(self, text, catalog):
         from home_registered_scene import scene_route
 
+        tied = False
+
         def choose(role, state, question, options):
+            nonlocal tied
             votes, elapsed = self.option_votes(((state, question, options),), role)
             try:
                 return next(votes), elapsed
             except TiedDecision:
+                tied = True
                 return None, elapsed
 
         intent_role = "scene_intent" if getattr(self.args, "scene_intent_adapter", None) is not None else "default"
-        action, scene_id, elapsed = scene_route(
-            text, catalog["scenes"], partial(choose, "default"), choose_intent=partial(choose, intent_role),
-        )
+        scenes = catalog["scenes"]
+        contextual = (self.scene_context is not None and intent_role == "scene_intent"
+                      and getattr(self.args, "purpose_adapter", None) is not None
+                      and len(scenes) == 1 and text != scenes[0]["name"] and text.count(scenes[0]["name"]) == 1)
+        pick, intent = partial(choose, "default"), partial(choose, intent_role)
+        if contextual:
+            from home_scene_context import contextual_route, reconsider
+
+            action, scene_id, elapsed, ballots, candidate = contextual_route(self, text, scenes, pick, intent)
+        else:
+            action, scene_id, elapsed = scene_route(text, scenes, pick, choose_intent=intent)
         if (action == "run_scene" and intent_role == "scene_intent"
                 and getattr(self.args, "purpose_adapter", None) is not None):
             title = next(scene["name"] for scene in catalog["scenes"] if scene["id"] == scene_id)
@@ -465,11 +485,14 @@ class Scorer:
                 elapsed += extra
                 if not accepted:
                     action, scene_id = "clarify_scene", None
+        if contextual and not tied:
+            action, scene_id, extra = reconsider(self, text, scenes[0], action, scene_id, ballots, candidate)
+            elapsed += extra
         return {"mode": "advice", "model": MODEL, "revision": catalog["revision"], "scene_id": scene_id,
                 "action": action,
                 "inference_ms": elapsed, "executed": False}
 
-    def review_scene_command(self, text, title):
+    def review_scene_command(self, text, title, *, strict=False):
         """Veto only. Never infer a missing target, promote a delegation or dispatch a scene."""
         from home_room_request_purpose import scene_command_review
 
@@ -486,7 +509,7 @@ class Scorer:
             expected.append("plain")
         if answers == expected:
             return True, cost
-        if len(answers) != len(questions):
+        if strict or len(answers) != len(questions):
             return False, cost
         # Preserve the existing plugin's separate routes for non-executing requests.
         # A second speaker vote cannot rescue an immediate action.
@@ -1158,6 +1181,8 @@ def main():
                         help="Purpose checkpoint for single-curtain requests, compatible with existing workers.")
     parser.add_argument("--purpose-adapter", type=Path,
                         help="Use a separate LoRA and JEV head on the resident base for V4 intent and receipt selection.")
+    parser.add_argument("--scene-context", type=Path, help="Optional scene name context projection for a single entry.")
+    parser.add_argument("--scene-context-sha256", help="Pin the matching context projection.")
     parser.add_argument("--scene-intent-adapter", type=Path,
                         help="Use a separate LoRA and JEV head to recognize requests to run a registered scene.")
     parser.add_argument("--score-lamp-members", action="store_true",

@@ -97,3 +97,58 @@ def test_prefix_profile_adds_only_two_read_only_modules_and_argument(tmp_path, m
         assert remainder[index - 1] == "--mount"
         del remainder[index - 1:index + 1]
     assert remainder == original
+
+
+def test_scene_context_mounts_are_optional_read_only_and_pinned(tmp_path, monkeypatch):
+    import hashlib
+
+    from home_decision_worker import POWER_MODULES, POWER_VIEWS, SCENE_CONTEXT_FILES
+
+    calls = []
+    env = SimpleNamespace(getuid=lambda: 123, getgid=lambda: 456, execvp=lambda _, args: calls.append(args))
+    monkeypatch.setitem(main.__globals__, "os", env)
+    monkeypatch.setitem(main.__globals__, "__file__", str(tmp_path / "worker.py"))
+
+    def save(name):
+        raw = name.encode()
+        (tmp_path / name).write_bytes(raw)
+        return hashlib.sha256(raw).hexdigest()
+
+    for mod in POWER_MODULES:
+        save(mod)
+    config = dict(fixture="fixture", inference="inference", image="image", row_id="row",
+                  room_history_package=HISTORY, curtain_adapter="intent", member_adapter="member",
+                  room_selection=True, choice_readout=True, last_token_readout=True, prefill_graph=True,
+                  reuse_room_prefix=True, scene_intent_adapter="scenes",
+                  power_review={key: save(f"power-{key}.npz") for key in POWER_VIEWS})
+    pins = {key: save(key) for key in SCENE_CONTEXT_FILES}
+    for extra in [{}, {"scene_context": pins}]:
+        (tmp_path / "worker.json").write_text(json.dumps({**config, **extra}), encoding="utf-8")
+        main()
+    base, updated = calls
+    assert updated[-4:] == ["--scene-context", "/app/scene-context.npz",
+                            "--scene-context-sha256", pins["scene-context.npz"]]
+    remainder = updated[:-4]
+    for name in SCENE_CONTEXT_FILES:
+        index = remainder.index(f"type=bind,src={tmp_path / name},dst=/app/{name},readonly")
+        assert remainder[index - 1] == "--mount"
+        del remainder[index - 1:index + 1]
+    assert remainder == base
+
+    for key in SCENE_CONTEXT_FILES:
+        for broken in ({k: v for k, v in pins.items() if k != key}, {**pins, key: "0" * 64}):
+            (tmp_path / "worker.json").write_text(json.dumps(dict(config, scene_context=broken)), encoding="utf-8")
+            with pytest.raises(ValueError, match="scene context"):
+                main()
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize("key", ["scene_intent_adapter", "room_history_package", "reuse_room_prefix", "power_review"])
+def test_scene_review_requires_existing_profile(tmp_path, key):
+    from home_decision_worker import scene_review
+
+    cfg = dict(room_history_package=HISTORY, scene_intent_adapter="scene", reuse_room_prefix=True,
+               power_review={"active": True}, scene_context={})
+    del cfg[key]
+    with pytest.raises(ValueError, match="requires"):
+        scene_review(tmp_path, cfg)
