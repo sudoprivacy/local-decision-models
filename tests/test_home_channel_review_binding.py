@@ -77,7 +77,7 @@ def test_provider_rejects_unpaired_configuration():
     from home_decision_provider import Scorer
 
     for key in ("channel_review", "channel_review_sha256", "lamp_task_veto", "lamp_task_veto_sha256",
-                "lamp_object_review", "lamp_object_review_sha256"):
+                "lamp_object_review", "lamp_object_review_sha256", "named_lamp_task", "named_lamp_task_sha256"):
         option = {key: ["a", "b", "c"]}
         with pytest.raises(ValueError, match="Task review needs"):
             Scorer(SimpleNamespace(**option))

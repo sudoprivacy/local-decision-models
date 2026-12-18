@@ -244,6 +244,7 @@ class Scorer:
     channel_readouts = None
     lamp_task_readouts = None
     lamp_object_models = None
+    named_task_readouts = None
 
     def __init__(self, args):
         from home_brightness_preview import BrightnessPreview
@@ -271,6 +272,7 @@ class Scorer:
         for option, destination in (
             ("channel_review", "channel_readouts"), ("lamp_task_veto", "lamp_task_readouts"),
             ("lamp_object_review", "lamp_object_models"),
+            ("named_lamp_task", "named_task_readouts"),
         ):
             paths = getattr(args, option, None)
             digests = getattr(args, option + "_sha256", None)
@@ -283,6 +285,8 @@ class Scorer:
                 raise ValueError("Task review needs the original attributed purpose and room adapters")
             if option == "lamp_object_review" and self.lamp_task_readouts is None:
                 raise ValueError("Lamp object review also requires the original lamp task projections")
+            if option == "named_lamp_task" and self.lamp_object_models is None:
+                raise ValueError("Named lamp task review requires both task and object projections")
             if task_digests.intersection(digests or ()):
                 raise ValueError("Contact and lamp task projections must be distinct")
             setattr(self, destination, load_task_views(paths or (), digests or ()))
@@ -760,7 +764,12 @@ class Scorer:
             if self.lamp_task_readouts is not None:
                 from home_action_completeness import review_lamp_advice
 
-                reviewed = review_lamp_advice(reviewed, features, self.lamp_task_readouts)
+                task = self.lamp_task_readouts
+                if self.named_task_readouts is not None:
+                    from home_lamp_object_guard import task_for_named_lamp
+
+                    task = task_for_named_lamp(reviewed, text, room, task, self.named_task_readouts)
+                reviewed = review_lamp_advice(reviewed, features, task)
             if lamp_objects is not None:
                 from home_lamp_object_guard import review_lamp_object
 
@@ -1083,6 +1092,9 @@ def main():
     parser.add_argument("--lamp-object-review", nargs=3, type=Path,
                         help="Review power and backlight objects with context, suffix and boundary projections")
     parser.add_argument("--lamp-object-review-sha256", nargs=3, help="Pinned lamp object digests in feature order")
+    parser.add_argument("--named-lamp-task", nargs=3, type=Path,
+                        help="Optional completeness projections for a single explicitly named lamp")
+    parser.add_argument("--named-lamp-task-sha256", nargs=3, help="Pinned named lamp task digests in feature order")
     parser.add_argument("--demo-database", type=Path, default=Path("/cache/brightness-preview.sqlite3"))
     parser.add_argument("--idle-seconds", type=int, default=900,
                         help="Seconds before releasing the checkpoint. Zero loads it at startup and keeps it resident.")

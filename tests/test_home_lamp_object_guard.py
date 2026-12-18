@@ -1,5 +1,5 @@
 import pytest
-from home_lamp_object_guard import review_lamp_object
+from home_lamp_object_guard import review_lamp_object, task_for_named_lamp
 
 DEVICES = [
     {"product_type": 3, "display_name": "走廊灯1", "label": "灯一"},
@@ -7,6 +7,27 @@ DEVICES = [
 ]
 ADVICE = {"target": "面板1", "action": "backlight_off", "mode": "advice", "executed": False,
           "model": "fixture", "observed_at": "fixture", "inference_ms": 1, "room_backlight": {"goal": False}}
+
+
+@pytest.mark.parametrize("before, action", [(True, "turn_off"), (False, "turn_on")])
+def test_named_task_only_overrides_a_matching_single_changed_lamp(before, action):
+    original, named = object(), object()
+    lamp = {**DEVICES[0], "state": {"power": before}, "online": True}
+    room = {"observed_at": "fixture", "devices": [lamp, DEVICES[1]]}
+    raw = "能帮我弄一下走廊灯1吗"
+    advice = dict(action=action, target=lamp["label"], mode="advice", executed=False, observed_at="fixture")
+    assert task_for_named_lamp(advice, raw, room, original, named) is named
+    assert task_for_named_lamp(advice, raw, room, original, None) is original
+    for change in ({"executed": True}, {"mode": "preview"}, {"observed_at": "old"}, {"members": ["灯一"]},
+                   {"target": "面板1"}, {"target": "group"}, {"action": "clarify"}, {"action": "read"}):
+        assert task_for_named_lamp({**advice, **change}, raw, room, original, named) is original
+    for text in ("走廊灯11", "走廊灯1、灯一", "把灯开一下"):
+        assert task_for_named_lamp(advice, text, room, original, named) is original
+    for change in ({"online": False}, {"state": {}}, {"state": {"power": not before}}, {"product_type": 7}):
+        assert task_for_named_lamp(advice, raw, {**room, "devices": [{**lamp, **change}]},
+                                   original, named) is original
+    for other in (lamp, {**lamp, "label": "灯二"}):
+        assert task_for_named_lamp(advice, raw, {**room, "devices": [lamp, other]}, original, named) is original
 
 
 @pytest.mark.parametrize("text", ["走廊灯1的状态指示关上", "关走廊灯1的背光", "关面板12指示，别碰走廊灯1"])

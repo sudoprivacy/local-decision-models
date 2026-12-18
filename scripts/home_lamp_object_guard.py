@@ -2,7 +2,26 @@
 
 from contextlib import contextmanager
 
-from home_lamp_name_context import _single_reference, capture, review_single_feature
+from home_lamp_name_context import _single_reference, capture, review_single_feature, selected_name
+
+
+def task_for_named_lamp(advice, raw, room, original, named):
+    """Choose a completeness classifier for an existing proposal without selecting any device."""
+    if (named is None or advice.get("action") not in ("turn_on", "turn_off")
+            or advice.get("mode") != "advice" or advice.get("executed") is not False
+            or advice.get("members") or advice.get("target") in (None, "group")
+            or not room.get("observed_at") or advice.get("observed_at") != room["observed_at"]):
+        return original
+    devices = room["devices"]
+    target = advice["target"]
+    if not selected_name(raw, target, devices):
+        return original
+    matching = [d for d in devices if d["label"] == target]
+    if len(matching) != 1 or matching[0].get("online") is not True:
+        return original
+    if matching[0].get("state", {}).get("power") is not (advice["action"] == "turn_off"):
+        return original
+    return named
 
 
 @contextmanager
