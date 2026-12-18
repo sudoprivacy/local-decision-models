@@ -1190,6 +1190,48 @@ def test_direct_scene_grant_respects_nonexecuting_model_decisions(employee_room,
     assert not room.questions and not room.writes
 
 
+@pytest.mark.parametrize("case,topic,action,expected", [
+    ("named", "other", "help_request", "关闭 4 盏灯、1 幅窗帘调到 50%、断开 10 路触点"),
+    ("changed", "other", "help_request", "暂时无法核对"),
+    ("unrelated", "other", "help_request", "哪台设备"),
+    ("two", "other", "help_request", "多个场景"),
+    ("named", "lamp", "help_request", "哪盏灯"),
+    ("named", None, "hold", "保持设备现状"),
+])
+def test_scene_help_renders_registered_targets_only_after_a_help_vote(employee_room, case, topic, action, expected):
+    import employee_scene_plugin as app
+    from langchain_core.messages import AIMessage, HumanMessage
+
+    room = employee_room
+    policy = json.loads(room.binding.read_bytes())
+    entry, = policy["registered_scenes"]
+    text = "解释一下Ｆｉｘｔｕｒｅ SCENE。" if case != "unrelated" else "如何操作？"
+    if case == "changed":
+        entry["revision"] = "f" * 64
+    elif case == "two":
+        policy["registered_scenes"].append(dict(entry, id="second", name="演示预设"))
+        text += "还有演示预设呢？"
+    room.binding.write_text(json.dumps(policy))
+
+    def model_reply(messages, **kwargs):
+        system, user = messages
+        assert user.content == text
+        protocol, encoded = system.content.split("\n", 1)
+        assert protocol == "residential.room.with_scenes.v1"
+        result = dict(mode="advice", model="home-decision-9b", executed=False, inference_ms=7,
+                      observed_at=json.loads(encoded)["room"]["observed_at"], target=None, action=action)
+        if topic:
+            result["topic"] = topic
+        return AIMessage(content=json.dumps(result))
+
+    room.model.invoke.side_effect = model_reply
+    request = SimpleNamespace(model=room.model, state={"messages": [HumanMessage(content=text, id="scene-help")]})
+    reply = app.route(request).result[0]
+    assert expected in reply.content
+    assert ("10 路触点" in reply.content) == (case == "named" and topic == "other")
+    assert not room.questions and not room.writes and room.model.invoke.call_count == 1
+
+
 def test_inventory_can_prepare_only_the_registered_name_without_touching_the_room(employee_room, monkeypatch):
     from threading import Event
 

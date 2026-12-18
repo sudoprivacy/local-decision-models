@@ -2321,6 +2321,12 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
             saved = lamp_review.lookup(policy, message, offer=offer)
             return finish_review(request, policy, message, text, history, saved, selection_frame=selection_frame)
         if target is None and action == "help_request":
+            if result["topic"] == "other" and context.get("catalog"):
+                from .room_scene import explain_registered_scene
+
+                explanation = explain_registered_scene(policy, context["catalog"], snapshot, text)
+                if explanation:
+                    return chat_reply(explanation, history_read=True)
             topics = {
                 "recovery": ("可以点名要恢复的灯，也可以说「撤销上一步的开关操作」。"
                              + ("我会按本对话的开关回执核对灯的当前状态。" if events else

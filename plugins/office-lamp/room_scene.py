@@ -9,6 +9,7 @@ from contextlib import closing
 from datetime import datetime, timedelta
 from itertools import groupby
 from time import perf_counter_ns, sleep
+from unicodedata import normalize
 
 from openai import APIError
 
@@ -30,6 +31,25 @@ def describe(plan):
         else:
             parts.append(f"{n} 幅窗帘调到 {goal}%")
     return "、".join(parts)
+
+
+def explain_registered_scene(policy, catalog, snapshot, text):
+    """Render a model-selected help response. Never select or submit an action."""
+    if not catalog:
+        return None
+    question = normalize("NFKC", text).casefold()
+    mentions = [item for item in catalog["scenes"]
+                if normalize("NFKC", item["name"]).casefold() in question]
+    if not mentions:
+        return None
+    if len(mentions) > 1:
+        return "匹配到多个场景。请说明想了解哪一个。"
+    entry, = mentions
+    try:
+        plan = planner.registered_plan(policy, entry["id"], snapshot)
+    except (KeyError, OSError, TypeError, ValueError):
+        return f"暂时无法核对「{entry['name']}」的场景设置。本次没有操作设备。"
+    return f"「{entry['name']}」会{describe(plan)}。本次只查看了设置，没有操作设备。"
 
 
 def offer_and_frame(policy, snapshot, result):
