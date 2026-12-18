@@ -85,20 +85,27 @@ def whole_room_extras(decision, snapshot, raw):
     Applies to direct room batches after a model decision. It cannot choose a
     different target or authorize anything. Scenes have their own exact plans.
     """
-    from unicodedata import normalize
-
     if decision["action"] not in ("turn_on", "turn_off"):
         return []
     lamps = [r for r in snapshot["devices"] if r["product_type"] == 3]
     if len(lamps) < 2 or {r["label"] for r in lamps} != set(decision["members"]):
         return []
+    names = [r["display_name"] for r in lamps]
+    found, mentioned, _ = _catalog_mentions(names, raw)
+    return [name for name in names if name not in mentioned] if found else []
+
+
+def _catalog_mentions(names, raw):
+    from unicodedata import normalize
+
     if not isinstance(raw, str) or not raw.strip():
         raise ValueError("Original group request required")
     utterance = normalize("NFKC", raw).casefold()
-    names = [r["display_name"] for r in lamps]
     referents = {}
+    individual = set()
     for name in names:
         alias = normalize("NFKC", name).casefold()
+        individual.add(alias)
         referents.setdefault(alias, set()).add(name)
         family = re.sub(r"[\s_-]*[0-9]+$", "", alias).strip()
         if family and family != alias:
@@ -110,6 +117,7 @@ def whole_room_extras(decision, snapshot, raw):
         raise ValueError("Missing lamp names")
     pattern = re.compile("|".join(map(re.escape, terms)))
     mentioned = set()
+    explicit = set()
     found = False
     for match in pattern.finditer(utterance):
         found = True
@@ -118,7 +126,31 @@ def whole_room_extras(decision, snapshot, raw):
         if re.match(r"[\s_-]*[0-9]", utterance[match.end():]):
             continue
         mentioned.update(referents[match.group()])
-    return [name for name in names if name not in mentioned] if found else []
+        if match.group() in individual and len(referents[match.group()]) == 1:
+            explicit.update(referents[match.group()])
+    return found, mentioned, explicit
+
+
+def scope_issue(decision, snapshot, raw):
+    """Report unaccounted names. Never infer an action or complete a partial list."""
+    if decision["action"] not in ("turn_on", "turn_off"):
+        return None
+    lamps = [r for r in snapshot["devices"] if r["product_type"] == 3]
+    labels = set(decision["members"])
+    if len(labels) == len(lamps):
+        extras = whole_room_extras(decision, snapshot, raw)
+        return scope_message(extras) if extras else None
+    if len(labels) < 2:
+        return None
+    names = [r["display_name"] for r in lamps]
+    selected = {r["display_name"] for r in lamps if r["label"] in labels}
+    _, _, explicit = _catalog_mentions(names, raw)
+    # A complement may intentionally leave a named lamp alone. Only hold a
+    # strict subset of individually named lamps, never a disjoint complement.
+    if selected and selected < explicit:
+        missing = "」「".join(n for n in names if n in explicit - selected)
+        return f"操作清单没有包含你提到的「{missing}」。为避免只操作其中一部分，本次没有发送指令。"
+    return None
 
 
 def scope_message(extra):

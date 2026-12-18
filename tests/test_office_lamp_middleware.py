@@ -547,7 +547,10 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
     def test_one_numbered_lamp_and_other_named_lamps_cannot_expand_to_the_room(self):
         self.check_blocked_expansion("打开展台灯１、顶灯和壁灯", ["展台灯2"])
 
-    def check_blocked_expansion(self, raw, extras):
+    def test_two_lamp_proposal_omitting_third_named_lamp_stops_on_both_paths(self):
+        self.check_blocked_expansion("麻烦把壁灯和展台灯２和展台灯1都打开一下吧", ["壁灯"], subset=True)
+
+    def check_blocked_expansion(self, raw, extras, *, subset=False):
         from datetime import UTC, datetime
         from unittest.mock import Mock
         from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
@@ -562,10 +565,12 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
         rows = [dict(label=str(i), display_name=name, online=True, product_type=3, state={"power": False})
                 for i, name in enumerate(names)]
         snap = dict(devices=rows, observed_at=datetime.now(UTC).isoformat())
+        selected = [rows[0], rows[2]] if subset else rows
+        group = "全部展台灯" if subset else "全部灯具"
         model = Mock(model_name="home-decision-9b", openai_api_base="http://127.0.0.1:18769/v1")
         decision = dict(mode="advice", executed=False, model="home-decision-9b", observed_at=snap["observed_at"],
-                        inference_ms=10, target="group", action="turn_on", group="全部灯具",
-                        members=[row["label"] for row in rows])
+                        inference_ms=10, target="group", action="turn_on", group=group,
+                        members=[row["label"] for row in selected])
         model.invoke.return_value = AIMessage(content=json.dumps(decision))
         graph = StateGraph(MessagesState)
         def handle(state):
@@ -574,7 +579,7 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
         graph.add_edge(START, "test")
         graph.add_edge("test", END)
         app = graph.compile(checkpointer=InMemorySaver())
-        denied = Mock(side_effect=AssertionError("Expanded scope must stop before a write"))
+        denied = Mock(side_effect=AssertionError("Scope mismatch must stop before a write"))
         with patch.dict(ns, read_status=Mock(return_value=snap), group_lamp_observations=denied,
                         request_lamp=denied, dispatch_lamp_group=denied):
             answer = app.invoke({"messages": [HumanMessage(content=raw, id="m1")]},
@@ -588,8 +593,8 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
             self.assertIn("没有发送指令", first)
             for name in extras:
                 self.assertIn(name, first)
-            plan = dict(text=raw, action="turn_on", group="全部灯具", decision_source="room",
-                        members=[dict(label=row["label"], name=row["display_name"]) for row in rows])
+            plan = dict(text=raw, action="turn_on", group=group, decision_source="room",
+                        members=[dict(label=row["label"], name=row["display_name"]) for row in selected])
             request = SimpleNamespace(model=model)
             second = ns["execute_room_batch"](request, policy, "previous", [], reviewed_plan=plan)
             self.assertEqual(first, second.result[0].content)

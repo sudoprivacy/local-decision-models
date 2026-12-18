@@ -97,6 +97,38 @@ def test_registered_family_cannot_swallow_an_individual_or_an_unknown_number():
     assert check(proposal, snap, "展台灯-１、展台灯-2、投射灯、门灯") == []
 
 
+@pytest.mark.parametrize("action", ["turn_on", "turn_off"])
+def test_explicit_missing_member_never_silently_shrinks_a_list(action):
+    from itertools import combinations, permutations
+
+    issue = members.__globals__["scope_issue"]
+    names = ["展台灯1", "展台灯2", "筒灯", "射灯"]
+    lamps = [dict(label=str(i), display_name=name, product_type=3) for i, name in enumerate(names)]
+    for order in permutations(lamps):
+        snap = {"devices": list(order)}
+        for size in (3, 4):
+            for group in combinations(lamps, size):
+                raw = "和".join(row["display_name"] for row in group)
+                labels = [row["label"] for row in group]
+                assert issue(dict(action=action, members=labels), snap, raw) is None
+                for count in range(2, size):
+                    for proposal in combinations(labels, count):
+                        message = issue(dict(action=action, members=proposal), snap, raw)
+                        for row in group:
+                            assert (row["display_name"] in message) == (row["label"] not in proposal)
+
+
+def test_numbered_names_are_distinct_from_series_and_preserved_exceptions():
+    issue = members.__globals__["scope_issue"]
+    names = ["展台灯1", "展台灯2", "筒灯", "射灯"]
+    snap = {"devices": [dict(label=str(i), display_name=n, product_type=3) for i, n in enumerate(names)]}
+    pair = dict(action="turn_off", members=["2", "3"])
+    for text in ("筒灯和射灯", "除了展台灯，其他都关掉", "展台灯1和展台灯2不动", "展台灯10、筒灯和射灯"):
+        assert issue(pair, snap, text) is None
+    assert "展台灯1" in issue(pair, snap, "请关展台灯１和筒灯和射灯")
+    assert issue(dict(pair, action="open_contact"), snap, None) is None
+
+
 def test_longest_catalog_name_wins_even_when_shorter_name_is_not_a_family():
     check = members.__globals__["whole_room_extras"]
     names = ["挂灯", "墙上挂灯", "挂灯10", "挂灯1"]
