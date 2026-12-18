@@ -550,7 +550,10 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
     def test_two_lamp_proposal_omitting_third_named_lamp_stops_on_both_paths(self):
         self.check_blocked_expansion("麻烦把壁灯和展台灯２和展台灯1都打开一下吧", ["壁灯"], subset=True)
 
-    def check_blocked_expansion(self, raw, extras, *, subset=False):
+    def test_named_scene_cannot_turn_into_a_partial_device_group_on_offer_or_replay(self):
+        self.check_blocked_expansion("执行散会模式，壁灯给我留着", ["散会模式"], subset=True, scene="散会模式")
+
+    def check_blocked_expansion(self, raw, extras, *, subset=False, scene=None):
         from datetime import UTC, datetime
         from unittest.mock import Mock
         from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
@@ -561,6 +564,8 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
         names = ["展台灯1", "顶灯", "展台灯2", "壁灯"]
         policy = dict(actor="test-user", thread="test-thread", room_advice=True, room_batch_control=True,
                       room_named_lamp_control=True, web_score_key_file="test-key")
+        if scene:
+            policy["registered_scenes"] = [dict(id="end", name=scene, description="散会", steps=[], revision="a"*64)]
         self.binding.write_text(json.dumps(policy))
         rows = [dict(label=str(i), display_name=name, online=True, product_type=3, state={"power": False})
                 for i, name in enumerate(names)]

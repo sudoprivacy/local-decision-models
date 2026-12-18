@@ -29,6 +29,30 @@ def catalog(policy):
     return {"revision": hashlib.sha256(wire).hexdigest(), "scenes": visible}
 
 
+def device_scope_issue(directory, raw, decision):
+    """A device-only proposal does not account for a named, registered scene.
+
+    Check the model's completed proposal, never select a scene or infer intent
+    from the wording. A real scene has its own revision and member checks.
+    """
+    from unicodedata import normalize
+
+    if not directory or decision["action"] == "run_scene":
+        return None
+    if (decision["action"] not in {"turn_on", "turn_off", "review_restore", "open_contact", "close_contact",
+                                  "open", "close", "position", "brighten", "dim", "cooler", "warmer",
+                                  "backlight_on", "backlight_off"}
+            and not {"room_contact", "room_backlight", "room_brightness", "room_kelvin", "curtain_position"}.intersection(decision)):
+        return None
+    text = normalize("NFKC", raw).casefold()
+    for entry in directory["scenes"]:
+        name = entry["name"]
+        if normalize("NFKC", name).casefold() in text:
+            return (f"你提到了「{name}」，但当前方案只包含单独的设备操作。"
+                    "请单独说出要运行的场景，或列出要调整的设备和目标状态。本次没有发送指令。")
+    return None
+
+
 def direct_approval_key(policy, scene_id, revision, description):
     """Pin the site's standing approval to this employee, conversation and published scene."""
     identity = [policy["actor"], policy["thread"], scene_id, revision, description]

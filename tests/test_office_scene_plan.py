@@ -4,7 +4,24 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plugins" / "office-lamp"))
-from office_scene_plan import prepare, step_frame
+from office_scene_plan import device_scope_issue, prepare, step_frame
+
+
+@pytest.mark.parametrize("action", ["turn_on", "turn_off", "review_restore", "close_contact", "position",
+                                    "backlight_off", "dim", "warmer"])
+def test_device_plan_does_not_fulfil_a_registered_scene_reference(action):
+    directory = {"scenes": [{"name": "清晨"}, {"name": "Shift ２"}]}
+    decision = {"action": action}
+    assert "Shift ２" in device_scope_issue(directory, "运行shift 2，留着壁灯", decision)
+    assert not device_scope_issue(directory, "运行shift 1，留着壁灯", decision)
+    assert not device_scope_issue(None, "运行shift 2，留着壁灯", decision)
+
+
+@pytest.mark.parametrize("action", ["run_scene", "read", "list_devices", "future_rule", "help_request",
+                                    "hold", "text_request", "clarify_scene", "keep"])
+def test_device_scope_check_leaves_other_decisions_alone(action):
+    assert device_scope_issue({"scenes": [{"name": "离开"}]}, "离开", {"action": action}) is None
+
 
 
 @pytest.fixture

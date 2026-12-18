@@ -1432,7 +1432,9 @@ def _execute_room_batch(request, policy, reference, history, plan, timing, start
             try:
                 decision = {**plan, "members": labels}
                 refreshed = batch.members(decision, snapshot, policy)
-                issue = batch.scope_issue(decision, snapshot, employee_text)
+                from . import office_scene_plan
+                issue = (office_scene_plan.device_scope_issue(office_scene_plan.catalog(policy), employee_text, decision)
+                         or batch.scope_issue(decision, snapshot, employee_text))
                 if issue:
                     batch.finish(db, code, "held")
                     return chat_reply(issue)
@@ -2274,6 +2276,11 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
                 return booking
         elif independent_request and action == "future_rule" and target in (None, "future_rule"):
             return office_booking.BookingTurn(policy, text, message, [])
+        if "catalog" in context:
+            from .office_scene_plan import device_scope_issue
+            conflict = device_scope_issue(context["catalog"], text, result)
+            if conflict:
+                return chat_reply(conflict, history_read=True)
         if action == "clarify_scene":
             return chat_reply("你想现在运行哪个已登记的场景？", history_read=True)
         if target == "scene" and action == "run_scene":
