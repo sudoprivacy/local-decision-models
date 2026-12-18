@@ -60,3 +60,25 @@ def cases(reserved=()):
                         rows.append((role, lamp, action, raw))
         result.append(tuple(rows))
     return tuple(result)
+
+
+def direct_examples(reserved):
+    """Balance the two non-operative variants with another independent direct request."""
+    taken = {normalized(text) for text in reserved}
+    rows = []
+    for lamp in FIT_LAMPS:
+        for verb, action in (("打开", "turn_on"), ("关闭", "turn_off")):
+            for template in (
+                "同事提过这回事，我也赞成，麻烦你这就{}吧",
+                "他们的意见已经听过了，我想让你现在{}",
+                "有人提议要调灯，我做主，请帮我{}",
+                "按她说的办，你现在替我{}就好",
+                "我刚和家里人商量好了，请你{}",
+                "前面说的方案我接受了，直接给我{}吧",
+            ):
+                raw = template.format(verb + lamp)
+                if normalized(raw) in taken:
+                    raise ValueError("Overlapping direct request")
+                taken.add(normalized(raw))
+                rows.append(("direct", lamp, action, raw))
+    return tuple(rows)

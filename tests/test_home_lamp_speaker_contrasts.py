@@ -2,7 +2,7 @@ from collections import Counter
 
 import pytest
 from home_family_review_cases import normalized
-from home_lamp_speaker_contrasts import FIT_LAMPS, HELD_LAMPS, cases
+from home_lamp_speaker_contrasts import FIT_LAMPS, HELD_LAMPS, cases, direct_examples
 
 
 def test_speaker_splits_hold_out_both_names_and_wording():
@@ -29,3 +29,13 @@ def test_overlap_with_prior_examples_fails(index):
     phrase = cases()[index][-1][-1]
     with pytest.raises(ValueError, match="Overlapping"):
         cases([" " + phrase + " "])
+
+
+def test_training_is_balanced_for_each_direction_and_lamp():
+    train, held = cases()
+    direct = direct_examples([text for *_, text in train + held])
+    assert len(direct) == 72
+    counts = Counter((lamp, op, role in ("adopt", "direct")) for role, lamp, op, _ in train + direct)
+    assert len(counts) == len(FIT_LAMPS) * 4 and set(counts.values()) == {12}
+    with pytest.raises(ValueError, match="Overlapping"):
+        direct_examples([direct[-1][-1]])
