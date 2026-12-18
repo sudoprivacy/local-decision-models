@@ -2286,7 +2286,9 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
             if conflict:
                 return chat_reply(conflict, history_read=True)
         if action == "clarify_scene":
-            return chat_reply("你想现在运行哪个已登记的场景？", history_read=True)
+            from .office_scene_plan import clarify_scene_reply
+
+            return chat_reply(clarify_scene_reply(context.get("catalog")), history_read=True)
         if target == "scene" and action == "run_scene":
             from . import room_scene
             from .office_scene_plan import approved_directly, scene_scope_issue

@@ -29,6 +29,18 @@ def catalog(policy):
     return {"revision": hashlib.sha256(wire).hexdigest(), "scenes": visible}
 
 
+def clarify_scene_reply(directory):
+    """Show the employee-visible choices without inferring any selection or approval."""
+    entries = directory["scenes"] if directory else []
+    if not entries:
+        return "本次没有执行。当前没有可用的已登记场景。"
+    names = "、".join(f"「{entry['name']}」" for entry in entries[:5])
+    if len(entries) == 1:
+        return f"本次没有执行。当前只登记了{names}。如需立即运行整套场景，请单独发送场景名。"
+    more = f"等 {len(entries)} 个场景" if len(entries) > 5 else ""
+    return f"本次没有执行。可用场景有{names}{more}。如需立即运行，请单独发送一个完整场景名。"
+
+
 def device_scope_issue(directory, raw, decision):
     """A device-only proposal does not account for a named, registered scene.
 

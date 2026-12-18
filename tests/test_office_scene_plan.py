@@ -4,7 +4,19 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plugins" / "office-lamp"))
-from office_scene_plan import device_scope_issue, prepare, step_frame
+from office_scene_plan import clarify_scene_reply, device_scope_issue, prepare, step_frame
+
+
+@pytest.mark.parametrize("count", [0, 1, 2, 5, 6])
+def test_clarification_displays_visible_names_only(count):
+    rows = [dict(name=f"预设{i}", id=f"private{i}", description="internal description") for i in range(count)]
+    reply = clarify_scene_reply({"scenes": rows})
+    assert "本次没有执行" in reply and "private" not in reply and "internal" not in reply
+    assert ("单独发送" in reply) == bool(count)
+    assert ("只登记" in reply) == (count == 1)
+    assert ("等 6 个场景" in reply) == (count > 5)
+    for i in range(count):
+        assert (f"「预设{i}」" in reply) == (i < 5)
 
 
 @pytest.mark.parametrize("action", ["turn_on", "turn_off", "review_restore", "close_contact", "position",

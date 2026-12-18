@@ -920,6 +920,23 @@ def catalog_response(scene, raw, messages, **extra):
     return AIMessage(content=json.dumps({**response, **extra}))
 
 
+def test_ambiguous_scene_shows_registered_name_without_suggesting_a_write_was_made(employee_room):
+    room = employee_room
+    scene, = enable_catalog_overlap(room)["registered_scenes"]
+    raw = "  按之前存的收工场景办吧  "
+    room.model.invoke.side_effect = lambda messages, **kw: catalog_response(
+        scene, raw, messages, action="clarify_scene", scene_id=None)
+    reply = room.submit()
+    assert f"「{scene['name']}」" in reply.content and "本次没有执行" in reply.content
+    assert scene["revision"] not in reply.content and "单独发送" in reply.content
+    # The middleware consumes the read event privately. Replaying this turn
+    # must take the stored read path without calling the model or field again.
+    assert "room_power_event" not in reply.additional_kwargs
+    assert "已处理，未改变设备" in room.submit().content
+    assert room.read_count == 1 and room.model.invoke.call_count == 1
+    assert not room.writes and not room.questions
+
+
 @pytest.mark.parametrize("invalid", [
     {"action": "delegate"}, {"action": "turn_on"}, {"revision": "wrong"}, {"scene_id": "not-registered"},
     {"executed": True}, {"inference_ms": True}, {"observed_at": "untrusted"}, {"members": ["fake"]},
