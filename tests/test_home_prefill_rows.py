@@ -63,6 +63,14 @@ class PrefillRowsTest(unittest.TestCase):
             rows.assert_not_called()
             self.assertTrue(torch.equal(stock, actual))
 
+
+    def test_stateless_chunk_boundary_options(self):
+        from scripts.compare_scene_boundaries import check_boundaries
+        device = self.torch.device("cuda", 0)
+        gen = self.torch.Generator(device=device).manual_seed(834)
+        self.assertEqual(check_boundaries(self.torch, self.prefill, self.prefill._graph_prefill, self.rows,
+                                          generator=gen, device=device), 120)
+
     def test_chunk_boundaries_and_recurrent_state(self):
         torch = self.torch
         generator = torch.Generator(device="cuda").manual_seed(10851)
@@ -86,6 +94,12 @@ class PrefillRowsTest(unittest.TestCase):
                             expected, tail = self.prefill._graph_prefill(reference, q, k, v, g, beta, **options)
                             actual, last = self.prefill._graph_prefill(self.rows, q, k, v, g, beta, **options)
                             self.assertTrue(torch.equal(expected, actual))
+                            if state is not None or final:
+                                check, cached = self.prefill._graph_prefill(
+                                    self.rows, q, k, v, g, beta, skip_unused_tail=True, skip_zero_prefix=True, **options
+                                )
+                                self.assertTrue(torch.equal(check, expected))
+                                self.assertTrue(torch.equal(tail, cached) if final else cached is None)
                             if final:
                                 self.assertTrue(torch.equal(tail, last))
                             else:

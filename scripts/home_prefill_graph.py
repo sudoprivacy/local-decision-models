@@ -168,6 +168,8 @@ def _graph_prefill(
     use_qk_l2norm_in_kernel=False,
     *,
     prefix_layer=None,
+    skip_unused_tail=False,
+    skip_zero_prefix=False,
 ):
     prefix = None
     if prefix_layer is not None:
@@ -231,10 +233,21 @@ def _graph_prefill(
     for i in range(0, total_sequence_length // chunk_size):
         q_i, k_i, v_i = query[:, :, i], key[:, :, i], value[:, :, i]
         attn = q_i @ k_i.transpose(-1, -2) * decay_mask[:, :, i]
-        v_prime = (k_cumdecay[:, :, i]) @ last_recurrent_state
-        v_new = v_i - v_prime
-        attn_inter = (q_i * g[:, :, i, :, None].exp()) @ last_recurrent_state
-        core_attn_out[:, :, i] = attn_inter + attn @ v_new
+        # Only a stateless prefill starts with the all-zero recurrence.
+        # This opt-in experiment assumes finite inputs on the first chunk.
+        if skip_zero_prefix and not cached and i == 0:
+            v_new = v_i
+            core_attn_out[:, :, i] = attn @ v_new
+        else:
+            v_prime = k_cumdecay[:, :, i] @ last_recurrent_state
+            v_new = v_i - v_prime
+            attn_inter = (q_i * g[:, :, i, :, None].exp()) @ last_recurrent_state
+            core_attn_out[:, :, i] = attn_inter + attn @ v_new
+
+        # The state transition follows the current chunk's output. In a
+        # stateless final chunk nothing consumes the next state.
+        if skip_unused_tail and not cached and i + 1 == total_sequence_length // chunk_size:
+            continue
         last_recurrent_state = (
             last_recurrent_state * g[:, :, i, -1, None, None].exp()
             + (k_i * (g[:, :, i, -1, None] - g[:, :, i]).exp()[..., None]).transpose(-1, -2) @ v_new
