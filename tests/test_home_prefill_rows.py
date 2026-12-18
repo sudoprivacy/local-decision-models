@@ -36,10 +36,24 @@ class PrefillRowsTest(unittest.TestCase):
                     self.assertTrue(torch.equal(expected, actual))
 
     def test_scoring_batches_use_the_kernel_and_match_stock_prefill(self):
+        self._compare_batches(product((1, 2, 3, 4), (42, 64, 65, 149, 321, 1025, 2048)))
+
+    def test_short_scene_batches_match_stock_prefill(self):
+        self._compare_batches(product(range(5, 16), (65, 149, 321, 512)), scene_batches=True)
+
+    def test_scene_batches_remain_bounded(self):
+        shape = self.prefill._supported_shape
+        for batch, length in ((5, 513), (15, 513), (16, 17), (4, 2049), (0, 17), (15, 0)):
+            self.assertFalse(shape(batch, length, scene_batches=True))
+        self.assertFalse(shape(5, 149))
+        self.assertTrue(shape(4, 2048))
+        self.assertTrue(shape(15, 512, scene_batches=True))
+
+    def _compare_batches(self, sizes, *, scene_batches=False):
         torch = self.torch
         generator = torch.Generator(device="cuda").manual_seed(558609)
         with torch.inference_mode():
-            for batch, length in product((1, 2, 3, 4), (42, 64, 65, 149, 321, 1025, 2048)):
+            for batch, length in sizes:
                 with self.subTest(batch=batch, length=length):
                     q, k, v = (torch.randn((batch, length, 32, 128), device="cuda", dtype=torch.bfloat16,
                                            generator=generator) for _ in range(3))
@@ -47,7 +61,8 @@ class PrefillRowsTest(unittest.TestCase):
                     args = (q, k, v, decay, decay.sigmoid())
                     stock, _ = self.prefill.torch_chunk_gated_delta_rule(*args, use_qk_l2norm_in_kernel=True)
                     rows = Mock(wraps=type(self).rows)
-                    actual, _ = self.prefill._graph_prefill(rows, *args, use_qk_l2norm_in_kernel=True)
+                    actual, _ = self.prefill._graph_prefill(rows, *args, use_qk_l2norm_in_kernel=True,
+                                                           scene_batches=scene_batches)
                     rows.assert_called_once()
                     self.assertTrue(torch.equal(stock, actual))
 

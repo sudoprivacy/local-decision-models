@@ -155,6 +155,14 @@ def _row_update_for_device(device):
     return fused
 
 
+def _supported_shape(batch, length, *, scene_batches=False):
+    if 1 <= batch <= 4:
+        return 1 <= length <= 2048
+    # In the isolated scene comparison, keep even the padded batch below
+    # the existing four-by-2048 bound. Never widen the cached prefix path.
+    return scene_batches and 5 <= batch <= 15 and 1 <= length <= 512
+
+
 def _graph_prefill(
     update_rows,
     query,
@@ -168,6 +176,7 @@ def _graph_prefill(
     use_qk_l2norm_in_kernel=False,
     *,
     prefix_layer=None,
+    scene_batches=False,
 ):
     prefix = None
     if prefix_layer is not None:
@@ -177,8 +186,9 @@ def _graph_prefill(
     cached = initial_state is not None or output_final_state
     if (
         torch.is_grad_enabled() or (cached and prefix is None) or chunk_size != 64
-        or not query.is_cuda or query.dtype != torch.bfloat16 or not 1 <= query.shape[0] <= 4
-        or not 1 <= query.shape[1] <= 2048
+        or not query.is_cuda or query.dtype != torch.bfloat16
+        or not _supported_shape(query.shape[0], query.shape[1],
+                                scene_batches=scene_batches and not cached and prefix is None)
     ):
         return torch_chunk_gated_delta_rule(
             query, key, value, g, beta, chunk_size, initial_state, output_final_state, use_qk_l2norm_in_kernel,
@@ -249,7 +259,7 @@ def _graph_prefill(
     return core_attn_out, last_recurrent_state if output_final_state else None
 
 
-def enable_prefill_graph(model):
+def enable_prefill_graph(model, *, scene_batches=False):
     """Install on the pinned fallback only. Leave other models and fast kernels alone."""
     digest = hashlib.sha256(inspect.getsource(torch_chunk_gated_delta_rule).encode()).hexdigest()
     layers = [m for m in model.modules() if isinstance(m, Qwen3_5GatedDeltaNet)]
@@ -258,6 +268,6 @@ def enable_prefill_graph(model):
     if any(layer.chunk_gated_delta_rule is not torch_chunk_gated_delta_rule for layer in layers):
         raise ValueError("Prefill graph requires the stock PyTorch gated delta rule")
     update_rows = _row_update_for_device(next(layers[0].parameters()).device)
-    prefill = partial(_graph_prefill, update_rows)
+    prefill = partial(_graph_prefill, update_rows, scene_batches=scene_batches)
     for layer in layers:
         layer.chunk_gated_delta_rule = prefill
