@@ -289,6 +289,8 @@ def observe_devices(config, *, for_model=False, include_backlight=False, reader=
         devices.append(device)
     result = {"devices": devices, "observed_at": when}
     if for_model:
+        if any(row["product_type"] in (7, 13) for row in devices):
+            result["bounded_contact_io"] = True
         result["lamp_bindings"] = lamp_bindings
         if config.get("additional_lamps"):
             result["absolute_lamp_power"] = True

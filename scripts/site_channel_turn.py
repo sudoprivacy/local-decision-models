@@ -6,6 +6,7 @@ import math
 import os
 import re
 import sqlite3
+import threading
 import time
 from contextlib import closing
 from pathlib import Path
@@ -22,6 +23,12 @@ TYPES = {7: ("双路继电器", "p", 2), 13: ("开关面板", "sp", 6)}
 # Offset zero always performs a fresh read, even if persisting the ACK took time.
 READBACK_OFFSETS_SECONDS = (0, 0.1, *(n / 4 for n in range(1, 17)), 4.5, 5, 5.5, 6)
 READ_ERRORS = (OSError, DomainError, ValueError, TypeError, KeyError)
+
+
+# A scene may be waiting for more devices than the gateway can serve at
+# once. Bound actual contact/indicator I/O across handler threads. Release
+# every slot before waiting for the mesh or acquiring the ledger writer.
+_NODE_IO = threading.BoundedSemaphore(3)
 
 
 def channel_policy_path(config):
@@ -240,10 +247,13 @@ def observed_node_turn(config, binding, request, context, wire, goal, result, co
             db.execute("UPDATE node_write_timing SET matched_unix_ms=? "
                        "WHERE message=? AND matched_unix_ms IS NULL", (round(time.time() * 1000), message_key))
 
-        def sample(reader):
-            started_ms = round(time.time() * 1000)
-            values = read_values(reader, binding)
-            return values, started_ms, round(time.time() * 1000)
+        def sample(reader=None):
+            with _NODE_IO:
+                if reader is None:
+                    reader = connect(binding)
+                started_ms = round(time.time() * 1000)
+                values = read_values(reader, binding)
+                return values, started_ms, round(time.time() * 1000)
 
         def note_sample(key, reading, expected):
             values, started_ms, received_ms = reading
@@ -270,7 +280,8 @@ def observed_node_turn(config, binding, request, context, wire, goal, result, co
 
         def initial_values():
             try:
-                return read_values(connect(binding), binding)
+                with _NODE_IO:
+                    return read_values(connect(binding), binding)
             except READ_ERRORS:
                 return None
 
@@ -290,7 +301,7 @@ def observed_node_turn(config, binding, request, context, wire, goal, result, co
                 result = json.loads(stored[3])
                 if stored[2]:
                     try:
-                        record_readback(sample(connect(binding)), json.loads(stored[1]))
+                        record_readback(sample(), json.loads(stored[1]))
                         finish()
                     except READ_ERRORS:
                         pass
@@ -311,7 +322,7 @@ def observed_node_turn(config, binding, request, context, wire, goal, result, co
                 )
                 if same_contact and verify_grant():
                     try:
-                        reading = sample(connect(binding))
+                        reading = sample()
                         note_sample(previous[0], reading, previous_expected)
                         matched = reading[0] == previous_expected
                     except READ_ERRORS:
@@ -366,27 +377,31 @@ def observed_node_turn(config, binding, request, context, wire, goal, result, co
             ).fetchone()
             if not pending:
                 return json.loads(cached)
-            try:
-                endpoint = connect(binding)
-                current_contacts = read_values(endpoint, binding)
-                if not verify_grant():
-                    result.update(status="approval_expired", executed=False)
-                elif current_contacts != before:
-                    result.update(status="state_changed", executed=False)
-            except PermissionError:
-                result.update(status="approval_expired", executed=False)
-            except READ_ERRORS:
-                result.update(status="verification_failed", executed=False)
-            if result["status"] == "pending_reconciliation":
-                dispatched_ms = round(time.time() * 1000)
-                ack_ms = None
+            # Obtain the slot before the final recheck so a queued command
+            # never waits for capacity between grant validation and send.
+            with _NODE_IO:
                 try:
-                    result["gateway_ack"] = send(endpoint, binding["node_id"], wire, goal)
-                    if result["gateway_ack"] is True:
-                        ack_ms = round(time.time() * 1000)
+                    endpoint = connect(binding)
+                    current_contacts = read_values(endpoint, binding)
+                    if not verify_grant():
+                        result.update(status="approval_expired", executed=False)
+                    elif current_contacts != before:
+                        result.update(status="state_changed", executed=False)
+                except PermissionError:
+                    result.update(status="approval_expired", executed=False)
                 except READ_ERRORS:
-                    pass
-                readback_start = time.monotonic()
+                    result.update(status="verification_failed", executed=False)
+                if result["status"] == "pending_reconciliation":
+                    dispatched_ms = round(time.time() * 1000)
+                    ack_ms = None
+                    try:
+                        result["gateway_ack"] = send(endpoint, binding["node_id"], wire, goal)
+                        if result["gateway_ack"] is True:
+                            ack_ms = round(time.time() * 1000)
+                    except READ_ERRORS:
+                        pass
+                    readback_start = time.monotonic()
+            if result["status"] == "pending_reconciliation":
                 db.execute("INSERT INTO node_write_timing(message, dispatch_unix_ms, ack_unix_ms) VALUES (?,?,?)",
                            (message, dispatched_ms, ack_ms))
             finish()

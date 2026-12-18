@@ -8,6 +8,16 @@ import re
 from pathlib import Path
 
 
+DEFAULT_CONTACT_WIDTH = 3
+
+
+def contact_width(value):
+    """Only a versioned independent-node step may opt into a wider wave."""
+    if type(value) is not int or not 1 <= value <= 5:
+        raise ValueError("Expected a contact concurrency limit from one to five")
+    return value
+
+
 def catalog(policy):
     """Return only model-visible metadata and a version pinning the registered plans."""
     entries = policy.get("registered_scenes", [])
@@ -130,6 +140,7 @@ def prepare(recipe, status, employee, snapshot):
     if not isinstance(status["gateway_identity"], str) or not status["gateway_identity"].strip():
         raise ValueError("Missing registered gateway")
     named_lamp_steps = []
+    parallel_nodes = None
     for step in recipe["steps"]:
         if not isinstance(step, dict):
             raise ValueError("Invalid scene step")
@@ -141,10 +152,14 @@ def prepare(recipe, status, employee, snapshot):
                     or any(label not in live or live[label]["product_type"] != 3 or type(value) is not bool
                            for label, value in goals.items())):
                 raise ValueError("Expected registered lamp labels and boolean power goals")
-        elif not {"targets", "goal"} <= step.keys() <= {"targets", "goal", "execution"}:
+        elif not {"targets", "goal"} <= step.keys() <= {"targets", "goal", "execution", "max_parallel_nodes"}:
             raise ValueError("Invalid scene step")
-        if "execution" in step and (scope != "room_contacts" or step["execution"] != "independent_nodes"):
-            raise ValueError("Independent execution is only supported for a group of contact nodes")
+        if "execution" in step or "max_parallel_nodes" in step:
+            if scope != "room_contacts" or step.get("execution") != "independent_nodes":
+                raise ValueError("Independent execution is only supported for a group of contact nodes")
+            parallel_nodes = contact_width(step.get("max_parallel_nodes", DEFAULT_CONTACT_WIDTH))
+            if parallel_nodes > DEFAULT_CONTACT_WIDTH and snapshot.get("bounded_contact_io") is not True:
+                raise ValueError("Wider contact groups require a site with bounded gateway I/O")
         if scope not in ("room_lamps", "named_lamps", "room_curtains", "room_contacts"):
             raise ValueError("Unknown scene target group")
         start = len(plan)
@@ -195,4 +210,5 @@ def prepare(recipe, status, employee, snapshot):
     canonical = json.dumps(version, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
     return {"revision": hashlib.sha256(canonical).hexdigest(), "members": plan, "observations": observations,
             "named_lamp_steps": named_lamp_steps,
-            "independent_contacts": any(s.get("execution") == "independent_nodes" for s in recipe["steps"])}
+            "independent_contacts": parallel_nodes is not None,
+            "max_parallel_nodes": parallel_nodes if parallel_nodes is not None else 1}

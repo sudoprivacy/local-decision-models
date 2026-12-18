@@ -451,6 +451,71 @@ def test_mesh_wait_releases_ledger_and_preserves_a_completed_replay(tmp_path, mo
     assert writes == [(31, True), (32, True), (31, False)]
 
 
+def test_five_distinct_nodes_wait_without_occupying_five_gateway_slots(tmp_path, monkeypatch):
+    """Count a connection and its read as one visit, including post-ACK polls."""
+    config = {"ledger": str(tmp_path / "waves.sqlite")}
+    wire = "1-sp"
+    gate = threading.Barrier(5)
+    first_three = threading.Event()
+    resume = threading.Event()
+    mutex = threading.Lock()
+    active = peak = 0
+    issued = set()
+    reported = set()
+    calls = []
+    monkeypatch.setattr(site, "READBACK_OFFSETS_SECONDS", (0, 0.1, 0.25, 0.5))
+
+    def change(node):
+        nonlocal active, peak
+        reads = 0
+
+        def read(endpoint, _binding):
+            nonlocal active, peak, reads
+            reads += 1
+            with mutex:
+                active += 1
+                peak = max(peak, active)
+                if active == 3:
+                    first_three.set()
+            try:
+                if reads == 1:
+                    assert resume.wait(5)
+                # Mesh reports the new position on the second post-ACK poll.
+                if reads >= 4 and endpoint in issued:
+                    reported.add(endpoint)
+                return {wire: endpoint in reported}
+            finally:
+                with mutex:
+                    active -= 1
+
+        def send(endpoint, number, channel, goal):
+            assert endpoint == number == node and channel == wire and goal
+            calls.append(node)
+            issued.add(node)
+            return True
+
+        gate.wait(5)
+        return site.observed_node_turn(
+            config, {"gateway_identity": "fixture", "node_id": node},
+            {"actor": "employee", "thread": "room", "message": str(node)},
+            [str(node), node], wire, True, {"executed": False}, lambda row: row["node_id"],
+            send, read, lambda: True, lambda _: None, property_turn=False,
+        )
+
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        tasks = [pool.submit(change, n) for n in range(1, 6)]
+        try:
+            assert first_three.wait(5)
+            assert not site._NODE_IO.acquire(blocking=False)
+        finally:
+            resume.set()
+        assert all(f.result(timeout=10)["executed"] for f in tasks)
+    assert active == 0 and peak == 3
+    assert sorted(calls) == [1, 2, 3, 4, 5]
+    with closing(sqlite3.connect(config["ledger"])) as db:
+        assert db.execute("SELECT count(*) FROM contact_turns WHERE pending=0").fetchone()[0] == 5
+
+
 @pytest.mark.parametrize("competing", ["other_node", "same_node", "same_message"])
 def test_initial_node_read_can_overlap_and_is_rechecked_after_competing_turn(tmp_path, competing):
     config = {"ledger": str(tmp_path / "overlap.sqlite")}

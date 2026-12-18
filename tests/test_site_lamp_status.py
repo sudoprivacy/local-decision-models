@@ -87,6 +87,7 @@ def test_authorized_queries_read_the_bound_gateway_each_time(monkeypatch):
             ]
             code, full = query(request, path="/room-observation")
             assert code == 200 and full["request_id"] == request["request_id"]
+            assert "bounded_contact_io" not in full
             room_lamp, = full["devices"]
             assert room_lamp["demo_lamp"] is True and room_lamp["product_type"] == mock.nodes[0]["pt"]
             assert not ({"node_id", "gateway_identity", "room_id"} & room_lamp.keys())
@@ -109,7 +110,9 @@ def test_authorized_queries_read_the_bound_gateway_each_time(monkeypatch):
                     assert detailed["channel_power"]["1"] is True
                     room = query(request, path="/room-observation")[1]["devices"][-1]
                     assert room["state"] == {"channel_power": {"1": True}}
-                    extended = query(request, path="/room-property-observation")[1]["devices"][-1]
+                    observation = query(request, path="/room-property-observation")[1]
+                    assert observation["bounded_contact_io"] is True
+                    extended = observation["devices"][-1]
                     assert extended == {**room, "state": detailed}
                 server.config["read_nodes"].pop()
                 mock.nodes.pop()
