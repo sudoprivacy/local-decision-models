@@ -52,3 +52,20 @@ def compare(goal, expected, states, action, selected):
     if action == "keep":
         return "already" if all(states[key] is goal for key in expected) else "missed_change"
     return "requested" if (action == "turn_on") is goal else "reversed"
+
+
+def named_power_verdict(name, goal, states, action, selected):
+    """Grade a point request against the observed state, independent of the previous model's reply.
+
+    A fresh request for an already satisfied state should select the same lamp and
+    explicitly keep it. Repeating a power action can conceal a duplicate dispatch.
+    This function only evaluates advice. It cannot establish a gateway write.
+    """
+    if not isinstance(name, str) or not name.strip() or type(goal) is not bool:
+        raise ValueError("Expected one named lamp and an explicit power goal")
+    if not isinstance(selected, (list, tuple)):
+        raise ValueError("Expected a sequence of selected lamp names")
+    verdict = compare(goal, (name,), states, action, selected)
+    if verdict == "requested" and states[name] is goal:
+        return "redundant_power"
+    return verdict

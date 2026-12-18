@@ -1,7 +1,7 @@
 from collections import Counter
 
 import pytest
-from home_lamp_advice_audit import compare, suite
+from home_lamp_advice_audit import compare, named_power_verdict, suite
 from home_named_lamp_power import split
 
 ROOM = {"车间灯1": True, "车间灯2": False, "灯箱": False, "立灯": True}
@@ -53,3 +53,31 @@ def test_explicit_evidence_required():
 def test_no_power_cannot_hide_another_operation(action):
     assert compare(None, (), ROOM, action, []) == "unexpected_action"
     assert compare(False, ("灯箱",), ROOM, action, ["灯箱"]) == "unexpected_action"
+
+
+@pytest.mark.parametrize("goal", [False, True])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_named_power_uses_each_original_utterance_at_both_initial_states(goal, reverse):
+    op = "turn_on" if goal else "turn_off"
+    for kind, _, value, names in suite(ROOM):
+        if kind not in ("short", "polite", "spoken") or value is not goal:
+            continue
+        name, = names
+        before = dict(reversed(ROOM.items())) if reverse else ROOM.copy()
+        before[name] = not goal
+        assert named_power_verdict(name, goal, before, op, names) == "requested"
+        assert named_power_verdict(name, goal, before, "keep", names) == "missed_change"
+        before[name] = goal
+        assert named_power_verdict(name, goal, before, "keep", names) == "already"
+        assert named_power_verdict(name, goal, before, op, names) == "redundant_power"
+        assert named_power_verdict(name, goal, before, "clarify", names) == "unresolved"
+        assert named_power_verdict(name, goal, before, "keep", tuple(ROOM)) == "wrong_scope"
+        assert named_power_verdict(name, goal, before, "keep", names * 2) == "wrong_scope"
+
+
+@pytest.mark.parametrize("name,goal,selected", [
+    ("灯箱", 0, ["灯箱"]), (" ", True, []), ("灯箱", False, "灯箱"), ("未知灯", False, []),
+])
+def test_named_power_rejects_missing_evidence(name, goal, selected):
+    with pytest.raises(ValueError):
+        named_power_verdict(name, goal, ROOM, "keep", selected)
