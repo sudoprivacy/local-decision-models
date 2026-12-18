@@ -1,5 +1,4 @@
 import pytest
-
 from home_room_selection import lamp_scope_vote, select_power_group
 
 
