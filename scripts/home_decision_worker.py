@@ -10,17 +10,23 @@ from pathlib import Path
 POWER_VIEWS = ("decision", "utterance_end", "utterance_mean")
 POWER_MODULES = ("home_power_veto.py", "home_power_purpose_probe.py", "home_utterance_pool.py")
 TASK_MODULES = ("home_action_completeness.py", "home_power_speech_probe.py", "pack_power_attribution.py")
+OBJECT_VIEWS = ("outside", "suffix", "boundary")
+OBJECT_MODULES = ("home_lamp_object_guard.py", "home_lamp_name_context.py", "home_lamp_object_contrasts.py")
 CHANNEL_MODULES = ("home_contact_review.py", "home_missed_contact_probe.py")
 
 
 def task_review(root, config):
-    """Bind opt-in task readouts to the evaluated purpose, last-token and mean-token feature order."""
-    enabled = [name for name in ("channel_review", "lamp_task_veto") if name in config]
+    """Bind each task to its evaluated feature order before starting the scorer."""
+    enabled = [name for name in ("channel_review", "lamp_task_veto", "lamp_object_review") if name in config]
     if not enabled:
         return [], []
     if not config.get("room_history_package") or not config.get("power_review"):
         raise ValueError("Task review requires a history profile and pinned power review")
     modules = TASK_MODULES + (CHANNEL_MODULES if "channel_review" in enabled else ())
+    if "lamp_object_review" in enabled:
+        if "lamp_task_veto" not in enabled:
+            raise ValueError("Object review requires lamp task review")
+        modules += OBJECT_MODULES
     mounts, flags = [], []
     for module in modules:
         src = root / module
@@ -29,12 +35,13 @@ def task_review(root, config):
         mounts.append((src, f"/app/{module}", False))
     seen = set(config["power_review"].values())
     for name in enabled:
+        views = OBJECT_VIEWS if name == "lamp_object_review" else POWER_VIEWS
         digests = config[name]
-        if not isinstance(digests, dict) or set(digests) != set(POWER_VIEWS):
+        if not isinstance(digests, dict) or set(digests) != set(views):
             raise ValueError("Expected all three task review views")
         prefix = name.replace("_", "-")
         paths = []
-        for view in POWER_VIEWS:
+        for view in views:
             src = root / f"{prefix}-{view}.npz"
             digest = digests[view]
             if (not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest) or digest in seen
@@ -43,7 +50,7 @@ def task_review(root, config):
             seen.add(digest)
             paths.append(f"/app/{src.name}")
             mounts.append((src, paths[-1], False))
-        flags.extend([f"--{prefix}", *paths, f"--{prefix}-sha256", *(digests[k] for k in POWER_VIEWS)])
+        flags.extend([f"--{prefix}", *paths, f"--{prefix}-sha256", *(digests[k] for k in views)])
     return mounts, flags
 
 
