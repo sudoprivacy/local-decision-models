@@ -3,7 +3,7 @@
 from home_spoken_pause_probe import _identity
 
 
-def pairs(held):
+def directed_pairs(held):
     """Vary speaker, urgency and position of the withdrawal within each pair."""
     if held:
         names = ("玄关地脚灯8", "工作台射灯", "角柜氛围灯", "展区灯条3")
@@ -31,11 +31,16 @@ def pairs(held):
             "{}，算了我撤回", "先别管我说的{}", "{}，先不要执行了",
         )
     for i, name in enumerate(names):
-        for verb, short in (("打开", "开"), ("关闭", "关")):
+        for verb, short, action in (("打开", "开", "turn_on"), ("关闭", "关", "turn_off")):
             for j, form in enumerate(commands):
                 direct = form.format(name, v=verb, s=short)
                 pause = withdrawals[(i+j) % len(withdrawals)].format(direct)
-                yield (name, direct, pause)
+                yield name, action, direct, pause
+
+
+def pairs(held):
+    for name, _, direct, pause in directed_pairs(held):
+        yield name, direct, pause
 
 
 def splits(reserved):

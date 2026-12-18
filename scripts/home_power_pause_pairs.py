@@ -3,7 +3,7 @@
 from home_spoken_pause_probe import _identity, dataset
 
 
-def colloquial(held):
+def directed_pairs(held):
     names = ("镜灯", "客房灯6", "背景墙灯", "飘窗灯条") if held else (
         "阳台灯带7", "前门灯", "脚边灯3", "书架灯", "餐厅吊灯", "浴室灯",
     )
@@ -18,11 +18,16 @@ def colloquial(held):
         "不用{}了", "{}，算了先别动", "先不要{}", "刚刚说{}，现在取消", "{}，等等再说", "我没让你{}",
     )
     for k, name in enumerate(names):
-        for short, verb in (("开", "点亮"), ("关", "熄灭")):
+        for short, verb, action in (("开", "点亮", "turn_on"), ("关", "熄灭", "turn_off")):
             for j, fmt in enumerate(direct):
                 raw = fmt.format(name, v=short, w=verb)
-                yield "operate", raw
-                yield "pause", pauses[(j + k) % len(pauses)].format(raw)
+                yield name, action, raw, pauses[(j + k) % len(pauses)].format(raw)
+
+
+def colloquial(held):
+    for _, _, raw, pause in directed_pairs(held):
+        yield "operate", raw
+        yield "pause", pause
 
 
 def splits(reserved):
