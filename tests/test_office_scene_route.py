@@ -70,6 +70,8 @@ def employee_room(site, tmp_path, monkeypatch, request):
     raw = "  按之前存的收工场景办吧  "
     if getattr(request, "param", None) == "catalog_name":
         raw = recipe["name"]
+    if getattr(request, "param", None) == "panel_exception":
+        raw = f"启动{recipe['name']}，不过别动开关面板"
     user = HumanMessage(content=raw, id="fixture-turn")
     model = Mock(model_name="home-decision-9b", openai_api_base="http://127.0.0.1:18769/v1")
     control.model = model
@@ -1239,3 +1241,68 @@ def test_inventory_can_prepare_only_the_registered_name_without_touching_the_roo
     assert seen == ["residential.scene.catalog.v1", "residential.room.lamp_goals.v1"]
     assert call.call_count == 1
     assert room.read_count == 1 and not room.writes and not room.questions
+
+
+@pytest.mark.parametrize("words", [
+    "麻烦直接开一下{}这个场景，别动开关面板",
+    "双路继电器３不用开，先执行{}",
+    "执行{}，保留 Device-２",
+    "执行{}，device 4 一起操作",
+])
+def test_device_override_is_checked_after_the_original_scene_vote(employee_room, monkeypatch, words):
+    import employee_scene_plugin as app
+    from langchain_core.messages import HumanMessage
+
+    room = employee_room
+    policy = json.loads(room.binding.read_bytes())
+    entry, = policy["registered_scenes"]
+    raw = words.format(entry["name"])
+    calls = []
+
+    def vote(request, snapshot, text, *args, **kwargs):
+        calls.append(text)
+        return {"action": "run_scene", "target": "scene", "scene_id": entry["id"],
+                "revision": kwargs["catalog"]["revision"], "inference_ms": 12}
+
+    monkeypatch.setattr(app, "score_initial_room", vote)
+    user = HumanMessage(content=raw, id="panel-exception")
+    result = app.route(SimpleNamespace(model=room.model, state={"messages": [user]}))
+    assert calls == [raw]
+    assert "这次没有发送指令" in result.result[0].content
+    assert not room.questions and not room.writes and not room.frames
+
+
+def test_scene_title_may_itself_include_room_device_names(employee_room):
+    from employee_scene_plugin.office_scene_plan import scene_scope_issue
+
+    room = employee_room
+    room.rows["device-1"]["display_name"] = "台灯"
+    room.rows["device-5"]["label"] = "客厅帘幕1"
+    title = "台灯与开关面板夜间模式"
+    assert scene_scope_issue(title, f"替我运行{title}吧", room.snapshot) is None
+    for extra in ("台灯", "开关面板", "客厅帘幕", "客厅帘幕１", "双路继电器2"):
+        assert scene_scope_issue(title, f"替我运行{title}吧，除了{extra}", room.snapshot)
+
+
+@pytest.mark.parametrize("employee_room", ["panel_exception"], indirect=True)
+def test_old_scene_offer_rechecks_separate_device_before_dispatch(employee_room, monkeypatch):
+    from employee_scene_plugin import office_scene_plan as planner
+
+    room = employee_room
+    original = planner.scene_scope_issue
+    calls = []
+
+    def check(title, raw, snapshot):
+        calls.append(raw)
+        if len(calls) == 1:
+            return None  # Before upgrade this offer was allowed.
+        return original(title, raw, snapshot)
+
+    monkeypatch.setattr(planner, "scene_scope_issue", check)
+    reply = room.submit()
+    assert len(calls) == 2 and calls[0] == calls[1]
+    assert reply.response_metadata["office_scene"]["device_reference_conflict"]
+    assert "没有发送指令" in reply.content
+    assert not room.writes
+    assert room.submit().response_metadata["office_scene"] == reply.response_metadata["office_scene"]
+    assert not room.writes

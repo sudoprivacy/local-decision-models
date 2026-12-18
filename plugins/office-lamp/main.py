@@ -1837,7 +1837,7 @@ def execute_scene(request, policy, message, text, history, proposal, *, selectio
     def read(timings):
         return read_status(policy, room=True, room_properties=True, timing_out=timings)
 
-    report = room_scene.run(policy, message, proposal, read=read,
+    report = room_scene.run(policy, message, proposal, raw=text, read=read,
                             fresh=room_sample_current, score=score, write=write, write_lamps=write_lamps,
                             selection_frame=selection_frame)
     return scene_reply(proposal, report)
@@ -1853,6 +1853,8 @@ def scene_reply(proposal, report):
                     f"其中 {report['verified_writes']} 项有本次写入的网关确认。")
     else:
         body = f"「{proposal['name']}」尚未完成。有 {report['verified_writes']} 项取得网关写入确认。"
+        if report.get("device_reference_conflict"):
+            body += "原请求还提到了具体设备，无法按整套场景处理。本次没有发送指令。"
         if report.get("field_group_status") == "pending_reconciliation":
             body += "现场控制服务已收到这批灯的请求，逐灯执行结果待核对。"
         if report.get("field_group_status") == "previous_power_unresolved":
@@ -2303,6 +2305,11 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
                         return chat_reply("已保持设备现状。", history_read=True)
             if not with_history or not groups_enabled or not room_sample_current(snapshot):
                 return chat_reply("当前会话无法核对这套场景的设备和批量控制登记。", history_read=True)
+            from .office_scene_plan import scene_scope_issue
+            entry, = (s for s in context["catalog"]["scenes"] if s["id"] == result["scene_id"])
+            conflict = scene_scope_issue(entry["name"], text, snapshot)
+            if conflict:
+                return chat_reply(conflict, history_read=True)
             proposal, selection_frame = room_scene.offer_and_frame(policy, snapshot, result)
             if not lamp_review.interactive():
                 return chat_reply(f"请在员工对话中核对「{proposal['name']}」的{proposal['display']}。", history_read=True)

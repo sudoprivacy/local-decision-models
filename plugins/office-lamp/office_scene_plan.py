@@ -53,6 +53,32 @@ def device_scope_issue(directory, raw, decision):
     return None
 
 
+def scene_scope_issue(title, raw, snapshot):
+    """Veto unrepresented device references on a model-nominated fixed scene.
+
+    A fixed plan has no slot for device overrides. Use the room's own labels
+    and the same numbered families as group review. A device name within the
+    scene title itself is part of that title, not a separate instruction.
+    """
+    from unicodedata import normalize
+
+    from .room_batch import _catalog_mentions
+
+    if not isinstance(raw, str) or not raw.strip() or not isinstance(title, str) or not title.strip():
+        raise ValueError("Missing scene identity or original request")
+    text = normalize("NFKC", raw).casefold()
+    name = normalize("NFKC", title).casefold()
+    names = {alias for row in snapshot["devices"] for alias in (row["label"], row.get("display_name"))
+             if isinstance(alias, str) and alias.strip()}
+    if not names:
+        raise ValueError("No registered device names")
+    for part in text.split(name):
+        if part.strip() and _catalog_mentions(names, part)[0]:
+            return (f"你在「{title}」之外还提到了具体设备。当前只能按原设置运行整套场景，"
+                    "这次没有发送指令。请单独说明要调整的设备，或只说场景名来执行原方案。")
+    return None
+
+
 def direct_approval_key(policy, scene_id, revision, description):
     """Pin the site's standing approval to this employee, conversation and published scene."""
     identity = [policy["actor"], policy["thread"], scene_id, revision, description]

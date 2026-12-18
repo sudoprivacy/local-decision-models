@@ -140,7 +140,7 @@ def contact_receipts(write, snapshot, jobs):
             yield pending[future], receipt
 
 
-def run(policy, message, approved, *, read, fresh, score, write, write_lamps=None, selection_frame=None):
+def run(policy, message, approved, *, raw, read, fresh, score, write, write_lamps=None, selection_frame=None):
     """Read and score the complete change set before the first field submission."""
     started = perf_counter_ns()
     report = {"targets": approved["targets"], "verified_writes": 0, "at_goal": None, "complete": False}
@@ -222,6 +222,11 @@ def run(policy, message, approved, *, read, fresh, score, write, write_lamps=Non
                     snapshot, plan = pending_read.result()
             else:
                 snapshot, plan = observe("initial_room_read")
+            # Pending offers from earlier plugin versions can resume without
+            # the nomination path. Check the current inventory before dispatch.
+            if planner.scene_scope_issue(meta["name"], raw, snapshot):
+                report["device_reference_conflict"] = True
+                raise ValueError("A fixed scene cannot represent separate device requests")
             current = plan
             baseline = other_properties(snapshot, plan["members"])
             frame = planner.step_frame(meta, plan["revision"], plan, snapshot["observed_at"])
