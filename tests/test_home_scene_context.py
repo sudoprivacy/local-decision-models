@@ -125,6 +125,77 @@ def test_exact_names_multiple_scenes_and_unrelated_calls_keep_original_path(monk
     obj.request_purpose.assert_not_called()
 
 
+@pytest.mark.parametrize("ending,resolved,expected", [
+    ("模式", [TITLE, "模式"], True), ("场景", [TITLE, "场景"], True),
+    ("模式", [TITLE, None], False), ("场景", [TITLE, "模式"], False),
+    ("模式", [None, "模式"], False), ("模式", [TITLE + "模式", "模式"], False),
+    ("模式", [hp.TiedDecision], False), ("模式", [TITLE, hp.TiedDecision], False),
+    ("模式二", [TITLE, "模式"], False), ("场景灯", [TITLE, "场景"], False),
+    ("副本", [TITLE, "场景"], False),
+])
+def test_nominated_scene_must_account_for_the_whole_mention(monkeypatch, ending, resolved, expected):
+    raw = "打开" + TITLE + ending
+    span = TITLE + ending
+    obj, _ = setup(monkeypatch, 3, [[True], [SCENE["id"]], ["direct", span, "run", "plain"]], raw=raw)
+    original = obj.option_votes.side_effect
+
+    def review(specs, role):
+        if role == "purpose":
+            return iter(["operate", "direct"]), 7
+        if "已登记的场景名称" not in specs[0][0]:
+            return original(specs, role)
+        assert role == "default" and len(specs) == 2
+        assert all(state == {"用户原话": raw, "已登记的场景名称": TITLE} for state, _, _ in specs)
+        assert {None, TITLE, span} <= specs[0][2].keys()
+
+        def answers():
+            for choice, item in zip(resolved, specs):
+                if choice is hp.TiedDecision:
+                    raise hp.TiedDecision(0)
+                assert choice in item[2]
+                yield choice
+
+        return answers(), 9
+
+    obj.option_votes.side_effect = review
+    result = obj.registered_scene(raw, CATALOG)
+    assert result["action"] == ("run_scene" if expected else "clarify_scene")
+    assert result["scene_id"] == (SCENE["id"] if expected else None)
+    assert result["inference_ms"] == 46 and result["executed"] is False
+    obj.request_purpose.assert_not_called()
+
+
+@pytest.mark.parametrize("ballots,purpose,source,index,wrong", [
+    (2, "operate", "direct", None, None), (3, "hold", "direct", None, None),
+    (3, "rule", "direct", None, None), (3, "operate", "relate", None, None),
+    (3, "operate", "other", None, None), (3, "operate", "direct", 0, "relate"),
+    (3, "operate", "direct", 1, None), (3, "operate", "direct", 1, TITLE + "模"),
+    (3, "operate", "direct", 2, "other"), (3, "operate", "direct", 3, "changed"),
+])
+def test_type_review_cannot_override_other_checks(monkeypatch, ballots, purpose, source, index, wrong):
+    raw = "执行" + TITLE + "模式"
+    checks = ["direct", TITLE + "模式", "run", "plain"]
+    if index is not None:
+        checks[index] = wrong
+    obj, _ = setup(monkeypatch, ballots, [[True], [SCENE["id"]], checks], raw=raw)
+    original = obj.option_votes.side_effect
+    obj.option_votes.side_effect = lambda items, role: (
+        (iter([purpose, source]), 7) if role == "purpose" else original(items, role))
+    result = obj.registered_scene(raw, CATALOG)
+    assert result["action"] == "clarify_scene" and result["scene_id"] is None
+    assert result["executed"] is False and result["inference_ms"] == 37
+    assert obj.option_votes.call_count == 4
+
+
+def test_unresolved_title_cannot_be_filled_by_a_type_vote(monkeypatch):
+    raw = "请执行" + TITLE + "模式"
+    votes = [[True], [None], ["scene"], ["direct", TITLE + "模式", "run", "plain"]]
+    obj, _ = setup(monkeypatch, 3, votes, raw=raw)
+    result = obj.registered_scene(raw, CATALOG)
+    assert result["action"] == "clarify_scene" and result["executed"] is False
+    obj.request_purpose.assert_not_called()
+
+
 def test_pin_and_validate_the_feature_contract(tmp_path):
     file = tmp_path / "context.npz"
     center, weights = (np.ones(shape, np.float32) for shape in ((3, 5, 4096), (3, 20480, 5)))

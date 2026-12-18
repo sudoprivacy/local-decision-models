@@ -481,7 +481,8 @@ class Scorer:
                 and getattr(self.args, "purpose_adapter", None) is not None):
             title = next(scene["name"] for scene in catalog["scenes"] if scene["id"] == scene_id)
             if text != title:
-                accepted, extra = self.review_scene_command(text, title)
+                accepted, extra = self.review_scene_command(
+                    text, title, review_type=contextual and not tied and ballots == 3)
                 elapsed += extra
                 if not accepted:
                     action, scene_id = "clarify_scene", None
@@ -492,7 +493,7 @@ class Scorer:
                 "action": action,
                 "inference_ms": elapsed, "executed": False}
 
-    def review_scene_command(self, text, title, *, strict=False):
+    def review_scene_command(self, text, title, *, strict=False, review_type=False):
         """Veto only. Never infer a missing target, promote a delegation or dispatch a scene."""
         from home_room_request_purpose import scene_command_review
 
@@ -522,6 +523,26 @@ class Scorer:
             return False, cost + elapsed
         passive = intent in {"text", "help", "read"}
         scheduled = intent == "rule" and speaker != "relate" and answers[1] == title
+        if (review_type and intent == "operate" and speaker == "direct" and len(questions) == 4
+                and answers[0] == "direct" and answers[2:] == ["run", "plain"]
+                and answers[1] in questions[1][2] and answers[1] is not None
+                and answers[1] != title and answers[1].startswith(title) and text.endswith(answers[1])):
+            # The catalog already nominated this scene. Resolve a disagreement about
+            # where its name ends, preserving the entire original utterance and all
+            # competing spans. Never drop a qualifier or assume a missing target.
+            state = {"用户原话": text, "已登记的场景名称": title}
+            checks = (
+                (state, "这次说的是哪一个场景？场景、模式等通称本身不构成版本名。区分改版、编号和额外要求。", questions[1][2]),
+                (state, "原话末尾用了哪个场景类别通称？如有不同版本、特定对象或其他限制，选其他。",
+                 {None: "其他，或没有通称", "场景": "场景", "模式": "模式"}),
+            )
+            votes, duration = self.option_votes(checks, "default")
+            try:
+                name, kind = votes
+            except TiedDecision:
+                return False, cost + elapsed + duration
+            # Both model extractions must account for the exact same characters.
+            return (name == title and kind is not None and name + kind == answers[1]), cost + elapsed + duration
         return passive or scheduled, cost + elapsed
 
     def review_scene_name(self, text, frame):
