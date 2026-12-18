@@ -42,3 +42,33 @@ def split(reserved):
             raise ValueError("Missing name or overlapping power contrast")
         seen.add(_identity(text))
     return train, held
+
+
+TRAIN_INDICATORS = ("提示灯", "定位灯", "联网指示灯", "状态灯")
+TEST_INDICATORS = ("按键灯", "配网指示灯")
+
+
+def light_pairs(held):
+    names, indicators = ((TEST_NAMES, TEST_INDICATORS) if held else (TRAIN_NAMES, TRAIN_INDICATORS))
+    patterns = (
+        "{obj}马上给我{verb}一下嘛", "劳驾{verb}一下{obj}", "麻烦把{obj}先{verb}吧",
+    ) if held else (
+        "帮我{verb}{obj}", "{obj}麻烦{verb}下", "请把{obj}给{verb}", "{obj}这会儿先{verb}吧",
+    )
+    for i, name in enumerate(names):
+        for verb in ("点亮", "熄灭"):
+            for j, pattern in enumerate(patterns):
+                feature = indicators[(i + j) % len(indicators)]
+                for label, obj in (("power", name), ("feature", name + "的" + feature)):
+                    yield label, pattern.format(verb=verb, obj=obj), name
+
+
+def light_split(reserved):
+    train, test = tuple(light_pairs(False)), tuple(light_pairs(True))
+    seen = {_identity(text) for text in reserved}
+    for _, text, name in train + test:
+        signature = _identity(text)
+        if text.count(name) != 1 or signature in seen:
+            raise ValueError("Invalid light pair")
+        seen.add(signature)
+    return train, test
