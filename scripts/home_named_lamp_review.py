@@ -16,10 +16,31 @@ def load_bundle(paths, digests, reserved):
     return scope, final, (early, middle)
 
 
+def load_attribution(paths, digests, reserved):
+    """Pin the speech context and corresponding task views in the same feature order."""
+    from home_action_completeness import load_task_views
+
+    if (len(paths or ()) != 18 or len(digests or ()) != 18 or len(set(digests)) != 18
+            or not set(digests).isdisjoint(reserved)):
+        raise ValueError("Expected eighteen distinct attribution projections")
+    groups = tuple(load_task_views(paths[i:i+3], digests[i:i+3]) for i in range(0, 18, 3))
+    return groups[:3], groups[3:]
+
+
+def attribution_context(layers, classifiers):
+    """Vote on the context of the request, never on whether an action is allowed."""
+    from home_power_speech_probe import flags_reported, margins
+
+    if len(layers) != 3 or len(classifiers) != 3:
+        raise ValueError("Incomplete attribution layers")
+    votes = [flags_reported(margins(x, model)) for x, model in zip(layers, classifiers, strict=True)]
+    return sum(votes) >= 2
+
+
 class NamedLampReview:
     """Use the paired projection only for the exact corroborated request and plan."""
 
-    def __init__(self, text, room, heads, paired, layer_tasks=None):
+    def __init__(self, text, room, heads, paired, layer_tasks=None, attribution=None):
         self.text = text
         self.room = room
         self.heads = heads
@@ -27,6 +48,11 @@ class NamedLampReview:
         if layer_tasks is not None and (not isinstance(layer_tasks, tuple) or len(layer_tasks) != 2
                                         or any(model is None for model in layer_tasks)):
             raise ValueError("Expected task projections for layers 16 and 24")
+        if attribution is not None and (layer_tasks is None or len(attribution) != 2
+                                        or any(len(group) != 3 for group in attribution)):
+            raise ValueError("Attribution requires all task layers")
+        self.attribution = attribution
+        self.attributed = False
         self.layer_tasks = layer_tasks
         self.layers = []
         self.expected = None
@@ -42,6 +68,12 @@ class NamedLampReview:
             raise ValueError("Expected one selection for this observation")
         self.used = True
         self.vote = review_layers(self.layers, self.heads)
+        if self.attribution is not None:
+            classifiers, tasks = self.attribution
+            self.attributed = attribution_context(self.layers, classifiers)
+            if self.attributed:
+                self.layer_tasks = tasks[:2]
+                self.paired = tasks[2]
         fallback = False
 
         def prior():

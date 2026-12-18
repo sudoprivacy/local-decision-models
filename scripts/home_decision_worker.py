@@ -25,6 +25,7 @@ TASK_VIEWS = {
     "lamp_task_veto": POWER_VIEWS,
     "lamp_object_review": OBJECT_VIEWS,
     "named_lamp_review": NAMED_VIEWS,
+    "lamp_attribution": tuple(f"{task}_{view}" for task in ("context", "task") for view in NAMED_VIEWS[1:]),
 }
 
 
@@ -44,6 +45,8 @@ def task_review(root, config):
         if "lamp_object_review" not in enabled or config.get("reuse_room_prefix") is not True:
             raise ValueError("Named lamp task review requires lamp object review and the room purpose module")
         modules += NAMED_MODULES
+    if "lamp_attribution" in enabled and "named_lamp_review" not in enabled:
+        raise ValueError("Lamp attribution requires named lamp task review")
     mounts, flags = [], []
     for module in modules:
         src = root / module

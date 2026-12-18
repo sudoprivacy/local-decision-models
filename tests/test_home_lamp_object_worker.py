@@ -169,3 +169,24 @@ assert compare_with_fallback("test", {}, None, None, None, lambda: {
 """
     subprocess.run([sys.executable, "-I", "-B", "-c", code, str(tmp_path)], check=True,
                    cwd=tmp_path, timeout=30)
+
+
+def test_context_and_specialist_are_pinned_after_named_review(tmp_path):
+    cfg = named_profile(tmp_path)
+    pins = cfg["lamp_attribution"] = {}
+    views = [f"{kind}_{v}" for kind in ("context", "task") for v in worker.NAMED_VIEWS[1:]]
+    for view in reversed(views):
+        name = f"lamp-attribution-{view}.npz"
+        (tmp_path / name).write_bytes(name.encode())
+        pins[view] = hashlib.sha256(name.encode()).hexdigest()
+    mounts, argv = worker.task_review(tmp_path, cfg)
+    paths = [f"/app/lamp-attribution-{v}.npz" for v in views]
+    assert argv[-38:] == ["--lamp-attribution", *paths, "--lamp-attribution-sha256", *(pins[k] for k in views)]
+    assert [(dest, rw) for _, dest, rw in mounts[-18:]] == [(dest, False) for dest in paths]
+    with pytest.raises(ValueError, match="requires named"):
+        worker.task_review(tmp_path, {k: v for k, v in cfg.items() if k != "named_lamp_review"})
+    first = views[0]
+    (tmp_path / f"lamp-attribution-{first}.npz").write_bytes((tmp_path / "named-lamp-review-scope.npz").read_bytes())
+    pins[first] = cfg["named_lamp_review"]["scope"]
+    with pytest.raises(ValueError, match="reused"):
+        worker.task_review(tmp_path, cfg)

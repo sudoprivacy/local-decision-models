@@ -296,6 +296,15 @@ class Scorer:
             from home_named_lamp_review import load_bundle
 
             self.named_lamp_models = load_bundle(paths, digests, task_digests)
+            task_digests.update(digests)
+        paths = getattr(args, "lamp_attribution", None)
+        digests = getattr(args, "lamp_attribution_sha256", None)
+        if paths is not None or digests is not None:
+            if self.named_lamp_models is None:
+                raise ValueError("Lamp attribution requires named lamp review")
+            from home_named_lamp_review import load_attribution
+
+            self.named_lamp_models += (load_attribution(paths, digests, task_digests),)
         self.engine = None
         self.last_use = 0
         self.brightness = BrightnessPreview(args.demo_database)
@@ -1117,6 +1126,9 @@ def main():
     parser.add_argument("--named-lamp-review", nargs=10, type=Path,
                         help="Named scope, then three task projections for each of layers 16, 24 and final")
     parser.add_argument("--named-lamp-review-sha256", nargs=10, help="Matching digests in the same order")
+    parser.add_argument("--lamp-attribution", nargs=18, type=Path,
+                        help="Three layers of speech context views, then their three layers of task views")
+    parser.add_argument("--lamp-attribution-sha256", nargs=18, help="Pinned digests in the same order")
     parser.add_argument("--demo-database", type=Path, default=Path("/cache/brightness-preview.sqlite3"))
     parser.add_argument("--idle-seconds", type=int, default=900,
                         help="Seconds before releasing the checkpoint. Zero loads it at startup and keeps it resident.")
