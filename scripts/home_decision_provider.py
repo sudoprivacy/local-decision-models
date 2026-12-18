@@ -243,6 +243,7 @@ class Scorer:
     utterance_tokenizer = None
     channel_readouts = None
     lamp_task_readouts = None
+    lamp_object_models = None
 
     def __init__(self, args):
         from home_brightness_preview import BrightnessPreview
@@ -267,7 +268,10 @@ class Scorer:
             self.utterance_readouts = [load_veto(path, digest) for path, digest in zip(paths, digests, strict=True)]
             self.utterance_tokenizer = AutoTokenizer.from_pretrained(str(args.base_model), local_files_only=True)
         task_digests = set()
-        for option, destination in (("channel_review", "channel_readouts"), ("lamp_task_veto", "lamp_task_readouts")):
+        for option, destination in (
+            ("channel_review", "channel_readouts"), ("lamp_task_veto", "lamp_task_readouts"),
+            ("lamp_object_review", "lamp_object_models"),
+        ):
             paths = getattr(args, option, None)
             digests = getattr(args, option + "_sha256", None)
             if paths is None and digests is None:
@@ -277,6 +281,8 @@ class Scorer:
             required = ("score_request_purpose", "ground_room_panel", "member_adapter", "relation_members")
             if self.utterance_readouts is None or not all(getattr(args, name, None) for name in required):
                 raise ValueError("Task review needs the original attributed purpose and room adapters")
+            if option == "lamp_object_review" and self.lamp_task_readouts is None:
+                raise ValueError("Lamp object review also requires the original lamp task projections")
             if task_digests.intersection(digests or ()):
                 raise ValueError("Contact and lamp task projections must be distinct")
             setattr(self, destination, load_task_views(paths or (), digests or ()))
@@ -594,6 +600,8 @@ class Scorer:
         elapsed = 0
         features = []
         purpose_review = False
+        lamp_objects = getattr(self, "lamp_object_models", None)
+        mentions = []
         active_pair = None
 
         def initial_purpose(state, question, options):
@@ -602,7 +610,12 @@ class Scorer:
 
             if (state, question, options) == purpose_question(text):
                 with capture_one(features, text, self.utterance_tokenizer):
-                    return choose(state, question, options, purpose=True)
+                    if lamp_objects is None:
+                        return choose(state, question, options, purpose=True)
+                    from home_lamp_object_guard import capture_lamp_object
+
+                    with capture_lamp_object(text, self.utterance_tokenizer, mentions):
+                        return choose(state, question, options, purpose=True)
             return choose(state, question, options, purpose=True)
 
         def choose(inputs, question, options, **role):
@@ -748,6 +761,10 @@ class Scorer:
                 from home_action_completeness import review_lamp_advice
 
                 reviewed = review_lamp_advice(reviewed, features, self.lamp_task_readouts)
+            if lamp_objects is not None:
+                from home_lamp_object_guard import review_lamp_object
+
+                reviewed = review_lamp_object(reviewed, text, room["devices"], mentions, lamp_objects)
             return reviewed
         return advice
 
@@ -1063,6 +1080,9 @@ def main():
     parser.add_argument("--lamp-task-veto", nargs=3, type=Path,
                         help="Abstain on incomplete lamp power proposals using three frozen purpose views")
     parser.add_argument("--lamp-task-veto-sha256", nargs=3, help="Pinned lamp task digests in feature order")
+    parser.add_argument("--lamp-object-review", nargs=3, type=Path,
+                        help="Review power and backlight objects with context, suffix and boundary projections")
+    parser.add_argument("--lamp-object-review-sha256", nargs=3, help="Pinned lamp object digests in feature order")
     parser.add_argument("--demo-database", type=Path, default=Path("/cache/brightness-preview.sqlite3"))
     parser.add_argument("--idle-seconds", type=int, default=900,
                         help="Seconds before releasing the checkpoint. Zero loads it at startup and keeps it resident.")
