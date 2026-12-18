@@ -290,6 +290,11 @@ class Scorer:
             raise ValueError("Joint lamp review needs all three pinned feature projections")
         if getattr(args, "named_lamp_recheck", False) and not getattr(args, "lamp_feature_joint", False):
             raise ValueError("A named lamp recheck requires joint feature review")
+        if getattr(args, "review_group_pause", False):
+            from home_power_veto import AttributedPower
+
+            if not isinstance(self.power_veto, AttributedPower) or self.power_veto.pause is None:
+                raise ValueError("Group withdrawal review requires pinned pause projections")
         self.engine = None
         self.last_use = 0
         self.brightness = BrightnessPreview(args.demo_database)
@@ -770,6 +775,10 @@ class Scorer:
 
             reviewed = review_power(advice, features, self.power_veto, self.utterance_readouts)
             reviewed = review_single_pause(reviewed, features, self.power_veto, room["devices"])
+            if getattr(self.args, "review_group_pause", False):
+                from home_lamp_group_pause_probe import review_group
+
+                reviewed = review_group(reviewed, features, self.power_veto, room["devices"])
             if self.channel_readouts is not None:
                 from home_action_completeness import review_channel_advice
 
@@ -1107,6 +1116,8 @@ def main():
                         help="Use the jointly trained lamp feature projections")
     parser.add_argument("--named-lamp-recheck", action="store_true",
                         help="Re-evaluate unsupported actions with the selected light's registered display name")
+    parser.add_argument("--review-group-pause", action="store_true",
+                        help="Use the pinned withdrawal projections to abstain on retracted lamp group actions")
     parser.add_argument("--demo-database", type=Path, default=Path("/cache/brightness-preview.sqlite3"))
     parser.add_argument("--idle-seconds", type=int, default=900,
                         help="Seconds before releasing the checkpoint. Zero loads it at startup and keeps it resident.")

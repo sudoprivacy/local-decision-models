@@ -36,3 +36,46 @@ def test_invalid_group_is_never_silently_rewritten(change):
 def test_non_group_proposals_are_out_of_scope(change):
     advice = {**BASE, **change}
     assert review_group(advice, [], None, DEVICES) is advice
+
+
+def test_requested_group_review_requires_withdrawal_weights():
+    from types import SimpleNamespace
+
+    from home_decision_provider import Scorer
+
+    with pytest.raises(ValueError, match="pinned pause projections"):
+        Scorer(SimpleNamespace(review_group_pause=True))
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_group_review_uses_the_one_existing_capture(monkeypatch, enabled):
+    from types import SimpleNamespace
+
+    import home_power_veto
+    import home_room_request_purpose
+    from home_decision_provider import Scorer
+
+    np = pytest.importorskip("numpy")
+    matrix = np.ones((3, 4096))
+    scorer = object.__new__(Scorer)
+    scorer.args = SimpleNamespace(score_request_purpose=True, review_group_pause=enabled)
+    scorer.power_veto = AttributedPower((), None, None, (np.zeros_like(matrix), matrix))
+
+    def candidate(*args, **kwargs):
+        return {key: BASE[key] for key in ("target", "members", "action", "inference_ms")}
+
+    def record(advice, features, *args):
+        assert features == []
+        features.append(matrix)
+        return advice
+
+    monkeypatch.setattr(home_room_request_purpose, "select_purpose_action", candidate)
+    monkeypatch.setattr(home_power_veto, "review_power", record)
+    result = scorer.observed_room("全部关，等一下先别关", {
+        "devices": DEVICES, "observed_at": "test", "completed_power_changes": [], "latest_change": None})
+    assert result["executed"] is False
+    assert result["inference_ms"] == BASE["inference_ms"]
+    if enabled:
+        assert result["action"] == "clarify" and result["target"] is None and "members" not in result
+    else:
+        assert result["action"] == "turn_off" and result["target"] == "group" and result["members"] == BASE["members"]
