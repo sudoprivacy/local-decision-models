@@ -138,3 +138,28 @@ def test_missing_score_cannot_turn_clarification_into_a_proposal():
     result = review_lamp_group("关边灯", GROUPS, PRIOR, classify=lambda _: pytest.fail("No proposal to check"),
                                prior_direction="unclear", specialist="only/off", general="only/off")
     assert result is PRIOR
+
+
+@pytest.mark.parametrize("text", ["边灯2都开一下", "边灯２麻烦打开", "给我关边灯 1", "打开色温灯３"])
+def test_a_named_member_must_not_silently_gain_siblings(text):
+    from home_group_shadow import review_lamp_group
+
+    prior = {"action": "turn_on", "target": "group", "members": ["色温灯1", "色温灯3"], "inference_ms": 79}
+    assert review_lamp_group(text, GROUPS, prior, classify=lambda _: False) == {**PRIOR, "inference_ms": 79}
+
+
+@pytest.mark.parametrize("text, selected, conflict", [
+    ("展灯20开一下", [1, 2], True),
+    ("展灯20和橱柜灯打开", [2, 3], False),
+    ("把展灯2、展灯20全开", [1, 2], False),
+    ("展灯2别动，剩余的都开", [2, 3], False),
+    ("开全部展灯", [1, 2], False),
+    ("开全部展灯和橱柜灯", [2, 3], True),
+    ("展灯2和橱柜灯打开", [1, 2, 3], True),
+])
+def test_matching_numbers_cannot_consume_a_longer_sibling(text, selected, conflict):
+    from home_group_shadow import incomplete_series
+
+    lamps = [lamp("展灯2", 1), lamp("展灯20", 2), lamp("橱柜灯", 3)]
+    groups = {"全部灯具": lamps, "全部展灯": lamps[:2]}
+    assert incomplete_series(text, groups, [lamps[i-1]["label"] for i in selected]) is conflict

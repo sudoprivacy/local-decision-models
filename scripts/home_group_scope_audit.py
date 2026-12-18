@@ -33,7 +33,7 @@ def cases():
             yield name, "hold", direction, f"请把{name}全{verb}，再把屋里的窗帘也拉一下"
 
 
-def referenced_series(raw, inventory):
+def referenced_series(raw, inventory, *, named_indices=frozenset()):
     """Ground series mentions using numbered names in this fixture's catalog only."""
     groups = {}
     keys = [normalized(item) for item in inventory]
@@ -44,7 +44,12 @@ def referenced_series(raw, inventory):
         if m:
             groups.setdefault(m[1], {}).setdefault(m[2], set()).add(i)
     text = normalized(raw)
-    return {name: frozenset().union(*ids.values()) for name, ids in groups.items() if len(ids) > 1 and name in text}
+    found = {}
+    for name, ids in groups.items():
+        indices = frozenset().union(*ids.values())
+        if len(ids) > 1 and (name in text or not indices.isdisjoint(named_indices)):
+            found[name] = indices
+    return found
 
 
 def mentioned_series(raw, inventory):

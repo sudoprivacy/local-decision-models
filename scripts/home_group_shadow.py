@@ -1,5 +1,7 @@
 """Shadow review of unresolved lamp groups. No event handling or device access."""
 
+import re
+
 from home_family_proposal_trial import _key, series_for_proposal
 from home_group_contrasts import questions, verdict
 
@@ -60,22 +62,31 @@ def review_series(raw, groups, original, *, device_class, prior_direction, speci
 
 
 def incomplete_series(raw, groups, selected):
-    """A bare registered series partly included in a group leaves the roster unresolved.
+    """Check both partial selection of a series and expansion of a named member.
 
-    A complete registered device mention is left to the existing individual
-    reference checks. This constraint may only withdraw a proposal.
+    Only compare catalog identities. A conflict can withdraw a proposal, never
+    select an action, add a device or silently narrow a requested operation.
     """
     from home_group_scope_audit import referenced_series
 
     lamps = groups.get("全部灯具", [])
     keys = [_key(row.get("display_name", row["label"])) for row in lamps]
-    found = referenced_series(raw, keys)
+    labels = [_key(row["label"]) for row in lamps]
     text = _key(raw)
+    named = {i for i, (key, label) in enumerate(zip(keys, labels, strict=True))
+             if any(re.search(re.escape(alias) + r"(?![0-9])", text) for alias in (key, label))}
+    # A registered label may be used instead of the display name. Resolve
+    # aliases back to the same inventory indices before comparing siblings.
+    found = referenced_series(raw, keys, named_indices=named)
     for indices in found.values():
         subset = {lamps[i]["label"] for i in indices}
-        if any(_key(lamps[i]["label"]) in text or keys[i] in text for i in indices):
+        addressed = {lamps[i]["label"] for i in indices.intersection(named)}
+        chosen = subset.intersection(selected)
+        if addressed:
+            if chosen.intersection(addressed) and chosen.difference(addressed):
+                return True
             continue
-        if 0 < len(subset.intersection(selected)) < len(subset):
+        if 0 < len(chosen) < len(subset):
             return True
     return False
 
