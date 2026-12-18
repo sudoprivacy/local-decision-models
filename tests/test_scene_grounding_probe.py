@@ -56,10 +56,46 @@ def test_spans_follow_serialized_fields_not_embedded_title():
             spans(Tokenizer(), list(map(ord, invalid)), state)
 
 
-def test_held_rows_do_not_change_fit_or_other_predictions():
+def test_paired_context_turns_are_matched_and_disjoint():
+    from scene_grounding_cases import context_training_rows, context_test_rows
+
+    new = list(context_training_rows())
+    paired = list(context_test_rows())
+    assert len(new) == 400 and len({r[2] for r in new}) == 320
+    assert len(paired) == 144
+    for col in (0, 2):
+        assert {r[col] for r in [*training_rows(), *new]}.isdisjoint({r[col] for r in [*fresh_rows(), *paired]})
+    for short, long in zip(paired[1::6], paired[2::6], strict=True):
+        assert short[1] == "unlisted" and long[1] == "listed"
+        assert short[0] in long[0] and short[0] != long[0] and short[2] == long[2]
+
+
+@pytest.mark.parametrize("prefix,suffix", [("", ""), ("运行", ""), ("", "的副本"), ('帮我把"这套"', "打开")])
+def test_context_includes_delimiters_but_not_the_title(prefix, suffix):
+    title = '晨"读'
+    state = {"用户原话": prefix + title + suffix, "可用场景名称": [title]}
+    source = "head" + json.dumps(state, ensure_ascii=False) + "tail"
+    fields = spans(Tokenizer(), list(map(ord, source)), state, title_context=True)
+    assert len(fields) == 4
+    left, right = [source[i:j] for i, j in fields[2:]]
+    assert json.loads(left + '"') == prefix
+    assert json.loads('"' + right) == suffix
+
+
+@pytest.mark.parametrize("words,names", [("运行甲或者甲", ["甲"]), ("运行乙", ["甲"]), ("甲", ["甲", "乙"]),
+                                          ("甲", []), ("甲", [""]), ("甲", "甲")])
+def test_context_requires_one_catalog_entry_and_one_mention(words, names):
+    state = {"用户原话": words, "可用场景名称": names}
+    source = json.dumps(state, ensure_ascii=False)
+    with pytest.raises(ValueError):
+        spans(Tokenizer(), list(map(ord, source)), state, title_context=True)
+
+
+@pytest.mark.parametrize("regions", [3, 5])
+def test_held_rows_do_not_change_fit_or_other_predictions(regions):
     random = np.random.default_rng(2)
-    train = random.normal(size=(20, 3, 3, 12))
-    samples = random.normal(size=(4, 3, 3, 12))
+    train = random.normal(size=(20, 3, regions, 12))
+    samples = random.normal(size=(4, 3, regions, 12))
     y = ["now", "version", "partial", "other"] * 5
     expected = paired_scores(train, y, samples)
     assert expected.shape == (4, 3, 5)
@@ -83,13 +119,14 @@ def test_both_outputs_required_and_ties_abstain():
         vote(scores)
 
 
-def test_compiled_readout_preserves_direct_scores():
+@pytest.mark.parametrize("regions", [3, 5])
+def test_compiled_readout_preserves_direct_scores(regions):
     from compare_scene_grounding import compile_readout, readout
 
     rng = np.random.default_rng(27)
-    x = rng.normal(size=(48, 3, 3, 14))
+    x = rng.normal(size=(48, 3, regions, 14))
     labels = ["other", "version", "now", "partial"] * 12
-    samples = rng.normal(size=(36, 3, 3, 14))
+    samples = rng.normal(size=(36, 3, regions, 14))
     expected = paired_scores(x, labels, samples)
     model = compile_readout(x, labels)
     assert [readout(h, model) for h in samples] == [vote(s) for s in expected]

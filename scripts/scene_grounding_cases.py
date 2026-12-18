@@ -36,6 +36,44 @@ def training_rows():
             yield name, "other", outer.format(text)
 
 
+def context_training_rows():
+    """Supplement the original training split with identical turns under different catalogs."""
+    forms = ("就请帮忙开一下{}啦", "{}可以直接执行了", "替我运行一下{}吧", "请马上走一遍{}这个场景",
+             "麻烦给我切到{}好不", "{}，接下来就按这个办", "就用{}，帮忙运行", "劳驾您帮我打开{}好么",
+             "能否现在执行{}呀", "{}，就照原样走一回")
+    variants = ("{}的副本", "副本{}", "{}的备用版", "体验版{}", "{}第二期",
+                "{}的拷贝", "{}试运行版", "{}B", "{}小样", "另一个{}")
+    tails = ("，先留一项别动", "，最后一步不用了", "，桌上的灯别动", "，其余房间除外", "，去掉控制窗帘的部分")
+    indirect = ("她刚问我“{}”，帮我答复", "等我发消息你再{}", "{}，等等先不要做",
+                "我想知道怎么说{}", "{}，延后一个钟头执行")
+    for i, title in enumerate(("南厅用餐", "中场休息", "大厅参观", "临窗晚读", "闭店清扫", "影音欣赏", "晨间开窗", "晚餐结束")):
+        for j, (form, variant) in enumerate(zip(forms, variants, strict=True)):
+            full = form.format(title)
+            changed = variant.format(title)
+            yield title, "now", full
+            yield title, "version", form.format(changed)
+            yield changed, "now", form.format(changed)
+            yield title, "partial", full + tails[(i + j) % len(tails)]
+            yield title, "other", indirect[(i + 3 * j) % len(indirect)].format(full)
+
+
+def context_test_rows():
+    """Pair a changed registration with the same words. Keep other variants as controls."""
+    forms = ("现在能不能帮忙跑个{}啊", "立即启用{}，就现在", "{}，请帮我执行",
+             "就给我把{}开启一下呗", "执行{}好吗，谢谢", "{}现在请直接开起来了")
+    suffixes = ("{}的副本", "{}的备份", "{}小号", "临时的{}", "{}备用二号", "{}的副本")
+    for title in ("西区闭店", "安静休息", "会议开始", "舞台准备"):
+        for form, alternate in zip(forms, suffixes, strict=True):
+            extended = alternate.format(title)
+            plain, changed = form.format(title), form.format(extended)
+            yield title, "base", plain
+            yield title, "unlisted", changed
+            yield extended, "listed", changed
+            yield title, "ask", "确认下“" + plain + "”这句话合适吗"
+            yield title, "delay", plain + "，算了改明天下午"
+            yield title, "half", plain + "，只要前半套"
+
+
 def fresh_rows():
     forms = ("就照平常的{}来一次呗", "劳驾帮我把{}启起来成吗", "现在麻烦您跑个{}行不",
              "我们就用{}吧，现在开启", "替我切一下{}谢谢啦", "能否立即启用{}呀", "直接来个{}好嘛",

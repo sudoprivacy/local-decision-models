@@ -13,7 +13,7 @@ def compile_readout(features, labels):
     if len(features) != len(labels) or set(labels) != set(classes):
         raise ValueError("Invalid scene training labels")
     x = np.asarray(features, dtype=np.float32)
-    if x.ndim != 4 or x.shape[1:3] != (3, 3) or not np.isfinite(x).all():
+    if x.ndim != 4 or x.shape[1:3] not in ((3, 3), (3, 5)) or not np.isfinite(x).all():
         raise ValueError("Invalid scene features")
     targets = np.asarray([[float(y == k) for k in classes] + [1 if y == "now" else -1]
                           for y in labels], np.float64)
@@ -22,9 +22,9 @@ def compile_readout(features, labels):
     weights = []
     for layer in range(3):
         view = normalized[:, layer].reshape(len(x), -1)
-        kernel = (view @ view.T).astype(np.float64) / 3
+        kernel = (view @ view.T).astype(np.float64) / x.shape[2]
         dual = np.linalg.solve(kernel + np.eye(len(x)) * 0.05, targets)
-        weights.append(view.T @ dual / 3)
+        weights.append(view.T @ dual / x.shape[2])
     return center, np.asarray(weights, np.float32)
 
 
@@ -37,8 +37,8 @@ def _normalize(x):
 
 def readout(features, model):
     center, weights = model
-    if (center.ndim != 3 or center.shape[:2] != (3, 3) or np.shape(features) != center.shape
-            or weights.shape != (3, center.shape[-1] * 3, 5)):
+    if (center.ndim != 3 or center.shape[:2] not in ((3, 3), (3, 5)) or np.shape(features) != center.shape
+            or weights.shape != (3, center.shape[-1] * center.shape[1], 5)):
         raise ValueError("Expected complete scene readout")
     view = _normalize(np.asarray(features, dtype=np.float32) - center).reshape(3, -1)
     return vote((view[:, None, :] @ weights)[:, 0])
@@ -62,7 +62,8 @@ def audit(scorer, model, report):
 
     def checked(text, catalog):
         scenes = catalog["scenes"]
-        if len(scenes) != 1:
+        title_context = model[0].shape[1] == 5
+        if len(scenes) != 1 or (title_context and text.count(scenes[0]["name"]) != 1):
             return original(text, catalog)
         collected = []
         votes = []
@@ -73,7 +74,8 @@ def audit(scorer, model, report):
                 state = specs[0][0]
                 if state != {"用户原话": text, "可用场景名称": [title]}:
                     raise ValueError("Scene context changed")
-                with capture(scorer.engine.model, scorer.utterance_tokenizer, state, collected):
+                with capture(scorer.engine.model, scorer.utterance_tokenizer, state, collected,
+                             title_context=title_context):
                     outcomes, ms = score(specs, role)
             else:
                 outcomes, ms = score(specs, role)
