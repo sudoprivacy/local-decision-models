@@ -72,3 +72,37 @@ def test_off_direction_and_no_guess_on_abstention():
 
     assert run(raw="请关掉边灯", specialist="only/off", general="only/off",
                prior_direction="unclear", score=probe)["action"] == "turn_off"
+
+
+def test_group_object_guard_rechecks_original_and_new_groups():
+    from home_group_shadow import check_group_object
+
+    proposal = {"action": "turn_off", "target": "group", "members": ["色温灯1", "色温灯3"], "inference_ms": 73}
+    for added in [False, True]:
+        def check(vote):
+            def classify(name):
+                assert name == "边灯"
+                return vote
+            return check_group_object("帮忙关边灯", GROUPS, proposal, proposed_after_clarification=added,
+                                      classify=classify)
+
+        assert check(True) == {**PRIOR, "inference_ms": 73}
+        assert check(False) is proposal
+        assert check(None)["action"] == ("clarify" if added else "turn_off")
+
+
+def test_incomplete_series_cannot_be_inferred_from_a_mixed_group():
+    from home_group_shadow import check_group_object
+
+    candidate = {"action": "turn_on", "target": "group", "members": ["色温灯1", "色温灯2"], "inference_ms": 71}
+
+    def check(text, plan=candidate, added=False):
+        return check_group_object(text, GROUPS, plan, proposed_after_clarification=added, classify=lambda _: False)
+
+    assert check("边灯和射灯打开") == {**PRIOR, "inference_ms": 71}
+    assert check("边灯１和射灯打开") is candidate
+    assert check("只开色温灯1和射灯") is candidate
+    assert check("边灯１和射灯打开", added=True)["action"] == "clarify"
+    assert check("只开射灯", PRIOR) is PRIOR
+    assert check("边灯打开", {**candidate, "members": ["未知", "色温灯1"]})["action"] == "clarify"
+    assert check("边灯打开", {**candidate, "members": ["色温灯1", "色温灯1"]})["action"] == "clarify"

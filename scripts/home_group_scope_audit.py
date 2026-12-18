@@ -33,18 +33,22 @@ def cases():
             yield name, "hold", direction, f"请把{name}全{verb}，再把屋里的窗帘也拉一下"
 
 
-def mentioned_series(raw, inventory):
+def referenced_series(raw, inventory):
     """Ground series mentions using numbered names in this fixture's catalog only."""
     groups = {}
     keys = [normalized(item) for item in inventory]
     if not keys or not all(keys) or len(set(keys)) != len(keys):
         raise ValueError("Ambiguous inventory")
-    for key in keys:
+    for i, key in enumerate(keys):
         m = re.fullmatch(r"(.+?)[_-]?([0-9]+)", key)
         if m:
-            groups.setdefault(m[1], set()).add(m[2])
+            groups.setdefault(m[1], {}).setdefault(m[2], set()).add(i)
     text = normalized(raw)
-    return frozenset(name for name, ids in groups.items() if len(ids) > 1 and name in text)
+    return {name: frozenset().union(*ids.values()) for name, ids in groups.items() if len(ids) > 1 and name in text}
+
+
+def mentioned_series(raw, inventory):
+    return frozenset(referenced_series(raw, inventory))
 
 
 def compare(raw, inventory, specialist, general):

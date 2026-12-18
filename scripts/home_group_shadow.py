@@ -57,3 +57,56 @@ def review_series(raw, groups, original, *, device_class, prior_direction, speci
         return measured
     return {**measured, "target": "group", "action": action, "group": key,
             "members": [row["label"] for row in groups[key]]}
+
+
+def incomplete_series(raw, groups, selected):
+    """A bare registered series partly included in a group leaves the roster unresolved.
+
+    A complete registered device mention is left to the existing individual
+    reference checks. This constraint may only withdraw a proposal.
+    """
+    from home_group_scope_audit import referenced_series
+
+    lamps = groups.get("全部灯具", [])
+    keys = [_key(row.get("display_name", row["label"])) for row in lamps]
+    found = referenced_series(raw, keys)
+    text = _key(raw)
+    for indices in found.values():
+        subset = {lamps[i]["label"] for i in indices}
+        if any(_key(lamps[i]["label"]) in text or keys[i] in text for i in indices):
+            continue
+        if 0 < len(subset.intersection(selected)) < len(subset):
+            return True
+    return False
+
+
+def check_group_object(raw, groups, proposal, *, proposed_after_clarification, classify):
+    """Apply the same feature check to original and newly proposed groups.
+
+    classify receives a catalog name. It must use the matching raw-turn model
+    features and return True for a function, False for power or None to abstain.
+    """
+    if (proposal.get("target") != "group" or proposal.get("action") not in ("turn_on", "turn_off")):
+        return proposal
+    stop = {"target": "clarify", "action": "clarify", "inference_ms": proposal["inference_ms"]}
+    selected = proposal.get("members") or []
+    all_lamps = {r["label"] for r in groups.get("全部灯具", ())}
+    if (not isinstance(selected, list) or len(selected) < 2 or len(set(selected)) != len(selected)
+            or not set(selected).issubset(all_lamps)):
+        return stop
+    if incomplete_series(raw, groups, selected):
+        return stop
+    match = bound_series(raw, groups)
+    if match is None:
+        return stop if proposed_after_clarification else proposal
+    key, name, _, _ = match
+    if proposed_after_clarification and set(selected) != {r["label"] for r in groups[key]}:
+        return stop
+    feature = classify(name)
+    if feature is False:
+        return proposal
+    if feature is True or proposed_after_clarification:
+        return stop
+    if feature is not None:
+        raise ValueError("Unexpected feature vote")
+    return proposal
