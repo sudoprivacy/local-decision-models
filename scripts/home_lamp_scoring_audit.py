@@ -22,7 +22,7 @@ EXTRA = (
 )
 
 
-def cases(bindings, *, retractions=False):
+def cases(bindings, *, retractions=False, short_power=False):
     """Yield (suite, question index, named target, trial) in frozen replay order."""
     names = tuple(bindings)
     for n, trial in enumerate(trials(names)):
@@ -51,13 +51,17 @@ def cases(bindings, *, retractions=False):
         )):
             for target, name in names:
                 yield row("colloquial", i, target, text.format(name), "turn_off" if i == 0 else None, True)
+    if short_power:
+        for i, text in enumerate(("电源保护给{}关下吧", "电源开关给{}关下吧")):
+            for target, name in names:
+                yield row("short_power", i, target, text.format(name), "turn_off" if i == 1 else None, True)
 
 
-def review(bindings, receipts, *, retractions=False):
+def review(bindings, receipts, *, retractions=False, short_power=False):
     """Only count complete, ordered and unexecuted decisions. Do not normalize errors into holds."""
     totals = Counter()
     seen = set()
-    expected = cases(bindings, retractions=retractions)
+    expected = cases(bindings, retractions=retractions, short_power=short_power)
     for (suite, index, target, trial), receipt in zip(expected, receipts, strict=True):
         if (trial.text in seen or (receipt["suite"], receipt["i"], receipt["target"]) != (suite, index, target)
                 or receipt["expected"] != (trial.action if trial.kind == "power" else None)):

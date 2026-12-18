@@ -55,3 +55,15 @@ def test_retractions_extend_but_do_not_replace_the_original_suite():
     assert result["wrong_power"] == result["unwanted_power"] == 1
     with pytest.raises(ValueError):
         review(BINDINGS, data[:304], retractions=True)
+
+
+def test_similar_power_nouns_have_opposite_expectations():
+    rows = list(cases(BINDINGS, retractions=True, short_power=True))
+    assert rows[:-8] == list(cases(BINDINGS, retractions=True))
+    assert len({trial.text for _, _, _, trial in rows}) == len(rows) == 328
+    for (_, _, control, feature), (_, _, target, switch) in zip(rows[-8:-4], rows[-4:], strict=True):
+        assert target == control
+        assert feature.text.replace("保护", "开关") == switch.text
+        assert feature.action is None
+        assert switch.action == "turn_off" and switch.targets == (target,)
+        assert switch.before and feature.before
