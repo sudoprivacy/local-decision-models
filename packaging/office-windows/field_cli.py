@@ -36,7 +36,16 @@ class InitialLampRead:
         raise ValueError("Unexpected read in the native lamp snapshot")
 
 
-def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_ack_reader=None):
+def registration_scope(enrollment):
+    # Never accept this identity from the model, employee message, or wire arguments.
+    if (enrollment.get("grant_mode") != "repeatable"
+            or not all(isinstance(enrollment.get(k), str) and enrollment[k]
+                       for k in ("actor", "thread", "grant"))):
+        return None
+    return hashlib.sha256(json.dumps(enrollment, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_ack_reader=None, late_scope=None):
     if args[:1] == ["set-group-power"]:
         from group_lamp_power import GroupReservationBlocked, set_group_power
 
@@ -45,7 +54,8 @@ def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_a
                 raise ValueError("The registered field service is required")
             deadline = int(args[2])
             receipt = set_group_power(field, sys.stdin.readline().rstrip("\r\n"), json.loads(args[1]),
-                                      READBACK_OFFSETS_SECONDS, lambda: time.time() <= deadline and group_enrolled())
+                                      READBACK_OFFSETS_SECONDS, lambda: time.time() <= deadline and group_enrolled(),
+                                      late_scope=late_scope)
         except GroupReservationBlocked as blocked:
             print(json.dumps({"group": blocked.group, "blocked_member": blocked.member,
                               "status": "previous_power_unresolved", "executed": False}))
@@ -164,7 +174,8 @@ def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_a
             try:
                 receipt = set_power(field, sys.stdin.readline().rstrip("\r\n"),
                                     args[1] if args[:1] == ["--target"] else None,
-                                    command[3], command[4], command[1] == "on", command[2] == "on")
+                                    command[3], command[4], command[1] == "on", command[2] == "on",
+                                    late_scope=late_scope, enrolled=group_enrolled)
             except (ValueError, field.DomainError, OSError, sqlite3.Error):
                 print(json.dumps({"error_code": "lamp_absolute_request_unresolved"}))
                 return 1
@@ -185,11 +196,15 @@ def serve(field, archive, expected, registration):
     # modules only for names absent from the reviewed field release.
     import ldm
     ldm.__path__.append(str(Path(__file__).resolve().parents[1] / "src" / "ldm"))
-    from ldm.yeelight_room import LampReadback
     from site_field_process import NAMED_LAMP_RELEASE
     from site_lamp_status import RegisteredGatewayMonitor, approval_active
 
+    named = expected == NAMED_LAMP_RELEASE
+    if named:
+        from ldm.yeelight_room import LampReadback
+
     enrollment = json.loads(registration.read_bytes())
+    late_scope = registration_scope(enrollment) if named else None
     config = enrollment
     # The reviewed native reader discovers on *all* interfaces, even if the
     # web's separate room-read monitor is configured for just one interface.
@@ -221,12 +236,12 @@ def serve(field, archive, expected, registration):
                     try:
                         sys.stdin = io.StringIO(request["token"] + "\n")
                         with redirect_stdout(out), redirect_stderr(trace):
-                            named = expected == NAMED_LAMP_RELEASE
                             def active():
                                 return approval_active(enrollment) and json.loads(registration.read_bytes()) == enrollment
                             code = run(field, request["args"], overlap_initial_read=named,
                                        group_enrolled=active if named else None,
-                                       after_ack_reader=LampReadback if named else None)
+                                       after_ack_reader=LampReadback if named else None,
+                                       late_scope=late_scope)
                     finally:
                         sys.stdin = incoming
                 print(json.dumps([code, out.getvalue(), trace.getvalue()]), flush=True)

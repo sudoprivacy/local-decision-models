@@ -83,7 +83,7 @@ def _observe(field, reader, policies, *, initial=False, after_write=False):
     return states
 
 
-def set_group_power(field, token, request, offsets, enrollment_active):
+def set_group_power(field, token, request, offsets, enrollment_active, *, late_scope=None):
     entered = time.monotonic()
     members = _members(request)
     group = request["group"]
@@ -122,10 +122,11 @@ def set_group_power(field, token, request, offsets, enrollment_active):
             db.execute("INSERT INTO lamp_power_groups VALUES (?,?,NULL)", (group, fingerprint))
             trials = []
             nodes = []
-            for member, policy, state in zip(members, policies, initial):
+            for index, (member, policy, state) in enumerate(zip(members, policies, initial)):
                 goal = member["goal"]
                 try:
-                    previous = previous_trial(field, db, policy)
+                    previous = previous_trial(field, db, policy, late_scope=late_scope, before=state.power,
+                                              authorize=lambda i=index: authorize()[i])
                 except PriorPowerPending as exc:
                     # Leave the transaction by exception so earlier reservations roll back.
                     raise GroupReservationBlocked(group, member["message"]) from exc
@@ -198,5 +199,10 @@ def set_group_power(field, token, request, offsets, enrollment_active):
                 results.append({"message": member["message"], "readback_matched": matched, "field": receipt})
             result = {"status": "verified" if complete else "requires_review", "group": group,
                       "packet_acknowledged": ack, "members": results, "timing": timing}
-            db.execute("UPDATE lamp_power_groups SET receipt=? WHERE message=?", (json.dumps(result), group))
+            packet = json.dumps(result)
+            db.execute("UPDATE lamp_power_groups SET receipt=? WHERE message=?", (packet, group))
+            if late_scope and not complete and ack is True:
+                from reconcile_late_group import remember_pending
+
+                remember_pending(db, result, late_scope, packet)
         return result

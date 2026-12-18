@@ -34,7 +34,7 @@ class PriorPowerPending(ValueError):
     """The gateway acknowledged a prior request but its readback did not match."""
 
 
-def previous_trial(field, db, policy):
+def previous_trial(field, db, policy, *, late_scope=None, before=None, authorize=None):
     binding = policy.binding()
     db.execute("CREATE TABLE IF NOT EXISTS lamp_bindings(binding TEXT PRIMARY KEY, physical TEXT NOT NULL)")
     db.execute("INSERT OR IGNORE INTO lamp_bindings VALUES (?,?)", (binding, policy.physical_key()))
@@ -51,6 +51,15 @@ def previous_trial(field, db, policy):
         if not (applied or expired):
             if (previous["phase"] == "manual_recovery" and previous["binding"] == binding
                     and previous["ack"] == 1 and previous["error"] == "lamp_readback_mismatch"):
+                if late_scope and authorize:
+                    from reconcile_late_group import settle_before_new_turn
+
+                    try:
+                        settle_before_new_turn(field, db, policy, previous, late_scope, before, authorize)
+                    except (KeyError, TypeError, ValueError, field.DomainError, OSError) as exc:
+                        raise PriorPowerPending("Earlier field operation unresolved") from exc
+                    # A late observation is separate from the original receipt.
+                    return None
                 raise PriorPowerPending("Earlier field operation unresolved")
             raise ValueError("Earlier field operation unresolved")
     return previous
@@ -80,13 +89,15 @@ def reserve_power(field, db, policy, message, context, initial, goal, previous):
     return trial, superseded, None
 
 
-def set_power(field, token, target, message, context, before, goal):
+def set_power(field, token, target, message, context, before, goal, *, late_scope=None, enrolled=None):
     if (not all(isinstance(s, str) and re.fullmatch("[0-9a-f]{64}", s) for s in (message, context))
             or type(before) is not bool or type(goal) is not bool):
         raise ValueError("Invalid absolute power request")
     directory = field._policy_directory()
 
     def authorize():
+        if late_scope and not (enrolled and enrolled()):
+            raise ValueError("Enrollment changed")
         return field._selected_policy(directory, token, target)
 
     policy = authorize()
@@ -112,9 +123,9 @@ def set_power(field, token, target, message, context, before, goal):
             return recovered
 
         with db:
-            previous = previous_trial(field, db, policy)
+            previous = previous_trial(field, db, policy, late_scope=late_scope, before=before, authorize=authorize)
             initial = field._state(field._reader(policy), policy)
-            if initial.power != before:
+            if initial.power != before or (late_scope and authorize() != policy):
                 raise ValueError("Lamp state changed after scoring")
             trial, superseded, receipt = reserve_power(field, db, policy, message, context, initial, goal, previous)
             if receipt is not None:

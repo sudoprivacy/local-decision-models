@@ -703,3 +703,119 @@ def test_late_group_observation_rejects_uncertain_history(lamp_group, monkeypatc
             reconcile(legacy.field, legacy.config, "slow", digest(trial), commit=True, current=lambda: True)
         assert db.execute("SELECT * FROM trials ORDER BY rowid").fetchall() == state
         assert gw.mock_commands_sent == 1
+
+
+@pytest.fixture
+def late_turn(lamp_group, monkeypatch):
+    """Use the same scope calculation as the resident registered executor."""
+    import field_cli
+    gw, lamps, payload, send, legacy, directory = lamp_group
+    original = field_cli.run
+
+    def registered(*args, **kwargs):
+        scope = field_cli.registration_scope(json.loads(json.dumps(legacy.config, default=str)))
+        return original(*args, **kwargs, late_scope=scope)
+
+    monkeypatch.setattr(field_cli, "run", registered)
+    return lamp_group
+
+
+def hold_back(gw, lamps, indices, monkeypatch):
+    respond = gw.respond
+
+    def slow(frame):
+        reply = respond(frame)
+        if frame["method"] == "gateway_set.prop":
+            for i in indices:
+                lamps[i]["params"]["p"] = False
+        return reply
+
+    monkeypatch.setattr(gw, "respond", slow)
+
+
+@pytest.mark.parametrize("indices", [(0,), (1, 3), (0, 1, 2, 3)])
+def test_new_enrolled_group_observes_late_members_and_never_replays(late_turn, monkeypatch, indices):
+    gw, lamps, payload, send, _, directory = late_turn
+    request = payload("original", True)
+    with monkeypatch.context() as m:
+        hold_back(gw, lamps, indices, m)
+        first = send(request)
+    assert first["status"] == "requires_review" and gw.mock_commands_sent == 1
+    for i in indices:
+        lamps[i]["params"]["p"] = True
+    assert send(request) == first and gw.mock_commands_sent == 1
+    fresh = payload("fresh", False)
+    after = send(fresh)
+    assert after["status"] == "verified" and all(not lamp["params"]["p"] for lamp in lamps)
+    assert send(fresh) == after and send(request) == first and gw.mock_commands_sent == 2
+    with sqlite3.connect(directory / "state/trials.sqlite") as db:
+        assert db.execute("SELECT count(*) FROM late_group_observations").fetchone() == (len(indices),)
+        assert db.execute("SELECT count(*) FROM trials WHERE phase='superseded' AND ack=1 AND attempts=1 "
+                          "AND error='lamp_readback_mismatch'").fetchone() == (len(indices),)
+
+
+def test_enrolled_single_after_group_never_replays_or_relabels_original(late_turn, office, monkeypatch):
+    gw, lamps, payload, send, _, directory = late_turn
+    _, turn, _, _ = office
+    old = payload("slow", True)
+    with monkeypatch.context() as m:
+        hold_back(gw, lamps, [0], m)
+        first = send(old)
+    lamps[0]["params"]["p"] = True
+    assert first["status"] == "requires_review"
+    new = ("single", "现在只关测试灯", True, "turn_off")
+    assert turn(*new)["executed"] is True and gw.mock_commands_sent == 2
+    assert turn(*new)["executed"] is True and send(old) == first and gw.mock_commands_sent == 2
+    assert [lamp["params"]["p"] for lamp in lamps] == [False, True, True, True]
+
+
+def test_unchanged_member_requires_quiet_period_and_new_approved_turn(late_turn, monkeypatch):
+    gw, lamps, payload, send, _, directory = late_turn
+    original = payload("slow", True)
+    with monkeypatch.context() as m:
+        hold_back(gw, lamps, [2], m)
+        first = send(original)
+    assert send(payload("too-soon", False))["status"] == "previous_power_unresolved"
+    assert send(original) == first and gw.mock_commands_sent == 1
+    with sqlite3.connect(directory / "state/trials.sqlite") as db:
+        db.execute("UPDATE group_late_candidates SET recorded=recorded-31")
+    assert send(original) == first and gw.mock_commands_sent == 1
+    result = send(payload("new-off", False))
+    assert result["status"] == "verified" and result["members"][2]["executed"] is False
+    assert gw.mock_commands_sent == 2 and all(not lamp["params"]["p"] for lamp in lamps)
+    with sqlite3.connect(directory / "state/trials.sqlite") as db:
+        row, = db.execute("SELECT observed FROM late_group_observations").fetchone()
+        assert json.loads(row)["p"] is False
+
+
+@pytest.mark.parametrize("fault", ["grant", "brightness", "kelvin", "missing", "changed_receipt", "future", "ack"])
+def test_late_group_guard_rolls_back_whole_new_group(late_turn, monkeypatch, fault):
+    gw, lamps, payload, send, legacy, directory = late_turn
+    with monkeypatch.context() as m:
+        hold_back(gw, lamps, [0, 3], m)
+        assert send(payload("first", True))["status"] == "requires_review"
+    for lamp in lamps:
+        lamp["params"]["p"] = True
+    with sqlite3.connect(directory / "state/trials.sqlite") as db:
+        if fault == "grant":
+            legacy.config["grant"] += "-new"
+        elif fault == "brightness":
+            lamps[3]["params"]["l"] -= 1
+        elif fault == "kelvin":
+            lamps[3]["params"]["ct"] += 1
+        elif fault == "missing":
+            db.execute("DELETE FROM group_late_candidates")
+        elif fault == "changed_receipt":
+            db.execute("UPDATE lamp_power_groups SET receipt=receipt || ' '")
+        elif fault == "future":
+            db.execute("UPDATE group_late_candidates SET recorded=recorded+60")
+        elif fault == "ack":
+            db.execute("UPDATE trials SET ack=0 WHERE phase='manual_recovery'")
+        db.commit()
+        before = db.execute("SELECT * FROM trials ORDER BY rowid").fetchall()
+        assert send(payload("next", False)).get("status") != "verified"
+        assert gw.mock_commands_sent == 1
+        assert db.execute("SELECT * FROM trials ORDER BY rowid").fetchall() == before
+        assert db.execute("SELECT count(*) FROM lamp_power_groups").fetchone() == (1,)
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='late_group_observations'").fetchone():
+            assert db.execute("SELECT count(*) FROM late_group_observations").fetchone() == (0,)
