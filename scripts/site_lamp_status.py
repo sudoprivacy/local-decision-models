@@ -15,12 +15,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from ldm.site_approval import approval_active
 from ldm.contracts import DomainError
 from ldm.home_profile import build_home_profile
-from ldm.yeelight import YeelightReader
 from ldm.lan_interfaces import lan_interfaces
+from ldm.site_approval import approval_active
+from ldm.yeelight import YeelightReader
 from ldm.yeelight_discovery import DISCOVERY_PORT, PROBES, discover_gateways, parse_discovery
+from ldm.yeelight_room import GatewayReadInterrupted
 
 
 def select_registered(gateways, identity):
@@ -202,8 +203,42 @@ def room_collections(reader):
     # collections must succeed before a device or its binding can be returned.
     with ThreadPoolExecutor(max_workers=1) as pool:
         topology = pool.submit(reader.query, "gateway_get.topology")
-        nodes = reader.query("gateway_get.node")
+        try:
+            nodes = reader.query("gateway_get.node")
+        except GatewayReadInterrupted:
+            # A simultaneous refusal or malformed topology must win over a
+            # disconnected node socket. Never retry a denied observation.
+            topology.result()
+            raise
         return topology.result(), nodes
+
+
+def model_room_observation(config, monitor, *, include_backlight, reader=None):
+    """Discard an interrupted room read. Renew identity and read both halves once more."""
+    def observe(source):
+        return observe_devices(config, for_model=True, include_backlight=include_backlight, reader=source)
+
+    if monitor is None:
+        return observe(reader)
+
+    # Only the initial authenticated read can use this path. It has no access to
+    # command submission or to the ledger, and never retries a rejected response.
+    deadline = time.monotonic() + reader.timeout
+    first = YeelightReader(reader.host, reader.port, timeout=min(0.35, reader.timeout))
+    try:
+        result = observe(first)
+    except GatewayReadInterrupted:
+        if time.monotonic() >= deadline or not approval_active(config):
+            raise
+        fresh = monitor.reader()
+        remaining = deadline - time.monotonic()
+        if ((fresh.host, fresh.port) != (reader.host, reader.port)
+                or remaining <= 0 or not approval_active(config)):
+            raise
+        result = observe(YeelightReader(fresh.host, fresh.port, timeout=min(fresh.timeout, remaining)))
+    if not approval_active(config):
+        raise ValueError("Registration changed during room observation")
+    return result
 
 
 def observe_devices(config, *, for_model=False, include_backlight=False, reader=None):
@@ -342,8 +377,8 @@ class Handler(BaseHTTPRequestHandler):
             reader = {"/lamp-status": observe, "/site-observations": observe_devices, "/named-lamps": named_lamps}
             started = time.perf_counter()
             if self.path in ("/room-observation", "/room-property-observation"):
-                observation = observe_devices(
-                    config, for_model=True, include_backlight=self.path == "/room-property-observation", **source
+                observation = model_room_observation(
+                    config, monitor, include_backlight=self.path == "/room-property-observation", **source
                 )
             else:
                 observation = reader[self.path](config, **source)

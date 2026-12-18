@@ -9,6 +9,10 @@ from .contracts import DomainError
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 
 
+class GatewayReadInterrupted(DomainError):
+    """Only a transport interruption, never a refusal or invalid response."""
+
+
 def request_replies(host, port, requests, timeout, max_bytes=MAX_RESPONSE_BYTES):
     deadline = time.monotonic() + timeout
     replies = []
@@ -24,7 +28,7 @@ def request_replies(host, port, requests, timeout, max_bytes=MAX_RESPONSE_BYTES)
                 connection.settimeout(max(0.001, deadline - time.monotonic()))
                 incoming = connection.recv(min(65536, max_bytes - received + 1))
                 if not incoming:
-                    raise DomainError("gateway_connection_closed")
+                    raise GatewayReadInterrupted("gateway_connection_closed")
                 received += len(incoming)
                 if received > max_bytes:
                     raise DomainError("gateway_response_too_large")
@@ -52,10 +56,12 @@ def request_replies(host, port, requests, timeout, max_bytes=MAX_RESPONSE_BYTES)
                     if len(replies) == len(requests):
                         return replies
     except TimeoutError:
-        raise DomainError("gateway_timeout") from None
-    except (OSError, UnicodeError, ValueError):
+        raise GatewayReadInterrupted("gateway_timeout") from None
+    except OSError:
+        raise GatewayReadInterrupted("gateway_protocol_or_connection_error") from None
+    except (UnicodeError, ValueError):
         raise DomainError("gateway_protocol_or_connection_error") from None
-    raise DomainError("gateway_timeout")
+    raise GatewayReadInterrupted("gateway_timeout")
 
 
 def inventory_rows(response, field):
