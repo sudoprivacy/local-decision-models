@@ -72,9 +72,9 @@ def capture(text, ids, hidden, tokenizer):
     return pool(hidden, (start, stop))[:3], ranges, unit.detach().cpu().numpy().copy()
 
 
-def selected_name(raw, target, devices):
-    """Locate a unique registered mention; never infer identity from substrings of a longer name."""
-    if not isinstance(raw, str) or not raw or not target:
+def _single_reference(raw, devices):
+    """Find an unambiguous full name in the current lamp inventory, independent of any model choice."""
+    if not isinstance(raw, str) or not raw:
         return None
     mentions = set()
     for row in devices:
@@ -94,12 +94,39 @@ def selected_name(raw, target, devices):
     maximal = [m for m in mentions if not any(
         a <= m[0] and b >= m[1] and (a, b) != m[:2] for a, b, _ in mentions
     )]
-    if len(maximal) != 1 or maximal[0][2] != target:
+    if len(maximal) != 1:
         return None
-    left, right, _ = maximal[0]
+    left, right, label = maximal[0]
     if right < len(raw) and raw[right - 1].isdecimal() and raw[right].isdecimal():
         return None
-    return raw[left:right]
+    return label, raw[left:right]
+
+
+def selected_name(raw, target, devices):
+    """Locate a unique registered mention; never infer identity from substrings of a longer name."""
+    if not target:
+        return None
+    match = _single_reference(raw, devices)
+    return match[1] if match and match[0] == target else None
+
+
+def review_brightness_target(advice, raw, devices):
+    """Abstain if the only explicitly named lamp conflicts with the 9B brightness target.
+
+    No alternative target or command is inferred. Lack of an exact mention is not
+    itself evidence of a mismatch. Multiple mentions need a separate scope review.
+    """
+    if advice["action"] not in ("brighten", "dim") or "room_brightness" not in advice:
+        return advice
+    if (advice.get("mode") != "advice" or advice.get("executed") is not False
+            or not isinstance(raw, str) or not raw.strip() or advice.get("members")
+            or sum(row["label"] == advice.get("target") and row["product_type"] == 3 for row in devices) != 1):
+        raise ValueError("Expected a single unexecuted lamp brightness proposal")
+    match = _single_reference(raw, devices)
+    if match is None or match[0] == advice["target"]:
+        return advice
+    return {**{k: advice[k] for k in ("mode", "model", "observed_at", "executed", "inference_ms")},
+            "action": "clarify", "target": None}
 
 
 def review_single_feature(advice, raw, devices, mentions, readouts, *, joint=False):

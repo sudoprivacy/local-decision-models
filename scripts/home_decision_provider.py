@@ -757,6 +757,10 @@ class Scorer:
                         "reason": "tied_model_scores"}
         advice = {"mode": "advice", "model": MODEL, "observed_at": snapshot["observed_at"],
                   **selected, "executed": False}
+        if getattr(getattr(self, "args", None), "review_brightness_target", False):
+            from home_lamp_name_context import review_brightness_target
+
+            advice = review_brightness_target(advice, text, room["devices"])
         choices = snapshot.get("lamp_kelvin_choices")
         if choices:
             choices = choices.get(advice.get("target"))
@@ -1118,6 +1122,8 @@ def main():
                         help="Re-evaluate unsupported actions with the selected light's registered display name")
     parser.add_argument("--review-group-pause", action="store_true",
                         help="Use the pinned withdrawal projections to abstain on retracted lamp group actions")
+    parser.add_argument("--review-brightness-target", action="store_true",
+                        help="Abstain on brightness actions conflicting with a unique registered lamp name")
     parser.add_argument("--demo-database", type=Path, default=Path("/cache/brightness-preview.sqlite3"))
     parser.add_argument("--idle-seconds", type=int, default=900,
                         help="Seconds before releasing the checkpoint. Zero loads it at startup and keeps it resident.")
