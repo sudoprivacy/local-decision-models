@@ -518,6 +518,30 @@ def test_move_reply_checks_booking_and_time_independently(plugin, tool, job_id, 
     assert (plan.review_time_proposal(reply, prior, proposal, now, [scene], jobs, chat) == proposal) is accepted
 
 
+@pytest.mark.parametrize("move", [True, False])
+@pytest.mark.parametrize("case", ["title", "alias", "family", "reply", "missing"])
+def test_booking_scope_uses_original_and_reply_for_the_selected_scene(plugin, move, case):
+    book = plugin.office_booking
+    room = {"devices": [{"label": "色温灯1", "display_name": "筒灯"}, {"label": "开关面板2"}]}
+    scenes = [{"id": "leave", "name": "筒灯节能"}, {"id": "other", "name": "开关面板2"}]
+    jobs = [{"id": "job", "scene_id": "leave"}]
+    operation, target = ("move_booking", "job") if move else ("create_booking", "leave")
+    waiting = SimpleNamespace(operation=operation, target=target)
+    proposal = (("cronjob_update", {"cron_id": target}) if move else
+                ("cronjob_create", {"name": "筒灯节能", "prompt": "执行筒灯节能"}))
+    raw, reply = "明天七点运行筒灯节能", "晚上七点"
+    if case == "missing":
+        room = None
+    if case == "alias":
+        raw += "，筒灯除外"
+    if case == "family":
+        raw += "，别动开关面板"
+    if case == "reply":
+        reply += "，开关面板２除外"
+    assert book.fixed_scope(room, scenes, jobs, (raw,), waiting, None) is (case in ("title", "reply"))
+    assert book.fixed_scope(room, scenes, jobs, (raw, reply), None, proposal) is (case == "title")
+
+
 def test_scheduled_retry_reuses_field_receipt_after_effect(plugin, tmp_path, monkeypatch):
     binding = tmp_path / "binding.json"
     binding.write_text(json.dumps(dict(actor="17", thread="t", room_advice=True, room_lamp_control=True,
@@ -674,9 +698,24 @@ async def test_employee_booking_survives_chat_switch_and_retry(plugin, monkeypat
         return (await middleware.awrap_model_call(request, fallback)).result[0]
 
     try:
+        # Even if both simulated model reviews collapse the request into a
+        # plain fixed scene, a named exception cannot be lost in a cron prompt.
+        exceptions = [explicit + "，别动灯1", raw + "，灯１保留"]
+        for i, limited in enumerate(exceptions):
+            mid = f"override-{i}"
+            refused = await turn(limited, mid)
+            assert not manager.list_by_agent(aid)
+            assert "整套场景" in refused.content and "没有" in refused.content
+            assert (await turn(limited, mid)).content == refused.content
+            assert not manager.list_by_agent(aid)
+            assert limited in raw_inputs and limited in trace
         q = await turn(raw, "first")
         assert "07:00" in q.content and "19:00" in q.content
         assert not manager.list_by_agent(aid)
+        answer = "下午七点，别动灯1"
+        refused = await turn(answer, "time-override", [q])
+        assert "整套场景" in refused.content and not manager.list_by_agent(aid)
+        assert raw_inputs[-1] == answer and answer in trace
         before_query = len(trace)
         listing = await turn("这里有哪些设备", "inventory", [q])
         assert "1 台" in listing.content and listing.additional_kwargs["office_booking_time"] == q.additional_kwargs["office_booking_time"]
@@ -702,7 +741,8 @@ async def test_employee_booking_survives_chat_switch_and_retry(plugin, monkeypat
         assert all(row.trigger == jobs[0].trigger for row in both)
         assert raw in trace and explicit in trace and "下午七点" in trace
         direct = await turn(explicit, "third")
-        assert len(manager.list_by_agent(aid)) == 2 and raw_inputs == [raw, "这里有哪些设备", "先不约了", separate, separate, "下午七点", explicit]
+        assert len(manager.list_by_agent(aid)) == 2
+        assert raw_inputs == [*exceptions, raw, answer, "这里有哪些设备", "先不约了", separate, separate, "下午七点", explicit]
         # Check the persisted UTC trigger, including the date, before any test jobs can run.
         zone = ZoneInfo("Asia/Shanghai")
         for i, (text, quote) in enumerate(quotes.items()):

@@ -205,6 +205,7 @@ def scope_request(raw, scenes, now):
             "说话人转述别人的安排选 reported_speech，举例或假设选 example_only。"
             "被引用的命令即使带有时间、请托或自动执行要求，也只属于引用内容。"
             "只有说话人另行明确要求你照办，才考虑办理。"
+            "只能原样运行整个场景。要求跳过、保留或额外操作设备时选 handoff。"
             "若要求把话带给另一个人或提醒别人操作，"
             "员工委托的是传话。即使消息里有完整的场景和时间，也只能选 message_only。"
             "直接委托本系统在未来运行一次场景，应新增独立的执行；只有用户明确指向要被替换的旧预约，才可改动那一笔。"
@@ -304,6 +305,7 @@ def review_new_run(raw, now, scenes, chat):
          "只是在举例、假设或展示说法选 example_only。引文内的请求不能代表用户本人的委托。"
          "员工本人确实让本系统在将来执行已登记场景一次，"
          "请选择 schedule_once，独立识别场景，并逐字摘录员工说的日期和时间。由日历换算这个时刻。"
+         "预约必须完整执行原场景。若排除或附加设备、改动场景内容，请选 other。"
          "区分要求你安排设备动作与要求你通知某人。把动作和时间告诉别人就已完成的任务，"
          "以及咨询或写作，请选 answer_in_words。时间和动作可以只是消息的内容。"
          "改动或取消旧预约、没有委托、时间或对象不清楚，请选 other。"
@@ -472,12 +474,19 @@ def _parallel_create(raw, owner, now, scenes, chat, times):
 
 
 def booking_time_turn(raw, owner, now, scenes, bookings, chat, *, pending=None, reply_calls=None,
-                      parallel_review=False):
+                      parallel_review=False, check_scope=None):
     """Handle a routed future request or its next reply; chat returns actual tool_calls.
 
     The host keeps pending only for this employee/thread. A handoff carries the
     current user turn into ordinary handling. Only a proposal may enter native cron.
     """
+    def checked(outcome, waiting, proposal):
+        if check_scope is not None and (waiting is not None or proposal is not None):
+            words = (raw,) if pending is None else (pending.original, raw)
+            if not check_scope(words, waiting, proposal):
+                return "scope_conflict", None, None
+        return outcome, waiting, proposal
+
     if not isinstance(raw, str) or not raw.strip():
         raise ValueError("missing employee message")
     if pending is None:
@@ -493,7 +502,7 @@ def booking_time_turn(raw, owner, now, scenes, bookings, chat, *, pending=None, 
             return "handoff", None, None
         if parallel_review is True and len(times) == 1 and not bookings and _REVIEW_SLOT.acquire(blocking=False):
             try:
-                return _parallel_create(raw, owner, now, scenes, chat, times)
+                return checked(*_parallel_create(raw, owner, now, scenes, chat, times))
             finally:
                 _REVIEW_SLOT.release()
         outcome, waiting, proposal = _scope_booking(raw, owner, now, scenes, bookings, chat, times, move_only=move_only)
@@ -505,11 +514,11 @@ def booking_time_turn(raw, owner, now, scenes, bookings, chat, *, pending=None, 
         calls = chat(messages, tools) if reply_calls is None else reply_calls
         if is_new_request(calls):
             # A different future commission must be interpreted from the new words alone.
-            return booking_time_turn(raw, owner, now, scenes, bookings, chat)
+            return booking_time_turn(raw, owner, now, scenes, bookings, chat, check_scope=check_scope)
         outcome, proposal = finish_reply(calls, raw, pending, owner, now, scenes, bookings)
         waiting = pending if outcome == "clarify" else None
     if proposal is not None:
         proposal = review_time_proposal(raw, pending, proposal, now, scenes, bookings, chat)
         if proposal is None:
             return "handoff", None, None
-    return outcome, waiting, proposal
+    return checked(outcome, waiting, proposal)

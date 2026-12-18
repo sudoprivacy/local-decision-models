@@ -11,6 +11,7 @@ from contextlib import closing
 from contextvars import Context
 from dataclasses import dataclass
 from datetime import datetime
+from functools import partial
 from threading import Lock, Thread
 from time import monotonic
 from zoneinfo import ZoneInfo
@@ -22,7 +23,7 @@ from openai import APIError
 
 from .booking_plan import PendingTime, booked_scene, booking_time_turn, is_new_request, time_reply_request
 from .lamp_review import _database
-from .office_scene_plan import catalog
+from .office_scene_plan import catalog, scene_scope_issue
 
 
 @dataclass
@@ -32,6 +33,7 @@ class BookingTurn:
     message_id: str
     history: list
     time_reply: list | None = None
+    room: dict | None = None  # Transient only. Never persist a room or send it to the mentor.
 
 
 def pending_reply(history):
@@ -126,6 +128,24 @@ def pending_time(data, owner, revision, zone):
     return PendingTime(
         owner, data["original"], data["operation"], data["target"], data["snapshot"], tuple(data["times"]), zone
     )
+
+
+def fixed_scope(room, scenes, jobs, words, waiting, proposal):
+    """A scheduler job only retains a scene title. Do not silently discard a device."""
+    if not room:
+        return False
+    if waiting is not None:
+        move = waiting.operation == "move_booking"
+        target = waiting.target
+    else:
+        name, args = proposal
+        move = name == "cronjob_update"
+        target = args["cron_id"] if move else booked_scene(args, scenes)
+    if move:
+        job, = (row for row in jobs if row["id"] == target)
+        target = job["scene_id"]
+    scene, = (entry for entry in scenes if entry["id"] == target)
+    return not any(scene_scope_issue(scene["name"], raw, room) for raw in words)
 
 
 def scoped_jobs(rows, session, thread, scenes, now):
@@ -402,8 +422,13 @@ async def _handle(turn, request, context, run_config):
         outcome, wait, proposal = await asyncio.to_thread(
             booking_time_turn, turn.raw, owner, now, scenes, jobs, chat, pending=pending, reply_calls=turn.time_reply,
             parallel_review=setting.get("parallel_new_booking_review", True),
+            check_scope=partial(fixed_scope, turn.room, scenes, jobs),
         )
-        if wait is not None:
+        if outcome == "scope_conflict":
+            text = ("预约只能运行原来的整套场景，无法同时排除或另调指定设备。本次没有新增或修改预约。"
+                    if turn.room else "暂时无法核对场景涉及的设备。本次没有新增或修改预约。")
+            record = {"answer": {"text": text}}
+        elif wait is not None:
             data = dict(
                 owner=list(owner),
                 catalog=revision,
@@ -419,13 +444,16 @@ async def _handle(turn, request, context, run_config):
         elif outcome == "propose" and proposal:
             name, args = proposal
             expected = next((j for j in jobs if j["id"] == args.get("cron_id")), None)
-            record = {"name": name, "args": args, "expected": expected, "session": session, "catalog": revision}
+            record = {"name": name, "args": args, "expected": expected, "session": session,
+                      "catalog": revision, "scope_checked": True}
         else:
             record = {"answer": {"text": "本次没有安排或修改场景预约。"}}
         record = journal(turn, "proposal", record)
     if "answer" in record:
         return render(journal(turn, "answer", record["answer"]))
-    if record["session"] != session or record["catalog"] != revision:
+    # A pre-upgrade proposal without an answer may already have run. Never
+    # resubmit it without a scope check or claim that no job was created.
+    if record.get("scope_checked") is not True or record["session"] != session or record["catalog"] != revision:
         raise ValueError("booking registration changed")
     name, args = record["name"], record["args"]
     when = datetime.fromisoformat(args["trigger"][5:])

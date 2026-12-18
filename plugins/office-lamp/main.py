@@ -2275,9 +2275,11 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
                     return _route_room(request, policy, text, message, history, with_history, timings, phases,
                                        started, booking_context, independent_request=True)
             elif booking is not None:
+                if isinstance(booking, office_booking.BookingTurn):
+                    booking.room = snapshot
                 return booking
         elif independent_request and action == "future_rule" and target in (None, "future_rule"):
-            return office_booking.BookingTurn(policy, text, message, [])
+            return office_booking.BookingTurn(policy, text, message, [], room=snapshot)
         if "catalog" in context:
             from .office_scene_plan import device_scope_issue
             conflict = device_scope_issue(context["catalog"], text, result)
@@ -2292,7 +2294,7 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
                 purpose, _ = scoped_operation(timed_call(timings, "scene_request_purpose", scoped_advice,
                                                          request, policy, text, message))
                 if purpose == "rule":
-                    return office_booking.BookingTurn(policy, text, message, history)
+                    return office_booking.BookingTurn(policy, text, message, history, room=snapshot)
                 if purpose != "operate":
                     entry, = (e for e in context["catalog"]["scenes"] if e["id"] == result["scene_id"])
                     if purpose in ("help", "read"):
