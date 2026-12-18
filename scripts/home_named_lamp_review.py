@@ -6,11 +6,15 @@ from home_named_lamp_power import compare_with_fallback
 class NamedLampReview:
     """Use the paired projection only for the exact corroborated request and plan."""
 
-    def __init__(self, text, room, heads, paired):
+    def __init__(self, text, room, heads, paired, layer_tasks=None):
         self.text = text
         self.room = room
         self.heads = heads
         self.paired = paired
+        if layer_tasks is not None and (not isinstance(layer_tasks, tuple) or len(layer_tasks) != 2
+                                        or any(model is None for model in layer_tasks)):
+            raise ValueError("Expected task projections for layers 16 and 24")
+        self.layer_tasks = layer_tasks
         self.layers = []
         self.expected = None
         self.used = False
@@ -47,3 +51,23 @@ class NamedLampReview:
             self.applied = True
             return self.paired
         return original
+
+    def check_support(self, advice):
+        """Earlier layers can withhold a named proposal, including one from the default route."""
+        if (self.layer_tasks is None or advice.get("action") not in ("turn_on", "turn_off")
+                or advice.get("members") or advice.get("target") in ("group", None)):
+            return advice
+        from home_action_completeness import review_lamp_advice
+        from home_lamp_name_context import selected_name
+
+        if (not self.used or advice.get("observed_at") != self.room["observed_at"]
+                or len(self.layers) != 3 or advice.get("executed") is not False
+                or advice.get("mode") != "advice"):
+            raise ValueError("Expected a proposal with matching layer captures")
+        if not selected_name(self.text, advice["target"], self.room["devices"]):
+            return advice
+        for rep, task in zip(self.layers[:2], self.layer_tasks, strict=True):
+            checked = review_lamp_advice(advice, [rep], task)
+            if checked["action"] == "clarify":
+                return checked
+        return advice

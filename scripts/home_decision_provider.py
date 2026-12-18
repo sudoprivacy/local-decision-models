@@ -749,6 +749,8 @@ class Scorer:
                 if named_review is not None:
                     task_views = named_review.task_views(reviewed, task_views)
                 reviewed = review_lamp_advice(reviewed, features, task_views)
+                if named_review is not None:
+                    reviewed = named_review.check_support(reviewed)
             if lamp_objects is not None:
                 from home_lamp_object_guard import review_lamp_object
 

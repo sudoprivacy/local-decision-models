@@ -12,13 +12,13 @@ def test_unseen_pairs_are_disjoint():
         list(validation([samples[-1][-1]]))
 
 
-def request(monkeypatch, vote="named/off", purpose="operate", selected="turn_off"):
+def request(monkeypatch, vote="named/off", purpose="operate", selected="turn_off", layer_tasks=None):
     raw = "能帮我关一下书架灯吗"
     room = {"observed_at": "fixture", "devices": [
         {"product_type": 3, "display_name": name, "label": label, "online": True, "state": {"power": True}}
         for name, label in [("书架灯", "A"), ("灯带", "B")]]}
     monkeypatch.setattr("home_lamp_layer_review.review_layers", lambda *_: vote)
-    review = NamedLampReview(raw, room, object(), "paired")
+    review = NamedLampReview(raw, room, object(), "paired", layer_tasks)
     calls = []
 
     def prior(text, observed, choose, **opts):
@@ -28,6 +28,45 @@ def request(monkeypatch, vote="named/off", purpose="operate", selected="turn_off
     plan = review.select(prior, raw, room, None, panel_purpose=purpose,
                          member_batch=lambda *_: ([selected, "preserve"], 7))
     return review, calls, {**plan, "mode": "advice", "executed": False, "observed_at": "fixture"}
+
+
+@pytest.mark.parametrize("vote", ["named/off", None])
+@pytest.mark.parametrize("veto", ["early", "middle", None])
+def test_extra_support_never_introduces_a_new_action(monkeypatch, vote, veto):
+    review, _, proposal = request(monkeypatch, vote=vote, layer_tasks=("early", "middle"))
+    review.layers = [16, 24, "last"]
+    seen = []
+
+    def inspect(advice, captures, model):
+        seen.append((model, captures[0]))
+        return {**advice, "action": "clarify", "target": None} if model == veto else advice
+
+    monkeypatch.setattr("home_action_completeness.review_lamp_advice", inspect)
+    for change in ({"action": "clarify"}, {"target": "B"}, {"members": ["A"]}, {"target": "group"}):
+        untouched = {**proposal, **change}
+        assert review.check_support(untouched) is untouched
+    assert not seen
+    result = review.check_support(proposal)
+    assert seen == [("early", 16), ("middle", 24)][:1 if veto == "early" else 2]
+    if veto:
+        assert result["target"] is None and result["action"] == "clarify"
+    else:
+        assert result is proposal
+
+
+def test_layer_support_requires_a_complete_and_current_proposal(monkeypatch):
+    for invalid in ((), (None, "middle"), ("early",), "early"):
+        with pytest.raises(ValueError, match="layers"):
+            request(monkeypatch, layer_tasks=invalid)
+    review, _, plan = request(monkeypatch, layer_tasks=("early", "middle"))
+    with pytest.raises(ValueError, match="captures"):
+        review.check_support(plan)
+    review.layers = [16, 24, "last"]
+    for diff in ({"executed": True}, {"observed_at": "different"}, {"mode": "preview"}):
+        with pytest.raises(ValueError, match="captures"):
+            review.check_support({**plan, **diff})
+    default, _, other = request(monkeypatch)
+    assert default.check_support(other) is other
 
 
 def test_new_projection_only_on_same_candidate_once(monkeypatch):
