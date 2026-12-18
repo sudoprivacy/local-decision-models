@@ -1,9 +1,11 @@
 """Launch the residential scorer in the existing Spark image, with local-only model I/O."""
 
+import errno
 import hashlib
 import json
 import os
 import re
+import socket
 import stat
 from pathlib import Path
 
@@ -143,8 +145,8 @@ def review_flags(config):
     return ["--" + key.replace("_", "-") for key in keys if config.get(key) is True]
 
 
-def main():
-    root = Path(__file__).resolve().parent
+def build_argv(root: Path) -> list[str]:
+    """Inspect the configured launch without connecting to or changing the worker."""
     config = json.loads((root / "worker.json").read_bytes())
     fixture = Path(config["fixture"])
     inference = Path(config["inference"])
@@ -167,11 +169,6 @@ def main():
         if not history or "--batch-group-direction" not in flags or not power_flags:
             raise ValueError("Direction review requires a history profile, batched direction and pinned power review")
         flags.append("--review-unclear-lamp-direction")
-    socket = root / "wire" / "model.sock"
-    if socket.exists():
-        if not stat.S_ISSOCK(socket.lstat().st_mode):
-            raise RuntimeError("unexpected file at model socket")
-        socket.unlink()
     argv = [
         "docker",
         "run",
@@ -301,6 +298,31 @@ def main():
     argv.extend(power_flags)
     argv.extend(task_flags)
     argv.extend(scene_flags)
+    return argv
+
+
+def remove_stale_socket(path: Path) -> None:
+    """Only remove an abandoned Unix socket. Fail closed on an inconclusive probe."""
+    try:
+        original = path.lstat()
+    except FileNotFoundError:
+        return
+    if not stat.S_ISSOCK(original.st_mode):
+        raise RuntimeError("unexpected file at model socket")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+        client.settimeout(1)
+        result = client.connect_ex(str(path))
+    if result != errno.ECONNREFUSED:
+        raise RuntimeError("model socket is live or could not be verified as stale")
+    if not os.path.samestat(original, path.lstat()):
+        raise RuntimeError("model socket changed during startup")
+    path.unlink()
+
+
+def main():
+    root = Path(__file__).resolve().parent
+    argv = build_argv(root)
+    remove_stale_socket(root / "wire" / "model.sock")
     os.execvp(argv[0], argv)
 
 

@@ -1,13 +1,65 @@
 """Inspect the launch contract in a temporary directory. Never run a container."""
+import errno
 import json
+import os
+import socket
+import stat
 from itertools import product
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
+
+import home_decision_worker as worker
 from home_decision_worker import main, review_flags
 
 HISTORY = "room-v4-" + "0" * 64
 SWITCHES = ("batch_group_direction", "defer_lamp_reference", "batch_kelvin_roles")
+
+
+def test_inspection_never_touches_the_socket(tmp_path, monkeypatch):
+    monkeypatch.setattr(worker, "os", SimpleNamespace(getuid=lambda: 123, getgid=lambda: 456))
+    config = dict(fixture="fixture", inference="inference", image="image", row_id="row")
+    (tmp_path / "worker.json").write_text(json.dumps(config), encoding="utf-8")
+    wire = tmp_path / "wire"
+    wire.mkdir()
+    endpoint = wire / "model.sock"
+    endpoint.write_bytes(b"leave this file alone")
+    argv = worker.build_argv(tmp_path)
+    assert argv[:2] == ["docker", "run"]
+    assert argv[argv.index("--socket") + 1] == "/wire/model.sock"
+    with pytest.raises(RuntimeError, match="unexpected file"):
+        worker.remove_stale_socket(endpoint)
+    assert endpoint.read_bytes() == b"leave this file alone"
+
+
+@pytest.mark.parametrize("result", [0, errno.EACCES, errno.EAGAIN, errno.ETIMEDOUT, errno.ECONNREFUSED])
+def test_live_ambiguous_or_replaced_socket_is_preserved(monkeypatch, result):
+    path = MagicMock()
+    path.lstat.side_effect = [SimpleNamespace(st_mode=stat.S_IFSOCK, st_dev=1, st_ino=i) for i in (1, 2)]
+    client = MagicMock()
+    client.__enter__.return_value.connect_ex.return_value = result
+    monkeypatch.setattr(worker, "socket", SimpleNamespace(AF_UNIX=1, SOCK_STREAM=1, socket=lambda *_: client))
+    with pytest.raises(RuntimeError, match="changed" if result == errno.ECONNREFUSED else "live"):
+        worker.remove_stale_socket(path)
+    path.unlink.assert_not_called()
+
+
+@pytest.mark.skipif(not hasattr(socket, "AF_UNIX") or os.name == "nt", reason="Linux worker socket")
+def test_worker_only_removes_a_closed_unix_socket(tmp_path):
+    endpoint = tmp_path / "model.sock"
+    worker.remove_stale_socket(endpoint)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+        listener.bind(str(endpoint))
+        listener.listen()
+        with pytest.raises(RuntimeError, match="live"):
+            worker.remove_stale_socket(endpoint)
+        assert endpoint.is_socket()
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            client.settimeout(1)
+            client.connect(str(endpoint))
+    worker.remove_stale_socket(endpoint)
+    assert not endpoint.exists()
 
 
 @pytest.mark.parametrize("values", list(product((False, True), repeat=3)))
