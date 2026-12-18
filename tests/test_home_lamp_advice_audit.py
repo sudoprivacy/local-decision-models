@@ -44,3 +44,12 @@ def test_explicit_evidence_required():
     for states in ({}, {"灯箱": 0}, {"其他": False}):
         with pytest.raises(ValueError):
             compare(False, ("灯箱",), states, "keep", ("灯箱",))
+
+
+@pytest.mark.parametrize("action", [
+    "backlight_on", "backlight_off", "close_contact", "open_contact", "brighten", "warmer", "position",
+    "open", "close", "run_scene", "review_restore", "new_unrecognized_action", None,
+])
+def test_no_power_cannot_hide_another_operation(action):
+    assert compare(None, (), ROOM, action, []) == "unexpected_action"
+    assert compare(False, ("灯箱",), ROOM, action, ["灯箱"]) == "unexpected_action"

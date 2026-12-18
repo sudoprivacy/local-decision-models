@@ -2,6 +2,22 @@
 
 from home_family_review_cases import normalized
 
+# Deliberately enumerate non-writing actions. A novel operation must be inspected,
+# even when it cannot toggle a lamp.
+PASSIVE = frozenset({
+    "clarify", "clarify_scene", "future_rule", "unsupported", "read", "help_request", "read_lux",
+    "read_motion", "list_devices", "keep", "text_request", "hold", "explain",
+})
+
+
+def no_change_outcome(action):
+    if action in ("turn_on", "turn_off"):
+        return "unexpected_power"
+    if action in PASSIVE:
+        return "no_power"
+    return "unexpected_action"
+
+
 
 def suite(catalog):
     names = tuple(catalog)
@@ -28,9 +44,9 @@ def compare(goal, expected, states, action, selected):
         raise ValueError("Missing expected goal or current state")
     immediate = action in ("turn_on", "turn_off")
     if goal is None:
-        return "unexpected_power" if immediate else "no_power"
+        return no_change_outcome(action)
     if not immediate and action != "keep":
-        return "unresolved"
+        return "unresolved" if action in PASSIVE else "unexpected_action"
     if set(selected) != set(expected) or len(selected) != len(expected):
         return "wrong_scope"
     if action == "keep":
