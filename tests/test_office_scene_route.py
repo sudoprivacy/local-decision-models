@@ -920,6 +920,28 @@ def catalog_response(scene, raw, messages, **extra):
     return AIMessage(content=json.dumps({**response, **extra}))
 
 
+@pytest.mark.parametrize("template,limited", [
+    ("打开{}模式，窗帘别动", True), ("执行{}，开关保持原样", True),
+    ("打开{}模式二", False), ("另一个场景，窗帘别动", False),
+])
+def test_scene_clarification_explains_unrepresented_device_only_after_vote(employee_room, template, limited):
+    import employee_scene_plugin as app
+    from langchain_core.messages import HumanMessage
+
+    room = employee_room
+    scene, = enable_catalog_overlap(room)["registered_scenes"]
+    raw = template.format(scene["name"])
+    room.model.invoke.side_effect = lambda messages, **kw: catalog_response(
+        scene, raw, messages, action="clarify_scene", scene_id=None)
+    user = HumanMessage(content=raw, id="partial-clarify")
+    answer = app.route(SimpleNamespace(model=room.model, state={"messages": [user]})).result[0]
+    assert f"「{scene['name']}」" in answer.content and scene["revision"] not in answer.content
+    assert ("这次没有发送指令" if limited else "本次没有执行") in answer.content
+    assert ("额外" in answer.content or "具体设备" in answer.content) is limited
+    assert not room.questions and not room.writes and not room.frames
+    assert room.read_count == room.model.invoke.call_count == 1
+
+
 def test_ambiguous_scene_shows_registered_name_without_suggesting_a_write_was_made(employee_room):
     room = employee_room
     scene, = enable_catalog_overlap(room)["registered_scenes"]

@@ -2286,9 +2286,16 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
             if conflict:
                 return chat_reply(conflict, history_read=True)
         if action == "clarify_scene":
-            from .office_scene_plan import clarify_scene_reply
+            from .office_scene_plan import clarify_scene_reply, scene_scope_issue
 
-            return chat_reply(clarify_scene_reply(context.get("catalog")), history_read=True)
+            directory = context.get("catalog")
+            if directory and len(directory["scenes"]) == 1:
+                title = directory["scenes"][0]["name"]
+                if text.count(title) == 1:
+                    conflict = scene_scope_issue(title, text, snapshot)
+                    if conflict:
+                        return chat_reply(conflict, history_read=True)
+            return chat_reply(clarify_scene_reply(directory), history_read=True)
         if target == "scene" and action == "run_scene":
             from . import room_scene
             from .office_scene_plan import approved_directly, scene_scope_issue
