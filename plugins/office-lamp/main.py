@@ -226,6 +226,8 @@ def read_status(
             if not -5 <= (datetime.now(timezone.utc) - sampled).total_seconds() <= 30:
                 return "整房间读数已过期，请重新查询。"
             result = {"devices": rows, "observed_at": receipt["observed_at"]}
+            if receipt.get("bounded_contact_io") is True:
+                result["bounded_contact_io"] = True
             if "lamp_bindings" in receipt:
                 bindings = receipt["lamp_bindings"]
                 if not isinstance(bindings, dict) or len(bindings) > len(rows):

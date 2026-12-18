@@ -83,6 +83,39 @@ def test_independent_contacts_require_an_explicit_versioned_contact_step(site):
         prepare(*site)
 
 
+def test_wave_size_is_bound_to_the_registered_revision(site):
+    recipe, _, _, _ = site
+    assert prepare(*site)["max_parallel_nodes"] == 1
+    step = recipe["steps"][-1]
+    step["max_parallel_nodes"] = 5
+    with pytest.raises(ValueError):
+        prepare(*site)
+    step["execution"] = "independent_nodes"
+    for capability in (None, False, 1, "true"):
+        site[3]["bounded_contact_io"] = capability
+        with pytest.raises(ValueError):
+            prepare(*site)
+    site[3]["bounded_contact_io"] = True
+    wide = prepare(*site)
+    assert wide["max_parallel_nodes"] == 5
+    del step["max_parallel_nodes"]
+    original = prepare(*site)
+    assert original["max_parallel_nodes"] == 3
+    assert original["revision"] != wide["revision"]
+    assert original["members"] == wide["members"]
+    recipe["steps"][1]["max_parallel_nodes"] = 2
+    with pytest.raises(ValueError):
+        prepare(*site)
+
+
+@pytest.mark.parametrize("limit", [None, False, True, 0, -1, 6, 5.0, "5"])
+def test_invalid_wave_size_fails_before_dispatch(site, limit):
+    site[3]["bounded_contact_io"] = True
+    site[0]["steps"][-1].update(execution="independent_nodes", max_parallel_nodes=limit)
+    with pytest.raises(ValueError):
+        prepare(*site)
+
+
 @pytest.mark.parametrize("variation", [
     "no_group", "unbound_lamp", "incomplete_room", "unregistered_contact", "duplicate_step",
     "moving_curtain", "unregistered_position", "boolean_position", "offline", "duplicate_address",

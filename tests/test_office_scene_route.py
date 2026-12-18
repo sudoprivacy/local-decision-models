@@ -38,9 +38,12 @@ def employee_room(site, tmp_path, monkeypatch, request):
     if getattr(request, "param", None) == "mixed_lamps":
         recipe["steps"] = [{"targets": "named_lamps",
                             "goals": {"device-1": True, "device-2": True, "device-3": False, "device-4": False}}]
-    independent_contacts = getattr(request, "param", None) == "independent_contacts"
+    independent_contacts = getattr(request, "param", None) in ("independent_contacts", "five_contacts")
     if independent_contacts:
         recipe["steps"][-1]["execution"] = "independent_nodes"
+        if request.param == "five_contacts":
+            recipe["steps"][-1]["max_parallel_nodes"] = 5
+            snapshot["bounded_contact_io"] = True
     key = tmp_path / "fixture.key"
     key.write_bytes(b"scene fixture key material for an isolated local test")
     token = key.read_text()
@@ -425,6 +428,57 @@ def test_contact_schedule_all_initial_states(employee_room):
             assert [i for i in schedule if nodes[i] == n] == [i for i in required if nodes[i] == n]
         plan["independent_contacts"] = False
         assert list(execution_units(plan, False)) == [[i] for i in required]
+
+
+@pytest.mark.parametrize("width", [1, 2, 3, 4, 5])
+def test_registered_width_keeps_every_contact_in_the_right_node_queue(employee_room, width):
+    from collections import Counter
+    from employee_scene_plugin.room_scene import execution_units
+
+    nodes = [1, 1, 2, 2, 3, 4, 5, 5, 6, 6]
+    rows = [dict(property="channel_power", goal=False, room_id=1, node_id=n) for n in nodes]
+    for mask in range(1 << len(rows)):
+        before = [bool(mask & 1 << i) for i in range(len(rows))]
+        plan = dict(members=rows, observations=before, independent_contacts=True, max_parallel_nodes=width)
+        waves = list(execution_units(plan, False))
+        changed = [i for i, value in enumerate(before) if value]
+        busiest = max(Counter(nodes[i] for i in changed).values(), default=0)
+        assert len(waves) == max((len(changed) + width - 1) // width, busiest)
+        assert all(1 <= len(w) <= width and len({nodes[i] for i in w}) == len(w) for w in waves)
+        order = [i for wave in waves for i in wave]
+        assert sorted(order) == changed
+        for node in set(nodes):
+            assert [i for i in order if nodes[i] == node] == [i for i in changed if nodes[i] == node]
+
+
+@pytest.mark.parametrize("employee_room", ["five_contacts"], indirect=True)
+@pytest.mark.parametrize("lost", [True, False])
+def test_two_waves_require_all_five_receipts_before_continuing(employee_room, lost):
+    room = employee_room
+    for row in room.rows.values():
+        state = row["state"]
+        if "power" in state:
+            state["power"] = False
+        if "position_percent" in state:
+            state.update(position_percent=50, target_position_percent=50)
+    called = []
+    def record(label, channel):
+        called.append((label, channel))
+        return lost and label == "双路继电器1" and channel == 1
+
+    room.on_contact = record
+    report = room.submit().response_metadata["office_scene"]
+    assert report["complete"] is (not lost)
+    assert report["verified_writes"] == (4 if lost else 10)
+    assert [u["members"] for u in report["field_units"]] == ([5] if lost else [5, 5])
+    assert len(called) == len(set(called)) == (5 if lost else 10)
+    assert len({label for label, _ in called[:5]}) == 5
+    if not lost:
+        assert report["at_goal"] == 15 and report["other_properties_unchanged"]
+        assert len({label for label, _ in called[5:]}) == 5
+    before = list(called)
+    assert room.submit().response_metadata["office_scene"] == report
+    assert called == before
 
 
 @pytest.mark.parametrize("employee_room", ["independent_contacts"], indirect=True)

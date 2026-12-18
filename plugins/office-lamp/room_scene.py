@@ -85,8 +85,9 @@ def other_properties(snapshot, members):
     return result
 
 
-def independent_waves(members, changed):
+def independent_waves(members, changed, width=planner.DEFAULT_CONTACT_WIDTH):
     """Schedule the longest node queues first, retaining channel order within a node."""
+    width = planner.contact_width(width)
     queues = defaultdict(deque)
     ordered = []
     nodes = set()
@@ -94,20 +95,20 @@ def independent_waves(members, changed):
         row = members[i]
         node = row["room_id"], row["node_id"]
         queues[node].append(i)
-        if not ordered or node in nodes or len(nodes) == 3:
+        if not ordered or node in nodes or len(nodes) == width:
             ordered.append([])
             nodes.clear()
         ordered[-1].append(i)
         nodes.add(node)
     # Retain the previous order whenever reordering cannot save a wait.
-    minimum = max((len(changed) + 2) // 3, max(map(len, queues.values()), default=0))
+    minimum = max((len(changed) + width - 1) // width, max(map(len, queues.values()), default=0))
     if len(ordered) == minimum:
         yield from ordered
         return
     while queues:
         # One readback covers every sibling on its own node. Never send siblings
         # together, even for a scene with explicit independent-node approval.
-        picked = sorted(queues, key=lambda node: (-len(queues[node]), queues[node][0]))[:3]
+        picked = sorted(queues, key=lambda node: (-len(queues[node]), queues[node][0]))[:width]
         yield sorted(queues[node].popleft() for node in picked)
         for node in picked:
             if not queues[node]:
@@ -130,7 +131,8 @@ def execution_units(plan, group_lamps, member_goals=False):
     for (kind, _), indices in groupby(range(len(plan["members"])), key=group_key):
         changed = [i for i in indices if plan["members"][i]["goal"] != plan["observations"][i]]
         if kind == "contacts":
-            yield from independent_waves(plan["members"], changed)
+            yield from independent_waves(plan["members"], changed,
+                                         plan.get("max_parallel_nodes", planner.DEFAULT_CONTACT_WIDTH))
             continue
         # The signed field contract accepts at most thirteen members per packet.
         for offset in range(0, len(changed), 13):
