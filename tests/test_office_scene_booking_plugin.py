@@ -519,10 +519,10 @@ def test_move_reply_checks_booking_and_time_independently(plugin, tool, job_id, 
 
 
 @pytest.mark.parametrize("move", [True, False])
-@pytest.mark.parametrize("case", ["title", "alias", "family", "reply", "missing"])
+@pytest.mark.parametrize("case", ["title", "alias", "family", "category", "reply", "missing"])
 def test_booking_scope_uses_original_and_reply_for_the_selected_scene(plugin, move, case):
     book = plugin.office_booking
-    room = {"devices": [{"label": "色温灯1", "display_name": "筒灯"}, {"label": "开关面板2"}]}
+    room = {"devices": [{"label": "色温灯1", "display_name": "筒灯"}, {"label": "开关面板2", "product_type": 13}]}
     scenes = [{"id": "leave", "name": "筒灯节能"}, {"id": "other", "name": "开关面板2"}]
     jobs = [{"id": "job", "scene_id": "leave"}]
     operation, target = ("move_booking", "job") if move else ("create_booking", "leave")
@@ -536,6 +536,8 @@ def test_booking_scope_uses_original_and_reply_for_the_selected_scene(plugin, mo
         raw += "，筒灯除外"
     if case == "family":
         raw += "，别动开关面板"
+    if case == "category":
+        raw += "，开关不动"
     if case == "reply":
         reply += "，开关面板２除外"
     assert book.fixed_scope(room, scenes, jobs, (raw,), waiting, None) is (case in ("title", "reply"))

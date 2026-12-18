@@ -53,6 +53,16 @@ def device_scope_issue(directory, raw, decision):
     return None
 
 
+# Device classes used in room selection. Expand the inventory for scope checks
+# only. A class mention never selects a scene, an action or a group of targets.
+_DEVICE_CLASSES = {
+    3: ("灯", "照明"),
+    6: ("窗帘", "帘子"),
+    7: ("继电器", "双路控制器", "触点", "接点", "背光"),
+    13: ("开关", "面板", "触点", "接点", "背光"),
+}
+
+
 def scene_scope_issue(title, raw, snapshot):
     """Veto unrepresented device references on a model-nominated fixed scene.
 
@@ -72,6 +82,8 @@ def scene_scope_issue(title, raw, snapshot):
              if isinstance(alias, str) and alias.strip()}
     if not names:
         raise ValueError("No registered device names")
+    for row in snapshot["devices"]:
+        names.update(_DEVICE_CLASSES.get(row.get("product_type"), ()))
     for part in text.split(name):
         if part.strip() and _catalog_mentions(names, part)[0]:
             return (f"你在「{title}」之外还提到了具体设备。当前只能按原设置运行整套场景，"

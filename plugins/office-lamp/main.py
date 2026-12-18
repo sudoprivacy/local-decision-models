@@ -2289,29 +2289,31 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
             return chat_reply("你想现在运行哪个已登记的场景？", history_read=True)
         if target == "scene" and action == "run_scene":
             from . import room_scene
-            from .office_scene_plan import approved_directly
+            from .office_scene_plan import approved_directly, scene_scope_issue
+
+            entry, = (s for s in context["catalog"]["scenes"] if s["id"] == result["scene_id"])
+            purpose = None
             if policy.get("scene_booking"):
                 purpose, _ = scoped_operation(timed_call(timings, "scene_request_purpose", scoped_advice,
                                                          request, policy, text, message))
                 if purpose == "rule":
                     return office_booking.BookingTurn(policy, text, message, history, room=snapshot)
-                if purpose != "operate":
-                    entry, = (e for e in context["catalog"]["scenes"] if e["id"] == result["scene_id"])
-                    if purpose in ("help", "read"):
-                        return chat_reply(f"「{entry['name']}」：{entry['description']}。", history_read=True)
-                    if purpose != "hold" or not timed_call(
-                            timings, "scene_name_resolution", office_booking.confirm_scene_now,
-                            text, entry, booking_context, policy,
-                            local_review=partial(timed_call, timings, "scene_name_model",
-                                                 local_scene_name_review, request, policy, text, entry)):
-                        return chat_reply("已保持设备现状。", history_read=True)
-            if not with_history or not groups_enabled or not room_sample_current(snapshot):
-                return chat_reply("当前会话无法核对这套场景的设备和批量控制登记。", history_read=True)
-            from .office_scene_plan import scene_scope_issue
-            entry, = (s for s in context["catalog"]["scenes"] if s["id"] == result["scene_id"])
+                if purpose in ("help", "read"):
+                    return chat_reply(f"「{entry['name']}」：{entry['description']}。", history_read=True)
+                if purpose not in ("operate", "hold"):
+                    return chat_reply("已保持设备现状。", history_read=True)
+            # A name review cannot adapt a fixed scene to an extra device request.
             conflict = scene_scope_issue(entry["name"], text, snapshot)
             if conflict:
                 return chat_reply(conflict, history_read=True)
+            if purpose == "hold" and not timed_call(
+                    timings, "scene_name_resolution", office_booking.confirm_scene_now,
+                    text, entry, booking_context, policy,
+                    local_review=partial(timed_call, timings, "scene_name_model",
+                                         local_scene_name_review, request, policy, text, entry)):
+                return chat_reply("已保持设备现状。", history_read=True)
+            if not with_history or not groups_enabled or not room_sample_current(snapshot):
+                return chat_reply("当前会话无法核对这套场景的设备和批量控制登记。", history_read=True)
             proposal, selection_frame = room_scene.offer_and_frame(policy, snapshot, result)
             if not lamp_review.interactive():
                 return chat_reply(f"请在员工对话中核对「{proposal['name']}」的{proposal['display']}。", history_read=True)

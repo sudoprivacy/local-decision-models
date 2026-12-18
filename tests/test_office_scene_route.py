@@ -1290,6 +1290,10 @@ def test_inventory_can_prepare_only_the_registered_name_without_touching_the_roo
     "双路继电器３不用开，先执行{}",
     "执行{}，保留 Device-２",
     "执行{}，device 4 一起操作",
+    "切到{}，灯保持现状",
+    "启用{}，唯独帘子别拉",
+    "请运行{}，但继电器保持现状",
+    "开关别动，运行{}",
 ])
 def test_device_override_is_checked_after_the_original_scene_vote(employee_room, monkeypatch, words):
     import employee_scene_plugin as app
@@ -1312,6 +1316,41 @@ def test_device_override_is_checked_after_the_original_scene_vote(employee_room,
     assert calls == [raw]
     assert "这次没有发送指令" in result.result[0].content
     assert not room.questions and not room.writes and not room.frames
+
+
+@pytest.mark.parametrize("purpose", ["operate", "hold"])
+def test_scene_cannot_drop_switch_exception_on_either_purpose_vote(employee_room, monkeypatch, purpose):
+    import employee_scene_plugin as app
+    from langchain_core.messages import HumanMessage
+
+    room = employee_room
+    scene, = enable_catalog_overlap(room)["registered_scenes"]
+    raw = f"现在就切换成{scene['name']}，谢谢你，不要调整任何一个开关"
+    room.model.invoke.side_effect = lambda messages, **kw: catalog_response(scene, raw, messages)
+    second = Mock(return_value=dict(model="home-decision-9b", mode="advice", purpose=purpose,
+                                    operation="channel_write" if purpose == "operate" else "hold",
+                                    executed=False, inference_ms=7))
+    mentor = Mock(return_value=True)
+    monkeypatch.setattr(app, "scoped_advice", second)
+    monkeypatch.setattr(app.office_booking, "confirm_scene_now", mentor)
+    msg = HumanMessage(content=raw, id="switch-class")
+    result = app.route(SimpleNamespace(model=room.model, state={"messages": [msg]}))
+    assert "这次没有发送指令" in result.result[0].content
+    assert second.call_args.args[2] == raw
+    mentor.assert_not_called()
+    assert room.model.invoke.call_count == 1 and not room.questions and not room.writes
+
+
+def test_scene_scope_checks_only_present_device_classes_outside_the_title(employee_room):
+    from employee_scene_plugin.office_scene_plan import scene_scope_issue
+
+    room = {"devices": [{"product_type": 13, "label": "墙面１"}]}
+    title = "开关夜间模式"
+    assert scene_scope_issue(title, f"打开{title}吧", room) is None
+    assert scene_scope_issue(title, f"执行{title}，但开关保持现状", room)
+    assert scene_scope_issue(title, f"执行{title}，保留帘子", room) is None
+    room["devices"].append({"product_type": 6, "label": "电机１"})
+    assert scene_scope_issue(title, f"执行{title}，保留帘子", room)
 
 
 def test_scene_title_may_itself_include_room_device_names(employee_room):
