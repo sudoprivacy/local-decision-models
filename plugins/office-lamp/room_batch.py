@@ -103,16 +103,27 @@ def whole_room_extras(decision, snapshot, raw):
         family = re.sub(r"[\s_-]*[0-9]+$", "", alias).strip()
         if family and family != alias:
             referents.setdefault(family, set()).add(name)
+    # Match a registered name once, from the left and longest first. A bare
+    # family inside an individual name is not a second, room-wide reference.
+    terms = sorted(filter(None, referents), key=len, reverse=True)
+    if not terms:
+        raise ValueError("Missing lamp names")
+    pattern = re.compile("|".join(map(re.escape, terms)))
     mentioned = set()
-    for term, members_in_catalog in referents.items():
-        if term and term in utterance:
-            mentioned.update(members_in_catalog)
-    return [name for name in names if name not in mentioned] if mentioned else []
+    found = False
+    for match in pattern.finditer(utterance):
+        found = True
+        # A prefix of an unknown number cannot account for any registered
+        # lamp. Keep the veto active even when it was the only mention.
+        if re.match(r"[\s_-]*[0-9]", utterance[match.end():]):
+            continue
+        mentioned.update(referents[match.group()])
+    return [name for name in names if name not in mentioned] if found else []
 
 
 def scope_message(extra):
     return ("模型选中了全部灯具，还会操作「" + "」「".join(extra)
-            + "」。本次没有发送指令。请分别点名要操作的灯，或明确要求操作整屋灯具。")
+            + "」。本次没有发送指令。如需操作全屋，请单独说「打开所有灯」或「关闭所有灯」。")
 
 
 def members(decision, snapshot, policy):

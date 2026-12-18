@@ -63,3 +63,44 @@ def test_room_scope_uses_live_inventory_for_expansion_veto(action):
     assert check(dict(proposal, members=["0", "1"]), {"devices": devices[:2]}, "先处理所有边柜灯") == []
     with pytest.raises(ValueError):
         check(proposal, snapshot, None)
+
+
+@pytest.mark.parametrize("action", ["turn_on", "turn_off"])
+def test_every_named_subset_is_checked_independently_of_lamp_order(action):
+    from itertools import combinations, permutations
+    check = members.__globals__["whole_room_extras"]
+    names = ["灯带1", "灯带2", "筒灯", "射灯"]
+    lamps = [dict(product_type=3, label=str(i), display_name=name) for i, name in enumerate(names)]
+    proposal = dict(action=action, members=[r["label"] for r in lamps])
+    for rows in permutations(lamps):
+        for count in range(1, len(names) + 1):
+            for subset in combinations(names, count):
+                raw = ("打开" if action == "turn_on" else "关闭") + "、".join(subset)
+                assert check(proposal, {"devices": rows}, raw) == [
+                    r["display_name"] for r in rows if r["display_name"] not in subset
+                ]
+
+
+def test_registered_family_cannot_swallow_an_individual_or_an_unknown_number():
+    check = members.__globals__["whole_room_extras"]
+    names = ["展台灯-１", "展台灯-2", "投射灯", "门灯"]
+    snap = {"devices": [dict(product_type=3, label=str(i), display_name=n) for i, n in enumerate(names)]}
+    proposal = dict(action="turn_off", members=["0", "1", "2", "3"])
+    for raw in ("展台灯-１", "展台灯-1", "展台灯-1和展台灯-１"):
+        assert check(proposal, snap, raw) == names[1:]
+    for raw in ("展台灯-10", "展台灯3", "展台灯_２７", "展台灯 88"):
+        assert check(proposal, snap, raw) == names
+        assert check(proposal, snap, raw + "、投射灯和门灯") == names[:2]
+    assert check(proposal, snap, "展台灯-１和其他展台灯") == names[2:]
+    assert check(proposal, snap, "全部展台灯") == names[2:]
+    assert check(proposal, snap, "打开所有灯") == []
+    assert check(proposal, snap, "展台灯-１、展台灯-2、投射灯、门灯") == []
+
+
+def test_longest_catalog_name_wins_even_when_shorter_name_is_not_a_family():
+    check = members.__globals__["whole_room_extras"]
+    names = ["挂灯", "墙上挂灯", "挂灯10", "挂灯1"]
+    snap = {"devices": [dict(product_type=3, label=str(i), display_name=n) for i, n in enumerate(names)]}
+    proposal = dict(action="turn_on", members=["0", "1", "2", "3"])
+    assert check(proposal, snap, "打开墙上挂灯、挂灯10") == ["挂灯", "挂灯1"]
+    assert check(proposal, snap, "打开挂灯1、挂灯10") == names[:2]

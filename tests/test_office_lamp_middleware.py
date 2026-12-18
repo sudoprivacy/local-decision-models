@@ -542,6 +542,12 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
         self.assertEqual(model.invoke.call_count, 1 if room_score else len(names))
 
     def test_room_family_cannot_expand_to_all_before_offer_or_on_a_saved_plan(self):
+        self.check_blocked_expansion("把所有展台灯都打开吧", ["顶灯", "壁灯"])
+
+    def test_one_numbered_lamp_and_other_named_lamps_cannot_expand_to_the_room(self):
+        self.check_blocked_expansion("打开展台灯１、顶灯和壁灯", ["展台灯2"])
+
+    def check_blocked_expansion(self, raw, extras):
         from datetime import UTC, datetime
         from unittest.mock import Mock
         from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
@@ -556,7 +562,6 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
         rows = [dict(label=str(i), display_name=name, online=True, product_type=3, state={"power": False})
                 for i, name in enumerate(names)]
         snap = dict(devices=rows, observed_at=datetime.now(UTC).isoformat())
-        raw = "把所有展台灯都打开吧"
         model = Mock(model_name="home-decision-9b", openai_api_base="http://127.0.0.1:18769/v1")
         decision = dict(mode="advice", executed=False, model="home-decision-9b", observed_at=snap["observed_at"],
                         inference_ms=10, target="group", action="turn_on", group="全部灯具",
@@ -581,8 +586,8 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
             self.assertFalse(answer.get("__interrupt__"))
             first = answer["messages"][-1].content
             self.assertIn("没有发送指令", first)
-            self.assertIn("顶灯", first)
-            self.assertIn("壁灯", first)
+            for name in extras:
+                self.assertIn(name, first)
             plan = dict(text=raw, action="turn_on", group="全部灯具", decision_source="room",
                         members=[dict(label=row["label"], name=row["display_name"]) for row in rows])
             request = SimpleNamespace(model=model)
