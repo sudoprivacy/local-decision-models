@@ -106,3 +106,35 @@ def test_incomplete_series_cannot_be_inferred_from_a_mixed_group():
     assert check("只开射灯", PRIOR) is PRIOR
     assert check("边灯打开", {**candidate, "members": ["未知", "色温灯1"]})["action"] == "clarify"
     assert check("边灯打开", {**candidate, "members": ["色温灯1", "色温灯1"]})["action"] == "clarify"
+
+
+@pytest.mark.parametrize("feature", [True, False, None])
+@pytest.mark.parametrize("is_new", [True, False])
+def test_whole_group_review_checks_both_paths_and_accounts_for_work(feature, is_new):
+    from home_group_shadow import review_lamp_group
+
+    verified = {"action": "turn_on", "target": "group", "members": ["色温灯1", "色温灯3"],
+                "group": "全部边灯", "inference_ms": 43}
+    calls = []
+
+    def judge(questions):
+        calls.append(len(questions))
+        return ["yes", "yes", "exact", "exact"], 18
+
+    def identify(family):
+        calls.append(family)
+        return feature
+
+    result = review_lamp_group("打开边灯", GROUPS, PRIOR if is_new else verified, classify=identify,
+                               prior_direction="turn_on", specialist="only/on", general="only/on", score=judge)
+    assert calls == ([4, "边灯"] if is_new else ["边灯"])
+    blocked = feature is True or (is_new and feature is None)
+    assert result == {**(PRIOR if blocked else verified), "inference_ms": 61 if is_new else 43}
+
+
+def test_missing_score_cannot_turn_clarification_into_a_proposal():
+    from home_group_shadow import review_lamp_group
+
+    result = review_lamp_group("关边灯", GROUPS, PRIOR, classify=lambda _: pytest.fail("No proposal to check"),
+                               prior_direction="unclear", specialist="only/off", general="only/off")
+    assert result is PRIOR

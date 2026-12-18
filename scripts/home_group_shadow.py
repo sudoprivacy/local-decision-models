@@ -110,3 +110,19 @@ def check_group_object(raw, groups, proposal, *, proposed_after_clarification, c
     if feature is not None:
         raise ValueError("Unexpected feature vote")
     return proposal
+
+
+def review_lamp_group(raw, groups, original, *, classify, prior_direction=None, specialist=None, general=None,
+                      score=None):
+    """Offline review after the selector identifies lamps, before the usual final checks.
+
+    Reuse a complete prior proposal where possible. Never let a second pass
+    issue a group proposal without checking the object of the request.
+    """
+    proposed_after_clarification = original.get("action") == "clarify"
+    proposal = original
+    if proposed_after_clarification and score is not None:
+        proposal = review_series(raw, groups, original, device_class="lamp", prior_direction=prior_direction,
+                                 specialist=specialist, general=general, score=score)
+    return check_group_object(raw, groups, proposal, proposed_after_clarification=proposed_after_clarification,
+                              classify=classify)
