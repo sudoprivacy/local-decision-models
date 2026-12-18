@@ -19,10 +19,17 @@ def check_plan(lamps, chosen, action):
         raise ValueError("Unknown target or direction")
 
 
-def contrasts(lamps, chosen, action, subset):
+def contrasts(lamps, chosen, action, subset, *, retained):
     """Hold the wording fixed and change one feature in each negative control."""
     check_plan(lamps, chosen, action)
     check_plan(lamps, subset, action)
+    # Supply the expected unchanged names from the case definition. Inferring
+    # them from the proposed group would make an erroneous exclusion invisible.
+    if isinstance(retained, str):
+        raise ValueError("Expected the unchanged lamp list")
+    _check_names(retained)
+    if set(lamps).difference(chosen) != set(retained):
+        raise ValueError("Selected and expected unchanged lamps must partition the inventory")
     if len(lamps) == len(subset):
         raise ValueError("Need a proper multi-lamp subset")
     other = list(lamps) if len(chosen) < len(lamps) else list(subset)

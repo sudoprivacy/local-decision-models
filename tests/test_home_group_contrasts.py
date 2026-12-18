@@ -10,7 +10,7 @@ SUB = ["角灯2", "角灯1"]
 def test_exactly_one_variable_changes(action, other, whole):
     group, changed = (ROOM, SUB) if whole else (SUB, ROOM)
     before = list(group)
-    v = contrasts(ROOM, group, action, SUB)
+    v = contrasts(ROOM, group, action, SUB, retained=[] if whole else ["顶灯", "落地灯"])
     assert v == {"given": (group, action), "opposite": (group, other), "scope": (changed, action)}
     v["given"][0].clear()
     assert group == before
@@ -45,6 +45,23 @@ def test_pair_integrity():
         with pytest.raises(ValueError):
             verdict(invalid)
     with pytest.raises(ValueError):
-        contrasts(ROOM, ROOM, "turn_on", ROOM)
+        contrasts(ROOM, ROOM, "turn_on", ROOM, retained=[])
     with pytest.raises(ValueError):
         questions("  ", ROOM, ROOM, "turn_on")
+
+
+def test_exclude_one_not_entire_series():
+    keep = ["顶灯"]
+    expected = [*SUB, "落地灯"]
+    plans = contrasts(ROOM, expected, "turn_off", SUB, retained=keep)
+    assert plans["given"] == (expected, "turn_off")
+    assert plans["scope"] == (ROOM, "turn_off")
+    for mistaken in (["顶灯", "落地灯"], SUB, ROOM):
+        with pytest.raises(ValueError, match="partition"):
+            contrasts(ROOM, mistaken, "turn_off", SUB, retained=keep)
+
+
+@pytest.mark.parametrize("keep", [["顶灯", "顶灯"], "顶灯", ["顶灯", "走廊灯"]])
+def test_invalid_unchanged_list(keep):
+    with pytest.raises(ValueError):
+        contrasts(ROOM, SUB, "turn_off", SUB, retained=keep)
