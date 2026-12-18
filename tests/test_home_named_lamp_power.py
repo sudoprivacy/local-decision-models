@@ -61,3 +61,28 @@ def test_abstentions_and_incompatible_votes():
         interpret("展灯2", NAMES, "only/on")
     with pytest.raises(ValueError):
         interpret("展灯2", NAMES, "named/dim")
+
+
+def test_named_readout_cannot_be_confused_with_a_series_readout(tmp_path):
+    from itertools import product
+
+    import numpy as np
+    from home_lamp_layer_review import load_review, review_layers
+    from home_lamp_layer_training import fit_review, save_review
+    from home_named_lamp_power import fit_named, load_named
+
+    def classes(roles):
+        return [*product(roles, ("on", "off")), ("hold", "hold")]
+
+    samples = np.broadcast_to(np.eye(7, 4096)[:, None, None, :], (7, 3, 3, 4096))
+    named, series = tmp_path / "named.npz", tmp_path / "series.npz"
+    named_digest = save_review(named, fit_named(samples, classes(ROLES)))
+    series_digest = save_review(series, fit_review(samples, classes(("all", "except", "only"))))
+    model = load_named(named, named_digest)
+    assert [review_layers(x, model) for x in samples] == [f"{s}/{d}" for s, d in classes(ROLES)]
+    with pytest.raises(ValueError, match="class order"):
+        load_review(named, named_digest)
+    with pytest.raises(ValueError, match="class order"):
+        load_named(series, series_digest)
+    with pytest.raises(ValueError, match="scope readout"):
+        load_named(series, named_digest)
