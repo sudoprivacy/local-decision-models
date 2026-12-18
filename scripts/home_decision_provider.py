@@ -581,6 +581,7 @@ class Scorer:
         elapsed = 0
         features = []
         purpose_review = False
+        named_review = None
 
         def initial_purpose(state, question, options):
             from home_power_veto import capture_one
@@ -588,7 +589,12 @@ class Scorer:
 
             if (state, question, options) == purpose_question(text):
                 with capture_one(features, text, self.utterance_tokenizer):
-                    return choose(state, question, options, purpose=True)
+                    if named_review is None:
+                        return choose(state, question, options, purpose=True)
+                    from home_lamp_layer_review import capture_review
+
+                    with capture_review(self.engine.model, named_review.layers, features, text, self.utterance_tokenizer):
+                        return choose(state, question, options, purpose=True)
             return choose(state, question, options, purpose=True)
 
         def choose(inputs, question, options, **role):
@@ -647,6 +653,15 @@ class Scorer:
                     from home_room_request_purpose import select_purpose_action
                     purpose_review = self.power_veto is not None
                     pair_options = {"room_pair": pair_factory} if getattr(args, "reuse_room_prefix", False) else {}
+                    named_models = getattr(self, "named_lamp_models", None)
+                    if named_models is not None:
+                        from home_named_lamp_review import NamedLampReview
+
+                        if not (purpose_review and self.lamp_task_readouts and getattr(args, "relation_members", False)
+                                and getattr(args, "member_adapter", None) and getattr(args, "ground_room_panel", False)):
+                            raise ValueError("Named power review requires member, purpose and task models")
+                        named_review = NamedLampReview(text, room, *named_models)
+                        pair_options["named_review"] = named_review
                     if purpose_review and self.channel_readouts is not None:
                         from home_missed_contact_probe import review_missed_channel
 
@@ -721,7 +736,10 @@ class Scorer:
             if self.lamp_task_readouts is not None:
                 from home_action_completeness import review_lamp_advice
 
-                reviewed = review_lamp_advice(reviewed, features, self.lamp_task_readouts)
+                task_views = self.lamp_task_readouts
+                if named_review is not None:
+                    task_views = named_review.task_views(reviewed, task_views)
+                reviewed = review_lamp_advice(reviewed, features, task_views)
             return reviewed
         return advice
 

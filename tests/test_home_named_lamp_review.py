@@ -1,0 +1,101 @@
+import pytest
+from home_named_lamp_review import NamedLampReview
+from home_named_lamp_validation import validation
+
+
+def test_unseen_pairs_are_disjoint():
+    from collections import Counter
+
+    samples = list(validation([]))
+    assert Counter(kind for _, kind, _, _ in samples) == {"direct": 40, "setting": 64, "indirect": 40}
+    with pytest.raises(ValueError, match="overlaps"):
+        list(validation([samples[-1][-1]]))
+
+
+def request(monkeypatch, vote="named/off", purpose="operate", selected="turn_off"):
+    raw = "能帮我关一下书架灯吗"
+    room = {"observed_at": "fixture", "devices": [
+        {"product_type": 3, "display_name": name, "label": label, "online": True, "state": {"power": True}}
+        for name, label in [("书架灯", "A"), ("灯带", "B")]]}
+    monkeypatch.setattr("home_lamp_layer_review.review_layers", lambda *_: vote)
+    review = NamedLampReview(raw, room, object(), "paired")
+    calls = []
+
+    def prior(text, observed, choose, **opts):
+        calls.append((text, observed, opts["panel_purpose"]))
+        return {"target": "A", "action": "turn_off", "inference_ms": 200}
+
+    plan = review.select(prior, raw, room, None, panel_purpose=purpose,
+                         member_batch=lambda *_: ([selected, "preserve"], 7))
+    return review, calls, {**plan, "mode": "advice", "executed": False, "observed_at": "fixture"}
+
+
+def test_new_projection_only_on_same_candidate_once(monkeypatch):
+    review, calls, plan = request(monkeypatch)
+    assert not calls and review.agreed
+    assert review.task_views(plan, "prior") == "paired"
+    assert review.task_views(plan, "prior") == "prior"
+    with pytest.raises(ValueError, match="one selection"):
+        review.select(None, review.text, review.room, None)
+
+
+@pytest.mark.parametrize("diff", [
+    {"target": "B"}, {"action": "turn_on"}, {"action": "clarify"}, {"action": "keep"},
+    {"mode": "executed"}, {"executed": True}, {"observed_at": "another"},
+    {"room_contact": True}, {"members": ["A"]},
+])
+def test_later_plan_change_keeps_original_check(monkeypatch, diff):
+    review, _, plan = request(monkeypatch)
+    assert review.task_views({**plan, **diff}, "prior") == "prior"
+    assert review.task_views(plan, "prior") == "prior"
+    assert not review.applied
+
+
+@pytest.mark.parametrize("vote, purpose, selected", [
+    ("hold/hold", "operate", "turn_off"), (None, "operate", "turn_off"),
+    ("named/off", "operate", "turn_on"), ("named/on", "operate", "turn_off"),
+    ("named/off", "read", "turn_off"), ("room/off", "operate", "turn_off"),
+])
+def test_same_plan_from_fallback_retains_old_check(monkeypatch, vote, purpose, selected):
+    review, calls, plan = request(monkeypatch, vote, purpose, selected)
+    assert len(calls) == 1 and calls[0] == (review.text, review.room, purpose)
+    assert review.task_views(plan, "prior") == "prior"
+    assert not review.agreed and not review.applied
+
+
+def test_interleaved_identical_requests_do_not_share_their_review(monkeypatch):
+    a, _, plan = request(monkeypatch)
+    b, _, other = request(monkeypatch, vote=None)
+    assert b.task_views(other, "prior") == "prior"
+    assert a.task_views(plan, "prior") == "paired"
+    for text, room in [(a.text + "谁说的", a.room), (a.text, dict(a.room))]:
+        review = NamedLampReview(a.text, a.room, None, None)
+        with pytest.raises(ValueError, match="one selection"):
+            review.select(None, text, room, None)
+
+
+@pytest.mark.parametrize("purpose", ["operate", "help", "text", "rule", "hold", "undo_latest", "read"])
+def test_only_immediate_requests_enter_the_scoped_selector(monkeypatch, purpose):
+    from unittest.mock import Mock
+
+    import home_room_request_purpose as router
+
+    room = {"observed_at": "2026-12-10T07:00:00Z", "devices": [
+        {"label": "灯1", "product_type": 3, "online": True, "state": {"power": True}}]}
+    history = [{"label": "灯1", "before": False, "after": True}]
+    text = " 原始输入 "
+    intent = Mock(side_effect=[(purpose, 3), ("recovery", 2)])
+    original = Mock(return_value={"target": "灯1", "action": "read", "inference_ms": 8})
+    monkeypatch.setattr(router, "select_room_action", original)
+    scoped = Mock()
+    scoped.select.return_value = {"target": "灯1", "action": "turn_off", "inference_ms": 17}
+    action = router.select_purpose_action(text, room, history, "灯1", None, choose_purpose=intent,
+                                          named_review=scoped, ground_panel=True)
+    if purpose == "operate":
+        assert scoped.select.call_count == 1 and scoped.select.call_args.args == (original, text, room, None)
+        assert scoped.select.call_args.kwargs["panel_purpose"] == "operate"
+        assert action == {"target": "灯1", "action": "turn_off", "inference_ms": 20}
+        original.assert_not_called()
+    else:
+        scoped.select.assert_not_called()
+        assert action["action"] not in ("turn_on", "turn_off")
