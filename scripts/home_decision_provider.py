@@ -582,6 +582,8 @@ class Scorer:
         features = []
         purpose_review = False
         named_review = None
+        lamp_objects = getattr(self, "lamp_object_models", None)
+        mentions = []
 
         def initial_purpose(state, question, options):
             from home_power_veto import capture_one
@@ -589,11 +591,18 @@ class Scorer:
 
             if (state, question, options) == purpose_question(text):
                 with capture_one(features, text, self.utterance_tokenizer):
-                    if named_review is None:
-                        return choose(state, question, options, purpose=True)
-                    from home_lamp_layer_review import capture_review
+                    from contextlib import ExitStack
 
-                    with capture_review(self.engine.model, named_review.layers, features, text, self.utterance_tokenizer):
+                    with ExitStack() as stack:
+                        if named_review is not None:
+                            from home_lamp_layer_review import capture_review
+
+                            stack.enter_context(capture_review(self.engine.model, named_review.layers, features,
+                                                               text, self.utterance_tokenizer))
+                        if lamp_objects is not None:
+                            from home_lamp_object_guard import capture_lamp_object
+
+                            stack.enter_context(capture_lamp_object(text, self.utterance_tokenizer, mentions))
                         return choose(state, question, options, purpose=True)
             return choose(state, question, options, purpose=True)
 
@@ -740,6 +749,10 @@ class Scorer:
                 if named_review is not None:
                     task_views = named_review.task_views(reviewed, task_views)
                 reviewed = review_lamp_advice(reviewed, features, task_views)
+            if lamp_objects is not None:
+                from home_lamp_object_guard import review_lamp_object
+
+                reviewed = review_lamp_object(reviewed, text, room["devices"], mentions, lamp_objects)
             return reviewed
         return advice
 
