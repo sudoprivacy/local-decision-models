@@ -86,3 +86,48 @@ def test_named_readout_cannot_be_confused_with_a_series_readout(tmp_path):
         load_named(series, series_digest)
     with pytest.raises(ValueError, match="scope readout"):
         load_named(series, named_digest)
+
+
+def _room():
+    return {"devices": [{"product_type": 3, "online": True, "display_name": name,
+                         "label": f"灯{i}", "state": {"power": False}} for i, name in enumerate(NAMES)]}
+
+
+@pytest.mark.parametrize("purpose, vote", [
+    ("hold", "named/on"), ("text", "named/on"), ("rule", "named/off"), ("read", "named/off"),
+    ("operate", "room/on"), ("operate", "rest/off"), ("operate", None),
+])
+def test_never_substitute_a_named_candidate_for_another_intent(purpose, vote):
+    from home_named_lamp_power import compare_named_candidate
+
+    assert compare_named_candidate("展灯2", _room(), purpose, vote, lambda *_: pytest.fail()) == (None, 0)
+
+
+@pytest.mark.parametrize("answers", [
+    ["turn_off", "preserve", "preserve", "preserve"],
+    ["turn_on", "turn_on", "preserve", "preserve"],
+    ["preserve", "turn_on", "preserve", "preserve"],
+    ["turn_on", "preserve", "preserve"],
+    ["unclear"] * 4,
+])
+def test_ambiguous_or_conflicting_answers_retain_the_cost(answers):
+    from home_named_lamp_power import compare_named_candidate
+
+    result = compare_named_candidate("展灯2", _room(), "operate", "named/on", lambda *_: (iter(answers), 27))
+    assert result == (None, 27)
+
+
+def test_only_confirmed_registered_named_target_is_a_candidate():
+    from home_named_lamp_power import compare_named_candidate
+
+    text = "麻烦打开展灯20"
+
+    def member(raw, names):
+        assert raw == text and names == list(NAMES)
+        return ["preserve", "turn_on", "preserve", "preserve"], 28
+
+    room = _room()
+    result = compare_named_candidate(text, room, "operate", "named/on", member)
+    assert result == ({"target": "灯1", "action": "turn_on", "inference_ms": 28}, 28)
+    room["devices"][1]["online"] = False
+    assert compare_named_candidate(text, room, "operate", "named/on", lambda *_: pytest.fail()) == (None, 0)

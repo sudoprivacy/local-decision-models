@@ -120,3 +120,28 @@ def interpret(raw, catalog, vote):
     room = frozenset(range(len(catalog)))
     ids = {"named": frozenset({i}), "rest": room - {i}, "room": room}
     return op, ids[role]
+
+
+def compare_named_candidate(raw, room, purpose, vote, member_batch):
+    """Offline selector experiment. A caller must still apply the normal final reviews.
+
+    Ask the original member model to evaluate the full inventory. Its direction
+    and every member must agree independently. Return the cost even on fallback.
+    """
+    if purpose != "operate" or vote not in ("named/on", "named/off") or not member_batch:
+        return None, 0
+    lamps = [item for item in room["devices"] if item["product_type"] == 3]
+    if not 2 <= len(lamps) <= 13 or len({row["label"] for row in lamps}) != len(lamps):
+        return None, 0
+    names = [row.get("display_name", row["label"]) for row in lamps]
+    idx = bind_one(raw, names)
+    if idx is None or lamps[idx].get("online") is not True:
+        return None, 0
+    if type(lamps[idx].get("state", {}).get("power")) is not bool:
+        return None, 0
+    action = "turn_" + vote.split("/")[1]
+    answers, cost = member_batch(raw, names)
+    wanted = [action if i == idx else "preserve" for i in range(len(names))]
+    if list(answers) != wanted:
+        return None, cost
+    return {"target": lamps[idx]["label"], "action": action, "inference_ms": cost}, cost
