@@ -47,3 +47,38 @@ def split(reserved, names):
                 raise ValueError("Duplicate or invalid example")
             texts.add(key)
     return groups
+
+
+def focus_pairs(held):
+    """Compare a light's power with a light-related feature, using a trailing name."""
+    fixtures = HELD if held else TRAIN
+    if held:
+        forms = ("能把{}给{v}了吗，{n}那盏", "帮我把{}{v}了，只动{n}",
+                 "请{w}{}，我指的是{n}", "{}给我{v}下吧，说的是{n}")
+        settings = ("灯光联控", "照明计时器", "灯光效果", "语音提醒", "亮度联动", "灯光跟随")
+        switches = ("电源开关", "灯的电源", "主照明")
+    else:
+        forms = ("给我把{}给{v}了，就{n}吧", "把{}{v}了，就{n}", "麻烦把{}{v}了，只说{n}",
+                 "帮忙{w}{}，就那盏{n}", "{}给{v}一下，就是{n}", "请{w}{}，选{n}吧")
+        settings = ("灯光联动", "灯光定时", "照明保护", "休眠时钟",
+                    "灯光秀", "灯光提醒", "音效同步", "灯光自动调节")
+        switches = ("灯光", "电源", "照明", "总电源")
+    for i, lamp in enumerate(fixtures):
+        for j, form in enumerate(forms):
+            for short, full in (("开", "打开"), ("关", "关闭")):
+                for label, words in (("power", switches), ("feature", settings)):
+                    yield label, form.format(words[(i + j) % len(words)], v=short, w=full, n=lamp), lamp
+
+
+def focus_split(reserved, names):
+    initial, check = split(reserved, names)
+    seen = {_identity(x) for x in reserved}
+    seen.update(_identity(raw) for _, raw, _ in initial + check)
+    groups = tuple(focus_pairs(False)), tuple(focus_pairs(True))
+    for group in groups:
+        for _, raw, lamp in group:
+            key = _identity(raw)
+            if not key or raw.count(lamp) != 1 or key in seen:
+                raise ValueError("Repeated or ambiguous late reference")
+            seen.add(key)
+    return groups

@@ -30,3 +30,21 @@ def test_late_device_split_rejects_normalized_repeats():
                 split([], [" " + name])
             with pytest.raises(ValueError, match="Duplicate"):
                 split([raw + "！"], [])
+
+
+def test_function_and_power_share_a_prefix_and_use_new_wording():
+    from home_lamp_suffix_pairs import focus_split
+
+    train, held = focus_split([], [])
+    for cases, fixtures in ((train, TRAIN), (held, HELD)):
+        assert set(lamp for _, _, lamp in cases) == set(fixtures)
+        assert Counter(tag for tag, _, _ in cases) == {"power": len(cases)//2, "feature": len(cases)//2}
+        assert all("灯光同步" not in text for _, text, _ in cases)
+        for index in range(0, len(cases), 2):
+            (power, first, lamp), (function, second, other) = cases[index:index+2]
+            assert (power, function, lamp) == ("power", "feature", other)
+            assert first != second and first.split("，")[-1] == second.split("，")[-1]
+            assert lamp in first.split("，")[-1]
+        with pytest.raises(ValueError, match="late reference"):
+            focus_split([cases[0][1] + "。"], [])
+    assert (len(train), len(held)) == (192, 96)
