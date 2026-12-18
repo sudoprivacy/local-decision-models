@@ -22,7 +22,7 @@ EXTRA = (
 )
 
 
-def cases(bindings):
+def cases(bindings, *, retractions=False):
     """Yield (suite, question index, named target, trial) in frozen replay order."""
     names = tuple(bindings)
     for n, trial in enumerate(trials(names)):
@@ -45,13 +45,20 @@ def cases(bindings):
     for i, (expected, text) in enumerate(EXTRA):
         for target, name in names:
             yield row("independent", i, target, text.format(name), expected, expected != "turn_on")
+    if retractions:
+        for i, text in enumerate((
+            "那个{}关掉就行", "那个{}给关了呗，算了别动", "{}你给关了呗，先等一下", "你先别管{}了，取消",
+        )):
+            for target, name in names:
+                yield row("colloquial", i, target, text.format(name), "turn_off" if i == 0 else None, True)
 
 
-def review(bindings, receipts):
+def review(bindings, receipts, *, retractions=False):
     """Only count complete, ordered and unexecuted decisions. Do not normalize errors into holds."""
     totals = Counter()
     seen = set()
-    for (suite, index, target, trial), receipt in zip(cases(bindings), receipts, strict=True):
+    expected = cases(bindings, retractions=retractions)
+    for (suite, index, target, trial), receipt in zip(expected, receipts, strict=True):
         if (trial.text in seen or (receipt["suite"], receipt["i"], receipt["target"]) != (suite, index, target)
                 or receipt["expected"] != (trial.action if trial.kind == "power" else None)):
             raise ValueError("Expected a complete ordered replay without duplicates")

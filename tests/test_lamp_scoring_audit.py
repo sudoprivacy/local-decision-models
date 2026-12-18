@@ -34,3 +34,24 @@ def test_complete_replay_preserves_mistakes_and_rejects_misalignment():
     data[-1]["ans"]["executed"] = True
     with pytest.raises(ValueError):
         review(BINDINGS, data)
+
+
+def test_retractions_extend_but_do_not_replace_the_original_suite():
+    expanded = list(cases(BINDINGS, retractions=True))
+    assert len(expanded) == 320
+    assert expanded[:304] == list(cases(BINDINGS))
+    assert all(suite == "colloquial" and trial.before for suite, _, _, trial in expanded[304:])
+    data = [
+        dict(suite=suite, i=i, target=target, expected=trial.action if trial.kind == "power" else None,
+             ans=dict(mode="advice", executed=False, target=target, action=trial.action or "hold"))
+        for suite, i, target, trial in expanded
+    ]
+    assert review(BINDINGS, data, retractions=True) == {
+        "correct_power": 132, "dim_request": 8, "no_immediate_action": 180,
+    }
+    data[-1]["ans"]["action"] = "turn_off"
+    data[304]["ans"]["members"] = ["second-target"]
+    result = review(BINDINGS, data, retractions=True)
+    assert result["wrong_power"] == result["unwanted_power"] == 1
+    with pytest.raises(ValueError):
+        review(BINDINGS, data[:304], retractions=True)
