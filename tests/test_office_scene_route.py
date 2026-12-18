@@ -86,6 +86,9 @@ def employee_room(site, tmp_path, monkeypatch, request):
     control.sample_time = lambda: datetime.now(UTC).isoformat()
     control.on_write = None
     control.on_contact = None
+    control.expected_contact_route = ("/bounded-channel-turn" if getattr(request, "param", None) == "five_contacts"
+                                      else "/channel-turn")
+    control.capacity = lambda nonce: dict(request_id=nonce, io_limit=3)
 
     def invoke(messages, **kwargs):
         system, original = messages
@@ -120,6 +123,10 @@ def employee_room(site, tmp_path, monkeypatch, request):
 
     def field(path, body):
         assert body["actor"] == policy["actor"] and body["thread"] == policy["thread"]
+        if path == "/contact-capacity":
+            assert set(body) == {"actor", "thread", "request_id", "policy_sha256"}
+            assert body["policy_sha256"] == digest
+            return control.capacity(body["request_id"])
         if path == "/room-property-observation":
             control.read_count += 1
             if control.drift and control.writes:
@@ -185,7 +192,7 @@ def employee_room(site, tmp_path, monkeypatch, request):
             receipt.update(status="position_observed", requested_position=50, position_after=50, target_after=50,
                            position_before=advice["position_before"])
         else:
-            assert path == "/channel-turn"
+            assert path == control.expected_contact_route
             sig.verify_channel(key, advice, sig.policy_context(*args, digest))
             kind = {"panel_channel": "开关面板", "relay_channel": "双路继电器"}[advice["device_kind"]]
             label, channel = kind + str(advice["device_index"]), advice["channel"]
@@ -205,7 +212,11 @@ def employee_room(site, tmp_path, monkeypatch, request):
 
         def do_POST(self):
             assert self.headers["Authorization"] == "Bearer " + token
-            reply = field(self.path, json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            if self.path == "/bounded-channel-turn" and getattr(control, "old_writer", False):
+                control.refused.append(body["message"])
+                return self.send_error(403)
+            reply = field(self.path, body)
             encoded = json.dumps(reply).encode()
             self.send_response(200)
             self.send_header("Content-Length", str(len(encoded)))
@@ -449,6 +460,62 @@ def test_registered_width_keeps_every_contact_in_the_right_node_queue(employee_r
         assert sorted(order) == changed
         for node in set(nodes):
             assert [i for i in order if nodes[i] == node] == [i for i in changed if nodes[i] == node]
+
+
+@pytest.mark.parametrize("employee_room", ["five_contacts"], indirect=True)
+@pytest.mark.parametrize("changes", [0, 1, 3, 10])
+def test_writer_replaced_after_preflight_will_not_receive_legacy_fallback(employee_room, changes):
+    room = employee_room
+    room.old_writer, room.refused = False, []
+    if changes <= 3:
+        room.expected_contact_route = "/channel-turn"
+
+    def switch_writer(nonce):
+        room.old_writer = True
+        return dict(request_id=nonce, io_limit=3)
+
+    room.capacity = switch_writer
+    left = changes
+    for row in room.rows.values():
+        state = row["state"]
+        if "power" in state:
+            state["power"] = False
+        if "position_percent" in state:
+            state.update(position_percent=50, target_position_percent=50)
+        for channel in state.get("channel_power", {}):
+            state["channel_power"][channel] = left > 0
+            left -= 1
+    report = room.submit().response_metadata["office_scene"]
+    if changes == 10:
+        assert room.old_writer and len(room.refused) == 5
+        assert report["status"] == "requires_review" and not report["complete"]
+        assert not room.writes and not report["verified_writes"]
+    else:
+        assert not room.old_writer and not room.refused
+        assert report["complete"] and report["verified_writes"] == changes
+        assert room.writes == ["/channel-turn"] * changes
+    counts = len(room.writes), len(room.refused)
+    assert room.submit().response_metadata["office_scene"] == report
+    assert counts == (len(room.writes), len(room.refused))
+
+
+@pytest.mark.parametrize("employee_room", ["five_contacts"], indirect=True)
+@pytest.mark.parametrize("fault", ["unsupported", "wrong_request", "wrong_type", "too_many"])
+def test_scene_verifies_live_writer_before_any_device_change(employee_room, fault):
+    room = employee_room
+    room.capacity = {
+        "unsupported": lambda _: {},
+        "wrong_request": lambda _: dict(request_id="other", io_limit=3),
+        "wrong_type": lambda nonce: dict(request_id=nonce, io_limit=True),
+        "too_many": lambda nonce: dict(request_id=nonce, io_limit=5),
+    }[fault]
+    reply = room.submit()
+    report = reply.response_metadata["office_scene"]
+    assert not report["complete"] and report["verified_writes"] == 0 and report["status"] == "held"
+    assert report["contact_writer_unconfirmed"] and "没有发送设备指令" in reply.content
+    assert not room.writes
+    assert room.submit().response_metadata["office_scene"] == report
+    assert not room.writes
 
 
 @pytest.mark.parametrize("employee_room", ["five_contacts"], indirect=True)

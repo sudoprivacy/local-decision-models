@@ -7,6 +7,7 @@ from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import closing
 from datetime import datetime, timedelta
+from functools import partial
 from itertools import groupby
 from time import perf_counter_ns, sleep
 from unicodedata import normalize
@@ -276,6 +277,13 @@ def run(policy, message, approved, *, raw, read, fresh, score, write, write_lamp
 
             can_group = write_lamps is not None and snapshot.get("group_lamp_power") is True
             units = list(execution_units(plan, can_group, snapshot.get("group_lamp_member_goals") is True))
+            if any(len(unit) > planner.DEFAULT_CONTACT_WIDTH and plan["members"][unit[0]]["property"] == "channel_power"
+                   for unit in units):
+                try:
+                    timed("contact_capacity", planner.check_contact_writer, policy)
+                except (ValueError, KeyError, TypeError):
+                    report["contact_writer_unconfirmed"] = True
+                    raise
             for offset, indices in enumerate(units):
                 first = indices[0]
                 report["unverified_member"] = identity(first)
@@ -351,7 +359,9 @@ def run(policy, message, approved, *, raw, read, fresh, score, write, write_lamp
                     indexed = enumerate(receipts)
                 else:
                     contact_started = perf_counter_ns()
-                    indexed = contact_receipts(write, snapshot, jobs)
+                    # An old writer restarted mid-scene must reject an oversized wave.
+                    writer = partial(write, bounded=True) if len(jobs) > planner.DEFAULT_CONTACT_WIDTH else write
+                    indexed = contact_receipts(writer, snapshot, jobs)
                 missing = []
                 for index, receipt in indexed:
                     i = indices[index]

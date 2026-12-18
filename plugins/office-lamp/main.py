@@ -536,7 +536,7 @@ def score_channel_target(request, policy, text, message, label, device, index, n
     return prefix + f"DGX 建议{decision}，推理 {result['inference_ms']} 毫秒。通道操作仅供预览，未向网关发令。"
 
 
-def execute_room_contact(policy, message, text, snapshot, row, result, *, receipt_out=None):
+def execute_room_contact(policy, message, text, snapshot, row, result, *, receipt_out=None, bounded=False):
     if not room_sample_current(snapshot):
         return chat_reply("通道读数已过期，请重新读取。")
     product = row["product_type"]
@@ -561,10 +561,13 @@ def execute_room_contact(policy, message, text, snapshot, row, result, *, receip
     advice.update(model_action=result["action"], device_kind="relay_channel" if product == 7 else "panel_channel",
                   device_index=int(address[1]), channel=number, online=True, contact_closed=before, goal_closed=goal)
     extra = {} if receipt_out is None else {"receipt_out": receipt_out}
+    if bounded:
+        extra["bounded"] = True
     return chat_reply(request_channel_change(policy, message, text, label, number, goal, advice, **extra))
 
 
-def request_channel_change(policy, message, text, label, number, goal, advice, *, receipt_out=None, after_submit=None):
+def request_channel_change(policy, message, text, label, number, goal, advice, *, receipt_out=None, after_submit=None,
+                           bounded=False):
     from .lamp_score_receipt import CHANNEL, ROOM_CHANNEL, policy_context, sign, verify_channel
 
     if policy.get("host") not in LOCAL_HOSTS:
@@ -586,7 +589,7 @@ def request_channel_change(policy, message, text, label, number, goal, advice, *
         conn.sock.settimeout(90)
         conn.request(
             "POST",
-            "/channel-turn",
+            "/bounded-channel-turn" if bounded else "/channel-turn",
             json.dumps(body).encode(),
             {"Authorization": "Bearer " + policy["service_key"], "Content-Type": "application/json"},
         )
@@ -1794,7 +1797,7 @@ def execute_scene(request, policy, message, text, history, proposal, *, selectio
         response = score_advice(request, "residential.scene.steps.v1\n" + json.dumps(frame, ensure_ascii=False), text)
         return json.loads(response.text)
 
-    def write(child, snapshot, member, decision):
+    def write(child, snapshot, member, decision, *, bounded=False):
         row, = (r for r in snapshot["devices"] if r["label"] == member["label"])
         receipt = {}
         if member["property"] == "power":
@@ -1808,7 +1811,7 @@ def execute_scene(request, policy, message, text, history, proposal, *, selectio
                              "catalog_revision": proposal["catalog_revision"]}
                 request_curtain_position(policy, child, text, member["goal"], field_scene=reference, receipt_out=receipt)
         else:
-            execute_room_contact(policy, child, text, snapshot, row, decision, receipt_out=receipt)
+            execute_room_contact(policy, child, text, snapshot, row, decision, receipt_out=receipt, bounded=bounded)
         return receipt
 
     def write_lamps(packet, snapshot, jobs):
@@ -1855,6 +1858,8 @@ def scene_reply(proposal, report):
                     f"其中 {report['verified_writes']} 项有本次写入的网关确认。")
     else:
         body = f"「{proposal['name']}」尚未完成。有 {report['verified_writes']} 项取得网关写入确认。"
+        if report.get("contact_writer_unconfirmed"):
+            body += "未能确认现场控制服务支持这组触点并行执行。本次没有发送设备指令。"
         if report.get("device_reference_conflict"):
             body += "原请求还提到了具体设备，无法按整套场景处理。本次没有发送指令。"
         if report.get("field_group_status") == "pending_reconciliation":
