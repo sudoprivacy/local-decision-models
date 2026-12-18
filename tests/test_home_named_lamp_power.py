@@ -131,3 +131,36 @@ def test_only_confirmed_registered_named_target_is_a_candidate():
     assert result == ({"target": "灯1", "action": "turn_on", "inference_ms": 28}, 28)
     room["devices"][1]["online"] = False
     assert compare_named_candidate(text, room, "operate", "named/on", lambda *_: pytest.fail()) == (None, 0)
+
+
+def test_disputed_member_vote_does_not_reintroduce_expansion_via_fallback():
+    from home_named_lamp_power import compare_with_fallback
+
+    prior = {"action": "turn_on", "target": "group", "members": ["灯0", "灯1"], "inference_ms": 72}
+    seen = []
+
+    def old():
+        seen.append(True)
+        return prior
+
+    def conflict(*_):
+        return ["turn_on", "turn_on", "preserve", "preserve"], 65
+
+    result = compare_with_fallback("展灯20都打开", _room(), "operate", "named/on", conflict, old)
+    assert result == {"action": "clarify", "target": "clarify", "inference_ms": 137}
+    assert seen == [True] and prior["inference_ms"] == 72
+    assert compare_with_fallback("开两盏展灯", _room(), "operate", None, None, old) == prior
+    assert compare_with_fallback("开展灯2和展灯20", _room(), "operate", None, None, old) == prior
+
+
+def test_comparison_preserves_other_routes_and_does_not_rerun_after_agreement():
+    from home_named_lamp_power import compare_with_fallback
+
+    def vote(*_):
+        return ["turn_off", "preserve", "preserve", "preserve"], 49
+
+    assert compare_with_fallback("关展灯2", _room(), "operate", "named/off", vote, pytest.fail) == {
+        "action": "turn_off", "target": "灯0", "inference_ms": 49,
+    }
+    query = {"action": "read", "target": "灯0", "inference_ms": 81}
+    assert compare_with_fallback("展灯2亮吗", _room(), "read", "named/on", pytest.fail, lambda: query) == query

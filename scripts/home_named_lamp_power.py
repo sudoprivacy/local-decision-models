@@ -145,3 +145,19 @@ def compare_named_candidate(raw, room, purpose, vote, member_batch):
     if list(answers) != wanted:
         return None, cost
     return {"target": lamps[idx]["label"], "action": action, "inference_ms": cost}, cost
+
+
+def compare_with_fallback(raw, room, purpose, vote, member_batch, original):
+    """Lab-only join. Check the roster even when a disputed turn uses the old selector."""
+    from home_group_shadow import incomplete_series
+
+    preferred, cost = compare_named_candidate(raw, room, purpose, vote, member_batch)
+    if preferred is not None:
+        return preferred
+    prior = original()
+    total = prior["inference_ms"] + cost
+    if (prior.get("target") == "group" and prior["action"] in ("turn_on", "turn_off")):
+        lamps = [row for row in room["devices"] if row["product_type"] == 3]
+        if incomplete_series(raw, {"全部灯具": lamps}, prior["members"]):
+            return {"action": "clarify", "target": "clarify", "inference_ms": total}
+    return {**prior, "inference_ms": total}
