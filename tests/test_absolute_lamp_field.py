@@ -611,3 +611,95 @@ def test_group_http_body_and_authentication(lamp_group, tmp_path, goals):
         finally:
             server.shutdown()
             worker.join(timeout=2)
+
+
+@pytest.mark.parametrize("index", [0, 3])
+def test_late_group_observation_preserves_replay_and_allows_fresh_request(lamp_group, monkeypatch, index):
+    from reconcile_late_group import reconcile, digest
+    gw, lamps, payload, send, legacy, directory = lamp_group
+    request = payload("slow", True)
+    handle = request["advice"]["members"][index]["handle"]
+    respond = gw.respond
+
+    def slow(frame):
+        reply = respond(frame)
+        if frame["method"] == "gateway_set.prop":
+            lamps[index]["params"]["p"] = False
+        return reply
+
+    with monkeypatch.context() as m:
+        m.setattr(gw, "respond", slow)
+        first = send(request)
+    assert first["status"] == "requires_review" and gw.mock_commands_sent == 1
+    with sqlite3.connect(directory / "state/trials.sqlite") as db:
+        def receipts():
+            return [db.execute("SELECT * FROM " + name + " ORDER BY rowid").fetchall()
+                    for name in ("lamp_power_groups", "absolute_power_messages")]
+        prior = receipts()
+        trial, = db.execute("SELECT id FROM trials WHERE phase='manual_recovery'").fetchone()
+
+        def check(msg="slow", *, commit=True, identity=digest(trial), current=lambda: True):
+            return reconcile(legacy.field, legacy.config, msg, identity, target=handle, commit=commit, current=current)
+
+        with pytest.raises(ValueError):
+            check()
+        lamps[index]["params"]["p"] = True
+        for k in ("l", "ct"):
+            lamps[index]["params"][k] -= 1
+            with pytest.raises((ValueError, DomainError)):
+                check()
+            lamps[index]["params"][k] += 1
+        with pytest.raises(ValueError):
+            check("different")
+        with pytest.raises(ValueError):
+            check(identity="a"*64)
+        with pytest.raises(ValueError):
+            check(current=iter([True, False]).__next__)
+        assert check(commit=False)["status"] == "late_observation_matches"
+        assert db.execute("SELECT phase FROM trials WHERE id=?", (trial,)).fetchone() == ("manual_recovery",)
+        assert check()["status"] == "late_observation_recorded"
+        assert db.execute("SELECT phase,attempts,ack,error FROM trials WHERE id=?", (trial,)).fetchone() == (
+            "superseded", 1, 1, "lamp_readback_mismatch")
+        assert db.execute("SELECT trial,original_phase FROM late_group_observations").fetchall() == [
+            (trial, "manual_recovery")]
+        with pytest.raises(ValueError):
+            check()
+        assert receipts() == prior
+        assert send(request) == first and gw.mock_commands_sent == 1
+        assert send(payload("new", False))["status"] == "verified" and gw.mock_commands_sent == 2
+
+
+@pytest.mark.parametrize("problem", ["no_ack", "different_child", "interrupted", "drift", "expired"])
+def test_late_group_observation_rejects_uncertain_history(lamp_group, monkeypatch, problem):
+    from reconcile_late_group import reconcile, digest
+    gw, lamps, payload, send, legacy, directory = lamp_group
+    respond = gw.respond
+
+    def slow(frame):
+        reply = respond(frame)
+        if frame["method"] == "gateway_set.prop":
+            lamps[0]["params"]["p"] = False
+        return reply
+
+    monkeypatch.setattr(gw, "respond", slow)
+    assert send(payload("slow", True))["status"] == "requires_review"
+    lamps[0]["params"]["p"] = True
+    with sqlite3.connect(directory / "state/trials.sqlite") as db:
+        trial, = db.execute("SELECT id FROM trials WHERE phase='manual_recovery'").fetchone()
+        if problem == "no_ack":
+            db.execute("UPDATE trials SET ack=0 WHERE id=?", (trial,))
+        elif problem == "different_child":
+            db.execute("UPDATE absolute_power_messages SET message=? WHERE trial=?", ("a"*64, trial))
+        elif problem == "interrupted":
+            db.execute("UPDATE trials SET phase='applying' WHERE id=?", (trial,))
+        elif problem == "expired":
+            legacy.config["expires_at"] = time.time() - 1
+        elif problem == "drift":
+            monkeypatch.setattr("reconcile_late_group.time.sleep",
+                                lambda _: lamps[0]["params"].update(p=False))
+        db.commit()
+        state = db.execute("SELECT * FROM trials ORDER BY rowid").fetchall()
+        with pytest.raises(ValueError):
+            reconcile(legacy.field, legacy.config, "slow", digest(trial), commit=True, current=lambda: True)
+        assert db.execute("SELECT * FROM trials ORDER BY rowid").fetchall() == state
+        assert gw.mock_commands_sent == 1
