@@ -27,10 +27,10 @@ def capture_lamp_object(raw, tokenizer, mentions):
         purpose_collector.reset(token)
 
 
-def review_lamp_object(advice, raw, devices, mentions, projections):
+def review_lamp_object(advice, raw, devices, mentions, projections, *, veto=None):
     """Only abstain. Do not substitute a target or generate a new operation."""
     if advice["action"] in ("turn_on", "turn_off"):
-        return review_single_feature(advice, raw, devices, mentions, projections, joint=True)
+        return review_single_feature(advice, raw, devices, mentions, projections, joint=True, veto=veto)
     if advice["action"] not in ("backlight_on", "backlight_off"):
         return advice
     if advice.get("mode") != "advice" or advice.get("executed") is not False or advice.get("members"):

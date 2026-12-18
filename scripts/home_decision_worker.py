@@ -24,6 +24,7 @@ TASK_VIEWS = {
     "channel_review": POWER_VIEWS,
     "lamp_task_veto": POWER_VIEWS,
     "lamp_object_review": OBJECT_VIEWS,
+    "lamp_object_veto": OBJECT_VIEWS,
     "named_lamp_review": NAMED_VIEWS,
     "lamp_attribution": tuple(f"{task}_{view}" for task in ("context", "task") for view in NAMED_VIEWS[1:]),
 }
@@ -37,6 +38,8 @@ def task_review(root, config):
     if not config.get("room_history_package") or not config.get("power_review"):
         raise ValueError("Task review requires a history profile and pinned power review")
     modules = TASK_MODULES + (CHANNEL_MODULES if "channel_review" in enabled else ())
+    if "lamp_object_veto" in enabled and "lamp_object_review" not in enabled:
+        raise ValueError("Lamp object veto requires the original object review")
     if "lamp_object_review" in enabled:
         if "lamp_task_veto" not in enabled:
             raise ValueError("Object review requires lamp task review")

@@ -129,14 +129,23 @@ def review_brightness_target(advice, raw, devices):
             "action": "clarify", "target": None}
 
 
-def review_single_feature(advice, raw, devices, mentions, readouts, *, joint=False):
+def review_single_feature(advice, raw, devices, mentions, readouts, *, joint=False, veto=None):
     """A model decision can only abstain on a surviving, explicitly named lamp power proposal."""
-    if (advice["action"] not in ("turn_on", "turn_off") or advice.get("target") in (None, "group")
-            or advice.get("members")):
+    if advice["action"] not in ("turn_on", "turn_off") or not advice.get("target"):
+        return advice
+    target = advice["target"]
+    members = advice.get("members")
+    if target == "group":
+        # A group containing just the named lamp must pass the same object check.
+        # Never change the selected target, action, group or membership.
+        if not joint or veto is None or not isinstance(members, list) or len(members) != 1:
+            return advice
+        target = members[0]
+    elif members:
         return advice
     if advice.get("mode") != "advice" or advice.get("executed") is not False:
         raise ValueError("Expected unexecuted power advice")
-    name = selected_name(raw, advice["target"], devices)
+    name = selected_name(raw, target, devices)
     if not name:
         return advice
     if len(mentions) != 1:
@@ -151,7 +160,7 @@ def review_single_feature(advice, raw, devices, mentions, readouts, *, joint=Fal
         from home_lamp_object_contrasts import functional
         from home_power_speech_probe import margins
 
-        if not functional(margins(views, readouts)):
+        if not functional(margins(views, readouts)) and (veto is None or not functional(margins(views, veto))):
             return advice
         return {**{k: advice[k] for k in ("mode", "model", "observed_at", "executed", "inference_ms")},
                 "action": "clarify", "target": None}
