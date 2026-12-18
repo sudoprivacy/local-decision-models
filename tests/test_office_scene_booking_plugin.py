@@ -861,6 +861,24 @@ def test_local_review_only_for_exact_preapproved_titles(plugin, case):
     assert local.call_count == int(case == "legacy")
 
 
+@pytest.mark.parametrize("review,expected", [(True, True), (False, False), (None, True)])
+def test_read_then_title_with_background_review_disabled(plugin, review, expected):
+    """A device query should not queue the mentor in front of a local title review."""
+    booking, scene, policy, ctx, call = _registered_review(plugin)
+    policy["prime_scene_name_review"] = False
+    local = Mock(return_value=review)
+    assert not booking.prepare_scene_name(ctx, policy)
+    assert not booking._PRIMING and not booking._NEXT_PRIME
+    ctx.model_factory.get_chat_model.assert_not_called()
+
+    assert booking.confirm_scene_now(scene["name"], scene, ctx, policy, local_review=local) is expected
+    local.assert_called_once_with()
+    assert call.call_count == int(review is None)
+    policy["direct_scene_approvals"].clear()
+    assert booking._review_key(scene["name"], scene, policy) is None
+    assert not booking.prepare_scene_name(ctx, policy)
+
+
 def test_local_vote_does_not_outlive_or_replace_the_grant(plugin):
     booking, scene, policy, ctx, call = _registered_review(plugin)
     def revoke():
