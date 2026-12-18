@@ -71,3 +71,101 @@ def test_object_review_rejects_wrong_role_or_asset_before_launch(tmp_path, monke
     with pytest.raises(ValueError, match="[Tt]ask review"):
         worker.main()
     assert (wire / "model.sock").read_bytes() == b"initial"
+
+
+def named_profile(root):
+    config = profile(root)
+    for name in worker.NAMED_MODULES:
+        (root / name).write_text("# module", encoding="utf-8")
+    pins = config["named_lamp_review"] = {}
+    for view in reversed(worker.NAMED_VIEWS):
+        filename = f"named-lamp-review-{view}.npz"
+        (root / filename).write_bytes(filename.encode())
+        pins[view] = hashlib.sha256(filename.encode()).hexdigest()
+    return config
+
+
+def test_named_review_order_is_pinned_and_all_additions_are_read_only(tmp_path, monkeypatch):
+    config = named_profile(tmp_path)
+    calls = []
+    monkeypatch.setattr(worker, "__file__", str(tmp_path / "worker.py"))
+    monkeypatch.setattr(worker, "os", SimpleNamespace(getuid=lambda: 10, getgid=lambda: 20,
+                                                   execvp=lambda _, argv: calls.append(argv)))
+    for settings in ({k: v for k, v in config.items() if k != "named_lamp_review"}, config):
+        (tmp_path / "worker.json").write_text(json.dumps(settings), encoding="utf-8")
+        worker.main()
+    old, new = calls
+    order = ["scope"] + [f"{layer}_{view}" for layer in ("layer16", "layer24", "final")
+                         for view in ("decision", "utterance_end", "utterance_mean")]
+    files = [f"named-lamp-review-{v}.npz" for v in order]
+    assert new[-22:] == ["--named-lamp-review", *(f"/app/{f}" for f in files),
+                         "--named-lamp-review-sha256", *(config["named_lamp_review"][v] for v in order)]
+    rest = new[:-22]
+    for module in (*worker.NAMED_MODULES, *files):
+        idx = rest.index(f"type=bind,src={tmp_path / module},dst=/app/{module},readonly")
+        assert rest[idx - 1] == "--mount"
+        del rest[idx-1:idx+1]
+    assert rest == old
+
+
+@pytest.mark.parametrize("fault", ["missing_object", "missing_view", "early_swap", "shared", "missing_module",
+                                   "unknown_layer", "corrupt"])
+def test_bad_named_review_fails_before_socket_handling(tmp_path, monkeypatch, fault):
+    config = named_profile(tmp_path)
+    pins = config["named_lamp_review"]
+    if fault == "missing_object":
+        del config["lamp_object_review"]
+    if fault == "missing_view":
+        del pins["final_utterance_end"]
+    if fault == "early_swap":
+        a, b = "layer16_decision", "layer24_decision"
+        pins[a], pins[b] = pins[b], pins[a]
+    if fault == "shared":
+        pins["scope"] = config["lamp_object_review"]["outside"]
+        (tmp_path / "named-lamp-review-scope.npz").write_bytes((tmp_path / "lamp-object-review-outside.npz").read_bytes())
+    if fault == "missing_module":
+        (tmp_path / "home_group_scope_audit.py").rename(tmp_path / "old-audit.py")
+    if fault == "unknown_layer":
+        pins["layer15_decision"] = pins.pop("layer16_decision")
+    if fault == "corrupt":
+        (tmp_path / "named-lamp-review-layer24_utterance_mean.npz").write_bytes(b"corrupt")
+    monkeypatch.setattr(worker, "__file__", str(tmp_path / "worker.py"))
+    (tmp_path / "worker.json").write_text(json.dumps(config), encoding="utf-8")
+    wire = tmp_path / "wire"
+    wire.mkdir()
+    (wire / "model.sock").write_bytes(b"initial")
+    with pytest.raises(ValueError, match="task review"):
+        worker.main()
+    assert (wire / "model.sock").read_bytes() == b"initial"
+
+
+def test_named_worker_has_its_runtime_dependencies_in_the_mounts(tmp_path):
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    settings = named_profile(tmp_path)
+    mounts, _ = worker.task_review(tmp_path, settings)
+    root = Path(worker.__file__).resolve().parent
+    for src, dst, writable in mounts:
+        assert not writable
+        if dst.endswith(".py"):
+            src.write_bytes((root / src.name).read_bytes())
+    # Isolated mode keeps the checkout and its other scripts off sys.path.
+    code = """
+import sys
+sys.path.insert(0, sys.argv[1])
+from home_named_lamp_review import NamedLampReview
+from home_named_lamp_power import compare_with_fallback
+from home_lamp_layer_review import review_layers
+from home_group_shadow import incomplete_series
+assert NamedLampReview and review_layers
+catalog = {"全部灯具": [{"label": "strip1"}, {"label": "strip2"}, {"label": "spot"}]}
+assert not incomplete_series("strip1", catalog, ["strip1"])
+assert incomplete_series("strip1", catalog, ["strip1", "strip2"])
+assert compare_with_fallback("test", {}, None, None, None, lambda: {
+    "target": None, "action": "clarify", "inference_ms": 11,
+})["inference_ms"] == 11
+"""
+    subprocess.run([sys.executable, "-I", "-B", "-c", code, str(tmp_path)], check=True,
+                   cwd=tmp_path, timeout=30)

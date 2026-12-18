@@ -13,11 +13,24 @@ TASK_MODULES = ("home_action_completeness.py", "home_power_speech_probe.py", "pa
 OBJECT_VIEWS = ("outside", "suffix", "boundary")
 OBJECT_MODULES = ("home_lamp_object_guard.py", "home_lamp_name_context.py", "home_lamp_object_contrasts.py")
 CHANNEL_MODULES = ("home_contact_review.py", "home_missed_contact_probe.py")
+NAMED_VIEWS = ("scope", *(f"{layer}_{view}" for layer in ("layer16", "layer24", "final")
+                          for view in POWER_VIEWS))
+NAMED_MODULES = (
+    "home_named_lamp_review.py", "home_named_lamp_power.py", "home_lamp_layer_review.py",
+    "home_family_review_cases.py", "home_group_shadow.py", "home_family_proposal_trial.py",
+    "home_group_contrasts.py", "home_group_scope_audit.py",
+)
+TASK_VIEWS = {
+    "channel_review": POWER_VIEWS,
+    "lamp_task_veto": POWER_VIEWS,
+    "lamp_object_review": OBJECT_VIEWS,
+    "named_lamp_review": NAMED_VIEWS,
+}
 
 
 def task_review(root, config):
     """Bind each task to its evaluated feature order before starting the scorer."""
-    enabled = [name for name in ("channel_review", "lamp_task_veto", "lamp_object_review") if name in config]
+    enabled = [name for name in TASK_VIEWS if name in config]
     if not enabled:
         return [], []
     if not config.get("room_history_package") or not config.get("power_review"):
@@ -27,6 +40,10 @@ def task_review(root, config):
         if "lamp_task_veto" not in enabled:
             raise ValueError("Object review requires lamp task review")
         modules += OBJECT_MODULES
+    if "named_lamp_review" in enabled:
+        if "lamp_object_review" not in enabled or config.get("reuse_room_prefix") is not True:
+            raise ValueError("Named lamp task review requires lamp object review and the room purpose module")
+        modules += NAMED_MODULES
     mounts, flags = [], []
     for module in modules:
         src = root / module
@@ -35,10 +52,10 @@ def task_review(root, config):
         mounts.append((src, f"/app/{module}", False))
     seen = set(config["power_review"].values())
     for name in enabled:
-        views = OBJECT_VIEWS if name == "lamp_object_review" else POWER_VIEWS
+        views = TASK_VIEWS[name]
         digests = config[name]
         if not isinstance(digests, dict) or set(digests) != set(views):
-            raise ValueError("Expected all three task review views")
+            raise ValueError(f"Expected all {len(views)} task review views for {name}")
         prefix = name.replace("_", "-")
         paths = []
         for view in views:
