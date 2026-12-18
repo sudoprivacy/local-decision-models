@@ -244,6 +244,7 @@ class Scorer:
     channel_readouts = None
     lamp_task_readouts = None
     lamp_object_models = None
+    named_lamp_models = None
 
     def __init__(self, args):
         from home_brightness_preview import BrightnessPreview
@@ -287,6 +288,14 @@ class Scorer:
                 raise ValueError("Contact and lamp task projections must be distinct")
             setattr(self, destination, load_task_views(paths or (), digests or ()))
             task_digests.update(digests)
+        paths = getattr(args, "named_lamp_review", None)
+        digests = getattr(args, "named_lamp_review_sha256", None)
+        if paths is not None or digests is not None:
+            if self.lamp_object_models is None:
+                raise ValueError("Named lamp review requires the original task and object reviews")
+            from home_named_lamp_review import load_bundle
+
+            self.named_lamp_models = load_bundle(paths, digests, task_digests)
         self.engine = None
         self.last_use = 0
         self.brightness = BrightnessPreview(args.demo_database)
@@ -600,6 +609,7 @@ class Scorer:
         elapsed = 0
         features = []
         purpose_review = False
+        named_review = None
         lamp_objects = getattr(self, "lamp_object_models", None)
         mentions = []
         active_pair = None
@@ -610,11 +620,18 @@ class Scorer:
 
             if (state, question, options) == purpose_question(text):
                 with capture_one(features, text, self.utterance_tokenizer):
-                    if lamp_objects is None:
-                        return choose(state, question, options, purpose=True)
-                    from home_lamp_object_guard import capture_lamp_object
+                    from contextlib import ExitStack
 
-                    with capture_lamp_object(text, self.utterance_tokenizer, mentions):
+                    with ExitStack() as stack:
+                        if named_review is not None:
+                            from home_lamp_layer_review import capture_review
+
+                            stack.enter_context(capture_review(self.engine.model, named_review.layers, features,
+                                                               text, self.utterance_tokenizer))
+                        if lamp_objects is not None:
+                            from home_lamp_object_guard import capture_lamp_object
+
+                            stack.enter_context(capture_lamp_object(text, self.utterance_tokenizer, mentions))
                         return choose(state, question, options, purpose=True)
             return choose(state, question, options, purpose=True)
 
@@ -687,6 +704,15 @@ class Scorer:
                     from home_room_request_purpose import select_purpose_action
                     purpose_review = self.power_veto is not None
                     pair_options = {"room_pair": pair_factory} if getattr(args, "reuse_room_prefix", False) else {}
+                    named_models = getattr(self, "named_lamp_models", None)
+                    if named_models is not None:
+                        from home_named_lamp_review import NamedLampReview
+
+                        if not (purpose_review and self.lamp_task_readouts and getattr(args, "relation_members", False)
+                                and getattr(args, "member_adapter", None) and getattr(args, "ground_room_panel", False)):
+                            raise ValueError("Named power review requires member, purpose and task models")
+                        named_review = NamedLampReview(text, room, *named_models)
+                        pair_options["named_review"] = named_review
                     if purpose_review and self.channel_readouts is not None:
                         from home_missed_contact_probe import review_missed_channel
 
@@ -760,7 +786,12 @@ class Scorer:
             if self.lamp_task_readouts is not None:
                 from home_action_completeness import review_lamp_advice
 
-                reviewed = review_lamp_advice(reviewed, features, self.lamp_task_readouts)
+                task_views = self.lamp_task_readouts
+                if named_review is not None:
+                    task_views = named_review.task_views(reviewed, task_views)
+                reviewed = review_lamp_advice(reviewed, features, task_views)
+                if named_review is not None:
+                    reviewed = named_review.check_support(reviewed)
             if lamp_objects is not None:
                 from home_lamp_object_guard import review_lamp_object
 
@@ -1083,6 +1114,9 @@ def main():
     parser.add_argument("--lamp-object-review", nargs=3, type=Path,
                         help="Review power and backlight objects with context, suffix and boundary projections")
     parser.add_argument("--lamp-object-review-sha256", nargs=3, help="Pinned lamp object digests in feature order")
+    parser.add_argument("--named-lamp-review", nargs=10, type=Path,
+                        help="Named scope, then three task projections for each of layers 16, 24 and final")
+    parser.add_argument("--named-lamp-review-sha256", nargs=10, help="Matching digests in the same order")
     parser.add_argument("--demo-database", type=Path, default=Path("/cache/brightness-preview.sqlite3"))
     parser.add_argument("--idle-seconds", type=int, default=900,
                         help="Seconds before releasing the checkpoint. Zero loads it at startup and keeps it resident.")
