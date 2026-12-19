@@ -155,12 +155,30 @@ def _network_sample(capture):
     return result
 
 
+def _entry_events(row):
+    """Split the browser's observed lead-in. Frame taps are not server spans."""
+    events = row["ws"]
+    if not isinstance(events, dict):
+        raise ValueError("invalid socket event timings")
+    keys = ("user_turn", "execution.state", "turn.started", "state_snapshot")
+    if not all(k in events for k in keys):
+        return None
+    sent, queued, started, snapshot = (_ms(events, key) for key in keys)
+    entry = _ms(row, "entry_ms")
+    if not sent <= queued <= started <= snapshot <= entry:
+        raise ValueError("out-of-order socket event timings")
+    return dict(enter_to_user_frame=sent, user_frame_to_execution=queued - sent,
+                execution_to_start=started - queued, start_to_snapshot=snapshot - started,
+                snapshot_to_plugin=entry - snapshot)
+
+
 def summarize(captures):
     buckets = {"query": [], "lamp_power": []}
     progress = {key: [] for key in buckets}
     ack_paint = []
     ack_render_lags = []
     initial_calls = {key: [] for key in buckets}
+    entry_events = {key: [] for key in buckets}
     before_send = []
     after_ack = []
     read_counts = []
@@ -179,6 +197,10 @@ def summarize(captures):
         for row in records:
             parts = segments(row, power=bool(writes))
             buckets[name].append(parts)
+            if "ws" in row:
+                entry = _entry_events(row)
+                if entry is not None:
+                    entry_events[name].append(entry)
             # Compare individual wall durations. These are overlapping calls,
             # not extra stages, and their launch timestamps may differ.
             metrics = row["metrics"]
@@ -232,6 +254,12 @@ def summarize(captures):
             "progress_under_1s": sum(t < 1000 for t in progress[name]),
             "enter_to_progress_median_ms": median(progress[name]) if progress[name] else None,
         }
+        if frames := entry_events[name]:
+            summary["entry_events"] = {
+                "count": len(frames),
+                "total_ms": sum(sum(entry.values()) for entry in frames),
+                "median_ms": {key: median(entry[key] for entry in frames) for key in frames[0]},
+            }
         if initial_calls[name]:
             reads, catalogs = zip(*initial_calls[name], strict=True)
             summary["initial_calls"] = {

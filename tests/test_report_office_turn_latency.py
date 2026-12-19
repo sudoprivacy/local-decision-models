@@ -258,3 +258,27 @@ def test_ack_progress_lag_only_counts_pairs_with_the_actual_display_event():
     assert result["ack_to_progress_median_ms"] == 53
     assert result["ack_progress_count"] == 2
     assert summarize([capture(a, writes=1)])["lamp_power"]["ack_to_progress_median_ms"] is None
+
+
+def test_entry_frames_partition_only_covered_turns_without_double_counting():
+    first, incomplete, last = query(), query(), power()
+    first["ws"] = {"user_turn": 19, "execution.state": 63, "turn.started": 106, "state_snapshot": 145}
+    incomplete["ws"] = {"user_turn": 7, "turn.started": 22}
+    last["ws"] = {key: 40 for key in first["ws"]}
+    result = summarize([capture(first, incomplete, query()), capture(last, writes=1)])
+    assert result["query"]["entry_events"] == dict(
+        count=1, total_ms=250,
+        median_ms=dict(enter_to_user_frame=19, user_frame_to_execution=44,
+                       execution_to_start=43, start_to_snapshot=39, snapshot_to_plugin=105),
+    )
+    assert result["query"]["elapsed_total_ms"] == 3150
+    assert result["lamp_power"]["entry_events"]["median_ms"]["snapshot_to_plugin"] == 210
+    assert "entry_events" not in summarize([capture(incomplete)])["query"]
+
+
+@pytest.mark.parametrize("bad", [None, -1, False, "140", 99, 251])
+def test_reject_bad_observed_snapshot_time(bad):
+    row = query()
+    row["ws"] = {"user_turn": 20, "execution.state": 60, "turn.started": 100, "state_snapshot": bad}
+    with pytest.raises(ValueError):
+        summarize([capture(row)])
