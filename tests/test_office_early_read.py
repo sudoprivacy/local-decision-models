@@ -67,6 +67,43 @@ class EarlyReadTests(unittest.IsolatedAsyncioTestCase):
                                                                      inference_ms=1)))
         self.send = self.enterContext(patch.object(p, "request_lamp", side_effect=AssertionError("unexpected write")))
 
+    def test_collection_timing_is_opt_in_and_time_limited(self):
+        import gc
+
+        observer = self.mod._collection_timings
+        marker = self.binding.with_name("office-lamp-collection-timing")
+        with patch.object(self.mod.threading, "Timer") as timer:
+            observer.arm()
+            self.assertNotIn(observer, gc.callbacks)
+            marker.touch()
+            with patch.object(self.mod.time, "time", return_value=marker.stat().st_mtime + 601):
+                observer.arm()
+            timer.assert_not_called()
+            try:
+                observer.arm()
+                observer.arm()
+                self.assertEqual(gc.callbacks.count(observer), 1)
+                timer.assert_called_once()
+                self.assertGreater(timer.call_args.args[0], 0)
+                self.assertLessEqual(timer.call_args.args[0], 600)
+                self.assertTrue(timer.return_value.daemon)
+                gc.collect(0)
+                self.assertGreaterEqual(observer.report(self.mod.time.time_ns() // 1_000_000)["collection_count_3s"], 1)
+                timer.call_args.args[1]()
+                self.assertNotIn(observer, gc.callbacks)
+                self.assertEqual(observer.report(5000), {})
+            finally:
+                observer.stop()
+
+    def test_only_recent_collection_durations_are_reported(self):
+        observer = self.mod._collection_timings
+        observer.armed = True
+        observer.spans.extend([(1000, 800000000, 2), (4600, 19000000, 1), (4830, 11000000, 0),
+                               (5100, 1000000000, 2)])
+        self.assertEqual(observer.report(5000), dict(collection_count_3s=2, collection_longest_ms=19,
+                                                     collection_end_before_entry_ms=400, collection_generation=1))
+        self.assertEqual(observer.report(8200), dict(collection_count_3s=0))
+
     async def prepare(self):
         await self.mw.abefore_model(self.state, self.runtime)
         slot = self.mod._early_read.slot

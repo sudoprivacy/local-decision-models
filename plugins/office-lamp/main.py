@@ -2349,9 +2349,76 @@ def room_read_reply(policy, snapshot, row, result):
     return chat_reply(f"{target} · {value}（网关读取时间 {snapshot['observed_at']}）", history_read=True)
 
 
+class _CollectionTimings:
+    """Opt-in wall spans for correlating server pauses with the same host's UI clock.
+
+    An operator can create an empty office-lamp-collection-timing marker beside
+    the server-owned binding before loading the plugin. It expires in ten
+    minutes. This never initiates a collection or adjusts the GC thresholds.
+    """
+
+    def __init__(self):
+        from collections import deque
+
+        self.spans = deque(maxlen=256)
+        self.started = None
+        self.armed = False
+
+    def arm(self):
+        import gc
+
+        config = os.environ.get("MOSSWORK_LAMP_BINDING", str(Path.home() / ".mosswork/office-lamp-binding.json"))
+        marker = Path(config).with_name("office-lamp-collection-timing")
+        try:
+            meta = marker.stat()
+        except OSError:
+            return
+        remaining = meta.st_mtime + 600 - time.time()
+        if self.armed or not 0 < remaining <= 600 or meta.st_size or not marker.is_file():
+            return
+        self.armed = True
+        gc.callbacks.append(self)
+        timer = threading.Timer(remaining, self.stop)
+        timer.daemon = True
+        try:
+            timer.start()
+        except RuntimeError:
+            self.stop()
+
+    def stop(self):
+        import gc
+
+        if self in gc.callbacks:
+            gc.callbacks.remove(self)
+        self.armed = False
+
+    def __call__(self, phase, info):
+        if phase == "start":
+            self.started = time.perf_counter_ns()
+        elif phase == "stop" and self.started is not None:
+            elapsed = time.perf_counter_ns() - self.started
+            self.started = None
+            self.spans.append((time.time_ns() // 1_000_000, elapsed, info["generation"]))
+
+    def report(self, entry):
+        if not self.armed:
+            return {}
+        spans = [s for s in self.spans.copy() if 0 <= entry - s[0] <= 3000]
+        result = {"collection_count_3s": len(spans)}
+        if spans:
+            ended, elapsed, generation = max(spans, key=lambda s: s[1])
+            result.update(collection_longest_ms=round(elapsed / 1e6), collection_end_before_entry_ms=entry - ended,
+                          collection_generation=generation)
+        return result
+
+
+_collection_timings = _CollectionTimings()
+
+
 def route_room(request, policy, text, message, history, booking_context=None):
     started = time.perf_counter()
     phases = {"entered_at_ms": time.time_ns() // 1_000_000}
+    phases.update(_collection_timings.report(phases["entered_at_ms"]))
     timings = {}
     reply = _route_room_with_receipt(request, policy, text, message, history, timings, phases, started, booking_context)
     if isinstance(reply, ModelResponse) and reply.result and isinstance(reply.result[0], AIMessage):
@@ -3569,4 +3636,5 @@ class LampTurn(AgentMiddleware):
 
 
 def setup(ctx):
+    _collection_timings.arm()
     ctx.middleware(LampTurn(ctx), priority=100)
