@@ -138,3 +138,30 @@ def test_listener_must_complete_on_a_restored_power_run():
                 {"records": [query()], "hardware_writes": 0}):
         with pytest.raises(ValueError):
             summarize([{**data, **bad}])
+
+
+def test_count_only_sampled_turns_and_leave_observation_gaps_visible():
+    data = capture(query(), query())
+    traffic = dict(http=5, ws=2, off_host=1)
+    data["traffic"] = traffic
+    other = {**capture(query()), "traffic": dict(http=9, ws=3, off_host=0)}
+    data["records"][0]["sample"] = dict(samples=6, gap=41, links={"model_link_ssh": 5, "private": 2})
+    data["records"][1]["sample"] = dict(samples=9, gap=34, links={"web_loop_peer": 9})
+    result = summarize([data, other, capture(query())])
+    assert result["network"] == dict(browser_http=14, browser_ws=5, browser_off_host=1,
+                                     samples=15, sampled_turns=2, link_local_model_ssh=5,
+                                     max_gap_ms=41, browser_captures=2)
+    assert "private" not in json.dumps(result)
+    assert "network" not in summarize([capture(query())])
+
+
+@pytest.mark.parametrize("bad", [
+    {"samples": 0}, {"gap": -2}, {"links": {"model_link_ssh": 11}},
+    {"links": {"other": False}}, {"links": None},
+])
+def test_reject_invalid_network_measurements(bad):
+    row = query()
+    row["sample"] = {**dict(samples=10, gap=25, links={}), **bad}
+    data = {**capture(row), "traffic": dict(http=5, ws=2, off_host=0)}
+    with pytest.raises(ValueError):
+        summarize([data])

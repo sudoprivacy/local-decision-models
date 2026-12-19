@@ -85,11 +85,38 @@ def _listener_pairs(capture):
     return pairs
 
 
+def _network_sample(capture):
+    """Describe only observed endpoints. A sample gap can hide a short connection."""
+    traffic = capture["traffic"]
+    rows = capture["records"]
+    http, ws, other = (_ms(traffic, k) for k in ("http", "ws", "off_host"))
+    if not http or not ws or other > http + ws or capture.get("monitor_error"):
+        raise ValueError("invalid office network capture")
+    result = dict(browser_http=http, browser_ws=ws, browser_off_host=other, sampled_turns=0,
+                  samples=0, link_local_model_ssh=0, max_gap_ms=0)
+    if not any("sample" in r for r in rows):
+        return result
+    for row in rows:
+        sample = row.get("sample")
+        if not isinstance(sample, dict) or not isinstance(sample.get("links"), dict):
+            raise ValueError("incomplete network samples")
+        n, gap = _ms(sample, "samples"), _ms(sample, "gap")
+        links = sample["links"]
+        if not n or not gap or any(_ms(links, k) > n for k in links):
+            raise ValueError("invalid network samples")
+        result["sampled_turns"] += 1
+        result["samples"] += n
+        result["link_local_model_ssh"] += links.get("model_link_ssh", 0)
+        result["max_gap_ms"] = max(result["max_gap_ms"], gap)
+    return result
+
+
 def summarize(captures):
     buckets = {"query": [], "lamp_power": []}
     progress = {key: [] for key in buckets}
     ack_paint = []
     paired = []
+    networks = []
     for capture in captures:
         records = capture["records"]
         writes = _ms(capture, "hardware_writes")
@@ -117,6 +144,8 @@ def summarize(captures):
             if not writes or not isinstance(capture.get("notification"), dict):
                 raise ValueError("missing power listener result")
             paired.extend(_listener_pairs(capture))
+        if "traffic" in capture or any("sample" in row for row in records):
+            networks.append(_network_sample(capture))
     result = {}
     for name, rows in buckets.items():
         if not rows:
@@ -148,6 +177,11 @@ def summarize(captures):
                     "same_millisecond": differences.count(0),
                 }
         result[name] = summary
+    if networks:
+        result["network"] = {
+            "browser_captures": len(networks),
+            **{k: (max if k == "max_gap_ms" else sum)(n[k] for n in networks) for k in networks[0]},
+        }
     if not result:
         raise ValueError("no captures")
     return result
