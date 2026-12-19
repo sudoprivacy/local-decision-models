@@ -155,9 +155,11 @@ def _network_sample(capture):
     return result
 
 
-def _entry_events(row):
+def _entry_events(row, source):
     """Split the browser's observed lead-in. Frame taps are not server spans."""
-    events = row["ws"]
+    events = row[source]
+    if source == "edge" and not _ms(row, "calibrated"):
+        raise ValueError("missing Edge handshake clock")
     if not isinstance(events, dict):
         raise ValueError("invalid socket event timings")
     keys = ("user_turn", "execution.state", "turn.started", "state_snapshot")
@@ -178,7 +180,10 @@ def summarize(captures):
     ack_paint = []
     ack_render_lags = []
     initial_calls = {key: [] for key in buckets}
-    entry_events = {key: [] for key in buckets}
+    # Playwright can report queued CDP events tens of milliseconds after
+    # the browser's own timestamp. Never pool those clocks across captures.
+    entry_events = {key: {"ws": [], "edge": []} for key in buckets}
+    sent_offsets = {key: [] for key in buckets}
     before_send = []
     after_ack = []
     read_counts = []
@@ -197,10 +202,15 @@ def summarize(captures):
         for row in records:
             parts = segments(row, power=bool(writes))
             buckets[name].append(parts)
-            if "ws" in row:
-                entry = _entry_events(row)
-                if entry is not None:
-                    entry_events[name].append(entry)
+            incoming = {}
+            for source in ("ws", "edge"):
+                if source in row:
+                    entry = _entry_events(row, source)
+                    if entry is not None:
+                        entry_events[name][source].append(entry)
+                        incoming[source] = entry["enter_to_user_frame"]
+            if len(incoming) == 2:
+                sent_offsets[name].append(incoming["ws"] - incoming["edge"])
             # Compare individual wall durations. These are overlapping calls,
             # not extra stages, and their launch timestamps may differ.
             metrics = row["metrics"]
@@ -254,12 +264,17 @@ def summarize(captures):
             "progress_under_1s": sum(t < 1000 for t in progress[name]),
             "enter_to_progress_median_ms": median(progress[name]) if progress[name] else None,
         }
-        if frames := entry_events[name]:
-            summary["entry_events"] = {
+        for source, key in (("ws", "entry_events"), ("edge", "browser_entry_events")):
+            frames = entry_events[name][source]
+            if not frames:
+                continue
+            summary[key] = {
                 "count": len(frames),
                 "total_ms": sum(sum(entry.values()) for entry in frames),
                 "median_ms": {key: median(entry[key] for entry in frames) for key in frames[0]},
             }
+        if offsets := sent_offsets[name]:
+            summary["send_callback_lag"] = {"pairs": len(offsets), "median_ms": median(offsets)}
         if initial_calls[name]:
             reads, catalogs = zip(*initial_calls[name], strict=True)
             summary["initial_calls"] = {

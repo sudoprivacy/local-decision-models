@@ -282,3 +282,27 @@ def test_reject_bad_observed_snapshot_time(bad):
     row["ws"] = {"user_turn": 20, "execution.state": 60, "turn.started": 100, "state_snapshot": bad}
     with pytest.raises(ValueError):
         summarize([capture(row)])
+
+
+def test_edge_network_time_and_observer_lag_use_different_samples():
+    first, second, historical = query(), query(), query()
+    observed = {"user_turn": 49, "execution.state": 71, "turn.started": 102, "state_snapshot": 120}
+    browser = dict(observed, user_turn=3)
+    first.update(ws=observed, edge=browser, calibrated=1)
+    second.update(edge=dict(browser, user_turn=1), calibrated=2)
+    historical["ws"] = dict(observed, user_turn=31)
+    report = summarize([capture(first, second, historical)])["query"]
+    assert report["entry_events"]["median_ms"]["enter_to_user_frame"] == 40
+    assert report["browser_entry_events"]["median_ms"]["enter_to_user_frame"] == 2
+    assert report["send_callback_lag"] == {"pairs": 1, "median_ms": 46}
+    assert report["elapsed_total_ms"] == 3150
+    assert report["stage_total_ms"]["to_plugin"] == 750
+
+
+@pytest.mark.parametrize("calibrated", [0, -1, False])
+def test_edge_intervals_require_a_handshake_clock(calibrated):
+    row = query()
+    row.update(edge={"user_turn": 4, "execution.state": 70, "turn.started": 100, "state_snapshot": 150},
+               calibrated=calibrated)
+    with pytest.raises(ValueError):
+        summarize([capture(row)])
