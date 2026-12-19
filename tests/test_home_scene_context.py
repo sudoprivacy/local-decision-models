@@ -281,3 +281,79 @@ def test_speech_veto_prevents_reconsideration_without_extra_forward(monkeypatch)
     assert result["action"] == "clarify_scene" and result["scene_id"] is None
     assert result["executed"] is False and result["inference_ms"] == 30
     obj.request_purpose.assert_not_called()
+
+
+@pytest.mark.parametrize("purpose", ["operate", "hold", "text", "help", "read", "rule", "undo_latest",
+                                      "undo_named", "clarify"])
+def test_missing_name_needs_grounded_object_and_standalone_purpose(monkeypatch, purpose):
+    # Even if the scene mention is explicit, retain the original device fallback
+    # when the independent purpose decision conflicts with immediate execution.
+    finish = CHECK if purpose == "operate" else ["devices"]
+    obj, _ = setup(monkeypatch, 3, [[True], [None], finish], purpose)
+    obj.scene_context = (None,) * 4
+    monkeypatch.setattr(ctx, "discussion_veto", lambda *_: False)
+    original = obj.option_votes.side_effect
+
+    def respond(specs, role):
+        if len(specs) < 4 or "已登记的场景名称" not in specs[-1][0]:
+            return original(specs, role)
+        assert all(RAW in state.values() for state, _, _ in specs)
+        assert specs[-1][0]["已登记的场景名称"] == TITLE
+        assert set(specs[-1][2]) == {"saved", "devices", "other"}
+        if role == "default":
+            assert len(specs) == 5 and TITLE in specs[1][2] and None in specs[1][2]
+            return iter([*CHECK, "saved"]), 12
+        assert role == "purpose" and len(specs) == 4
+        return iter(["operate", "start", "start", "saved"]), 13
+
+    obj.option_votes.side_effect = respond
+    result = obj.registered_scene(RAW, CATALOG)
+    assert result["action"] == ("run_scene" if purpose == "operate" else "delegate")
+    assert result["scene_id"] == ("outdoor" if purpose == "operate" else None)
+    assert result["executed"] is False and result["inference_ms"] == 72
+    obj.request_purpose.assert_called_once_with(RAW)
+
+
+@pytest.mark.parametrize("role,idx,wrong", [
+    ("default", 0, "relate"), ("default", 1, TITLE + "灯"), ("default", 2, "other"),
+    ("default", 3, "changed"), ("default", 4, "devices"), ("default", 4, hp.TiedDecision),
+    ("purpose", 0, "hold"), ("purpose", 1, "other"), ("purpose", 2, "other"),
+    ("purpose", 3, "devices"), ("purpose", 3, hp.TiedDecision),
+])
+def test_disagreement_cannot_expand_a_device_command(monkeypatch, role, idx, wrong):
+    raw = "把" + TITLE + "的灯打开"
+    obj, _ = setup(monkeypatch, 3, [[True], [None], ["devices"]], raw=raw)
+    obj.scene_context = (None,) * 4
+    monkeypatch.setattr(ctx, "discussion_veto", lambda *_: False)
+    original = obj.option_votes.side_effect
+
+    def respond(specs, mode):
+        if len(specs) < 4:
+            return original(specs, mode)
+        assert all(raw in state.values() for state, _, _ in specs)
+        votes = [*CHECK, "saved"] if mode == "default" else ["operate", "start", "start", "saved"]
+        if mode == role:
+            votes[idx] = wrong
+
+        def choose():
+            for item in votes:
+                if item is hp.TiedDecision:
+                    raise hp.TiedDecision(0)
+                yield item
+        return choose(), 11
+
+    obj.option_votes.side_effect = respond
+    result = obj.registered_scene(raw, CATALOG)
+    assert result["action"] == "delegate" and result["scene_id"] is None
+    assert result["inference_ms"] == (41 if role == "default" else 52)
+    obj.request_purpose.assert_not_called()
+
+
+@pytest.mark.parametrize("veto,ballots,name", [(True, 3, None), (False, 2, None), (False, 3, hp.TiedDecision)])
+def test_missing_name_review_skips_discussion_weak_intent_and_ties(monkeypatch, veto, ballots, name):
+    obj, _ = setup(monkeypatch, ballots, [[True], [name], ["devices"]])
+    obj.scene_context = (None,) * 4
+    monkeypatch.setattr(ctx, "discussion_veto", lambda *_: veto)
+    obj.review_scene_referent = Mock(side_effect=AssertionError("unexpected review"))
+    assert obj.registered_scene(RAW, CATALOG)["action"] == "delegate"
+    obj.review_scene_referent.assert_not_called()

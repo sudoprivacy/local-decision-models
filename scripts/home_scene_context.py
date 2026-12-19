@@ -68,7 +68,29 @@ def rescue_eligible(text, scenes, route, votes, ballots):
             and text.count(scenes[0]["name"]) == 1 and text != scenes[0]["name"] and ballots == 3)
 
 
-def contextual_route(scorer, text, scenes, choose, choose_intent):
+def referent_questions(text, title):
+    """Distinguish naming a whole scene from describing a device within it."""
+    from home_room_request_purpose import purpose_question, scene_command_review
+
+    _, purpose, labels = purpose_question(text)
+    state = {"用户原话": text, "已登记的场景名称": title}
+    subject = (state, "用户现在要求实际操作的对象是什么？",
+               {"saved": "原话点名的已登记整套场景「" + title + "」", "devices": "直接要求操作的设备或设备组",
+                "other": "要求不完整、含有例外、说的是别的版本、不是立即执行或没有明确目标"})
+    checks = scene_command_review(text, title)
+    if not checks:
+        raise ValueError("A single full scene mention is required")
+    return [*checks, subject], [
+        (state, purpose, labels),
+        (state, "当前用户是否直接要求现在启动已登记的整套场景？",
+         {"start": "现在按原样运行", "other": "其他，包括提问、引用、否定、预约、取消、条件和额外要求"}),
+        (state, "用户要求的是现在按登记方案操作，还是试验、讨论或另作安排？",
+         {"other": "试用、预演、转述、说明、延后、取消、不同版本或者不确定", "start": "本人现在要求按登记的原方案实际启动"}),
+        subject,
+    ]
+
+
+def contextual_route(scorer, text, scenes, choose, choose_intent, *, resolve_name=None):
     """Return a proposal only. The employee plugin still verifies purpose, scope and each action."""
     from home_registered_scene import scene_route
 
@@ -83,8 +105,19 @@ def contextual_route(scorer, text, scenes, choose, choose_intent):
         answers.append(result)
         return result, elapsed
 
-    def pick(*args):
-        result, elapsed = choose(*args)
+    def pick(state, question, options):
+        result, elapsed = choose(state, question, options)
+        # Only reconsider the unresolved *name* ballot before the generic
+        # device/unclear fallback. Never rewrite a completed device decision.
+        model = scorer.scene_context
+        if (result is None and resolve_name is not None and len(answers) == 1 and answers[0] is True
+                and set(options) == {scenes[0]["id"], None} and len(observations) == 1
+                and isinstance(model, tuple) and len(model) == 4
+                and readout(observations[0], model) == 3 and not discussion_veto(observations[0], model)):
+            accepted, extra = resolve_name()
+            elapsed += extra
+            if accepted:
+                result = scenes[0]["id"]
         answers.append(result)
         return result, elapsed
 

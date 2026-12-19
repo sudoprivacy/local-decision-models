@@ -474,7 +474,13 @@ class Scorer:
         if contextual:
             from home_scene_context import contextual_route, reconsider
 
-            action, scene_id, elapsed, ballots, candidate = contextual_route(self, text, scenes, pick, intent)
+            def resolve_name():
+                if tied:
+                    return False, 0
+                return self.review_scene_referent(text, scenes[0]["name"])
+
+            action, scene_id, elapsed, ballots, candidate = contextual_route(
+                self, text, scenes, pick, intent, resolve_name=resolve_name)
         else:
             action, scene_id, elapsed = scene_route(text, scenes, pick, choose_intent=intent)
         if (action == "run_scene" and intent_role == "scene_intent"
@@ -492,6 +498,28 @@ class Scorer:
         return {"mode": "advice", "model": MODEL, "revision": catalog["revision"], "scene_id": scene_id,
                 "action": action,
                 "inference_ms": elapsed, "executed": False}
+
+    def review_scene_referent(self, text, title):
+        """A missing name needs an exact span and consistent object and purpose votes."""
+        from home_scene_context import referent_questions
+
+        primary, secondary = referent_questions(text, title)
+        votes, elapsed = self.option_votes(primary, "default")
+        expected = ["direct", title, "run"]
+        if len(primary) == 5:
+            expected.append("plain")
+        try:
+            if list(votes) != [*expected, "saved"]:
+                return False, elapsed
+            votes, extra = self.option_votes(secondary, "purpose")
+            elapsed += extra
+            if list(votes) != ["operate", "start", "start", "saved"]:
+                return False, elapsed
+        except TiedDecision:
+            return False, elapsed
+        # A contextual vote cannot overrule a standalone hold or a booking.
+        answer = self.request_purpose(text)
+        return answer["purpose"] == "operate", elapsed + answer["inference_ms"]
 
     def review_scene_command(self, text, title, *, strict=False, review_type=False):
         """Veto only. Never infer a missing target, promote a delegation or dispatch a scene."""
