@@ -161,6 +161,65 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
         log.begin(scope, "unfinished", "do something")
         self.assertEqual(log.observed(scope, "again", (*turns, "next"), labels), ({}, None))
 
+    def test_one_connection_per_turn_commits_before_device_io_and_closes_on_all_returns(self):
+        import sqlite3
+        from contextlib import closing
+        from importlib import import_module
+
+        g = self.route.__globals__
+        log = import_module("office_middleware_test.room_power_history")
+        policy = dict(actor="test-user", thread="test-thread", room_lamp_control=True, web_score_key_file="fixture")
+        connect = sqlite3.connect
+        opened = []
+
+        def track(path, *args, **kwargs):
+            db = connect(path, *args, **kwargs)
+            opened.append(db)
+            return db
+
+        def check_pending(*_):
+            self.assertFalse(opened[-1].in_transaction)
+            with closing(connect(log._database(), timeout=0)) as peer, peer:
+                peer.execute("BEGIN EXCLUSIVE")
+                self.assertEqual(peer.execute("SELECT status FROM room_power_history").fetchone(), ("pending",))
+            return False
+
+        with patch.object(sqlite3, "connect", track), patch.dict(g, registered_model=check_pending):
+            g["route_room"](None, policy, "read", "a", [])
+            self.assertEqual(len(opened), 1)
+            self.assertIn("已受理", g["route_room"](None, policy, "read", "a", []).result[0].content)
+            self.assertIn("无法匹配", g["route_room"](None, policy, "changed", "a", []).result[0].content)
+            with patch.dict(g, registered_model=unittest.mock.Mock(side_effect=RuntimeError("interrupted"))):
+                with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                    g["route_room"](None, policy, "new", "b", [])
+        self.assertEqual(len(opened), 4)
+        for db in opened:
+            with self.assertRaises(sqlite3.ProgrammingError):
+                db.execute("SELECT 1")
+        self.assertEqual(log.begin(policy, "b", "new"), "pending")
+
+    def test_turn_reads_new_commits_and_does_not_leak_review_row_factory(self):
+        from importlib import import_module
+
+        log = import_module("office_middleware_test.room_power_history")
+        review = import_module("office_middleware_test.lamp_review")
+        scope = dict(actor="test-user", thread="test-thread")
+        with log.open_turn() as db:
+            self.assertIsNone(log.begin(scope, "before", "state", connection=db))
+            log.finish(scope, "before", "read", connection=db)
+            self.assertIsNone(review.lookup(scope, "choice", connection=db))
+            review.lookup(scope, "choice", offer={"test": True})
+            self.assertEqual(review.lookup(scope, "choice", connection=db)["status"], "pending")
+            self.assertIsNone(db.row_factory)
+            log.begin(scope, "lamp", "on")
+            log.finish(scope, "lamp", ("power", "a", False, True))
+            events, target = log.observed(scope, "after", ["lamp"], {"a": "lamp A"}, connection=db)
+            self.assertEqual(target, "lamp A")
+            self.assertEqual(events["lamp A"][0], "lamp")
+            self.assertFalse(db.in_transaction)
+            log.begin(scope, "next", "change")
+            self.assertEqual(log.observed(scope, "after", ["lamp"], {"a": "lamp A"}, connection=db), ({}, None))
+
     def test_room_history_will_not_infer_order_of_overlapping_writes(self):
         from importlib import import_module
 

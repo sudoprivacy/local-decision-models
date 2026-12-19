@@ -1931,11 +1931,12 @@ def adjustment_help(row, about):
     return f"请说明想了解{name}的哪项操作。"
 
 
-def current_room_history(policy, snapshot, message, history):
+def current_room_history(policy, snapshot, message, history, *, connection=None):
     from . import room_power_history
 
     history_ids = dict.fromkeys(field_message_id(m) for m in history if isinstance(m, HumanMessage) and m.id)
-    return room_power_history.observed(policy, message, history_ids, history_bindings(policy, snapshot))
+    return room_power_history.observed(policy, message, history_ids, history_bindings(policy, snapshot),
+                                       connection=connection)
 
 
 # Remember only wire compatibility. Every request still gets a fresh score.
@@ -2200,7 +2201,7 @@ def route_room(request, policy, text, message, history, booking_context=None):
 
 
 def _route_room_with_receipt(request, policy, text, message, history, timings, phases, started, booking_context):
-    from . import lamp_review, room_power_history
+    from . import room_power_history
 
     power_control = bool(policy.get("web_score_key_file")) and (
         policy.get("room_lamp_control") is True or policy.get("room_named_lamp_control") is True)
@@ -2208,27 +2209,42 @@ def _route_room_with_receipt(request, policy, text, message, history, timings, p
     if not (power_control or property_control):
         return _route_room(request, policy, text, message, history, False, timings, phases, started, booking_context)
     try:
-        previous = room_power_history.begin(policy, message, text)
+        turn = room_power_history.open_turn()
+    except (OSError, sqlite3.Error):
+        return chat_reply("无法匹配本次员工消息与现场回执记录。")
+    with turn as connection:
+        return _registered_room(request, policy, text, message, history, power_control, timings, phases, started,
+                                booking_context, connection)
+
+
+def _registered_room(request, policy, text, message, history, power_control, timings, phases, started, booking_context,
+                     connection):
+    from . import lamp_review, room_power_history
+
+    try:
+        previous = room_power_history.begin(policy, message, text, connection=connection)
         if previous == "booking":
             return office_booking.BookingTurn(policy, text, message, history)
         if previous in ("power", "restored"):
             return chat_reply("已处理这条员工消息，原操作已有网关确认及读回。")
         if previous == "read":
             return chat_reply("这条员工消息已处理，未改变设备。")
-        if previous in ("pending", "boundary") and lamp_review.lookup(policy, message) is None:
+        if previous in ("pending", "boundary") and lamp_review.lookup(
+                policy, message, connection=connection) is None:
             return chat_reply("这条员工消息已受理，请核对原回执。")
     except (OSError, ValueError, sqlite3.Error):
         return chat_reply("无法匹配本次员工消息与现场回执记录。")
-    reply = _route_room(request, policy, text, message, history, power_control, timings, phases, started, booking_context)
+    reply = _route_room(request, policy, text, message, history, power_control, timings, phases, started,
+                        booking_context, connection=connection)
     if isinstance(reply, office_booking.BookingTurn):
-        room_power_history.finish(policy, message, "booking")
+        room_power_history.finish(policy, message, "booking", connection=connection)
         return reply
     msg = reply.result[0]
     extra = dict(msg.additional_kwargs)
     event = extra.pop("room_power_event", None)
     msg = msg.model_copy(update={"additional_kwargs": extra})
     try:
-        room_power_history.finish(policy, message, event)
+        room_power_history.finish(policy, message, event, connection=connection)
     except (OSError, ValueError, sqlite3.Error):
         msg = msg.model_copy(update={"content": msg.content + "\n本机未能登记本次结果，后续恢复需核对现场回执。"})
     reply.result[0] = msg
@@ -2236,10 +2252,10 @@ def _route_room_with_receipt(request, policy, text, message, history, timings, p
 
 
 def _route_room(request, policy, text, message, history, with_history, timings, phases, started, booking_context,
-                *, independent_request=False):
+                *, independent_request=False, connection=None):
     from . import lamp_review
 
-    saved = lamp_review.lookup(policy, message)
+    saved = lamp_review.lookup(policy, message, connection=connection)
     if saved is not None:
         return finish_review(request, policy, message, text, history, saved)
     groups_enabled = policy.get("room_batch_control") is True
@@ -2277,7 +2293,8 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
             return chat_reply("已识别为未来规则，当前连接尚未支持自动化规则。", history_read=True)
         return chat_reply(snapshot)
     try:
-        events, latest = current_room_history(policy, snapshot, message, history) if with_history else (None, None)
+        events, latest = (current_room_history(policy, snapshot, message, history, connection=connection)
+                          if with_history else (None, None))
         context = room_capability_context(policy, text)
         result = timed_call(timings, "room_model", score_initial_room, request, snapshot, text, catalog_vote,
                             require_groups=groups_enabled,
@@ -2295,7 +2312,7 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
                 if not room_sample_current(snapshot):
                     # The mentor may have taken longer than the observation is valid.
                     return _route_room(request, policy, text, message, history, with_history, timings, phases,
-                                       started, booking_context, independent_request=True)
+                                       started, booking_context, independent_request=True, connection=connection)
             elif booking is not None:
                 if isinstance(booking, office_booking.BookingTurn):
                     booking.room = snapshot

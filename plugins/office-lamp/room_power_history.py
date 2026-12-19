@@ -1,6 +1,6 @@
 """Project confirmed employee-room power transitions into the residential scorer's context."""
 
-from contextlib import closing
+from contextlib import closing, nullcontext
 import json
 import os
 import sqlite3
@@ -9,10 +9,15 @@ from pathlib import Path
 from .lamp_review import _database, raw_digest
 
 
-def begin(policy, message, text):
+def open_turn():
+    """Own one connection for a single plugin call. Never span I/O with a transaction."""
     path = _database()
     path.parent.mkdir(parents=True, exist_ok=True)
-    with closing(sqlite3.connect(path)) as db, db:
+    return closing(sqlite3.connect(path))
+
+
+def begin(policy, message, text, *, connection=None):
+    with (nullcontext(connection) if connection is not None else open_turn()) as db, db:
         db.execute("""CREATE TABLE IF NOT EXISTS room_power_history (
             actor TEXT NOT NULL, thread TEXT NOT NULL, message TEXT NOT NULL, digest TEXT NOT NULL,
             status TEXT NOT NULL, binding TEXT, power_before INTEGER, power_after INTEGER,
@@ -28,7 +33,7 @@ def begin(policy, message, text):
         return None if inserted else status
 
 
-def finish(policy, message, event):
+def finish(policy, message, event, *, connection=None):
     key = policy["actor"], policy["thread"], message
     status, binding, before, after = "boundary", None, None, None
     if event in ("read", "booking"):
@@ -38,7 +43,7 @@ def finish(policy, message, event):
         if (status not in ("power", "restored") or not isinstance(binding, str) or not binding
                 or type(before) is not bool or type(after) is not bool or before == after):
             raise ValueError("Invalid confirmed field transition")
-    with closing(sqlite3.connect(_database())) as db, db:
+    with (nullcontext(connection) if connection is not None else open_turn()) as db, db:
         db.execute("BEGIN IMMEDIATE")
         if status in ("power", "restored"):
             # Submission order cannot establish physical order for overlapping writes.
@@ -52,12 +57,12 @@ def finish(policy, message, event):
             WHERE actor=? AND thread=? AND message=? AND status='pending'""", (status, binding, before, after, *key))
 
 
-def observed(policy, message, history_ids, labels):
+def observed(policy, message, history_ids, labels, *, connection=None):
     """Expose only state pairs. Private bindings and source messages stay on the web host."""
     events = {}
     seen = set()
     latest = None
-    with closing(sqlite3.connect(_database())) as db:
+    with (nullcontext(connection) if connection is not None else open_turn()) as db:
         rows = db.execute("""SELECT message,status,binding,power_before,power_after FROM room_power_history
             WHERE actor=? AND thread=? AND message<>? AND status NOT IN ('read','booking') ORDER BY rowid DESC""",
                           (policy["actor"], policy["thread"], message))

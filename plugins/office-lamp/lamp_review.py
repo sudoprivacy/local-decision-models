@@ -1,6 +1,6 @@
 """Bind a native MossWork confirmation to one employee, message and frozen proposal."""
 
-from contextlib import closing
+from contextlib import closing, nullcontext
 import hashlib
 import json
 import os
@@ -17,20 +17,23 @@ def _database():
     return base / "LocalDecisionModels" / "office-lamp-reviews.sqlite3"
 
 
-def lookup(policy, message, *, offer=None):
+def lookup(policy, message, *, offer=None, connection=None):
     path = _database()
-    if offer is None and not path.exists():
-        return None
-    path.parent.mkdir(parents=True, exist_ok=True)
+    if connection is None:
+        if offer is None and not path.exists():
+            return None
+        path.parent.mkdir(parents=True, exist_ok=True)
     key = policy["actor"], policy["thread"], message
-    with closing(sqlite3.connect(path, timeout=5)) as db, db:
-        db.row_factory = sqlite3.Row
+    lease = nullcontext(connection) if connection is not None else closing(sqlite3.connect(path, timeout=5))
+    with lease as db, db:
         db.execute("CREATE TABLE IF NOT EXISTS reviews (actor TEXT, thread TEXT, message TEXT, "
                    "offer TEXT NOT NULL, created REAL NOT NULL, status TEXT NOT NULL, PRIMARY KEY(actor,thread,message))")
         if offer is not None:
             db.execute("INSERT INTO reviews VALUES (?,?,?,?,?,'pending') ON CONFLICT DO NOTHING",
                        (*key, json.dumps(offer, ensure_ascii=False), time.time()))
-        return db.execute("SELECT offer,created,status FROM reviews WHERE actor=? AND thread=? AND message=?", key).fetchone()
+        cursor = db.execute("SELECT offer,created,status FROM reviews WHERE actor=? AND thread=? AND message=?", key)
+        cursor.row_factory = sqlite3.Row
+        return cursor.fetchone()
 
 
 def interactive():
