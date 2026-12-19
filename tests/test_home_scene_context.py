@@ -54,7 +54,7 @@ def setup(monkeypatch, votes, answers, purpose="operate", raw=RAW):
 
     obj.option_votes = Mock(side_effect=score)
     monkeypatch.setattr(ctx, "capture", capture)
-    monkeypatch.setattr(ctx, "readout", Mock(return_value=votes))
+    monkeypatch.setattr(ctx, "assess", Mock(return_value=(votes, False)))
     return obj, observed
 
 
@@ -193,6 +193,38 @@ def test_unresolved_title_cannot_be_filled_by_a_type_vote(monkeypatch):
     obj, _ = setup(monkeypatch, 3, votes, raw=raw)
     result = obj.registered_scene(raw, CATALOG)
     assert result["action"] == "clarify_scene" and result["executed"] is False
+    obj.request_purpose.assert_not_called()
+
+
+@pytest.mark.parametrize("last,expected", [
+    ([0, 0, 1, 0, -1], True),
+    ([0, 0, 1, 0, 0], False),
+    ([0, 0, 1, 0, 1], False),
+    ([0, 1, 1, 0, -1], False),
+    ([0, 0, 1, 2, -1], False),
+    ([2, 0, 1, 0, -1], False),
+])
+def test_partial_scope_requires_all_layers_and_the_binary_veto(last, expected):
+    features = np.ones((3, 5, 1), dtype=np.float32)
+    weights = np.zeros((3, 5, 5), dtype=np.float32)
+    weights[:2, 0] = [0, 0, 1, 0, -1]
+    weights[2, 0] = last
+    model = np.zeros_like(features), weights
+    assert ctx.assess(features, model) == (0, expected)
+    assert ctx.readout(features, model) == 0
+
+
+@pytest.mark.parametrize("choices", [[[False]], [[True], [None], ["devices"]]])
+@pytest.mark.parametrize("partial", [True, False])
+def test_partial_scope_can_only_request_clarification(monkeypatch, choices, partial):
+    raw = f"运行{TITLE}，保持帘子现在的位置"
+    obj, observed = setup(monkeypatch, 0, choices, raw=raw)
+    ctx.assess.return_value = (0, partial)
+    result = obj.registered_scene(raw, CATALOG)
+    assert result["action"] == ("clarify_scene" if partial else "delegate")
+    assert result["scene_id"] is None and result["executed"] is False
+    assert result["inference_ms"] == len(choices) * 10
+    assert len(observed) == 1 and obj.option_votes.call_count == len(choices)
     obj.request_purpose.assert_not_called()
 
 

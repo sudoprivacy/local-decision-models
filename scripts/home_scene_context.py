@@ -27,6 +27,12 @@ def load_context(path, digest):
 
 
 def readout(features, model):
+    """Return the original immediate-action count for offline comparisons."""
+    return assess(features, model)[0]
+
+
+def assess(features, model):
+    """Keep unanimous partial-scene evidence from the same intent pass."""
     center, weights = model
     if (center.ndim != 3 or center.shape[:2] not in ((3, 3), (3, 5)) or np.shape(features) != center.shape
             or weights.shape != (3, center.shape[-1] * center.shape[1], 5)):
@@ -36,7 +42,12 @@ def readout(features, model):
     if not np.isfinite(scale).all() or np.any(scale <= 1e-9):
         raise ValueError("Degenerate scene features")
     view = (x / scale).reshape(3, -1)
-    return vote((view[:, None, :] @ weights)[:, 0])
+    scores = (view[:, None, :] @ weights)[:, 0]
+    ballots = vote(scores)
+    # The four competing classes are now, version, partial and other. The
+    # independent binary output must also reject immediate full execution.
+    partial = (scores[:, 2] > scores[:, [0, 1, 3]].max(axis=1)) & (scores[:, 4] < 0)
+    return ballots, bool(partial.all())
 
 
 def rescue_eligible(text, scenes, route, votes, ballots):
@@ -69,7 +80,11 @@ def contextual_route(scorer, text, scenes, choose, choose_intent):
     action, scene_id, elapsed = scene_route(text, scenes, pick, choose_intent=intent)
     if len(observations) != 1:
         raise ValueError("Missing original scene intent features")
-    ballots = readout(observations[0], scorer.scene_context)
+    ballots, partial = assess(observations[0], scorer.scene_context)
+    # A fixed scene cannot carry a partial plan. This is only a clarification:
+    # do not invent a smaller device operation or ask a scheduler to save it.
+    if partial and action == "delegate":
+        return "clarify_scene", None, elapsed, ballots, False
     candidate = rescue_eligible(text, scenes, action, answers, ballots)
     return action, scene_id, elapsed, ballots, candidate
 
