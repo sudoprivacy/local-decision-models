@@ -13,10 +13,12 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from contextvars import copy_context
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import urlsplit
 
 from langchain.agents.middleware import ModelRequest, ModelResponse
@@ -2035,6 +2037,139 @@ def initial_scene_vote(request, text, catalog):
     return vote
 
 
+def _parallel_read(policy, with_history):
+    return (with_history and policy.get("registered_scenes") and policy.get("scene_booking")
+            and policy.get("room_property_receipts") is True and policy.get("property_control") is True
+            and policy.get("property_web_score_key_file") and policy.get("lamp_kelvin_choices")
+            and not policy.get("legacy_field_transport") and policy.get("parallel_scene_read", True) is True)
+
+
+def _load_binding():
+    path = Path(os.environ.get("MOSSWORK_LAMP_BINDING", str(Path.home() / ".mosswork/office-lamp-binding.json")))
+    return json.loads(path.read_bytes()) if path.is_file() else None
+
+
+def _can_prepare(policy, message):
+    """Read existing tables only. The normal route still owns the atomic claim."""
+    from . import lamp_review
+
+    key = policy["actor"], policy["thread"], message
+    path = lamp_review._database().resolve(strict=True)
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0)) as db:
+        conflict = db.execute(
+            "SELECT 1 FROM room_power_history WHERE actor=? AND thread=? AND (message=? OR status='pending') "
+            "UNION ALL SELECT 1 FROM reviews WHERE actor=? AND thread=? AND message=? LIMIT 1",
+            (*key, *key),
+        ).fetchone()
+    return conflict is None
+
+
+def _prepare_read(context, actor, thread, message, text, ref):
+    """Speculate only on the original catalog vote and status read, never a device plan."""
+    try:
+        checked = _checked_request(context, actor, thread, message, ref)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, sqlite3.Error, RuntimeError):
+        # No I/O to the model or gateway yet. Let the normal route own errors.
+        return None
+    if checked is None:
+        return None
+    request, policy = checked
+    timings, server = {}, {}
+    started = time.perf_counter()
+    pair = first_room_read(request, policy, text, timings, server, with_history=True)
+    return policy, request.model, text, pair, timings, server, started, time.perf_counter()
+
+
+def _checked_request(context, actor, thread, message, ref):
+    policy = _load_binding()
+    if (not policy or actor != policy["actor"] or thread != policy["thread"]
+            or policy.get("room_advice") is not True or not policy.get("web_score_key_file")
+            or not (policy.get("room_lamp_control") is True or policy.get("room_named_lamp_control") is True)
+            or not _parallel_read(policy, True) or policy.get("early_room_read", True) is not True
+            or not _can_prepare(policy, message)):
+        return None
+    factory = context.model_factory
+    if not ref:
+        ref = factory.resolve_for_turn()
+    if not ref or ref.rsplit("/", 1)[-1] != "home-decision-9b":
+        return None
+    model = factory.get_chat_model(ref)
+    # Do not publish anything from a speculative worker. The real model
+    # middleware owns the writer and reports only an accepted observation.
+    request = SimpleNamespace(model=model)
+    if not registered_model(request, policy):
+        return None
+    return request, policy
+
+
+class _EarlyRead:
+    """One short-lived, single-consumer slot for the bound office conversation."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.slot = None
+
+    def discard(self, control):
+        with self.lock:
+            if self.slot and self.slot[0] is control:
+                self.slot = None
+
+    def start(self, context, state, runtime):
+        control = getattr(runtime, "control", None)
+        messages = state.get("messages") or []
+        last = messages[-1] if messages else None
+        if (control is None or getattr(control, "drain_requested", False) or context is None
+                or not isinstance(last, HumanMessage) or not last.id
+                or last.additional_kwargs.get("mosswork_cron_occurrence") is not None):
+            return
+        cfg = runtime_config(SimpleNamespace(runtime=runtime)).get("configurable") or {}
+        text = employee_text(last.content)
+        if (cfg.get("user") is None or not cfg.get("thread_id") or text is None
+                or cfg.get("mosswork_cron_occurrence") is not None):
+            return
+        loop = asyncio.get_running_loop()
+        with self.lock:
+            if self.slot:
+                return
+            pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="office-read")
+            try:
+                future = pool.submit(copy_context().run, _prepare_read, context, str(cfg["user"]),
+                                     str(cfg["thread_id"]), last.id, text, cfg.get("model"))
+                self.slot = control, last.id, future
+                loop.call_later(3, self.discard, control)
+            finally:
+                pool.shutdown(wait=False)
+
+    def take(self, request, policy, message, text, timings, server_ms):
+        control = getattr(getattr(request, "runtime", None), "control", None)
+        with self.lock:
+            if not self.slot or self.slot[0] is not control:
+                return None
+            _, expected, future = self.slot
+            self.slot = None
+        if message != expected or getattr(control, "drain_requested", False):
+            return None
+        joined = time.perf_counter()
+        prepared = future.result()
+        if prepared is None:
+            return None
+        binding, model, original, pair, costs, server, started, finished = prepared
+        if (model is not request.model or text != original or policy != binding
+                or joined - finished > 1.0
+                or (isinstance(pair[0], dict) and not room_sample_current(pair[0]))):
+            return None
+        timings.update(costs)
+        server_ms.update(server)
+        timings["early_overlap_ms"] = round(1000 * max(0, min(joined, finished) - started))
+        timings["early_join_ms"] = round(1000 * (time.perf_counter() - joined))
+        if isinstance(pair[0], dict) and pair[0].get("devices"):
+            device_progress(request, "state_read")
+        return pair
+
+
+_early_read = _EarlyRead()
+
+
 def first_room_read(request, policy, text, timings, server_ms, *, with_history):
     # LangGraph looks up the current graph namespace when publishing an event.
     # A pool worker has no such context. Carry it only for the notification.
@@ -2049,10 +2184,7 @@ def first_room_read(request, policy, text, timings, server_ms, *, with_history):
             progress_context.run(device_progress, request, "state_read")
         return snapshot
 
-    if not (with_history and policy.get("registered_scenes") and policy.get("scene_booking")
-            and policy.get("room_property_receipts") is True and policy.get("property_control") is True
-            and policy.get("property_web_score_key_file") and policy.get("lamp_kelvin_choices")
-            and not policy.get("legacy_field_transport") and policy.get("parallel_scene_read", True) is True):
+    if not _parallel_read(policy, with_history):
         return read(), None
     from . import office_scene_plan
 
@@ -2265,7 +2397,11 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
     phases["before_room_read"] = round((decision_started - started) * 1000)
     server_ms = {}
     try:
-        snapshot, catalog_vote = first_room_read(request, policy, text, timings, server_ms, with_history=with_history)
+        early = None
+        if with_history and not independent_request:
+            early = _early_read.take(request, policy, message, text, timings, server_ms)
+        snapshot, catalog_vote = early or first_room_read(
+            request, policy, text, timings, server_ms, with_history=with_history)
     except (APIError, OSError, KeyError, TypeError, ValueError, RuntimeError, http.client.HTTPException):
         return chat_reply("未取得与本次整房间读数匹配的模型回执。")
     if server_ms:
@@ -2781,12 +2917,9 @@ def legacy_lamp_turn(request, policy, message, text, history, snapshot, row, res
 
 
 def route(request, booking_context=None):
-    policy_path = Path(
-        os.environ.get("MOSSWORK_LAMP_BINDING", str(Path.home() / ".mosswork/office-lamp-binding.json"))
-    )
-    if not policy_path.is_file():
+    policy = _load_binding()
+    if policy is None:
         return None
-    policy = json.loads(policy_path.read_bytes())
     cfg = runtime_config(request).get("configurable") or {}
     if str(cfg.get("thread_id")) != policy["thread"]:
         return None
@@ -3374,6 +3507,13 @@ class LampTurn(AgentMiddleware):
     def __init__(self, context=None):
         self.context = context
 
+    async def abefore_model(self, state, runtime):
+        _early_read.start(self.context, state, runtime)
+
+    def before_model(self, state, runtime):
+        # Synchronous integrations keep their original, consecutive path.
+        return None
+
     def wrap_model_call(self, request, handler):
         result = route(request, self.context)
         if isinstance(result, office_booking.BookingTurn):
@@ -3385,7 +3525,10 @@ class LampTurn(AgentMiddleware):
         return result if result is not None else handler(request)
 
     async def awrap_model_call(self, request, handler):
-        result = await asyncio.to_thread(route, request, self.context)
+        try:
+            result = await asyncio.to_thread(route, request, self.context)
+        finally:
+            _early_read.discard(getattr(getattr(request, "runtime", None), "control", None))
         if isinstance(result, office_booking.BookingTurn):
             return await office_booking.handle(result, request, self.context, runtime_config(request))
         if isinstance(result, ModelRequest):

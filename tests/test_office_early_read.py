@@ -1,0 +1,170 @@
+"""Check that only read-only work overlaps an authenticated employee turn."""
+
+import asyncio
+import importlib.util
+import json
+import os
+import sys
+import tempfile
+import unittest
+from datetime import datetime, timezone
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+from langchain.agents import create_agent
+from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
+
+
+class Resident(FakeMessagesListChatModel):
+    model_name: str = "home-decision-9b"
+    openai_api_base: str = "http://127.0.0.1:18769/v1"
+
+
+class EarlyReadTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        src = Path(__file__).resolve().parents[1] / "plugins/office-lamp/main.py"
+        spec = importlib.util.spec_from_file_location("early_plugin", src, submodule_search_locations=[str(src.parent)])
+        self.mod = p = importlib.util.module_from_spec(spec)
+        self.enterContext(patch.dict(sys.modules, {spec.name: p}))
+        spec.loader.exec_module(p)
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        self.binding = Path(root) / "binding.json"
+        self.enterContext(patch.dict(os.environ, LOCALAPPDATA=root, MOSSWORK_LAMP_BINDING=str(self.binding)))
+        self.policy = dict(
+            actor="test", thread="thread", room_advice=True, web_score_key_file="key", room_lamp_control=True,
+            room_property_receipts=True, property_control=True, property_web_score_key_file="key",
+            lamp_kelvin_choices=[3000], scene_booking=True,
+            registered_scenes=[dict(id="scene", name="夜晚", description="dim lights", revision="0" * 64, steps=[])])
+        self.binding.write_text(json.dumps(self.policy), encoding="utf8")
+        from early_plugin import lamp_review, room_power_history
+
+        self.history = room_power_history
+        with room_power_history.open_turn() as db:
+            room_power_history.begin(self.policy, "earlier", "hello", connection=db)
+            room_power_history.finish(self.policy, "earlier", "read", connection=db)
+            lamp_review.lookup(self.policy, "earlier", connection=db)
+        self.model = Resident(responses=[])
+        self.context = SimpleNamespace(model_factory=Mock(get_chat_model=Mock(return_value=self.model)))
+        self.cfg = dict(thread_id="thread", user="test", model="provider/home-decision-9b")
+        self.runtime = SimpleNamespace(control=object(), config={"configurable": self.cfg})
+        self.state = dict(messages=[p.HumanMessage(id="message", content="有哪些设备")])
+        self.req = SimpleNamespace(state=self.state, model=self.model, runtime=self.runtime)
+        self.mw = p.LampTurn(self.context)
+
+        def snapshot(*args, **kwargs):
+            return dict(observed_at=datetime.now(timezone.utc).isoformat(),
+                        devices=[{"label": "desk", "product_type": 3, "online": True, "state": {"power": False}}])
+
+        def catalog(req, text, directory):
+            return dict(revision=directory["revision"], action="delegate", inference_ms=1)
+
+        self.read = self.enterContext(patch.object(p, "read_status", side_effect=snapshot))
+        self.vote = self.enterContext(patch.object(p, "initial_scene_vote", side_effect=catalog))
+        self.score = self.enterContext(patch.object(p, "score_room",
+                                                   return_value=dict(action="list_devices", target="room",
+                                                                     inference_ms=1)))
+        self.send = self.enterContext(patch.object(p, "request_lamp", side_effect=AssertionError("unexpected write")))
+
+    async def prepare(self):
+        await self.mw.abefore_model(self.state, self.runtime)
+        slot = self.mod._early_read.slot
+        if slot:
+            await asyncio.wrap_future(slot[2])
+        return slot
+
+    async def test_real_graph_consumes_exactly_one_read_and_vote(self):
+        graph = create_agent(self.model, middleware=[self.mw])
+        result = await graph.ainvoke(self.state, {"configurable": self.cfg})
+        reply = result["messages"][-1]
+        self.assertIn("desk", reply.content)
+        self.assertIn("early_overlap_ms", reply.response_metadata["office_room_timing"])
+        self.read.assert_called_once()
+        self.vote.assert_called_once()
+        self.score.assert_called_once()
+        self.assertIsNone(self.mod._early_read.slot)
+        await graph.ainvoke(self.state, {"configurable": self.cfg})
+        self.read.assert_called_once()
+        self.vote.assert_called_once()
+        self.score.assert_called_once()
+        self.send.assert_not_called()
+
+    async def test_scoped_to_one_run_and_one_consumption(self):
+        await self.prepare()
+        self.score.assert_not_called()
+        self.send.assert_not_called()
+        take = self.mod._early_read.take
+        args = (self.policy, "message", "有哪些设备", {}, {})
+        other = SimpleNamespace(runtime=SimpleNamespace(control=object()), model=self.model)
+        self.assertIsNone(take(other, *args))
+        self.assertIsNotNone(take(self.req, *args))
+        self.assertIsNone(take(self.req, *args))
+        self.vote.assert_called_once()
+
+    async def test_replay_pending_and_wrong_actor_never_read(self):
+        for field in ("user", "thread_id", "model"):
+            with patch.dict(self.cfg, {field: "other"}):
+                await self.prepare()
+                self.mod._early_read.discard(self.runtime.control)
+        self.history.begin(self.policy, "other", "still pending")
+        await self.prepare()
+        self.read.assert_not_called()
+        self.vote.assert_not_called()
+
+    async def test_reject_replaced_inputs_or_stale_state(self):
+        take = self.mod._early_read.take
+        for k in ("text", "message", "policy", "model", "stale"):
+            await self.prepare()
+            with patch.object(self.mod, "room_sample_current", return_value=k != "stale"):
+                model = Resident(responses=[]) if k == "model" else self.model
+                self.req.model = model
+                self.assertIsNone(take(self.req, {} if k == "policy" else self.policy,
+                                       "other" if k == "message" else "message",
+                                       "other" if k == "text" else "有哪些设备", {}, {}))
+
+    async def test_schedule_draining_and_unbound_runtimes_skip_speculation(self):
+        with patch.dict(self.cfg, mosswork_cron_occurrence="a" * 64):
+            self.assertIsNone(await self.prepare())
+        for control in (None, SimpleNamespace(drain_requested=True)):
+            self.runtime.control = control
+            self.assertIsNone(await self.prepare())
+        self.vote.assert_not_called()
+        self.read.assert_not_called()
+
+    async def test_saved_review_skips_both_calls(self):
+        from early_plugin import lamp_review
+        lamp_review.lookup(self.policy, "message", offer={"test": True})
+        await self.prepare()
+        self.read.assert_not_called()
+        self.vote.assert_not_called()
+
+    async def test_missing_history_does_not_create_the_store_during_preparation(self):
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, LOCALAPPDATA=folder):
+            await self.prepare()
+            self.assertEqual(list(Path(folder).iterdir()), [])
+            self.read.assert_not_called()
+            self.vote.assert_not_called()
+
+    async def test_duplicate_start_and_late_cleanup_do_not_steal_a_new_run(self):
+        old = self.runtime.control
+        slot = await self.prepare()
+        await self.mw.abefore_model(self.state, self.runtime)
+        self.assertIs(self.mod._early_read.slot, slot)
+        self.mod._early_read.discard(old)
+        self.runtime.control = object()
+        self.state["messages"][-1].id = "another"
+        new = await self.prepare()
+        self.mod._early_read.discard(old)
+        self.assertIs(self.mod._early_read.slot, new)
+        self.assertEqual(self.vote.call_count, 2)
+        self.assertEqual(self.read.call_count, 2)
+
+    async def test_model_failure_never_retries_or_reaches_the_device_planner(self):
+        self.vote.side_effect = ValueError("invalid receipt")
+        await self.mw.abefore_model(self.state, self.runtime)
+        response = await self.mw.awrap_model_call(self.req, None)
+        self.assertIn("未取得", response.result[0].content)
+        self.vote.assert_called_once()
+        self.read.assert_called_once()
+        self.score.assert_not_called()
+        self.send.assert_not_called()
