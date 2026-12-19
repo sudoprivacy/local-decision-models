@@ -2453,11 +2453,23 @@ class _IdleCollection:
                 self.pending.cancel()
             ticket = object()
             self.ticket = ticket
-            timer = self.pending = threading.Timer(1.5, self.attempt, (ticket,))
+            # Leave time for the final frame to paint. A later timer was
+            # colliding with the next turn even when the scheduler looked idle.
+            timer = self.pending = threading.Timer(0.35, self.attempt, (ticket,))
             timer.daemon = True
             try:
                 timer.start()
             except RuntimeError:
+                self.pending = None
+                self.ticket = None
+
+    def cancel_pending(self):
+        if not self.deadline:
+            return
+        with self.lock:
+            self.ticket = None
+            if self.pending is not None:
+                self.pending.cancel()
                 self.pending = None
 
     def idle(self):
@@ -2477,20 +2489,20 @@ class _IdleCollection:
             if ticket is not self.ticket:
                 return
             self.pending = None
-            self.ticket = None
         if time.monotonic() >= self.deadline or not gc.isenabled() or not gc.get_freeze_count():
             return
         if gc.get_count()[2] + 2 < gc.get_threshold()[2] or not self.idle():
             return
         with self.lock:
             now = time.monotonic()
-            if (self.pending or now >= self.deadline or (self.last and now - self.last[0] < 10)
+            if (ticket is not self.ticket or now >= self.deadline or (self.last and now - self.last[0] < 10)
                     or not gc.isenabled() or gc.get_count()[2] + 2 < gc.get_threshold()[2]):
                 return
-        gc.collect(2)
+            self.ticket = None
+        reclaimed = gc.collect(2)
         end = time.monotonic()
         self.completed += 1
-        self.last = (end, round(1000 * (end - now)))
+        self.last = (end, round(1000 * (end - now)), reclaimed)
 
     def report(self):
         if time.monotonic() >= self.deadline:
@@ -2501,6 +2513,7 @@ class _IdleCollection:
         result = {"idle_collections": self.completed, "old_generation_count": gc.get_count()[2]}
         if last:
             result.update(idle_collection_ms=last[1],
+                          idle_reclaimed=last[2],
                           idle_end_before_entry_ms=round(1000 * (time.monotonic() - last[0])))
         return result
 
@@ -3701,11 +3714,13 @@ class LampTurn(AgentMiddleware):
         self.context = context
 
     def prepare_read_before_recall(self, state, runtime):
+        _idle_collection.cancel_pending()
         _early_read.start(self.context, state, runtime)
 
     async def abefore_model(self, state, runtime):
         # Hosts without the recall hook still get the original preparation.
         # If recall already started it, the occupied slot prevents a second read.
+        _idle_collection.cancel_pending()
         _early_read.start(self.context, state, runtime)
 
     def before_model(self, state, runtime):

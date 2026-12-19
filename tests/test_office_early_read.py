@@ -149,13 +149,22 @@ class EarlyReadTests(unittest.IsolatedAsyncioTestCase):
                 tick()
             idle.schedule()
             old = timer.call_args.args
+            self.assertEqual(old[0], 0.35)
             idle.schedule()
             old[1](*old[2])
+            active = timer.call_args.args
+            idle.cancel_pending()
+            active[1](*active[2])
+            # The next turn may start while the scheduler query is running.
+            with patch.object(idle, "idle", side_effect=lambda: idle.cancel_pending() or True):
+                tick()
             collect.assert_not_called()
+            collect.return_value = 18
             tick()
             tick()
             collect.assert_called_once_with(2)
             self.assertEqual(idle.report()["idle_collections"], 1)
+            self.assertEqual(idle.report()["idle_reclaimed"], 18)
             idle.deadline = 0
             self.assertEqual(idle.report(), {})
 
