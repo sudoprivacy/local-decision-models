@@ -14,20 +14,24 @@ def load_context(path, digest):
     if sha256(blob).hexdigest() != digest:
         raise ValueError("Unexpected scene context digest")
     with np.load(BytesIO(blob), allow_pickle=False) as data:
-        if sorted(data.files) != ["center", "weights"]:
+        full = sorted(data.files) == ["center", "speech_center", "speech_weights", "weights"]
+        if not full and sorted(data.files) != ["center", "weights"]:
             raise ValueError("Unexpected scene context contents")
         center, weights = data["center"], data["weights"]
+        speech = (data["speech_center"], data["speech_weights"]) if full else ()
+    if speech and (speech[0].shape != center.shape or speech[1].shape != (3, 5 * 4096)):
+        raise ValueError("Invalid speech projection shape")
     if center.shape != (3, 5, 4096) or weights.shape != (3, 5 * 4096, 5):
         raise ValueError("Expected a three-layer 9B scene model")
-    for a in (center, weights):
+    for a in (center, weights, *speech):
         if a.dtype != np.float32 or not np.isfinite(a).all() or not np.any(a):
             raise ValueError("Invalid scene parameters")
         a.flags.writeable = False
-    return center, weights
+    return (center, weights, *speech)
 
 
 def readout(features, model):
-    center, weights = model
+    center, weights = model[:2]
     if (center.ndim != 3 or center.shape[:2] not in ((3, 3), (3, 5)) or np.shape(features) != center.shape
             or weights.shape != (3, center.shape[-1] * center.shape[1], 5)):
         raise ValueError("Expected complete scene readout")
@@ -37,6 +41,24 @@ def readout(features, model):
         raise ValueError("Degenerate scene features")
     view = (x / scale).reshape(3, -1)
     return vote((view[:, None, :] @ weights)[:, 0])
+
+
+def discussion_veto(features, model):
+    """Only veto when the three projections agree on discussion or trial."""
+    if not isinstance(model, tuple) or len(model) == 2:
+        return False
+    _, _, center, weights = model
+    if (np.shape(features) != center.shape or center.ndim != 3 or center.shape[:2] != (3, 5)
+            or weights.shape != (3, 5 * center.shape[2])):
+        raise ValueError("Incomplete scene speech model")
+    x = np.asarray(features, dtype=np.float32) - center
+    scale = np.linalg.norm(x, axis=-1, keepdims=True)
+    if not np.isfinite(scale).all() or np.any(scale <= 1e-9):
+        raise ValueError("Degenerate scene speech features")
+    scores = ((x / scale).reshape(3, -1) * weights).sum(axis=1)
+    if not np.isfinite(scores).all():
+        raise ValueError("Invalid discussion scores")
+    return bool((scores > 0).all())
 
 
 def rescue_eligible(text, scenes, route, votes, ballots):
@@ -71,6 +93,16 @@ def contextual_route(scorer, text, scenes, choose, choose_intent):
         raise ValueError("Missing original scene intent features")
     ballots = readout(observations[0], scorer.scene_context)
     candidate = rescue_eligible(text, scenes, action, answers, ballots)
+    if (candidate or (action == "run_scene" and ballots > 0)) and discussion_veto(observations[0], scorer.scene_context):
+        # Do not reconsider an unresolved title if the speaker is checking status.
+        if candidate:
+            return action, scene_id, elapsed, ballots, False
+        # The plugin still needs the nominated scene for its existing read,
+        # text and schedule paths. The zero-ballot path already does this check.
+        purpose = scorer.request_purpose(text)
+        elapsed += purpose["inference_ms"]
+        if purpose["purpose"] not in ("text", "help", "read", "rule"):
+            return "clarify_scene", None, elapsed, ballots, False
     return action, scene_id, elapsed, ballots, candidate
 
 

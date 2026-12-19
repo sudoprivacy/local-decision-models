@@ -215,3 +215,69 @@ def test_pin_and_validate_the_feature_contract(tmp_path):
                   dict(center=center.astype(np.float64)), dict(other=np.ones(1))):
         with pytest.raises(ValueError):
             ctx.load_context(file, save(**{"center": center, "weights": weights, **extra}))
+
+
+def test_fit_speech_on_disjoint_contexts():
+    from scene_speech_contrast import contrast_rows, fit_discussion, fresh_contrasts
+
+    train, held = list(contrast_rows()), list(fresh_contrasts())
+    assert len(train) == len({r[2] for r in train}) == 480
+    assert len(held) == len({r[2] for r in held}) == 96
+    assert not set(t for _, t, _ in train) & set(t for _, t, _ in held)
+    assert not {s.replace(t, "{}") for _, t, s in train} & {s.replace(t, "{}") for _, t, s in held}
+    assert all(s.count(t) == 1 for _, t, s in train + held)
+    data = np.random.default_rng(21).normal(size=(24, 3, 5, 24)).astype(np.float32)
+    labels = ["directive", "discussion"] * 12
+    center, weights = fit_discussion(data, labels)
+    for item, label in zip(data, labels, strict=True):
+        assert ctx.discussion_veto(item, (None, None, center, weights)) == (label == "discussion")
+    for x, classes in [(data * 0, labels), (data, labels[:-1]), (data, ["directive"] * 24)]:
+        with pytest.raises(ValueError):
+            fit_discussion(x, classes)
+
+
+def test_pinned_speech_weights_and_unanimity(tmp_path):
+    path = tmp_path / "context.npz"
+    center = np.ones((3, 5, 4096), np.float32)
+    params = dict(center=center, weights=np.ones((3, 20480, 5), np.float32),
+                  speech_center=center, speech_weights=np.ones((3, 20480), np.float32))
+
+    def load(**changes):
+        np.savez(path, **{**params, **changes})
+        return ctx.load_context(path, hashlib.sha256(path.read_bytes()).hexdigest())
+
+    model = load()
+    assert len(model) == 4 and not any(item.flags.writeable for item in model)
+    assert ctx.readout(center * 2, model) == ctx.readout(center * 2, model[:2])
+    assert ctx.discussion_veto(center * 2, model)
+    assert not ctx.discussion_veto(center * 2, model[:2])
+    for i in range(3):
+        features = center * 2
+        features[i] = 0
+        assert not ctx.discussion_veto(features, model)
+    for change in (dict(speech_weights=np.ones(3, np.float32)), dict(speech_center=center[1:]),
+                   dict(speech_center=np.full_like(center, np.nan)), dict(speech_center=center * 0)):
+        with pytest.raises(ValueError):
+            load(**change)
+
+
+@pytest.mark.parametrize("purpose", ["operate", "hold", "read", "help", "rule", "text", "clarify"])
+def test_speech_veto_preserves_non_actuating_routes(monkeypatch, purpose):
+    obj, _ = setup(monkeypatch, 3, [[True], [SCENE["id"]], CHECK], purpose)
+    monkeypatch.setattr(ctx, "discussion_veto", lambda features, model: True)
+    result = obj.registered_scene(RAW, CATALOG)
+    passive = purpose in ("read", "help", "rule", "text")
+    assert result["action"] == ("run_scene" if passive else "clarify_scene")
+    assert result["scene_id"] == (SCENE["id"] if passive else None)
+    assert result["inference_ms"] == (47 if passive else 37)
+    assert result["executed"] is False
+    obj.request_purpose.assert_called_once_with(RAW)
+
+
+def test_speech_veto_prevents_reconsideration_without_extra_forward(monkeypatch):
+    obj, _ = setup(monkeypatch, 3, [[True], [None], ["scene"]])
+    monkeypatch.setattr(ctx, "discussion_veto", lambda features, model: True)
+    result = obj.registered_scene(RAW, CATALOG)
+    assert result["action"] == "clarify_scene" and result["scene_id"] is None
+    assert result["executed"] is False and result["inference_ms"] == 30
+    obj.request_purpose.assert_not_called()
