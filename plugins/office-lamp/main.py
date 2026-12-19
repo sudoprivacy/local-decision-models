@@ -33,6 +33,17 @@ DEMO_OPEN_REQUESTS = {"打开办公室演示灯", "打开办公室的演示灯"}
 DEMO_RESTORE = "恢复办公室演示灯"
 
 
+def device_progress(request, stage):
+    """Report a transient observation to the dashboard, outside chat and model history."""
+    try:
+        writer = getattr(getattr(request, "runtime", None), "stream_writer", None)
+        if callable(writer):
+            writer({"kind": "device_progress", "stage": stage})
+    except Exception:
+        # An unavailable stream must not hide the final receipt or cause a retry.
+        pass
+
+
 def device_readback(rows, query, when):
     _, label, channel, action = query
     matches = [row for row in rows if row.get("label") == label]
@@ -2254,6 +2265,8 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
                 return office_booking.BookingTurn(policy, text, message, history)
             return chat_reply("已识别为未来规则，当前连接尚未支持自动化规则。", history_read=True)
         return chat_reply(snapshot)
+    if snapshot.get("devices"):
+        device_progress(request, "state_read")
     try:
         events, latest = current_room_history(policy, snapshot, message, history) if with_history else (None, None)
         context = room_capability_context(policy, text)
@@ -3120,15 +3133,23 @@ def request_lamp(request, policy, message, history, text, *, recheck_open=False,
             )
         control_started = time.perf_counter()
         timings["lamp_to_submit"] = round((control_started - lamp_started) * 1000)
+        headers = {"Authorization": "Bearer " + policy["service_key"], "Content-Type": "application/json"}
+        observe = (path == "/absolute-lamp-turn" and receipt_out is None and after_submit is None
+                   and callable(getattr(getattr(request, "runtime", None), "stream_writer", None)))
+        if observe:
+            headers["X-Office-Observe-Power"] = "1"
         conn.request(
             "POST",
             path,
             json.dumps(body).encode(),
-            {"Authorization": "Bearer " + policy["service_key"], "Content-Type": "application/json"},
+            headers,
         )
         if after_submit is not None:
             after_submit()
         response = conn.getresponse()
+        if observe and response.status == 200 and response.getheader("X-Office-Power-Ack") == "1":
+            timings["control_to_ack"] = round((time.perf_counter() - control_started) * 1000)
+            device_progress(request, "power_ack")
         raw = response.read(4097)
         timings["control_request"] = round((time.perf_counter() - control_started) * 1000)
         if response.status == 403:

@@ -327,11 +327,30 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
             request.state["messages"] = [HumanMessage(content=words, id="pending")]
             pending = {**receipt, "message":"pending", "status":"pending_reconciliation", "executed":None}
             del pending["gateway_ack"], pending["power_after"]
-            resp.read.return_value=json.dumps(pending).encode()
+            self.assertNotIn("X-Office-Observe-Power", conn.request.call_args.args[-1])
+            progress = []
+            request.runtime = SimpleNamespace(stream_writer=progress.append)
+            resp.getheader.return_value = "1"
+
+            def final_receipt(_limit):
+                self.assertEqual(progress, [
+                    {"kind": "device_progress", "stage": "state_read"},
+                    {"kind": "device_progress", "stage": "power_ack"},
+                ])
+                return json.dumps(pending).encode()
+
+            resp.read.side_effect = final_receipt
             text = self.route(request).result[0].content
+            self.assertEqual(conn.request.call_args.args[-1]["X-Office-Observe-Power"], "1")
             self.assertIn("操作前网关读数为开", text)
             self.assertIn("尚未确认操作后的灯态", text)
             self.assertNotIn("已读回关闭", text)
+            request.state["messages"] = [HumanMessage(content=words, id="disconnect")]
+            request.runtime.stream_writer = Mock(side_effect=BrokenPipeError)
+            resp.read.side_effect = None
+            resp.read.return_value = json.dumps({**receipt, "message": "disconnect"}).encode()
+            self.assertIn("已读回关闭", self.route(request).result[0].content)
+            self.assertEqual(conn.request.call_count, 4)
 
     def test_named_open_reuses_fresh_room_score_and_records_field_restore_reference(self):
         from datetime import UTC, datetime
