@@ -351,3 +351,47 @@ def test_read_progress_uses_visible_paint_and_only_matched_room_intervals():
     equal["dom"]["painted"] = 269
     with pytest.raises(ValueError, match="before room handling"):
         summarize([capture(equal)])
+
+
+def test_partition_plugin_calls_without_adding_a_parallel_read_or_double_counting_catalog():
+    a, b, c = query(), query(), query()
+    a["metrics"].update(room_model=570, room_read=120)
+    b["metrics"].update(scene_catalog=110, room_model=600)
+    c["metrics"].update(scene_catalog=110, room_model=570)
+    old, incomplete = query(), query()
+    incomplete["metrics"]["room_model"] = 570
+    del incomplete["metrics"]["scene_catalog"]
+    w = power()
+    w["metrics"].update(room_model=580)
+    data = summarize([capture(a, b, c, old, incomplete), capture(w, writes=1)])
+    split = data["query"]["model_calls"]
+    assert split == dict(
+        count=3,
+        median_ms=dict(catalog_inference=100, catalog_other=10, room_inference=560, room_other=10,
+                       outside_calls=10),
+        calls_excluding_inference_median_ms=40,
+        calls_excluding_inference_max_ms=50,
+        calls_excluding_inference_at_least_1s=0,
+    )
+    assert data["query"]["enter_to_render_median_ms"] == 1050
+    assert "model_calls" not in summarize([capture(old, incomplete)])["query"]
+    assert data["lamp_power"]["model_calls"]["calls_excluding_inference_median_ms"] == 50
+    assert data["lamp_power"]["model_calls"]["median_ms"]["outside_calls"] == 0
+
+
+def test_one_second_of_non_inference_work_is_counted_across_both_calls():
+    row = query()
+    row["metrics"].update(scene_catalog=600, room_model=1060, room_read_to_decision_ms=1660)
+    row["dom"]["finalPaint"] = 2000
+    assert summarize([capture(row)])["query"]["model_calls"]["calls_excluding_inference_at_least_1s"] == 1
+
+
+@pytest.mark.parametrize("invalid", [
+    {"room_model": 559}, {"room_model": 581}, {"scene_catalog": 99}, {"room_model": False},
+])
+def test_reject_inconsistent_model_leg_durations(invalid):
+    row = query()
+    row["metrics"]["room_model"] = 570
+    row["metrics"].update(invalid)
+    with pytest.raises(ValueError):
+        summarize([capture(row)])

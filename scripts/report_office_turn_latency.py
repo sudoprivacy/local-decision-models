@@ -174,6 +174,42 @@ def _entry_events(row, source):
                 snapshot_to_plugin=entry - snapshot)
 
 
+def _model_calls(metrics):
+    """Break down the two timed plugin calls, not network RTT.
+
+    The second inference receipt is cumulative. The device read is concurrent
+    with the first vote; only its non-overlapped wait can enter the last field.
+    Rounded or mismatched receipts that imply negative durations do not support
+    this partition. Never clip a difference or count the catalog vote twice.
+    """
+    catalog = _ms(metrics, "scene_catalog")
+    room = _ms(metrics, "room_model")
+    catalog_inference = _ms(metrics, "scene_catalog_inference_ms")
+    room_inference = _ms(metrics, "room_model_inference_ms") - catalog_inference
+    spans = dict(
+        catalog_inference=catalog_inference,
+        catalog_other=catalog - catalog_inference,
+        room_inference=room_inference,
+        room_other=room - room_inference,
+        outside_calls=_ms(metrics, "room_read_to_decision_ms") - catalog - room,
+    )
+    if min(spans.values()) < 0:
+        raise ValueError("inconsistent model call intervals")
+    return spans
+
+
+def _summarize_calls(calls):
+    # Calculate a paired residual first; sums of component medians are biased.
+    other = [c["catalog_other"] + c["room_other"] for c in calls]
+    return {
+        "count": len(calls),
+        "median_ms": {key: median(c[key] for c in calls) for key in calls[0]},
+        "calls_excluding_inference_median_ms": median(other),
+        "calls_excluding_inference_max_ms": max(other),
+        "calls_excluding_inference_at_least_1s": sum(ms >= 1000 for ms in other),
+    }
+
+
 def _query_positions(groups):
     """Compare the first recorded query with later queries, without inferring cache state."""
     result = {}
@@ -201,6 +237,7 @@ def summarize(captures):
     read_progress = {key: [] for key in buckets}
     ack_paint = []
     ack_render_lags = []
+    model_calls = {key: [] for key in buckets}
     initial_calls = {key: [] for key in buckets}
     # Playwright can report queued CDP events tens of milliseconds after
     # the browser's own timestamp. Never pool those clocks across captures.
@@ -238,6 +275,8 @@ def summarize(captures):
             # Compare individual wall durations. These are overlapping calls,
             # not extra stages, and their launch timestamps may differ.
             metrics = row["metrics"]
+            if "scene_catalog" in metrics and "room_model" in metrics:
+                model_calls[name].append(_model_calls(metrics))
             if all(k in metrics for k in ("room_read", "scene_catalog")):
                 initial_calls[name].append((_ms(metrics, "room_read"), _ms(metrics, "scene_catalog")))
             if writes and "trace" in row:
@@ -317,6 +356,8 @@ def summarize(captures):
                 "room_start_to_paint_median_ms": median(dt for dt, _ in observed),
                 "paint_before_catalog_lower_bound": sum(dt < catalog for dt, catalog in observed),
             }
+        if model_calls[name]:
+            summary["model_calls"] = _summarize_calls(model_calls[name])
         if initial_calls[name]:
             reads, catalogs = zip(*initial_calls[name], strict=True)
             summary["initial_calls"] = {
