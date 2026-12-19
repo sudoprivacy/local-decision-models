@@ -615,7 +615,7 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
                        completed_power_changes=None, latest_change=None, ground_kelvin=False, choose_pair=None,
                        panel_purpose=None, lamp_members=False, member_batch=None, use_member_direction=False,
                        direct_read_target=False, group_pair=None, direction_pair=None, model_kelvin=False,
-                       compact_read=False, room_pair=None, channel_review=None):
+                       compact_read=False, room_pair=None, channel_review=None, omit_read_catalog=False):
     state, kinds = room_state(snapshot)
     if direct_read_target and (not include_inventory or panel_purpose != "read" or include_groups
                                or completed_power_changes is not None):
@@ -629,6 +629,12 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
                    for name, pt in kinds.items()):
                 state["各类型能力"][KINDS[kind]] += list(BACKLIGHT_OPERATIONS.values())
     inputs = {**(read_target_tables(state) if compact_read else state), "用户原话": text}
+    # Keep the full envelope by default. A shorter read-only prompt is
+    # meaningful only after purpose scoring has excluded all write choices.
+    if omit_read_catalog:
+        if not direct_read_target or compact_read:
+            raise ValueError("catalog omission requires a direct, non-tabular read")
+        del inputs["各类型能力"]
     # In the employee lamp-goals contract the scorer receives the raw request,
     # room state and literal quantities. Keep the older adapters' input contract.
     setting = None if direct_read_target or model_kelvin else lamp_setting(text)

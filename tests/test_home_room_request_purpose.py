@@ -1,10 +1,8 @@
 import json
 from unittest.mock import Mock
 
-import pytest
-
 import home_room_request_purpose as purpose
-
+import pytest
 
 RAW = "  帮我理解并撤回上一笔。  "
 ROOM = {"observed_at": "2026-12-10T07:00:00Z", "devices": [
@@ -179,6 +177,79 @@ def test_compact_reads_keep_actor_text_device_state_and_panel_channel():
     out = select_read_action(text, room, choose)
     assert out["target"] == "面板" and out["action"] == "read" and out["channel"] == 2
     assert out["inference_ms"] == 10 and out["panel_part"] == "channel"
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_read_target_vote_keeps_full_observations_and_skips_only_the_catalog(reverse):
+    from copy import deepcopy
+
+    from home_room_selection import ROOM_INVENTORY, room_state
+
+    raw = "  请帮我看看现在哪盏灯亮着？  "
+    room = {"observed_at": "2026-12-11T00:00:00Z", "devices": [
+        {"label": "甲", "product_type": 3, "online": True, "state": {"power": True, "brightness_percent": 66},
+         "display_name": "工作灯", "demo_lamp": True},
+        {"label": "乙", "product_type": 3, "online": False, "state": {"power": True}},
+        {"label": "丙", "product_type": 7, "online": True,
+         "state": {"channel_power": {"1": False, "2": None}, "backlight_on": True}},
+        {"label": "丁", "product_type": 138, "online": True, "state": {"illuminance_lux": 0}},
+    ]}
+    if reverse:
+        room["devices"].reverse()
+    before = deepcopy(room)
+    full, _ = room_state(room)
+    expected = {key: value for key, value in full.items() if key != "各类型能力"}
+
+    def choose(inputs, question, options):
+        assert inputs == {**expected, "用户原话": raw}
+        assert list(inputs) == ["网关读取时间", "设备", "说明", "用户原话"]
+        assert list(inputs["设备"]) == [device["label"] for device in room["devices"]]
+        assert list(options) == [*inputs["设备"], ROOM_INVENTORY, None]
+        return "甲", 11
+
+    assert purpose.select_read_action(raw, room, choose, omit_read_catalog=True) == {
+        "target": "甲", "action": "read", "inference_ms": 11,
+    }
+    assert room == before
+
+
+def test_catalog_omission_cannot_change_a_control_vote_or_override_tables():
+    from home_room_selection import select_room_action
+
+    choose = Mock()
+    with pytest.raises(ValueError, match="catalog omission"):
+        select_room_action(RAW, ROOM, choose, omit_read_catalog=True)
+    with pytest.raises(ValueError, match="catalog omission"):
+        purpose.select_read_action(RAW, ROOM, choose, compact=True, omit_read_catalog=True)
+    choose.assert_not_called()
+
+
+@pytest.mark.parametrize("intent", ["read", "hold"])
+@pytest.mark.parametrize("readout", ["read_lux", "read_motion"])
+def test_experimental_target_keeps_second_sensor_vote_intact(intent, readout):
+    room = {"observed_at": ROOM["observed_at"], "devices": [
+        {"label": "采光点", "product_type": 138, "online": True,
+         "state": {"motion_detected": False, "illuminance_lux": 0}},
+    ]}
+    raw = "  采光点呢？  "
+    calls = []
+    for shorter in (False, True):
+        model = Mock(side_effect=[("采光点", 3), (readout, 4)])
+        purpose_votes = Mock(side_effect=[(intent, 2), (True, 5)])
+        result = purpose.select_purpose_action(
+            raw, room, [], None, model, score_reads_together=True,
+            choose_purpose=purpose_votes, review_inventory=True, omit_read_catalog=shorter,
+        )
+        if intent == "read":
+            assert result == {"target": "采光点", "action": readout, "inference_ms": 9}
+        else:
+            # The inventory review can override a hold only to list the room.
+            assert result == {"target": None, "action": "hold", "inference_ms": 14}
+        first, second = model.call_args_list
+        assert ("各类型能力" in first.args[0]) is not shorter
+        assert first.args[0]["用户原话"] == raw
+        calls.append(second)
+    assert calls[0] == calls[1]
 
 
 def test_largest_registered_room_read_fits_the_scoring_head():
