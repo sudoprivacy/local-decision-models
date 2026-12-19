@@ -34,6 +34,7 @@ class BookingTurn:
     history: list
     time_reply: list | None = None
     room: dict | None = None  # Transient only. Never persist a room or send it to the mentor.
+    delegated_revision: str | None = None  # Verified catalog vote followed by a separate future-rule vote.
 
 
 def pending_reply(history):
@@ -146,6 +147,22 @@ def fixed_scope(room, scenes, jobs, words, waiting, proposal):
         target = job["scene_id"]
     scene, = (entry for entry in scenes if entry["id"] == target)
     return not any(scene_scope_issue(scene["name"], raw, room) for raw in words)
+
+
+def new_booking_scope_issue(turn, directory, jobs, pending):
+    """Reject an impossible new fixed-scene booking before asking for a time.
+
+    Both model calls have already seen the original turn. Keep the normal
+    scheduling path for an existing job, a follow-up, or an ambiguous target.
+    """
+    if (not turn.delegated_revision or turn.delegated_revision != directory["revision"]
+            or jobs or pending is not None or turn.time_reply is not None or not turn.room
+            or len(directory["scenes"]) != 1):
+        return None
+    title = directory["scenes"][0]["name"]
+    if turn.raw.count(title) != 1:
+        return None
+    return scene_scope_issue(title, turn.raw, turn.room)
 
 
 def scoped_jobs(rows, session, thread, scenes, now):
@@ -412,6 +429,10 @@ async def _handle(turn, request, context, run_config):
     if record is None:
         pending = pending_time(pending_reply(turn.history), owner, revision, zone)
         jobs = scoped_jobs(await call("cronjob_list", {}), session, owner[1], scenes, now)
+        issue = new_booking_scope_issue(turn, directory, jobs, pending)
+        if issue:
+            record = journal(turn, "proposal", {"answer": {"text": issue + "本次没有新增预约。"}})
+    if record is None:
         if context is None or context.model_factory is None:
             raise RuntimeError("mentor factory unavailable")
         model = await asyncio.to_thread(context.model_factory.get_chat_model, setting["mentor_model"], max_retries=0)

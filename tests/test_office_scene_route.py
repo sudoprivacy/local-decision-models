@@ -1088,6 +1088,49 @@ def test_parallel_scene_does_not_run_future_booking_early(employee_room, monkeyp
     assert room.read_count == 1 and not room.questions and not room.writes
 
 
+def test_fixed_scope_conflict_after_both_model_votes_is_replayable(employee_room):
+    import asyncio
+    import employee_scene_plugin as app
+    from langchain_core.messages import AIMessage, HumanMessage
+    from octop.infra.cron.manager import CronCreateSpec
+    from unittest.mock import AsyncMock
+
+    if not {"request_key", "origin_thread_id"} <= CronCreateSpec.__dataclass_fields__.keys():
+        pytest.skip("requires thread-bound native cron")
+    room = employee_room
+    policy = enable_catalog_overlap(room)
+    scene, = policy["registered_scenes"]
+    raw = f"  打开{scene['name']}模式，窗帘别动  "
+    trace = []
+
+    def invoke(messages, **kwargs):
+        system, original = messages
+        assert original.content == raw
+        schema, value = system.content.split("\n", 1)
+        trace.append(schema)
+        if schema == "residential.scene.catalog.v1":
+            return catalog_response(scene, raw, messages, action="delegate", scene_id=None)
+        return AIMessage(content=json.dumps(dict(
+            model="home-decision-9b", mode="advice", action="future_rule", target=None,
+            inference_ms=5, executed=False, observed_at=json.loads(value)["observed_at"])))
+
+    room.model.invoke.side_effect = invoke
+    listing = AsyncMock(return_value="[]")
+    req = SimpleNamespace(model=room.model, state={"messages": [HumanMessage(content=raw, id="scope")]},
+                          tools=[SimpleNamespace(name="cronjob_list", ainvoke=listing)])
+    turn = app.route(req)
+    assert trace == ["residential.scene.catalog.v1", "residential.room.lamp_goals.v1"]
+    assert turn.delegated_revision == app.office_booking.catalog(policy)["revision"]
+    cfg = dict(configurable=dict(user=policy["actor"], thread_id=policy["thread"], agent_id="test", session_key="a"))
+    ctx = Mock()
+    for _ in range(2):
+        answer = asyncio.run(app.office_booking._handle(turn, req, ctx, cfg)).result[0]
+        assert "整套场景" in answer.content and "没有新增预约" in answer.content
+    listing.assert_awaited_once()
+    ctx.model_factory.get_chat_model.assert_not_called()
+    assert room.read_count == 1 and not room.writes and not room.questions
+
+
 def test_parallel_scene_delegates_to_original_room_and_preserves_raw_text(employee_room):
     import employee_scene_plugin as app
     from langchain_core.messages import AIMessage, HumanMessage

@@ -2277,6 +2277,8 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
             elif booking is not None:
                 if isinstance(booking, office_booking.BookingTurn):
                     booking.room = snapshot
+                    if catalog_vote and catalog_vote["action"] == "delegate" and action == "future_rule":
+                        booking.delegated_revision = catalog_vote["revision"]
                 return booking
         elif independent_request and action == "future_rule" and target in (None, "future_rule"):
             return office_booking.BookingTurn(policy, text, message, [], room=snapshot)

@@ -544,6 +544,34 @@ def test_booking_scope_uses_original_and_reply_for_the_selected_scene(plugin, mo
     assert book.fixed_scope(room, scenes, jobs, (raw, reply), None, proposal) is (case == "title")
 
 
+@pytest.mark.parametrize("case", [
+    "conflict", "pending", "job", "reply", "changed", "legacy", "plain", "untitled", "multiple", "missing",
+])
+def test_new_booking_conflict_is_limited_to_an_unambiguous_new_turn(plugin, case):
+    book = plugin.office_booking
+    scene = {"id": "leave", "name": "灯光离场"}
+    directory = {"revision": "current", "scenes": [scene]}
+    turn = book.BookingTurn({}, "执行灯光离场，窗帘别动", "m", [], delegated_revision="current",
+                            room={"devices": [{"label": "窗帘1", "product_type": 6}]})
+    if case == "plain":
+        turn.raw = "明天七点执行灯光离场"
+    if case == "untitled":
+        turn.raw = "只动窗帘"
+    if case == "changed":
+        turn.delegated_revision = "before"
+    if case == "legacy":
+        turn.delegated_revision = None
+    if case == "multiple":
+        directory["scenes"].append({"id": "welcome", "name": "迎宾"})
+    if case == "missing":
+        turn.room = None
+    if case == "reply":
+        turn.time_reply = []
+    jobs = [{"id": "old"}] if case == "job" else []
+    issue = book.new_booking_scope_issue(turn, directory, jobs, object() if case == "pending" else None)
+    assert bool(issue) is (case == "conflict")
+
+
 def test_scheduled_retry_reuses_field_receipt_after_effect(plugin, tmp_path, monkeypatch):
     binding = tmp_path / "binding.json"
     binding.write_text(json.dumps(dict(actor="17", thread="t", room_advice=True, room_lamp_control=True,
