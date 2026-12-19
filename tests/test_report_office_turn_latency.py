@@ -96,3 +96,45 @@ def test_private_fields_and_file_names_do_not_reach_report(tmp_path, monkeypatch
         main()
     out = capsys.readouterr()
     assert "hidden" not in out.out + out.err
+
+
+def with_push():
+    rows = [{**power(), "open": state, "clock": start}
+            for start, state in [(10000, True), (15000, False)]]
+    note = dict(scan=[[9900, False]], matches=2, closed=False, duration=10000, unknown=0,
+                updates=[[13400, True], [18600, False]])
+    return dict(**capture(*rows, writes=2), listener_ready=True, listener_exit=0, notification=note)
+
+
+def test_compare_push_to_poll_on_same_clock_without_mixing_other_turns():
+    data = with_push()
+    write = summarize([data, capture(power(), writes=1)])["lamp_power"]
+    assert write["count"] == 3
+    assert write["paired_listener"] == dict(count=2, ack_to_push_median_ms=2274,
+                                             push_minus_poll_median_ms=100, poll_first=1,
+                                             push_first=0, same_millisecond=1)
+    data["notification"]["updates"][0][0] = 11211
+    pair = summarize([data])["lamp_power"]["paired_listener"]
+    assert pair["push_first"] == 1 and pair["push_minus_poll_median_ms"] == -994.5
+    assert pair["ack_to_push_median_ms"] == 1179.5
+
+
+@pytest.mark.parametrize("bad", [
+    {"updates": [[13400, True]]}, {"updates": [[13400, True], [18500, True]]},
+    {"updates": [[13400, True], [18500, 0]]}, {"updates": [[11000, True], [18400, False]]},
+    {"updates": [[15400, True], [18400, False]]}, {"unknown": 1}, {"matches": 3},
+    {"closed": True}, {"duration": 1000}, {"scan": [[9900, True]]},
+])
+def test_reject_missing_ambiguous_or_late_events(bad):
+    data = with_push()
+    data["notification"].update(bad)
+    with pytest.raises(ValueError):
+        summarize([data])
+
+
+def test_listener_must_complete_on_a_restored_power_run():
+    data = with_push()
+    for bad in ({"listener_exit": 1}, {"listener_ready": False}, {"notification": None},
+                {"records": [query()], "hardware_writes": 0}):
+        with pytest.raises(ValueError):
+            summarize([{**data, **bad}])

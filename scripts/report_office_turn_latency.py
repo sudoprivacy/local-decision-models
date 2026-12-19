@@ -49,10 +49,47 @@ def segments(row, *, power):
     return parts
 
 
+def _listener_pairs(capture):
+    """Compare two observations of the same lamp, anchored to this machine's clock."""
+    note = capture["notification"]
+    rows = capture["records"]
+    updates = note["updates"]
+    if (capture["listener_ready"] is not True or _ms(capture, "listener_exit") != 0
+            or note["closed"] is not False or _ms(note, "unknown") or not isinstance(updates, list)
+            or _ms(note, "matches") != len(rows) or len(updates) != len(rows) or not rows):
+        raise ValueError("incomplete listener capture")
+
+    def unpack(pair):
+        if (not isinstance(pair, list) or len(pair) != 2 or type(pair[0]) is not int
+                or pair[0] <= 0 or type(pair[1]) is not bool):
+            raise ValueError("invalid lamp event")
+        return pair
+
+    initial, = note["scan"]
+    start, state = unpack(initial)
+    limit = start + _ms(note, "duration")
+    previous = start
+    pairs = []
+    for row, event in zip(rows, updates, strict=True):
+        stamp, observed_power = unpack(event)
+        clock = _ms(row, "clock")
+        if (observed_power is not row["open"] or observed_power is state or clock < previous
+                or not clock + row["send"] <= stamp <= limit):
+            raise ValueError("ambiguous lamp event")
+        # A push can precede the ACK. Never move it forward or imply it was the ACK.
+        pairs.append((stamp - clock - row["ack"], stamp - clock - row["observed"]))
+        state = observed_power
+        previous = max(stamp, clock + row["dom"]["finalPaint"])
+    if state is not initial[1]:
+        raise ValueError("listener did not observe restoration")
+    return pairs
+
+
 def summarize(captures):
     buckets = {"query": [], "lamp_power": []}
     progress = {key: [] for key in buckets}
     ack_paint = []
+    paired = []
     for capture in captures:
         records = capture["records"]
         writes = _ms(capture, "hardware_writes")
@@ -76,6 +113,10 @@ def summarize(captures):
                 if not row["ack"] <= displayed <= dom["finalPaint"]:
                     raise ValueError("out-of-order acknowledgement")
                 ack_paint.append(displayed)
+        if any(k in capture for k in ("listener_ready", "listener_exit", "notification")):
+            if not writes or not isinstance(capture.get("notification"), dict):
+                raise ValueError("missing power listener result")
+            paired.extend(_listener_pairs(capture))
     result = {}
     for name, rows in buckets.items():
         if not rows:
@@ -96,6 +137,16 @@ def summarize(captures):
             summary.update(enter_to_ack_median_ms=median(acks), ack_under_1s=sum(t < 1000 for t in acks))
             summary.update(ack_progress_count=len(ack_paint),
                            enter_to_ack_progress_median_ms=median(ack_paint) if ack_paint else None)
+            if paired:
+                delays, differences = zip(*paired, strict=True)
+                summary["paired_listener"] = {
+                    "count": len(paired),
+                    "ack_to_push_median_ms": median(delays),
+                    "push_minus_poll_median_ms": median(differences),
+                    "poll_first": sum(delta > 0 for delta in differences),
+                    "push_first": sum(delta < 0 for delta in differences),
+                    "same_millisecond": differences.count(0),
+                }
         result[name] = summary
     if not result:
         raise ValueError("no captures")
