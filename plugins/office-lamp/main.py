@@ -2035,8 +2035,19 @@ def initial_scene_vote(request, text, catalog):
 
 
 def first_room_read(request, policy, text, timings, server_ms, *, with_history):
-    read = partial(timed_call, timings, "room_read", read_status, policy, room=True, room_properties=True,
-                   timing_out=server_ms)
+    # LangGraph looks up the current graph namespace when publishing an event.
+    # A pool worker has no such context. Carry it only for the notification.
+    progress_context = copy_context()
+
+    def read():
+        snapshot = timed_call(timings, "room_read", read_status, policy, room=True,
+                              room_properties=True, timing_out=server_ms)
+        # The room observation is independent of the scene vote. Report only
+        # that observation, even if the model is still deciding what to do.
+        if isinstance(snapshot, dict) and snapshot.get("devices"):
+            progress_context.run(device_progress, request, "state_read")
+        return snapshot
+
     if not (with_history and policy.get("registered_scenes") and policy.get("scene_booking")
             and policy.get("room_property_receipts") is True and policy.get("property_control") is True
             and policy.get("property_web_score_key_file") and policy.get("lamp_kelvin_choices")
@@ -2045,7 +2056,7 @@ def first_room_read(request, policy, text, timings, server_ms, *, with_history):
     from . import office_scene_plan
 
     catalog = office_scene_plan.catalog(policy)
-    # Only the authenticated, read-only observation runs in the worker.
+    # The worker may publish a read notification but cannot issue a command.
     # Keep LangGraph's model call and cancellation context on its original thread.
     with ThreadPoolExecutor(max_workers=1) as pool:
         pending = pool.submit(read)
@@ -2265,8 +2276,6 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
                 return office_booking.BookingTurn(policy, text, message, history)
             return chat_reply("已识别为未来规则，当前连接尚未支持自动化规则。", history_read=True)
         return chat_reply(snapshot)
-    if snapshot.get("devices"):
-        device_progress(request, "state_read")
     try:
         events, latest = current_room_history(policy, snapshot, message, history) if with_history else (None, None)
         context = room_capability_context(policy, text)

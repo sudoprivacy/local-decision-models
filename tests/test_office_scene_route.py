@@ -1131,6 +1131,43 @@ def test_fixed_scope_conflict_after_both_model_votes_is_replayable(employee_room
     assert room.read_count == 1 and not room.writes and not room.questions
 
 
+@pytest.mark.parametrize("parallel", [False, True])
+@pytest.mark.parametrize("result", [None, "unavailable", {}, {"devices": []}])
+def test_no_progress_for_an_unavailable_room(employee_room, monkeypatch, parallel, result):
+    import employee_scene_plugin as app
+
+    policy = enable_catalog_overlap(employee_room)
+    policy["parallel_scene_read"] = parallel
+    writer = Mock()
+    request = SimpleNamespace(runtime=SimpleNamespace(stream_writer=writer))
+    monkeypatch.setattr(app, "initial_scene_vote", lambda *_: None)
+    monkeypatch.setattr(app, "read_status", lambda *args, **kwargs: result)
+    snapshot, _ = app.first_room_read(request, policy, "查看", {}, {}, with_history=True)
+    assert snapshot is result
+    writer.assert_not_called()
+
+
+@pytest.mark.parametrize("parallel", [False, True])
+def test_broken_progress_stream_does_not_repeat_an_observation(employee_room, monkeypatch, parallel):
+    import employee_scene_plugin as app
+
+    policy = enable_catalog_overlap(employee_room)
+    policy["parallel_scene_read"] = parallel
+    writer = Mock(side_effect=OSError("stream closed"))
+    request = SimpleNamespace(runtime=SimpleNamespace(stream_writer=writer))
+    read = Mock(return_value={"devices": [{"label": "sample"}]})
+    choose = Mock(return_value={"action": "delegate"})
+    monkeypatch.setattr(app, "initial_scene_vote", choose)
+    monkeypatch.setattr(app, "read_status", read)
+    snapshot, vote = app.first_room_read(request, policy, "查看", {}, {}, with_history=True)
+    assert snapshot is read.return_value
+    assert vote is (choose.return_value if parallel else None)
+    assert choose.call_count == int(parallel)
+    read.assert_called_once()
+    writer.assert_called_once_with({"kind": "device_progress", "stage": "state_read"})
+    assert not employee_room.writes
+
+
 def test_parallel_scene_delegates_to_original_room_and_preserves_raw_text(employee_room):
     import employee_scene_plugin as app
     from langchain_core.messages import AIMessage, HumanMessage
@@ -1155,9 +1192,12 @@ def test_parallel_scene_delegates_to_original_room_and_preserves_raw_text(employ
                          target="room", inference_ms=30, executed=False, observed_at=observation["observed_at"])))
 
     room.model.invoke.side_effect = invoke
-    req = SimpleNamespace(model=room.model, state={"messages": [HumanMessage(content=raw, id="inventory")]})
+    writer = Mock()
+    req = SimpleNamespace(model=room.model, state={"messages": [HumanMessage(content=raw, id="inventory")]},
+                          runtime=SimpleNamespace(stream_writer=writer))
     response = app.route(req).result[0]
     assert "已登记设备" in response.content
+    writer.assert_called_once_with({"kind": "device_progress", "stage": "state_read"})
     assert response.response_metadata["office_room_timing"]["room_model_inference_ms"] == 38
     assert records == ["residential.scene.catalog.v1", "residential.room.lamp_goals.v1"]
     assert room.read_count == 1 and not room.questions and not room.writes

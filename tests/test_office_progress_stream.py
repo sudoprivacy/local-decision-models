@@ -9,7 +9,8 @@ from unittest.mock import patch
 import pytest
 
 
-def test_office_progress_reaches_graph_stream_before_device_reply():
+@pytest.mark.parametrize("parallel_room", [False, True])
+def test_office_progress_reaches_graph_stream_before_device_reply(parallel_room):
     pytest.importorskip("moss_harness")
     from langchain.agents import create_agent
     from langchain_core.language_models.fake_chat_models import FakeListChatModel
@@ -22,8 +23,27 @@ def test_office_progress_reaches_graph_stream_before_device_reply():
     plugin = importlib.util.module_from_spec(spec)
     observed, accepted = threading.Event(), threading.Event()
 
+    def slow_vote(*args):
+        # The validated observation must be visible even if this model call has
+        # not returned. No device command can run while the vote is outstanding.
+        assert observed.wait(5)
+        return {"action": "delegate"}
+
     def gated_route(request, context):
-        plugin.device_progress(request, "state_read")
+        if parallel_room:
+            from office_progress_test import office_scene_plan
+            policy = dict(registered_scenes=[{}], scene_booking={"timezone": "Asia/Shanghai"},
+                          room_property_receipts=True, property_control=True,
+                          property_web_score_key_file="synthetic", lamp_kelvin_choices=[4000])
+            result = {"devices": [{"label": "sample"}]}
+            with (patch.object(plugin, "read_status", return_value=result) as read,
+                  patch.object(office_scene_plan, "catalog", return_value={}),
+                  patch.object(plugin, "initial_scene_vote", side_effect=slow_vote)):
+                room, vote = plugin.first_room_read(request, policy, "关灯", {}, {}, with_history=True)
+                assert room is result and vote["action"] == "delegate"
+                read.assert_called_once()
+        else:
+            plugin.device_progress(request, "state_read")
         assert observed.wait(5)
         plugin.device_progress(request, "power_ack")
         assert accepted.wait(5)
