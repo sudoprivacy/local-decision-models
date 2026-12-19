@@ -580,7 +580,8 @@ def test_scheduled_retry_reuses_field_receipt_after_effect(plugin, tmp_path, mon
     monkeypatch.setattr(plugin, "runtime_config", lambda request: request.config)
     written = []
 
-    def record(request, policy, text, message, *args):
+    def record(request, policy, text, message, *args, connection):
+        assert not connection.in_transaction
         written.append((text, message))
         if len(written) == 1:
             raise RuntimeError("lost after effect")
