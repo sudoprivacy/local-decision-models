@@ -8,9 +8,10 @@ from pathlib import Path
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "scripts"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from site_field_process import NativeFieldProcess
+
+ROOT = Path(__file__).resolve().parents[1]
 
 
 @pytest.fixture
@@ -90,3 +91,112 @@ def test_changed_archive_is_not_used(native_worker, tmp_path):
     (tmp_path / "field.zip").write_bytes(b"changed")
     with pytest.raises(ValueError, match="Missing native"):
         native_worker("bound")
+
+
+@pytest.fixture
+def probe_worker(tmp_path, monkeypatch):
+    """Exercise the actual private pipe and request loop with no network."""
+    import site_field_process as transport
+
+    archive = tmp_path / "fixture.zip"
+    archive.write_bytes(b"fixture")
+    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+    monkeypatch.setattr(transport, "NAMED_LAMP_RELEASE", digest)
+    grant = tmp_path / "grant.json"
+    grant.write_text(json.dumps({"target": {"gateway_identity": "local"}}))
+    cli = tmp_path / "field_cli.py"
+    cli.write_text(textwrap.dedent("""
+        import json, sys, types
+        from pathlib import Path
+        from types import SimpleNamespace
+        sys.path.insert(0, FIELD)
+        import field_cli
+        root = Path(sys.argv[-1]).parent
+        def active(_):
+            return not (root / "revoked").exists()
+        class Monitor:
+            def __init__(self, *a, **kw): pass
+            def __enter__(self): return self
+            def __exit__(self, *a): pass
+            def reader(self): return "fresh"
+            def prepare_power_reader(self):
+                (root / "started").touch()
+                if (root / "fail").exists(): raise ValueError("mismatch")
+                return "probe"
+            def consume_power_reader(self, prepared):
+                return prepared
+        def run(field, args, **kw):
+            assert sys.stdin.readline().strip() == "fixture-secret"
+            policy = SimpleNamespace(gateway_identity=args[-1])
+            print(json.dumps([field._reader(policy), field._reader(policy)]))
+            return 0
+        field_cli.run = run
+        field = SimpleNamespace(_reader=lambda _: "outside", DomainError=RuntimeError)
+        sys.modules["ldm"] = SimpleNamespace(__path__=[])
+        sys.modules["ldm.yeelight_room"] = SimpleNamespace(LampReadback=object)
+        sys.modules["site_lamp_status"] = SimpleNamespace(RegisteredGatewayMonitor=Monitor, approval_active=active)
+        sys.modules["site_field_process"] = SimpleNamespace(NAMED_LAMP_RELEASE=sys.argv[2])
+        sys.exit(field_cli.serve(field, Path(sys.argv[1]), sys.argv[2], Path(sys.argv[-1])))
+    """).replace("FIELD", repr(str(ROOT / "packaging/office-windows"))))
+    prefix = [sys.executable, "-B", str(cli), str(archive), digest]
+    with NativeFieldProcess(prefix, grant) as worker:
+        def run(marker, command="set-power", identity="local"):
+            args = [*prefix, command, "off", "on", "test-message", identity]
+            result = worker.run_command(args, input=b"fixture-secret\n", capture_output=True,
+                                        timeout=8, gateway_probe=marker)
+            return json.loads(result.stdout)
+        yield worker, run
+
+
+def test_power_probe_overlaps_name_read_and_does_not_supply_final_check(probe_worker, tmp_path):
+    worker, run = probe_worker
+
+    def names(target):
+        import time
+        for _ in range(200):
+            if (tmp_path / "started").exists():
+                return target
+            time.sleep(.01)
+        pytest.fail("Expected overlapping gateway verification")
+
+    row, tag = worker.probe_while_reading(names, "bound")
+    assert row == "bound" and tag
+    assert run(tag) == ["probe", "fresh"]
+    assert run(tag) == ["fresh", "fresh"]
+
+
+def test_probe_is_scoped_to_next_matching_power_frame(probe_worker):
+    worker, run = probe_worker
+
+    def probe():
+        return worker.probe_while_reading(str, 1)[1]
+
+    first, second = probe(), probe()
+    assert first != second
+    assert run(first) == ["fresh", "fresh"]
+    assert run(second) == ["fresh", "fresh"]
+    assert run(probe(), command="prepare") == ["fresh", "fresh"]
+    assert run(probe(), identity="other") == ["outside", "outside"]
+    with worker.lock:
+        assert worker.probe_while_reading(str, 42) == ("42", None)
+
+
+def test_failed_name_resolution_drains_the_probe(probe_worker):
+    worker, run = probe_worker
+    with pytest.raises(KeyError):
+        worker.probe_while_reading({}.__getitem__, "gone")
+    assert run(None) == ["fresh", "fresh"]
+
+
+@pytest.mark.parametrize("failure", ["revoked", "fail", "changed"])
+def test_invalid_grant_or_gateway_probe_stops_before_command(probe_worker, tmp_path, failure):
+    worker, run = probe_worker
+    # Prove that the worker has read the original grant before we replace it.
+    assert run(None) == ["fresh", "fresh"]
+    if failure == "changed":
+        (tmp_path / "grant.json").write_text("{}")
+    else:
+        (tmp_path / failure).touch()
+    with pytest.raises(ValueError, match="Unverified"):
+        worker.probe_while_reading(str, 1)
+    assert worker.process is None

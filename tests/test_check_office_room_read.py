@@ -91,7 +91,7 @@ def test_live_read_checks_the_loaded_status_server(registered, monkeypatch, resu
             server.shutdown()
             worker.join()
     assert result["read_http"] == code and result["fresh_registered_room"] is ok
-    assert reads == ([] if code == 403 else [{"for_model": True, "include_backlight": False}])
+    assert reads == ([] if code == 403 else [{"for_model": True, "include_backlight": False, "reader": None}])
     assert "fixture" not in json.dumps(result)
 
 
@@ -101,7 +101,7 @@ def test_scene_resolves_after_authenticated_fresh_room_read(registered, monkeypa
     scene = {"id": "test", "name": "test", "steps": [{"targets": "room_lamps", "goal": False}]}
 
     def observe(config, **options):
-        assert options == {"for_model": True, "include_backlight": True}
+        assert options == {"for_model": True, "include_backlight": True, "reader": None}
         row = dict(label="synthetic", product_type=3, online=True, demo_lamp=True, display_name="test", state={"power": True})
         return {"devices": [row], "observed_at": datetime.now(UTC).isoformat(),
                 "lamp_bindings": {"test": {"bound": True}}, "absolute_lamp_power": True}

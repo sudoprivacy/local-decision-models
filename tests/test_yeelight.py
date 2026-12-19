@@ -1,14 +1,14 @@
 import copy
 import hashlib
+import json
 import os
-from pathlib import Path
+import socketserver
 import subprocess
 import sys
-from textwrap import dedent
-import json
-import socketserver
 import threading
 from contextlib import contextmanager
+from pathlib import Path
+from textwrap import dedent
 
 import pytest
 
@@ -115,7 +115,9 @@ def test_ordered_room_read_matches_only_explicit_replies_and_falls_back(compatib
                 src = Path(__file__).resolve().parents[1] / "src" / "ldm"
                 program = dedent("""
                     import json, sys
+                    from pathlib import Path
                     sys.path.insert(0, sys.argv[1])
+                    sys.path.insert(1, str(Path(sys.argv[2]).parents[1] / "packaging" / "office-windows"))
                     import ldm, ldm.lamp_control
                     ldm.__path__.append(sys.argv[2])
                     from ldm.yeelight import YeelightReader

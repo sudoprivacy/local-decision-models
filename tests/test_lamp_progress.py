@@ -12,16 +12,25 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plugins" / "office-lamp"))
+from lamp_score_receipt import NAMED_LAMP, lamp_context, sign
 from site_field_process import NAMED_LAMP_RELEASE, NativeFieldProcess
 from site_lamp_turn import Handler, device
-from lamp_score_receipt import NAMED_LAMP, lamp_context, sign
 
 PROCESS = """
 import json, sys, time
 from pathlib import Path
 root = Path(__file__).parent
+probe = None
 for line in sys.stdin:
     frame = json.loads(line)
+    if set(frame) == {"prepare_gateway"}:
+        probe = frame["prepare_gateway"]
+        (root / "probe").touch()
+        print(json.dumps([0, probe, ""]), flush=True)
+        continue
+    if (root / "mode").read_text() == "probe":
+        assert frame["gateway_probe"] == probe and probe
     assert frame['token'] == 'fixture-secret'
     assert frame['args'][:3] == ['set-power', 'off', 'on']
     with (root/'writes').open('a') as log:
@@ -53,13 +62,14 @@ def bridge(root, mode):
     key = root / "score"
     key.write_bytes(b"fixture-signing" * 4)
     prefix = [sys.executable, "-B", str(cli), "fixture", NAMED_LAMP_RELEASE]
-    config = dict(environment="fixture", grant_mode="repeatable", expires_at=time.time() + 180,
+    environment = "office" if mode == "probe" else "fixture"
+    config = dict(environment=environment, grant_mode="repeatable", expires_at=time.time() + 180,
                   actor="employee", thread="one", lamp_cli=prefix, target={}, grant="lamp",
                   web_score_key_file=str(key), owner_token_file=str(root / "owner"))
     path = root / "turn.json"
     path.write_text(json.dumps(config))
     with NativeFieldProcess(prefix, path) as worker, ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
-        server.config_path, server.enrollment, server.environment = path, config, "fixture"
+        server.config_path, server.enrollment, server.environment = path, config, environment
         server.auth, server.stop_directory = b"Bearer fixture", None
         server.field_worker = worker
         server.call_device = partial(device, run_command=worker.run_command)
@@ -86,6 +96,18 @@ def bridge(root, mode):
             conn.close()
             server.shutdown()
             thread.join()
+
+
+@pytest.mark.parametrize("observe", [True, False])
+def test_signed_office_request_only_probes_after_authentication(tmp_path, observe):
+    with bridge(tmp_path, "probe") as send, send(observe, tamper=True) as response:
+        assert response.status == 403
+        assert not (tmp_path / "probe").exists() and not (tmp_path / "writes").exists()
+    with bridge(tmp_path, "probe") as send, send(observe) as response:
+        assert response.status == 200 and (tmp_path / "probe").exists()
+        assert response.getheader("X-Office-Power-Ack") == ("1" if observe else None)
+        assert json.loads(response.read())["executed"] is True
+        assert (tmp_path / "writes").read_text() == "1"
 
 
 def test_headers_arrive_while_readback_blocked(tmp_path):

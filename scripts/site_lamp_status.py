@@ -105,6 +105,31 @@ class RegisteredGatewayMonitor:
     def monitored_interfaces(self):
         return tuple(lan_interfaces(self.config.get("interface")))
 
+    def prepare_power_reader(self):
+        """Start only the identity check. No lamp state or write is requested."""
+        if not self.track_interfaces:
+            raise ValueError("Power probes require interface tracking")
+        with self.lock:
+            sample = self.latest
+        started = time.monotonic()
+        return started, sample, self.reader()
+
+    def consume_power_reader(self, prepared):
+        """Only the first read may use this turn's verified address."""
+        started, sample, reader = prepared
+        interfaces = self.monitored_interfaces() if self.track_interfaces else None
+        with self.lock:
+            latest = self.latest
+            if (latest is None or time.monotonic() - latest[0] > 4 or not approval_active(self.config)
+                    or not self.track_interfaces or interfaces != latest[2]
+                    or (sample is not None and latest[1:] != sample[1:])):
+                raise ValueError("Gateway or enrollment changed after the power probe")
+            if (sample is latest and reader.host == latest[1].host
+                    and 0 <= time.monotonic() - started <= 0.25):
+                return reader
+        # A new scan or a slow name lookup requires a fresh identity check.
+        return self.reader()
+
     def scan(self):
         while not self.stopping.is_set() and approval_active(self.config):
             try:

@@ -8,7 +8,6 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-
 # Both separately reviewed executors implement the same full-discovery _reader.
 # Other field releases retain their original one-command process.
 SINGLE_LAMP_RELEASE = "665b781442f22d1e765bce910979ab9c42d0c389dd1c87505542713d847035df"
@@ -86,7 +85,33 @@ class NativeFieldProcess:
         process.stdin.flush()
         return cls.reply(process, marker)
 
-    def run_command(self, command, *, input, capture_output, timeout, on_power_ack=None):
+    def probe_while_reading(self, read, target):
+        """Overlap independent identity checks on the enrolled private pipe."""
+        if self.cli[-1] != NAMED_LAMP_RELEASE or not self.lock.acquire(blocking=False):
+            return read(target), None
+        try:
+            if self.process is None or self.process.poll() is not None:
+                return read(target), None
+            marker = secrets.token_hex(16)
+            frame = json.dumps({"prepare_gateway": marker}).encode() + b"\n"
+            pending = self.io.submit(self.exchange, self.process, frame)
+            try:
+                rows = read(target)
+            finally:
+                # Drain even when name resolution failed. A probe has no command
+                # arguments or token, and its reply must never reach a later turn.
+                try:
+                    result = pending.result(timeout=8)
+                    if result != (0, marker.encode(), b""):
+                        raise ValueError("Unverified power gateway")
+                except (TimeoutError, OSError, ValueError):
+                    self.close_process(abort=True)
+                    raise
+            return rows, marker
+        finally:
+            self.lock.release()
+
+    def run_command(self, command, *, input, capture_output, timeout, on_power_ack=None, gateway_probe=None):
         # A concurrent turn may use its original process *before* dispatch.
         # A dispatched operation is never retried after a missing reply.
         if command[:len(self.cli)] != self.cli or not self.lock.acquire(blocking=False):
@@ -97,6 +122,8 @@ class NativeFieldProcess:
                 self.start()
             args = command[len(self.cli):]
             payload = {"args": args, "token": input.decode().rstrip("\r\n")}
+            if gateway_probe is not None and args[-5:-4] == ["set-power"] and self.cli[-1] == NAMED_LAMP_RELEASE:
+                payload["gateway_probe"] = gateway_probe
             marker = None
             if on_power_ack is not None and args[-5:-4] == ["set-power"] and self.cli[-1] == NAMED_LAMP_RELEASE:
                 marker = payload["observe_power"] = secrets.token_hex(16)

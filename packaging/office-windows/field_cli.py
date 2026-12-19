@@ -12,7 +12,6 @@ from contextlib import closing, redirect_stderr, redirect_stdout
 from datetime import UTC, datetime
 from pathlib import Path
 
-
 # The office gateway can acknowledge a write before its mesh reports the new power.
 READBACK_OFFSETS_SECONDS = (
     0.1, 0.25, 0.5, 1.0, 1.25, 1.5, 1.75, 2.0,
@@ -86,6 +85,7 @@ def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_a
         return 0
     if command[:1] == ["prepare"] and hasattr(field, "_selected_policy") and hasattr(field, "_prepare"):
         from functools import partial
+
         from absolute_lamp import prepare_after_absolute_off
 
         original = field._prepare
@@ -219,10 +219,16 @@ def serve(field, archive, expected, registration):
     config = {**config, "interface": None, "gateway_identity": config["target"]["gateway_identity"]}
     original_reader = field._reader
     with RegisteredGatewayMonitor(config, track_interfaces=True) as monitor:
+        pending_probe = prepared = None
+
         def reader(policy):
+            nonlocal prepared
+            initial, prepared = prepared, None
             if policy.gateway_identity != config["gateway_identity"]:
                 return original_reader(policy)
             try:
+                if initial is not None:
+                    return monitor.consume_power_reader(initial)
                 return monitor.reader()
             except (ValueError, OSError) as error:
                 raise field.DomainError("lamp_gateway_identity_unverified") from error
@@ -236,6 +242,25 @@ def serve(field, archive, expected, registration):
                 request = json.loads(line)
                 if hashlib.sha256(archive.read_bytes()).hexdigest() != expected:
                     return 1
+                previous, pending_probe, prepared = pending_probe, None, None
+                if named and set(request) == {"prepare_gateway"}:
+                    marker = request["prepare_gateway"]
+                    if not isinstance(marker, str) or len(marker) != 32:
+                        return 1
+                    try:
+                        if not approval_active(enrollment) or json.loads(registration.read_bytes()) != enrollment:
+                            raise ValueError("Enrollment changed")
+                        pending_probe = (marker, monitor.prepare_power_reader())
+                    except (ValueError, OSError, field.DomainError):
+                        print(json.dumps([1, "", ""]), flush=True)
+                    else:
+                        print(json.dumps([0, marker, ""]), flush=True)
+                    continue
+                # Only the immediately following matching command may consume
+                # the probe. The final pre-write check always uses a new reader.
+                if (previous and request.get("gateway_probe") == previous[0]
+                        and request["args"][-5:-4] == ["set-power"]):
+                    prepared = previous[1]
                 out, trace = io.StringIO(), io.StringIO()
                 if not approval_active(config):
                     code = 1

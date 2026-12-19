@@ -229,6 +229,7 @@ def test_directed_discovery_timeout_uses_full_resolution(monkeypatch):
 ])
 def test_directed_identity_check_retries_within_budget(monkeypatch, reply, expected_rounds):
     from unittest.mock import MagicMock
+
     from ldm.lan_interfaces import LanInterface
 
     gateway = Gateway("10.0.0.2", "00:11:22:33:44:55", "demo", "1")
@@ -326,6 +327,59 @@ def test_actuator_monitor_rechecks_room_and_gateway_for_each_connection(monkeypa
             with pytest.raises(ValueError, match="incomplete"):
                 monitor.connect_node({**target, **change})
         assert checked == [gateway, gateway] and mock.mock_commands_sent == 0
+
+
+@pytest.mark.parametrize("change", [
+    "same", "slow", "rescan", "interfaces", "gateway", "expired", "missing", "stale_scan", "tracking_disabled",
+    "changed_during_check",
+])
+def test_power_probe_is_short_lived_and_must_match_discovery(monkeypatch, change):
+    from types import SimpleNamespace
+
+    now = [30.0]
+    monkeypatch.setattr(site, "time", SimpleNamespace(monotonic=lambda: now[0], perf_counter=lambda: now[0]))
+    gateway = Gateway("10.0.0.2", "a", "b", "1")
+    monitor = site.RegisteredGatewayMonitor(
+        dict(gateway_identity=gateway.identity, expires_at=time.time() + 60), track_interfaces=True)
+    monitor.first_scan.set()
+    monitor.latest = (now[0], gateway, ("first",))
+    checks = []
+    monkeypatch.setattr(site, "lan_interfaces", lambda _: ["first"])
+    monkeypatch.setattr(site, "verify_gateway_address", lambda g, _: checks.append(g) is None)
+    probe = monitor.prepare_power_reader()
+    now[0] += 0.1
+    if change == "same":
+        assert monitor.consume_power_reader(probe).host == gateway.host
+        assert checks == [gateway]
+        return
+    if change == "slow":
+        now[0] += 0.2
+    if change == "rescan":
+        monitor.latest = (now[0], gateway, ("first",))
+    if change in ("slow", "rescan"):
+        assert monitor.consume_power_reader(probe).host == gateway.host
+        assert checks == [gateway, gateway]
+        return
+    if change == "interfaces":
+        monkeypatch.setattr(site, "lan_interfaces", lambda _: ["changed"])
+    if change == "gateway":
+        monitor.latest = (now[0], Gateway("10.0.0.3", "c", "b", "1"), ("first",))
+    if change == "expired":
+        monitor.config["expires_at"] = 0
+    if change == "missing":
+        monitor.latest = None
+    if change == "stale_scan":
+        now[0] += 5
+    if change == "changed_during_check":
+        def changed(_):
+            monitor.latest = None
+            return ["first"]
+        monkeypatch.setattr(site, "lan_interfaces", changed)
+    if change == "tracking_disabled":
+        monitor.track_interfaces = False
+    with pytest.raises(ValueError, match="changed"):
+        monitor.consume_power_reader(probe)
+    assert checks == [gateway]
 
 
 def test_field_monitor_rejects_interface_changes_even_when_target_stays_reachable(monkeypatch):

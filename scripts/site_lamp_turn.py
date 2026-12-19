@@ -17,11 +17,12 @@ from contextlib import ExitStack, closing
 from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import urlsplit
+
+from site_lamp_status import registered_reader
 
 from ldm.contracts import DomainError
 from ldm.site_approval import approval_active
-from site_lamp_status import registered_reader
-from urllib.parse import urlsplit
 
 REQUESTS = {"打开办公室演示灯", "打开办公室的演示灯"}
 RESTORE_REQUEST = "恢复办公室演示灯"
@@ -532,6 +533,22 @@ def lamp_target_config(config, handle):
     return config
 
 
+def power_handlers(worker, read, on_ack):
+    """Bind the private probe to this invocation, never to the HTTP request body."""
+    probe = None
+
+    def observe(target):
+        nonlocal probe
+        rows, probe = worker.probe_while_reading(read, target)
+        return rows
+
+    def dispatch(local, *args):
+        run = partial(worker.run_command, on_power_ack=on_ack, gateway_probe=probe)
+        return device(local, *args, run_command=run)
+
+    return dispatch, observe
+
+
 def absolute_lamp_turn(config, request, call_device, still_enrolled, read=None):
     """Apply the scored power goal to the bound lamp without using an earlier open message."""
     from lamp_score_receipt import lamp_context, request_digest, verify_named
@@ -938,10 +955,13 @@ class Handler(BaseHTTPRequestHandler):
                 elif self.path == "/absolute-lamp-turn":
                     call_device = self.server.call_device
                     worker = getattr(self.server, "field_worker", None)
-                    if worker is not None and self.headers.get("X-Office-Observe-Power") == "1":
-                        call_device = partial(device, run_command=partial(worker.run_command, on_power_ack=self._power_ack))
-                    result = absolute_lamp_turn(config, request, call_device, still_enrolled,
-                                                read=getattr(self.server, "read_named_lamps", None))
+                    read = getattr(self.server, "read_named_lamps", None)
+                    ack = self._power_ack if self.headers.get("X-Office-Observe-Power") == "1" else None
+                    if worker is not None and read is not None and self.server.environment == "office":
+                        call_device, read = power_handlers(worker, read, ack)
+                    elif worker is not None and ack is not None:
+                        call_device = partial(device, run_command=partial(worker.run_command, on_power_ack=ack))
+                    result = absolute_lamp_turn(config, request, call_device, still_enrolled, read=read)
                 elif self.path == "/named-lamp-turn":
                     result = named_lamp_turn(config, request, self.server.call_device, still_enrolled,
                                              read=getattr(self.server, "read_named_lamps", None))
