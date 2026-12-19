@@ -147,3 +147,54 @@ def test_bootstrap_requires_verified_overlay_and_reports_only_the_active_file(mo
     assert package.__path__ == [str(overlay)]
     assert calls == ["bootstrap", ("office-gc", {"active": True, "moved": 600}),
                      ("octop", {"run_name": "__main__", "alter_sys": True})]
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+@pytest.mark.parametrize("available", [True, False])
+def test_platform_cache_runs_only_on_server_path(monkeypatch, newline, available):
+    import platform
+
+    script = (
+        "def entry(server, record):\n"
+        "    if server:\n"
+        "        def serve():\n"
+        "            if server:\n"
+        "                calls.append('verified')\n"
+        "                baseline = gc.get_freeze_count()\n"
+        "                calls.append('start')\n"
+        "        serve()\n"
+    ).replace("\n", newline).encode()
+    monkeypatch.setattr(boot, "GC_LAUNCHER_SHA256", hashlib.sha256(script).hexdigest())
+    output = boot.build_platform_launcher(script)
+    assert output.count(newline.encode()) == output.count(b"\n")
+    assert output.count(b"\r") == (output.count(b"\n") if newline == "\r\n" else 0)
+    calls = []
+
+    def query():
+        calls.append("query")
+        if not available:
+            raise OSError("private error")
+        return "private platform value"
+
+    def record(stage, **fields):
+        assert stage == "office-platform"
+        assert set(fields) == {"active", "elapsed_ms"}
+        assert fields["elapsed_ms"] >= 0 and fields["active"] is available
+        calls.append("record")
+
+    monkeypatch.setattr(platform, "platform", query)
+    ns = dict(gc=gc, calls=calls)
+    exec(output, ns)
+    ns["entry"](False, record)
+    assert not calls
+    ns["entry"](True, record)
+    assert calls == ["verified", "query", "record", "start"]
+
+
+def test_platform_warmup_requires_exact_boundary(monkeypatch):
+    with pytest.raises(ValueError, match="revision"):
+        boot.build_platform_launcher(b"pass")
+    for script in (b"pass", b"                baseline = gc.get_freeze_count()\n" * 2):
+        monkeypatch.setattr(boot, "GC_LAUNCHER_SHA256", hashlib.sha256(script).hexdigest())
+        with pytest.raises(ValueError, match="boundary"):
+            boot.build_platform_launcher(script)

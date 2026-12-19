@@ -128,3 +128,42 @@ def build_gc_launcher(source: bytes) -> bytes:
     output = "".join(lines).encode()
     compile(output, "<office-web>", "exec")
     return output
+
+
+def _warm_office_platform(record):
+    """Prime the stdlib cache used by the SDK for its Windows platform header."""
+    import time
+
+    start = time.monotonic()
+    try:
+        import platform
+
+        active = bool(platform.platform())
+    except Exception:
+        # Optional startup work must not turn a transient WMI error into an outage.
+        active = False
+    record("office-platform", active=active, elapsed_ms=round(1000 * (time.monotonic() - start)))
+
+
+GC_LAUNCHER_SHA256 = "b4c25df1071bb970d7795208dc167a0c80a69df287319c68fb69789d888dae84"
+
+
+def build_platform_launcher(source: bytes) -> bytes:
+    """Warm only the dedicated server, after checking its portable runtime."""
+    from textwrap import indent
+
+    if hashlib.sha256(source).hexdigest() != GC_LAUNCHER_SHA256:
+        raise ValueError("unexpected office GC launcher revision")
+    lines = source.decode("utf-8").splitlines(keepends=True)
+    prefix = " " * 16
+    points = [i for i, line in enumerate(lines)
+              if line.rstrip() == prefix + "baseline = gc.get_freeze_count()"]
+    if len(points) != 1:
+        raise ValueError("unexpected office platform warmup boundary")
+    index, = points
+    newline = "\r\n" if lines[index].endswith("\r\n") else "\n"
+    helper = inspect.getsource(_warm_office_platform).rstrip() + "\n_warm_office_platform(record)"
+    lines.insert(index, newline.join(indent(helper, prefix).splitlines()) + newline)
+    output = "".join(lines).encode()
+    compile(output, "<office-web>", "exec")
+    return output
