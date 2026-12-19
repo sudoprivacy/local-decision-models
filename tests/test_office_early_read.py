@@ -200,6 +200,37 @@ class EarlyReadTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(take(self.req, *args))
         self.vote.assert_called_once()
 
+    async def test_recall_and_original_hook_share_a_single_preparation(self):
+        self.mw.prepare_read_before_recall(self.state, self.runtime)
+        slot = self.mod._early_read.slot
+        self.assertIsNotNone(slot)
+        await asyncio.wrap_future(slot[2])
+        self.vote.assert_called_once()
+        self.read.assert_called_once()
+        self.score.assert_not_called()
+        self.send.assert_not_called()
+        await self.mw.abefore_model(self.state, self.runtime)
+        self.assertIs(self.mod._early_read.slot, slot)
+        reply = await self.mw.awrap_model_call(self.req, None)
+        self.assertIn("desk", reply.result[0].content)
+        self.assertIsNone(self.mod._early_read.slot)
+        self.vote.assert_called_once()
+        self.read.assert_called_once()
+        self.score.assert_called_once()
+        self.send.assert_not_called()
+
+    async def test_recall_hook_ignores_cron_and_declined_runs(self):
+        with patch.dict(self.cfg, mosswork_cron_occurrence="a" * 64):
+            self.mw.prepare_read_before_recall(self.state, self.runtime)
+            self.assertIsNone(self.mod._early_read.slot)
+        with patch.dict(self.cfg, user="another"):
+            self.mw.prepare_read_before_recall(self.state, self.runtime)
+            await asyncio.wrap_future(self.mod._early_read.slot[2])
+            self.mod._early_read.discard(self.runtime.control)
+        self.read.assert_not_called()
+        self.vote.assert_not_called()
+        self.send.assert_not_called()
+
     async def test_replay_pending_and_wrong_actor_never_read(self):
         for field in ("user", "thread_id", "model"):
             with patch.dict(self.cfg, {field: "other"}):

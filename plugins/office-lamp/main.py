@@ -3700,7 +3700,12 @@ class LampTurn(AgentMiddleware):
     def __init__(self, context=None):
         self.context = context
 
+    def prepare_read_before_recall(self, state, runtime):
+        _early_read.start(self.context, state, runtime)
+
     async def abefore_model(self, state, runtime):
+        # Hosts without the recall hook still get the original preparation.
+        # If recall already started it, the occupied slot prevents a second read.
         _early_read.start(self.context, state, runtime)
 
     def before_model(self, state, runtime):
