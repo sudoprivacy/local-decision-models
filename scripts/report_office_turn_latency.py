@@ -79,6 +79,20 @@ def _before_send(row, parts):
                 last_read_to_send=row["send"] - second)
 
 
+def _after_ack(row):
+    """Use only traces already validated by _before_send.
+
+    Gaps include polling intervals, scheduling and logging. Neither they nor
+    the last non-final reply establish the physical moment the lamp changed.
+    """
+    reads = row["trace"][3:]
+    spent = sum(duration for _, duration in reads)
+    final_end, final_ms = reads[-1]
+    prior_end = reads[-2][0] if len(reads) > 1 else row["ack"]
+    return dict(read_calls=spent, outside_reads=final_end - row["ack"] - spent,
+                gap_before_final=final_end - final_ms - prior_end, final_read=final_ms)
+
+
 def _listener_pairs(capture):
     """Compare two observations of the same lamp, anchored to this machine's clock."""
     note = capture["notification"]
@@ -146,6 +160,9 @@ def summarize(captures):
     progress = {key: [] for key in buckets}
     ack_paint = []
     before_send = []
+    after_ack = []
+    read_counts = []
+    prior_replies = []
     paired = []
     networks = []
     for capture in captures:
@@ -162,6 +179,10 @@ def summarize(captures):
             buckets[name].append(parts)
             if writes and "trace" in row:
                 before_send.append(_before_send(row, parts))
+                after_ack.append(_after_ack(row))
+                read_counts.append(len(row["trace"]) - 3)
+                if read_counts[-1] > 1:
+                    prior_replies.append(row["trace"][-2][0] - row["ack"])
             dom = row["dom"]
             if dom.get("painted") is not None:
                 first = _ms(dom, "painted")
@@ -203,6 +224,15 @@ def summarize(captures):
                 summary["before_send"] = {
                     "count": len(before_send),
                     "median_ms": {k: median(part[k] for part in before_send) for k in before_send[0]},
+                }
+                summary["after_ack"] = {
+                    "count": len(after_ack),
+                    "reads": sum(read_counts),
+                    "median_reads": median(read_counts),
+                    "first_read_matched": read_counts.count(1),
+                    "prior_reply_at_or_after_1s": sum(v >= 1000 for v in prior_replies),
+                    "last_prior_reply_median_ms": median(prior_replies) if prior_replies else None,
+                    "median_ms": {k: median(part[k] for part in after_ack) for k in after_ack[0]},
                 }
             if paired:
                 delays, differences = zip(*paired, strict=True)

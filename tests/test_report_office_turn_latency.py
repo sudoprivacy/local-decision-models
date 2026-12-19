@@ -63,6 +63,20 @@ def test_decision_to_send_breakdown_only_counts_traced_turns():
     assert "before_send" not in summarize([capture(power(), writes=1)])["lamp_power"]
 
 
+def test_separate_read_calls_from_polling_gaps_without_counting_the_last_read_twice():
+    start = [[1110, 20], [1200, 40], [1226, 0]]
+    row = dict(power(), trace=start + [[1250, 24], [2226, 101], [3400, 550]])
+    report = summarize([capture(row, power(), writes=2)])["lamp_power"]["after_ack"]
+    assert report == dict(count=1, reads=3, median_reads=3, first_read_matched=0,
+                          prior_reply_at_or_after_1s=1, last_prior_reply_median_ms=1000,
+                          median_ms=dict(read_calls=675, outside_reads=1499, gap_before_final=624, final_read=550))
+    row["trace"] = start + [[3400, 2174]]
+    report = summarize([capture(row, writes=1)])["lamp_power"]["after_ack"]
+    assert report["last_prior_reply_median_ms"] is None and report["first_read_matched"] == 1
+    assert report["median_ms"] == dict(read_calls=2174, outside_reads=0, gap_before_final=0, final_read=2174)
+    assert "after_ack" not in summarize([capture(power(), writes=1)])["lamp_power"]
+
+
 @pytest.mark.parametrize("trace", [
     None, [], [[1110, 20], [1200, 40], [1226, 0]],
     [[1110, True], [1200, 40], [1226, 0], [3400, 15]],
