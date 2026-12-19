@@ -6,6 +6,7 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
@@ -111,7 +112,39 @@ class EarlyReadTests(unittest.IsolatedAsyncioTestCase):
         self.read.assert_not_called()
         self.vote.assert_not_called()
 
+    async def test_real_stream_gets_read_while_catalog_vote_is_still_pending(self):
+        started, released = threading.Event(), threading.Event()
+        original = self.vote.side_effect
+
+        def delayed_vote(*args):
+            started.set()
+            self.assertTrue(released.wait(2), "the observation was withheld until the vote finished")
+            return original(*args)
+
+        self.runtime.stream_writer = Mock(side_effect=lambda event: released.set())
+        self.vote.side_effect = delayed_vote
+        await self.mw.abefore_model(self.state, self.runtime)
+        self.assertTrue(await asyncio.to_thread(started.wait, 2))
+        self.runtime.stream_writer.assert_not_called()
+        response = await self.mw.awrap_model_call(self.req, None)
+        self.assertIn("desk", response.result[0].content)
+        self.runtime.stream_writer.assert_called_once_with({"kind": "device_progress", "stage": "state_read"})
+        self.vote.assert_called_once()
+        self.read.assert_called_once()
+        self.send.assert_not_called()
+
+    async def test_declined_preparation_finishes_without_a_notice(self):
+        with patch.dict(self.cfg, {"user": "other"}):
+            await self.prepare()
+        self.runtime.stream_writer = Mock()
+        result = await asyncio.wait_for(asyncio.to_thread(
+            self.mod._early_read.take, self.req, self.policy, "message", "有哪些设备", {}, {}), timeout=2)
+        self.assertIsNone(result)
+        self.runtime.stream_writer.assert_not_called()
+        self.read.assert_not_called()
+
     async def test_reject_replaced_inputs_or_stale_state(self):
+        self.runtime.stream_writer = Mock()
         take = self.mod._early_read.take
         for k in ("text", "message", "policy", "model", "stale"):
             await self.prepare()
@@ -121,6 +154,8 @@ class EarlyReadTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(take(self.req, {} if k == "policy" else self.policy,
                                        "other" if k == "message" else "message",
                                        "other" if k == "text" else "有哪些设备", {}, {}))
+
+        self.runtime.stream_writer.assert_not_called()
 
     async def test_schedule_draining_and_unbound_runtimes_skip_speculation(self):
         with patch.dict(self.cfg, mosswork_cron_occurrence="a" * 64):

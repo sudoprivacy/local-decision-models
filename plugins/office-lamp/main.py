@@ -12,7 +12,7 @@ import sqlite3
 import threading
 import time
 import uuid
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import closing
 from contextvars import copy_context
 from datetime import datetime, timedelta, timezone
@@ -882,7 +882,17 @@ BATCH_STOP_REASONS = {
 
 
 def request_property(policy, message, text, rows, row, decision, *, prepare_kelvin=False, prepared_advice=None):
-    from .lamp_score_receipt import PROPERTY, ROOM_BACKLIGHT, ROOM_BRIGHTNESS, ROOM_KELVIN, ROOM_OPEN_KELVIN, policy_context, property_command, sign, verify_property
+    from .lamp_score_receipt import (
+        PROPERTY,
+        ROOM_BACKLIGHT,
+        ROOM_BRIGHTNESS,
+        ROOM_KELVIN,
+        ROOM_OPEN_KELVIN,
+        policy_context,
+        property_command,
+        sign,
+        verify_property,
+    )
 
     selected = decision.get("room_kelvin")
     if "room_brightness" in decision:
@@ -1409,6 +1419,7 @@ def execute_room_batch(request, policy, reference, history, *, reviewed_plan):
 
 def _execute_room_batch(request, policy, reference, history, plan, timing, started):
     from contextlib import ExitStack, closing
+
     from . import room_batch as batch
     from .lamp_score_receipt import named_command
 
@@ -1750,6 +1761,7 @@ def finish_review(request, policy, message, text, history, saved, *, selection_f
     plan = json.loads(saved["offer"])
     if "scene" in plan and saved["status"] == "claimed" and plan["raw_digest"] == lamp_review.raw_digest(text):
         from contextlib import closing
+
         from . import room_batch, room_scene
 
         with closing(room_batch.database()) as db:
@@ -2064,7 +2076,7 @@ def _can_prepare(policy, message):
     return conflict is None
 
 
-def _prepare_read(context, actor, thread, message, text, ref):
+def _prepare_read(context, actor, thread, message, text, ref, observed):
     """Speculate only on the original catalog vote and status read, never a device plan."""
     try:
         checked = _checked_request(context, actor, thread, message, ref)
@@ -2076,7 +2088,12 @@ def _prepare_read(context, actor, thread, message, text, ref):
     request, policy = checked
     timings, server = {}, {}
     started = time.perf_counter()
-    pair = first_room_read(request, policy, text, timings, server, with_history=True)
+
+    def notice(snapshot):
+        # The authenticated consumer, never this worker, owns the live stream.
+        observed.set_result((policy, request.model, text, snapshot, time.perf_counter()))
+
+    pair = first_room_read(request, policy, text, timings, server, with_history=True, on_read=notice)
     return policy, request.model, text, pair, timings, server, started, time.perf_counter()
 
 
@@ -2133,9 +2150,10 @@ class _EarlyRead:
                 return
             pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="office-read")
             try:
+                observed = Future()
                 future = pool.submit(copy_context().run, _prepare_read, context, str(cfg["user"]),
-                                     str(cfg["thread_id"]), last.id, text, cfg.get("model"))
-                self.slot = control, last.id, future
+                                     str(cfg["thread_id"]), last.id, text, cfg.get("model"), observed)
+                self.slot = control, last.id, future, observed
                 loop.call_later(3, self.discard, control)
             finally:
                 pool.shutdown(wait=False)
@@ -2145,11 +2163,21 @@ class _EarlyRead:
         with self.lock:
             if not self.slot or self.slot[0] is not control:
                 return None
-            _, expected, future = self.slot
+            _, expected, future, observed = self.slot
             self.slot = None
         if message != expected or getattr(control, "drain_requested", False):
             return None
         joined = time.perf_counter()
+        # A refused preparation, an error or an empty read can finish without
+        # a notice. In that case the normal route/error must remain available.
+        wait((future, observed), return_when=FIRST_COMPLETED)
+        if observed.done():
+            binding, model, original, snapshot, ready = observed.result()
+            if (model is request.model and text == original and policy == binding
+                    and joined - ready <= 1.0 and room_sample_current(snapshot)
+                    and not getattr(control, "drain_requested", False)):
+                timings["early_read_notice_ms"] = round(1000 * (time.perf_counter() - joined))
+                device_progress(request, "state_read")
         prepared = future.result()
         if prepared is None:
             return None
@@ -2162,15 +2190,13 @@ class _EarlyRead:
         server_ms.update(server)
         timings["early_overlap_ms"] = round(1000 * max(0, min(joined, finished) - started))
         timings["early_join_ms"] = round(1000 * (time.perf_counter() - joined))
-        if isinstance(pair[0], dict) and pair[0].get("devices"):
-            device_progress(request, "state_read")
         return pair
 
 
 _early_read = _EarlyRead()
 
 
-def first_room_read(request, policy, text, timings, server_ms, *, with_history):
+def first_room_read(request, policy, text, timings, server_ms, *, with_history, on_read=None):
     # LangGraph looks up the current graph namespace when publishing an event.
     # A pool worker has no such context. Carry it only for the notification.
     progress_context = copy_context()
@@ -2181,7 +2207,10 @@ def first_room_read(request, policy, text, timings, server_ms, *, with_history):
         # The room observation is independent of the scene vote. Report only
         # that observation, even if the model is still deciding what to do.
         if isinstance(snapshot, dict) and snapshot.get("devices"):
-            progress_context.run(device_progress, request, "state_read")
+            if on_read is None:
+                progress_context.run(device_progress, request, "state_read")
+            else:
+                on_read(snapshot)
         return snapshot
 
     if not _parallel_read(policy, with_history):
@@ -3222,6 +3251,7 @@ def request_lamp(request, policy, message, history, text, *, recheck_open=False,
         ref = restore_reference
         if not ref and policy.get("room_batch_control") is True and named is not None:
             from contextlib import closing
+
             from . import room_batch as batch
 
             with closing(batch.database()) as db:
