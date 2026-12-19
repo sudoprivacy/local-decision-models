@@ -40,6 +40,31 @@ def test_distinguish_model_wait_ack_and_readback_without_double_counting():
     assert write["ack_under_1s"] == 0
 
 
+def test_query_positions_reset_per_capture_and_do_not_include_writes():
+    a, b, c = query(), query(), query()
+    a["entry_ms"] += 400
+    a["dom"]["finalPaint"] += 400
+    b["dom"]["finalPaint"] = 990
+    result = summarize(iter([capture(a, b), capture(power(), writes=1), capture(c)]))
+    positions = result["query"]["by_capture_position"]
+    assert positions["first"] == dict(count=2, enter_to_render_median_ms=1250, to_plugin_median_ms=450,
+                                      model_median_ms=660, outside_model_median_ms=590, render_under_1s=0)
+    assert positions["subsequent"] == dict(count=1, enter_to_render_median_ms=990, to_plugin_median_ms=250,
+                                           model_median_ms=660, outside_model_median_ms=330, render_under_1s=1)
+    assert "by_capture_position" not in result["lamp_power"]
+    assert "subsequent" not in summarize([capture(c)])["query"]["by_capture_position"]
+
+
+def test_outside_model_time_is_paired_per_query():
+    a, b, c = query(), query(), query()
+    a["metrics"]["room_model_inference_ms"] = 200
+    b["metrics"]["room_model_inference_ms"] = 400
+    b["dom"]["finalPaint"] += 400
+    result = summarize([capture(a), capture(b), capture(c)])["query"]
+    assert result["outside_model_median_ms"] == 850
+    assert result["by_capture_position"]["first"]["outside_model_median_ms"] == 850
+
+
 def test_total_is_per_turn_not_sum_of_stage_medians():
     a, b, c = query(), query(), query()
     a["entry_ms"] += 100

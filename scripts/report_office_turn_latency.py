@@ -174,8 +174,29 @@ def _entry_events(row, source):
                 snapshot_to_plugin=entry - snapshot)
 
 
+def _query_positions(groups):
+    """Compare the first recorded query with later queries, without inferring cache state."""
+    result = {}
+    for name, rows in groups.items():
+        if not rows:
+            continue
+        totals = [sum(row.values()) for row in rows]
+        result[name] = {
+            "count": len(rows),
+            "enter_to_render_median_ms": median(totals),
+            "to_plugin_median_ms": median(row["to_plugin"] for row in rows),
+            "model_median_ms": median(row["model"] for row in rows),
+            "outside_model_median_ms": median(
+                total - row["model"] for total, row in zip(totals, rows, strict=True)
+            ),
+            "render_under_1s": sum(total < 1000 for total in totals),
+        }
+    return result
+
+
 def summarize(captures):
     buckets = {"query": [], "lamp_power": []}
+    query_positions = {"first": [], "subsequent": []}
     progress = {key: [] for key in buckets}
     read_progress = {key: [] for key in buckets}
     ack_paint = []
@@ -200,9 +221,11 @@ def summarize(captures):
         if writes and capture["restored"] is not True:
             raise ValueError("missing restoration verification")
         name = "lamp_power" if writes else "query"
-        for row in records:
+        for index, row in enumerate(records):
             parts = segments(row, power=bool(writes))
             buckets[name].append(parts)
+            if not writes:
+                query_positions["first" if index == 0 else "subsequent"].append(parts)
             incoming = {}
             for source in ("ws", "edge"):
                 if source in row:
@@ -269,11 +292,14 @@ def summarize(captures):
             "count": len(rows),
             "median_ms": {k: median(row[k] for row in rows) for k in rows[0]},
             "enter_to_render_median_ms": median(totals),
+            "outside_model_median_ms": median(total - row["model"] for total, row in zip(totals, rows, strict=True)),
             "render_under_1s": sum(t < 1000 for t in totals),
             "progress_count": len(progress[name]),
             "progress_under_1s": sum(t < 1000 for t in progress[name]),
             "enter_to_progress_median_ms": median(progress[name]) if progress[name] else None,
         }
+        if name == "query":
+            summary["by_capture_position"] = _query_positions(query_positions)
         for source, key in (("ws", "entry_events"), ("edge", "browser_entry_events")):
             frames = entry_events[name][source]
             if not frames:
