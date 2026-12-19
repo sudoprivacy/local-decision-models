@@ -19,7 +19,7 @@ else:
     from report_office_turn_latency import _ms, _workflow_entry
 
 
-def _counters(points, start, end):
+def _validate_points(points):
     """Each point contains two clock fields, two CPU times, cycles and six IO counters."""
     if not isinstance(points, list) or not points:
         raise ValueError("no process coverage")
@@ -32,11 +32,16 @@ def _counters(points, start, end):
             if (p[0] <= prev[0] + prev[1]
                     or any(b < a for a, b in zip(prev[2:], p[2:], strict=True))):
                 raise ValueError("inconsistent process counters")
+    return max(q[0] + q[1] - p[0] for p, q in zip(points, points[1:])) if len(points) > 1 else 0
+
+
+def _counters(points, start, end, *, gap=None):
+    if gap is None:
+        gap = _validate_points(points)
     if points[0][0] + points[0][1] > start or points[-1][0] < end:
         raise ValueError("uncovered interval")
     inner = [p for p in points if start <= p[0] and p[0] + p[1] <= end]
-    max_gap = max(q[0] + q[1] - p[0] for p, q in zip(points, points[1:]))
-    out = dict(gap_ms=max_gap, covered_ms=0, flat_ms=0)
+    out = dict(gap_ms=gap, covered_ms=0, flat_ms=0)
     if len(inner) < 2:
         return out
     first, last = inner[0], inner[-1]
@@ -120,24 +125,51 @@ def _deferred(rows):
     return group
 
 
+def _checkpoint_activity(row, events, steps):
+    """Compare intervals on one host. Keep the measured CPU and I/O on the same turn."""
+    spans = _workflow_entry(row, events, steps)
+    entry = row["entry_ms"]
+    points = row["activity"]
+    gap = _validate_points(points)
+    start = 0
+    items = {}
+    for label, duration in spans.items():
+        end = start + duration
+        # Some older probes only cover the input interval. Always validate
+        # those counters and never extrapolate past the last measured point.
+        item = {}
+        if label == "last_context_to_input" or (
+                points[0][0] + points[0][1] <= start and points[-1][0] >= end):
+            item = _counters(points, start, end, gap=gap)
+        item.update(_pause(row["metrics"], entry, start, end))
+        item.update(duration_ms=duration, entry_ms=entry)
+        items[label] = item
+        start = end
+    return items
+
+
 def summarize(captures, workflow):
     captures = list(captures)
     query_summary(captures, workflow=workflow)
-    items = []
+    intervals = []
     rows = (row for cap in captures for row in cap["records"])
     if any(cap.get("counter_error") for cap in captures):
         raise ValueError("incomplete process capture")
     for row, (_, events, steps) in zip(rows, workflow["records"], strict=True):
-        spans = _workflow_entry(row, events, steps)
-        entry = row["entry_ms"]
-        start = entry + events[-1][1]
-        end = start + spans["last_context_to_input"]
-        item = _counters(row["activity"], start, end)
-        item.update(_pause(row["metrics"], entry, start, end))
-        item.update(input_ms=end - start, entry_ms=entry)
+        intervals.append(_checkpoint_activity(row, events, steps))
+    stages = {}
+    for name in intervals[0]:
+        rows_for_stage = [turn[name] for turn in intervals]
+        peak = max(rows_for_stage, key=lambda item: item["duration_ms"])
+        stages[name] = dict(median_ms=median(item["duration_ms"] for item in rows_for_stage),
+                            longest={k: round(v, 2) for k, v in peak.items()})
+    items = []
+    for turn in intervals:
+        item = turn["last_context_to_input"].copy()
+        item["input_ms"] = item.pop("duration_ms")
         items.append(item)
     longest = max(items, key=lambda item: item["input_ms"])
-    return dict(count=len(items), median_input_ms=median(v["input_ms"] for v in items),
+    return dict(count=len(items), stages=stages, median_input_ms=median(v["input_ms"] for v in items),
                 max_measurement_gap_ms=max(v["gap_ms"] for v in items),
                 deferred=_deferred(row for cap in captures for row in cap['records']),
                 monitored_turns=sum("gc_overlap_ms" in v for v in items),

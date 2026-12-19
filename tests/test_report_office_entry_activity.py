@@ -41,6 +41,39 @@ def test_unknown_is_distinct_from_zero_and_one_sample_has_no_process_time():
     assert "cpu_ms" not in _counters(points, 101, 115)
 
 
+def test_all_checkpoint_windows_preserve_missing_coverage_and_bound_pause():
+    data, history = evidence()
+    stages = summarize([data], history)["stages"]
+    assert sum(v["median_ms"] for v in stages.values()) == 300
+    assert sum(v["longest"]["gc_overlap_ms"] for v in stages.values()) == 150
+    final = stages["model_to_plugin"]["longest"]
+    assert final["duration_ms"] == 31
+    assert "cpu_ms" not in final and "flat_ms" not in final
+    assert stages["last_context_to_input"]["longest"]["flat_ms"] == 79
+
+
+def test_model_to_plugin_only_uses_points_inside_the_final_span():
+    data, history = evidence()
+    row = data["records"][0]
+    row["metrics"].update(collection_end_before_entry_ms=4, collection_longest_ms=33)
+    row["activity"].extend(
+        [t, 1, 0, t * 10000, t * 2000000, 1, 0, 0, 0, 0, 0] for t in range(220, 321, 10)
+    )
+    stages = summarize([data], history)["stages"]
+    final = stages["model_to_plugin"]["longest"]
+    assert (final["covered_ms"], final["flat_ms"], final["flat_cpu_ms"]) == (19, 19, 20)
+    assert final["gc_overlap_ms"] == 27
+    assert stages["before_model_to_model"]["longest"]["gc_overlap_ms"] == 6
+    assert stages["last_context_to_input"]["longest"]["gc_overlap_ms"] == 0
+
+
+def test_checkpoint_report_does_not_accept_missing_mandatory_input_coverage():
+    data, history = evidence()
+    data["records"][0]["activity"] = data["records"][0]["activity"][:-2]
+    with pytest.raises(ValueError, match="uncovered interval"):
+        summarize([data], history)
+
+
 @pytest.mark.parametrize("change", [dict(collection_end_before_entry_ms=3010), dict(collection_count_3s=0),
                                     dict(collection_generation=3), dict(collection_longest_ms=True)])
 def test_bad_observation_is_rejected(change):
