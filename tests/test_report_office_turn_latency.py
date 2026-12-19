@@ -51,6 +51,32 @@ def test_total_is_per_turn_not_sum_of_stage_medians():
     assert result["enter_to_render_median_ms"] == 1150
 
 
+def test_share_uses_total_wait_and_keeps_reads_and_writes_separate():
+    short, long = power(), power()
+    short["observed"], short["dom"]["finalPaint"] = 2226, 2500
+    long["observed"], long["dom"]["finalPaint"] = 2225, 4500
+    report = summarize([capture(query()), capture(short, long, writes=2)])
+    write = report["lamp_power"]
+    assert sum(write["stage_total_ms"].values()) == write["elapsed_total_ms"] == 7000
+    assert write["stage_total_ms"]["ack_to_observation"] == 1999
+    assert write["stage_share_percent"]["ack_to_observation"] == 28.56
+    assert write["stage_at_least_1s"]["ack_to_observation"] == 1
+    assert write["stage_at_least_1s"]["observation_to_render"] == 1
+    read = report["query"]
+    assert read["stage_total_ms"]["model"] == 660
+    assert read["stage_share_percent"]["model"] == 62.86
+    assert "ack_to_observation" not in read["stage_total_ms"]
+
+
+def test_zero_duration_has_no_time_share():
+    row = query()
+    row["dom"]["finalPaint"] = row["entry_ms"] = 0
+    row["metrics"] = dict.fromkeys(row["metrics"], 0)
+    result = summarize([capture(row)])["query"]
+    assert result["elapsed_total_ms"] == 0
+    assert result["stage_share_percent"] is None
+
+
 def test_decision_to_send_breakdown_only_counts_traced_turns():
     # Decision at 980. Two checks then a send at 1210 and an ACK at 1226.
     row = dict(power(), trace=[[1110, 20], [1200, 40], [1226, 0], [1260, 34], [3400, 15]])

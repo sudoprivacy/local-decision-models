@@ -205,7 +205,17 @@ def summarize(captures):
         if not rows:
             continue
         totals = [sum(row.values()) for row in rows]
+        # Weight the partition by observed elapsed time. Stage medians (and
+        # the mean of per-turn percentages) do not partition the total wait.
+        elapsed = sum(totals)
+        stage_totals = {key: sum(row[key] for row in rows) for key in rows[0]}
         summary = {
+            "elapsed_total_ms": elapsed,
+            "stage_total_ms": stage_totals,
+            "stage_share_percent": (
+                {key: round(100 * ms / elapsed, 2) for key, ms in stage_totals.items()} if elapsed else None
+            ),
+            "stage_at_least_1s": {key: sum(row[key] >= 1000 for row in rows) for key in rows[0]},
             "count": len(rows),
             "median_ms": {k: median(row[k] for row in rows) for k in rows[0]},
             "enter_to_render_median_ms": median(totals),
