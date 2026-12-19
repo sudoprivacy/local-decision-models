@@ -38,17 +38,27 @@ _get_adapters = ct.WinDLL("iphlpapi").GetAdaptersAddresses
 _get_adapters.argtypes = [wt.ULONG, wt.ULONG, ct.c_void_p, ct.c_void_p, ct.POINTER(wt.ULONG)]
 _get_adapters.restype = wt.ULONG
 
+# Skip anycast, multicast, DNS servers and friendly names. DNS suffixes and
+# other DNS metadata are separate in the Windows SDK (iptypes.h).
+_BASE_FLAGS = 0x02 | 0x04 | 0x08 | 0x20
+_GAA_FLAG_SKIP_DNS_INFO = 0x0800
 
-def active_ipv4():
-    """Return (address, prefix length) for every active adapter in the current snapshot."""
+
+def _snapshot(flags):
     size = wt.ULONG(15 * 1024)
-    # GAA_FLAG_SKIP_ANYCAST | SKIP_MULTICAST | SKIP_DNS_SERVER | SKIP_FRIENDLY_NAME
-    flags = 0x02 | 0x04 | 0x08 | 0x20
     for _ in range(3):
         buf = ct.create_string_buffer(size.value)
         result = _get_adapters(socket.AF_INET, flags, None, buf, ct.byref(size))
         if result != 111:  # ERROR_BUFFER_OVERFLOW
             break
+    return result, buf
+
+
+def active_ipv4():
+    """Return (address, prefix length) for every active adapter in the current snapshot."""
+    result, buf = _snapshot(_BASE_FLAGS | _GAA_FLAG_SKIP_DNS_INFO)
+    if result == 87:  # ERROR_INVALID_PARAMETER on systems without this flag
+        result, buf = _snapshot(_BASE_FLAGS)
     if result == 232:  # ERROR_NO_DATA
         return []
     if result:
