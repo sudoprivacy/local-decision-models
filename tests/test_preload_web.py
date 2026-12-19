@@ -1,5 +1,7 @@
 import gc
+import hashlib
 import importlib
+import runpy
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -7,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "packaging" / "office-windows"))
-from preload_web import build_launcher, preload_office_imports
+from preload_web import build_launcher, preload_office_imports, serve_office_web
 
 SAMPLE = b"""def runserver():
     if True:
@@ -33,18 +35,25 @@ def test_only_preload_once_after_configuration_and_before_serving(newline, monke
     env = {}
     patch_runtime(steps, monkeypatch)
 
-    def launch(path, *, run_name):
+    def launch(path, *, run_name, alter_sys):
+        assert alter_sys
         assert env["MOSSWORK_PRELOAD_FILE_MODEL_TYPES"] == env["MOSSWORK_PRELOAD_OPENAI_RESOURCES"] == "1"
         steps.append(("launch", path, run_name))
 
-    ns = dict(steps=steps, os=SimpleNamespace(environ=env), runpy=SimpleNamespace(run_path=launch), launch="app")
+    monkeypatch.setattr(sys, "argv", ["app", "run", "--port", "123"])
+    monkeypatch.setattr(Path, "read_text", lambda *a: "verified")
+    monkeypatch.setattr(hashlib, "sha256", lambda x: SimpleNamespace(
+        hexdigest=lambda: "2c82c67e786ab7db48079742f7abe87900130ccdf638374bf37512c19ceeb99c"))
+    monkeypatch.setattr(runpy, "run_path", lambda *a, **kw: {"_bootstrap": lambda: steps.append("bootstrap")})
+    monkeypatch.setattr(runpy, "run_module", launch)
+    ns = dict(steps=steps, os=SimpleNamespace(environ=env), launch="app")
     exec(candidate, ns)
     assert steps == []
     ns["runserver"]()
-    assert steps[0] == "moss_harness.llm.factory"
+    assert steps[:2] == ["bootstrap", "moss_harness.llm.factory"]
     assert steps[-5:-2] == ["octop.infra.server", 2, "freeze"]
     assert steps[-2][0] == "office-imports" and steps[-2][1]["active"]
-    assert steps[-1] == ("launch", "app", "__main__")
+    assert steps[-1] == ("launch", "octop", "__main__")
 
 
 def patch_runtime(steps, patch):
@@ -89,7 +98,18 @@ def test_failed_import_does_not_freeze_partial_state(monkeypatch):
 def test_preserve_launcher_bytes_and_require_exact_entry():
     src = SAMPLE.replace(b", run_name=", b",run_name=").rstrip()
     out = build_launcher(src)
-    assert out.endswith(src[src.index(b"            runpy."):])
+    assert out.endswith(src[src.index(b"        except Exception:"):])
     assert out.startswith(src[:src.index(b"            runpy.")])
     with pytest.raises(ValueError):
         build_launcher(src.replace(b"str(launch)", b"str(other)"))
+
+
+@pytest.mark.parametrize("mode", ["company-runtime", "run"])
+def test_other_entries_use_original_main(mode, tmp_path, monkeypatch):
+    entry = tmp_path / "launch.py"
+    entry.write_text("raise AssertionError", "utf-8")
+    calls = []
+    monkeypatch.setattr(sys, "argv", [str(entry), mode])
+    monkeypatch.setattr(runpy, "run_path", lambda name, run_name: calls.append((name, run_name)))
+    serve_office_web(entry, None)
+    assert calls == [(str(entry), "__main__")]

@@ -47,6 +47,26 @@ def preload_office_imports():
     }
 
 
+def serve_office_web(launch, record):
+    """Preload only after the portable runtime has installed its .pth and DLL paths."""
+    import hashlib
+    import runpy
+    import sys
+    from pathlib import Path
+
+    # Only the verified portable 0.0.11 'run' entry has this bootstrap contract.
+    # All other CLI modes and future launchers retain their own main function.
+    expected = "2c82c67e786ab7db48079742f7abe87900130ccdf638374bf37512c19ceeb99c"
+    if sys.argv[1:2] != ["run"] or hashlib.sha256(Path(launch).read_text("utf-8").encode()).hexdigest() != expected:
+        runpy.run_path(str(launch), run_name="__main__")
+        return
+    portable = runpy.run_path(str(launch), run_name="_office_portable")
+    portable["_bootstrap"]()
+    record("office-imports", **preload_office_imports())
+    sys.argv = [sys.argv[0], *sys.argv[1:]]
+    runpy.run_module("octop", run_name="__main__", alter_sys=True)
+
+
 def build_launcher(source: bytes) -> bytes:
     """Embed the tested function in the private launcher, without extra search paths."""
     text = source.decode("utf-8")
@@ -63,9 +83,10 @@ def build_launcher(source: bytes) -> bytes:
     for literal in ("MOSSWORK_PRELOAD_FILE_MODEL_TYPES", "MOSSWORK_PRELOAD_OPENAI_RESOURCES", "def _record("):
         if not any(literal in line for line in lines[:at]):
             raise ValueError("Office import configuration missing")
-    block = indent(inspect.getsource(preload_office_imports), " " * 12).splitlines()
-    block.append('            _record("office-imports", **preload_office_imports())')
-    lines.insert(at, newline.join(block) + newline)
+    helpers = inspect.getsource(preload_office_imports) + "\n" + inspect.getsource(serve_office_web)
+    block = indent(helpers, " " * 12).splitlines()
+    block.append("            serve_office_web(launch, _record)")
+    lines[at] = newline.join(block) + newline
     output = "".join(lines).encode("utf-8")
     compile(output, "<office-launcher>", "exec")
     return output
