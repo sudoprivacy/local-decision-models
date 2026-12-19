@@ -24,6 +24,7 @@ import logging
 import sys
 from functools import partial
 
+import numpy as np
 import torch
 from transformers.models.qwen3_5.modeling_qwen3_5 import (
     Qwen3_5GatedDeltaNet,
@@ -76,12 +77,41 @@ class _FusedRowUpdate:
     def __init__(self, cupy):
         self.cupy = cupy
         self.kernel = cupy.RawKernel(_ROW_KERNEL, "update_chunk_rows", options=("--std=c++17",))
+        self.pack_kernel = cupy.RawKernel(_PACK_KERNEL, "pack_inputs", options=("--std=c++17",))
         self.other_shapes = _RowGraphs()
 
-    def __call__(self, attn):
+    def pack(self, query, key, value, beta, padded):
+        # Only the original BF16 scoring layout qualifies. Value is normally
+        # a strided view of the convolution result. Keep its three strides.
+        batch, length, heads, width = query.shape
+        if (not 1 <= batch <= 4 or not 1 <= length <= 2048 or (heads, width) != (32, 128)
+                or padded != (length + 63) // 64 * 64 or key.shape != query.shape or value.shape != query.shape
+                or beta.shape != query.shape[:-1] or not query.is_contiguous() or not key.is_contiguous()
+                or not beta.is_contiguous() or value.stride(-1) != 1 or not query.is_cuda
+                or any(x.device != query.device or x.dtype != torch.bfloat16 or x.is_neg()
+                       for x in (query, key, value, beta))):
+            return None
+        buffers = query.new_empty((4, batch, heads, padded, width), dtype=torch.float32)
+        cupy = self.cupy
+        with cupy.cuda.Device(query.device.index):
+            stream = cupy.cuda.Stream.from_external(torch.cuda.current_stream(query.device))
+            with stream:
+                # Transfer pointers on the current PyTorch stream, not tensor contents.
+                args = tuple(np.uint64(x.data_ptr()) for x in (query, key, value, beta, buffers))
+                args += (np.int32(length), np.int32(padded), *(np.int64(d) for d in value.stride()[:3]),
+                         np.float32(1 / width**0.5))
+                self.pack_kernel((padded, heads, batch), (width,), args, stream=stream)
+        return buffers.unbind(0)
+
+    def __call__(self, attn, decay=None):
         if attn.dtype != torch.float32 or attn.shape[-2:] != (64, 64) or not attn.is_contiguous():
+            if decay is not None:
+                raise ValueError("Expected a contiguous GB10 chunk matrix")
             self.other_shapes(attn)
             return
+        if decay is not None and (decay.shape != attn.shape or decay.device != attn.device
+                                  or decay.dtype != torch.float32 or not decay.is_contiguous() or decay.is_neg()):
+            raise ValueError("Unexpected chunk decay layout")
         cupy = self.cupy
         with cupy.cuda.Device(attn.device.index):
             stream = cupy.cuda.Stream.from_external(torch.cuda.current_stream(attn.device))
@@ -89,20 +119,55 @@ class _FusedRowUpdate:
                 array = cupy.asarray(attn.detach())
                 if array.data.ptr != attn.data_ptr():
                     raise RuntimeError("Expected a zero-copy CUDA view of the attention matrix")
-                self.kernel((array.size // 4096,), (64,), (array,), stream=stream)
+                decay_ptr = np.uint64(decay.data_ptr() if decay is not None else 0)
+                self.kernel((array.size // 4096,), (64,), (array, decay_ptr), stream=stream)
+
+
+_PACK_KERNEL = r"""
+// One sequence position and head per block. BF16 widens exactly to FP32
+// by occupying its high 16 bits. Each thread writes four disjoint outputs.
+extern "C" __global__ void pack_inputs(
+    const unsigned short* q, const unsigned short* k, const unsigned short* v,
+    const unsigned short* beta, float* out, int length, int padded,
+    long long vb, long long vt, long long vh, float scale
+) {
+    const int h = blockIdx.y, b = blockIdx.z, t = blockIdx.x, f = threadIdx.x;
+    const int j = ((b * 32 + h) * padded + t) * 128 + f;
+    const int area = gridDim.z * 32 * padded * 128;
+    float q0 = 0.0f, k0 = 0.0f, v0 = 0.0f, weight = 0.0f;
+    if (t < length) {
+        const int pos = (b * length + t) * 32 + h;
+        q0 = __uint_as_float(static_cast<unsigned>(q[pos * 128 + f]) << 16);
+        k0 = __uint_as_float(static_cast<unsigned>(k[pos * 128 + f]) << 16);
+        v0 = __uint_as_float(static_cast<unsigned>(v[b * vb + t * vt + h * vh + f]) << 16);
+        weight = __uint_as_float(static_cast<unsigned>(beta[pos]) << 16);
+    }
+    out[j] = __fmul_rn(q0, scale);
+    out[j + area] = k0;
+    out[j + 2 * area] = __fmul_rn(k0, weight);
+    out[j + 3 * area] = __fmul_rn(v0, weight);
+}
+"""
 
 
 _ROW_KERNEL = r"""
 // Each matrix is an independent strict lower-triangular chunk. Each thread
 // produces one column. The four accumulators follow the FP32 reduction used
 // by the pinned PyTorch build for these short strided sums.
-extern "C" __global__ void update_chunk_rows(float* matrices) {
+extern "C" __global__ void update_chunk_rows(float* matrices, const float* decay) {
     constexpr int width = 64;
     const int column = threadIdx.x;
     float* matrix = matrices + static_cast<size_t>(blockIdx.x) * width * width;
     __shared__ float rows[width][width];
     __shared__ float coefficients[width];
-    for (int row = 0; row < width; ++row) rows[row][column] = matrix[row * width + column];
+    if (decay) decay += static_cast<size_t>(blockIdx.x) * width * width;
+    for (int row = 0; row < width; ++row) {
+        const int index = row * width + column;
+        // Match mul, masked_fill(0), neg in that order. Retain the original
+        // strict lower-triangular interface for standalone row updates.
+        rows[row][column] = !decay ? matrix[index]
+            : column < row ? -__fmul_rn(matrix[index], decay[index]) : -0.0f;
+    }
     __syncthreads();
 
     for (int row = 1; row < width; ++row) {
@@ -119,7 +184,8 @@ extern "C" __global__ void update_chunk_rows(float* matrices) {
         }
         __syncthreads();
     }
-    for (int row = 1; row < width; ++row) matrix[row * width + column] = rows[row][column];
+    for (int row = 0; row < width; ++row)
+        matrix[row * width + column] = decay && row == column ? 1.0f : rows[row][column];
 }
 """
 
@@ -147,6 +213,14 @@ def _row_update_for_device(device):
             fused(matrices)
             if not torch.equal(expected, matrices):
                 raise ValueError("Fused prefill startup comparison failed")
+            inputs = torch.randn((1, 65, 32, 384), generator=generator, device=device, dtype=torch.bfloat16)
+            q, k, v = inputs.chunk(3, dim=-1)
+            g = -torch.rand(q.shape[:-1], generator=generator, device=device)
+            args = (q.contiguous(), k.contiguous(), v, g, g.sigmoid().bfloat16())
+            expected, _ = _graph_prefill(_update_rows, *args)
+            actual, _ = _graph_prefill(fused, *args)
+            if not torch.equal(expected.view(torch.int16), actual.view(torch.int16)):
+                raise ValueError("Fused chunk packing startup comparison failed")
     except (cupy.cuda.compiler.CompileException, OSError, RuntimeError, ValueError) as exc:
         logging.getLogger(__name__).warning("Using CUDA row graphs after fused prefill check: %s", type(exc).__name__)
         return fallback
@@ -211,28 +285,35 @@ def _graph_prefill(
             y[:, :, sequence_length:].zero_()
         return y
 
-    key, beta, g = [transpose_and_pad(x) for x in (key, beta, g)]
-    scale = 1 / (query.shape[-1] ** 0.5)
-    query = scaled(query, beta.new_full((1,), scale))
-    v_beta = scaled(value, beta[:, :, :sequence_length, None])
-    k_beta = key * beta.unsqueeze(-1)
+    fused = isinstance(update_rows, _FusedRowUpdate)
+    packed = update_rows.pack(query, key, value, beta, total_sequence_length) if fused else None
+    g = transpose_and_pad(g)
+    if packed is None:
+        key, beta = transpose_and_pad(key), transpose_and_pad(beta)
+        scale = 1 / (query.shape[-1] ** 0.5)
+        query = scaled(query, beta.new_full((1,), scale))
+        v_beta = scaled(value, beta[:, :, :sequence_length, None])
+        k_beta = key * beta.unsqueeze(-1)
+    else:
+        query, key, k_beta, v_beta = packed
     # reshape to chunks
     query, key, k_beta, v_beta = [
         x.reshape(x.shape[0], x.shape[1], -1, chunk_size, x.shape[-1]) for x in (query, key, k_beta, v_beta)
     ]
     g = g.reshape(g.shape[0], g.shape[1], -1, chunk_size)
-    mask = torch.triu(torch.ones(chunk_size, chunk_size, dtype=torch.bool, device=query.device), diagonal=0)
 
     # chunk decay
     g = g.cumsum(dim=-1)
     # Mask after exp. Above-diagonal values never enter a matrix product.
     decay_mask = (g.unsqueeze(-1) - g.unsqueeze(-2)).exp().tril()
     attn = k_beta @ key.transpose(-1, -2)
-    attn.mul_(decay_mask).masked_fill_(mask, 0).neg_()
-    update_rows(attn)
-    # Row updates only touch the strict lower triangle. The diagonal
-    # is zero, so restore the identity without another full allocation.
-    attn.diagonal(dim1=-2, dim2=-1).fill_(1)
+    if fused and attn.is_contiguous() and decay_mask.is_contiguous() and attn.dtype == torch.float32:
+        update_rows(attn, decay_mask)
+    else:
+        mask = torch.triu(torch.ones(chunk_size, chunk_size, dtype=torch.bool, device=query.device))
+        attn.mul_(decay_mask).masked_fill_(mask, 0).neg_()
+        update_rows(attn)
+        attn.diagonal(dim1=-2, dim2=-1).fill_(1)
     value = attn @ v_beta
     # An uncached first chunk has no incoming contribution. Keep the absent
     # state implicit until a later chunk or prefix snapshot needs it.

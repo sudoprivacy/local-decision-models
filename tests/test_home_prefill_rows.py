@@ -35,6 +35,49 @@ class PrefillRowsTest(unittest.TestCase):
                     self.rows(actual)
                     self.assertTrue(torch.equal(expected, actual))
 
+    def test_packed_views_zero_tail_and_keep_original_strides(self):
+        torch = self.torch
+        generator = torch.Generator(device="cuda").manual_seed(1713)
+        with torch.inference_mode():
+            for batch, length in product((1, 4), (1, 64, 65, 513)):
+                with self.subTest(batch=batch, length=length):
+                    buf = torch.randn((batch, length, 32, 385), generator=generator, device="cuda",
+                                      dtype=torch.bfloat16)
+                    original = buf.clone()
+                    q, k, v = buf[..., 1:].chunk(3, dim=-1)
+                    q, k = q.contiguous(), k.contiguous()
+                    beta = buf[..., 0].contiguous()
+                    padded = (length + 63) // 64 * 64
+                    packed = self.rows.pack(q, k, v, beta, padded)
+                    scale = 1 / 128**0.5
+                    expected = (q.float() * scale, k.float(), k.float() * beta[..., None], v.float() * beta[..., None])
+                    self.assertIsNotNone(packed)
+                    for result, reference in zip(packed, expected, strict=True):
+                        self.assertTrue(result.is_contiguous())
+                        self.assertTrue(torch.equal(result[:, :, :length].view(torch.int32),
+                                                    reference.transpose(1, 2).view(torch.int32)))
+                        self.assertEqual(result[:, :, length:].count_nonzero().item(), 0)
+                    self.assertTrue(torch.equal(buf, original))
+                    self.assertIsNone(self.rows.pack(q, k, v, beta.float(), padded))
+                    self.assertIsNone(self.rows.pack(q, k, v, beta, padded + 64))
+                    self.assertIsNone(self.rows.pack(q, k, buf[..., 1:257:2], beta, padded))
+
+    def test_fused_decay_and_identity_match_separate_operations(self):
+        torch = self.torch
+        generator = torch.Generator(device="cuda").manual_seed(1714)
+        with torch.inference_mode():
+            x = torch.randn((1, 32, 8, 64, 64), generator=generator, device="cuda").mul_(0.08)
+            decay = torch.rand(x.shape, generator=generator, device="cuda")
+            mask = torch.ones(64, 64, dtype=torch.bool, device="cuda").triu()
+            decay.masked_fill_(mask, float("inf"))
+            expected = (x * decay).masked_fill_(mask, 0).neg_()
+            self.prefill._update_rows(expected)
+            expected.diagonal(dim1=-2, dim2=-1).fill_(1)
+            self.rows(x, decay)
+            self.assertTrue(torch.equal(expected.view(torch.int32), x.view(torch.int32)))
+            with self.assertRaises(ValueError):
+                self.rows(x, decay[..., :-1])
+
     def test_scoring_batches_use_the_kernel_and_match_stock_prefill(self):
         torch = self.torch
         generator = torch.Generator(device="cuda").manual_seed(558609)
@@ -50,6 +93,8 @@ class PrefillRowsTest(unittest.TestCase):
                     actual, _ = self.prefill._graph_prefill(rows, *args, use_qk_l2norm_in_kernel=True)
                     rows.assert_called_once()
                     self.assertTrue(torch.equal(stock, actual))
+                    packed, _ = self.prefill._graph_prefill(self.rows, *args, use_qk_l2norm_in_kernel=True)
+                    self.assertTrue(torch.equal(actual.view(torch.int16), packed.view(torch.int16)))
 
     def test_strided_inputs_and_prefix_states_match_stock(self):
         """Exercise the real capture path with mixed dtypes and a partial last chunk."""
