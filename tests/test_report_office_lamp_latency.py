@@ -35,6 +35,26 @@ def test_measure_first_change_in_either_direction_without_assuming_ack_is_succes
     }
 
 
+def test_late_reply_is_not_necessarily_a_late_poll():
+    late_start = trace(True)
+    late_start[4]["elapsed_ms"] += 20
+    # Count the old state just before the first change, never the later reversal.
+    data = summarize(map(json.dumps, (trace(), late_start, trace(change_at=None))))
+    assert data["old_power_still_returned_at_or_after_ms"]["1000"] == 3
+    assert data["old_power_read_started_at_or_after_ms"]["1000"] == 1
+    assert data["ack_to_last_old_read_start_ms"] == {"n": 3, "median": 980, "p90": 1000}
+    assert data["last_old_read_start_to_first_change_reply_ms"] == {"n": 2, "median": 810, "p90": 820}
+
+
+def test_no_old_read_does_not_invent_a_poll_at_ack():
+    rows = trace()
+    data = summarize(map(json.dumps, (rows[:3], rows[:3] + rows[5:])))
+    assert data["acknowledged"] == 2
+    assert data["ack_to_last_old_read_start_ms"] is None
+    assert data["last_old_read_start_to_first_change_reply_ms"] is None
+    assert not any(data["old_power_read_started_at_or_after_ms"].values())
+
+
 def test_missing_readback_and_invalid_events_are_counted_separately():
     broken = ["{", "null", "[]"]
     for i, patch in [

@@ -286,6 +286,30 @@ def test_reject_invalid_network_measurements(bad):
         summarize([data])
 
 
+def test_snapshot_overlap_accounts_for_the_slower_call_and_available_lead_per_turn():
+    def snapshot(t):
+        return {"user_turn": 5, "execution.state": 10, "turn.started": 15, "state_snapshot": t}
+
+    a, b, c = query(), query(), power()
+    a["ws"] = snapshot(219)  # 51 ms of lead, but moving only the catalog can save at most 50.
+    b["ws"] = snapshot(25)
+    b["metrics"]["room_read"] = 160
+    c["ws"] = snapshot(25)
+    result = summarize([capture(a, b, query()), capture(c, writes=1)])
+    key = "hypothetical_snapshot_overlap"
+    assert result["query"][key] == dict(
+        count=2,
+        catalog_only=dict(saved_median_ms=25, render_median_ms=1025, render_under_1s=0),
+        catalog_and_read=dict(saved_median_ms=105.5, render_median_ms=944.5, render_under_1s=2),
+    )
+    assert result["lamp_power"][key]["catalog_and_read"] == dict(
+        saved_median_ms=130, render_median_ms=3370, render_under_1s=0, ack_median_ms=1096, ack_under_1s=0)
+    assert key not in summarize([capture(query())])["query"]
+    b["metrics"]["room_read"] = 711
+    with pytest.raises(ValueError, match="outside decision window"):
+        summarize([capture(b)])
+
+
 def test_initial_calls_are_compared_per_pair_and_never_added_to_elapsed():
     a, b, c, d = query(), query(), query(), query()
     b["metrics"].update(room_read=130, scene_catalog=130)

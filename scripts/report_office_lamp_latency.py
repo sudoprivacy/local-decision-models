@@ -62,6 +62,7 @@ def _read_costs(values):
 def summarize(samples):
     """Measure one process clock. Never infer light output or execution from the ACK."""
     exchange, before, changed, last_old, reads, gap = [], [], [], [], [], []
+    old_starts, last_pair = [], []
     initial, recheck, poll = [], [], []
     skipped = 0
     for raw in samples:
@@ -78,14 +79,23 @@ def summarize(samples):
         exchange.append(ack["exchange_ms"])
         before.append(ack["elapsed_ms"] - ack["exchange_ms"])
         stale = 0
+        stale_start = None
         for n, row in enumerate(rows[3:], 1):
             end = row["elapsed_ms"] - ack["elapsed_ms"]
             if row["power"] != rows[0]["power"]:
                 changed.append(end)
                 reads.append(n)
                 gap.append(end - stale)
+                if stale_start is not None:
+                    last_pair.append(end - stale_start)
                 break
             stale = end
+            stale_start = stale - row["read_ms"]
+        # A long request can finish late even though it was sent early. Count
+        # each trial once, including trials with old reads but no observed change.
+        # Start is estimated from two rounded durations, with 1 ms slack at ACK.
+        if stale_start is not None:
+            old_starts.append(max(0, stale_start))
         last_old.append(stale)
     return {
         "excluded": skipped,
@@ -99,6 +109,11 @@ def summarize(samples):
         "ack_to_first_changed_read_ms": _timings(changed),
         "reads_to_change": _timings(reads),
         "last_old_or_ack_to_changed_read_ms": _timings(gap),
+        "ack_to_last_old_read_start_ms": _timings(old_starts),
+        "last_old_read_start_to_first_change_reply_ms": _timings(last_pair),
+        "old_power_read_started_at_or_after_ms": {
+            str(ms): sum(t >= ms for t in old_starts) for ms in (500, 1000, 2000, 3000, 4000)
+        },
         "old_power_still_returned_at_or_after_ms": {
             str(ms): sum(t >= ms for t in last_old) for ms in (500, 1000, 2000, 3000, 4000)
         },

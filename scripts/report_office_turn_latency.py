@@ -231,6 +231,32 @@ def _summarize_calls(calls):
     }
 
 
+def _overlap_budget(rows):
+    """What if initial work could start at the observed WS snapshot?
+
+    Arithmetic only. Assume the two parallel calls start together and the
+    device decision waits for both. Preserve the rest of the captured turn,
+    including observed readback lag. The snapshot is a browser marker, not
+    evidence of authorization, data freshness or a server-side launch point.
+    """
+    def scenario(move_read):
+        gains, renders, acks = [], [], []
+        for lead, read, catalog, end, ack in rows:
+            remaining_read = read - lead if move_read else read
+            saved = max(read, catalog) - max(0, remaining_read, catalog - lead)
+            gains.append(saved)
+            renders.append(end - saved)
+            if ack is not None:
+                acks.append(ack - saved)
+        result = dict(saved_median_ms=median(gains), render_median_ms=median(renders),
+                      render_under_1s=sum(t < 1000 for t in renders))
+        if acks:
+            result.update(ack_median_ms=median(acks), ack_under_1s=sum(t < 1000 for t in acks))
+        return result
+
+    return dict(count=len(rows), catalog_only=scenario(False), catalog_and_read=scenario(True))
+
+
 def _entry_stats(frames):
     return {
         "count": len(frames),
@@ -346,6 +372,7 @@ def summarize(captures, *, workflow=None):
     after_ack = []
     read_counts = []
     prior_replies = []
+    overlap = {key: [] for key in buckets}
     paired = []
     networks = []
     for capture in captures:
@@ -366,11 +393,14 @@ def summarize(captures, *, workflow=None):
             if workflow is not None:
                 turns.append((None if writes else position, row))
             incoming = {}
+            snapshot_lead = None
             for source in ("ws", "edge"):
                 if source in row:
                     entry = _entry_events(row, source)
                     if entry is not None:
                         entry_events[name][source].append(entry)
+                        if source == "ws":
+                            snapshot_lead = entry["snapshot_to_plugin"] + parts["plugin_setup"]
                         if not writes and source == "edge":
                             browser_positions[position].append(entry)
                         incoming[source] = entry["enter_to_user_frame"]
@@ -382,7 +412,12 @@ def summarize(captures, *, workflow=None):
             if "scene_catalog" in metrics and "room_model" in metrics:
                 model_calls[name].append((parts, _model_calls(metrics)))
             if all(k in metrics for k in ("room_read", "scene_catalog")):
-                initial_calls[name].append((_ms(metrics, "room_read"), _ms(metrics, "scene_catalog")))
+                read, catalog = _ms(metrics, "room_read"), _ms(metrics, "scene_catalog")
+                initial_calls[name].append((read, catalog))
+                if snapshot_lead is not None:
+                    if max(read, catalog) > metrics["room_read_to_decision_ms"]:
+                        raise ValueError("call outside decision window")
+                    overlap[name].append((snapshot_lead, read, catalog, sum(parts.values()), row.get("ack")))
             if writes and "trace" in row:
                 before_send.append(_before_send(row, parts))
                 after_ack.append(_after_ack(row))
@@ -477,6 +512,8 @@ def summarize(captures, *, workflow=None):
                 "room_read_longer": sum(r > c for r, c in initial_calls[name]),
                 "room_read_equal": sum(r == c for r, c in initial_calls[name]),
             }
+        if overlap[name]:
+            summary["hypothetical_snapshot_overlap"] = _overlap_budget(overlap[name])
         if name == "lamp_power":
             acks = [t - row["ack_to_observation"] - row["observation_to_render"]
                     for row, t in zip(rows, totals, strict=True)]
