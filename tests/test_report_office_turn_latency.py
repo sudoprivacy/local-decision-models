@@ -233,3 +233,28 @@ def test_reject_invalid_network_measurements(bad):
     data = {**capture(row), "traffic": dict(http=5, ws=2, off_host=0)}
     with pytest.raises(ValueError):
         summarize([data])
+
+
+def test_initial_calls_are_compared_per_pair_and_never_added_to_elapsed():
+    a, b, c, d = query(), query(), query(), query()
+    b["metrics"].update(room_read=130, scene_catalog=130)
+    c["metrics"].update(room_read=188, scene_catalog=60)
+    del d["metrics"]["scene_catalog"]
+    result = summarize([capture(a, b, c, d)])["query"]
+    assert result["initial_calls"] == dict(count=3, room_read_median_ms=130, scene_catalog_median_ms=130,
+                                            room_read_longer=1, room_read_equal=1)
+    assert sum(result["stage_total_ms"].values()) == result["elapsed_total_ms"] == 4200
+    assert "initial_calls" not in summarize([capture(d)])["query"]
+    b["metrics"]["room_read"] = True
+    with pytest.raises(ValueError):
+        summarize([capture(b)])
+
+
+def test_ack_progress_lag_only_counts_pairs_with_the_actual_display_event():
+    a, b, c = power(), power(), power()
+    b["dom"]["ackPaint"] = b["ack"] + 43
+    c["dom"]["ackPaint"] = c["ack"] + 63
+    result = summarize([capture(a, b, c, writes=3)])["lamp_power"]
+    assert result["ack_to_progress_median_ms"] == 53
+    assert result["ack_progress_count"] == 2
+    assert summarize([capture(a, writes=1)])["lamp_power"]["ack_to_progress_median_ms"] is None

@@ -159,6 +159,8 @@ def summarize(captures):
     buckets = {"query": [], "lamp_power": []}
     progress = {key: [] for key in buckets}
     ack_paint = []
+    ack_render_lags = []
+    initial_calls = {key: [] for key in buckets}
     before_send = []
     after_ack = []
     read_counts = []
@@ -177,6 +179,11 @@ def summarize(captures):
         for row in records:
             parts = segments(row, power=bool(writes))
             buckets[name].append(parts)
+            # Compare individual wall durations. These are overlapping calls,
+            # not extra stages, and their launch timestamps may differ.
+            metrics = row["metrics"]
+            if all(k in metrics for k in ("room_read", "scene_catalog")):
+                initial_calls[name].append((_ms(metrics, "room_read"), _ms(metrics, "scene_catalog")))
             if writes and "trace" in row:
                 before_send.append(_before_send(row, parts))
                 after_ack.append(_after_ack(row))
@@ -194,6 +201,7 @@ def summarize(captures):
                 if not row["ack"] <= displayed <= dom["finalPaint"]:
                     raise ValueError("out-of-order acknowledgement")
                 ack_paint.append(displayed)
+                ack_render_lags.append(displayed - row["ack"])
         if any(k in capture for k in ("listener_ready", "listener_exit", "notification")):
             if not writes or not isinstance(capture.get("notification"), dict):
                 raise ValueError("missing power listener result")
@@ -224,11 +232,21 @@ def summarize(captures):
             "progress_under_1s": sum(t < 1000 for t in progress[name]),
             "enter_to_progress_median_ms": median(progress[name]) if progress[name] else None,
         }
+        if initial_calls[name]:
+            reads, catalogs = zip(*initial_calls[name], strict=True)
+            summary["initial_calls"] = {
+                "count": len(reads),
+                "room_read_median_ms": median(reads),
+                "scene_catalog_median_ms": median(catalogs),
+                "room_read_longer": sum(r > c for r, c in initial_calls[name]),
+                "room_read_equal": sum(r == c for r, c in initial_calls[name]),
+            }
         if name == "lamp_power":
             acks = [t - row["ack_to_observation"] - row["observation_to_render"]
                     for row, t in zip(rows, totals, strict=True)]
             summary.update(enter_to_ack_median_ms=median(acks), ack_under_1s=sum(t < 1000 for t in acks))
             summary.update(ack_progress_count=len(ack_paint),
+                           ack_to_progress_median_ms=median(ack_render_lags) if ack_render_lags else None,
                            enter_to_ack_progress_median_ms=median(ack_paint) if ack_paint else None)
             if before_send:
                 summary["before_send"] = {
