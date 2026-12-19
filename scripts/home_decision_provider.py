@@ -796,7 +796,7 @@ class Scorer:
                         if not (purpose_review and self.lamp_task_readouts and getattr(args, "relation_members", False)
                                 and getattr(args, "member_adapter", None) and getattr(args, "ground_room_panel", False)):
                             raise ValueError("Named power review requires member, purpose and task models")
-                        named_review = NamedLampReview(text, room, *named_models)
+                        named_review = NamedLampReview(text, room, *named_models, original_tasks=self.lamp_task_readouts)
                         pair_options["named_review"] = named_review
                     if purpose_review and self.channel_readouts is not None:
                         from home_missed_contact_probe import review_missed_channel

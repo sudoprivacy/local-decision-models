@@ -3,6 +3,24 @@ from home_named_lamp_review import NamedLampReview, load_bundle
 from home_named_lamp_validation import validation
 
 
+@pytest.mark.parametrize("veto", ["original", "paired", None])
+def test_role_fast_path_requires_both_final_task_views(monkeypatch, veto):
+    review = NamedLampReview("test", {}, "scope", "paired", ("early", "middle"), original_tasks="original")
+    assert not review._role_supported()
+    review.layers = [16, 24, "last"]
+    seen = []
+
+    def inspect(features, views):
+        seen.append((features, views))
+        return views == veto
+
+    monkeypatch.setattr("home_action_completeness.reject_one_step", inspect)
+    assert review._role_supported() is (veto is None)
+    assert seen == [("last", "original"), ("last", "paired")][:1 if veto == "original" else 2]
+    review.original_tasks = None
+    assert not review._role_supported()
+
+
 def test_ordered_bundle_is_pinned_and_cannot_reuse_existing_task_views(monkeypatch):
     paths = list(range(10))
     hashes = [str(i) for i in paths]

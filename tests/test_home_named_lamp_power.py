@@ -182,10 +182,13 @@ def test_registered_role_still_needs_named_scope_direction_and_all_members(role,
         return iter(goals), 21
 
     target = room["devices"][role]["label"]
-    assert compare_named_candidate(raw, room, "operate", "named/" + direction, member) == (
+    def compare():
+        return compare_named_candidate(raw, room, "operate", "named/" + direction, member, role_review=lambda: True)
+
+    assert compare() == (
         {"target": target, "action": goals[role], "inference_ms": 21}, 21)
     goals[(role + 1) % 4] = goals[role]
-    assert compare_named_candidate(raw, room, "operate", "named/" + direction, member) == (None, 21)
+    assert compare() == (None, 21)
 
 
 @pytest.mark.parametrize("mark", ["none", "two", "offline", "no_state", "unknown", "other", "repeat", "label"])
@@ -211,7 +214,8 @@ def test_unresolved_roles_never_select_or_guess_a_lamp(mark):
         name += "和" + name
     if mark == "label":
         name = lamps[0]["label"]
-    assert compare_named_candidate("打开" + name, room, "operate", "named/on", pytest.fail) == (None, 0)
+    assert compare_named_candidate("打开" + name, room, "operate", "named/on", pytest.fail,
+                                   role_review=lambda: True) == (None, 0)
 
 
 @pytest.mark.parametrize("purpose", ["hold", "read", "rule", "text", "undo_named"])
@@ -220,4 +224,16 @@ def test_role_never_selects_a_task(purpose):
 
     room = _room()
     room["devices"][0]["demo_lamp"] = True
-    assert compare_named_candidate("办公室演示灯", room, purpose, "named/on", pytest.fail) == (None, 0)
+    assert compare_named_candidate("办公室演示灯", room, purpose, "named/on", pytest.fail,
+                                   role_review=pytest.fail) == (None, 0)
+
+
+@pytest.mark.parametrize("review", [None, lambda: False])
+def test_unconfirmed_role_keeps_the_complete_selection(review):
+    from home_named_lamp_power import compare_with_fallback
+
+    room = _room()
+    room["devices"][0]["demo_lamp"] = True
+    answer = {"action": "clarify", "target": None, "inference_ms": 97}
+    assert compare_with_fallback("打开办公室演示灯", room, "operate", "named/on", pytest.fail,
+                                 lambda: answer, role_review=review) == answer

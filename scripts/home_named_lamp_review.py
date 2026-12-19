@@ -40,11 +40,12 @@ def attribution_context(layers, classifiers):
 class NamedLampReview:
     """Use the paired projection only for the exact corroborated request and plan."""
 
-    def __init__(self, text, room, heads, paired, layer_tasks=None, attribution=None):
+    def __init__(self, text, room, heads, paired, layer_tasks=None, attribution=None, *, original_tasks=None):
         self.text = text
         self.room = room
         self.heads = heads
         self.paired = paired
+        self.original_tasks = original_tasks
         if layer_tasks is not None and (not isinstance(layer_tasks, tuple) or len(layer_tasks) != 2
                                         or any(model is None for model in layer_tasks)):
             raise ValueError("Expected task projections for layers 16 and 24")
@@ -60,6 +61,14 @@ class NamedLampReview:
         self.vote = None
         self.agreed = False
         self.applied = False
+
+    def _role_supported(self):
+        """Keep the full selector unless both task reviews support a single step."""
+        from home_action_completeness import reject_one_step
+
+        if self.original_tasks is None or self.layer_tasks is None or len(self.layers) != 3:
+            return False
+        return not any(reject_one_step(self.layers[-1], views) for views in (self.original_tasks, self.paired))
 
     def select(self, original, text, room, choose, **options):
         from home_lamp_layer_review import review_layers
@@ -82,7 +91,7 @@ class NamedLampReview:
             return original(text, room, choose, **options)
 
         plan = compare_with_fallback(text, room, options.get("panel_purpose"), self.vote,
-                                     options.get("member_batch"), prior)
+                                     options.get("member_batch"), prior, role_review=self._role_supported)
         if not fallback:
             self.expected = (plan["target"], plan["action"], room["observed_at"])
             self.agreed = True
