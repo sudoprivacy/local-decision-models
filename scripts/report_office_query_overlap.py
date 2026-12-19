@@ -17,12 +17,18 @@ else:
 
 
 def measure(row):
-    dom, metrics = row["dom"], row["metrics"]
+    dom = row["dom"]
     if (row.get("sent") is not True or any(k in row for k in ("submitted", "send", "ack", "observed"))
             or dom["failed"] is not False or row.get("no_anchor") or row.get("ui_error")
             or dom["visible"] != "visible" or dom["visibleEnd"] != "visible"
             or dom["cleared"] is not True or type(row["inventory"]) is not bool):
         raise ValueError("expected a verified visible query")
+    return decision_spans(row)
+
+
+def decision_spans(row):
+    """Shared wall-clock boundaries up to the decision, independent of the resulting action."""
+    dom, metrics = row["dom"], row["metrics"]
     progress = _ms(dom, "painted")
     end = _ms(dom, "finalPaint")
     entry = _ms(row, "entry_ms")
