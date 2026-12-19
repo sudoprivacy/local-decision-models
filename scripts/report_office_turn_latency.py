@@ -210,6 +210,14 @@ def _summarize_calls(calls):
     }
 
 
+def _entry_stats(frames):
+    return {
+        "count": len(frames),
+        "total_ms": sum(sum(entry.values()) for entry in frames),
+        "median_ms": {key: median(entry[key] for entry in frames) for key in frames[0]},
+    }
+
+
 def _query_positions(groups):
     """Compare the first recorded query with later queries, without inferring cache state."""
     result = {}
@@ -233,6 +241,7 @@ def _query_positions(groups):
 def summarize(captures):
     buckets = {"query": [], "lamp_power": []}
     query_positions = {"first": [], "subsequent": []}
+    browser_positions = {pos: [] for pos in query_positions}
     progress = {key: [] for key in buckets}
     read_progress = {key: [] for key in buckets}
     ack_paint = []
@@ -262,13 +271,16 @@ def summarize(captures):
             parts = segments(row, power=bool(writes))
             buckets[name].append(parts)
             if not writes:
-                query_positions["first" if index == 0 else "subsequent"].append(parts)
+                position = "first" if index == 0 else "subsequent"
+                query_positions[position].append(parts)
             incoming = {}
             for source in ("ws", "edge"):
                 if source in row:
                     entry = _entry_events(row, source)
                     if entry is not None:
                         entry_events[name][source].append(entry)
+                        if not writes and source == "edge":
+                            browser_positions[position].append(entry)
                         incoming[source] = entry["enter_to_user_frame"]
             if len(incoming) == 2:
                 sent_offsets[name].append(incoming["ws"] - incoming["edge"])
@@ -343,11 +355,11 @@ def summarize(captures):
             frames = entry_events[name][source]
             if not frames:
                 continue
-            summary[key] = {
-                "count": len(frames),
-                "total_ms": sum(sum(entry.values()) for entry in frames),
-                "median_ms": {key: median(entry[key] for entry in frames) for key in frames[0]},
-            }
+            summary[key] = _entry_stats(frames)
+            if name == "query" and source == "edge":
+                summary[key]["by_capture_position"] = {
+                    pos: _entry_stats(group) for pos, group in browser_positions.items() if group
+                }
         if offsets := sent_offsets[name]:
             summary["send_callback_lag"] = {"pairs": len(offsets), "median_ms": median(offsets)}
         if observed := read_progress[name]:

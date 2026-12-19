@@ -395,3 +395,20 @@ def test_reject_inconsistent_model_leg_durations(invalid):
     row["metrics"].update(invalid)
     with pytest.raises(ValueError):
         summarize([capture(row)])
+
+
+def test_browser_position_does_not_promote_later_query_or_use_incomplete_or_observer_clock():
+    times = {"user_turn": 2, "execution.state": 15, "turn.started": 50, "state_snapshot": 170}
+    later = dict(query(), calibrated=1, edge=dict(times, state_snapshot=90))
+    first = dict(query(), calibrated=1, edge=times)
+    incomplete = dict(query(), calibrated=1, edge={"user_turn": 2}, ws=times)
+    direct = dict(power(), calibrated=1, edge=times)
+    report = summarize([capture(incomplete, later), capture(first), capture(direct, writes=1)])
+    groups = report["query"]["browser_entry_events"]["by_capture_position"]
+    assert {key: v["count"] for key, v in groups.items()} == {"first": 1, "subsequent": 1}
+    assert groups["first"]["median_ms"]["start_to_snapshot"] == 120
+    assert groups["subsequent"]["median_ms"]["start_to_snapshot"] == 40
+    assert groups["subsequent"]["median_ms"]["snapshot_to_plugin"] == 160
+    assert "by_capture_position" not in report["query"]["entry_events"]
+    assert "by_capture_position" not in report["lamp_power"]["browser_entry_events"]
+    assert "first" not in summarize([capture(query(), later)])["query"]["browser_entry_events"]["by_capture_position"]
