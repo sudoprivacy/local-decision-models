@@ -51,6 +51,46 @@ class PrefillRowsTest(unittest.TestCase):
                     rows.assert_called_once()
                     self.assertTrue(torch.equal(stock, actual))
 
+    def test_strided_inputs_and_prefix_states_match_stock(self):
+        """Exercise the real capture path with mixed dtypes and a partial last chunk."""
+        import sys
+        from pathlib import Path
+        from unittest.mock import patch
+
+        torch = self.torch
+        with patch.object(sys, "path", [str(Path(self.prefill.__file__).parent), *sys.path]):
+            from compare_room_prefix import _ACTIVE
+
+        generator = torch.Generator(device="cuda").manual_seed(1296)
+        with torch.inference_mode():
+            for length, normalize in product((1, 64, 65, 192, 209), (True, False)):
+                with self.subTest(length=length, normalize=normalize):
+                    x = torch.randn((2, length, 32, 384), device="cuda", generator=generator,
+                                    dtype=torch.bfloat16).mul_(0.05)
+                    original = x.clone()
+                    q, k, v = x.chunk(3, dim=-1)
+                    g = -torch.rand(q.shape[:-1], device="cuda", generator=generator)
+                    beta = g.sigmoid().bfloat16()
+                    state = torch.randn((2, 32, 128, 128), device="cuda", generator=generator)
+                    args = (q, k, v, g, beta)
+                    kwargs = dict(initial_state=state, output_final_state=True, use_qk_l2norm_in_kernel=normalize)
+                    expected, last = self.prefill.torch_chunk_gated_delta_rule(*args, **kwargs)
+                    prefix = Mock()
+                    token = _ACTIVE.set(prefix)
+                    try:
+                        rows = Mock(wraps=type(self).rows)
+                        actual, tail = self.prefill._graph_prefill(rows, *args, prefix_layer=3, **kwargs)
+                    finally:
+                        _ACTIVE.reset(token)
+                    rows.assert_called_once()
+                    self.assertTrue(torch.equal(original, x))
+                    self.assertTrue(actual.is_contiguous())
+                    self.assertTrue(torch.equal(expected, actual))
+                    self.assertTrue(torch.equal(last, tail))
+                    calls = prefix.save_recurrent.call_args_list
+                    self.assertEqual([c.args[:2] for c in calls], [(3, i) for i in range(64, length + 64, 64)])
+                    self.assertTrue(torch.equal(calls[-1].args[2], last))
+
     def test_larger_batches_use_stock_prefill(self):
         torch = self.torch
         with torch.inference_mode():

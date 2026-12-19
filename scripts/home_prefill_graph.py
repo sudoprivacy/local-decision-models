@@ -25,7 +25,6 @@ import sys
 from functools import partial
 
 import torch
-from torch.nn import functional as F
 from transformers.models.qwen3_5.modeling_qwen3_5 import (
     Qwen3_5GatedDeltaNet,
     l2norm,
@@ -187,21 +186,23 @@ def _graph_prefill(
     if use_qk_l2norm_in_kernel:
         query = l2norm(query, dim=-1, eps=1e-6)
         key = l2norm(key, dim=-1, eps=1e-6)
-    query, key, value, beta, g = [
-        x.transpose(1, 2).contiguous().to(torch.float32) for x in (query, key, value, beta, g)
-    ]
-
-    batch_size, num_heads, sequence_length, k_head_dim = key.shape
+    batch_size, sequence_length, num_heads, k_head_dim = key.shape
     v_head_dim = value.shape[-1]
-    pad_size = (chunk_size - sequence_length % chunk_size) % chunk_size
-    query = F.pad(query, (0, 0, 0, pad_size))
-    key = F.pad(key, (0, 0, 0, pad_size))
-    value = F.pad(value, (0, 0, 0, pad_size))
-    beta = F.pad(beta, (0, pad_size))
-    g = F.pad(g, (0, pad_size))
+    pad_size = (-sequence_length) % chunk_size
     total_sequence_length = sequence_length + pad_size
+
+    # Produce the chunk layout in one copy. Only the tail needs initialization.
+    # A private buffer is important: the caller can pass overlapping Q/K views.
+    def transpose_and_pad(x):
+        y = x.new_empty((x.size(0), x.size(2), total_sequence_length, *x.shape[3:]), dtype=torch.float32)
+        y[:, :, :sequence_length].copy_(x.transpose(1, 2))
+        if pad_size:
+            y[:, :, sequence_length:].zero_()
+        return y
+
+    query, key, value, beta, g = [transpose_and_pad(x) for x in (query, key, value, beta, g)]
     scale = 1 / (query.shape[-1] ** 0.5)
-    query = query * scale
+    query.mul_(scale)
 
     v_beta = value * beta.unsqueeze(-1)
     k_beta = key * beta.unsqueeze(-1)
@@ -225,7 +226,9 @@ def _graph_prefill(
         if initial_state.shape != last_recurrent_state.shape or initial_state.dtype != last_recurrent_state.dtype:
             raise ValueError("Unexpected precision or shape in GDN continuation")
         last_recurrent_state = initial_state
-    core_attn_out = torch.zeros_like(value)
+    core_attn_out = value.new_empty(
+        (batch_size, sequence_length, num_heads, v_head_dim), dtype=initial_dtype,
+    )
 
     # for each chunk
     for i in range(0, total_sequence_length // chunk_size):
@@ -234,7 +237,13 @@ def _graph_prefill(
         v_prime = (k_cumdecay[:, :, i]) @ last_recurrent_state
         v_new = v_i - v_prime
         attn_inter = (q_i * g[:, :, i, :, None].exp()) @ last_recurrent_state
-        core_attn_out[:, :, i] = attn_inter + attn @ v_new
+        output = attn_inter + attn @ v_new
+        # Cast straight into the final sequence-major layout, excluding padding.
+        dest = core_attn_out[:, i * chunk_size:(i + 1) * chunk_size]
+        dest.copy_(output.transpose(1, 2)[:, :dest.shape[1]])
+        # No later chunk or prefix consumer needs the terminal recurrence.
+        if i + 1 == total_sequence_length // chunk_size and not output_final_state:
+            break
         last_recurrent_state = (
             last_recurrent_state * g[:, :, i, -1, None, None].exp()
             + (k_i * (g[:, :, i, -1, None] - g[:, :, i]).exp()[..., None]).transpose(-1, -2) @ v_new
@@ -243,9 +252,6 @@ def _graph_prefill(
         if prefix is not None and output_final_state:
             prefix.save_recurrent(prefix_layer, (i + 1) * chunk_size, last_recurrent_state)
 
-    core_attn_out = core_attn_out.reshape(core_attn_out.shape[0], core_attn_out.shape[1], -1, core_attn_out.shape[-1])
-    core_attn_out = core_attn_out[:, :, :sequence_length]
-    core_attn_out = core_attn_out.transpose(1, 2).contiguous().to(initial_dtype)
     return core_attn_out, last_recurrent_state if output_final_state else None
 
 
