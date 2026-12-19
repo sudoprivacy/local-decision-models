@@ -59,3 +59,41 @@ def test_require_completed_read_only_batches(field, value):
     b[field] = value
     with pytest.raises(ValueError):
         summarize([b])
+
+
+def with_frames():
+    capture = batch()
+    row = capture["records"][0]
+    row.update(edge=dict(user_turn=2, token=970), ws=dict(user_turn=48, token=1044))
+    row["dom"]["answer"] = 995
+    row["metrics"]["total_ms"] = 735
+    return capture
+
+
+def test_delivery_separates_browser_frame_from_driver_and_paint():
+    result = summarize([batch(), with_frames()])
+    delivery = result["browser_delivery"]
+    assert delivery == dict(count=1, unobserved=1, median_ms=dict(
+        enter_to_send=2, send_to_entry=218, decision_to_return=10, return_to_frame=15,
+        frame_to_answer=25, answer_to_paint=25, frame_to_paint=50))
+    m = delivery["median_ms"]
+    assert m["decision_to_return"] + m["return_to_frame"] + m["frame_to_paint"] == 75
+    assert "browser_delivery" not in summarize([batch()])
+
+
+@pytest.mark.parametrize("section,key,value", [
+    ("edge", "user_turn", 221), ("metrics", "total_ms", 724), ("edge", "token", 954),
+    ("edge", "token", 996), ("dom", "answer", 1021), ("edge", "user_turn", True),
+])
+def test_delivery_refuses_inverted_or_non_integer_times(section, key, value):
+    capture = with_frames()
+    capture["records"][0][section][key] = value
+    with pytest.raises(ValueError):
+        summarize([capture])
+
+
+def test_missing_frame_cannot_fall_back_to_test_driver():
+    capture = with_frames()
+    del capture["records"][0]["edge"]["token"]
+    with pytest.raises(KeyError):
+        summarize([capture])

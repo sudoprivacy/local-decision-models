@@ -59,6 +59,26 @@ def _stats(values):
                 under_one_second=sum(r["final"] < 1000 for r in values))
 
 
+def _delivery(row, spans):
+    """One office clock. The browser frame handler precedes DOM and paint.
+
+    The test driver's websocket events ("ws") include observer lag. Never
+    substitute those for "edge" or attribute the whole frame wait to the LAN.
+    """
+    edge, dom = row["edge"], row["dom"]
+    sent = _ms(edge, "user_turn")
+    decision = spans["final"] - spans["decision_to_paint"]
+    finished = spans["entry"] + _ms(row["metrics"], "total_ms")
+    frame = _ms(edge, "token")
+    answer = _ms(dom, "answer")
+    if not sent <= spans["entry"] <= decision <= finished <= frame <= answer <= spans["final"]:
+        raise ValueError("inconsistent browser or plugin clock")
+    return dict(enter_to_send=sent, send_to_entry=spans["entry"] - sent,
+                decision_to_return=finished - decision, return_to_frame=frame - finished,
+                frame_to_answer=answer - frame, answer_to_paint=spans["final"] - answer,
+                frame_to_paint=spans["final"] - frame)
+
+
 def summarize(captures, *, workflow=None):
     turns, values, networks, early, notices = [], [], [], 0, 0
     for batch in captures:
@@ -75,6 +95,14 @@ def summarize(captures, *, workflow=None):
     if not turns:
         raise ValueError("empty comparison")
     result = dict(overall=_stats(values), early_turns=early, notice_turns=notices)
+    # Separate older captures without in-browser frame times. Make coverage
+    # explicit so the subset is never mistaken for the entire comparison.
+    deliveries = [_delivery(row, spans) for (_, row), spans in zip(turns, values, strict=True)
+                  if "edge" in row]
+    if deliveries:
+        result["browser_delivery"] = dict(
+            count=len(deliveries), unobserved=len(turns) - len(deliveries),
+            median_ms={k: median(d[k] for d in deliveries) for k in deliveries[0]})
     for name, inventory in (("inventory", True), ("status", False)):
         subset = [v for (_, r), v in zip(turns, values, strict=True) if r["inventory"] is inventory]
         if subset:
