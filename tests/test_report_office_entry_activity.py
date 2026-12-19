@@ -56,3 +56,23 @@ def test_counter_reset_or_bad_time_is_rejected(index, value):
     data["records"][0]["activity"][8][index] = value
     with pytest.raises(ValueError):
         summarize([data], history)
+
+
+def test_repeated_pause_does_not_count_twice_or_imply_an_idle_host():
+    from scripts.report_office_entry_activity import _deferred
+
+    def turn(count, age):
+        return dict(entry_ms=300, metrics=dict(idle_collections=count, idle_collection_ms=500,
+                                              idle_end_before_entry_ms=age))
+
+    result = _deferred([turn(2, 900), turn(2, 6000), turn(4, 140)])
+    assert result["observed_turns"] == 3
+    assert result["distinct_completions"] == 2
+    assert result["skipped_between_samples"] == 1
+    assert result["ended_before_enter"] == 1
+    assert result["ended_at_or_after_enter"] == 1
+    assert result["min_end_to_enter_ms"] == -160
+    with pytest.raises(ValueError):
+        _deferred([turn(3, 1000), turn(2, 1000)])
+    with pytest.raises(ValueError):
+        _deferred([turn(0, 900)])

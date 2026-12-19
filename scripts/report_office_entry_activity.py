@@ -76,7 +76,52 @@ def _pause(metrics, entry, start, end):
     return result
 
 
+def _deferred(rows):
+    """Only count the first sighting of each completed idle collection.
+
+    If a counter jumped before the next entry the older pauses are unknown.
+    An idle timer is not proof of an idle interval: check against actual Enter.
+    """
+    latest = None
+    previous_cost = None
+    costs, margins = [], []
+    skipped = monitored = 0
+    for row in rows:
+        m = row["metrics"]
+        keys = ("idle_collection_ms", "idle_end_before_entry_ms")
+        if "idle_collections" not in m:
+            if any(k in m for k in keys):
+                raise ValueError("orphaned idle sample")
+            continue
+        monitored += 1
+        n = _ms(m, "idle_collections")
+        if latest is not None and n < latest:
+            raise ValueError("counter reset")
+        if not n:
+            if any(k in m for k in keys):
+                raise ValueError("idle timings with no collections")
+        else:
+            cost, age = (_ms(m, k) for k in keys)
+            if n != latest:
+                if latest is not None:
+                    skipped += n - latest - 1
+                previous_cost = cost
+                costs.append(cost)
+                margins.append(age - _ms(row, "entry_ms"))
+            elif cost != previous_cost:
+                raise ValueError("inconsistent collection duration")
+        latest = n
+    group = dict(observed_turns=monitored, distinct_completions=len(costs), skipped_between_samples=skipped,
+                 ended_before_enter=sum(margin > 0 for margin in margins),
+                 ended_at_or_after_enter=sum(margin <= 0 for margin in margins))
+    if costs:
+        group.update(duration_median_ms=median(costs), duration_max_ms=max(costs),
+                     min_end_to_enter_ms=min(margins))
+    return group
+
+
 def summarize(captures, workflow):
+    captures = list(captures)
     query_summary(captures, workflow=workflow)
     items = []
     rows = (row for cap in captures for row in cap["records"])
@@ -94,6 +139,7 @@ def summarize(captures, workflow):
     longest = max(items, key=lambda item: item["input_ms"])
     return dict(count=len(items), median_input_ms=median(v["input_ms"] for v in items),
                 max_measurement_gap_ms=max(v["gap_ms"] for v in items),
+                deferred=_deferred(row for cap in captures for row in cap['records']),
                 monitored_turns=sum("gc_overlap_ms" in v for v in items),
                 longest_input_interval={k: round(v, 2) for k, v in longest.items()})
 
