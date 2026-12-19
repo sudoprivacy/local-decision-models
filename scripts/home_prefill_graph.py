@@ -220,34 +220,42 @@ def _graph_prefill(
     update_rows(attn)
     attn = attn + torch.eye(chunk_size, dtype=attn.dtype, device=attn.device)
     value = attn @ v_beta
-    k_cumdecay = attn @ (k_beta * g.exp().unsqueeze(-1))
-    last_recurrent_state = value.new_zeros((batch_size, num_heads, k_head_dim, v_head_dim))
-    if initial_state is not None:
-        if initial_state.shape != last_recurrent_state.shape or initial_state.dtype != last_recurrent_state.dtype:
-            raise ValueError("Unexpected precision or shape in GDN continuation")
-        last_recurrent_state = initial_state
+    # An uncached first chunk has no incoming contribution. Keep the absent
+    # state implicit until a later chunk or prefix snapshot needs it.
+    last_recurrent_state = initial_state
+    state_shape = (batch_size, num_heads, k_head_dim, v_head_dim)
+    if initial_state is not None and (initial_state.shape != state_shape or initial_state.dtype != value.dtype):
+        raise ValueError("Unexpected precision or shape in GDN continuation")
+    if initial_state is not None or total_sequence_length > chunk_size:
+        k_cumdecay = attn @ (k_beta * g.exp().unsqueeze(-1))
     core_attn_out = value.new_empty(
         (batch_size, sequence_length, num_heads, v_head_dim), dtype=initial_dtype,
     )
 
-    # for each chunk
+    # Propagate only when a previous state exists. A supplied state always counts.
     for i in range(0, total_sequence_length // chunk_size):
         q_i, k_i, v_i = query[:, :, i], key[:, :, i], value[:, :, i]
         attn = q_i @ k_i.transpose(-1, -2) * decay_mask[:, :, i]
-        v_prime = (k_cumdecay[:, :, i]) @ last_recurrent_state
-        v_new = v_i - v_prime
-        attn_inter = (q_i * g[:, :, i, :, None].exp()) @ last_recurrent_state
-        output = attn_inter + attn @ v_new
+        if last_recurrent_state is None:
+            v_new = v_i
+            output = attn @ v_new
+        else:
+            v_prime = k_cumdecay[:, :, i] @ last_recurrent_state
+            v_new = v_i - v_prime
+            attn_inter = (q_i * g[:, :, i, :, None].exp()) @ last_recurrent_state
+            output = attn_inter + attn @ v_new
         # Cast straight into the final sequence-major layout, excluding padding.
         dest = core_attn_out[:, i * chunk_size:(i + 1) * chunk_size]
         dest.copy_(output.transpose(1, 2)[:, :dest.shape[1]])
         # No later chunk or prefix consumer needs the terminal recurrence.
         if i + 1 == total_sequence_length // chunk_size and not output_final_state:
             break
-        last_recurrent_state = (
-            last_recurrent_state * g[:, :, i, -1, None, None].exp()
-            + (k_i * (g[:, :, i, -1, None] - g[:, :, i]).exp()[..., None]).transpose(-1, -2) @ v_new
-        )
+        k_decay = k_i * (g[:, :, i, -1, None] - g[:, :, i]).exp()[..., None]
+        change = k_decay.transpose(-1, -2) @ v_new
+        if last_recurrent_state is None:
+            last_recurrent_state = change
+        else:
+            last_recurrent_state = last_recurrent_state * g[:, :, i, -1, None, None].exp() + change
 
         if prefix is not None and output_final_state:
             prefix.save_recurrent(prefix_layer, (i + 1) * chunk_size, last_recurrent_state)

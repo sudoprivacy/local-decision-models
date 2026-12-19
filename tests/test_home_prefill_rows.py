@@ -91,6 +91,54 @@ class PrefillRowsTest(unittest.TestCase):
                     self.assertEqual([c.args[:2] for c in calls], [(3, i) for i in range(64, length + 64, 64)])
                     self.assertTrue(torch.equal(calls[-1].args[2], last))
 
+    def test_implicit_zero_prefix_and_continuation_each_match_stock(self):
+        import sys
+        from pathlib import Path
+        from unittest.mock import patch
+
+        torch = self.torch
+        with patch.object(sys, "path", [str(Path(self.prefill.__file__).parent), *sys.path]):
+            from compare_room_prefix import _ACTIVE
+
+        generator = torch.Generator(device="cuda").manual_seed(1327)
+        with torch.inference_mode():
+            for length in (65, 128, 173):
+                with self.subTest(length=length):
+                    q, k, v = (torch.randn((1, length, 32, 128), device="cuda", dtype=torch.bfloat16,
+                                           generator=generator) for _ in range(3))
+                    g = -torch.rand(q.shape[:-1], device="cuda", generator=generator)
+                    args = (q, k, v, g, g.sigmoid().bfloat16())
+                    opts = dict(output_final_state=True, use_qk_l2norm_in_kernel=True)
+                    # Match each stock call's input shape. Stock itself can round
+                    # differently when the same sequence is split across calls.
+                    start = tuple(x[:, :64] for x in args)
+                    suffix = tuple(x[:, 64:] for x in args)
+                    stock = self.prefill.torch_chunk_gated_delta_rule
+                    expected, final = stock(*args, **opts)
+                    head, snapshot = stock(*start, **opts)
+                    suffix_out, resumed = stock(*suffix, initial_state=snapshot, **opts)
+                    prefix = Mock()
+                    token = _ACTIVE.set(prefix)
+                    try:
+                        rows = Mock(wraps=type(self).rows)
+                        first, state = self.prefill._graph_prefill(
+                            rows, *start, prefix_layer=3, **opts
+                        )
+                        prefix.save_recurrent.assert_called_once_with(3, 64, state)
+                        self.assertTrue(torch.equal(head, first))
+                        self.assertTrue(torch.equal(snapshot, state))
+                        rest, tail = self.prefill._graph_prefill(
+                            rows, *suffix, initial_state=state, prefix_layer=3, **opts
+                        )
+                        entire, end = self.prefill._graph_prefill(rows, *args, prefix_layer=3, **opts)
+                    finally:
+                        _ACTIVE.reset(token)
+                    self.assertEqual(rows.call_count, 3)
+                    self.assertTrue(torch.equal(suffix_out, rest))
+                    self.assertTrue(torch.equal(resumed, tail))
+                    self.assertTrue(torch.equal(expected, entire))
+                    self.assertTrue(torch.equal(final, end))
+
     def test_larger_batches_use_stock_prefill(self):
         torch = self.torch
         with torch.inference_mode():
