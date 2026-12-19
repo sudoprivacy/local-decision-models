@@ -405,6 +405,24 @@ def test_partition_plugin_calls_without_adding_a_parallel_read_or_double_countin
     assert data["lamp_power"]["model_calls"]["median_ms"]["outside_calls"] == 0
 
 
+def test_optimistic_budget_pairs_partial_receipts_and_preserves_the_state_wait():
+    slow, fast, middle, lamp = query(), query(), query(), power()
+    slow["metrics"].update(room_model=750, room_read_to_decision_ms=880)
+    slow["dom"]["finalPaint"] = 1210
+    fast["metrics"]["room_model"] = 560
+    fast["dom"]["finalPaint"] = 1029
+    middle["metrics"]["room_model"] = 580
+    lamp["metrics"]["room_model"] = 580
+    result = summarize([capture(query(), slow, fast, query(), middle), capture(lamp, writes=1)])
+    # Paired residuals: 990, 999, 1000. Subtracting medians would give 1000.
+    assert result["query"]["optimistic_call_budget"] == dict(
+        count=3, removed_median_ms=50, render_median_ms=999, render_under_1s=2)
+    assert result["lamp_power"]["optimistic_call_budget"] == dict(
+        count=1, removed_median_ms=66, render_median_ms=3434, render_under_1s=0,
+        ack_median_ms=1160, ack_under_1s=0)
+    assert "optimistic_call_budget" not in summarize([capture(query())])["query"]
+
+
 def test_one_second_of_non_inference_work_is_counted_across_both_calls():
     row = query()
     row["metrics"].update(scene_catalog=600, room_model=1060, room_read_to_decision_ms=1660)

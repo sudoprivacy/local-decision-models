@@ -198,6 +198,27 @@ def _model_calls(metrics):
     return spans
 
 
+def _optimistic_call_budget(pairs):
+    """Subtract each turn's two non-inference spans and optional gateway write RTT.
+
+    Sensitivity calculation only. Even SDK work, queueing, and gateway processing
+    inside these intervals are removed. Hold all other stages fixed, including
+    the observed state lag. Ignore possible loss of overlap with the room read.
+    """
+    savings, renders, acks = [], [], []
+    for parts, calls in pairs:
+        saved = calls["catalog_other"] + calls["room_other"] + parts.get("write_rtt", 0)
+        savings.append(saved)
+        renders.append(sum(parts.values()) - saved)
+        if "write_rtt" in parts:
+            acks.append(renders[-1] - parts["ack_to_observation"] - parts["observation_to_render"])
+    result = dict(count=len(pairs), removed_median_ms=median(savings),
+                  render_median_ms=median(renders), render_under_1s=sum(ms < 1000 for ms in renders))
+    if acks:
+        result.update(ack_median_ms=median(acks), ack_under_1s=sum(ms < 1000 for ms in acks))
+    return result
+
+
 def _summarize_calls(calls):
     # Calculate a paired residual first; sums of component medians are biased.
     other = [c["catalog_other"] + c["room_other"] for c in calls]
@@ -359,7 +380,7 @@ def summarize(captures, *, workflow=None):
             # not extra stages, and their launch timestamps may differ.
             metrics = row["metrics"]
             if "scene_catalog" in metrics and "room_model" in metrics:
-                model_calls[name].append(_model_calls(metrics))
+                model_calls[name].append((parts, _model_calls(metrics)))
             if all(k in metrics for k in ("room_read", "scene_catalog")):
                 initial_calls[name].append((_ms(metrics, "room_read"), _ms(metrics, "scene_catalog")))
             if writes and "trace" in row:
@@ -445,7 +466,8 @@ def summarize(captures, *, workflow=None):
                 "paint_before_catalog_lower_bound": sum(dt < catalog for dt, catalog in observed),
             }
         if model_calls[name]:
-            summary["model_calls"] = _summarize_calls(model_calls[name])
+            summary["model_calls"] = _summarize_calls([calls for _, calls in model_calls[name]])
+            summary["optimistic_call_budget"] = _optimistic_call_budget(model_calls[name])
         if initial_calls[name]:
             reads, catalogs = zip(*initial_calls[name], strict=True)
             summary["initial_calls"] = {
