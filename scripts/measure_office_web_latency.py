@@ -64,8 +64,10 @@ def main():
     args = parser.parse_args()
     try:
         times = summarize(probe(PORTS[args.entry]))
-    except (OSError, http.client.HTTPException, ValueError, AttributeError):
-        parser.error("health check failed, no latency comparison available")
+    except (OSError, http.client.HTTPException, ValueError, AttributeError) as error:
+        # Exception messages can contain a response body. Only identify the
+        # entry and class of failure, and never rank a partially sampled run.
+        parser.error(f"{args.entry} health check failed ({type(error).__name__}), no latency comparison available")
     print(json.dumps({"entry": args.entry, "readiness_http": times}, indent=2))
 
 

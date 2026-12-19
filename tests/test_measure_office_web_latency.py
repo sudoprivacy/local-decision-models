@@ -60,6 +60,16 @@ def test_reject_unknown_port(monkeypatch):
     create.assert_not_called()
 
 
+def test_failed_probe_identifies_endpoint_without_response_text(monkeypatch, capsys):
+    monkeypatch.setattr("sys.argv", ["check", "forwarded"])
+    monkeypatch.setattr(web, "probe", Mock(side_effect=TimeoutError("private error detail")))
+    with pytest.raises(SystemExit):
+        web.main()
+    captured = capsys.readouterr()
+    assert "forwarded health check failed (TimeoutError)" in captured.err
+    assert "private" not in captured.err and not captured.out
+
+
 @pytest.mark.parametrize("bad", [{"ok": False}, {"ms": True}, {"ms": -1}, {"ms": float("nan")}, {"steady": 1}])
 def test_summary_requires_all_samples(bad):
     samples = [dict(ms=v, steady=v % 3 != 0) for v in range(15)]
