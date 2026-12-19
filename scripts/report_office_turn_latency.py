@@ -218,6 +218,21 @@ def _entry_stats(frames):
     }
 
 
+def _subsecond_budget(rows, totals):
+    """Paired arithmetic for the <1 s target, keeping all non-inference time fixed.
+
+    Negative headroom means the other work alone was already too slow.
+    This is a diagnostic bound, not a prediction of a faster model's latency.
+    """
+    headroom = [999 - (total - row["model"]) for row, total in zip(rows, totals, strict=True)]
+    return {
+        "count": len(rows),
+        "minimum_saving_median_ms": median(max(0, total - 999) for total in totals),
+        "model_headroom_median_ms": median(headroom),
+        "outside_model_at_least_1s": sum(limit < 0 for limit in headroom),
+    }
+
+
 def _query_positions(groups):
     """Compare the first recorded query with later queries, without inferring cache state."""
     result = {}
@@ -345,12 +360,17 @@ def summarize(captures):
             "enter_to_render_median_ms": median(totals),
             "outside_model_median_ms": median(total - row["model"] for total, row in zip(totals, rows, strict=True)),
             "render_under_1s": sum(t < 1000 for t in totals),
+            "render_budget": _subsecond_budget(rows, totals),
             "progress_count": len(progress[name]),
             "progress_under_1s": sum(t < 1000 for t in progress[name]),
             "enter_to_progress_median_ms": median(progress[name]) if progress[name] else None,
         }
         if name == "query":
             summary["by_capture_position"] = _query_positions(query_positions)
+            summary["render_budget_by_position"] = {
+                pos: _subsecond_budget(group, [sum(row.values()) for row in group])
+                for pos, group in query_positions.items() if group
+            }
         for source, key in (("ws", "entry_events"), ("edge", "browser_entry_events")):
             frames = entry_events[name][source]
             if not frames:
@@ -383,6 +403,7 @@ def summarize(captures):
             acks = [t - row["ack_to_observation"] - row["observation_to_render"]
                     for row, t in zip(rows, totals, strict=True)]
             summary.update(enter_to_ack_median_ms=median(acks), ack_under_1s=sum(t < 1000 for t in acks))
+            summary["ack_budget"] = _subsecond_budget(rows, acks)
             summary.update(ack_progress_count=len(ack_paint),
                            ack_to_progress_median_ms=median(ack_render_lags) if ack_render_lags else None,
                            enter_to_ack_progress_median_ms=median(ack_paint) if ack_paint else None)

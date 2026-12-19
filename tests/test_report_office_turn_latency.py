@@ -55,6 +55,32 @@ def test_query_positions_reset_per_capture_and_do_not_include_writes():
     assert "subsequent" not in summarize([capture(c)])["query"]["by_capture_position"]
 
 
+def test_subsecond_budget_separates_gateway_ack_from_final_readback():
+    result = summarize([capture(power(), writes=1)])["lamp_power"]
+    assert result["ack_budget"] == dict(count=1, minimum_saving_median_ms=227,
+                                        model_headroom_median_ms=433, outside_model_at_least_1s=0)
+    assert result["render_budget"] == dict(count=1, minimum_saving_median_ms=2501,
+                                           model_headroom_median_ms=-1841, outside_model_at_least_1s=1)
+    assert "render_budget_by_position" not in result
+
+
+def test_subsecond_budget_pairs_observations_and_respects_strict_boundary():
+    a, b, c = query(), query(), query()
+    a["dom"]["finalPaint"] = 999
+    b["dom"]["finalPaint"] = 1000
+    b["metrics"]["room_model_inference_ms"] = 100
+    c["dom"]["finalPaint"] = 1660
+    result = summarize([capture(a, b), capture(c)])["query"]
+    # The three model budgets are 660, 99 and -1. Independent medians
+    # would assign 659 ms, masking how little headroom the second turn has.
+    assert result["render_budget"] == dict(count=3, minimum_saving_median_ms=1,
+                                           model_headroom_median_ms=99, outside_model_at_least_1s=1)
+    groups = result["render_budget_by_position"]
+    assert groups["first"]["model_headroom_median_ms"] == 329.5
+    assert groups["subsequent"]["minimum_saving_median_ms"] == 1
+    assert "ack_budget" not in result
+
+
 def test_outside_model_time_is_paired_per_query():
     a, b, c = query(), query(), query()
     a["metrics"]["room_model_inference_ms"] = 200
