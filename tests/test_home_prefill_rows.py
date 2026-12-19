@@ -139,6 +139,26 @@ class PrefillRowsTest(unittest.TestCase):
                     self.assertTrue(torch.equal(expected, entire))
                     self.assertTrue(torch.equal(final, end))
 
+    def test_scaled_layout_retains_fp32_products_and_masks_extreme_decay(self):
+        torch = self.torch
+        generator = torch.Generator(device="cuda").manual_seed(1540)
+        with torch.inference_mode():
+            for length, normalize in product((63, 64, 65, 257), (True, False)):
+                with self.subTest(length=length, normalize=normalize):
+                    x = torch.randn((1, length, 32, 384), generator=generator, device="cuda",
+                                    dtype=torch.bfloat16).mul_(0.125)
+                    q, k, v = x.chunk(3, dim=-1)
+                    # exp of the unmasked upper triangle can overflow. Those
+                    # entries must not affect any of the returned elements.
+                    decay = torch.full(q.shape[:-1], -4.0, dtype=torch.float32, device="cuda")
+                    beta = torch.rand(decay.shape, generator=generator, device="cuda", dtype=torch.bfloat16)
+                    inputs = (q, k, v, decay, beta)
+                    opts = {"use_qk_l2norm_in_kernel": normalize}
+                    stock, _ = self.prefill.torch_chunk_gated_delta_rule(*inputs, **opts)
+                    result, _ = self.prefill._graph_prefill(self.rows, *inputs, **opts)
+                    self.assertTrue(torch.isfinite(result).all())
+                    self.assertTrue(torch.equal(stock.view(torch.int16), result.view(torch.int16)))
+
     def test_larger_batches_use_stock_prefill(self):
         torch = self.torch
         with torch.inference_mode():

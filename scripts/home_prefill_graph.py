@@ -200,25 +200,39 @@ def _graph_prefill(
             y[:, :, sequence_length:].zero_()
         return y
 
-    query, key, value, beta, g = [transpose_and_pad(x) for x in (query, key, value, beta, g)]
-    scale = 1 / (query.shape[-1] ** 0.5)
-    query.mul_(scale)
+    def scaled(x, factor):
+        # A non-scalar FP32 factor promotes BF16 before multiplication. Using
+        # a Python scalar here would round the product back to BF16.
+        if x.dtype == torch.float64:
+            x = x.float()
+        y = x.new_empty((batch_size, num_heads, total_sequence_length, x.shape[-1]), dtype=torch.float32)
+        torch.mul(x.transpose(1, 2), factor, out=y[:, :, :sequence_length])
+        if pad_size:
+            y[:, :, sequence_length:].zero_()
+        return y
 
-    v_beta = value * beta.unsqueeze(-1)
+    key, beta, g = [transpose_and_pad(x) for x in (key, beta, g)]
+    scale = 1 / (query.shape[-1] ** 0.5)
+    query = scaled(query, beta.new_full((1,), scale))
+    v_beta = scaled(value, beta[:, :, :sequence_length, None])
     k_beta = key * beta.unsqueeze(-1)
     # reshape to chunks
-    query, key, value, k_beta, v_beta = [
-        x.reshape(x.shape[0], x.shape[1], -1, chunk_size, x.shape[-1]) for x in (query, key, value, k_beta, v_beta)
+    query, key, k_beta, v_beta = [
+        x.reshape(x.shape[0], x.shape[1], -1, chunk_size, x.shape[-1]) for x in (query, key, k_beta, v_beta)
     ]
     g = g.reshape(g.shape[0], g.shape[1], -1, chunk_size)
     mask = torch.triu(torch.ones(chunk_size, chunk_size, dtype=torch.bool, device=query.device), diagonal=0)
 
     # chunk decay
     g = g.cumsum(dim=-1)
-    decay_mask = ((g.unsqueeze(-1) - g.unsqueeze(-2)).tril().exp().float()).tril()
-    attn = -((k_beta @ key.transpose(-1, -2)) * decay_mask).masked_fill(mask, 0)
+    # Mask after exp. Above-diagonal values never enter a matrix product.
+    decay_mask = (g.unsqueeze(-1) - g.unsqueeze(-2)).exp().tril()
+    attn = k_beta @ key.transpose(-1, -2)
+    attn.mul_(decay_mask).masked_fill_(mask, 0).neg_()
     update_rows(attn)
-    attn = attn + torch.eye(chunk_size, dtype=attn.dtype, device=attn.device)
+    # Row updates only touch the strict lower triangle. The diagonal
+    # is zero, so restore the identity without another full allocation.
+    attn.diagonal(dim1=-2, dim2=-1).fill_(1)
     value = attn @ v_beta
     # An uncached first chunk has no incoming contribution. Keep the absent
     # state implicit until a later chunk or prefix snapshot needs it.
