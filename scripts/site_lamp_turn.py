@@ -793,6 +793,26 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+    def _power_ack(self):
+        # Opt-in only. The headers report acceptance and the ordinary JSON body
+        # remains the sole result. EOF delimits it because its size is unknown.
+        self._ack_started = True
+        self.close_connection = True
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Connection", "close")
+        self.send_header("X-Office-Power-Ack", "1")
+        self.end_headers()
+        self.wfile.flush()
+
+    def send_error(self, code, message=None, explain=None):
+        if getattr(self, "_ack_started", False):
+            # An empty body after the ACK is an unresolved write, never a
+            # second HTTP response or a successful final observation.
+            self.close_connection = True
+            return
+        super().send_error(code, message, explain)
+
     def do_POST(self):
         self.connection.settimeout(5)
         if self.path not in ("/request-purpose", "/lamp-turn", "/scored-lamp-turn", "/named-lamp-turn", "/absolute-lamp-turn", "/absolute-lamp-group", "/curtain-turn",
@@ -916,7 +936,11 @@ class Handler(BaseHTTPRequestHandler):
                     result = absolute_lamp_group_turn(config, request, self.server.call_device, still_enrolled,
                                                       read=getattr(self.server, "read_named_lamps", None))
                 elif self.path == "/absolute-lamp-turn":
-                    result = absolute_lamp_turn(config, request, self.server.call_device, still_enrolled,
+                    call_device = self.server.call_device
+                    worker = getattr(self.server, "field_worker", None)
+                    if worker is not None and self.headers.get("X-Office-Observe-Power") == "1":
+                        call_device = partial(device, run_command=partial(worker.run_command, on_power_ack=self._power_ack))
+                    result = absolute_lamp_turn(config, request, call_device, still_enrolled,
                                                 read=getattr(self.server, "read_named_lamps", None))
                 elif self.path == "/named-lamp-turn":
                     result = named_lamp_turn(config, request, self.server.call_device, still_enrolled,
@@ -934,6 +958,9 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError, TypeError, KeyError):
             return self.send_error(400)
         body = json.dumps(result).encode()
+        if getattr(self, "_ack_started", False):
+            self.wfile.write(body)
+            return
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
@@ -988,6 +1015,7 @@ if __name__ == "__main__":
         parser.error("a site web credential is required")
     with ExitStack() as resources:
         call_device = device
+        worker = None
         if config["environment"] == "fixture":
             from office_lamp_fixture import LampFixture
 
@@ -1002,6 +1030,7 @@ if __name__ == "__main__":
                 call_device = partial(device, run_command=worker.run_command)
         server = resources.enter_context(ThreadingHTTPServer(("127.0.0.1", args.port), Handler))
         server.call_device = call_device
+        server.field_worker = worker
         server.config_path = args.config
         server.enrollment = config
         server.stop_directory = args.stop_directory

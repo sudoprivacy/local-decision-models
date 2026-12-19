@@ -45,7 +45,8 @@ def registration_scope(enrollment):
     return hashlib.sha256(json.dumps(enrollment, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_ack_reader=None, late_scope=None):
+def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_ack_reader=None, late_scope=None,
+        on_power_ack=None):
     if args[:1] == ["set-group-power"]:
         from group_lamp_power import GroupReservationBlocked, set_group_power
 
@@ -162,6 +163,13 @@ def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_a
                 target_power = node.get("set", {}).get("p")
                 if node.get("nt") == 2 and type(target_power) is bool and target_power != before.power:
                     pending = node["id"], time.monotonic()
+                    if (absolute and on_power_ack is not None and target_power is (command[2] == "on")
+                            and command[1] != command[2]):
+                        try:
+                            on_power_ack()
+                        except (OSError, ValueError):
+                            # Losing the observer must not interrupt native readback or the ledger.
+                            pass
         return reply
 
     # One CLI process handles one confirmed operation. Native code owns authorization,
@@ -235,13 +243,19 @@ def serve(field, archive, expected, registration):
                 else:
                     try:
                         sys.stdin = io.StringIO(request["token"] + "\n")
+                        pipe = sys.stdout
+
+                        def emit_ack():
+                            print(json.dumps({"power_ack": request["observe_power"]}), file=pipe, flush=True)
+
                         with redirect_stdout(out), redirect_stderr(trace):
                             def active():
                                 return approval_active(enrollment) and json.loads(registration.read_bytes()) == enrollment
                             code = run(field, request["args"], overlap_initial_read=named,
                                        group_enrolled=active if named else None,
                                        after_ack_reader=LampReadback if named else None,
-                                       late_scope=late_scope)
+                                       late_scope=late_scope,
+                                       on_power_ack=emit_ack if named and "observe_power" in request else None)
                     finally:
                         sys.stdin = incoming
                 print(json.dumps([code, out.getvalue(), trace.getvalue()]), flush=True)

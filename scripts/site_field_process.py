@@ -1,8 +1,10 @@
 """Single native field executor behind the enrolled turn service's private pipes."""
 
 import json
+import secrets
 import subprocess
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -64,18 +66,27 @@ class NativeFieldProcess:
         self.io.shutdown(wait=True)
 
     @staticmethod
-    def exchange(process, frame):
-        process.stdin.write(frame)
-        process.stdin.flush()
+    def reply(process, marker=None):
         line = process.stdout.readline(131073)
         if len(line) > 131072 or not line.endswith(b"\n"):
             raise ValueError("Missing native field receipt")
-        code, out, trace = json.loads(line)
+        data = json.loads(line)
+        if marker is not None and data == {"power_ack": marker}:
+            return None
+        if not isinstance(data, list) or len(data) != 3:
+            raise ValueError("Invalid native field receipt")
+        code, out, trace = data
         if type(code) is not int or not isinstance(out, str) or not isinstance(trace, str):
             raise ValueError("Invalid native field receipt")
         return code, out.encode(), trace.encode()
 
-    def run_command(self, command, *, input, capture_output, timeout):
+    @classmethod
+    def exchange(cls, process, frame, marker=None):
+        process.stdin.write(frame)
+        process.stdin.flush()
+        return cls.reply(process, marker)
+
+    def run_command(self, command, *, input, capture_output, timeout, on_power_ack=None):
         # A concurrent turn may use its original process *before* dispatch.
         # A dispatched operation is never retried after a missing reply.
         if command[:len(self.cli)] != self.cli or not self.lock.acquire(blocking=False):
@@ -85,10 +96,26 @@ class NativeFieldProcess:
                 self.close_process(abort=False)
                 self.start()
             args = command[len(self.cli):]
-            frame = json.dumps({"args": args, "token": input.decode().rstrip("\r\n")}).encode() + b"\n"
-            pending = self.io.submit(self.exchange, self.process, frame)
+            payload = {"args": args, "token": input.decode().rstrip("\r\n")}
+            marker = None
+            if on_power_ack is not None and args[-5:-4] == ["set-power"] and self.cli[-1] == NAMED_LAMP_RELEASE:
+                marker = payload["observe_power"] = secrets.token_hex(16)
+            frame = json.dumps(payload).encode() + b"\n"
+            deadline = time.monotonic() + timeout
+            pending = self.io.submit(self.exchange, self.process, frame, marker)
             try:
-                code, out, trace = pending.result(timeout)
+                result = pending.result(timeout)
+                if result is None:
+                    # Consume exactly one final receipt on the same pipe. Never
+                    # resubmit the command or restart the command's time budget.
+                    final = self.io.submit(self.reply, self.process)
+                    try:
+                        on_power_ack()
+                    except Exception:
+                        # Even a disconnected web client must drain the native reply.
+                        pass
+                    result = final.result(max(0, deadline - time.monotonic()))
+                code, out, trace = result
             except TimeoutError:
                 self.close_process(abort=True)
                 raise subprocess.TimeoutExpired(command, timeout) from None

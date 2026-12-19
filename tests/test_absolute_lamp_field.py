@@ -69,7 +69,7 @@ def office(tmp_path, monkeypatch):
                 m.setattr(sys, "stdin", io.StringIO(input.decode()))
                 code = field_cli.run(field, command[len(cfg["lamp_cli"]):], overlap_initial_read=True,
                                      group_enrolled=lambda: cfg["expires_at"] > time.time(),
-                                     after_ack_reader=LampReadback)
+                                     after_ack_reader=LampReadback, on_power_ack=getattr(turn, "on_ack", None))
             return subprocess.CompletedProcess(command, code, out.getvalue().encode(), trace.getvalue().encode())
 
         def call_device(config, *args):
@@ -116,6 +116,38 @@ def test_absolute_off_without_prior_message_and_durable_replay(office):
         assert all(0 <= row["read_ms"] <= row["elapsed_ms"] for row in rows if row["event"] == "read")
     assert gw.nodes[0]["params"]["p"] is True
     assert turn("a", "另一条请求", True, "turn_off")["executed"] is None and gw.mock_commands_sent == 2
+
+
+@pytest.mark.parametrize("observer_disconnected", [True, False])
+def test_power_progress_precedes_observation_and_never_replays(office, monkeypatch, observer_disconnected):
+    from ldm import yeelight_room
+
+    gateway, turn, _, _ = office
+    gateway.nodes[0]["params"]["p"] = False
+    events = []
+    read = yeelight_room.request_replies
+
+    def observe(*args, **kwargs):
+        events.append(("readback", gateway.mock_commands_sent))
+        return read(*args, **kwargs)
+
+    def progress():
+        events.append(("ack", gateway.mock_commands_sent))
+        if observer_disconnected:
+            raise BrokenPipeError()
+
+    turn.on_ack = progress
+    monkeypatch.setattr(yeelight_room, "request_replies", observe)
+    request = ("test-write", "打开测试灯", False, "turn_on")
+    assert turn("keep", "不用开灯", False, "keep")["executed"] is False
+    with pytest.raises(PermissionError):
+        turn(*request, tamper=True)
+    assert events == []
+    receipt = turn(*request)
+    assert receipt["executed"] is True and receipt["power_after"] is True
+    assert turn(*request) == receipt
+    assert events == [("ack", 1), ("readback", 1)]
+    assert gateway.mock_commands_sent == 1
 
 
 def test_targeted_post_write_reads_keep_full_validation_and_do_not_repeat_writes(office, monkeypatch):
