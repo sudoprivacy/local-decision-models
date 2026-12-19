@@ -78,7 +78,7 @@ def test_changed_prompt_contract_is_never_rewritten(messages):
     assert _read_request(request, {}) is request
 
 
-@pytest.mark.parametrize("enabled", [False, True, "typed", "flat"])
+@pytest.mark.parametrize("enabled", [False, True, "typed", "flat", "records"])
 def test_only_direct_read_gets_the_flag(enabled):
     intent = Mock(return_value=("read", 1))
     choose = Mock(side_effect=[("面板", 2), ("2", 3)])
@@ -109,6 +109,27 @@ def test_operate_preserves_original_model_questions_and_never_sets_read_layout()
 
     assert run("typed") == run(False)
     assert run("flat") == run(False)
+    assert run("records") == run(False)
+
+
+def test_record_layout_matches_isolated_room_vote():
+    state = {"设备": {"面板 1": {"名称": "一, 二", "触点": {"2": True, "1": False}, "读数": None},
+                    "筒灯": {"亮度": 50, "在线": True}}, "各类型能力": {"灯": ["状态", "查询"]},
+             "用户原话": RAW}
+    old = json.dumps(state, ensure_ascii=False)
+    request = {"messages": [{"role": "user", "content": old}], "options": ["b", "a"]}
+    new = _read_request(request, state, records=True)
+    content = new["messages"][0]["content"]
+    assert content == ('{"设备": {"面板 1":{"名称": "一, 二","触点": {"2":true,"1":false},"读数":null},'
+                       '"筒灯":{"亮度":50,"在线":true}}, "各类型能力": {"灯":["状态","查询"]}, "用户原话": '
+                       + json.dumps(RAW, ensure_ascii=False) + "}")
+    assert json.dumps(json.loads(content), ensure_ascii=False) == old
+    assert new["options"] == ["b", "a"] and request["messages"][0]["content"] == old
+    assert _read_request(request, {"changed": True}, records=True) is request
+    bad = {"设备": {"灯": {1: "invalid"}}}
+    with pytest.raises(ValueError):
+        _read_request({"messages": [{"role": "user", "content": json.dumps(bad, ensure_ascii=False)}]},
+                      bad, records=True)
 
 
 def test_flat_vote_preserves_channel_maps_and_all_utterance_whitespace():
@@ -151,10 +172,15 @@ def test_worker_mounts_only_opted_in_modules_read_only(tmp_path, monkeypatch, re
     assert launch() == launch(dense_read_json=False)
     assert launch() == launch(typed_read_json=False)
     assert launch() == launch(flat_read_json=False)
+    assert launch() == launch(record_read_json=False)
     assert "--dense-read-json" not in launch()
     args = launch(dense_read_json=True)
     assert ["--typed-read-json" if s == "--dense-read-json" else s for s in args] == launch(typed_read_json=True)
     assert ["--flat-read-json" if s == "--dense-read-json" else s for s in args] == launch(flat_read_json=True)
+    assert ["--record-read-json" if s == "--dense-read-json" else s for s in args] == launch(record_read_json=True)
+    for opts in ({"flat_read_json": True}, {"score_room_reads_together": False}, {"record_read_json": 1}):
+        with pytest.raises(ValueError):
+            launch(**{"record_read_json": True, **opts})
     with pytest.raises(ValueError):
         launch(typed_read_json=True, flat_read_json=True)
     with pytest.raises(ValueError):
@@ -177,16 +203,17 @@ def test_worker_mounts_only_opted_in_modules_read_only(tmp_path, monkeypatch, re
 
 
 @pytest.mark.parametrize("second", [None, "灯"])
-def test_missing_target_rechecks_original_once_and_accounts_for_both_votes(second):
+@pytest.mark.parametrize("layout", [True, "records"])
+def test_missing_target_rechecks_original_once_and_accounts_for_both_votes(second, layout):
     vote = Mock(side_effect=[(None, 7), (second, 11)])
     answer = select_purpose_action(
         RAW, ROOM, [], None, vote, choose_purpose=Mock(return_value=("read", 3)),
-        score_reads_together=True, dense_read_json=True,
+        score_reads_together=True, dense_read_json=layout,
     )
     assert answer["target"] == second
     assert answer["action"] == ("read" if second else "clarify")
     assert answer["inference_ms"] == 21
     first, retry = vote.call_args_list
-    assert first.kwargs == {"dense_read_json": True} and not retry.kwargs
+    assert first.kwargs == {"dense_read_json": layout} and not retry.kwargs
     assert first.args == retry.args
     assert first.args[0] is retry.args[0]

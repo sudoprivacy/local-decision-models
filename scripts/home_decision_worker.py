@@ -158,7 +158,8 @@ def build_argv(root: Path) -> list[str]:
     packed = config.get("dense_read_json", False)
     typed = config.get("typed_read_json", False)
     flat = config.get("flat_read_json", False)
-    formats = (packed, typed, flat)
+    records = config.get("record_read_json", False)
+    formats = (packed, typed, flat, records)
     if any(type(value) is not bool for value in formats) or sum(formats) > 1:
         raise ValueError("Choose at most one boolean read serialization option")
     dense = any(formats)
@@ -301,7 +302,9 @@ def build_argv(root: Path) -> list[str]:
                      "--ground-room-panel", "--ground-room-kelvin", "--review-room-adjustments"])
         if config.get("score_room_reads_together") is True:
             argv.append("--score-room-reads-together")
-        if flat:
+        if records:
+            argv.append("--record-read-json")
+        elif flat:
             argv.append("--flat-read-json")
         elif dense:
             argv.append("--typed-read-json" if typed else "--dense-read-json")

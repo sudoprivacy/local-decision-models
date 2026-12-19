@@ -795,7 +795,9 @@ class Scorer:
                     from home_room_request_purpose import select_purpose_action
                     purpose_review = self.power_veto is not None
                     pair_options = {"room_pair": pair_factory} if getattr(args, "reuse_room_prefix", False) else {}
-                    if getattr(args, "flat_read_json", False):
+                    if getattr(args, "record_read_json", False):
+                        pair_options["dense_read_json"] = "records"
+                    elif getattr(args, "flat_read_json", False):
                         pair_options["dense_read_json"] = "flat"
                     elif getattr(args, "typed_read_json", False):
                         pair_options["dense_read_json"] = "typed"
@@ -1270,6 +1272,8 @@ def main():
     parser.add_argument("--score-room-reads-together", action="store_true",
                         help="Rank all registered read targets in a single V4 target vote after read intent.")
     read_format = parser.add_mutually_exclusive_group()
+    read_format.add_argument("--record-read-json", action="store_true",
+                             help="Compact read target records and recheck a missing target in the original layout.")
     read_format.add_argument("--flat-read-json", action="store_true",
                              help="Compact flat device rows only in the read-only room target vote.")
     read_format.add_argument("--dense-read-json", action="store_true",
@@ -1284,6 +1288,8 @@ def main():
     if args.reuse_room_prefix and not (args.choice_readout and args.prefill_graph and args.ground_room_panel
                                        and args.score_request_purpose and args.last_token_readout):
         parser.error("Prefix reuse requires serial room selection, prefill graph and choice readout")
+    if args.record_read_json and not args.score_room_reads_together:
+        parser.error("--record-read-json needs --score-room-reads-together")
     if args.flat_read_json and not args.score_room_reads_together:
         parser.error("--flat-read-json needs --score-room-reads-together")
     if args.dense_read_json and not args.score_room_reads_together:

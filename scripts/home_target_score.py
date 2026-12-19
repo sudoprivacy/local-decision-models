@@ -78,14 +78,42 @@ def _flat_read_json(state):
     return encode(state, 0)
 
 
-def _read_request(request, state, *, typed=False, flat=False):
+def _record_read_json(state):
+    """Preserve room-level separators and compact the records within each map."""
+    def name(key):
+        if not isinstance(key, str):
+            raise ValueError("Expected string field names in a room observation")
+        return json.dumps(key, ensure_ascii=False)
+
+    def emit(value):
+        return json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+
+    def record(value):
+        if not isinstance(value, dict):
+            return emit(value)
+        return "{" + ",".join(
+            name(key) + (": " if isinstance(item, (str, list, dict)) else ":") + emit(item)
+            for key, item in value.items()
+        ) + "}"
+
+    def field(value):
+        if not isinstance(value, dict):
+            return json.dumps(value, ensure_ascii=False, allow_nan=False)
+        return "{" + ",".join(name(key) + ":" + record(item) for key, item in value.items()) + "}"
+
+    return "{" + ", ".join(name(key) + ": " + field(value) for key, value in state.items()) + "}"
+
+
+def _read_request(request, state, *, typed=False, flat=False, records=False):
     # Preserve the exact token content inside all strings, in particular the
     # original utterance. Fall back unchanged for any other plugin contract.
     messages = request.get("messages")
     if (isinstance(messages, list) and len(messages) == 1 and isinstance(messages[0], dict)
             and messages[0].get("role") == "user"
             and messages[0].get("content") == json.dumps(state, ensure_ascii=False, allow_nan=False)):
-        if flat:
+        if records:
+            packed = _record_read_json(state)
+        elif flat:
             packed = _flat_read_json(state)
         else:
             packed = _typed_json(state) if typed else json.dumps(
@@ -103,7 +131,7 @@ def score_option_rows(engine, rows, *, dense_read_json=False):
     if dense_read_json:
         (request,) = requests
         requests = [_read_request(request, rows[0][0], typed=dense_read_json == "typed",
-                                  flat=dense_read_json == "flat")]
+                                  flat=dense_read_json == "flat", records=dense_read_json == "records")]
     torch.cuda.synchronize()
     started = time.perf_counter()
     responses = engine.infer(requests, RequestConfig(stream=False), use_tqdm=False)

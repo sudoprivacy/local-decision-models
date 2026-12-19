@@ -690,7 +690,7 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
         # Keep the original prompt layout for intent, subcomponent and control votes.
         encoding = {"dense_read_json": dense_read_json} if dense_read_json else {}
         scope, elapsed_scope = choose(inputs, question, scopes, **encoding)
-        if dense_read_json is True and scope is None:
+        if (dense_read_json is True or dense_read_json == "records") and scope is None:
             # A device-specific clarification can offer its channel choices.
             # Preserve that context with the original serialization on a miss.
             scope, retry_ms = choose(inputs, question, scopes)
