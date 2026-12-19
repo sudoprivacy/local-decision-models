@@ -122,6 +122,21 @@ def interpret(raw, catalog, vote):
     return op, ids[role]
 
 
+def bound_role_index(raw, lamps):
+    """Resolve a unique, registered role without deciding the task or power goal."""
+    from home_lamp_name_context import selected_name
+
+    roles = [i for i, row in enumerate(lamps) if row.get("demo_lamp") is True]
+    if len(roles) != 1:
+        return None
+    i, = roles
+    row = lamps[i]
+    ref = selected_name(raw, row["label"], lamps)
+    if not ref or ref in (row["label"], row.get("display_name")):
+        return None
+    return i
+
+
 def compare_named_candidate(raw, room, purpose, vote, member_batch):
     """Offline selector experiment. A caller must still apply the normal final reviews.
 
@@ -135,6 +150,8 @@ def compare_named_candidate(raw, room, purpose, vote, member_batch):
         return None, 0
     names = [row.get("display_name", row["label"]) for row in lamps]
     idx = bind_one(raw, names)
+    if idx is None:
+        idx = bound_role_index(raw, lamps)
     if idx is None or lamps[idx].get("online") is not True:
         return None, 0
     if type(lamps[idx].get("state", {}).get("power")) is not bool:

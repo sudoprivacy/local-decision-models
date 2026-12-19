@@ -164,3 +164,60 @@ def test_comparison_preserves_other_routes_and_does_not_rerun_after_agreement():
     }
     query = {"action": "read", "target": "灯0", "inference_ms": 81}
     assert compare_with_fallback("展灯2亮吗", _room(), "read", "named/on", pytest.fail, lambda: query) == query
+
+
+@pytest.mark.parametrize("role", range(4))
+@pytest.mark.parametrize("direction", ("on", "off"))
+def test_registered_role_still_needs_named_scope_direction_and_all_members(role, direction):
+    from home_named_lamp_power import compare_named_candidate
+
+    room = _room()
+    room["devices"][role]["demo_lamp"] = True
+    raw = ("打开" if direction == "on" else "关掉") + "办公室演示灯"
+    goals = ["preserve"] * 4
+    goals[role] = "turn_" + direction
+
+    def member(text, names):
+        assert text == raw and names == list(NAMES)
+        return iter(goals), 21
+
+    target = room["devices"][role]["label"]
+    assert compare_named_candidate(raw, room, "operate", "named/" + direction, member) == (
+        {"target": target, "action": goals[role], "inference_ms": 21}, 21)
+    goals[(role + 1) % 4] = goals[role]
+    assert compare_named_candidate(raw, room, "operate", "named/" + direction, member) == (None, 21)
+
+
+@pytest.mark.parametrize("mark", ["none", "two", "offline", "no_state", "unknown", "other", "repeat", "label"])
+def test_unresolved_roles_never_select_or_guess_a_lamp(mark):
+    from home_named_lamp_power import compare_named_candidate
+
+    room = _room()
+    lamps = room["devices"]
+    name = "办公室演示灯"
+    if mark != "none":
+        lamps[0]["demo_lamp"] = True
+    if mark == "two":
+        lamps[1]["demo_lamp"] = True
+    if mark == "offline":
+        lamps[0]["online"] = False
+    if mark == "no_state":
+        lamps[0]["state"] = {}
+    if mark == "unknown":
+        name = "一盏没登记的灯"
+    if mark == "other":
+        name += "和" + lamps[1]["label"]
+    if mark == "repeat":
+        name += "和" + name
+    if mark == "label":
+        name = lamps[0]["label"]
+    assert compare_named_candidate("打开" + name, room, "operate", "named/on", pytest.fail) == (None, 0)
+
+
+@pytest.mark.parametrize("purpose", ["hold", "read", "rule", "text", "undo_named"])
+def test_role_never_selects_a_task(purpose):
+    from home_named_lamp_power import compare_named_candidate
+
+    room = _room()
+    room["devices"][0]["demo_lamp"] = True
+    assert compare_named_candidate("办公室演示灯", room, purpose, "named/on", pytest.fail) == (None, 0)
