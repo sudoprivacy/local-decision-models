@@ -399,9 +399,16 @@ class Scorer:
         self.last_use = time.monotonic()
         logging.info("Checkpoint load completed in %.0f ms", (time.perf_counter() - start) * 1000)
 
-    def choose(self, state, question, actions, *, require_full_input=False, purpose=False, lamp_pair=None):
+    def choose(self, state, question, actions, *, require_full_input=False, purpose=False, lamp_pair=None,
+               indexed_read=False):
         from home_target_score import score_options
 
+        if indexed_read:
+            from home_room_selection import ROOM_INVENTORY, indexed_read_inputs
+
+            if (not require_full_input or purpose or lamp_pair is not None
+                    or actions != [*state["设备"], ROOM_INVENTORY, None]):
+                raise ValueError("indexed reads require a read-only room target vote")
         self.ensure_loaded()
         if self.room_adapters is not None:
             self.room_adapters.select("purpose" if purpose and getattr(self.args, "purpose_adapter", None) else "default")
@@ -415,8 +422,21 @@ class Scorer:
                     lamp = state.get("设备", {}).get(state.get("选中的设备"), {})
                     if lamp.get("在线") is True and type(lamp.get("power")) is bool:
                         lamp_pair.review_power = lamp["power"]
-                score = score_options(self.engine, state, question)
-                if lamp_pair is not None and lamp_pair.reused:
+                score = score_options(self.engine, indexed_read_inputs(state) if indexed_read else state, question)
+                if indexed_read:
+                    # A weak read proposal only triggers another model pass. Never infer a target in code.
+                    probs = score["probabilities"]
+                    elapsed_ms = score["latency_ms"]
+                    try:
+                        self.winning_action(probs, actions, round(elapsed_ms))
+                    except TiedDecision:
+                        retry = True
+                    else:
+                        retry = max(probs) < 0.95
+                    if retry:
+                        score = score_options(self.engine, state, question)
+                        score = {**score, "latency_ms": elapsed_ms + score["latency_ms"]}
+                elif lamp_pair is not None and lamp_pair.reused:
                     # A spent pair cannot supply the retry. Do not change the
                     # prompt, input snapshot, adapter or any downstream vote.
                     elapsed_ms = score["latency_ms"]
@@ -820,6 +840,7 @@ class Scorer:
                         lamp_members=getattr(args, "score_lamp_members", False),
                         review_inventory=getattr(args, "review_room_inventory", False),
                         score_reads_together=getattr(args, "score_room_reads_together", False),
+                        indexed_reads=getattr(args, "indexed_room_reads", False),
                         member_batch=members if getattr(args, "member_adapter", None) else None,
                         use_member_direction=(getattr(args, "scope_only_members", False)
                                               or getattr(args, "relation_members", False)),
@@ -1257,11 +1278,15 @@ def main():
                         help="Score the two independent Kelvin questions in one model forward.")
     parser.add_argument("--score-room-reads-together", action="store_true",
                         help="Rank all registered read targets in a single V4 target vote after read intent.")
+    parser.add_argument("--indexed-room-reads", action="store_true",
+                        help="Use ordered read rows and rescore uncertain read targets with the full room.")
     parser.add_argument("--review-room-inventory", action="store_true",
                         help="Corroborate a possible inventory read when a V4 purpose vote selects help or hold.")
     parser.add_argument("--reuse-room-prefix", action="store_true",
                         help="Share identical prefixes within a serial room target/action pair")
     args = parser.parse_args()
+    if args.indexed_room_reads and not (args.score_room_reads_together and args.score_request_purpose):
+        parser.error("--indexed-room-reads requires combined read scoring and request purpose")
     if args.reuse_room_prefix and not (args.choice_readout and args.prefill_graph and args.ground_room_panel
                                        and args.score_request_purpose and args.last_token_readout):
         parser.error("Prefix reuse requires serial room selection, prefill graph and choice readout")

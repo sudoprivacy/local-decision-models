@@ -587,6 +587,24 @@ def read_target_tables(state):
     return {"网关读取时间": state["网关读取时间"], "设备表": list(tables.values()), "说明": state["说明"]}
 
 
+def indexed_read_inputs(inputs):
+    """Encode only the read target ballot. Preserve device, field and candidate order."""
+    columns = []
+    devices = {}
+    for label, record in inputs["设备"].items():
+        names = list(record)
+        if names not in columns:
+            columns.append(names)
+        devices[label] = [columns.index(names), *record.values()]
+    return {
+        "网关读取时间": inputs["网关读取时间"],
+        "字段表（设备首项为从0开始的表号）": columns,
+        "设备": devices,
+        "说明": inputs["说明"],
+        "用户原话": inputs["用户原话"],
+    }
+
+
 def read_selected_device(text, target, state, kinds, choose, elapsed):
     from home_room_contact import channel_address_matches, read_selected_component, select_panel_part
 
@@ -615,13 +633,15 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
                        completed_power_changes=None, latest_change=None, ground_kelvin=False, choose_pair=None,
                        panel_purpose=None, lamp_members=False, member_batch=None, use_member_direction=False,
                        direct_read_target=False, group_pair=None, direction_pair=None, model_kelvin=False,
-                       compact_read=False, room_pair=None, channel_review=None):
+                       compact_read=False, room_pair=None, channel_review=None, indexed_read=False):
     state, kinds = room_state(snapshot)
     if direct_read_target and (not include_inventory or panel_purpose != "read" or include_groups
                                or completed_power_changes is not None):
         raise ValueError("direct reads require a read-only inventory vote")
     if compact_read and not direct_read_target:
         raise ValueError("compact tables require direct reads")
+    if indexed_read and (not direct_read_target or compact_read):
+        raise ValueError("indexed inputs require a direct read with full fallback context")
     backlight = panel_purpose is None and "背光" in text
     if backlight or panel_purpose is not None:
         for kind in (7, 13):
@@ -685,7 +705,10 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
         # then use the original target distribution for all device requests.
         scopes = {**devices, ROOM_INVENTORY: "列出房间内已登记的设备清单",
                   None: "其他处理：需要澄清、设置未来规则或没有合适能力"}
-        scope, elapsed_scope = choose(inputs, question, scopes)
+        if indexed_read:
+            scope, elapsed_scope = choose(inputs, question, scopes, indexed_read=True)
+        else:
+            scope, elapsed_scope = choose(inputs, question, scopes)
         scope_ms += elapsed_scope
         if scope == ROOM_INVENTORY:
             return {"target": "room", "action": "list_devices", "inference_ms": scope_ms}

@@ -107,17 +107,17 @@ def help_question(text):
     }
 
 
-def select_read_action(text, room, choose, *, compact=False):
+def select_read_action(text, room, choose, *, compact=False, indexed=False):
     """Resolve a read without any prior matching of lamp or contact commands."""
     return select_room_action(text, room, choose, include_inventory=True, panel_purpose="read",
-                              direct_read_target=True, compact_read=compact)
+                              direct_read_target=True, compact_read=compact, indexed_read=indexed)
 
 
 def select_purpose_action(text, room, completed, latest, choose, *, choose_purpose=None, ground_kelvin=False, choose_pair=None,
                           ground_panel=False, lamp_members=False, review_inventory=False, member_batch=None,
                           use_member_direction=False, score_reads_together=False, brightness_request=None, group_pair=None,
                           direction_pair=None, model_kelvin=False, compact_reads=False, room_pair=None,
-                          corroborate_on=None, channel_review=None, named_review=None):
+                          corroborate_on=None, channel_review=None, named_review=None, indexed_reads=False):
     room_state(room)
     devices, receipts = indexed_power_changes(room["devices"], completed, latest)
     intent = choose_purpose or choose
@@ -133,7 +133,7 @@ def select_purpose_action(text, room, completed, latest, choose, *, choose_purpo
         elapsed += cost
         if wants_inventory is True:
             if score_reads_together:
-                plan = select_read_action(text, room, choose, compact=compact_reads)
+                plan = select_read_action(text, room, choose, compact=compact_reads, indexed=indexed_reads)
             else:
                 plan = select_room_action(text, room, choose, include_inventory=True, include_groups=True)
             elapsed += plan["inference_ms"]
@@ -148,7 +148,7 @@ def select_purpose_action(text, room, completed, latest, choose, *, choose_purpo
     if purpose not in ("read", "operate"):
         raise ValueError("Unknown model-selected room purpose")
     if purpose == "read" and score_reads_together:
-        plan = select_read_action(text, room, choose, compact=compact_reads)
+        plan = select_read_action(text, room, choose, compact=compact_reads, indexed=indexed_reads)
         return {**plan, "inference_ms": elapsed + plan["inference_ms"]}
     checks = {"room_pair": room_pair} if room_pair is not None and purpose == "operate" else {}
     if channel_review is not None and purpose == "operate":
