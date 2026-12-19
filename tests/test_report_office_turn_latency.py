@@ -51,6 +51,34 @@ def test_total_is_per_turn_not_sum_of_stage_medians():
     assert result["enter_to_render_median_ms"] == 1150
 
 
+def test_decision_to_send_breakdown_only_counts_traced_turns():
+    # Decision at 980. Two checks then a send at 1210 and an ACK at 1226.
+    row = dict(power(), trace=[[1110, 20], [1200, 40], [1226, 0], [1260, 34], [3400, 15]])
+    report = summarize([capture(row, power(), writes=2)])["lamp_power"]
+    assert report["count"] == 2
+    assert report["before_send"] == dict(count=1, median_ms=dict(
+        decision_to_first_read=110, first_read=20, between_reads=50, second_read=40, last_read_to_send=10))
+    assert sum(report["before_send"]["median_ms"].values()) == report["median_ms"]["decision_to_send"]
+    assert report["enter_to_render_median_ms"] == 3500
+    assert "before_send" not in summarize([capture(power(), writes=1)])["lamp_power"]
+
+
+@pytest.mark.parametrize("trace", [
+    None, [], [[1110, 20], [1200, 40], [1226, 0]],
+    [[1110, True], [1200, 40], [1226, 0], [3400, 15]],
+    [[1110, 131], [1200, 40], [1226, 0], [3400, 15]],
+    [[1110, 20], [1200, 91], [1226, 0], [3400, 15]],
+    [[1110, 20], [1211, 40], [1226, 0], [3400, 15]],
+    [[1110, 20], [1200, 40], [1225, 0], [3400, 15]],
+    [[1110, 20], [1200, 40], [1226, 1], [3400, 15]],
+    [[1110, 20], [1200, 40], [1226, 0], [1250, 25], [3400, 15]],
+    [[1110, 20], [1200, 40], [1226, 0], [3399, 15]],
+])
+def test_inconsistent_trace_cannot_support_a_breakdown(trace):
+    with pytest.raises(ValueError):
+        summarize([capture(dict(power(), trace=trace), writes=1)])
+
+
 def test_show_missing_progress_separately_from_slow_or_completed_turns():
     a, b, c = power(), power(), power()
     a["dom"].update(painted=950, ackPaint=1300)

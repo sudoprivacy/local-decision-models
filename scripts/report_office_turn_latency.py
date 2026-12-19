@@ -49,6 +49,36 @@ def segments(row, *, power):
     return parts
 
 
+def _before_send(row, parts):
+    """Partition the decision-to-send span of a verified absolute-power turn.
+
+    Field trace pairs are [end relative to Enter, read duration]. The third
+    pair is the write acknowledgement with duration zero, not a third read.
+    Gaps include other work (e.g. name verification), not just idle time.
+    """
+    trace = row["trace"]
+    if not isinstance(trace, list) or len(trace) < 4:
+        raise ValueError("incomplete power trace")
+    previous = row["send"] - parts["decision_to_send"]
+    for i, pair in enumerate(trace):
+        if not isinstance(pair, list) or len(pair) != 2 or any(type(x) is not int or x < 0 for x in pair):
+            raise ValueError("invalid power trace point")
+        end, duration = pair
+        if i == 2:
+            if end != row["ack"] or duration or previous > row["send"]:
+                raise ValueError("inconsistent power acknowledgement")
+        elif end - duration < previous:
+            raise ValueError("out-of-order power trace")
+        previous = end
+    if previous != row["observed"]:
+        raise ValueError("inconsistent power observation")
+    (first, read1), (second, read2) = trace[:2]
+    decision = row["send"] - parts["decision_to_send"]
+    return dict(decision_to_first_read=first - read1 - decision, first_read=read1,
+                between_reads=second - read2 - first, second_read=read2,
+                last_read_to_send=row["send"] - second)
+
+
 def _listener_pairs(capture):
     """Compare two observations of the same lamp, anchored to this machine's clock."""
     note = capture["notification"]
@@ -115,6 +145,7 @@ def summarize(captures):
     buckets = {"query": [], "lamp_power": []}
     progress = {key: [] for key in buckets}
     ack_paint = []
+    before_send = []
     paired = []
     networks = []
     for capture in captures:
@@ -129,6 +160,8 @@ def summarize(captures):
         for row in records:
             parts = segments(row, power=bool(writes))
             buckets[name].append(parts)
+            if writes and "trace" in row:
+                before_send.append(_before_send(row, parts))
             dom = row["dom"]
             if dom.get("painted") is not None:
                 first = _ms(dom, "painted")
@@ -166,6 +199,11 @@ def summarize(captures):
             summary.update(enter_to_ack_median_ms=median(acks), ack_under_1s=sum(t < 1000 for t in acks))
             summary.update(ack_progress_count=len(ack_paint),
                            enter_to_ack_progress_median_ms=median(ack_paint) if ack_paint else None)
+            if before_send:
+                summary["before_send"] = {
+                    "count": len(before_send),
+                    "median_ms": {k: median(part[k] for part in before_send) for k in before_send[0]},
+                }
             if paired:
                 delays, differences = zip(*paired, strict=True)
                 summary["paired_listener"] = {
