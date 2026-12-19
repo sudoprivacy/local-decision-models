@@ -253,7 +253,61 @@ def _query_positions(groups):
     return result
 
 
-def summarize(captures):
+def _workflow_entry(row, events, steps):
+    """Join same-host stamps by exact user/context offsets, never a nearest timestamp.
+
+    The history export uses plugin entry as zero. Edge uses Enter as zero.
+    These spans include scheduler time and do not time individual functions.
+    """
+    end = _ms(row, "entry_ms")
+    if not isinstance(events, list) or not isinstance(steps, list) or len(events) < 2:
+        raise ValueError("missing workflow stamps")
+    last = 0
+    for name, offset in events + steps:
+        if not isinstance(name, str) or type(offset) is not int or not last <= end + offset <= end:
+            raise ValueError("invalid workflow order")
+        last = end + offset
+    if events[0][0] != "user" or any(name != "context" for name, _ in events[1:]):
+        raise ValueError("unexpected trajectory")
+    expected = [[name, end + offset] for name, offset in events]
+    anchors = row["checkpoints"]
+    if anchors != expected or any(type(ms) is not int for _, ms in anchors):
+        raise ValueError("workflow and browser captures do not match")
+    markers = ("input", "SkillsMiddleware.before_agent", "MemoryMiddleware.before_agent",
+               "HarnessMemoryMiddleware.before_model", "model")
+    selected = [(name, end + offset) for name, offset in steps if name in markers]
+    if tuple(name for name, _ in selected) != markers:
+        raise ValueError("missing, repeated or reordered workflow checkpoints")
+    times = [0, expected[0][1], expected[-1][1], *(ms for _, ms in selected), end]
+    labels = ("enter_to_user", "user_to_last_context", "last_context_to_input", "input_to_skills",
+              "skills_to_memory", "memory_to_before_model", "before_model_to_model", "model_to_plugin")
+    return {label: b - a for label, a, b in zip(labels, times[:-1], times[1:], strict=True)}
+
+
+def _workflow_stats(history, turns):
+    """Require one contiguous employee thread window, including intervening writes."""
+    if history["unchanged"] is not True or _ms(history, "hardware_writes") != 0:
+        raise ValueError("expected stable read-only workflow export")
+    records = history["records"]
+    if not isinstance(records, list) or not records:
+        raise ValueError("empty workflow export")
+    first = _ms(history, "seq") - 2 * (len(records) - 1)
+    groups = {"first": [], "subsequent": []}
+    for index, ((seq, events, steps), (position, row)) in enumerate(zip(records, turns, strict=True)):
+        if type(seq) is not int or seq <= 0 or seq != first + 2 * index:
+            raise ValueError("non-contiguous workflow export")
+        # The original power captures have no independent trajectory offsets.
+        # Keep their position in the window without assigning them any spans.
+        if position is not None:
+            groups[position].append(_workflow_entry(row, events, steps))
+    if not groups["first"]:
+        raise ValueError("no query captures to align")
+    return {name: {**_entry_stats(rows), "max_ms": {k: max(r[k] for r in rows) for k in rows[0]}}
+            for name, rows in groups.items() if rows}
+
+
+def summarize(captures, *, workflow=None):
+    turns = []
     buckets = {"query": [], "lamp_power": []}
     query_positions = {"first": [], "subsequent": []}
     browser_positions = {pos: [] for pos in query_positions}
@@ -288,6 +342,8 @@ def summarize(captures):
             if not writes:
                 position = "first" if index == 0 else "subsequent"
                 query_positions[position].append(parts)
+            if workflow is not None:
+                turns.append((None if writes else position, row))
             incoming = {}
             for source in ("ws", "edge"):
                 if source in row:
@@ -432,6 +488,9 @@ def summarize(captures):
                     "same_millisecond": differences.count(0),
                 }
         result[name] = summary
+    if workflow is not None:
+        breakdown = _workflow_stats(workflow, turns)
+        result["query"]["workflow_by_position"] = breakdown
     if networks:
         result["network"] = {
             "browser_captures": len(networks),
@@ -445,9 +504,14 @@ def summarize(captures):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("captures", type=Path, nargs="+")
+    parser.add_argument("--workflow", type=Path,
+                        help="read-only checkpoint export for these captures in chronological order")
     args = parser.parse_args()
     try:
-        result = summarize(json.loads(p.read_bytes()) for p in args.captures)
+        workflow = json.loads(args.workflow.read_bytes()) if args.workflow else None
+        if args.workflow and not isinstance(workflow, dict):
+            raise ValueError("invalid workflow export")
+        result = summarize((json.loads(p.read_bytes()) for p in args.captures), workflow=workflow)
     except (AttributeError, OSError, ValueError, KeyError, TypeError):
         parser.error("expected complete same-host office timing captures")
     print(json.dumps(result, indent=2))

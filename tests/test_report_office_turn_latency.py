@@ -438,3 +438,77 @@ def test_browser_position_does_not_promote_later_query_or_use_incomplete_or_obse
     assert "by_capture_position" not in report["query"]["entry_events"]
     assert "by_capture_position" not in report["lamp_power"]["browser_entry_events"]
     assert "first" not in summarize([capture(query(), later)])["query"]["browser_entry_events"]["by_capture_position"]
+
+
+def timed_query():
+    return dict(query(), checkpoints=[["user", 11], ["context", 31], ["context", 61]])
+
+
+def workflow(n=1):
+    return dict(unchanged=True, hardware_writes=0, seq=5000 + 2 * (n - 1), records=[
+        [5000 + 2 * i, [["user", -239], ["context", -219], ["context", -189]],
+         [["input", -152], ["SkillsMiddleware.before_agent", -150], ["other", -148],
+          ["MemoryMiddleware.before_agent", -140], ["HarnessMemoryMiddleware.before_model", -130],
+          ["model", -31]]] for i in range(n)
+    ])
+
+
+def test_same_host_workflow_relative_clocks_reset_per_batch_and_skip_unanchored_writes():
+    first, second, third = timed_query(), timed_query(), timed_query()
+    history = workflow(4)
+    history["records"][-1][2][-1][1] = -99
+    batches = [capture(first, second), capture(power(), writes=1), capture(third)]
+    assert "workflow_by_position" not in summarize(batches)["query"]
+    result = summarize(iter(batches), workflow=history)
+    assert "workflow_by_position" not in result["lamp_power"]
+    stats = result["query"]["workflow_by_position"]
+    assert stats["first"]["count"] == 2
+    assert stats["first"]["max_ms"]["model_to_plugin"] == 99
+    assert stats["first"]["median_ms"]["model_to_plugin"] == 65
+    assert stats["first"]["total_ms"] == 500
+    later = stats["subsequent"]
+    assert later["count"] == 1
+    assert later["median_ms"] == dict(enter_to_user=11, user_to_last_context=50, last_context_to_input=37,
+                                      input_to_skills=2, skills_to_memory=10, memory_to_before_model=10,
+                                      before_model_to_model=99, model_to_plugin=31)
+    assert sum(later["median_ms"].values()) == second["entry_ms"]
+    assert "5000" not in json.dumps(stats)
+
+
+@pytest.mark.parametrize("change", [
+    lambda h: h.update(unchanged=False),
+    lambda h: h.update(seq=5004),
+    lambda h: h.update(hardware_writes=1),
+    lambda h: h["records"].pop(),
+    lambda h: h["records"].reverse(),
+    lambda h: h["records"][0].__setitem__(0, 5002),
+    lambda h: h["records"][0][1][1].__setitem__(0, "other"),
+    lambda h: h["records"][0][1][1].__setitem__(1, -218),
+    lambda h: h["records"][0][1][0].__setitem__(1, -260),
+    lambda h: h["records"][0][2][0].__setitem__(1, -190),
+    lambda h: h["records"][0][2][-1].__setitem__(1, 1),
+    lambda h: h["records"][0][2][-1].__setitem__(1, False),
+    lambda h: h["records"][0][2].pop(3),
+    lambda h: h["records"][0][2].append(["model", -1]),
+])
+def test_reject_unpaired_or_unstable_workflow_window(change):
+    history = workflow(2)
+    change(history)
+    with pytest.raises(ValueError):
+        summarize([capture(timed_query(), timed_query())], workflow=history)
+
+
+def test_workflow_cli_checks_alignment_and_keeps_private_fields_out(tmp_path, capsys, monkeypatch):
+    h = tmp_path / "private-history.json"
+    c = tmp_path / "private-capture.json"
+    h.write_text(json.dumps(dict(workflow(), metadata="private-history")), encoding="utf8")
+    c.write_text(json.dumps(capture(timed_query())), encoding="utf8")
+    monkeypatch.setattr(sys, "argv", ["report", "--workflow", str(h), str(c)])
+    main()
+    out = capsys.readouterr().out
+    assert "private" not in out
+    assert json.loads(out)["query"]["workflow_by_position"]["first"]["count"] == 1
+    c.write_text(json.dumps(capture(query())), encoding="utf8")
+    with pytest.raises(SystemExit):
+        main()
+    assert "private" not in capsys.readouterr().err
