@@ -122,7 +122,7 @@ def interpret(raw, catalog, vote):
     return op, ids[role]
 
 
-def compare_named_candidate(raw, room, purpose, vote, member_batch):
+def compare_named_candidate(raw, room, purpose, vote, member_batch, *, opening_members=None):
     """Offline selector experiment. A caller must still apply the normal final reviews.
 
     Ask the original member model to evaluate the full inventory. Its direction
@@ -140,6 +140,8 @@ def compare_named_candidate(raw, room, purpose, vote, member_batch):
     if type(lamps[idx].get("state", {}).get("power")) is not bool:
         return None, 0
     action = "turn_" + vote.split("/")[1]
+    if opening_members is not None and action == "turn_on" and lamps[idx]["state"]["power"] is False:
+        member_batch = opening_members
     answers, cost = member_batch(raw, names)
     wanted = [action if i == idx else "preserve" for i in range(len(names))]
     if list(answers) != wanted:
@@ -147,11 +149,12 @@ def compare_named_candidate(raw, room, purpose, vote, member_batch):
     return {"target": lamps[idx]["label"], "action": action, "inference_ms": cost}, cost
 
 
-def compare_with_fallback(raw, room, purpose, vote, member_batch, original):
+def compare_with_fallback(raw, room, purpose, vote, member_batch, original, *, opening_members=None):
     """Lab-only join. Check the roster even when a disputed turn uses the old selector."""
     from home_group_shadow import incomplete_series
 
-    preferred, cost = compare_named_candidate(raw, room, purpose, vote, member_batch)
+    preferred, cost = compare_named_candidate(raw, room, purpose, vote, member_batch,
+                                              opening_members=opening_members)
     if preferred is not None:
         return preferred
     prior = original()
