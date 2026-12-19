@@ -306,3 +306,23 @@ def test_edge_intervals_require_a_handshake_clock(calibrated):
                calibrated=calibrated)
     with pytest.raises(ValueError):
         summarize([capture(row)])
+
+
+def test_read_progress_uses_visible_paint_and_only_matched_room_intervals():
+    slow_start, equal, late, no_paint, historical = (query() for _ in range(5))
+    slow_start["entry_ms"] += 100
+    slow_start["dom"].update(painted=480, finalPaint=1150)
+    equal["dom"]["painted"] = 400
+    late["dom"]["painted"] = 430
+    no_paint["dom"]["progress"] = 320
+    historical["dom"]["painted"] = 285
+    del historical["metrics"]["scene_catalog"]
+    info = summarize([capture(slow_start, equal, late, no_paint, historical)])["query"]
+    assert info["progress_count"] == 4
+    assert info["read_progress"] == {
+        "count": 3, "room_start_to_paint_median_ms": 130, "paint_before_catalog_lower_bound": 1,
+    }
+    assert "read_progress" not in summarize([capture(historical, no_paint)])["query"]
+    equal["dom"]["painted"] = 269
+    with pytest.raises(ValueError, match="before room handling"):
+        summarize([capture(equal)])

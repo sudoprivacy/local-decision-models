@@ -177,6 +177,7 @@ def _entry_events(row, source):
 def summarize(captures):
     buckets = {"query": [], "lamp_power": []}
     progress = {key: [] for key in buckets}
+    read_progress = {key: [] for key in buckets}
     ack_paint = []
     ack_render_lags = []
     initial_calls = {key: [] for key in buckets}
@@ -228,6 +229,15 @@ def summarize(captures):
                 if not row["entry_ms"] <= first <= dom["finalPaint"]:
                     raise ValueError("out-of-order progress")
                 progress[name].append(first)
+                if "room_read" in metrics and "scene_catalog" in metrics:
+                    # Both calls start no earlier than this marker. A paint
+                    # faster than the catalog duration is evidence of overlap.
+                    # A later paint cannot tell us which operation blocked.
+                    start = parts["to_plugin"] + parts["plugin_setup"]
+                    delta = first - start
+                    if delta < 0:
+                        raise ValueError("progress before room handling")
+                    read_progress[name].append((delta, metrics["scene_catalog"]))
             if writes and dom.get("ackPaint") is not None:
                 displayed = _ms(dom, "ackPaint")
                 if not row["ack"] <= displayed <= dom["finalPaint"]:
@@ -275,6 +285,12 @@ def summarize(captures):
             }
         if offsets := sent_offsets[name]:
             summary["send_callback_lag"] = {"pairs": len(offsets), "median_ms": median(offsets)}
+        if observed := read_progress[name]:
+            summary["read_progress"] = {
+                "count": len(observed),
+                "room_start_to_paint_median_ms": median(dt for dt, _ in observed),
+                "paint_before_catalog_lower_bound": sum(dt < catalog for dt, catalog in observed),
+            }
         if initial_calls[name]:
             reads, catalogs = zip(*initial_calls[name], strict=True)
             summary["initial_calls"] = {
