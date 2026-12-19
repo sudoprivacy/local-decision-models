@@ -66,6 +66,25 @@ def _stats(values):
                 under_one_second=sum(r["final"] < 1000 for r in values))
 
 
+def _early_call_budget(values):
+    """Remove call overhead only where the consumer can still be waiting.
+
+    Take the actual start of the join and all other work as fixed. Even an
+    instant catalog response can save no more than the remaining join. Its
+    wait also includes the parallel room read and may include a notice, so
+    this remains an optimistic estimate, not a measured network latency.
+    The room model is called after the join in this plugin version.
+    """
+    pairs = []
+    for row in values:
+        if row["join"] + row["room"] > row["decision_wait"] + 1:
+            raise ValueError("overlapping join and room request")
+        catalog = min(row["join"], row["catalog"] - row["catalog_inference"])
+        room = row["room"] - row["room_inference"]
+        pairs.append((dict(final=row["final"]), dict(catalog_other=catalog, room_other=room)))
+    return _optimistic_call_budget(pairs)
+
+
 def _service_links(turns):
     """Report sampled service endpoints independently of browser requests.
 
@@ -125,6 +144,9 @@ def summarize(captures, *, workflow=None):
     if not turns:
         raise ValueError("empty comparison")
     result = dict(overall=_stats(values), early_turns=early, notice_turns=notices)
+    if early:
+        joined = [v for (_, row), v in zip(turns, values, strict=True) if "early_join_ms" in row["metrics"]]
+        result["optimistic_without_exposed_call_overhead"] = _early_call_budget(joined)
     # Separate older captures without in-browser frame times. Make coverage
     # explicit so the subset is never mistaken for the entire comparison.
     deliveries = [_delivery(row, spans) for (_, row), spans in zip(turns, values, strict=True)

@@ -133,3 +133,37 @@ def test_absent_sampling_is_not_a_successful_local_route_check():
     report = summarize([batch()])["service_link_turns"]
     assert report["sampled"] == report["model_link_ssh_all_samples"] == 0
     assert report["unobserved"] == 1
+
+
+@pytest.mark.parametrize(("wait", "saved"), [(0, 10), (3, 13), (20, 30), (70, 30)])
+def test_finished_or_partially_hidden_catalog_cannot_save_more_than_the_join(wait, saved):
+    capture = batch()
+    metrics = capture["records"][0]["metrics"]
+    metrics.pop("early_read_notice_ms")
+    metrics.update(early_join_ms=wait, early_overlap_ms=120 - wait)
+    report = summarize([capture])
+    assert report["optimistic_without_exposed_call_overhead"] == dict(
+        count=1, removed_median_ms=saved, render_median_ms=1020 - saved,
+        render_under_1s=int(1020 - saved < 1000))
+    assert report["overall"]["optimistic_without_call_overhead"]["removed_median_ms"] == 30
+
+
+def test_join_estimate_omits_uncaptured_and_legacy_rows_in_mixed_reports():
+    old, fast = batch(), batch()
+    metrics = old["records"][0]["metrics"]
+    for key in ("early_join_ms", "early_overlap_ms", "early_read_notice_ms"):
+        del metrics[key]
+    metrics["room_read_to_decision_ms"] = 720
+    key = "optimistic_without_exposed_call_overhead"
+    assert key not in summarize([old])
+    assert summarize([old, fast])[key]["count"] == 1
+
+
+def test_serial_join_and_room_must_fit_in_decision_wait_with_rounding():
+    capture = batch()
+    metrics = capture["records"][0]["metrics"]
+    metrics["early_join_ms"] = 81
+    summarize([capture])
+    metrics["early_join_ms"] = 82
+    with pytest.raises(ValueError, match="join"):
+        summarize([capture])
