@@ -55,3 +55,76 @@ def build_office_launch(source: bytes) -> bytes:
     output = output.replace("\n", "\r\n")
     compile(output, "<office-launch>", "exec")
     return output.encode("utf-8")
+
+
+def serve_with_office_gc(launch, overlay, record):
+    """Use only the verified office module and preserve the original entry for other modes."""
+    import gc
+    import hashlib
+    import os
+    import runpy
+    import sys
+    import threading
+    import time
+    from pathlib import Path
+
+    if sys.argv[1:2] != ["run"]:
+        runpy.run_path(str(launch), run_name="__main__")
+        return
+    portable = "2c82c67e786ab7db48079742f7abe87900130ccdf638374bf37512c19ceeb99c"
+    candidate = "cfe1044959106894fea24ccc5e1cf1f8c58fc57bab838bf432cfeac9252b2835"
+    if (hashlib.sha256(Path(launch).read_text("utf-8").encode()).hexdigest() != portable
+            or {p.name for p in overlay.iterdir()} != {"launch.py"}
+            or overlay.is_symlink() or os.path.isjunction(overlay)
+            or (overlay / "launch.py").is_symlink()
+            or hashlib.sha256((overlay / "launch.py").read_bytes()).hexdigest() != candidate):
+        raise ValueError("unverified office web runtime")
+    if not sys.dont_write_bytecode or "octop.launch" in sys.modules:
+        raise RuntimeError("expected a fresh portable process with bytecode writes disabled")
+    os.environ["MOSSWORK_OFFICE_BOOTSTRAP_GC"] = "1"
+    runpy.run_path(str(launch), run_name="_office_portable")["_bootstrap"]()
+    import octop
+
+    octop.__path__.insert(0, str(overlay))
+    baseline = gc.get_freeze_count()
+
+    def observe():
+        deadline = time.monotonic() + 175
+        while time.monotonic() < deadline:
+            moved = gc.get_freeze_count() - baseline
+            if moved > 0:
+                module = sys.modules.get("octop.launch")
+                path = getattr(module, "__file__", None)
+                record("office-gc", moved=moved, active=bool(
+                    gc.isenabled() and path and Path(path).resolve() == overlay.resolve() / "launch.py"))
+                return
+            time.sleep(0.5)
+
+    threading.Thread(target=observe, name="office-bootstrap-report", daemon=True).start()
+    runpy.run_module("octop", run_name="__main__", alter_sys=True)
+
+
+def build_gc_launcher(source: bytes) -> bytes:
+    """Create the private launcher's replacement, retaining the existing release checks."""
+    import ast
+    from textwrap import indent
+
+    known = "6e93b25ba26909021e07121d76ae74285b71313ebf191ee9137edf269fc2c9b6"
+    if hashlib.sha256(source).hexdigest() != known:
+        raise ValueError("unexpected office launcher revision")
+    text = source.decode("utf-8")
+    lines = text.splitlines(keepends=True)
+    call = ast.dump(ast.parse('runpy.run_path(str(launch), run_name="__main__")'))
+    points = [i for i, line in enumerate(lines) if line.startswith("            runpy.run_path(")
+              and ast.dump(ast.parse(line.strip())) == call]
+    if len(points) != 1:
+        raise ValueError("unexpected office launch entry")
+    index, = points
+    newline = "\r\n" if lines[index].endswith("\r\n") else "\n"
+    replacement = inspect.getsource(serve_with_office_gc).rstrip() + (
+        '\nserve_with_office_gc(launch, root / "web-releases" / "office-gc-r1577", _record)'
+    )
+    lines[index] = newline.join(indent(replacement, " " * 12).splitlines()) + newline
+    output = "".join(lines).encode()
+    compile(output, "<office-web>", "exec")
+    return output

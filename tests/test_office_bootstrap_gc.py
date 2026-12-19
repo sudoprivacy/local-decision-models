@@ -70,3 +70,80 @@ def test_normal_import_sequence_before_service_and_no_freeze_on_reentry(monkeypa
     monkeypatch.setenv("MOSSWORK_OFFICE_BOOTSTRAP_GC", "1")
     ns["launch"]()
     assert calls == ["import", *([2, "freeze", 500] if enabled else []), "server", "import", "server"]
+
+
+def test_office_launcher_requires_original_source():
+    with pytest.raises(ValueError, match="revision"):
+        boot.build_gc_launcher(b"pass")
+
+
+def test_non_server_mode_keeps_original_entry(monkeypatch, tmp_path):
+    import runpy
+
+    calls = []
+    monkeypatch.setattr(sys, "argv", ["mosswork", "version"])
+    monkeypatch.setattr(runpy, "run_path", lambda path, run_name: calls.append((path, run_name)))
+    boot.serve_with_office_gc(tmp_path / "launch.py", tmp_path, None)
+    assert calls == [(str(tmp_path / "launch.py"), "__main__")]
+
+
+@pytest.mark.parametrize("bad", ["bootstrap", "extra", "overlay", "bytecode", "already_loaded", "none"])
+def test_bootstrap_requires_verified_overlay_and_reports_only_the_active_file(monkeypatch, tmp_path, bad):
+    import runpy
+    import threading
+
+    runtime(monkeypatch)
+    monkeypatch.delenv("MOSSWORK_OFFICE_BOOTSTRAP_GC")
+    package = SimpleNamespace(__path__=[])
+    monkeypatch.setitem(sys.modules, "octop", package)
+    monkeypatch.delitem(sys.modules, "octop.launch", raising=False)
+    monkeypatch.setattr(sys, "dont_write_bytecode", bad != "bytecode")
+    if bad == "already_loaded":
+        monkeypatch.setitem(sys.modules, "octop.launch", package)
+    calls = []
+    overlay = tmp_path / "overlay"
+    overlay.mkdir()
+    portable = tmp_path / "launch.py"
+    portable.write_bytes(b"portable")
+    target = overlay / "launch.py"
+    target.write_bytes(b"overlay")
+    if bad == "extra":
+        (overlay / "extra.py").touch()
+    digests = {
+        b"portable": "2c82c67e786ab7db48079742f7abe87900130ccdf638374bf37512c19ceeb99c",
+        b"overlay": "cfe1044959106894fea24ccc5e1cf1f8c58fc57bab838bf432cfeac9252b2835",
+    }
+    if bad in ("bootstrap", "overlay"):
+        digests[b"portable" if bad == "bootstrap" else b"overlay"] = "not verified"
+    monkeypatch.setattr(hashlib, "sha256", lambda s: SimpleNamespace(hexdigest=lambda: digests[s]))
+    monkeypatch.setattr(runpy, "run_path", lambda *a, **kw: {"_bootstrap": lambda: calls.append("bootstrap")})
+    monkeypatch.setattr(runpy, "run_module", lambda name, **kw: calls.append((name, kw)))
+    counts = iter([400, 1000])
+    monkeypatch.setattr(gc, "get_freeze_count", lambda: next(counts))
+
+    def start():
+        monkeypatch.setitem(sys.modules, "octop.launch", SimpleNamespace(__file__=str(target)))
+        observe()
+
+    def thread(*, target, name, daemon):
+        nonlocal observe
+        observe = target
+        assert daemon
+        return SimpleNamespace(start=start)
+
+    observe = None
+    monkeypatch.setattr(threading, "Thread", thread)
+
+    def invoke():
+        boot.serve_with_office_gc(portable, overlay, lambda k, **data: calls.append((k, data)))
+
+    if bad != "none":
+        with pytest.raises((ValueError, RuntimeError)):
+            invoke()
+        assert calls == []
+        assert not package.__path__
+        return
+    invoke()
+    assert package.__path__ == [str(overlay)]
+    assert calls == ["bootstrap", ("office-gc", {"active": True, "moved": 600}),
+                     ("octop", {"run_name": "__main__", "alter_sys": True})]
