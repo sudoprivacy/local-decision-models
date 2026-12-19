@@ -8,6 +8,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -103,6 +104,66 @@ class EarlyReadTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(observer.report(5000), dict(collection_count_3s=2, collection_longest_ms=19,
                                                      collection_end_before_entry_ms=400, collection_generation=1))
         self.assertEqual(observer.report(8200), dict(collection_count_3s=0))
+
+    def test_idle_maintenance_requires_opt_in_and_an_idle_scheduler(self):
+        import gc
+        import sqlite3
+
+        idle = self.mod._idle_collection
+        root = self.binding.parent / "native"
+        state = root / "state"
+        state.mkdir(parents=True)
+        marker = root / ".mosswork" / "office-lamp-idle-trial"
+        marker.parent.mkdir()
+        db = self.enterContext(closing(sqlite3.connect(state / "office.db")))
+        db.executescript("CREATE TABLE execution_runs(state); CREATE TABLE cron_jobs(enabled);")
+        with patch.dict(os.environ, MOSSWORK_LAMP_BINDING=str(marker.parent / "office-lamp-binding.json")), \
+                patch.object(self.mod.threading, "Timer") as timer, patch.object(gc, "collect") as collect, \
+                patch.object(gc, "get_count", return_value=(43, 2, 10)), \
+                patch.object(gc, "get_threshold", return_value=(700, 10, 10)), \
+                patch.object(gc, "get_freeze_count", return_value=200):
+            idle.arm()
+            idle.schedule()
+            timer.assert_not_called()
+            marker.touch()
+            idle.arm()
+
+            def tick():
+                idle.schedule()
+                timer.call_args.args[1](*timer.call_args.args[2])
+
+            db.execute("INSERT INTO execution_runs VALUES ('running')")
+            db.commit()
+            tick()
+            db.execute("UPDATE execution_runs SET state='completed'")
+            db.execute("INSERT INTO cron_jobs VALUES (1)")
+            db.commit()
+            tick()
+            db.execute("UPDATE cron_jobs SET enabled=0")
+            db.commit()
+            with patch.object(gc, "get_count", return_value=(43, 2, 1)):
+                tick()
+            with patch.object(gc, "isenabled", return_value=False):
+                tick()
+            with patch.object(gc, "get_freeze_count", return_value=0):
+                tick()
+            idle.schedule()
+            old = timer.call_args.args
+            idle.schedule()
+            old[1](*old[2])
+            collect.assert_not_called()
+            tick()
+            tick()
+            collect.assert_called_once_with(2)
+            self.assertEqual(idle.report()["idle_collections"], 1)
+            idle.deadline = 0
+            self.assertEqual(idle.report(), {})
+
+    def test_failed_idle_check_preserves_automatic_collection(self):
+        idle = self.mod._idle_collection
+        idle.db = (self.binding.parent / "missing.db").as_uri() + "?mode=ro"
+        self.assertFalse(idle.idle())
+        self.assertFalse((self.binding.parent / "missing.db").exists())
 
     async def prepare(self):
         await self.mw.abefore_model(self.state, self.runtime)

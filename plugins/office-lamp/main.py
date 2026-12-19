@@ -2415,16 +2415,112 @@ class _CollectionTimings:
 _collection_timings = _CollectionTimings()
 
 
+class _IdleCollection:
+    """A bounded opt-in experiment for the dedicated office host only.
+
+    Use the same automatic GC policy. After a completed web turn, try one
+    collection when the old generation is near its threshold and the local
+    scheduler is idle. Never wait for a DB lock or retry a missed opportunity.
+    """
+
+    def __init__(self):
+        self.deadline = 0
+        self.pending = None
+        self.ticket = None
+        self.completed = 0
+        self.last = None
+        self.lock = threading.Lock()
+
+    def arm(self):
+        binding = os.environ.get("MOSSWORK_LAMP_BINDING", str(Path.home() / ".mosswork/office-lamp-binding.json"))
+        root = Path(binding).parent
+        marker = root / "office-lamp-idle-trial"
+        try:
+            meta = marker.stat()
+            remaining = meta.st_mtime + 600 - time.time()
+            if not 0 < remaining <= 600 or meta.st_size or not marker.is_file():
+                return
+            self.db = (root.parent / "state" / "office.db").resolve(strict=True).as_uri() + "?mode=ro"
+        except (OSError, ValueError):
+            return
+        self.deadline = time.monotonic() + remaining
+
+    def schedule(self):
+        if time.monotonic() >= self.deadline:
+            return
+        with self.lock:
+            if self.pending is not None:
+                self.pending.cancel()
+            ticket = object()
+            self.ticket = ticket
+            timer = self.pending = threading.Timer(1.5, self.attempt, (ticket,))
+            timer.daemon = True
+            try:
+                timer.start()
+            except RuntimeError:
+                self.pending = None
+
+    def idle(self):
+        try:
+            with closing(sqlite3.connect(self.db, uri=True, timeout=0)) as db:
+                return not db.execute(
+                    "SELECT EXISTS(SELECT 1 FROM execution_runs WHERE state IS NULL OR "
+                    "state NOT IN ('completed','failed','cancelled')) OR EXISTS(SELECT 1 FROM cron_jobs WHERE enabled)"
+                ).fetchone()[0]
+        except sqlite3.Error:
+            return False
+
+    def attempt(self, ticket):
+        import gc
+
+        with self.lock:
+            if ticket is not self.ticket:
+                return
+            self.pending = None
+            self.ticket = None
+        if time.monotonic() >= self.deadline or not gc.isenabled() or not gc.get_freeze_count():
+            return
+        if gc.get_count()[2] + 2 < gc.get_threshold()[2] or not self.idle():
+            return
+        with self.lock:
+            now = time.monotonic()
+            if (self.pending or now >= self.deadline or (self.last and now - self.last[0] < 10)
+                    or not gc.isenabled() or gc.get_count()[2] + 2 < gc.get_threshold()[2]):
+                return
+        gc.collect(2)
+        end = time.monotonic()
+        self.completed += 1
+        self.last = (end, round(1000 * (end - now)))
+
+    def report(self):
+        if time.monotonic() >= self.deadline:
+            return {}
+        import gc
+
+        last = self.last
+        result = {"idle_collections": self.completed, "old_generation_count": gc.get_count()[2]}
+        if last:
+            result.update(idle_collection_ms=last[1],
+                          idle_end_before_entry_ms=round(1000 * (time.monotonic() - last[0])))
+        return result
+
+
+_idle_collection = _IdleCollection()
+
+
 def route_room(request, policy, text, message, history, booking_context=None):
     started = time.perf_counter()
     phases = {"entered_at_ms": time.time_ns() // 1_000_000}
     phases.update(_collection_timings.report(phases["entered_at_ms"]))
+    phases.update(_idle_collection.report())
     timings = {}
     reply = _route_room_with_receipt(request, policy, text, message, history, timings, phases, started, booking_context)
     if isinstance(reply, ModelResponse) and reply.result and isinstance(reply.result[0], AIMessage):
         phases.update(timings)
         phases["total_ms"] = round((time.perf_counter() - started) * 1000)
         reply.result[0].response_metadata["office_room_timing"] = phases
+        if "early_overlap_ms" in phases:
+            _idle_collection.schedule()
     return reply
 
 
@@ -3637,4 +3733,5 @@ class LampTurn(AgentMiddleware):
 
 def setup(ctx):
     _collection_timings.arm()
+    _idle_collection.arm()
     ctx.middleware(LampTurn(ctx), priority=100)
