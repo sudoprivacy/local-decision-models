@@ -1,0 +1,58 @@
+import json
+
+import pytest
+
+from scripts.report_office_entry_activity import _counters, _pause, summarize
+
+
+def evidence():
+    points = [[t, 1, 0, t * 10000, t * 2000000, int(t >= 110), 0, 0, 0, 0, 0] for t in range(0, 211, 10)]
+    row = dict(inventory=False, sent=True, entry_ms=300, text="omit input", activity=points,
+               dom=dict(painted=440, finalPaint=1100, failed=False, visible="visible", visibleEnd="visible", cleared=True),
+               metrics=dict(before_room_read=30, room_read_to_decision_ms=750, room_read=70,
+                            scene_catalog_inference_ms=100, room_model_inference_ms=690, scene_catalog=120,
+                            room_model=600, collection_count_3s=3, collection_longest_ms=180,
+                            collection_end_before_entry_ms=150, collection_generation=2),
+               checkpoints=[["user", 20], ["context", 50]])
+    data = dict(records=[row], hardware_writes=0, phase="done", closed=True,
+                traffic=dict(http=1, ws=1, off_host=0))
+    history = dict(unchanged=True, hardware_writes=0, seq=500, records=[
+        [500, [["user", -280], ["context", -250]],
+         [["input", -100], ["SkillsMiddleware.before_agent", -95], ["MemoryMiddleware.before_agent", -77],
+          ["HarnessMemoryMiddleware.before_model", -66], ["model", -31]]]])
+    return data, history
+
+
+def test_only_time_inside_the_input_interval_is_attributed():
+    data, history = evidence()
+    result = summarize([data], history)
+    assert result["monitored_turns"] == 1
+    item = result["longest_input_interval"]
+    assert (item["input_ms"], item["gc_overlap_ms"], item["gc_duration_ms"]) == (150, 100, 180)
+    assert item["covered_ms"] == 139
+    assert (item["flat_ms"], item["flat_cpu_ms"]) == (79, 80)
+    assert "omit input" not in json.dumps(result)
+
+
+def test_unknown_is_distinct_from_zero_and_one_sample_has_no_process_time():
+    assert _pause({}, 300, 50, 200) == {}
+    assert _pause(dict(collection_count_3s=0), 300, 50, 200) == {"gc_overlap_ms": 0}
+    points = evidence()[0]["records"][0]["activity"]
+    assert "cpu_ms" not in _counters(points, 101, 115)
+
+
+@pytest.mark.parametrize("change", [dict(collection_end_before_entry_ms=3010), dict(collection_count_3s=0),
+                                    dict(collection_generation=3), dict(collection_longest_ms=True)])
+def test_bad_observation_is_rejected(change):
+    data, history = evidence()
+    data["records"][0]["metrics"].update(change)
+    with pytest.raises(ValueError):
+        summarize([data], history)
+
+
+@pytest.mark.parametrize("index,value", [(0, 20), (1, -1), (2, 51), (4, 0), (7, "count")])
+def test_counter_reset_or_bad_time_is_rejected(index, value):
+    data, history = evidence()
+    data["records"][0]["activity"][8][index] = value
+    with pytest.raises(ValueError):
+        summarize([data], history)

@@ -1,0 +1,115 @@
+"""Correlate same-host employee query checkpoints, process counters and optional GC observations.
+
+The totals describe the web process, not a single request thread. Counter spans
+use only samples wholly inside the measured interval. CPU times are quantized
+by Windows. A quiet interval means no change in file/network read and write
+operation counts. It does not imply that the process or the CPU was idle.
+"""
+
+import argparse
+import json
+from pathlib import Path
+from statistics import median
+
+if __package__:
+    from .report_office_query_overlap import summarize as query_summary
+    from .report_office_turn_latency import _ms, _workflow_entry
+else:
+    from report_office_query_overlap import summarize as query_summary
+    from report_office_turn_latency import _ms, _workflow_entry
+
+
+def _counters(points, start, end):
+    """Each point contains two clock fields, two CPU times, cycles and six IO counters."""
+    if not isinstance(points, list) or not points:
+        raise ValueError("no process coverage")
+    for i, p in enumerate(points):
+        if (not isinstance(p, list) or len(p) != 11 or any(type(n) is not int for n in p)
+                or min(p[1:]) < 0):
+            raise ValueError("invalid process counters")
+        if i:
+            prev = points[i - 1]
+            if (p[0] <= prev[0] + prev[1]
+                    or any(b < a for a, b in zip(prev[2:], p[2:], strict=True))):
+                raise ValueError("inconsistent process counters")
+    if points[0][0] + points[0][1] > start or points[-1][0] < end:
+        raise ValueError("uncovered interval")
+    inner = [p for p in points if start <= p[0] and p[0] + p[1] <= end]
+    max_gap = max(q[0] + q[1] - p[0] for p, q in zip(points, points[1:]))
+    out = dict(gap_ms=max_gap, covered_ms=0, flat_ms=0)
+    if len(inner) < 2:
+        return out
+    first, last = inner[0], inner[-1]
+    out["covered_ms"] = last[0] - first[0] - first[1]
+    out["cpu_ms"] = (last[2] + last[3] - first[2] - first[3]) / 10000
+    out["read_kib"] = (last[8] - first[8]) / 1024
+    begin = first
+    for point in inner[1:]:
+        if point[5:7] != begin[5:7]:
+            begin = point
+        span = point[0] - begin[0] - begin[1]
+        if span > out["flat_ms"]:
+            out["flat_ms"] = span
+            out["flat_cpu_ms"] = (point[2] + point[3] - begin[2] - begin[3]) / 10000
+            out["flat_mcycles"] = (point[4] - begin[4]) / 1e6
+    return out
+
+
+def _pause(metrics, entry, start, end):
+    """Only the largest completed collection in the three seconds before entry is observed."""
+    keys = ("collection_longest_ms", "collection_end_before_entry_ms", "collection_generation")
+    if "collection_count_3s" not in metrics and not any(k in metrics for k in keys):
+        return {}
+    count = _ms(metrics, "collection_count_3s")
+    if not count:
+        if any(k in metrics for k in keys):
+            raise ValueError("unexpected GC timing")
+        return dict(gc_overlap_ms=0)
+    duration, age, gen = (_ms(metrics, k) for k in keys)
+    if gen > 2 or age > 3000 or count > 256:
+        raise ValueError("invalid collection window")
+    stop = entry - age
+    overlap = max(0, min(stop, end) - max(stop - duration, start))
+    result = dict(gc_overlap_ms=overlap)
+    if overlap:
+        result.update(gc_duration_ms=duration, gc_generation=gen)
+    return result
+
+
+def summarize(captures, workflow):
+    query_summary(captures, workflow=workflow)
+    items = []
+    rows = (row for cap in captures for row in cap["records"])
+    if any(cap.get("counter_error") for cap in captures):
+        raise ValueError("incomplete process capture")
+    for row, (_, events, steps) in zip(rows, workflow["records"], strict=True):
+        spans = _workflow_entry(row, events, steps)
+        entry = row["entry_ms"]
+        start = entry + events[-1][1]
+        end = start + spans["last_context_to_input"]
+        item = _counters(row["activity"], start, end)
+        item.update(_pause(row["metrics"], entry, start, end))
+        item.update(input_ms=end - start, entry_ms=entry)
+        items.append(item)
+    longest = max(items, key=lambda item: item["input_ms"])
+    return dict(count=len(items), median_input_ms=median(v["input_ms"] for v in items),
+                max_measurement_gap_ms=max(v["gap_ms"] for v in items),
+                monitored_turns=sum("gc_overlap_ms" in v for v in items),
+                longest_input_interval={k: round(v, 2) for k, v in longest.items()})
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("captures", type=Path, nargs="+")
+    parser.add_argument("--workflow", type=Path, required=True)
+    args = parser.parse_args()
+    try:
+        captures = [json.loads(p.read_bytes()) for p in args.captures]
+        data = summarize(captures, json.loads(args.workflow.read_bytes()))
+    except (OSError, AttributeError, KeyError, ValueError, TypeError, IndexError):
+        parser.error("expected complete same-host process and checkpoint exports")
+    print(json.dumps(data, indent=2))
+
+
+if __name__ == "__main__":
+    main()
