@@ -45,12 +45,65 @@ def load_engine(model, adapter):
     return engine
 
 
-def score_option_rows(engine, rows):
+def _typed_json(value, *, room=True, device_map=False):
+    """Keep the original separators between devices and around the room envelope."""
+    if not isinstance(value, dict):
+        return json.dumps(value, ensure_ascii=False, allow_nan=False)
+    envelope = room and isinstance(value.get("设备"), dict)
+    parts = []
+    for key, item in value.items():
+        if not isinstance(key, str):
+            raise ValueError("Expected string field names in a room observation")
+        keep = envelope or device_map or isinstance(item, (dict, list, str))
+        nested = _typed_json(item, room=False, device_map=envelope and key == "设备")
+        parts.append(json.dumps(key, ensure_ascii=False) + (": " if keep else ":") + nested)
+    return "{" + (", " if envelope or device_map else ",").join(parts) + "}"
+
+
+def _flat_read_json(state):
+    """Only compact flat rows. Preserve the original layout of channel maps."""
+    def encode(value, level):
+        if (not isinstance(value, dict) or level > 2
+                or (level == 2 and any(isinstance(item, dict) for item in value.values()))):
+            return json.dumps(value, ensure_ascii=False, allow_nan=False)
+        entries = []
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise ValueError("Expected string field names in a room observation")
+            scalar = not isinstance(item, (list, str, dict))
+            separator = ":" if level == 2 and scalar else ": "
+            entries.append(json.dumps(key, ensure_ascii=False) + separator + encode(item, level + 1))
+        return "{" + ("," if level == 2 else ", ").join(entries) + "}"
+
+    return encode(state, 0)
+
+
+def _read_request(request, state, *, typed=False, flat=False):
+    # Preserve the exact token content inside all strings, in particular the
+    # original utterance. Fall back unchanged for any other plugin contract.
+    messages = request.get("messages")
+    if (isinstance(messages, list) and len(messages) == 1 and isinstance(messages[0], dict)
+            and messages[0].get("role") == "user"
+            and messages[0].get("content") == json.dumps(state, ensure_ascii=False, allow_nan=False)):
+        if flat:
+            packed = _flat_read_json(state)
+        else:
+            packed = _typed_json(state) if typed else json.dumps(
+                state, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+        return {**request, "messages": [{**messages[0], "content": packed}]}
+    return request
+
+
+def score_option_rows(engine, rows, *, dense_read_json=False):
     import home_swift_plugin
     import torch
     from swift.infer_engine import RequestConfig
 
     requests = [home_swift_plugin.home_decision_request(state, question) for state, question in rows]
+    if dense_read_json:
+        (request,) = requests
+        requests = [_read_request(request, rows[0][0], typed=dense_read_json == "typed",
+                                  flat=dense_read_json == "flat")]
     torch.cuda.synchronize()
     started = time.perf_counter()
     responses = engine.infer(requests, RequestConfig(stream=False), use_tqdm=False)
@@ -70,8 +123,9 @@ def option_probabilities(response):
     return content[0]["probs"]
 
 
-def score_options(engine, state, question):
-    responses, elapsed = score_option_rows(engine, [(state, question)])
+def score_options(engine, state, question, *, dense_read_json=False):
+    kwargs = {"dense_read_json": dense_read_json} if dense_read_json else {}
+    responses, elapsed = score_option_rows(engine, [(state, question)], **kwargs)
     return {"probabilities": option_probabilities(responses[0]), "latency_ms": elapsed}
 
 

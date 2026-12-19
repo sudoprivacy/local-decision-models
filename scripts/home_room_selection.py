@@ -615,11 +615,13 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
                        completed_power_changes=None, latest_change=None, ground_kelvin=False, choose_pair=None,
                        panel_purpose=None, lamp_members=False, member_batch=None, use_member_direction=False,
                        direct_read_target=False, group_pair=None, direction_pair=None, model_kelvin=False,
-                       compact_read=False, room_pair=None, channel_review=None):
+                       compact_read=False, room_pair=None, channel_review=None, dense_read_json=False):
     state, kinds = room_state(snapshot)
     if direct_read_target and (not include_inventory or panel_purpose != "read" or include_groups
                                or completed_power_changes is not None):
         raise ValueError("direct reads require a read-only inventory vote")
+    if dense_read_json and (not direct_read_target or compact_read):
+        raise ValueError("Dense JSON requires the full read-only inventory")
     if compact_read and not direct_read_target:
         raise ValueError("compact tables require direct reads")
     backlight = panel_purpose is None and "背光" in text
@@ -685,7 +687,14 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
         # then use the original target distribution for all device requests.
         scopes = {**devices, ROOM_INVENTORY: "列出房间内已登记的设备清单",
                   None: "其他处理：需要澄清、设置未来规则或没有合适能力"}
-        scope, elapsed_scope = choose(inputs, question, scopes)
+        # Keep the original prompt layout for intent, subcomponent and control votes.
+        encoding = {"dense_read_json": dense_read_json} if dense_read_json else {}
+        scope, elapsed_scope = choose(inputs, question, scopes, **encoding)
+        if dense_read_json is True and scope is None:
+            # A device-specific clarification can offer its channel choices.
+            # Preserve that context with the original serialization on a miss.
+            scope, retry_ms = choose(inputs, question, scopes)
+            elapsed_scope += retry_ms
         scope_ms += elapsed_scope
         if scope == ROOM_INVENTORY:
             return {"target": "room", "action": "list_devices", "inference_ms": scope_ms}

@@ -399,7 +399,8 @@ class Scorer:
         self.last_use = time.monotonic()
         logging.info("Checkpoint load completed in %.0f ms", (time.perf_counter() - start) * 1000)
 
-    def choose(self, state, question, actions, *, require_full_input=False, purpose=False, lamp_pair=None):
+    def choose(self, state, question, actions, *, require_full_input=False, purpose=False, lamp_pair=None,
+               dense_read_json=False):
         from home_target_score import score_options
 
         self.ensure_loaded()
@@ -415,7 +416,12 @@ class Scorer:
                     lamp = state.get("设备", {}).get(state.get("选中的设备"), {})
                     if lamp.get("在线") is True and type(lamp.get("power")) is bool:
                         lamp_pair.review_power = lamp["power"]
-                score = score_options(self.engine, state, question)
+                if dense_read_json:
+                    if purpose or lamp_pair is not None:
+                        raise ValueError("Incompatible read serialization mode")
+                    score = score_options(self.engine, state, question, dense_read_json=dense_read_json)
+                else:
+                    score = score_options(self.engine, state, question)
                 if lamp_pair is not None and lamp_pair.reused:
                     # A spent pair cannot supply the retry. Do not change the
                     # prompt, input snapshot, adapter or any downstream vote.
@@ -789,6 +795,12 @@ class Scorer:
                     from home_room_request_purpose import select_purpose_action
                     purpose_review = self.power_veto is not None
                     pair_options = {"room_pair": pair_factory} if getattr(args, "reuse_room_prefix", False) else {}
+                    if getattr(args, "flat_read_json", False):
+                        pair_options["dense_read_json"] = "flat"
+                    elif getattr(args, "typed_read_json", False):
+                        pair_options["dense_read_json"] = "typed"
+                    elif getattr(args, "dense_read_json", False):
+                        pair_options["dense_read_json"] = True
                     named_models = getattr(self, "named_lamp_models", None)
                     if named_models is not None:
                         from home_named_lamp_review import NamedLampReview
@@ -1257,6 +1269,13 @@ def main():
                         help="Score the two independent Kelvin questions in one model forward.")
     parser.add_argument("--score-room-reads-together", action="store_true",
                         help="Rank all registered read targets in a single V4 target vote after read intent.")
+    read_format = parser.add_mutually_exclusive_group()
+    read_format.add_argument("--flat-read-json", action="store_true",
+                             help="Compact flat device rows only in the read-only room target vote.")
+    read_format.add_argument("--dense-read-json", action="store_true",
+                             help="Remove optional JSON whitespace for the read-only room target vote.")
+    read_format.add_argument("--typed-read-json", action="store_true",
+                             help="Preserve separators before strings and containers on the read-only vote.")
     parser.add_argument("--review-room-inventory", action="store_true",
                         help="Corroborate a possible inventory read when a V4 purpose vote selects help or hold.")
     parser.add_argument("--reuse-room-prefix", action="store_true",
@@ -1265,6 +1284,12 @@ def main():
     if args.reuse_room_prefix and not (args.choice_readout and args.prefill_graph and args.ground_room_panel
                                        and args.score_request_purpose and args.last_token_readout):
         parser.error("Prefix reuse requires serial room selection, prefill graph and choice readout")
+    if args.flat_read_json and not args.score_room_reads_together:
+        parser.error("--flat-read-json needs --score-room-reads-together")
+    if args.dense_read_json and not args.score_room_reads_together:
+        parser.error("--dense-read-json needs --score-room-reads-together")
+    if args.typed_read_json and not args.score_room_reads_together:
+        parser.error("--typed-read-json needs --score-room-reads-together")
     if args.score_room_reads_together and not args.score_request_purpose:
         parser.error("--score-room-reads-together needs --score-request-purpose")
     if args.review_room_inventory and not args.score_request_purpose:

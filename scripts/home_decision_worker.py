@@ -155,6 +155,16 @@ def build_argv(root: Path) -> list[str]:
                                 or not config.get("member_adapter") or not config.get("curtain_adapter")):
         raise ValueError("Incomplete history-aware room profile")
     flags = review_flags(config)
+    packed = config.get("dense_read_json", False)
+    typed = config.get("typed_read_json", False)
+    flat = config.get("flat_read_json", False)
+    formats = (packed, typed, flat)
+    if any(type(value) is not bool for value in formats) or sum(formats) > 1:
+        raise ValueError("Choose at most one boolean read serialization option")
+    dense = any(formats)
+    if dense and (not history or config.get("room_selection") is not True
+                  or config.get("score_room_reads_together") is not True):
+        raise ValueError("Dense read JSON requires a history-aware room read vote")
     reuse = config.get("reuse_room_prefix", False)
     if type(reuse) is not bool or (reuse and (not history or not all(
             config.get(k) is True for k in ("room_selection", "prefill_graph", "choice_readout", "last_token_readout")))):
@@ -194,6 +204,7 @@ def build_argv(root: Path) -> list[str]:
         (fixture / "bundle", "/fixture/bundle", False),
         (fixture / "code/scripts", "/fixture/scripts", False),
         (root / "home_decision_provider.py", "/app/provider.py", False),
+        *([(root / "home_target_score.py", "/app/home_target_score.py", False)] if dense else []),
         (root / "home_brightness_preview.py", "/app/home_brightness_preview.py", False),
         *([(root / "home_room_selection.py", "/app/home_room_selection.py", False)]
           if config.get("room_selection") is True else []),
@@ -213,9 +224,9 @@ def build_argv(root: Path) -> list[str]:
         *([(root / history, "/opt/room-v4", False),
            (Path(config["member_adapter"]), "/fixture/lamp-members", False)]
           if history else []),
-        *([(root / "compare_room_prefix.py", "/app/compare_room_prefix.py", False),
-           (root / "home_room_request_purpose.py", "/app/home_room_request_purpose.py", False)]
-          if reuse else []),
+        *([(root / "compare_room_prefix.py", "/app/compare_room_prefix.py", False)] if reuse else []),
+        *([(root / "home_room_request_purpose.py", "/app/home_room_request_purpose.py", False)]
+          if reuse or dense else []),
         *power_mounts,
         *task_mounts,
         *scene_mounts,
@@ -290,6 +301,10 @@ def build_argv(root: Path) -> list[str]:
                      "--ground-room-panel", "--ground-room-kelvin", "--review-room-adjustments"])
         if config.get("score_room_reads_together") is True:
             argv.append("--score-room-reads-together")
+        if flat:
+            argv.append("--flat-read-json")
+        elif dense:
+            argv.append("--typed-read-json" if typed else "--dense-read-json")
         argv.extend(flags)
     elif "curtain_adapter" in config:
         argv.extend(["--curtain-adapter", "/fixture/curtain-intent"])
