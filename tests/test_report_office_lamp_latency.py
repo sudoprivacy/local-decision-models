@@ -48,6 +48,27 @@ def test_missing_readback_and_invalid_events_are_counted_separately():
     assert data["excluded"] == len(broken)
     assert data["acknowledged"] == data["no_power_change_observed"] == 1
     assert data["ack_to_first_changed_read_ms"] is None
+    assert data["post_ack_read_ms"] is None
+    assert data["initial_read_ms"]["n"] == 1
+    assert data["pre_send_recheck_ms"]["n"] == 1
+
+
+def test_read_costs_exclude_polling_delay_and_count_inclusive_thresholds():
+    slow = trace()
+    for row in slow:
+        row["elapsed_ms"] += 1000
+    slow[0]["read_ms"] = 1019
+    slow[4]["read_ms"] = 500
+    slow[6]["read_ms"] = 1000
+    data = summarize(map(json.dumps, (trace(change_at=None), slow)))
+    assert data["initial_read_ms"] == {
+        "n": 2, "median": 519.5, "p90": 1019, "max": 1019, "at_least_500_ms": 1, "at_least_1000_ms": 1,
+    }
+    assert data["pre_send_recheck_ms"]["max"] == 20
+    assert data["post_ack_read_ms"] == {
+        "n": 6, "median": 20, "p90": 1000, "max": 1000, "at_least_500_ms": 2, "at_least_1000_ms": 1,
+    }
+    assert data["ack_to_first_changed_read_ms"]["median"] == 1800
 
 
 def test_read_only_report_filters_actions_and_omits_private_fields(tmp_path):

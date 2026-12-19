@@ -47,9 +47,22 @@ def _timings(values):
     return {"n": len(values), "median": median(values), "p90": values[math.ceil(.9 * len(values)) - 1]}
 
 
+def _read_costs(values):
+    stats = _timings(values)
+    if stats is None:
+        return None
+    return {
+        **stats,
+        "max": max(values),
+        "at_least_500_ms": sum(v >= 500 for v in values),
+        "at_least_1000_ms": sum(v >= 1000 for v in values),
+    }
+
+
 def summarize(samples):
     """Measure one process clock. Never infer light output or execution from the ACK."""
     exchange, before, changed, last_old, reads, gap = [], [], [], [], [], []
+    initial, recheck, poll = [], [], []
     skipped = 0
     for raw in samples:
         rows = _sample(raw)
@@ -57,6 +70,11 @@ def summarize(samples):
             skipped += 1
             continue
         ack = rows[2]
+        initial.append(rows[0]["read_ms"])
+        recheck.append(rows[1]["read_ms"])
+        # Per-read costs include every recorded poll. Do not charge the wait
+        # between polls to the gateway or count it as part of a single read.
+        poll.extend(row["read_ms"] for row in rows[3:])
         exchange.append(ack["exchange_ms"])
         before.append(ack["elapsed_ms"] - ack["exchange_ms"])
         stale = 0
@@ -74,6 +92,9 @@ def summarize(samples):
         "acknowledged": len(exchange),
         "no_power_change_observed": len(exchange) - len(changed),
         "field_start_to_send_ms": _timings(before),
+        "initial_read_ms": _read_costs(initial),
+        "pre_send_recheck_ms": _read_costs(recheck),
+        "post_ack_read_ms": _read_costs(poll),
         "gateway_exchange_ms": _timings(exchange),
         "ack_to_first_changed_read_ms": _timings(changed),
         "reads_to_change": _timings(reads),
