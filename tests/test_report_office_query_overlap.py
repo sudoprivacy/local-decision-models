@@ -97,3 +97,39 @@ def test_missing_frame_cannot_fall_back_to_test_driver():
     del capture["records"][0]["edge"]["token"]
     with pytest.raises(KeyError):
         summarize([capture])
+
+
+def test_remove_call_overhead_per_turn_without_double_counting_catalog():
+    a, b = batch(), batch()
+    # The first call overlaps 50 ms of setup. Subtracting total inference
+    # from the remaining wait would incorrectly produce a negative duration.
+    row = b["records"][0]
+    row["inventory"] = False
+    row["metrics"].update(room_model=610, room_read_to_decision_ms=690)
+    row["dom"]["finalPaint"] = 1040
+    report = summarize([a, b])
+    assert report["inventory"]["optimistic_without_call_overhead"] == dict(
+        count=1, removed_median_ms=30, render_median_ms=990, render_under_1s=1)
+    assert report["status"]["optimistic_without_call_overhead"]["render_under_1s"] == 0
+    assert report["overall"]["optimistic_without_call_overhead"] == dict(
+        count=2, removed_median_ms=35, render_median_ms=995, render_under_1s=1)
+
+
+def test_service_samples_do_not_treat_browser_loopback_as_route_proof():
+    local, remote, unknown = batch(), batch(), batch()
+    local["records"][0]["sample"] = dict(samples=5, gap=39, links=dict(
+        web_loop_model=3, model_link_ssh=5, state_private=2, control_loop_peer=1, web_other=0))
+    remote["records"][0]["sample"] = dict(samples=4, gap=42, links=dict(
+        web_private=1, model_link_ssh=3, model_other=1))
+    unknown["records"][0]["sample"] = dict(samples=2, gap=30, links={"do not echo endpoint": 1})
+    report = summarize([local, remote, unknown, batch()])
+    assert report["network"]["browser_off_host"] == 0
+    assert report["service_link_turns"] == dict(
+        sampled=3, unobserved=1, model_link_ssh_all_samples=1, web_non_loopback=1, state_private=1, unexpected=2)
+    assert "do not echo" not in json.dumps(report)
+
+
+def test_absent_sampling_is_not_a_successful_local_route_check():
+    report = summarize([batch()])["service_link_turns"]
+    assert report["sampled"] == report["model_link_ssh_all_samples"] == 0
+    assert report["unobserved"] == 1

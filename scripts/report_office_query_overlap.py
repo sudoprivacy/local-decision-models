@@ -11,9 +11,9 @@ from pathlib import Path
 from statistics import median
 
 if __package__:
-    from .report_office_turn_latency import _ms, _network_sample, _workflow_stats
+    from .report_office_turn_latency import _ms, _network_sample, _optimistic_call_budget, _workflow_stats
 else:
-    from report_office_turn_latency import _ms, _network_sample, _workflow_stats
+    from report_office_turn_latency import _ms, _network_sample, _optimistic_call_budget, _workflow_stats
 
 
 def measure(row):
@@ -54,9 +54,39 @@ def measure(row):
 
 
 def _stats(values):
+    # The catalog request can start before the plugin clock. Compute each
+    # call's residual against its own duration, never the remaining wait.
+    # This deliberately optimistic estimate erases even overlapping work.
+    calls = [dict(catalog_other=r["catalog"] - r["catalog_inference"],
+                  room_other=r["room"] - r["room_inference"]) for r in values]
+    budget = _optimistic_call_budget([(dict(final=r["final"]), c) for r, c in zip(values, calls, strict=True)])
     return dict(count=len(values), median_ms={k: median(r[k] for r in values) for k in values[0]},
+                optimistic_without_call_overhead=budget,
                 fastest_ms=min(r["final"] for r in values), slowest_ms=max(r["final"] for r in values),
                 under_one_second=sum(r["final"] < 1000 for r in values))
+
+
+def _service_links(turns):
+    """Report sampled service endpoints independently of browser requests.
+
+    Counts are turns, not sockets. Keep unknown classes visible without
+    echoing raw keys. An open SSH session is not proof of per-packet routing.
+    """
+    coverage = dict(sampled=0, unobserved=0, model_link_ssh_all_samples=0,
+                    web_non_loopback=0, state_private=0, unexpected=0)
+    for _, row in turns:
+        if "sample" not in row:
+            coverage["unobserved"] += 1
+            continue
+        sample = row["sample"]
+        active = {key for key, count in sample["links"].items() if count}
+        coverage["sampled"] += 1
+        coverage["model_link_ssh_all_samples"] += sample["links"].get("model_link_ssh") == sample["samples"]
+        coverage["state_private"] += "state_private" in active
+        remote = {k for k in active if not k.startswith(("web_loop_", "state_loop_", "control_loop_", "model_loop_"))}
+        coverage["web_non_loopback"] += any(k.startswith("web_") for k in remote)
+        coverage["unexpected"] += bool(remote - {"model_link_ssh", "state_private", "control_private"})
+    return coverage
 
 
 def _delivery(row, spans):
@@ -109,6 +139,7 @@ def summarize(captures, *, workflow=None):
             result[name] = _stats(subset)
     result["network"] = {key: (max if key == "max_gap_ms" else sum)(n[key] for n in networks)
                          for key in networks[0]}
+    result["service_link_turns"] = _service_links(turns)
     if workflow is not None:
         result["workflow"] = _workflow_stats(workflow, turns)
     return result
