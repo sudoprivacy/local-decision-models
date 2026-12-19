@@ -51,6 +51,8 @@ def segments(row, *, power):
 
 def summarize(captures):
     buckets = {"query": [], "lamp_power": []}
+    progress = {key: [] for key in buckets}
+    ack_paint = []
     for capture in captures:
         records = capture["records"]
         writes = _ms(capture, "hardware_writes")
@@ -59,8 +61,21 @@ def summarize(captures):
             raise ValueError("incomplete capture")
         if writes and capture["restored"] is not True:
             raise ValueError("missing restoration verification")
+        name = "lamp_power" if writes else "query"
         for row in records:
-            buckets["lamp_power" if writes else "query"].append(segments(row, power=bool(writes)))
+            parts = segments(row, power=bool(writes))
+            buckets[name].append(parts)
+            dom = row["dom"]
+            if dom.get("painted") is not None:
+                first = _ms(dom, "painted")
+                if not row["entry_ms"] <= first <= dom["finalPaint"]:
+                    raise ValueError("out-of-order progress")
+                progress[name].append(first)
+            if writes and dom.get("ackPaint") is not None:
+                displayed = _ms(dom, "ackPaint")
+                if not row["ack"] <= displayed <= dom["finalPaint"]:
+                    raise ValueError("out-of-order acknowledgement")
+                ack_paint.append(displayed)
     result = {}
     for name, rows in buckets.items():
         if not rows:
@@ -71,11 +86,16 @@ def summarize(captures):
             "median_ms": {k: median(row[k] for row in rows) for k in rows[0]},
             "enter_to_render_median_ms": median(totals),
             "render_under_1s": sum(t < 1000 for t in totals),
+            "progress_count": len(progress[name]),
+            "progress_under_1s": sum(t < 1000 for t in progress[name]),
+            "enter_to_progress_median_ms": median(progress[name]) if progress[name] else None,
         }
         if name == "lamp_power":
             acks = [t - row["ack_to_observation"] - row["observation_to_render"]
                     for row, t in zip(rows, totals, strict=True)]
             summary.update(enter_to_ack_median_ms=median(acks), ack_under_1s=sum(t < 1000 for t in acks))
+            summary.update(ack_progress_count=len(ack_paint),
+                           enter_to_ack_progress_median_ms=median(ack_paint) if ack_paint else None)
         result[name] = summary
     if not result:
         raise ValueError("no captures")

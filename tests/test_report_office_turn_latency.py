@@ -51,6 +51,22 @@ def test_total_is_per_turn_not_sum_of_stage_medians():
     assert result["enter_to_render_median_ms"] == 1150
 
 
+def test_show_missing_progress_separately_from_slow_or_completed_turns():
+    a, b, c = power(), power(), power()
+    a["dom"].update(painted=950, ackPaint=1300)
+    b["dom"].update(painted=1000, ackPaint=1320)
+    result = summarize([capture(a, b, c, writes=3), capture(query())])
+    assert result["lamp_power"]["progress_count"] == 2
+    assert result["lamp_power"]["progress_under_1s"] == 1
+    assert result["lamp_power"]["enter_to_progress_median_ms"] == 975
+    assert result["lamp_power"]["ack_progress_count"] == 2
+    assert result["lamp_power"]["enter_to_ack_progress_median_ms"] == 1310
+    assert result["query"]["enter_to_progress_median_ms"] is None
+    a["dom"]["ackPaint"] = 1210
+    with pytest.raises(ValueError, match="acknowledgement"):
+        summarize([capture(a, writes=1)])
+
+
 @pytest.mark.parametrize("change", [
     {"no_anchor": True}, {"observed": 1175}, {"send": 979}, {"ack": False}, {"ack": 1209},
     {"state_verified": False}, {"dom": {"failed": True}}, {"entry_ms": -3}, {"entry_ms": 4.5},
