@@ -2200,7 +2200,7 @@ def _advice_enabled(policy):
         return False
 
 
-def _history_read_mode(policy, *, paired_only=False):
+def _history_read_mode(policy, *, paired_only=False, notice_only=False):
     """The local trial only applies to this exact registration, for at most ten minutes."""
     path = Path(os.environ.get("MOSSWORK_LAMP_BINDING", str(Path.home() / ".mosswork/office-lamp-binding.json")))
     flag = path.with_name("office-lamp-history-read.txt")
@@ -2212,6 +2212,10 @@ def _history_read_mode(policy, *, paired_only=False):
                 return False
             marker = stream.read(96)
         digest = hashlib.sha256(encoded).hexdigest().encode()
+        if marker == b"notice-v1 " + digest:
+            return "overlap"
+        if notice_only:
+            return False
         if marker == b"paired-v1 " + digest:
             return "overlap"
         if paired_only:
@@ -2252,6 +2256,7 @@ class _EarlyRead:
         self.live_slot = None
         self.live_lag_ms = None
         self.live_after_hook = False
+        self.dashboard_notice = False
         self.advice = None
 
     def before_history(self, context, actor, thread, message, text, ref):
@@ -2278,6 +2283,9 @@ class _EarlyRead:
                                           live=mode in ("live", "overlap"), overlap=mode == "overlap")
                 self.pending = pending
                 close = partial(self._release, pending)
+                pending.ticket = SimpleNamespace(signal=None)
+                if pending.live and _history_read_mode(policy, notice_only=True):
+                    close.bind_read_notice = partial(self._bind_notice, pending)
                 loop.call_later(3, close)
                 return close
             except BaseException:
@@ -2285,8 +2293,19 @@ class _EarlyRead:
                 pool.shutdown(wait=False, cancel_futures=True)
                 raise
 
+    def _bind_notice(self, pending, signal):
+        # This capability belongs to exactly one authenticated dashboard turn.
+        # The read worker cannot invoke it. Only the graph owner may signal.
+        with self.lock:
+            if (self.pending is not pending or pending.ticket.signal is not None
+                    or not callable(signal)):
+                return False
+            pending.ticket.signal = signal
+            return True
+
     def _release(self, pending):
         with self.lock:
+            pending.ticket.signal = None
             if self.pending is pending:
                 self.pending = None
             if self.slot and self.slot[2] is pending.future:
@@ -2342,7 +2361,8 @@ class _EarlyRead:
                 self.graph_notice = None
                 self.live_lag_ms = None
                 self.live_after_hook = False
-                ticket = object() if pending is not None and pending.live else None
+                self.dashboard_notice = False
+                ticket = pending.ticket if pending is not None and pending.live else None
                 self.live_slot = (ticket, copy_context(), context, state, runtime) if ticket is not None else None
                 self.advice = None
                 loop.call_later(3, self.discard, control)
@@ -2503,6 +2523,15 @@ class _EarlyRead:
             if live is not None:
                 self.live_lag_ms = round(1000 * (now - ready_at))
                 self.live_slot = None
+        if live is not None and live[0].signal is not None and _history_read_mode(binding, notice_only=True):
+            try:
+                if live[0].signal() is True:
+                    with self.lock:
+                        if self.slot is slot:
+                            self.dashboard_notice = True
+                    return
+            except Exception:
+                pass  # Keep the original graph writer on an unavailable stream.
         if not device_progress(request, "state_read"):
             with self.lock:
                 if self.slot is slot:
@@ -2524,6 +2553,7 @@ class _EarlyRead:
             announced = self.graph_notice
             lag = self.live_lag_ms
             late = self.live_after_hook
+            dashboard = self.dashboard_notice
         try:
             if (not observed.done() or not registered_model(request, policy)
                     or not self._matches_notice(observed, request, policy, text, control, time.perf_counter())):
@@ -2533,6 +2563,8 @@ class _EarlyRead:
             return
         if announced is not None:
             timings["graph_read_lead_ms"] = round(1000 * (entered - announced))
+            if dashboard:
+                timings["dashboard_read_notice"] = 1
             if lag is not None:
                 timings["live_read_lag_ms"] = lag
                 if late:

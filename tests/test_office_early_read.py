@@ -681,6 +681,67 @@ class EarlyReadTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.score.call_count, 2)
         self.send.assert_not_called()
 
+    async def prepare_notice(self):
+        marker = self.enable_history_read()
+        marker.write_bytes(marker.read_bytes().replace(b"history-v1 ", b"notice-v1 "))
+        self.runtime.stream_writer = Mock()
+        original = self.vote.side_effect
+
+        def catalog(*args, paired=False):
+            self.assertTrue(paired)
+            return self.mod._SceneVote(original(*args), "a" * 32)
+
+        self.vote.side_effect = catalog
+        close = self.start_history_read()
+        self.addCleanup(close)
+        signal = Mock(return_value=True)
+        self.assertTrue(close.bind_read_notice(signal))
+        self.assertFalse(close.bind_read_notice(Mock()))
+        await asyncio.wrap_future(self.mod._early_read.pending.future)
+        signal.assert_not_called()
+        return marker, close, signal
+
+    async def test_dashboard_notice_only_after_matching_graph_joins(self):
+        _, close, signal = await self.prepare_notice()
+        await self.mw.abefore_agent(self.state, self.runtime)
+        await asyncio.sleep(0)
+        await self.mw.abefore_model(self.state, self.runtime)
+        signal.assert_called_once_with()
+        reply = await self.mw.awrap_model_call(self.req, None)
+        self.assertEqual(reply.result[0].response_metadata["office_room_timing"]["dashboard_read_notice"], 1)
+        self.runtime.stream_writer.assert_not_called()
+        self.send.assert_not_called()
+        self.read.assert_called_once()
+        self.score.assert_called_once()
+        close()
+        self.assertFalse(close.bind_read_notice(Mock()))
+
+    async def test_notice_declined_uses_original_writer_once(self):
+        _, _, signal = await self.prepare_notice()
+        signal.return_value = False
+        await self.mw.abefore_agent(self.state, self.runtime)
+        await asyncio.sleep(0)
+        await self.mw.abefore_model(self.state, self.runtime)
+        signal.assert_called_once_with()
+        self.runtime.stream_writer.assert_called_once_with({"kind": "device_progress", "stage": "state_read"})
+        self.send.assert_not_called()
+
+    async def test_notice_does_not_follow_a_replaced_registration(self):
+        marker, _, signal = await self.prepare_notice()
+        marker.write_bytes(marker.read_bytes().replace(b"notice-v1 ", b"paired-v1 "))
+        await self.mw.abefore_agent(self.state, self.runtime)
+        await asyncio.sleep(0)
+        signal.assert_not_called()
+        self.runtime.stream_writer.assert_called_once()
+
+    async def test_dashboard_notice_late_cancel_never_publishes(self):
+        _, close, signal = await self.prepare_notice()
+        await self.mw.abefore_agent(self.state, self.runtime)
+        close()
+        await asyncio.sleep(0)
+        signal.assert_not_called()
+        self.runtime.stream_writer.assert_not_called()
+
     async def test_ready_observation_uses_the_active_graph_before_model_entry(self):
         self.runtime.stream_writer = Mock()
         self.start_live()
