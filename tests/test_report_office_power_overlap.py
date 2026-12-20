@@ -175,6 +175,8 @@ def test_local_progress_distinguishes_readiness_notice_frame_and_visible_feedbac
     row["edge"]["state_read"] = 200
     feedback = summarize([capture])["live_feedback"]
     assert feedback["measured"] == feedback["unmeasured"] == 1
+    assert feedback["missed_by_stage"] == dict(enter_to_read_start=0, room_read=0, ready_to_notice=0,
+                                                notice_to_frame=1, frame_to_paint=0)
     assert feedback["below_limit"] == dict(enter_to_ready=1, enter_to_notice=1, enter_to_frame=0, enter_to_paint=0)
     assert feedback["median_ms"] == dict(enter_to_read_start=72, room_read=80, ready_to_notice=8,
                                          notice_to_frame=40, frame_to_paint=20, enter_to_ready=152,
@@ -498,8 +500,19 @@ def test_three_response_targets_exclude_local_echo_and_readback():
     targets = summarize([batch])["response_targets"]
     assert targets["first_progress"] == dict(limit_exclusive_ms=200, measured=2, below=1, median_ms=199.5)
     assert targets["gateway_ack"] == dict(limit_exclusive_ms=800, measured=2, below=1, median_ms=799.5)
+    needed = summarize([batch])["needed_on_missed_turns"]
+    one_late = dict(missed=1, minimum_ms=1, median_ms=1, maximum_ms=1)
+    assert needed == dict(first_progress=one_late, gateway_ack=one_late)
     assert targets["optical_change"] == dict(limit_exclusive_ms=1000, measured=0, below=0,
                                               at_or_above=0, uncertain=0, missing=2)
+
+
+def test_response_shortfall_excludes_on_time_turns_and_handles_no_misses():
+    from scripts.report_office_power_overlap import _deadline_gap
+
+    rows = [{"paint": t} for t in (20, 180, 190, 199, 200, 274, 340)]
+    assert _deadline_gap(rows, "paint", 200) == dict(missed=3, minimum_ms=1, median_ms=75, maximum_ms=141)
+    assert _deadline_gap(rows, "paint", 400) == dict(missed=0, minimum_ms=None, median_ms=None, maximum_ms=None)
 
 
 def optical_pair():

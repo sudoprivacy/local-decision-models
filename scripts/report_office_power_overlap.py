@@ -114,6 +114,26 @@ def _wait_sensitivity(values):
     )
 
 
+def _deadline_misses(values, limit, stages):
+    """Locate the interval containing the deadline, without attributing its cause."""
+    counts = dict.fromkeys(stages, 0)
+    for row in values:
+        elapsed = 0
+        for stage in stages:
+            elapsed += row[stage]
+            if elapsed >= limit:
+                counts[stage] += 1
+                break
+    return counts
+
+
+def _deadline_gap(values, key, limit):
+    """Whole milliseconds to save on late turns. No estimate for video bounds."""
+    gaps = [v[key] - limit + 1 for v in values if v[key] >= limit]
+    return dict(missed=len(gaps), minimum_ms=min(gaps, default=None),
+                median_ms=median(gaps) if gaps else None, maximum_ms=max(gaps, default=None))
+
+
 def _ack_deadline(values, limit):
     """Locate each missed ACK deadline on the measured critical path.
 
@@ -122,19 +142,8 @@ def _ack_deadline(values, limit):
     already included in that span. Keep the no-entry estimate separate.
     """
     stages = ("to_plugin", "setup", "decision_wait", "decision_to_send", "write_rtt")
-    counts = dict.fromkeys(stages, 0)
-    without_entry = []
-    for v in values:
-        without_entry.append(v["enter_to_ack"] - v["to_plugin"])
-        if v["enter_to_ack"] < limit:
-            continue
-        elapsed = 0
-        for stage in stages:
-            elapsed += v[stage]
-            if elapsed >= limit:
-                counts[stage] += 1
-                break
-    return dict(limit_exclusive_ms=limit, missed_by_stage=counts,
+    without_entry = [v["enter_to_ack"] - v["to_plugin"] for v in values]
+    return dict(limit_exclusive_ms=limit, missed_by_stage=_deadline_misses(values, limit, stages),
                 estimate_without_entry=dict(median_ms=median(without_entry),
                                             below=sum(t < limit for t in without_entry)))
 
@@ -165,7 +174,9 @@ def _live_feedback_budget(rows, limit):
                           enter_to_ready=ready, enter_to_notice=notice, enter_to_frame=frame, enter_to_paint=paint))
     if not spans:
         return None
+    phases = ("enter_to_read_start", "room_read", "ready_to_notice", "notice_to_frame", "frame_to_paint")
     return dict(measured=len(spans), unmeasured=len(rows) - len(spans),
+                missed_by_stage=_deadline_misses(spans, limit, phases),
                 median_ms={k: median(t[k] for t in spans) for k in spans[0]},
                 below_limit={k: sum(t[k] < limit for t in spans)
                              for k in ("enter_to_ready", "enter_to_notice", "enter_to_frame", "enter_to_paint")})
@@ -449,6 +460,10 @@ def summarize(captures, *, field=None, field_trace=None, optical=None):
     result = dict(
         turns=len(rows),
         response_targets=targets,
+        needed_on_missed_turns={
+            name: _deadline_gap(values, key, targets[name]["limit_exclusive_ms"])
+            for name, key in (("first_progress", "first_progress"), ("gateway_ack", "enter_to_ack"))
+        },
         sampled_timing=_sampled_timing(sampled),
         readback_budget=_poll_budget(rows, values),
         sampled_readback_budget=_poll_budget(sampled_rows, sampled) if sampled else {"turns": 0},
