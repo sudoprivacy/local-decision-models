@@ -109,7 +109,32 @@ def _wait_sensitivity(values):
     )
 
 
-def _latency_budget(values):
+def _ack_deadline(values, limit):
+    """Locate each missed ACK deadline on the measured critical path.
+
+    Classify the last millisecond of the budget, so an ACK at the exact
+    limit misses the strict target. Model work that ran during entry is
+    already included in that span. Keep the no-entry estimate separate.
+    """
+    stages = ("to_plugin", "setup", "decision_wait", "decision_to_send", "write_rtt")
+    counts = dict.fromkeys(stages, 0)
+    without_entry = []
+    for v in values:
+        without_entry.append(v["enter_to_ack"] - v["to_plugin"])
+        if v["enter_to_ack"] < limit:
+            continue
+        elapsed = 0
+        for stage in stages:
+            elapsed += v[stage]
+            if elapsed >= limit:
+                counts[stage] += 1
+                break
+    return dict(limit_exclusive_ms=limit, missed_by_stage=counts,
+                estimate_without_entry=dict(median_ms=median(without_entry),
+                                            below=sum(t < limit for t in without_entry)))
+
+
+def _latency_budget(values, ack_limit):
     """Partition elapsed time, counting each millisecond only once per turn."""
     stages = ("to_plugin", "setup", "decision_wait", "decision_to_send", "write_rtt",
               "ack_to_readback", "readback_to_paint")
@@ -132,6 +157,7 @@ def _latency_budget(values):
                         first_slower=sum(delta > 0 for delta in deltas),
                         paired_delta_median_ms=median(deltas))
     return dict(
+        ack_deadline=_ack_deadline(values, ack_limit),
         stage_totals_ms={k: sum(v[k] for v in values) for k in stages},
         paired_timings=order,
         decision_split=_decision_split(values),
@@ -369,13 +395,14 @@ def summarize(captures, *, field=None, field_trace=None, optical=None):
     values = [measure(r) for r in rows]
     sampled_rows = [r for r in rows if "sample" in r]
     sampled = [v for r, v in zip(rows, values, strict=True) if "sample" in r]
+    targets = _response_targets(rows, values, optical)
     result = dict(
         turns=len(rows),
-        response_targets=_response_targets(rows, values, optical),
+        response_targets=targets,
         sampled_timing=_sampled_timing(sampled),
         readback_budget=_poll_budget(rows, values),
         sampled_readback_budget=_poll_budget(sampled_rows, sampled) if sampled else {"turns": 0},
-        budget=_latency_budget(values),
+        budget=_latency_budget(values, targets["gateway_ack"]["limit_exclusive_ms"]),
         poll_start_740_to_900_ms=_read_windows(rows),
         turns_with_join=sum("early_join_ms" in r["metrics"] for r in rows),
         optimistic_subsecond_ack=sum(r["optimistic_ack"] < 1000 for r in values),

@@ -102,6 +102,43 @@ def test_elapsed_budget_at_exactly_one_second():
     assert budget["instant_readback_estimate"] == dict(fastest_ms=1000, median_ms=1000, subsecond=0)
 
 
+def test_ack_deadline_counts_only_misses_and_keeps_estimate_separate():
+    b = pair()
+    row = b["records"][0]
+    # Move the start 101 ms later with all other intervals unchanged.
+    row["entry_ms"] -= 101
+    for name in ("send", "ack", "observed"):
+        row[name] -= 101
+    for name in ("painted", "ackPaint", "finalPaint"):
+        row["dom"][name] -= 101
+    for point in row["trace"]:
+        point[0] -= 101
+    report = summarize([b])
+    deadline = report["budget"]["ack_deadline"]
+    assert report["response_targets"]["gateway_ack"]["below"] == 1
+    assert deadline["missed_by_stage"] == dict(to_plugin=0, setup=0, decision_wait=0,
+                                               decision_to_send=1, write_rtt=0)
+    assert deadline["estimate_without_entry"] == dict(median_ms=690, below=2)
+
+
+@pytest.mark.parametrize("durations,stage", [
+    ((800, 0, 0, 0, 0), "to_plugin"),
+    ((799, 1, 0, 0, 0), "setup"),
+    ((200, 20, 580, 0, 0), "decision_wait"),
+    ((200, 20, 579, 1, 0), "decision_to_send"),
+    ((200, 20, 579, 0, 1), "write_rtt"),
+    ((0, 20, 779, 0, 1), "write_rtt"),
+])
+def test_ack_exact_deadline_counts_last_millisecond(durations, stage):
+    from scripts.report_office_power_overlap import _ack_deadline
+
+    keys = ("to_plugin", "setup", "decision_wait", "decision_to_send", "write_rtt")
+    row = dict(zip(keys, durations, strict=True), enter_to_ack=sum(durations))
+    result = _ack_deadline([row], 800)
+    assert sum(result["missed_by_stage"].values()) == result["missed_by_stage"][stage] == 1
+    assert result["estimate_without_entry"]["below"] == int(durations[0] > 0)
+
+
 def test_power_order_uses_matched_differences_and_keeps_ties():
     captures = [pair(), pair(), pair()]
     for capture, times in zip(captures, [(2600, 2300), (2750, 2750), (2450, 2500)], strict=True):
