@@ -134,6 +134,30 @@ def _deadline_gap(values, key, limit):
                 median_ms=median(gaps) if gaps else None, maximum_ms=max(gaps, default=None))
 
 
+def _prewrite_read_budget(values, limit):
+    """How far could erasing measured pre-write reads move each ACK?
+
+    Collapse just the two disjoint field trace intervals, with every gap,
+    independent probe and other cost otherwise fixed. This is an optimistic
+    sensitivity check, not a prediction or permission to drop a live check.
+    The concurrent model-input observation and later polls are outside it.
+    """
+    actual = [v["enter_to_ack"] for v in values]
+
+    def estimate(*reads):
+        durations = [sum(v[k] for k in reads) for v in values]
+        projected = [t - dt for t, dt in zip(actual, durations, strict=True)]
+        remaining = [t - limit + 1 for t in projected if t >= limit]
+        return dict(median_read_ms=median(durations), median_ack_ms=median(projected),
+                    newly_below=sum(t >= limit > p for t, p in zip(actual, projected, strict=True)),
+                    still_late=len(remaining), median_remaining_ms=median(remaining) if remaining else None)
+
+    return dict(turns=len(actual), limit_exclusive_ms=limit, actual_below=sum(t < limit for t in actual),
+                estimate_without_first=estimate("first_read"),
+                estimate_without_second=estimate("second_read"),
+                estimate_without_both=estimate("first_read", "second_read"))
+
+
 def _ack_deadline(values, limit):
     """Locate each missed ACK deadline on the measured critical path.
 
@@ -465,6 +489,7 @@ def summarize(captures, *, field=None, field_trace=None, optical=None):
             for name, key in (("first_progress", "first_progress"), ("gateway_ack", "enter_to_ack"))
         },
         sampled_timing=_sampled_timing(sampled),
+        prewrite_read_budget=_prewrite_read_budget(values, targets["gateway_ack"]["limit_exclusive_ms"]),
         readback_budget=_poll_budget(rows, values),
         sampled_readback_budget=_poll_budget(sampled_rows, sampled) if sampled else {"turns": 0},
         budget=_latency_budget(values, targets["gateway_ack"]["limit_exclusive_ms"]),

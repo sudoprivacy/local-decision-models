@@ -507,6 +507,41 @@ def test_three_response_targets_exclude_local_echo_and_readback():
                                               at_or_above=0, uncertain=0, missing=2)
 
 
+def test_read_sensitivity_never_promotes_estimates_to_acceptance():
+    batch = pair()
+    # The first turn would land exactly at the limit with both reads erased.
+    # The second already meets it. Neither can count as newly passing.
+    for row, shift in zip(batch["records"], (40, 125), strict=True):
+        row["entry_ms"] -= shift
+        for key in ("send", "ack", "observed"):
+            row[key] -= shift
+        for sample in row["trace"]:
+            sample[0] -= shift
+    report = summarize([batch])
+    projected = report["prewrite_read_budget"]
+    assert projected["turns"] == 2 and projected["actual_below"] == 1
+    assert projected["estimate_without_both"] == dict(
+        median_read_ms=60, median_ack_ms=757.5, newly_below=0, still_late=1, median_remaining_ms=1)
+    assert projected["estimate_without_first"]["median_remaining_ms"] == 41
+    assert projected["estimate_without_second"]["median_remaining_ms"] == 21
+    assert report["response_targets"]["gateway_ack"]["below"] == 1
+    assert report["response_targets"]["optical_change"]["measured"] == 0
+
+
+def test_read_sensitivity_subtracts_same_turn_intervals_and_then_aggregates():
+    from scripts.report_office_power_overlap import _prewrite_read_budget
+
+    rows = [dict(enter_to_ack=ack, first_read=a, second_read=b)
+            for ack, a, b in [(883, 28, 51), (726, 30, 58), (820, 21, 2), (810, 5, 11)]]
+    result = _prewrite_read_budget(rows, 800)
+    assert result["estimate_without_first"]["newly_below"] == 1
+    assert result["estimate_without_second"]["newly_below"] == 1
+    assert result["estimate_without_both"] == dict(
+        median_read_ms=51, median_ack_ms=795.5, newly_below=2, still_late=1, median_remaining_ms=5)
+    all_pass = _prewrite_read_budget(rows[1:], 800)["estimate_without_both"]
+    assert all_pass["still_late"] == 0 and all_pass["median_remaining_ms"] is None
+
+
 def test_response_shortfall_excludes_on_time_turns_and_handles_no_misses():
     from scripts.report_office_power_overlap import _deadline_gap
 
