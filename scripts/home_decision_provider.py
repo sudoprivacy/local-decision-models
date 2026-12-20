@@ -833,7 +833,8 @@ class Scorer:
                 scope_votes = partial(member_votes, opening=True) if opening else member_votes
                 return lamp_relation_vote(raw, names, scope_votes, choose_direction, demo_name=demo_name,
                                           defer_reference=getattr(self.args, "defer_lamp_reference", False),
-                                          compact_combinations=getattr(self.args, "compact_lamp_combinations", False))
+                                          compact_combinations=getattr(self.args, "compact_lamp_combinations", False),
+                                          roster_in_choices=getattr(self.args, "lamp_roster_in_choices", False))
             if getattr(self.args, "scope_only_members", False):
                 return lamp_scope_vote(raw, names, member_votes, choose_direction)
             return member_votes([lamp_member_question(raw, names, name) for name in names])
@@ -1320,6 +1321,8 @@ def main():
                         help="score the addressed panel part and desired state from the employee utterance")
     parser.add_argument("--ground-room-kelvin", action="store_true",
                         help="Let the room scorer select an absolute Kelvin value and direction from the original text.")
+    parser.add_argument("--lamp-roster-in-choices", action="store_true",
+                        help="Use the ordered singleton choices as the roster on the reference question")
     parser.add_argument("--compact-lamp-combinations", action="store_true",
                         help="Show the demo role in roster and singletons, omit repeated role labels in combinations")
     parser.add_argument("--defer-lamp-reference", action="store_true",
@@ -1381,6 +1384,8 @@ def main():
         parser.error("Direction review requires batched group direction, attribution, grounding and purpose")
     if args.batch_kelvin_roles and not args.ground_room_kelvin:
         parser.error("--batch-kelvin-roles requires --ground-room-kelvin")
+    if args.lamp_roster_in_choices and not args.relation_members:
+        parser.error("--lamp-roster-in-choices requires --relation-members")
     if args.compact_lamp_combinations and not args.relation_members:
         parser.error("--compact-lamp-combinations requires --relation-members")
     if args.batch_named_open and not (args.batch_kelvin_roles and args.named_lamp_review):

@@ -142,7 +142,7 @@ def review_unclear_direction(text, direction, elapsed, paired):
 
 
 def lamp_relation_vote(text, names, batch, choose, *, demo_name=None, defer_reference=False,
-                       compact_combinations=False):
+                       compact_combinations=False, roster_in_choices=False):
     from home_lamp_relation import reference_options, relation_questions, resolve
 
     # Keep canonical binding names for resolution; expose the registered role
@@ -152,7 +152,7 @@ def lamp_relation_vote(text, names, batch, choose, *, demo_name=None, defer_refe
     references = reference_options(names, display=display, compact_combinations=compact_combinations)
     if references is None:
         return lamp_scope_vote(text, descriptions, batch, choose)
-    questions = relation_questions(text, descriptions, references)
+    questions = relation_questions(text, descriptions, references, roster_in_choices=roster_in_choices)
     votes, elapsed = batch(questions[:1] if defer_reference else questions)
     ordered = iter(votes)
     relation = next(ordered)

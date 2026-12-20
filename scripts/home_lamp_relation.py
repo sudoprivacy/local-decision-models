@@ -49,11 +49,18 @@ def reference_options(names, *, display=None, compact_combinations=False):
     return options if len(options) <= 16 else None
 
 
-def relation_questions(text, names, references):
+def relation_questions(text, names, references, *, roster_in_choices=False):
     state = {"员工原话": text, "已登记灯具": names}
+    # Omit a duplicate list only when the second question already presents
+    # every registered name and role as a distinct choice in the same order.
+    reference_state = state
+    if roster_in_choices and names:
+        singles = [label for group, label in references.items() if len(group) == 1]
+        if singles == list(names) and len(set(singles)) == len(singles):
+            reference_state = {"员工原话": text}
     return [
         (state, "只判断这句话现在要求用哪条规则选择灯具，不判断开还是关。", RELATIONS),
-        (state, "原话特别点名了哪一盏、哪一类或哪几盏灯？被要求保持原状的灯也算点名。", references),
+        (reference_state, "原话特别点名了哪一盏、哪一类或哪几盏灯？被要求保持原状的灯也算点名。", references),
     ]
 
 

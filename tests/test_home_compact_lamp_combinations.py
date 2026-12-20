@@ -53,3 +53,21 @@ def test_family_members_keep_all_identifiers_and_demo_role_on_the_roster():
     assert list(old) == list(packed)
     assert packed[("壁灯2",)] == display["壁灯2"]
     assert packed[tuple(names[:3])] == "壁灯这一类（壁灯1、壁灯2、壁灯3）"
+
+
+def test_roster_in_choices_requires_exact_role_order_and_membership():
+    from home_lamp_relation import relation_questions
+
+    raw = "只留演示灯开着"
+    names = ["灯1", "灯2", "灯3"]
+    display = {name: name for name in names}
+    display["灯1"] += "（办公室演示灯）"
+    choices = reference_options(names, display=display, compact_combinations=True)
+    labels = list(display.values())
+    first, second = relation_questions(raw, labels, choices)
+    a, b = relation_questions(raw, labels, choices, roster_in_choices=True)
+    assert a == first and b[1:] == second[1:]
+    assert b[0] == {"员工原话": raw}
+    for roster in (labels[::-1], names, labels[:-1], labels + ["灯4"]):
+        assert relation_questions(raw, roster, choices, roster_in_choices=True) == relation_questions(
+            raw, roster, choices)
