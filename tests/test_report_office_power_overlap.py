@@ -165,6 +165,29 @@ def test_elapsed_budget_at_exactly_one_second():
     assert budget["instant_readback_estimate"] == dict(fastest_ms=1000, median_ms=1000, subsecond=0)
 
 
+def test_local_progress_distinguishes_readiness_notice_frame_and_visible_feedback():
+    capture = pair()
+    row = capture["records"][0]
+    row["metrics"].update(before_history=1, live_read_lag_ms=8, graph_read_lead_ms=50)
+    row.update(correlated_id=True, edge=dict(user_turn=5, custom=183), ws=dict(state_read=220))
+    row["dom"].update(progress=201, painted=220)
+    assert "live_feedback" not in summarize([capture])
+    row["edge"]["state_read"] = 200
+    feedback = summarize([capture])["live_feedback"]
+    assert feedback["measured"] == feedback["unmeasured"] == 1
+    assert feedback["below_limit"] == dict(enter_to_ready=1, enter_to_notice=1, enter_to_frame=0, enter_to_paint=0)
+    assert feedback["median_ms"] == dict(enter_to_read_start=72, room_read=80, ready_to_notice=8,
+                                         notice_to_frame=40, frame_to_paint=20, enter_to_ready=152,
+                                         enter_to_notice=160, enter_to_frame=200, enter_to_paint=220)
+    row["correlated_id"] = False
+    assert "live_feedback" not in summarize([capture])
+    row["correlated_id"] = True
+    for frame in (159, 202, False):
+        row["edge"]["state_read"] = frame
+        with pytest.raises(ValueError):
+            summarize([capture])
+
+
 def test_ack_deadline_counts_only_misses_and_keeps_estimate_separate():
     b = pair()
     row = b["records"][0]

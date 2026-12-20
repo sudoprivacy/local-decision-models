@@ -139,6 +139,38 @@ def _ack_deadline(values, limit):
                                             below=sum(t < limit for t in without_entry)))
 
 
+def _live_feedback_budget(rows, limit):
+    """Reconstruct the read notice in an office-local browser on the server clock.
+
+    The frame timestamp is from the employee browser, never the driver. The
+    graph timestamp marks the call into the stream writer, not a network send.
+    Durations up to that boundary are rounded by the plugin.
+    """
+    spans = []
+    for row in rows:
+        metrics, dom = row["metrics"], row["dom"]
+        edge = row.get("edge", {})
+        if ("live_read_lag_ms" not in metrics or "state_read" not in edge
+                or row.get("correlated_id") is not True):
+            continue
+        notice = _ms(row, "entry_ms") - _ms(metrics, "graph_read_lead_ms")
+        ready = notice - _ms(metrics, "live_read_lag_ms")
+        start = ready - _ms(metrics, "room_read")
+        sent, frame = _ms(edge, "user_turn"), _ms(edge, "state_read")
+        text, paint = _ms(dom, "progress"), _ms(dom, "painted")
+        if not sent <= start <= ready <= notice <= frame <= text <= paint:
+            raise ValueError("inconsistent local read notification")
+        spans.append(dict(enter_to_read_start=start, room_read=ready - start, ready_to_notice=notice - ready,
+                          notice_to_frame=frame - notice, frame_to_paint=paint - frame,
+                          enter_to_ready=ready, enter_to_notice=notice, enter_to_frame=frame, enter_to_paint=paint))
+    if not spans:
+        return None
+    return dict(measured=len(spans), unmeasured=len(rows) - len(spans),
+                median_ms={k: median(t[k] for t in spans) for k in spans[0]},
+                below_limit={k: sum(t[k] < limit for t in spans)
+                             for k in ("enter_to_ready", "enter_to_notice", "enter_to_frame", "enter_to_paint")})
+
+
 def _latency_budget(values, ack_limit):
     """Partition elapsed time, counting each millisecond only once per turn."""
     stages = ("to_plugin", "setup", "decision_wait", "decision_to_send", "write_rtt",
@@ -441,6 +473,9 @@ def summarize(captures, *, field=None, field_trace=None, optical=None):
     admission = admission_summary(rows)
     if admission is not None:
         result["admission"] = admission
+    feedback = _live_feedback_budget(rows, targets["first_progress"]["limit_exclusive_ms"])
+    if feedback is not None:
+        result["live_feedback"] = feedback
     if field is not None:
         result["field"] = _field_spans(rows, values, field)
     return result
