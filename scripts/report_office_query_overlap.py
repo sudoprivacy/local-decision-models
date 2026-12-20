@@ -171,6 +171,38 @@ def _progress_delivery(row):
     return dict(frame_to_text=text - frame, text_to_paint=paint - text, frame_to_paint=paint - frame)
 
 
+def _admission_delivery(row):
+    """Match one queue acknowledgement to the outgoing request and thread.
+
+    The browser recorder compares identifiers in memory and exports booleans.
+    A local echo or a completed device read cannot substitute for this label.
+    """
+    frames = row.get("scope")
+    if not isinstance(frames, list) or row.get("correlated_id") is not True:
+        raise ValueError("missing admission provenance")
+    events = [f for f in frames if isinstance(f, list) and f and f[0] == "execution.state"]
+    if (len(events) != 1 or len(events[0]) != 5 or not all(v is True for v in events[0][1:])):
+        raise ValueError("ambiguous or unmatched queue event")
+    edge, dom = row["edge"], row["dom"]
+    accepted = _ms(edge, "execution.state")
+    text = _ms(dom, "receipt")
+    painted = _ms(dom, "receiptPaint")
+    if not (_ms(edge, "user_turn") <= accepted <= text <= painted <= _ms(dom, "progress")
+            <= _ms(dom, "painted") <= _ms(dom, "finalPaint")):
+        raise ValueError("inconsistent admission timing")
+    return dict(enter_to_queue_frame=accepted, frame_to_paint=painted - accepted,
+                enter_to_receipt=painted, receipt_to_device_progress=dom["painted"] - painted)
+
+
+def admission_summary(rows):
+    visible = [_admission_delivery(r) for r in rows if "receiptPaint" in r["dom"]]
+    if not visible:
+        return None
+    return dict(count=len(visible), unobserved=len(rows) - len(visible),
+                below_200_ms=sum(r["enter_to_receipt"] < 200 for r in visible),
+                median_ms={k: median(r[k] for r in visible) for k in visible[0]})
+
+
 def summarize(captures, *, workflow=None):
     turns, values, networks, early, notices = [], [], [], 0, 0
     for batch in captures:
@@ -189,6 +221,9 @@ def summarize(captures, *, workflow=None):
         raise ValueError("empty comparison")
     result = dict(overall=_stats(values), early_turns=early, notice_turns=notices)
     graph = [r for _, r in turns if "graph_read_lead_ms" in r["metrics"]]
+    admission = admission_summary([r for _, r in turns])
+    if admission is not None:
+        result["admission"] = admission
     if graph:
         result["graph_notices"] = dict(
             count=len(graph),

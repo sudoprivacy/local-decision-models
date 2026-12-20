@@ -243,3 +243,41 @@ def test_progress_rejects_inconsistent_or_invalid_times(key, value):
     row["edge" if key == "custom" else "dom"][key] = value
     with pytest.raises(ValueError):
         summarize([capture])
+
+
+def with_receipt():
+    capture = batch()
+    row = capture["records"][0]
+    row.update(correlated_id=True, scope=[["execution.state", True, True, True, True]],
+               edge={"user_turn": 4, "execution.state": 80, "token": 980, "custom": 320})
+    row["metrics"]["total_ms"] = 740
+    row["dom"].update(receipt=85, receiptPaint=100, progress=335, answer=995)
+    return capture
+
+
+def test_queue_receipt_counts_independently_of_first_device_progress():
+    later = with_receipt()
+    later["records"][0]["dom"]["receiptPaint"] = 200
+    stats = summarize([batch(), with_receipt(), later])
+    receipt = stats["admission"]
+    assert receipt["count"] == 2 and receipt["unobserved"] == receipt["below_200_ms"] == 1
+    assert receipt["median_ms"] == dict(enter_to_queue_frame=80, frame_to_paint=70,
+                                        enter_to_receipt=150, receipt_to_device_progress=220)
+    assert stats["overall"]["median_ms"]["progress"] == 370
+    assert "admission" not in summarize([batch()])
+
+
+@pytest.mark.parametrize("invalid", ["sent", "thread", "id", "matched", "queue", "extra", "early", "late"])
+def test_mismatched_admission_receipt_is_rejected(invalid):
+    capture = with_receipt()
+    row = capture["records"][0]
+    if invalid == "sent":
+        row["correlated_id"] = False
+    elif invalid == "extra":
+        row["scope"] *= 2
+    elif invalid in ("early", "late"):
+        row["dom"]["receiptPaint"] = 70 if invalid == "early" else 350
+    else:
+        row["scope"][0][["event", "thread", "id", "matched", "queue"].index(invalid)] = 1
+    with pytest.raises(ValueError):
+        summarize([capture])

@@ -10,10 +10,20 @@ from pathlib import Path
 from statistics import median
 
 if __package__:
-    from .report_office_query_overlap import _service_links, decision_spans, exposed_call_overhead
+    from .report_office_query_overlap import (
+        _service_links,
+        admission_summary,
+        decision_spans,
+        exposed_call_overhead,
+    )
     from .report_office_turn_latency import _after_ack, _before_send, _ms, _network_sample
 else:
-    from report_office_query_overlap import _service_links, decision_spans, exposed_call_overhead
+    from report_office_query_overlap import (
+        _service_links,
+        admission_summary,
+        decision_spans,
+        exposed_call_overhead,
+    )
     from report_office_turn_latency import _after_ack, _before_send, _ms, _network_sample
 
 
@@ -383,6 +393,9 @@ def summarize(captures, *, field=None, field_trace=None, optical=None):
                         ("browser_http", "browser_ws", "browser_off_host", "samples", "link_local_model_ssh")}),
         services=_service_links([(None, r) for r in rows]),
     )
+    admission = admission_summary(rows)
+    if admission is not None:
+        result["admission"] = admission
     if field is not None:
         result["field"] = _field_spans(rows, values, field)
     return result
