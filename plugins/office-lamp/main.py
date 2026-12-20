@@ -2715,6 +2715,11 @@ class _EarlyRead:
         if prepared is None:
             return None
         binding, model, original, pair, costs, server, started, finished = prepared
+        if (timings.get("dashboard_read_notice") and model is request.model
+                and text == original and policy == binding):
+            timings["prepared_wait_ms"] = round(1000 * max(0, joined - finished))
+            if joined - finished > 1.0:
+                timings["prepared_expired"] = 1
         if (model is not request.model or text != original or policy != binding
                 or joined - finished > 1.0
                 or (isinstance(pair[0], dict) and not room_sample_current(pair[0]))):
@@ -3101,6 +3106,10 @@ def route_room(request, policy, text, message, history, booking_context=None):
     _early_read.notify_ready(request, policy, message, text, timings, started)
     phases.update(_collection_timings.report(phases["entered_at_ms"]))
     phases.update(_idle_collection.report())
+    # Cumulative offsets on the original monotonic clock. Never add these
+    # to each other, or to the overlapping read and model spans.
+    if timings.get("dashboard_read_notice"):
+        phases["notice_end_ms"] = round(1000 * (time.perf_counter() - started))
     reply = _route_room_with_receipt(request, policy, text, message, history, timings, phases, started, booking_context)
     if isinstance(reply, ModelResponse) and reply.result and isinstance(reply.result[0], AIMessage):
         phases.update(timings)
@@ -3121,6 +3130,8 @@ def _route_room_with_receipt(request, policy, text, message, history, timings, p
         return _route_room(request, policy, text, message, history, False, timings, phases, started, booking_context)
     try:
         turn = room_power_history.open_turn()
+        if "notice_end_ms" in phases:
+            phases["ledger_open_end_ms"] = round(1000 * (time.perf_counter() - started))
     except (OSError, sqlite3.Error):
         return chat_reply("无法匹配本次员工消息与现场回执记录。")
     with turn as connection:
@@ -3134,6 +3145,8 @@ def _registered_room(request, policy, text, message, history, power_control, tim
 
     try:
         previous = room_power_history.begin(policy, message, text, connection=connection)
+        if "ledger_open_end_ms" in phases:
+            phases["ledger_claim_end_ms"] = round(1000 * (time.perf_counter() - started))
         if previous == "booking":
             return office_booking.BookingTurn(policy, text, message, history)
         if previous in ("power", "restored"):
@@ -3167,6 +3180,8 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
     from . import lamp_review
 
     saved = lamp_review.lookup(policy, message, connection=connection)
+    if "ledger_claim_end_ms" in phases and not independent_request:
+        phases["review_lookup_end_ms"] = round(1000 * (time.perf_counter() - started))
     if saved is not None:
         return finish_review(request, policy, message, text, history, saved)
     groups_enabled = policy.get("room_batch_control") is True
@@ -3174,6 +3189,8 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
         return chat_reply("此会话尚未连接登记的住宅模型。")
     decision_started = time.perf_counter()
     phases["before_room_read"] = round((decision_started - started) * 1000)
+    if "review_lookup_end_ms" in phases and not independent_request:
+        phases["model_check_end_ms"] = phases["before_room_read"]
     server_ms = {}
     try:
         early = None

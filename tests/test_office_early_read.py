@@ -33,7 +33,23 @@ class EarlyReadTests(unittest.IsolatedAsyncioTestCase):
         spec.loader.exec_module(p)
         root = self.enterContext(tempfile.TemporaryDirectory())
         self.binding = Path(root) / "binding.json"
+        # A speculative read may finish after the reply. Windows cannot
+        # remove its SQLite file until the test's workers have all exited.
+        pools = []
+        executor = p.ThreadPoolExecutor
+
+        def track_pool(*args, **kwargs):
+            pool = executor(*args, **kwargs)
+            pools.append(pool)
+            return pool
+
+        def join_readers():
+            for pool in pools:
+                pool.shutdown(wait=True)
+
+        self.enterContext(patch.object(p, "ThreadPoolExecutor", track_pool))
         self.enterContext(patch.dict(os.environ, LOCALAPPDATA=root, MOSSWORK_LAMP_BINDING=str(self.binding)))
+        self.addCleanup(join_readers)
         self.policy = dict(
             actor="test", thread="thread", room_advice=True, web_score_key_file="key", room_lamp_control=True,
             room_property_receipts=True, property_control=True, property_web_score_key_file="key",
@@ -786,6 +802,12 @@ class EarlyReadTests(unittest.IsolatedAsyncioTestCase):
         timing = response.result[0].response_metadata["office_room_timing"]
         self.assertEqual(timing["before_history"], 1)
         self.assertEqual(timing["dashboard_read_notice"], 1)
+        ends = [timing[k] for k in ("notice_end_ms", "ledger_open_end_ms", "ledger_claim_end_ms",
+                                    "review_lookup_end_ms", "model_check_end_ms", "before_room_read")]
+        self.assertEqual(ends, sorted(ends))
+        self.assertEqual(ends[-1], ends[-2])
+        self.assertGreaterEqual(timing["prepared_wait_ms"], 0)
+        self.assertNotIn("prepared_expired", timing)
         self.read.assert_called_once()
         self.score.assert_called_once()
         self.assertEqual(self.score.call_args.kwargs["office_turn"], "b" * 32)
@@ -1338,6 +1360,19 @@ class EarlyReadTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(result)
         self.runtime.stream_writer.assert_not_called()
         self.read.assert_not_called()
+
+    async def test_dashboard_late_join_marks_expiry_without_accepting_stale_preparation(self):
+        await self.prepare()
+        reader = self.mod._early_read
+        original = reader.slot[2].result()
+        delayed = (*original[:-2], original[-2] - 2, original[-1] - 2)
+        with patch.object(reader.slot[2], "result", return_value=delayed):
+            timings = {"dashboard_read_notice": 1, "graph_read_lead_ms": 0}
+            self.assertIsNone(reader.take(self.req, self.policy, "message", "有哪些设备", timings, {}))
+        self.assertEqual(timings["prepared_expired"], 1)
+        self.assertGreaterEqual(timings["prepared_wait_ms"], 2000)
+        self.assertNotIn("early_overlap_ms", timings)
+        self.send.assert_not_called()
 
     async def test_reject_replaced_inputs_or_stale_state(self):
         self.runtime.stream_writer = Mock()
