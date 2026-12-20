@@ -4,9 +4,15 @@ import argparse
 import json
 import math
 import sqlite3
+from bisect import bisect_right
 from contextlib import closing
 from pathlib import Path
 from statistics import median
+
+
+# Midpoints between the office worker's early polling slots. Group by
+# actual start, not completion: a slow stale reply can span multiple slots.
+POLL_STARTS_MS = (0, 50, 175, 375, 625, 875, 1125, 1375, 1625, 1875)
 
 
 def _sample(raw):
@@ -63,6 +69,11 @@ def summarize(samples):
     """Measure one process clock. Never infer light output or execution from the ACK."""
     exchange, before, changed, last_old, reads, gap = [], [], [], [], [], []
     initial, recheck, poll = [], [], []
+    active, waiting = [], []
+    windows = [
+        {"start_ms": start, "reads": 0, "first_new_power": 0, "busy_ms": 0}
+        for start in POLL_STARTS_MS
+    ]
     skipped = 0
     for raw in samples:
         rows = _sample(raw)
@@ -77,16 +88,26 @@ def summarize(samples):
         poll.extend(row["read_ms"] for row in rows[3:])
         exchange.append(ack["exchange_ms"])
         before.append(ack["elapsed_ms"] - ack["exchange_ms"])
-        stale = 0
+        stale = busy = end = 0
         for n, row in enumerate(rows[3:], 1):
             end = row["elapsed_ms"] - ack["elapsed_ms"]
+            # Historical traces can overlap by 1 ms due to clock rounding.
+            start = max(0, end - row["read_ms"])
+            window = windows[bisect_right(POLL_STARTS_MS, start) - 1]
+            window["reads"] += 1
+            window["busy_ms"] += row["read_ms"]
+            busy += row["read_ms"]
             if row["power"] != rows[0]["power"]:
+                window["first_new_power"] += 1
                 changed.append(end)
                 reads.append(n)
                 gap.append(end - stale)
                 break
             stale = end
         last_old.append(stale)
+        if len(rows) > 3:
+            active.append(busy)
+            waiting.append(max(0, end - busy))
     return {
         "excluded": skipped,
         "acknowledged": len(exchange),
@@ -94,7 +115,15 @@ def summarize(samples):
         "field_start_to_send_ms": _timings(before),
         "initial_read_ms": _read_costs(initial),
         "pre_send_recheck_ms": _read_costs(recheck),
+        "both_pre_write_reads_ms": _read_costs([a + b for a, b in zip(initial, recheck)]),
         "post_ack_read_ms": _read_costs(poll),
+        # Include unchanged trials up to their last poll. Exclude late
+        # verification reads after a change and ACKs without any readback.
+        "through_first_change_or_last_poll": {
+            "read_ms_per_write": _timings(active),
+            "other_ms_per_write": _timings(waiting),
+            "by_poll_start_after_ack": windows,
+        },
         "gateway_exchange_ms": _timings(exchange),
         "ack_to_first_changed_read_ms": _timings(changed),
         "reads_to_change": _timings(reads),

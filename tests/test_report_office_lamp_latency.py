@@ -87,3 +87,38 @@ def test_read_only_report_filters_actions_and_omits_private_fields(tmp_path):
     assert data["acknowledged"] == 1
     assert "sensitive-message" not in json.dumps(data)
     assert original == path.read_bytes()
+
+
+@pytest.mark.parametrize("initial", [False, True])
+def test_poll_cost_uses_actual_start_and_stops_at_first_power_change(initial):
+    rows = trace(initial)[:3]
+    rows.extend([
+        dict(event="read", power=initial, elapsed_ms=400, read_ms=180),
+        dict(event="read", power=not initial, elapsed_ms=650, read_ms=30),
+        dict(event="read", power=initial, elapsed_ms=1200, read_ms=70),
+    ])
+    data = summarize([json.dumps(rows)])
+    assert data["post_ack_read_ms"]["n"] == 3
+    assert data["both_pre_write_reads_ms"]["median"] == 40
+    costs = data["through_first_change_or_last_poll"]
+    assert costs["read_ms_per_write"]["median"] == 210
+    assert costs["other_ms_per_write"]["median"] == 320
+    assert [row for row in costs["by_poll_start_after_ack"] if row["reads"]] == [
+        {"start_ms": 50, "reads": 1, "first_new_power": 0, "busy_ms": 180},
+        {"start_ms": 375, "reads": 1, "first_new_power": 1, "busy_ms": 30},
+    ]
+
+
+def test_poll_cost_keeps_unchanged_and_omits_missing_and_rejected_readbacks():
+    rows = trace(change_at=None)
+    rows[3].update(elapsed_ms=139)  # 1 ms rounding overlap with the ACK
+    rows[4].update(elapsed_ms=315)  # start exactly on the 175 ms boundary
+    invalid = trace()
+    invalid[2]["ack"] = False
+    data = summarize(map(json.dumps, (rows, rows[:3], invalid)))
+    costs = data["through_first_change_or_last_poll"]
+    assert costs["read_ms_per_write"] == {"n": 1, "median": 40, "p90": 40}
+    assert costs["other_ms_per_write"]["median"] == 155
+    assert [w["start_ms"] for w in costs["by_poll_start_after_ack"] if w["reads"]] == [0, 175]
+    assert sum(w["first_new_power"] for w in costs["by_poll_start_after_ack"]) == 0
+    assert data["both_pre_write_reads_ms"]["n"] == 2
