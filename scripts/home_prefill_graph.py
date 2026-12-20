@@ -167,6 +167,7 @@ def _graph_prefill(
     use_qk_l2norm_in_kernel=False,
     *,
     prefix_layer=None,
+    group_chunks=False,
 ):
     prefix = None
     if prefix_layer is not None:
@@ -240,7 +241,14 @@ def _graph_prefill(
     state_shape = (batch_size, num_heads, k_head_dim, v_head_dim)
     if initial_state is not None and (initial_state.shape != state_shape or initial_state.dtype != value.dtype):
         raise ValueError("Unexpected precision or shape in GDN continuation")
-    if initial_state is not None or total_sequence_length > chunk_size:
+    # Only a stateless call can omit the first incoming-state transform.
+    # Keep the same function and state handling for prefix capture and replay.
+    grouped = group_chunks and prefix_layer is None and not cached and total_sequence_length > chunk_size
+    if grouped:
+        k_cumdecay = attn[:, :, 1:] @ (k_beta[:, :, 1:] * g[:, :, 1:].exp().unsqueeze(-1))
+        local = query @ key.transpose(-1, -2)
+        local.mul_(decay_mask)
+    elif initial_state is not None or total_sequence_length > chunk_size:
         k_cumdecay = attn @ (k_beta * g.exp().unsqueeze(-1))
     core_attn_out = value.new_empty(
         (batch_size, sequence_length, num_heads, v_head_dim), dtype=initial_dtype,
@@ -249,12 +257,12 @@ def _graph_prefill(
     # Propagate only when a previous state exists. A supplied state always counts.
     for i in range(0, total_sequence_length // chunk_size):
         q_i, k_i, v_i = query[:, :, i], key[:, :, i], value[:, :, i]
-        attn = q_i @ k_i.transpose(-1, -2) * decay_mask[:, :, i]
+        attn = local[:, :, i] if grouped else q_i @ k_i.transpose(-1, -2) * decay_mask[:, :, i]
         if last_recurrent_state is None:
             v_new = v_i
             output = attn @ v_new
         else:
-            v_prime = k_cumdecay[:, :, i] @ last_recurrent_state
+            v_prime = k_cumdecay[:, :, i - int(grouped)] @ last_recurrent_state
             v_new = v_i - v_prime
             attn_inter = (q_i * g[:, :, i, :, None].exp()) @ last_recurrent_state
             output = attn_inter + attn @ v_new
@@ -277,7 +285,7 @@ def _graph_prefill(
     return core_attn_out, last_recurrent_state if output_final_state else None
 
 
-def enable_prefill_graph(model):
+def enable_prefill_graph(model, *, group_chunks=False):
     """Install on the pinned fallback only. Leave other models and fast kernels alone."""
     digest = hashlib.sha256(inspect.getsource(torch_chunk_gated_delta_rule).encode()).hexdigest()
     layers = [m for m in model.modules() if isinstance(m, Qwen3_5GatedDeltaNet)]
@@ -287,5 +295,9 @@ def enable_prefill_graph(model):
         raise ValueError("Prefill graph requires the stock PyTorch gated delta rule")
     update_rows = _row_update_for_device(next(layers[0].parameters()).device)
     prefill = partial(_graph_prefill, update_rows)
+    if group_chunks:
+        if not isinstance(update_rows, _FusedRowUpdate):
+            raise ValueError("Grouped prefill requires the verified GB10 kernel")
+        prefill = partial(prefill, group_chunks=True)
     for layer in layers:
         layer.chunk_gated_delta_rule = prefill

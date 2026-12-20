@@ -51,6 +51,27 @@ class PrefillRowsTest(unittest.TestCase):
                     rows.assert_called_once()
                     self.assertTrue(torch.equal(stock, actual))
 
+    def test_grouped_chunks_preserve_full_output(self):
+        torch = self.torch
+        generator = torch.Generator(device="cuda").manual_seed(2048)
+        with torch.inference_mode():
+            for batch, length in product((1, 2, 3, 4), (1, 64, 65, 128, 141, 206, 209, 257, 1025, 2048)):
+                with self.subTest(batch=batch, length=length):
+                    x = torch.randn((batch, length, 32, 384), device="cuda", generator=generator,
+                                    dtype=torch.bfloat16).mul_(0.04)
+                    original = x.clone()
+                    q, k, v = x.chunk(3, dim=-1)
+                    g = -torch.rand(q.shape[:-1], device="cuda", generator=generator)
+                    args = (q, k, v, g, g.sigmoid().bfloat16())
+                    rows = type(self).rows
+                    for normalize in (True, False):
+                        kwargs = dict(use_qk_l2norm_in_kernel=normalize)
+                        expected, _ = self.prefill._graph_prefill(rows, *args, **kwargs)
+                        actual, tail = self.prefill._graph_prefill(rows, *args, group_chunks=True, **kwargs)
+                        self.assertIsNone(tail)
+                        self.assertTrue(torch.equal(expected, actual))
+                    self.assertTrue(torch.equal(original, x))
+
     def test_strided_inputs_and_prefix_states_match_stock(self):
         """Exercise the real capture path with mixed dtypes and a partial last chunk."""
         import sys
@@ -80,6 +101,20 @@ class PrefillRowsTest(unittest.TestCase):
                     try:
                         rows = Mock(wraps=type(self).rows)
                         actual, tail = self.prefill._graph_prefill(rows, *args, prefix_layer=3, **kwargs)
+                        other = Mock()
+                        alt = _ACTIVE.set(other)
+                        try:
+                            checked, checked_tail = self.prefill._graph_prefill(
+                                type(self).rows, *args, prefix_layer=3, group_chunks=True, **kwargs
+                            )
+                        finally:
+                            _ACTIVE.reset(alt)
+                        for left, right in zip(prefix.save_recurrent.call_args_list,
+                                               other.save_recurrent.call_args_list, strict=True):
+                            self.assertEqual(left.args[:2], right.args[:2])
+                            self.assertTrue(torch.equal(left.args[2], right.args[2]))
+                        self.assertTrue(torch.equal(actual, checked))
+                        self.assertTrue(torch.equal(tail, checked_tail))
                     finally:
                         _ACTIVE.reset(token)
                     rows.assert_called_once()
