@@ -340,6 +340,27 @@ def test_mismatched_monotonic_evidence_is_rejected(index, value):
         summarize([b], field_trace=t)
 
 
+def test_prepared_identity_counts_only_the_interval_after_the_decision():
+    b = pair()
+    early = dict(both=13, to_worker=1)
+    full = dict(names=22, probe=18, both=23, to_worker=2)
+    b["records"][0]["prepared_identity_ms"] = early.copy()
+    b["records"][1]["preflight_ms"] = full.copy()
+    evidence = dict(same=True, hardware_writes=0,
+                    records=[[early, 10, 130, 20, 1500, 6], [full, 15, 136, 20, 1505, 6]])
+    out = summarize([b], field=evidence)["field"]
+    assert out["prepared_identity_turns"] == out["preflight_turns"] == 1
+    assert out["median_prepared_identity_ms"] == early
+    assert out["median_preflight_ms"] == full
+    b["records"][0]["preflight_ms"] = full.copy()
+    with pytest.raises(ValueError, match="preflight"):
+        summarize([b], field=evidence)
+    del b["records"][0]["preflight_ms"]
+    b["records"][0]["prepared_identity_ms"]["to_worker"] = True
+    with pytest.raises(ValueError, match="preflight"):
+        summarize([b], field=evidence)
+
+
 def test_preflight_uses_first_read_start_and_concurrent_components():
     b = pair()
     times = dict(names=22, probe=18, both=23, to_worker=2)

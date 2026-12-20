@@ -262,17 +262,22 @@ def _field_spans(rows, values, field):
     rounded offsets from the two clocks may disagree by one millisecond.
     """
     records = _field_records(field, len(rows))
-    upstream, setup, preflight = [], [], []
+    upstream, setup, preflight, prepared = [], [], [], []
     for row, value, record in zip(rows, values, records, strict=True):
         times = None
         if isinstance(record, list) and len(record) == 6:
             # The instrumented worker reports the start of the first
             # read. Older ledgers report its end, without a preflight.
             times, start, *rest = record
-            if (not isinstance(times, dict) or set(times) != {"names", "probe", "both", "to_worker"}
+            # An early identity check overlaps the model call. Its post-decision
+            # span does not measure the individual name and UDP probes.
+            early = isinstance(times, dict) and set(times) == {"both", "to_worker"}
+            key = "prepared_identity_ms" if early else "preflight_ms"
+            if (not isinstance(times, dict) or not (early or set(times) == {"names", "probe", "both", "to_worker"})
                     or any(type(v) is not int or not 0 <= v <= 60_000 for v in times.values())
-                    or max(times["names"], times["probe"]) > times["both"]
-                    or times != row.get("preflight_ms") or any(type(v) is not int for v in row["preflight_ms"].values())
+                    or (not early and max(times["names"], times["probe"]) > times["both"])
+                    or ("preflight_ms" in row and "prepared_identity_ms" in row)
+                    or times != row.get(key) or any(type(v) is not int for v in row[key].values())
                     or type(start) is not int or start < 0):
                 raise ValueError("invalid field preflight")
             record = [start + value["first_read"], *rest]
@@ -290,7 +295,7 @@ def _field_spans(rows, values, field):
         if times is not None:
             if times["both"] + times["to_worker"] > before + 1:
                 raise ValueError("field preflight exceeds the upstream interval")
-            preflight.append(times)
+            (prepared if early else preflight).append(times)
         upstream.append(before)
         setup.append(initial)
     result = dict(turns=len(upstream), median_decision_to_field_ms=median(upstream),
@@ -299,6 +304,9 @@ def _field_spans(rows, values, field):
     if preflight:
         result["preflight_turns"] = len(preflight)
         result["median_preflight_ms"] = {k: median(t[k] for t in preflight) for k in preflight[0]}
+    if prepared:
+        result["prepared_identity_turns"] = len(prepared)
+        result["median_prepared_identity_ms"] = {k: median(t[k] for t in prepared) for k in prepared[0]}
     return result
 
 
