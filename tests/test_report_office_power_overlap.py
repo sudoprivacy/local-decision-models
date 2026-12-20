@@ -83,6 +83,32 @@ def test_first_read_after_ack_and_no_network_coverage():
     assert report["median_ms"]["observation_window"] == 30
     assert report["subsecond_without_final_window"] == 2
     assert report["services"]["unobserved"] == 2 and report["network"]["max_gap_ms"] is None
+    assert report["sampled_timing"] == {"turns": 0}
+
+
+def test_sampled_timing_does_not_pool_browser_only_or_drop_unexpected_routes():
+    browser, both = pair(), pair()
+    for row in browser["records"]:
+        del row["sample"]
+        row["dom"]["finalPaint"] += 3000
+    both["traffic"]["off_host"] = 1
+    both["records"][0]["sample"]["links"]["unrecognized_private_endpoint"] = 1
+    both["records"][1]["dom"]["finalPaint"] += 20
+    # Use a one-shot input and the independent trace to check row alignment.
+    trace = offset_trace({"records": browser["records"] + both["records"]})
+    report = summarize(iter([browser, both]), field_trace=trace)
+    assert report["turns"] == 4 and report["services"]["unexpected"] == 1
+    assert report["network"]["browser_off_host"] == 1
+    measured = report["sampled_timing"]
+    assert measured["turns"] == report["services"]["sampled"] == 2
+    assert measured["median_ms"]["final"] == 2410
+    assert measured["median_ms"]["optimistic_saving"] == 45
+    assert measured["median_ms"]["optimistic_final"] == 2365
+    assert measured["optimistic_fastest_final_ms"] == 2355
+    assert measured["optimistic_subsecond_final"] == 0
+    assert measured["prior_poll_started_after_1s"] == 2
+    assert measured["prior_poll_started_after_2s"] == 0
+    assert "unrecognized_private_endpoint" not in json.dumps(report)
 
 
 def test_call_sensitivity_preserves_state_lag_and_caps_parallel_work():

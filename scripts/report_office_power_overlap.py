@@ -197,6 +197,27 @@ def _field_spans(rows, values, field):
     return result
 
 
+def _sampled_timing(values):
+    """Use only pairs with both browser traffic and service samples.
+
+    Include unexpected endpoints too. Filtering on the observed route would
+    bias a check for extra hops. These estimates remove all exposed model
+    call overhead and the entire gateway write RTT, including processing.
+    State propagation, polling and render time remain measured as before.
+    """
+    result = {"turns": len(values)}
+    if not values:
+        return result
+    fields = ("inference", "calls_excluding_inference", "write_rtt", "enter_to_ack",
+              "ack_to_readback", "final", "optimistic_saving", "optimistic_final")
+    result["median_ms"] = {k: median(v[k] for v in values) for k in fields}
+    result["optimistic_fastest_final_ms"] = min(v["optimistic_final"] for v in values)
+    result["optimistic_subsecond_final"] = sum(v["optimistic_final"] < 1000 for v in values)
+    result["prior_poll_started_after_1s"] = sum(v["ack_to_prior_read_start"] >= 1000 for v in values)
+    result["prior_poll_started_after_2s"] = sum(v["ack_to_prior_read_start"] >= 2000 for v in values)
+    return result
+
+
 def summarize(captures, *, field=None, field_trace=None):
     rows, networks = [], []
     for batch in captures:
@@ -216,6 +237,7 @@ def summarize(captures, *, field=None, field_trace=None):
     values = [measure(r) for r in rows]
     result = dict(
         turns=len(rows),
+        sampled_timing=_sampled_timing([v for r, v in zip(rows, values, strict=True) if "sample" in r]),
         budget=_latency_budget(values),
         poll_start_740_to_900_ms=_read_windows(rows),
         turns_with_join=sum("early_join_ms" in r["metrics"] for r in rows),
