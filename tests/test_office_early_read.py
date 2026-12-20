@@ -263,6 +263,99 @@ class EarlyReadTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.wrap_future(slot[2])
         return slot
 
+    def enable_advice(self):
+        encoded = json.dumps(self.policy, sort_keys=True, separators=(",", ":")).encode()
+        marker = self.binding.with_name("office-lamp-advice.txt")
+        marker.write_bytes(b"advice-v1 " + hashlib.sha256(encoded).hexdigest().encode())
+        return marker
+
+    async def offered(self):
+        await self.prepare()
+        for _ in range(300):
+            if self.mod._early_read.advice is not None:
+                return self.mod._early_read.advice[-1]
+            await asyncio.sleep(.005)
+        self.fail("no early model offer")
+
+    async def test_advice_is_read_only_and_requires_a_real_claim_before_consumption(self):
+        self.enable_advice()
+        with patch.object(self.history, "begin", wraps=self.history.begin) as begin:
+            outcome = await self.offered()
+            await asyncio.wrap_future(outcome)
+            begin.assert_not_called()
+            self.score.assert_called_once()
+            self.assertEqual(self.score.call_args.args[2], self.state["messages"][-1].content)
+            reply = await self.mw.awrap_model_call(self.req, None)
+            begin.assert_called_once()
+        self.assertIn("desk", reply.result[0].content)
+        self.assertIn("advice_overlap_ms", reply.result[0].response_metadata["office_room_timing"])
+        self.score.assert_called_once()
+        self.assertIsNone(self.mod._early_read.advice)
+        self.send.assert_not_called()
+
+    async def test_advice_rejects_changed_history_even_when_snapshot_matches(self):
+        self.enable_advice()
+        await asyncio.wrap_future(await self.offered())
+        with patch.object(self.mod, "current_room_history", return_value=({}, "later")):
+            reply = await self.mw.awrap_model_call(self.req, None)
+        self.assertEqual(self.score.call_count, 2)
+        self.assertEqual(self.score.call_args.kwargs["latest"], "later")
+        self.assertNotIn("advice_overlap_ms", reply.result[0].response_metadata["office_room_timing"])
+        self.send.assert_not_called()
+
+    async def test_disabling_advice_drops_prepared_result_and_preserves_regular_score(self):
+        marker = self.enable_advice()
+        await asyncio.wrap_future(await self.offered())
+        marker.write_bytes(marker.read_bytes() + b"x")
+        reply = await self.mw.awrap_model_call(self.req, None)
+        self.assertEqual(self.score.call_count, 2)
+        self.assertNotIn("advice_overlap_ms", reply.result[0].response_metadata["office_room_timing"])
+        self.send.assert_not_called()
+
+    async def test_advice_failure_is_not_retried_or_reused(self):
+        self.enable_advice()
+        self.score.side_effect = ValueError("bad response")
+        outcome = await self.offered()
+        with self.assertRaises(ValueError):
+            await asyncio.wrap_future(outcome)
+        reply = await self.mw.awrap_model_call(self.req, None)
+        self.assertNotIn("desk", reply.result[0].content)
+        self.score.assert_called_once()
+        self.send.assert_not_called()
+
+    async def test_no_advice_if_another_handler_claimed_the_turn(self):
+        self.enable_advice()
+        await asyncio.wrap_future(await self.offered())
+        self.history.begin(self.policy, "message", self.state["messages"][-1].content)
+        reply = await self.mw.awrap_model_call(self.req, None)
+        self.assertIn("已受理", reply.result[0].content)
+        self.assertIsNone(self.mod._early_read.advice)
+        self.score.assert_called_once()
+        self.send.assert_not_called()
+
+    async def test_drain_while_scoring_invalidates_an_inflight_offer(self):
+        self.enable_advice()
+        control = SimpleNamespace(drain_requested=False)
+        self.runtime.control = control
+        go = threading.Event()
+        original = self.score.return_value
+
+        def score(*args, **kwargs):
+            self.assertTrue(go.wait(timeout=4))
+            return original
+
+        def stop(*args, **kwargs):
+            control.drain_requested = True
+            go.set()
+
+        self.score.side_effect = score
+        await self.offered()
+        with patch.object(self.mod, "_schedule_identity", side_effect=stop):
+            reply = await self.mw.awrap_model_call(self.req, None)
+        self.assertNotIn("desk", reply.result[0].content)
+        self.score.assert_called_once()
+        self.send.assert_not_called()
+
     def enable_identity(self):
         self.policy.update(host="127.0.0.1", port=18770, service_key="test")
         self.binding.write_text(json.dumps(self.policy), encoding="utf8")
