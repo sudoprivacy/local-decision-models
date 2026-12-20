@@ -74,6 +74,44 @@ def test_checkpoint_report_does_not_accept_missing_mandatory_input_coverage():
         summarize([data], history)
 
 
+def with_memory():
+    data, history = evidence()
+    row = data["records"][0]
+    row["activity"].insert(0, [-10, 1] + [0] * 9)
+    row["activity"].append([310, 2, 0, 3100000, 620000000, 1, 0, 0, 0, 0, 0])
+    row["memory"] = [[-10, 300, 2000, 5000, 700, 95], [0, 310, 2000, 5000, 710, 95],
+                     [310, 740, 1900, 5100, 820, 93]]
+    return data, history
+
+
+def test_memory_counters_allow_a_trimmed_working_set_and_report_bracketing_error():
+    data, history = with_memory()
+    group = summarize([data], history)["entry_memory"]["first_in_browser"]
+    assert group == dict(count=1, max_bracket_extra_ms=22, medians=dict(
+        entry_ms=300, bracket_extra_ms=22, page_faults=440, initial_working_set_kib=2000,
+        working_set_delta_kib=-100, private_delta_kib=100, available_mib=700, memory_load_percent=95))
+    data, history = evidence()
+    assert "entry_memory" not in summarize([data], history)
+
+
+def test_continuous_and_separated_queries_keep_their_own_counters():
+    from scripts.report_office_entry_activity import _memory_groups
+
+    data, _ = with_memory()
+    data["records"].extend([dict(data["records"][0], prior_idle_ms=t) for t in (1500, 120000, 3000)])
+    groups = _memory_groups([data])
+    assert {k: r["count"] for k, r in groups.items()} == dict(first_in_browser=1, follow_up=2, after_120s=1)
+
+
+@pytest.mark.parametrize("i,j,value", [(0, 0, -5), (1, 1, 299), (1, 0, -10), (2, 5, 101),
+                                         (2, 1, True), (1, 4, -1), (2, 0, 200)])
+def test_bad_memory_trace_cannot_support_a_breakdown(i, j, value):
+    data, history = with_memory()
+    data["records"][0]["memory"][i][j] = value
+    with pytest.raises(ValueError, match="memory"):
+        summarize([data], history)
+
+
 @pytest.mark.parametrize("change", [dict(collection_end_before_entry_ms=3010), dict(collection_count_3s=0),
                                     dict(collection_generation=3), dict(collection_longest_ms=True)])
 def test_bad_observation_is_rejected(change):

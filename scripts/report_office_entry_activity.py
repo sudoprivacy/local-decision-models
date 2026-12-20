@@ -148,6 +148,54 @@ def _checkpoint_activity(row, events, steps):
     return items
 
 
+def _entry_memory(row):
+    """Bracket Enter and plugin entry with readings of the same web process.
+
+    The Windows counter includes soft faults. It cannot measure disk waits.
+    Page counts may fall as the system trims the working set.
+    """
+    points = row["memory"]
+    if not isinstance(points, list) or not points:
+        raise ValueError("missing memory readings")
+    costs = {p[0]: p[1] for p in row["activity"]}
+    previous = None
+    for p in points:
+        if (not isinstance(p, list) or len(p) != 6 or any(type(n) is not int for n in p)
+                or min(p[1:]) < 0 or p[5] > 100 or p[0] not in costs
+                or (previous and (p[0] <= previous[0] or p[1] < previous[1]))):
+            raise ValueError("invalid memory reading")
+        previous = p
+    start = next((p for p in reversed(points) if p[0] + costs[p[0]] <= 0), None)
+    entry = _ms(row, "entry_ms")
+    end = next((p for p in points if p[0] >= entry), None)
+    if start is None or end is None:
+        raise ValueError("memory counter did not bracket entry")
+    return dict(entry_ms=entry, bracket_extra_ms=-start[0] + end[0] + costs[end[0]] - entry,
+                page_faults=end[1] - start[1], initial_working_set_kib=start[2],
+                working_set_delta_kib=end[2] - start[2], private_delta_kib=end[3] - start[3],
+                available_mib=start[4], memory_load_percent=start[5])
+
+
+def _memory_groups(captures):
+    groups = {}
+    for batch in captures:
+        for index, row in enumerate(batch["records"]):
+            if "memory" not in row:
+                continue
+            item = _entry_memory(row)
+            # The legacy field name describes Enter-to-Enter separation.
+            # It includes the preceding response, not just idle time.
+            key = "first_in_browser"
+            if index:
+                key = "after_120s" if _ms(row, "prior_idle_ms") >= 120_000 else "follow_up"
+            elif row.get("prior_idle_ms") is not None:
+                raise ValueError("unexpected initial gap")
+            groups.setdefault(key, []).append(item)
+    return {name: dict(count=len(rows), max_bracket_extra_ms=max(r["bracket_extra_ms"] for r in rows),
+                       medians={k: median(r[k] for r in rows) for k in rows[0]})
+            for name, rows in groups.items()}
+
+
 def summarize(captures, workflow):
     captures = list(captures)
     query_summary(captures, workflow=workflow)
@@ -169,11 +217,15 @@ def summarize(captures, workflow):
         item["input_ms"] = item.pop("duration_ms")
         items.append(item)
     longest = max(items, key=lambda item: item["input_ms"])
-    return dict(count=len(items), stages=stages, median_input_ms=median(v["input_ms"] for v in items),
-                max_measurement_gap_ms=max(v["gap_ms"] for v in items),
-                deferred=_deferred(row for cap in captures for row in cap['records']),
-                monitored_turns=sum("gc_overlap_ms" in v for v in items),
-                longest_input_interval={k: round(v, 2) for k, v in longest.items()})
+    summary = dict(count=len(items), stages=stages, median_input_ms=median(v["input_ms"] for v in items),
+                   max_measurement_gap_ms=max(v["gap_ms"] for v in items),
+                   deferred=_deferred(row for cap in captures for row in cap['records']),
+                   monitored_turns=sum("gc_overlap_ms" in v for v in items),
+                   longest_input_interval={k: round(v, 2) for k, v in longest.items()})
+    memory = _memory_groups(captures)
+    if memory:
+        summary["entry_memory"] = memory
+    return summary
 
 
 def main():
