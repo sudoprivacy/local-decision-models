@@ -574,6 +574,137 @@ class EarlyReadTests(unittest.IsolatedAsyncioTestCase):
         return self.mw.prepare_read_before_history(
             self.cfg["user"], self.cfg["thread_id"], last.id, last.content, self.cfg["model"])
 
+    def start_live(self):
+        marker = self.enable_history_read()
+        marker.write_bytes(marker.read_bytes().replace(b"history-v1 ", b"live-v1 "))
+        close = self.start_history_read()
+        self.assertTrue(callable(close))
+        self.addCleanup(close)
+        return marker, close
+
+    async def test_ready_observation_uses_the_active_graph_before_model_entry(self):
+        self.runtime.stream_writer = Mock()
+        self.start_live()
+        await asyncio.wrap_future(self.mod._early_read.pending.future)
+        self.runtime.stream_writer.assert_not_called()
+        await self.mw.abefore_agent(self.state, self.runtime)
+        await asyncio.sleep(0)
+        self.runtime.stream_writer.assert_called_once_with({"kind": "device_progress", "stage": "state_read"})
+        self.score.assert_not_called()
+        self.mw.prepare_read_before_recall(self.state, self.runtime)
+        await self.mw.abefore_model(self.state, self.runtime)
+        reply = await self.mw.awrap_model_call(self.req, None)
+        timings = reply.result[0].response_metadata["office_room_timing"]
+        self.assertGreaterEqual(timings["live_read_lag_ms"], 0)
+        self.assertGreaterEqual(timings["graph_read_lead_ms"], 0)
+        self.runtime.stream_writer.assert_called_once()
+        self.read.assert_called_once()
+        self.vote.assert_called_once()
+        self.score.assert_called_once()
+        self.send.assert_not_called()
+
+    async def test_worker_read_announces_on_the_owning_loop_during_recall(self):
+        owner = threading.get_ident()
+        seen = asyncio.Event()
+        release = threading.Event()
+        original = self.read.side_effect
+
+        def slow(*args, **kwargs):
+            assert release.wait(3)
+            return original(*args, **kwargs)
+
+        def writer(data):
+            self.assertEqual(owner, threading.get_ident())
+            self.assertEqual(data, {"kind": "device_progress", "stage": "state_read"})
+            seen.set()
+
+        self.read.side_effect = slow
+        self.runtime.stream_writer = Mock(side_effect=writer)
+        self.start_live()
+        try:
+            self.mw.prepare_read_before_recall(self.state, self.runtime)
+            self.runtime.stream_writer.assert_not_called()
+        finally:
+            release.set()
+        await asyncio.wait_for(seen.wait(), 2)
+        self.score.assert_not_called()
+        await self.mw.abefore_model(self.state, self.runtime)
+        await self.mw.awrap_model_call(self.req, None)
+        self.runtime.stream_writer.assert_called_once()
+        self.read.assert_called_once()
+        self.send.assert_not_called()
+
+    async def test_live_notice_expires_on_release_change_or_cancellation(self):
+        for case in ("release", "discard", "actor", "thread", "text", "model", "marker", "drain", "binding"):
+            with self.subTest(case=case):
+                self.runtime.control = SimpleNamespace(drain_requested=False)
+                self.runtime.stream_writer = Mock()
+                marker, close = self.start_live()
+                await asyncio.wrap_future(self.mod._early_read.pending.future)
+                state = dict(messages=list(self.state["messages"]))
+                await self.mw.abefore_agent(state, self.runtime)
+                try:
+                    with patch.dict(self.cfg):
+                        if case == "release":
+                            close()
+                        elif case == "discard":
+                            self.mod._early_read.discard(self.runtime.control)
+                        elif case == "actor":
+                            self.cfg["user"] = "another"
+                        elif case == "thread":
+                            self.cfg["thread_id"] = "another"
+                        elif case == "text":
+                            state["messages"] = [self.mod.HumanMessage(id="message", content="different")]
+                        elif case == "model":
+                            self.cfg["model"] = "provider/other"
+                        elif case == "marker":
+                            marker.unlink()
+                        elif case == "binding":
+                            self.binding.write_text(json.dumps({**self.policy, "extra": 1}), encoding="utf8")
+                        else:
+                            self.runtime.control.drain_requested = True
+                        await asyncio.sleep(0)
+                        self.runtime.stream_writer.assert_not_called()
+                finally:
+                    self.binding.write_text(json.dumps(self.policy), encoding="utf8")
+                    close()
+        self.send.assert_not_called()
+
+    async def test_live_writer_failure_or_queued_callback_keeps_the_normal_route(self):
+        self.runtime.stream_writer = Mock(side_effect=[RuntimeError("writer closed"), None])
+        self.start_live()
+        await asyncio.wrap_future(self.mod._early_read.pending.future)
+        self.mw.prepare_read_before_recall(self.state, self.runtime)
+        await asyncio.sleep(0)
+        self.runtime.stream_writer.assert_called_once()
+        await self.mw.abefore_model(self.state, self.runtime)
+        result = await self.mw.awrap_model_call(self.req, None)
+        self.assertNotIn("live_read_lag_ms", result.result[0].response_metadata["office_room_timing"])
+        self.assertEqual(self.runtime.stream_writer.call_count, 2)
+        self.send.assert_not_called()
+
+    async def test_real_graph_reports_read_while_other_middleware_still_has_the_turn(self):
+        observed = asyncio.Event()
+
+        class WaitForObservation(self.mod.AgentMiddleware):
+            async def abefore_model(self, state, runtime):
+                await asyncio.wait_for(observed.wait(), 3)
+
+        graph = create_agent(self.model, middleware=[WaitForObservation(), self.mw])
+        self.start_live()
+        await asyncio.wrap_future(self.mod._early_read.pending.future)
+        notices = []
+        async for part in graph.astream(self.state, {"configurable": self.cfg}, stream_mode="custom"):
+            if part.get("kind") == "device_progress":
+                notices.append(part["stage"])
+                self.score.assert_not_called()
+                observed.set()
+        self.assertEqual(notices, ["state_read"])
+        self.score.assert_called_once()
+        self.vote.assert_called_once()
+        self.read.assert_called_once()
+        self.send.assert_not_called()
+
     async def test_history_read_waits_for_the_real_graph_before_advice(self):
         self.enable_history_read()
         close = self.start_history_read()

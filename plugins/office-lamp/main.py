@@ -2140,7 +2140,7 @@ def _prepare_read(context, actor, thread, message, text, ref, observed, history_
     request, policy = checked
     timings, server = {}, {}
     if history_policy is not None:
-        if history_policy != policy or not _history_read_enabled(policy):
+        if history_policy != policy or not _history_read_mode(policy):
             return None
         timings["before_history"] = 1
     started = time.perf_counter()
@@ -2187,7 +2187,7 @@ def _advice_enabled(policy):
         return False
 
 
-def _history_read_enabled(policy):
+def _history_read_mode(policy):
     """The local trial only applies to this exact registration, for at most ten minutes."""
     path = Path(os.environ.get("MOSSWORK_LAMP_BINDING", str(Path.home() / ".mosswork/office-lamp-binding.json")))
     flag = path.with_name("office-lamp-history-read.txt")
@@ -2196,7 +2196,11 @@ def _history_read_enabled(policy):
             return False
         encoded = json.dumps(policy, sort_keys=True, separators=(",", ":")).encode()
         with flag.open("rb") as stream:
-            return stream.read(80) == b"history-v1 " + hashlib.sha256(encoded).hexdigest().encode()
+            marker = stream.read(96)
+        digest = hashlib.sha256(encoded).hexdigest().encode()
+        if marker == b"live-v1 " + digest:
+            return "live"
+        return "history" if marker == b"history-v1 " + digest else False
     except (OSError, ValueError, TypeError):
         return False
 
@@ -2221,6 +2225,8 @@ class _EarlyRead:
         self.slot = None
         self.pending = None
         self.graph_notice = None
+        self.live_slot = None
+        self.live_lag_ms = None
         self.advice = None
 
     def before_history(self, context, actor, thread, message, text, ref):
@@ -2228,8 +2234,10 @@ class _EarlyRead:
         if context is None or not message or not ref or employee_text(text) != text or not text:
             return None
         policy = _load_binding()
-        if (not policy or actor != policy["actor"] or thread != policy["thread"]
-                or not _history_read_enabled(policy)):
+        if not policy or actor != policy["actor"] or thread != policy["thread"]:
+            return None
+        mode = _history_read_mode(policy)
+        if not mode:
             return None
         loop = asyncio.get_running_loop()
         with self.lock:
@@ -2241,7 +2249,8 @@ class _EarlyRead:
                 future = pool.submit(copy_context().run, _prepare_read, context, actor, thread,
                                      message, text, ref, observed, policy)
                 pending = SimpleNamespace(context=context, actor=actor, thread=thread, message=message,
-                                          text=text, ref=ref, pool=pool, future=future, observed=observed)
+                                          text=text, ref=ref, pool=pool, future=future, observed=observed,
+                                          live=mode == "live")
                 self.pending = pending
                 close = partial(self._release, pending)
                 loop.call_later(3, close)
@@ -2257,6 +2266,7 @@ class _EarlyRead:
                 self.pending = None
             if self.slot and self.slot[2] is pending.future:
                 self.slot = None
+                self.live_slot = None
                 self.graph_notice = None
                 self.advice = None
         pending.pool.shutdown(wait=False)
@@ -2265,6 +2275,7 @@ class _EarlyRead:
         with self.lock:
             if self.slot and self.slot[0] is control:
                 self.slot = None
+                self.live_slot = None
                 self.graph_notice = None
                 self.advice = None
 
@@ -2304,6 +2315,9 @@ class _EarlyRead:
                                          str(cfg["thread_id"]), last.id, text, cfg.get("model"), observed)
                 self.slot = control, last.id, future, observed
                 self.graph_notice = None
+                self.live_lag_ms = None
+                watch = self.slot if pending is not None and pending.live else None
+                self.live_slot = watch
                 self.advice = None
                 loop.call_later(3, self.discard, control)
                 # The single worker continues only after the read and scene
@@ -2311,6 +2325,19 @@ class _EarlyRead:
                 pool.submit(copy_context().run, self._offer, self.slot, tuple(messages[:-1]))
             finally:
                 pool.shutdown(wait=False)
+        if watch is not None and callable(getattr(runtime, "stream_writer", None)):
+            # Observe the worker only from the authenticated graph's event loop.
+            # Capture graph context here, not the worker's pre-history context.
+            announce = partial(self.report_before_model, context, state, runtime, live=watch)
+            graph = copy_context()
+
+            def ready(_):
+                try:
+                    loop.call_soon_threadsafe(announce, context=graph)
+                except RuntimeError:
+                    pass  # The owner has already closed the loop.
+
+            observed.add_done_callback(ready)
 
     def _offer(self, slot, history):
         from . import lamp_review
@@ -2360,7 +2387,7 @@ class _EarlyRead:
                 and now - ready <= 1.0 and room_sample_current(snapshot)
                 and not getattr(control, "drain_requested", False))
 
-    def report_before_model(self, context, state, runtime):
+    def report_before_model(self, context, state, runtime, *, live=None):
         """Publish only a completed observation to this run's live graph writer.
 
         Never wait for a pending read here. The usual model hook remains the
@@ -2369,6 +2396,11 @@ class _EarlyRead:
         control = getattr(runtime, "control", None)
         with self.lock:
             slot = self.slot
+            if live is not None:
+                if slot is not live or self.live_slot is not live:
+                    return
+            elif slot is not None and slot[0] is control:
+                self.live_slot = None
             if (slot is None or slot[0] is not control or self.graph_notice is not None
                     or not slot[3].done() or not callable(getattr(runtime, "stream_writer", None))):
                 return
@@ -2382,7 +2414,9 @@ class _EarlyRead:
                     or cfg.get("mosswork_cron_occurrence") is not None):
                 return
             text = employee_text(last.content)
-            binding, model, original, _, _ = slot[3].result()
+            binding, model, original, _, ready_at = slot[3].result()
+            if live is not None and _history_read_mode(binding) != "live":
+                return
             if (text != original or str(cfg["user"]) != binding["actor"]
                     or str(cfg["thread_id"]) != binding["thread"]):
                 return
@@ -2401,13 +2435,17 @@ class _EarlyRead:
         # during the stream callback.
         now = time.perf_counter()
         with self.lock:
-            if self.slot is not slot or self.graph_notice is not None:
+            if (self.slot is not slot or self.graph_notice is not None
+                    or (live is not None and self.live_slot is not live)):
                 return
             self.graph_notice = now
+            if live is not None:
+                self.live_lag_ms = round(1000 * (now - ready_at))
         if not device_progress(request, "state_read"):
             with self.lock:
                 if self.slot is slot:
                     self.graph_notice = None
+                    self.live_lag_ms = None
 
     def notify_ready(self, request, policy, message, text, timings, entered):
         """Only the authenticated stream consumer can announce a completed read.
@@ -2419,8 +2457,10 @@ class _EarlyRead:
         with self.lock:
             if not self.slot or self.slot[0] is not control or self.slot[1] != message:
                 return
+            self.live_slot = None
             observed = self.slot[3]
             announced = self.graph_notice
+            lag = self.live_lag_ms
         try:
             if (not observed.done() or not registered_model(request, policy)
                     or not self._matches_notice(observed, request, policy, text, control, time.perf_counter())):
@@ -2430,6 +2470,8 @@ class _EarlyRead:
             return
         if announced is not None:
             timings["graph_read_lead_ms"] = round(1000 * (entered - announced))
+            if lag is not None:
+                timings["live_read_lag_ms"] = lag
             return
         timings["entry_read_notice_ms"] = round(1000 * (time.perf_counter() - entered))
         device_progress(request, "state_read")
@@ -2442,6 +2484,7 @@ class _EarlyRead:
             _, expected, future, observed = self.slot
             advice, self.advice = self.advice, None
             self.slot = None
+            self.live_slot = None
             self.graph_notice = None
         if message != expected or getattr(control, "drain_requested", False):
             return None
