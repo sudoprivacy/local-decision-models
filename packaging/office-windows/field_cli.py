@@ -8,7 +8,7 @@ import os
 import sqlite3
 import sys
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import ExitStack, closing, redirect_stderr, redirect_stdout
 from datetime import UTC, datetime
 from pathlib import Path
@@ -63,8 +63,19 @@ def ordered_check_enabled(registration, scope):
         return False
 
 
+def probe_during_names(registration, scope):
+    if not ordered_check_enabled(registration, scope):
+        return False
+    expected = ("udp-names-v1 " + scope).encode("ascii")
+    try:
+        with registration.with_name("lamp-identity.txt").open("rb") as stream:
+            return stream.read(len(expected) + 1) == expected
+    except OSError:
+        return False
+
+
 def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_ack_reader=None, late_scope=None,
-        on_power_ack=None, final_check=None, final_monitor=None, reserve_stream=None):
+        on_power_ack=None, final_check=None, final_monitor=None, reserve_stream=None, final_seed=None):
     if args[:1] == ["set-group-power"]:
         from group_lamp_power import GroupReservationBlocked, set_group_power
 
@@ -174,7 +185,14 @@ def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_a
             # identity probe, never a speculative read of the final lamp state.
             warm = reserve_stream is not None and final_check is not None
             pool = resources.enter_context(ThreadPoolExecutor(max_workers=2 if warm else 1))
-            probe = pool.submit(final_monitor.prepare_power_reader)
+            # Require the same initial reader, e.g. a prior settlement must not
+            # consume the first probe and leave this one for a different read.
+            if final_seed is not None and final_seed[0] is reader:
+                probe = final_seed[1]
+            else:
+                if final_seed is not None:
+                    final_seed[1].result()  # A rejected probe must not turn into a retry.
+                probe = pool.submit(final_monitor.prepare_power_reader)
             if warm:
                 prepared_check = resources.enter_context(reserve_stream(reader, pool))
             original = field._reader
@@ -184,6 +202,8 @@ def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_a
                 field._reader = original
                 if selected != policy or not group_enrolled():
                     raise ValueError("Registration changed during the final probe")
+                # Revalidate identity, network and the original 250 ms deadline.
+                # This is only a reader. The final state is always queried live.
                 result = final_monitor.consume_power_reader(probe.result())
                 if not group_enrolled():
                     raise ValueError("Registration changed after the final probe")
@@ -193,6 +213,9 @@ def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_a
             resources.callback(setattr, field, "_reader", original)
             field._reader = consume
         before = read(reader, policy, initial=True)
+        if changing and final_seed is not None:
+            # Surface any failure before the native executor reserves the write.
+            final_seed[1].result()
         check_pending = changing and final_check is not None
         return before
 
@@ -351,9 +374,16 @@ def serve(field, archive, expected, registration):
             raise ValueError("Invalid initial discovery scope")
         options["first_window"] = window
         del window, initial
-    with RegisteredGatewayMonitor(config, track_interfaces=True, **options) as monitor:
+    with (RegisteredGatewayMonitor(config, track_interfaces=True, **options) as monitor,
+          ThreadPoolExecutor(max_workers=1) as identity_pool):
         options.clear()
         pending_probe = prepared = None
+        outstanding = None
+
+        def verify_identity():
+            if not approval_active(enrollment) or json.loads(registration.read_bytes()) != enrollment:
+                raise ValueError("Enrollment changed")
+            return monitor.prepare_power_reader()
 
         def reader(policy):
             nonlocal prepared
@@ -377,24 +407,43 @@ def serve(field, archive, expected, registration):
                 if hashlib.sha256(archive.read_bytes()).hexdigest() != expected:
                     return 1
                 previous, pending_probe, prepared = pending_probe, None, None
-                if named and set(request) == {"prepare_gateway"}:
+                final_seed = None
+                if named and set(request) in ({"prepare_gateway"}, {"prepare_gateway", "alongside_names"}):
                     marker = request["prepare_gateway"]
                     if not isinstance(marker, str) or len(marker) != 32:
                         return 1
                     try:
+                        # Drain an abandoned probe before accepting another hint.
+                        # Never queue more than one or pass its result to a later turn.
+                        if outstanding is not None:
+                            if wait((outstanding,), timeout=6).not_done:
+                                raise ValueError("Unclaimed identity probe timed out")
+                            outstanding = None
                         if not approval_active(enrollment) or json.loads(registration.read_bytes()) != enrollment:
                             raise ValueError("Enrollment changed")
-                        pending_probe = (marker, monitor.prepare_power_reader())
+                        # Chain at most two independent probes. Out-of-order or
+                        # superseded hints can only start a fresh initial check.
+                        pair = (previous is not None and previous[2] is None
+                                and request.get("alongside_names") == previous[0]
+                                and marker != previous[0] and probe_during_names(registration, late_scope))
+                        # A marker acknowledges scheduling, never a successful check.
+                        if pair:
+                            outstanding = identity_pool.submit(verify_identity)
+                            pending_probe = marker, previous[1], outstanding
+                        else:
+                            pending_probe = marker, monitor.prepare_power_reader(), None
                     except (ValueError, OSError, field.DomainError):
                         print(json.dumps([1, "", ""]), flush=True)
                     else:
                         print(json.dumps([0, marker, ""]), flush=True)
                     continue
                 # Only the immediately following matching command may consume
-                # the probe. The final pre-write check always uses a new reader.
+                # the probes. Each pre-write check uses a distinct reader.
                 if (previous and request.get("gateway_probe") == previous[0]
                         and request["args"][-5:-4] == ["set-power"]):
                     prepared = previous[1]
+                    if previous[2] is not None and probe_during_names(registration, late_scope):
+                        final_seed = prepared[2], previous[2]
                 out, trace = io.StringIO(), io.StringIO()
                 if not approval_active(config):
                     code = 1
@@ -420,7 +469,7 @@ def serve(field, archive, expected, registration):
                                 check, probe = final_lamp_state, monitor
                             code = run(field, request["args"], overlap_initial_read=named,
                                        group_enrolled=active if named else None,
-                                       final_check=check, final_monitor=probe,
+                                       final_check=check, final_monitor=probe, final_seed=final_seed,
                                        after_ack_reader=LampReadback if named else None,
                                        late_scope=late_scope,
                                        on_power_ack=emit_ack if named and "observe_power" in request else None)

@@ -101,6 +101,7 @@ def office(tmp_path, monkeypatch, request):
                                      group_enrolled=lambda: cfg["expires_at"] > time.time(),
                                      final_check=final_lamp_state if mode & 2 else None,
                                      final_monitor=turn_monitor if mode & 1 else None,
+                                     final_seed=getattr(turn, "final_seed", None),
                                      reserve_stream=reserve_lamp_stream if mode & 4 else None,
                                      after_ack_reader=LampReadback, on_power_ack=getattr(turn, "on_ack", None))
             return subprocess.CompletedProcess(command, code, out.getvalue().encode(), trace.getvalue().encode())
@@ -1066,3 +1067,44 @@ def test_late_group_guard_rolls_back_whole_new_group(late_turn, monkeypatch, fau
         assert db.execute("SELECT count(*) FROM lamp_power_groups").fetchone() == (1,)
         if db.execute("SELECT 1 FROM sqlite_master WHERE name='late_group_observations'").fetchone():
             assert db.execute("SELECT count(*) FROM late_group_observations").fetchone() == (0,)
+
+
+@pytest.mark.parametrize("office", [3], indirect=True)
+@pytest.mark.parametrize("case", ["match", "reread", "revoked", "stale", "changed", "failed"])
+def test_prepared_final_identity_still_requires_live_reads_and_current_grant(office, monkeypatch, case):
+    gateway, turn, legacy, _ = office
+    gateway.nodes[0]["params"]["p"] = False
+    first, second = gateway.reader(), gateway.reader()
+    from concurrent.futures import Future
+
+    prepared = Future()
+    if case == "failed":
+        prepared.set_exception(ValueError("Identity changed"))
+    else:
+        prepared.set_result(second)
+    turn.final_seed = (first, prepared)
+    monkeypatch.setattr(legacy.field, "_reader", lambda _: gateway.reader() if case == "reread" else first)
+    original = turn.monitor.consume_power_reader
+    seen = []
+
+    def consume(reader):
+        seen.append(reader is second)
+        if case == "revoked":
+            legacy.config["expires_at"] = 0
+        if case == "stale":
+            raise ValueError("Changed gateway")
+        if case == "changed":
+            gateway.nodes[0]["params"]["p"] = True
+        return original(reader)
+
+    monkeypatch.setattr(turn.monitor, "consume_power_reader", consume)
+    command = ("one", "打开测试灯", False, "turn_on")
+    result = turn(*command)
+    assert seen == ([] if case == "failed" else [case != "reread"])
+    assert turn.monitor.started == int(case == "reread")
+    expected = case in ("match", "reread")
+    assert (result["executed"] is True) == expected
+    assert gateway.mock_commands_sent == int(expected)
+    if expected:
+        assert turn(*command) == result
+        assert gateway.mock_commands_sent == len(seen) == 1

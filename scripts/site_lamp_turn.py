@@ -557,15 +557,17 @@ class PowerIdentity:
         self.monitor = monitor
         encoded = json.dumps(enrollment, sort_keys=True, separators=(",", ":")).encode()
         self.expected = b"udp-v1 " + hashlib.sha256(encoded).hexdigest().encode()
+        self.with_names = b"udp-names-v1 " + hashlib.sha256(encoded).hexdigest().encode()
         self.setting = config_path.with_name("lamp-identity.txt")
         self.lock = threading.Lock()
         self.slot = None
 
-    def enabled(self):
+    def enabled(self, *, alongside_names=False):
         # Bind this local opt-in to exactly one active enrollment.
         try:
             with self.setting.open("rb") as stream:
-                return stream.read(len(self.expected) + 1) == self.expected
+                mode = stream.read(len(self.with_names) + 1)
+                return mode == self.with_names or (not alongside_names and mode == self.expected)
         except OSError:
             return False
 
@@ -617,6 +619,9 @@ class PowerIdentity:
 
         prepared, marker = pair
         reader = self.monitor.consume_power_reader(prepared)
+        if self.enabled(alongside_names=True):
+            return self.worker.probe_while_reading(
+                partial(named_lamps, reader=reader), target, previous=marker)
         return named_lamps(target, reader=reader), marker
 
 

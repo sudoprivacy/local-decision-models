@@ -28,7 +28,10 @@ root = Path(__file__).parent
 probe = None
 for line in sys.stdin:
     frame = json.loads(line)
-    if set(frame) == {"prepare_gateway"}:
+    if set(frame) in ({"prepare_gateway"}, {"prepare_gateway", "alongside_names"}):
+        if "alongside_names" in frame:
+            assert frame["alongside_names"] == probe and frame["prepare_gateway"] != probe
+            (root / "second").touch()
         probe = frame["prepare_gateway"]
         (root / "probe").touch()
         print(json.dumps([0, probe, ""]), flush=True)
@@ -118,11 +121,15 @@ def bridge(root, mode, *, monitor=None):
             thread.join()
 
 
-def test_hint_never_contains_or_authorizes_an_operation(tmp_path, monkeypatch):
+@pytest.mark.parametrize("alongside", [False, True])
+def test_hint_never_contains_or_authorizes_an_operation(tmp_path, monkeypatch, alongside):
     monitor = Mock(config={"gateway_identity": "bound"})
     live_names = Mock(return_value={"lamps": [dict(name="筒灯", online=True, bound=True)]})
     monkeypatch.setattr("site_lamp_status.named_lamps", live_names)
     with bridge(tmp_path, "probe", monitor=monitor) as send:
+        if alongside:
+            path = tmp_path / "lamp-identity.txt"
+            path.write_bytes(path.read_bytes().replace(b"udp-v1 ", b"udp-names-v1 "))
         for invalid in (dict(auth="no"), dict(thread="other"), dict(actor="other"), dict(message=""),
                         dict(message="cron:01"), dict(advice={}), dict(target_handle="private")):
             assert send.hint(**invalid)[0] == 403
@@ -136,11 +143,13 @@ def test_hint_never_contains_or_authorizes_an_operation(tmp_path, monkeypatch):
             assert response.status == 403
         monitor.consume_power_reader.assert_not_called()
         live_names.assert_not_called()
+        assert not (tmp_path / "second").exists()
         assert not (tmp_path / "writes").exists()
         with send() as response:
             assert response.status == 200 and response.getheader("X-Office-Power-Ack") == "1"
             assert json.loads(response.read())["executed"] is True
         assert (tmp_path / "writes").read_text() == "1"
+        assert (tmp_path / "second").exists() is alongside
         monitor.consume_power_reader.assert_called_once_with(monitor.prepare_power_reader.return_value)
         live_names.assert_called_once_with({"gateway_identity": "bound", "interface": None,
                                             "read_nodes": [{"gateway_identity": "bound"}]},

@@ -131,10 +131,18 @@ def probe_worker(tmp_path, monkeypatch, request):
             def reader(self): return "fresh"
             def prepare_power_reader(self):
                 (root / "started").touch()
+                if (root / "gate").exists():
+                    import time
+                    for _ in range(250):
+                        if (root / "first-read").exists():
+                            break
+                        time.sleep(.01)
+                    else:
+                        raise ValueError("The pipe waited before handing off the initial read")
                 if (root / "fail").exists(): raise ValueError("mismatch")
-                return "probe"
+                return (None, None, object())
             def consume_power_reader(self, prepared):
-                return prepared
+                return prepared[2]
         def run(field, args, **kw):
             assert sys.stdin.readline().strip() == "fixture-secret"
             if isinstance(kw.get("final_monitor"), Monitor):
@@ -144,7 +152,14 @@ def probe_worker(tmp_path, monkeypatch, request):
             if kw.get("final_check") is object:
                 (root / "single-stream").touch()
             policy = SimpleNamespace(gateway_identity=args[-1])
-            print(json.dumps([field._reader(policy), field._reader(policy)]))
+            initial = field._reader(policy)
+            pair = kw.get("final_seed")
+            if pair is not None and pair[0] is initial:
+                (root / "first-read").touch()
+                assert pair[1].result()[2] is not initial
+                print(json.dumps(["probe", "independent"]))
+            else:
+                print(json.dumps([initial if isinstance(initial, str) else "probe", field._reader(policy)]))
             return 0
         field_cli.run = run
         field = SimpleNamespace(_reader=lambda _: "outside", DomainError=RuntimeError)
@@ -254,4 +269,38 @@ def test_invalid_grant_or_gateway_probe_stops_before_command(probe_worker, tmp_p
         (tmp_path / failure).touch()
     with pytest.raises(ValueError, match="Unverified"):
         worker.probe_while_reading(str, 1)
+    assert worker.process is None
+
+
+@pytest.mark.parametrize("case", ["match", "wrong", "expired_option", "no_ordered", "third", "wrong_receiver"])
+def test_second_identity_is_independent_bound_and_disposable(probe_worker, tmp_path, case):
+    worker, run = probe_worker
+    cfg = json.loads((tmp_path / "grant.json").read_bytes())
+    scope = hashlib.sha256(json.dumps(cfg, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    option = tmp_path / "lamp-identity.txt"
+    option.write_text("udp-names-v1 " + scope)
+    if case != "no_ordered":
+        (tmp_path / "lamp-transport.txt").write_text("ordered-v1 " + scope)
+    first = worker.probe_while_reading(str, 1)[1]
+    if case == "match":
+        (tmp_path / "gate").touch()
+    _, second = worker.probe_while_reading(str, 2, previous="different" if case == "wrong" else first)
+    assert first and second and first != second
+    if case == "expired_option":
+        option.write_text("udp-v1 " + scope)
+    if case == "third":
+        second = worker.probe_while_reading(str, 3, previous=second)[1]
+    if case == "wrong_receiver":
+        assert run(first) == ["fresh", "fresh"]
+    else:
+        assert run(second) == ["probe", "independent" if case == "match" else "fresh"]
+    assert run(second) == ["fresh", "fresh"]
+
+
+def test_failed_unpaired_identity_closes_pipe_before_dispatch(probe_worker, tmp_path):
+    worker, _ = probe_worker
+    marker = worker.probe_while_reading(str, 1)[1]
+    (tmp_path / "fail").touch()
+    with pytest.raises(ValueError, match="Unverified"):
+        worker.probe_while_reading(str, 2, previous=marker)
     assert worker.process is None

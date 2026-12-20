@@ -85,7 +85,7 @@ class NativeFieldProcess:
         process.stdin.flush()
         return cls.reply(process, marker)
 
-    def probe_while_reading(self, read, target, *, elapsed=None):
+    def probe_while_reading(self, read, target, *, elapsed=None, previous=None):
         """Overlap independent identity checks on the enrolled private pipe."""
         if self.cli[-1] != NAMED_LAMP_RELEASE or not self.lock.acquire(blocking=False):
             return read(target), None
@@ -93,7 +93,11 @@ class NativeFieldProcess:
             if self.process is None or self.process.poll() is not None:
                 return read(target), None
             marker = secrets.token_hex(16)
-            frame = json.dumps({"prepare_gateway": marker}).encode() + b"\n"
+            payload = {"prepare_gateway": marker}
+            if previous is not None:
+                # Private pipe only. Never include credentials or command arguments.
+                payload["alongside_names"] = previous
+            frame = json.dumps(payload).encode() + b"\n"
             started = time.perf_counter()
 
             def probe():
