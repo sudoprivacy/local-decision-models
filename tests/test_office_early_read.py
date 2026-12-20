@@ -830,6 +830,108 @@ class EarlyReadTests(unittest.IsolatedAsyncioTestCase):
         self.score.assert_not_called()
         self.send.assert_not_called()
 
+    async def early_hint(self, fetch=None, *, cancel=None):
+        _, close, signal = await self.prepare_notice()
+        ticket = self.mod._early_read.pending.ticket
+        self.assertTrue(close.supports_history_hint)
+        self.assertTrue(close.arm_read_notice(
+            cancel or asyncio.Event(), offer_power=Mock(), recent_ids=fetch or (lambda: ("previous",))))
+        await asyncio.sleep(0)
+        signal.assert_called_once_with()
+        return ticket, close
+
+    async def hint_reply(self):
+        await self.mw.abefore_agent(self.state, self.runtime)
+        await self.mw.abefore_model(self.state, self.runtime)
+        response = await self.mw.awrap_model_call(self.req, None)
+        self.read.assert_called_once()
+        self.vote.assert_called_once()
+        self.send.assert_not_called()
+        return response.result[0].response_metadata["office_room_timing"]
+
+    async def test_ready_projection_prepares_only_advice_before_graph(self):
+        ticket, _ = await self.early_hint()
+        await asyncio.wrap_future(ticket.prefetch)
+        self.score.assert_called_once()
+        self.send.assert_not_called()
+        self.assertIsNone(self.mod._early_read.slot)
+        self.assertTrue(self.mod._can_prepare(self.policy, "message"))
+        costs = await self.hint_reply()
+        self.assertEqual(costs["score_before_graph"], 1)
+        self.assertEqual(costs["early_history_score"], 1)
+        self.score.assert_called_once()
+
+    async def test_pre_graph_hint_cannot_replace_canonical_history(self):
+        ticket, _ = await self.early_hint()
+        await asyncio.wrap_future(ticket.prefetch)
+        with patch.object(self.mod, "current_room_history", return_value=({}, "other")):
+            costs = await self.hint_reply()
+        self.assertEqual(self.score.call_count, 2)
+        self.assertEqual(self.score.call_args.kwargs["latest"], "other")
+        self.assertNotIn("early_history_score", costs)
+
+    async def test_missing_projection_falls_back_to_real_graph(self):
+        ticket, _ = await self.early_hint(lambda: ())
+        await asyncio.wrap_future(ticket.prefetch)
+        self.score.assert_not_called()
+        costs = await self.hint_reply()
+        self.assertNotIn("early_history_score", costs)
+        self.score.assert_called_once()
+
+    async def test_hint_requires_authenticated_power_stream(self):
+        _, close, _ = await self.prepare_notice()
+        fetch = Mock()
+        self.assertTrue(close.arm_read_notice(asyncio.Event(), recent_ids=fetch))
+        await asyncio.sleep(0)
+        fetch.assert_not_called()
+        self.score.assert_not_called()
+
+    async def hold_hint(self, cancel):
+        started, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+
+        def load():
+            started.set()
+            if not release.wait(4):
+                raise TimeoutError()
+            return ("previous",)
+
+        ticket, close = await self.early_hint(load, cancel=cancel)
+        self.assertTrue(await asyncio.to_thread(started.wait, 3))
+        return ticket, close, release
+
+    async def test_cancel_during_projection_cannot_start_score(self):
+        cancel = asyncio.Event()
+        ticket, _, release = await self.hold_hint(cancel)
+        cancel.set()
+        release.set()
+        await asyncio.wrap_future(ticket.prefetch)
+        self.score.assert_not_called()
+
+    async def test_unbound_projection_cannot_start_score(self):
+        ticket, close, release = await self.hold_hint(asyncio.Event())
+        close()
+        release.set()
+        await asyncio.wrap_future(ticket.prefetch)
+        self.score.assert_not_called()
+
+    async def test_projection_race_with_graph_does_not_duplicate_score(self):
+        ticket, _, release = await self.hold_hint(asyncio.Event())
+        await self.mw.abefore_agent(self.state, self.runtime)
+        release.set()
+        await asyncio.wrap_future(ticket.prefetch)
+        costs = await self.hint_reply()
+        self.assertEqual(costs["score_before_graph"], 0)
+        self.score.assert_called_once()
+
+    async def test_slow_projection_loses_to_real_graph(self):
+        ticket, _, release = await self.hold_hint(asyncio.Event())
+        costs = await self.hint_reply()
+        release.set()
+        await asyncio.wrap_future(ticket.prefetch)
+        self.assertNotIn("early_history_score", costs)
+        self.score.assert_called_once()
+
     async def test_stream_reports_before_history_once_and_graph_inherits(self):
         _, close, signal = await self.prepare_notice()
         cancel = asyncio.Event()

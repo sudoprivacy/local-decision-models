@@ -28,6 +28,7 @@ class PowerTurn:
         self.result = self.loop.create_future()
         self.expected = None
         self.confirmed = False
+        self.costs = {}
 
     def run(self, route, request, context):
         token = _current.set(self)
@@ -41,13 +42,24 @@ class PowerTurn:
             self.ack.set_result((name, goal))
 
 
-def acknowledge(policy, message, name, binding, goal):
+def acknowledge(policy, message, name, binding, goal, *, timings=None):
     """Called only for a positive ACK on the original direct absolute request."""
     turn = _current.get()
     if (turn is None or turn.expected is not None or not binding or type(goal) is not bool
             or turn.identity != (policy["actor"], policy["thread"], message)):
         return
     turn.expected = ("power", binding, not goal, goal)
+    # The original worker continues mutating its timings until readback.
+    # Copy only bounded duration counters that are already final at ACK.
+    if type(timings) is dict:
+        turn.costs = {
+            k: timings[k] for k in (
+                "room_read", "scene_catalog", "room_model", "graph_read_lead_ms",
+                "advice_overlap_ms", "early_join_ms", "prepared_wait_ms",
+                "after_scene_ms", "early_history_score", "score_before_graph",
+                "score_context_ms", "control_to_ack",
+            ) if type(timings.get(k)) is int and 0 <= timings[k] <= 120000
+        }
     try:
         turn.loop.call_soon_threadsafe(turn.signal, name, goal)
     except RuntimeError:
@@ -98,6 +110,7 @@ class DashboardPower:
             provisional = AIMessage(
                 content=f"网关已收到{'打开' if goal else '关闭'}「{name}」的指令，正在核对灯态。",
                 additional_kwargs={"office_power_ack_for": message},
+                response_metadata={"office_room_timing": ticket.costs},
             )
             try:
                 if ticket.offer(message, name, goal, ticket.result) is True:

@@ -120,6 +120,23 @@ class PowerDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(future.done())
         return future
 
+    async def test_ack_snapshots_only_numeric_timings_before_settlement(self):
+        p = self.mod
+        turn = p.power_delivery.PowerTurn(self.identity, self.offer, self.cancel)
+        timing = {"score_before_graph": 1, "room_model": 420, "early_history_score": True,
+                  "control_to_ack": -2, "content": "private", "room_read": 300000}
+        def signal(*args):
+            p.power_delivery.acknowledge(self.policy, "m", "吊灯", "bound", True, timings=timing)
+        turn.run(signal, None, None)
+        timing.update(room_model=12345)
+        self.assertEqual(turn.costs, {"score_before_graph": 1, "room_model": 420})
+        task = await self.start()
+        msg = (await task).result[0]
+        self.assertIn("control_to_ack", msg.response_metadata["office_room_timing"])
+        self.assertNotIn("office_room_timing", msg.content)
+        self.release.set()
+        await self.mw.power.wait()
+
     async def test_next_turn_waits_for_settlement_then_undo_sees_confirmed_change(self):
         future = await self.provisional()
         self.assertIsNone(self.mw.prepare_read_before_history("1", "room", "next", "恢复", "model"))

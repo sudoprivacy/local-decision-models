@@ -2360,6 +2360,7 @@ class _EarlyRead:
                     close.bind_read_notice = partial(self._bind_notice, pending)
                     close.arm_read_notice = partial(self._arm_notice, pending, loop)
                     close.supports_power_receipt = True
+                    close.supports_history_hint = pending.overlap
                 loop.call_later(3, close)
                 return close
             except BaseException:
@@ -2377,7 +2378,7 @@ class _EarlyRead:
             pending.ticket.signal = signal
             return True
 
-    def _arm_notice(self, pending, loop, cancel, *, offer_power=None):
+    def _arm_notice(self, pending, loop, cancel, *, offer_power=None, recent_ids=None):
         # Only the normalized, authenticated stream owns a cancellation event.
         if (asyncio.get_running_loop() is not loop or not isinstance(cancel, asyncio.Event)
                 or cancel.is_set()):
@@ -2389,6 +2390,8 @@ class _EarlyRead:
             if callable(offer_power):
                 pending.ticket.power = power_delivery.PowerTurn(
                     (pending.actor, pending.thread, pending.message), offer_power, cancel)
+                if pending.overlap and callable(recent_ids):
+                    pending.ticket.recent_ids = recent_ids
 
         def ready(_):
             try:
@@ -2422,6 +2425,15 @@ class _EarlyRead:
             if signal is not None and signal() is True:
                 # start() and this synchronous registration run on the owner loop.
                 pending.ticket.announced = now, round(1000 * (now - ready))
+                # A verified stream may supply a bounded hint from its own
+                # dashboard history. No message content or graph writer follows it.
+                if getattr(pending.ticket, "recent_ids", None) is not None:
+                    with self.lock:
+                        if self.pending is pending and not cancel.is_set():
+                            pending.ticket.prefetch = pending.pool.submit(
+                                copy_context().run, self._offer,
+                                (None, pending.message, pending.future, pending.observed),
+                                None, True, pending)
         except Exception:
             return  # The ordinary graph owns all failures and the final answer.
 
@@ -2493,18 +2505,20 @@ class _EarlyRead:
                 self.live_lag_ms = None
                 self.live_after_hook = False
                 self.dashboard_notice = False
-                ticket = pending.ticket if pending is not None and pending.live else None
+                ticket_hint = pending.ticket if pending is not None and pending.live else None
+                ticket = ticket_hint
                 if ticket is not None and ticket.announced is not None:
                     self.graph_notice, self.live_lag_ms = ticket.announced
                     self.dashboard_notice = True
                     ticket = None
                 self.live_slot = (ticket, copy_context(), context, state, runtime) if ticket is not None else None
-                self.advice = None
+                self.advice = getattr(ticket_hint, "advice", None)
                 loop.call_later(3, self.discard, control)
                 # The optional second worker can prepare read-only context
                 # after observation. Only a completed scene vote can delegate.
-                pool.submit(copy_context().run, self._offer, self.slot, tuple(messages[:-1]),
-                            pending is not None and pending.overlap)
+                if getattr(ticket_hint, "prefetch", None) is None:
+                    pool.submit(copy_context().run, self._offer, self.slot, tuple(messages[:-1]),
+                                pending is not None and pending.overlap)
             finally:
                 pool.shutdown(wait=False)
         if ticket is not None:
@@ -2526,8 +2540,20 @@ class _EarlyRead:
         _, graph, context, state, runtime = live
         graph.run(self.report_before_model, context, state, runtime, live=live)
 
-    def _offer(self, slot, history, overlap):
-        from . import lamp_review
+    def _owns_offer(self, slot, pending):
+        # Called under the slot lock. The exact same observation future
+        # follows the authenticated request across the graph hand-off.
+        if pending is None:
+            return self.slot is slot and not getattr(slot[0], "drain_requested", False)
+        if pending.ticket.power.cancel.is_set():
+            return False
+        if self.pending is pending:
+            return True
+        return (self.slot is not None and self.slot[2] is pending.future
+                and not getattr(self.slot[0], "drain_requested", False))
+
+    def _offer(self, slot, history, overlap, pending=None):
+        from . import lamp_review, room_power_history
 
         control, message, future, observed = slot
         if not isinstance(message, str) or not 1 <= len(message) <= 200 or message.startswith("cron:"):
@@ -2545,7 +2571,7 @@ class _EarlyRead:
             if not vote or vote.get("action") != "delegate":
                 return
         with self.lock:
-            if self.slot is not slot:
+            if not self._owns_offer(slot, pending):
                 return
         if (not isinstance(snapshot, dict) or getattr(control, "drain_requested", False)
                 or not _offer_enabled(policy, overlap) or not room_sample_current(snapshot)):
@@ -2554,9 +2580,19 @@ class _EarlyRead:
         # current history. This worker cannot create a database, claim a turn,
         # start a timer, dispatch a device command, or post a response.
         context_start = time.perf_counter()
+        if pending is not None:
+            ids = pending.ticket.recent_ids()
+            if (type(ids) is not tuple or not 0 < len(ids) <= 64
+                    or not all(type(i) is str and 0 < len(i) <= 200 for i in ids)
+                    or message in ids or len(set(ids)) != len(ids)):
+                return
         path = lamp_review._database().resolve(strict=True)
         with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0)) as db:
-            events, latest = current_room_history(policy, snapshot, message, history, connection=db)
+            if pending is None:
+                events, latest = current_room_history(policy, snapshot, message, history, connection=db)
+            else:
+                events, latest = room_power_history.observed(
+                    policy, message, dict.fromkeys(ids), history_bindings(policy, snapshot), connection=db)
         options = _score_options(policy, events, latest, room_capability_context(policy, text))
         context_end = time.perf_counter()
         prepared = future.result()
@@ -2574,16 +2610,23 @@ class _EarlyRead:
         outcome = Future()
         with self.lock:
             started = time.perf_counter()
-            if (self.slot is not slot or getattr(control, "drain_requested", False)
-                    or not 0 <= started - finished <= 1):
+            if not self._owns_offer(slot, pending) or not 0 <= started - finished <= 1:
                 return
-            self.advice = key, started, overlap, outcome
+            # take() still requires the actual graph, current registration,
+            # successful claim and exact score key recomputed from full history.
+            before_join = pending is not None and self.pending is pending
+            if before_join:
+                pending.ticket.advice = key, started, overlap, outcome
+            else:
+                self.advice = key, started, overlap, outcome
         try:
             result = score_initial_room(request, snapshot, text, vote, **options)
             outcome.set_result((result, time.perf_counter(), {
                 "score_context_ms": round(1000 * (context_end - context_start)),
                 "score_context_hidden_ms": round(1000 * max(0, min(context_end, finished) - context_start)),
                 "after_scene_ms": round(1000 * (started - finished)),
+                **({"early_history_score": 1, "score_before_graph": int(before_join)}
+                   if pending is not None else {}),
             }))
         except BaseException as exc:
             outcome.set_exception(exc)
@@ -4154,7 +4197,7 @@ def request_lamp(request, policy, message, history, text, *, recheck_open=False,
             device_progress(request, "power_ack")
             if (dashboard_power and absolute and not restoring and receipt_out is None
                     and not single_scene_power and not message.startswith("cron:")):
-                power_delivery.acknowledge(policy, message, name, history_binding, absolute_goal)
+                power_delivery.acknowledge(policy, message, name, history_binding, absolute_goal, timings=timings)
         raw = response.read(4097)
         timings["control_request"] = round((time.perf_counter() - control_started) * 1000)
         if response.status == 403:
