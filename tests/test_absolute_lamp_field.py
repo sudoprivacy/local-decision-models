@@ -128,6 +128,7 @@ def office(tmp_path, monkeypatch, request):
                 req["text"] += "。"
             if getattr(turn, "joint", False):
                 from types import SimpleNamespace
+
                 from site_lamp_turn import power_handlers
 
                 identity = SimpleNamespace(enabled=lambda **kw: True,
@@ -486,7 +487,9 @@ def test_change_between_initial_and_final_native_check_prevents_write(office, mo
 @pytest.mark.parametrize("case", ["immediate", "stale", "slow_notice", "slow_read", "drift", "wrong_node"])
 def test_joint_polling_keeps_ack_and_original_schedule(office, monkeypatch, initial, case):
     from types import SimpleNamespace
+
     import field_cli
+
     from ldm import yeelight_room as wire
 
     gw, turn, _, _ = office
@@ -1264,3 +1267,156 @@ def test_prepared_final_identity_still_requires_live_reads_and_current_grant(off
     if expected:
         assert turn(*command) == result
         assert gateway.mock_commands_sent == len(seen) == 1
+
+
+@pytest.mark.parametrize("fault", [
+    None, "power", "brightness", "kelvin", "rename", "duplicate", "offline", "moved",
+    "expired", "tamper", "other_turn", "wrong_handle", "revoke", "rotate", "lost_reply",
+])
+def test_signed_baseline_and_one_fresh_check(office, monkeypatch, fault):
+    """Exercise a smaller read budget without publishing a new field or web protocol."""
+    from datetime import UTC, datetime, timedelta
+
+    import absolute_lamp
+    from compare_lamp_baseline import bind_observation, final_read, read_baseline
+    from lamp_score_receipt import NAMED_LAMP, lamp_context, request_digest, sign
+    from site_lamp_status import observe_devices
+
+    gw, _, legacy, directory = office
+    field, cfg = legacy.field, legacy.config
+    target, key = cfg["target"], cfg["web_score_key_file"]
+    name = gw.nodes[0]["n"]
+    room = observe_devices({**target, "read_nodes": [{**target, "label": "lamp"}]},
+                           reader=gw.reader(), for_model=True)
+    if fault == "expired":
+        room["observed_at"] = (datetime.now(UTC) - timedelta(seconds=5)).isoformat()
+    if fault == "wrong_handle":
+        room["lamp_bindings"][name]["target_handle"] = "a" * 64
+    ctx = lamp_context("employee", "room", "one", "打开测试灯")
+    advice = sign(key, dict(mode="advice", model="home-decision-9b", executed=False, lamp_name=name,
+                            power_before=False, model_action="turn_on", inference_ms=11), ctx, NAMED_LAMP)
+    if fault in ("expired", "wrong_handle"):
+        with pytest.raises(ValueError):
+            bind_observation(key, room, advice)
+        assert gw.mock_commands_sent == 0
+        return
+    signed = bind_observation(key, room, advice)
+    if fault == "tamper":
+        signed[0]["brightness"] += 1
+    if fault == "other_turn":
+        ctx = lamp_context("employee", "room", "two", "打开测试灯")
+
+    node = gw.nodes[0]
+    if fault == "power":
+        node["params"]["p"] = True
+    if fault == "brightness":
+        node["params"]["l"] += 1
+    if fault == "kelvin":
+        node["params"]["ct"] += 1
+    if fault == "rename":
+        node["n"] = "其他灯"
+    if fault == "duplicate":
+        gw.nodes[1]["n"] = name
+    if fault == "offline":
+        node["o"] = False
+    if fault == "moved":
+        node["roomid"] += 1
+
+    calls = []
+    reply = gw.respond
+
+    def record(request):
+        calls.append((request["method"], request.get("params", {}).get("id")))
+        if request["method"] == "gateway_get.node":
+            if fault == "revoke":
+                cfg["expires_at"] = 0
+            if fault == "rotate":
+                key.write_bytes(b"rotated" * 10)
+            if fault == "lost_reply":
+                return {"id": request["id"], "error": "synthetic"}
+        return reply(request)
+
+    monkeypatch.setattr(gw, "respond", record)
+    native = field._state
+    pending = False
+
+    def initial(reader, policy):
+        nonlocal pending
+        assert reader.host == "127.0.0.1" and policy.node_id == target["node_id"]
+        pending = True
+        return read_baseline(field, key, ctx, advice, signed)
+
+    def active():
+        return cfg["expires_at"] > time.time()
+
+    def checked(reader, policy):
+        nonlocal pending
+        if not pending:
+            return native(reader, policy)
+        pending = False
+        return final_read(reader, policy, native, target=target, advice=advice,
+                          key_file=key, context=ctx, active=active, signed=signed)
+
+    monkeypatch.setattr(field, "_state", checked)
+    message = request_digest("employee", "room", "one", "")
+    scope = hashlib.sha256(json.dumps(ctx, separators=(",", ":")).encode()).hexdigest()
+
+    def submit():
+        return absolute_lamp.set_power(field, cfg["owner_token_file"].read_text(), None,
+                                      message, scope, False, True, late_scope="test",
+                                      enrolled=active, initial_read=initial,
+                                      check_name=lambda reader, policy: final_read(
+                                          reader, policy, native, target=target, advice=advice,
+                                          key_file=key, context=ctx, active=active))
+
+    if fault:
+        with pytest.raises((ValueError, DomainError)):
+            submit()
+        assert gw.mock_commands_sent == 0
+        with sqlite3.connect(directory / "state/trials.sqlite") as db:
+            records = db.execute("SELECT phase, attempts FROM trials").fetchall()
+        if fault in ("tamper", "other_turn"):
+            assert not calls and not records
+        else:
+            assert records == [("superseded", 0)]
+        if fault == "lost_reply":
+            fault = None
+            assert submit()["status"] == "superseded"
+            assert gw.mock_commands_sent == 0
+            ctx = lamp_context("employee", "room", "next", "打开测试灯")
+            message = request_digest("employee", "room", "next", "")
+            scope = hashlib.sha256(json.dumps(ctx, separators=(",", ":")).encode()).hexdigest()
+            room = observe_devices({**target, "read_nodes": [{**target, "label": "lamp"}]},
+                                   reader=gw.reader(), for_model=True)
+            new = {k: v for k, v in advice.items() if k not in ("receipt_context", "signature", "issued_at")}
+            advice = sign(key, new, ctx, NAMED_LAMP)
+            signed = bind_observation(key, room, advice)
+            assert submit()["status"] == "applied" and gw.mock_commands_sent == 1
+        return
+    receipt = submit()
+    assert receipt["status"] == "applied" and receipt["last_write_acknowledged"] is True
+    topology, whole = ("gateway_get.topology", None), ("gateway_get.node", 0)
+    assert calls == [topology, whole, ("gateway_set.prop", None), topology, ("gateway_get.node", 101)]
+    calls.clear()
+    assert submit() == receipt and calls == [topology, whole]
+    assert gw.mock_commands_sent == 1
+
+
+@pytest.mark.parametrize("phase, attempts, ack", [("applying", 1, None), ("applied", 1, 1), ("prepared", 1, None)])
+def test_rejected_observation_never_retires_a_possible_write(office, monkeypatch, phase, attempts, ack):
+    import absolute_lamp
+
+    _, _, legacy, directory = office
+    field = legacy.field
+
+    def fail(db, policy, row, action, trial, authorize):
+        with db:
+            db.execute("UPDATE trials SET phase=?, attempts=?, ack=? WHERE id=?", (phase, attempts, ack, trial))
+        raise absolute_lamp.FinalObservationRejected("synthetic uncertainty")
+
+    monkeypatch.setattr(field, "_act", fail)
+    with pytest.raises(absolute_lamp.FinalObservationRejected):
+        absolute_lamp.set_power(field, legacy.config["owner_token_file"].read_text(), None,
+                                "a" * 64, "b" * 64, False, True)
+    with sqlite3.connect(directory / "state/trials.sqlite") as db:
+        assert db.execute("SELECT phase, attempts, ack FROM trials").fetchall() == [(phase, attempts, ack)]

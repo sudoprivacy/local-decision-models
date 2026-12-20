@@ -91,6 +91,10 @@ def reserve_power(field, db, policy, message, context, initial, goal, previous):
     return trial, superseded, None
 
 
+class FinalObservationRejected(ValueError):
+    """The optional baseline comparison did not obtain a verified live state."""
+
+
 def set_power(field, token, target, message, context, before, goal, *, late_scope=None, enrolled=None,
               initial_read=None, check_name=None):
     if (not all(isinstance(s, str) and re.fullmatch("[0-9a-f]{64}", s) for s in (message, context))
@@ -141,7 +145,16 @@ def set_power(field, token, target, message, context, before, goal, *, late_scop
                 return receipt
 
         row = db.execute("SELECT * FROM trials WHERE id=?", (trial,)).fetchone()
-        receipt = field._act(db, policy, row, "apply", trial, authorize)
+        try:
+            receipt = field._act(db, policy, row, "apply", trial, authorize)
+        except FinalObservationRejected:
+            # Only retire our own unspent reservation, still under the native
+            # lock. Keep its message binding so a replay can never send it.
+            with db:
+                db.execute("""UPDATE trials SET phase='superseded', error='lamp_state_unverified'
+                              WHERE id=? AND binding=? AND phase='prepared' AND attempts=0 AND ack IS NULL""",
+                           (trial, binding))
+            raise
         if superseded:
             receipt["superseded_trial"] = superseded
         with db:
