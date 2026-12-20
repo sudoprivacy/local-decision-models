@@ -52,6 +52,8 @@ def task_review(root, config):
         modules += NAMED_MODULES
         if config.get("batch_named_open") is True:
             modules += ("home_room_brightness.py",)
+            if config.get("compact_named_open") is True:
+                modules += ("home_lamp_relation.py",)
     if "lamp_attribution" in enabled and "named_lamp_review" not in enabled:
         raise ValueError("Lamp attribution requires named lamp task review")
     mounts, flags = [], []
@@ -135,7 +137,8 @@ def scene_review(root, config):
 def review_flags(config):
     """Support the original combined switch and independent, opt-in batches."""
     legacy = config.get("defer_group_reference") is True
-    keys = ("batch_group_direction", "defer_lamp_reference", "batch_kelvin_roles", "batch_named_open")
+    keys = ("batch_group_direction", "defer_lamp_reference", "batch_kelvin_roles", "batch_named_open",
+            "compact_named_open")
     if not any(key in config for key in keys):
         return ["--batch-group-direction", "--defer-lamp-reference"] if legacy else []
     if "defer_group_reference" in config:
@@ -144,6 +147,8 @@ def review_flags(config):
         raise ValueError("Independent review switches require the history-aware room profile")
     if any(type(config.get(key, False)) is not bool for key in keys):
         raise ValueError("Review switches must be booleans")
+    if config.get("compact_named_open") and not config.get("batch_named_open"):
+        raise ValueError("Short roster requires named power batching")
     if config.get("batch_named_open") and not (config.get("batch_kelvin_roles") and config.get("named_lamp_review")):
         raise ValueError("Named power batching requires both paired role checks and named lamp review")
     return ["--" + key.replace("_", "-") for key in keys if config.get(key) is True]

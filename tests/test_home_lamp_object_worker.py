@@ -211,3 +211,33 @@ def test_context_and_specialist_are_pinned_after_named_review(tmp_path):
     pins[first] = cfg["named_lamp_review"]["scope"]
     with pytest.raises(ValueError, match="reused"):
         worker.task_review(tmp_path, cfg)
+
+
+def test_short_roster_is_opt_in_and_requires_named_open_batching(tmp_path, monkeypatch):
+    monkeypatch.setattr(worker, "os", SimpleNamespace(getuid=lambda: 10, getgid=lambda: 20))
+    config = named_profile(tmp_path)
+    config.update(batch_kelvin_roles=True, batch_named_open=True)
+    (tmp_path / "home_room_brightness.py").write_text("# prompts", encoding="utf-8")
+
+    def launch(**kw):
+        (tmp_path / "worker.json").write_text(json.dumps({**config, **kw}), encoding="utf-8")
+        return worker.build_argv(tmp_path)
+
+    original = launch()
+    assert original == launch(compact_named_open=False)
+    assert all("home_lamp_relation.py" not in arg and arg != "--compact-named-open" for arg in original)
+    with pytest.raises(ValueError, match="Short roster"):
+        worker.review_flags({**config, "compact_named_open": True, "batch_named_open": False})
+    with pytest.raises(ValueError, match="booleans"):
+        worker.review_flags({**config, "compact_named_open": 1})
+    with pytest.raises(ValueError, match="Missing task review module"):
+        launch(compact_named_open=True)
+    (tmp_path / "home_lamp_relation.py").write_text("# scope questions", encoding="utf-8")
+    updated = launch(compact_named_open=True)
+    assert updated.count("--compact-named-open") == 1
+    assert sum(arg.endswith("dst=/app/home_lamp_relation.py,readonly") for arg in updated) == 1
+    updated.remove("--compact-named-open")
+    offset, = (i for i, arg in enumerate(updated) if arg.endswith("dst=/app/home_lamp_relation.py,readonly"))
+    assert updated[offset - 1] == "--mount"
+    del updated[offset - 1:offset + 1]
+    assert updated == original

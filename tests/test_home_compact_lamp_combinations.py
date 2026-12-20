@@ -71,3 +71,23 @@ def test_roster_in_choices_requires_exact_role_order_and_membership():
     for roster in (labels[::-1], names, labels[:-1], labels + ["灯4"]):
         assert relation_questions(raw, roster, choices, roster_in_choices=True) == relation_questions(
             raw, roster, choices)
+
+
+def test_general_selector_accepts_original_mounted_protocol(monkeypatch):
+    import home_lamp_relation as relation
+
+    original_options = relation.reference_options
+    original_questions = relation.relation_questions
+    # Installed images without the optional overlay accept only these parameters.
+    monkeypatch.setattr(relation, "reference_options",
+                        lambda names, *, display: original_options(names, display=display))
+    monkeypatch.setattr(relation, "relation_questions",
+                        lambda raw, roster, refs: original_questions(raw, roster, refs))
+
+    def batch(specs):
+        assert specs[0][0] == specs[1][0]
+        assert "办公室演示灯" in specs[1][2][("A", "B")]
+        return iter(["only", ("A", "B")]), 2
+
+    roles, cost = lamp_relation_vote("开A和B", ["A", "B", "C"], batch, lambda *_: ("turn_on", 1), demo_name="A")
+    assert roles == ["turn_on", "turn_on", "preserve"] and cost == 3

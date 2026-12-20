@@ -149,10 +149,12 @@ def lamp_relation_vote(text, names, batch, choose, *, demo_name=None, defer_refe
     # in the two model questions that have no access to the full room snapshot.
     display = {name: (f"{name}（办公室演示灯）" if name == demo_name else name) for name in names}
     descriptions = [display[name] for name in names]
-    references = reference_options(names, display=display, compact_combinations=compact_combinations)
+    extras = {"compact_combinations": True} if compact_combinations else {}
+    references = reference_options(names, display=display, **extras)
     if references is None:
         return lamp_scope_vote(text, descriptions, batch, choose)
-    questions = relation_questions(text, descriptions, references, roster_in_choices=roster_in_choices)
+    ballot = {"roster_in_choices": True} if roster_in_choices else {}
+    questions = relation_questions(text, descriptions, references, **ballot)
     votes, elapsed = batch(questions[:1] if defer_reference else questions)
     ordered = iter(votes)
     relation = next(ordered)
