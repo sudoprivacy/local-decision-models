@@ -170,6 +170,57 @@ def test_no_result_after_idle_failure(sample):
     assert h.hits == 0
 
 
+@pytest.mark.parametrize("phase", ["inspect", "construct", "expired", "new_read"])
+def test_interruption_drops_partial_snapshot_without_changing_live_hook(sample, monkeypatch, phase):
+    now = [0.0]
+    h = history.IdleHistory("office", clock=lambda: now[0])
+    base, data = sample
+    first = fetch(h, base, data)
+    hook, calls = base._unpack_ext_hook, []
+
+    def counted(tag, payload):
+        calls.append(tag)
+        return hook(tag, payload)
+
+    monkeypatch.setattr(base, "_unpack_ext_hook", counted)
+    fetch(h, base, data)
+    calls.clear()
+    ticks = 0
+
+    def available():
+        nonlocal ticks
+        ticks += 1
+        if phase == "inspect":
+            return ticks < 3
+        if calls:
+            if phase == "expired":
+                now[0] += history.MAX_AGE
+            elif phase == "new_read":
+                with h.reading(BOUND, CHANNEL):
+                    pass
+            else:
+                return False
+        return True
+
+    assert not h.prepare(available)
+    assert len(calls) == (0 if phase == "inspect" else 1)
+    assert base._unpack_ext_hook is counted
+    assert fetch(h, base, data) == first
+    assert h.hits == 0
+    assert h.prepare(idle)
+    assert fetch(h, base, data) == first
+    assert h.hits == 1
+
+
+def test_changed_serde_cannot_publish(sample, monkeypatch):
+    h = history.IdleHistory("office")
+    first = fetch(h, *sample)
+    monkeypatch.setattr(history, "SERDE_SHA", "different")
+    assert not h.prepare(idle)
+    assert fetch(h, *sample) == first
+    assert h.hits == 0
+
+
 def test_overlay_if_pinned_office_source_available(sample):
     import os
     import sqlite3
