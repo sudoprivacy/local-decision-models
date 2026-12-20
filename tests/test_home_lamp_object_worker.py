@@ -154,6 +154,16 @@ def test_joint_ballot_requires_named_review_and_keeps_the_base_profile_unchanged
     enabled = launch(joint_scene_purpose=True, joint_gdn_inputs=True, **scene)
     enabled.remove("--joint-gdn-inputs")
     assert enabled == launch(joint_scene_purpose=True, **scene)
+    paired = dict(scene, joint_scene_purpose=True, joint_gdn_inputs=True, idle_seconds=0, prefill_graph=True)
+    assert launch(**paired) == launch(paired_prefill=False, **paired)
+    for bad in ({"idle_seconds": 5}, {"prefill_graph": False}, {"joint_gdn_inputs": False}):
+        with pytest.raises(ValueError, match="Paired prefill"):
+            launch(**{**paired, **bad}, paired_prefill=True)
+    with pytest.raises(ValueError, match="booleans"):
+        launch(**paired, paired_prefill=1)
+    candidate = launch(**paired, paired_prefill=True)
+    candidate.remove("--paired-prefill")
+    assert candidate == launch(**paired)
 
 
 def test_named_review_order_is_pinned_and_all_additions_are_read_only(tmp_path, monkeypatch):

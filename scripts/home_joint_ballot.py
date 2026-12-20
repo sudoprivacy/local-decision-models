@@ -44,7 +44,9 @@ class PurposeBallot:
         from home_room_request_purpose import purpose_question
 
         start = time.monotonic()
-        if len(rows) != 1 or self.prepared is not None or scorer.room_adapters.active != "scene_intent":
+        paired = getattr(scorer.room_adapters, "paired_prefill", False)
+        expected = "purpose" if paired else "scene_intent"
+        if len(rows) != 1 or self.prepared is not None or scorer.room_adapters.active != expected:
             raise RuntimeError("expected one initial scene ballot")
         text = rows[0][0]["用户原话"]
         state, q, opts = purpose_question(text)
@@ -60,7 +62,8 @@ class PurposeBallot:
                 choice, scenes, _ = _score_roles(scorer.engine, scorer.room_adapters, specs, rows, score,
                                                   ("purpose", "scene_intent"))
         finally:
-            scorer.room_adapters.select("scene_intent")
+            if not paired:
+                scorer.room_adapters.select("scene_intent")
         if len(features) != 1 or len(layers) != 3 or len(mentions) != 1 or mentions[0][0] != text:
             raise RuntimeError("incomplete purpose attribution")
         self.prepared = (weakref.ref(model), _purpose_key(text, state, q, opts), features, layers,
@@ -118,7 +121,10 @@ class NamedBallot:
                 any((a, q, tuple(opts.items())) != (b, r, tuple(other.items()))
                     for (a, q, opts), (b, r, other) in zip(specs, self.specs, strict=True))):
             raise ValueError("direction ballot changed")
-        scorer.room_adapters.select("default")
+        # Already-scored rows need no adapter switch. Each later forward
+        # selects its own role before it can access model weights.
+        if not getattr(scorer.room_adapters, "paired_prefill", False):
+            scorer.room_adapters.select("default")
         return (option_probabilities(r) for r in responses), 0
 
 
@@ -133,7 +139,7 @@ def _forward(module, replacement):
         del module.forward
 
 
-def enable_gdn_inputs(adapters):
+def enable_gdn_inputs(adapters, *, paired=False):
     """Check the exact decoder that normalizes and masks both projection inputs."""
     import torch
     from compare_room_prefix import _SOURCE
@@ -150,29 +156,49 @@ def enable_gdn_inputs(adapters):
                 or type(block.linear_attn) is not module.Qwen3_5GatedDeltaNet):
             raise ValueError("Unexpected GDN implementation")
         _gdn_bases(torch, block.linear_attn)
+        if paired:
+            _dense_base(torch, block.linear_attn.out_proj)
+    if paired:
+        for block in blocks:
+            if hasattr(block, "linear_attn"):
+                continue
+            if (type(block) is not module.Qwen3_5DecoderLayer
+                    or type(block.self_attn) is not module.Qwen3_5Attention):
+                raise ValueError("Unexpected self attention implementation")
+            _attention_bases(torch, block.self_attn)
+    adapters.paired_prefill = paired
     adapters.gdn_mask = module.apply_mask_to_padding_states
 
 
+def _dense_base(torch, projection):
+    base = projection.get_base_layer() if hasattr(projection, "get_base_layer") else projection
+    if (type(base) is not torch.nn.Linear or base.training or "forward" in vars(base)
+            or base._forward_hooks or base._forward_pre_hooks):
+        raise RuntimeError("Expected an unmodified dense GDN base")
+    return base
+
+
 def _gdn_bases(torch, attention):
-    # Keep PEFT wrappers live on both paths. The dense weight under the
-    # wrapper is shared, but each lane must still run its own LoRA update.
-    bases = []
-    for projection in (attention.in_proj_qkv, attention.in_proj_z):
-        base = projection.get_base_layer() if hasattr(projection, "get_base_layer") else projection
-        if (type(base) is not torch.nn.Linear or base.training or "forward" in vars(base)
-                or base._forward_hooks or base._forward_pre_hooks):
-            raise RuntimeError("Expected an unmodified dense GDN base")
-        bases.append(base)
-    return bases
+    return [_dense_base(torch, p) for p in (attention.in_proj_qkv, attention.in_proj_z)]
+
+
+def _attention_bases(torch, attention):
+    return [_dense_base(torch, p) for p in (attention.q_proj, attention.k_proj, attention.v_proj)]
 
 
 @contextmanager
-def _gdn_inputs(torch, block, left, right, mask, checks):
-    if mask is None or not hasattr(block, "linear_attn"):
+def _gdn_inputs(torch, block, left, right, mask, checks, *, member_inputs=False):
+    if mask is None or not (hasattr(block, "linear_attn") or member_inputs):
         yield
         return
     norm = block.input_layernorm
-    bases = _gdn_bases(torch, block.linear_attn)
+    if hasattr(block, "linear_attn"):
+        bases = _gdn_bases(torch, block.linear_attn)
+    else:
+        bases = _attention_bases(torch, block.self_attn)
+
+        def mask(x, _):
+            return x
     lanes = (left, right)
     raw = [lane[0] for lane in lanes]
     normalized = [norm(x) for x in raw]
@@ -217,7 +243,71 @@ def _verify_inputs(torch, checks):
         raise RuntimeError("GDN input changed during paired scoring")
 
 
-def _combine(torch, block, original, adapted, left, right, roles, *, gdn_mask=None, checks=None):
+def _gdn_pair(torch, block, original, adapted, left, right, roles):
+    """Keep the native attention paths and share only the dense output product.
+
+    The pinned decoder adds attention to its input, then adds the MLP of
+    the normalized residual. Hold each attention result at out_proj, then
+    reconstruct those two additions after applying the original adapters.
+    """
+    projection = block.linear_attn.out_proj
+    base = _dense_base(torch, projection)
+    captured = []
+
+    def hold(x):
+        captured.append(x)
+        return x.new_zeros((*x.shape[:-1], base.out_features))
+
+    def other(fn):
+        if any(module.active_adapters != [roles[0]] for module in adapted):
+            raise RuntimeError("Unexpected adapter before GDN projection")
+        saved = [module._active_adapter for module in adapted]
+        try:
+            for module in adapted:
+                module._active_adapter = [roles[1]]
+            return fn()
+        finally:
+            for module, active in zip(adapted, saved, strict=True):
+                module._active_adapter = active
+
+    with (_forward(projection, hold), _forward(block.mlp, torch.zeros_like),
+          _forward(block.post_attention_layernorm, lambda x: x)):
+        original(left[0], **left[1])
+        other(lambda: original(right[0], **right[1]))
+    if len(captured) != 2 or any(x.ndim != 3 or x.shape[:2] != lane[0].shape[:2]
+                                for x, lane in zip(captured, (left, right), strict=True)):
+        raise RuntimeError("Invalid GDN output layout")
+    flat = [x.flatten(0, 1) for x in captured]
+    sizes = [x.size(0) for x in flat]
+    pair = base(torch.cat(flat)).split(sizes, 0)
+    outputs = [y.view(*x.shape[:2], -1) for x, y in zip(captured, pair, strict=True)]
+    if projection is not base:
+        # Re-enter each PEFT wrapper once with its own original features.
+        calls = list(zip(captured, outputs, strict=True))
+
+        def consume(x):
+            if not calls or calls[0][0] is not x:
+                raise RuntimeError("Unexpected adapted GDN output input")
+            return calls.pop(0)[1]
+
+        with _forward(base, consume):
+            outputs = [projection(captured[0]), other(lambda: projection(captured[1]))]
+        if calls:
+            raise RuntimeError("Missing GDN output projection")
+    if any(out.shape != lane[0].shape for lane, out in zip((left, right), outputs, strict=True)):
+        raise RuntimeError("Invalid GDN residual layout")
+    a, b = left[0] + outputs[0], right[0] + outputs[1]
+    features = [block.post_attention_layernorm(x).flatten(0, 1) for x in (a, b)]
+    x, y = block.mlp(torch.cat(features).unsqueeze(0)).split(sizes, 1)
+    return a + x.view_as(a), b + y.view_as(b)
+
+
+def _combine(torch, block, original, adapted, left, right, roles, *, gdn_mask=None, checks=None,
+             paired_prefill=False):
+    if (paired_prefill and hasattr(block, "linear_attn")
+            and (roles == ("purpose", "scene_intent") or right[0].size(0) == 3)):
+        with _gdn_inputs(torch, block, left, right, gdn_mask, checks):
+            return _gdn_pair(torch, block, original, adapted, left, right, roles)
     # The pinned Qwen block adds its MLP output exactly once to the residual.
     # Keep the original two attention paths, including their separate adapters.
     features = []
@@ -226,7 +316,11 @@ def _combine(torch, block, original, adapted, left, right, roles, *, gdn_mask=No
         features.append(hidden)
         return torch.zeros_like(hidden)
 
-    with _gdn_inputs(torch, block, left, right, gdn_mask, checks), _forward(block.mlp, capture):
+    # The single-row scene/purpose pair must retain its original matmul shapes.
+    members = (paired_prefill and roles == ("member", "default")
+               and left[0].size(0) == 2 and right[0].size(0) == 3)
+    with (_gdn_inputs(torch, block, left, right, gdn_mask, checks, member_inputs=members),
+          _forward(block.mlp, capture)):
         if any(module.active_adapters != [roles[0]] for module in adapted):
             raise RuntimeError("unexpected adapter")
         a = original(left[0], **left[1])
@@ -247,7 +341,8 @@ def _combine(torch, block, original, adapted, left, right, roles, *, gdn_mask=No
     return a + x.view_as(a), b + y.view_as(b)
 
 
-def _interleave(torch, blocks, roles, left, right, *, timeout, names=("member", "default"), gdn_mask=None):
+def _interleave(torch, blocks, roles, left, right, *, timeout, names=("member", "default"),
+                gdn_mask=None, paired_prefill=False):
     """The calling thread owns the first head. Release it only after restoring that head."""
     submit, ready = Queue(), Queue()
     owner = threading.current_thread()
@@ -308,7 +403,7 @@ def _interleave(torch, blocks, roles, left, right, *, timeout, names=("member", 
             if index != expected or index != completed:
                 raise RuntimeError("mismatched layer order")
             a, b = _combine(torch, block, original, roles[index], (hidden, params), (x, kw), names,
-                            gdn_mask=gdn_mask, checks=checks)
+                            gdn_mask=gdn_mask, checks=checks, paired_prefill=paired_prefill)
             completed += 1
             ready.put(a)
             return b
@@ -395,7 +490,8 @@ def _score_roles(engine, adapters, first_rows, other_rows, score, names):
                 return score(engine, other_rows)[0]
 
         first, second = _interleave(torch, blocks, roles, lambda: score(engine, first_rows)[0],
-                                    direction, timeout=6, names=names, gdn_mask=getattr(adapters, "gdn_mask", None))
+                                    direction, timeout=6, names=names, gdn_mask=getattr(adapters, "gdn_mask", None),
+                                    paired_prefill=getattr(adapters, "paired_prefill", False))
         if (adapters.active != first_role or model.active_adapters != [first_role]
                 or len(first) != len(first_rows) or len(second) != len(other_rows)):
             raise RuntimeError("invalid joint readout")

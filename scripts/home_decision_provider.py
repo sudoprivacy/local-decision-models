@@ -392,7 +392,7 @@ class Scorer:
         if getattr(self.args, "prefill_graph", False):
             from home_prefill_graph import enable_prefill_graph
 
-            enable_prefill_graph(engine.model)
+            enable_prefill_graph(engine.model, paired=getattr(self.args, "paired_prefill", False))
         if getattr(self.args, "batch_kelvin_roles", False) or getattr(self.args, "batch_group_class", False):
             engine.max_batch_size = 2
         purpose_path = getattr(self.args, "purpose_adapter", None)
@@ -406,7 +406,7 @@ class Scorer:
             if getattr(self.args, "joint_gdn_inputs", False):
                 from home_joint_ballot import enable_gdn_inputs
 
-                enable_gdn_inputs(self.room_adapters)
+                enable_gdn_inputs(self.room_adapters, paired=getattr(self.args, "paired_prefill", False))
             if member_path:
                 engine.max_batch_size = 4
         if getattr(self.args, "choice_readout", False):
@@ -652,7 +652,9 @@ class Scorer:
 
         self.ensure_loaded()
         if self.room_adapters is not None:
-            self.room_adapters.select(role)
+            paired_scene = (ballot is not None and role == "scene_intent"
+                            and getattr(self.room_adapters, "paired_prefill", False))
+            self.room_adapters.select("purpose" if paired_scene else role)
         self.last_use = time.monotonic()
         rows = [(state, {"question": q, "options": list(options.values())}) for state, q, options in specs]
         template = self.engine.template
@@ -1398,6 +1400,8 @@ def main():
                         help="Experimentally share unadapted MLPs for named single-lamp votes.")
     parser.add_argument("--joint-scene-purpose", action="store_true",
                         help="Pair scene intent and request purpose on correlated office model calls.")
+    parser.add_argument("--paired-prefill", action="store_true",
+                        help="Opt into fixed-shape office GB10 prefill and paired dense projections.")
     parser.add_argument("--joint-gdn-inputs", action="store_true",
                         help="Share only dense GDN input projections across the two independent ballots.")
     parser.add_argument("--score-room-reads-together", action="store_true",
@@ -1456,6 +1460,8 @@ def main():
     if args.joint_scene_purpose and not (args.joint_named_power and args.named_lamp_review and args.power_veto
                                          and args.scene_intent_adapter and args.purpose_adapter):
         parser.error("--joint-scene-purpose requires both adapters and complete named lamp review")
+    if args.paired_prefill and not (args.joint_gdn_inputs and args.prefill_graph and args.idle_seconds == 0):
+        parser.error("--paired-prefill requires resident joint GDN and prefill graph scoring")
     if args.joint_gdn_inputs and not args.joint_scene_purpose:
         parser.error("--joint-gdn-inputs requires paired scene and named lamp scoring")
     if args.ground_room_kelvin and not args.score_request_purpose:

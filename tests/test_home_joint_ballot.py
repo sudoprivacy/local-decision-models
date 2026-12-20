@@ -294,3 +294,84 @@ def test_temporary_readout_never_leaves_a_mislabeled_head(torch_cpu, fault):
         assert adapters.active is None
     else:
         check_idle(layers, adapters)
+
+
+@pytest.mark.parametrize("adapt_output,fault", [
+    (False, None), (True, None), (False, "other"), (True, "other"), (True, "output")
+])
+def test_paired_output_uses_original_adapters_and_cleans_up(torch_cpu, adapt_output, fault):
+    torch = torch_cpu
+
+    class Projection(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.base = torch.nn.Linear(4, 4, bias=False)
+            self._active_adapter = ["purpose"]
+
+        @property
+        def active_adapters(self):
+            return self._active_adapter
+
+        def get_base_layer(self):
+            return self.base
+
+        def forward(self, x):
+            if fault == "output" and self.active_adapters == ["scene_intent"]:
+                raise ValueError("output")
+            return self.base(x) + (x if self.active_adapters == ["purpose"] else -x)
+
+    adapted = Projection().eval()
+    out = adapted if adapt_output else adapted.base
+    norm = torch.nn.LayerNorm(4).eval()
+    block = SimpleNamespace(linear_attn=SimpleNamespace(out_proj=out), post_attention_layernorm=norm,
+                            mlp=torch.nn.Linear(4, 4).eval())
+    lanes = [(torch.ones(1, n, 4) * n, {}) for n in (7, 5)]
+    active = False
+
+    def original(x):
+        if active and fault == "other" and adapted.active_adapters == ["scene_intent"]:
+            raise ValueError("other")
+        features = x + (1 if adapted.active_adapters == ["purpose"] else -1)
+        residual = x + out(features)
+        return residual + block.mlp(block.post_attention_layernorm(residual))
+
+    with torch.inference_mode():
+        if not fault:
+            first = original(lanes[0][0])
+            adapted._active_adapter = ["scene_intent"]
+            second = original(lanes[1][0])
+            adapted._active_adapter = ["purpose"]
+        active = True
+        args = torch, block, original, [adapted], *lanes, ("purpose", "scene_intent")
+        if fault:
+            with pytest.raises(ValueError, match=fault):
+                joint._gdn_pair(*args)
+        else:
+            a, b = joint._gdn_pair(*args)
+            torch.testing.assert_close(a, first)
+            torch.testing.assert_close(b, second)
+        assert adapted.active_adapters == ["purpose"]
+        assert all("forward" not in vars(m) for m in (adapted, adapted.base, norm, block.mlp))
+
+
+@pytest.mark.parametrize("roles,left_rows,right_rows,full_inputs", [
+    (("purpose", "scene_intent"), 1, 1, False),
+    (("member", "default"), 2, 1, False),
+    (("member", "default"), 1, 3, False),
+    (("member", "default"), 2, 3, True),
+])
+def test_only_three_direction_rows_batch_self_attention_inputs(torch_cpu, monkeypatch, roles, left_rows,
+                                                               right_rows, full_inputs):
+    torch = torch_cpu
+    left, right = (torch.ones(left_rows, 5, 4), {}), (torch.ones(right_rows, 3, 4), {})
+    layer = SimpleNamespace(mlp=torch.nn.ReLU())
+    calls = []
+
+    def inputs(*args, member_inputs=False):
+        calls.append(member_inputs)
+        return nullcontext()
+
+    monkeypatch.setattr(joint, "_gdn_inputs", inputs)
+    with torch.inference_mode():
+        joint._combine(torch, layer, lambda x: x + layer.mlp(x), [], left, right, roles, paired_prefill=True)
+    assert calls == [full_inputs]

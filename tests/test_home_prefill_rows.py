@@ -22,6 +22,31 @@ class PrefillRowsTest(unittest.TestCase):
         if not isinstance(cls.rows, prefill._FusedRowUpdate):
             raise unittest.SkipTest("Fused prefill unavailable on this build")
 
+    def test_fixed_chunks_clear_tail_and_do_not_alias_returned_scores(self):
+        torch = self.torch
+        gen = torch.Generator(device="cuda").manual_seed(2229)
+        chunks = self.prefill._ChunkGraphs(self.rows, torch.device("cuda", 0))
+        with torch.inference_mode():
+            for batch, padded in chunks.shapes:
+                previous = None
+                for length in (padded, padded - 51, padded - 3):
+                    with self.subTest(batch=batch, length=length):
+                        shape = (batch, length, 32, 128)
+                        q, k, v = (torch.randn(shape, device="cuda", dtype=torch.bfloat16,
+                                               generator=gen) for _ in range(3))
+                        g = -torch.rand(shape[:-1], device="cuda", generator=gen)
+                        args = q, k, v, g, g.sigmoid().bfloat16()
+                        ref, _ = self.prefill._graph_prefill(self.rows, *args, use_qk_l2norm_in_kernel=True)
+                        actual, state = chunks.run(args)
+                        self.assertIsNone(state)
+                        self.assertTrue(torch.equal(actual, ref))
+                        if previous:
+                            self.assertTrue(torch.equal(*previous))
+                        previous = actual, ref
+                        self.assertIsNone(chunks.run((*args[:3], g.bfloat16(), args[-1])))
+            with torch.cuda.stream(torch.cuda.Stream()):
+                self.assertIsNone(chunks.run(args))
+
     def test_each_row_matches_the_original_reduction(self):
         torch = self.torch
         generator = torch.Generator(device="cuda").manual_seed(7751)

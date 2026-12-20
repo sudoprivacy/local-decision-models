@@ -154,6 +154,69 @@ def _row_update_for_device(device):
     return fused
 
 
+class _ChunkGraphs:
+    """Five fixed, stream-local scratch buffers for the office GB10 inferencer.
+
+    Only capture on startup and only on the fused row implementation. Ordinary
+    fallback, including every cache or prefix mode, never initiates capture.
+    """
+
+    shapes = ((1, 192), (1, 128), (2, 256), (2, 128), (3, 128))
+
+    def __init__(self, rows, device):
+        if not isinstance(rows, _FusedRowUpdate):
+            raise ValueError("Paired prefill requires the checked GB10 kernel")
+        self.stream = torch.cuda.current_stream(device)
+        self.entries = {}
+        with torch.cuda.device(device), torch.inference_mode():
+            for batch, length in self.shapes:
+                self.entries[batch, length] = self._capture(rows, batch, length)
+
+    def _capture(self, rows, batch, length):
+        shape = (batch, length, 32, 128)
+        device = self.stream.device
+        static = tuple(torch.zeros(dims, dtype=dtype, device=device) for dims, dtype in (
+            (shape, torch.bfloat16), (shape, torch.bfloat16), (shape, torch.bfloat16),
+            (shape[:-1], torch.float32), (shape[:-1], torch.bfloat16)))
+        side = torch.cuda.Stream(device=device)
+        side.wait_stream(self.stream)
+
+        def compute():
+            return _graph_prefill(rows, *static, use_qk_l2norm_in_kernel=True)[0]
+
+        with torch.cuda.stream(side):
+            compute()
+            graph = torch.cuda.CUDAGraph()
+            graph.capture_begin()
+            try:
+                output = compute()
+                # Clear the tail before a shorter subsequent input arrives.
+                for tensor in static:
+                    tensor.zero_()
+            finally:
+                graph.capture_end()
+        self.stream.wait_stream(side)
+        return static, graph, output
+
+    def run(self, args):
+        q, k, v, g, beta = args
+        batch, length = q.shape[:2]
+        entry = self.entries.get((batch, (length + 63) // 64 * 64))
+        if (entry is None or not torch.is_inference_mode_enabled() or torch.is_autocast_enabled()
+                or q.shape[2:] != (32, 128) or q.dtype != torch.bfloat16 or q.device != self.stream.device
+                or k.shape != q.shape or v.shape != q.shape or beta.shape != q.shape[:-1] or g.shape != beta.shape
+                or any(x.device != q.device or x.dtype != q.dtype for x in (k, v, beta))
+                or g.device != q.device or g.dtype != torch.float32
+                or torch.cuda.current_stream(q.device) != self.stream or torch.cuda.is_current_stream_capturing()):
+            return None
+        static, graph, output = entry
+        for dest, source in zip(static, args, strict=True):
+            dest[:, :length].copy_(source)
+        graph.replay()
+        # No captured tensor may escape or be overwritten on a later layer.
+        return output[:, :length].clone(memory_format=torch.contiguous_format), None
+
+
 def _graph_prefill(
     update_rows,
     query,
@@ -167,6 +230,7 @@ def _graph_prefill(
     use_qk_l2norm_in_kernel=False,
     *,
     prefix_layer=None,
+    chunks=None,
 ):
     prefix = None
     if prefix_layer is not None:
@@ -182,6 +246,10 @@ def _graph_prefill(
         return torch_chunk_gated_delta_rule(
             query, key, value, g, beta, chunk_size, initial_state, output_final_state, use_qk_l2norm_in_kernel,
         )
+    if chunks is not None and not cached and prefix is None and use_qk_l2norm_in_kernel:
+        replay = chunks.run((query, key, value, g, beta))
+        if replay is not None:
+            return replay
     initial_dtype = query.dtype
     if use_qk_l2norm_in_kernel:
         query = l2norm(query, dim=-1, eps=1e-6)
@@ -277,7 +345,7 @@ def _graph_prefill(
     return core_attn_out, last_recurrent_state if output_final_state else None
 
 
-def enable_prefill_graph(model):
+def enable_prefill_graph(model, *, paired=False):
     """Install on the pinned fallback only. Leave other models and fast kernels alone."""
     digest = hashlib.sha256(inspect.getsource(torch_chunk_gated_delta_rule).encode()).hexdigest()
     layers = [m for m in model.modules() if isinstance(m, Qwen3_5GatedDeltaNet)]
@@ -286,6 +354,7 @@ def enable_prefill_graph(model):
     if any(layer.chunk_gated_delta_rule is not torch_chunk_gated_delta_rule for layer in layers):
         raise ValueError("Prefill graph requires the stock PyTorch gated delta rule")
     update_rows = _row_update_for_device(next(layers[0].parameters()).device)
-    prefill = partial(_graph_prefill, update_rows)
+    chunks = _ChunkGraphs(update_rows, next(layers[0].parameters()).device) if paired else None
+    prefill = partial(_graph_prefill, update_rows, chunks=chunks)
     for layer in layers:
         layer.chunk_gated_delta_rule = prefill
