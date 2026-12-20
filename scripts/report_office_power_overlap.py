@@ -289,7 +289,58 @@ def _sampled_timing(values):
     return result
 
 
-def summarize(captures, *, field=None, field_trace=None):
+def _response_targets(rows, values, optical):
+    """Evaluate each restored turn. Readback time cannot date a physical transition.
+
+    Optional private evidence is keyed to the original Enter timestamp and
+    direction. Supply adjacent frame timestamps surrounding the keypress and
+    light change in one continuous recording, in microseconds on its own clock.
+    No clock value, frame time or identifying information is returned.
+    """
+    def exact(name, limit):
+        observations = [v[name] for v in values]
+        return dict(limit_exclusive_ms=limit, measured=len(observations),
+                    below=sum(t < limit for t in observations), median_ms=median(observations))
+
+    light = dict(limit_exclusive_ms=1000, measured=0, below=0, at_or_above=0, uncertain=0, missing=len(rows))
+    if optical is not None:
+        if not isinstance(optical, list):
+            raise ValueError("expected an array of frame observations")
+        expected = {}
+        for r in rows:
+            if "clock" in r:
+                key = _ms(r, "clock")
+                if not key or key in expected:
+                    raise ValueError("ambiguous capture clock")
+                expected[key] = r["open"]
+        fields = ("press_before_us", "press_after_us", "change_before_us", "change_after_us")
+        for observation in optical:
+            if (not isinstance(observation, dict)
+                    or observation.keys() != {"clock", "open", "source", *fields}
+                    or observation["source"] != "same_video"):
+                raise ValueError("expected same-video frame observations")
+            key = _ms(observation, "clock")
+            if key not in expected or expected.pop(key) is not observation["open"]:
+                raise ValueError("unmatched optical evidence")
+            start, pressed, unchanged, changed = (observation[k] for k in fields)
+            if (any(type(observation[k]) is not int for k in fields)
+                    or not 0 <= start < pressed <= unchanged < changed):
+                raise ValueError("invalid optical time bounds")
+            # A lower bound under the target alone is insufficient for a pass.
+            limit = light["limit_exclusive_ms"] * 1000
+            if changed - start < limit:
+                light["below"] += 1
+            elif unchanged - pressed >= limit:
+                light["at_or_above"] += 1
+            else:
+                light["uncertain"] += 1
+            light["measured"] += 1
+            light["missing"] -= 1
+    return dict(restored_turns=len(rows), first_progress=exact("first_progress", 200),
+                gateway_ack=exact("enter_to_ack", 800), optical_change=light)
+
+
+def summarize(captures, *, field=None, field_trace=None, optical=None):
     rows, networks = [], []
     for batch in captures:
         records = batch["records"]
@@ -310,6 +361,7 @@ def summarize(captures, *, field=None, field_trace=None):
     sampled = [v for r, v in zip(rows, values, strict=True) if "sample" in r]
     result = dict(
         turns=len(rows),
+        response_targets=_response_targets(rows, values, optical),
         sampled_timing=_sampled_timing(sampled),
         readback_budget=_poll_budget(rows, values),
         sampled_readback_budget=_poll_budget(sampled_rows, sampled) if sampled else {"turns": 0},
@@ -343,6 +395,8 @@ def main():
                         help="private matched receipt offsets in the same order as the captures")
     parser.add_argument("--field-trace", type=Path,
                         help="private monotonic sample offsets from each matching write ACK")
+    parser.add_argument("--optical", type=Path,
+                        help="private same-video frame bounds per matched Enter event (see _response_targets)")
     args = parser.parse_args()
     try:
         field = json.loads(args.field_timing.read_bytes()) if args.field_timing else None
@@ -351,7 +405,11 @@ def main():
         trace = json.loads(args.field_trace.read_bytes()) if args.field_trace else None
         if args.field_trace is not None and not isinstance(trace, dict):
             raise ValueError("invalid field trace")
-        result = summarize((json.loads(p.read_bytes()) for p in args.captures), field=field, field_trace=trace)
+        optical = json.loads(args.optical.read_bytes()) if args.optical else None
+        if args.optical is not None and not isinstance(optical, list):
+            raise ValueError("invalid optical observations")
+        result = summarize((json.loads(p.read_bytes()) for p in args.captures),
+                           field=field, field_trace=trace, optical=optical)
     except (OSError, ValueError, KeyError, TypeError):
         parser.error("expected complete, restored office lamp captures")
     print(json.dumps(result, indent=2))

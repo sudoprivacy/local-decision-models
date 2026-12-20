@@ -340,3 +340,62 @@ def test_decision_split_measures_each_turn_and_excludes_exactly_one_second():
     assert split["decision_to_final_median_ms"] == 1000
     assert split["decision_to_final_subsecond"] == 1
     assert split["decision_to_ack_median_ms"] == 120
+
+
+def test_three_response_targets_exclude_local_echo_and_readback():
+    batch = pair()
+    for i, row in enumerate(batch["records"]):
+        row["dom"].update(local=1, painted=199 + i)
+        row["entry_ms"] -= 101 - i
+        for k in ("send", "ack", "observed"):
+            row[k] -= 101 - i
+        for sample in row["trace"]:
+            sample[0] -= 101 - i
+    targets = summarize([batch])["response_targets"]
+    assert targets["first_progress"] == dict(limit_exclusive_ms=200, measured=2, below=1, median_ms=199.5)
+    assert targets["gateway_ack"] == dict(limit_exclusive_ms=800, measured=2, below=1, median_ms=799.5)
+    assert targets["optical_change"] == dict(limit_exclusive_ms=1000, measured=0, below=0,
+                                              at_or_above=0, uncertain=0, missing=2)
+
+
+def optical_pair():
+    batch = pair()
+    batch["records"][0]["clock"] = 1700000001000
+    batch["records"][1]["clock"] = 1700000006000
+    video = dict(clock=1700000001000, open=True, source="same_video", press_before_us=50000,
+                 press_after_us=60000, change_before_us=1030000, change_after_us=1040000)
+    return batch, video
+
+
+@pytest.mark.parametrize("end,category", [(1049999, "below"), (1050000, "uncertain"), (1070000, "at_or_above")])
+def test_physical_timing_counts_only_proven_bounds(end, category):
+    batch, video = optical_pair()
+    video.update(change_before_us=end - 10000, change_after_us=end)
+    targets = summarize([batch], optical=[video])["response_targets"]
+    physical = targets["optical_change"]
+    assert physical["missing"] == physical["measured"] == physical[category] == 1
+    assert sum(physical[k] for k in ("below", "at_or_above", "uncertain")) == 1
+    assert str(video["clock"]) not in json.dumps(targets)
+
+
+@pytest.mark.parametrize("change", [dict(clock=17), dict(open=1), dict(open=False),
+                                    dict(source="gateway_ack"), dict(press_after_us=True),
+                                    dict(press_before_us=-1), dict(change_before_us=1),
+                                    dict(change_after_us=1030000), dict(extra=3)])
+def test_unmatched_or_inconsistent_optical_evidence_is_rejected(change):
+    batch, video = optical_pair()
+    with pytest.raises(ValueError):
+        summarize([batch], optical=[{**video, **change}])
+
+
+def test_unmatched_or_duplicate_turns_never_count_twice():
+    batch, video = optical_pair()
+    with pytest.raises(ValueError):
+        summarize([pair()], optical=[video])
+    with pytest.raises(ValueError):
+        summarize([batch], optical=[video, video])
+    with pytest.raises(ValueError):
+        summarize([batch, batch], optical=[video])
+    batch["restored"] = False
+    with pytest.raises(ValueError):
+        summarize([batch], optical=[video])
