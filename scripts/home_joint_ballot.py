@@ -142,17 +142,17 @@ def _combine(torch, block, original, adapted, left, right, roles):
         return torch.zeros_like(hidden)
 
     with _forward(block.mlp, capture):
+        if any(module.active_adapters != [roles[0]] for module in adapted):
+            raise RuntimeError("unexpected adapter")
+        a = original(left[0], **left[1])
         saved = [module._active_adapter for module in adapted]
         try:
             for module in adapted:
-                if module.active_adapters != [roles[1]]:
-                    raise RuntimeError("unexpected adapter")
-                module._active_adapter = [roles[0]]
-            a = original(left[0], **left[1])
+                module._active_adapter = [roles[1]]
+            b = original(right[0], **right[1])
         finally:
             for module, active in zip(adapted, saved, strict=True):
                 module._active_adapter = active
-        b = original(right[0], **right[1])
     if len(features) != 2 or not torch.is_tensor(a) or not torch.is_tensor(b):
         raise RuntimeError("unexpected residual layout")
     if any(x.ndim != 3 or x.shape != y.shape for x, y in zip(features, (a, b), strict=True)):
@@ -250,6 +250,34 @@ def score_pair(engine, adapters, member_rows, direction_rows, score):
     return _score_roles(engine, adapters, member_rows, direction_rows, score, ("member", "default"))
 
 
+@contextmanager
+def _second_readout(torch, adapters, first, second):
+    """The first lane is parked inside the decoder until the worker restores its head."""
+    # Swift keeps the original head in a closure. Copy every parameter and
+    # calibration buffer in place, just as RoomAdapters.select does. No need
+    # to walk PEFT twice since _combine already switches every adapted layer.
+    destinations = adapters.destinations
+    if (not destinations or adapters.active != first
+            or any(adapters.values[name].keys() != destinations.keys() for name in (first, second))):
+        raise RuntimeError("incomplete joint scoring head")
+
+    def load(name):
+        with torch.no_grad():
+            for key, tensor in destinations.items():
+                tensor.copy_(adapters.values[name][key])
+
+    try:
+        load(second)
+        yield
+    finally:
+        try:
+            load(first)
+        except BaseException:
+            # A subsequent select must reload the head even for the same role.
+            adapters.active = None
+            raise
+
+
 def _score_roles(engine, adapters, first_rows, other_rows, score, names):
     import torch
 
@@ -270,13 +298,13 @@ def _score_roles(engine, adapters, first_rows, other_rows, score, names):
                     or any(hasattr(m, "lora_A") for m in block.mlp.modules())):
                 raise RuntimeError("incompatible layer adapters")
             roles.append(adapted)
+        if ({id(m) for m in model.modules() if hasattr(m, "lora_A")}
+                != {id(m) for row in roles for m in row}):
+            raise RuntimeError("adapter outside paired decoder blocks")
 
         def direction():
-            try:
-                adapters.select(second_role)
+            with _second_readout(torch, adapters, first_role, second_role):
                 return score(engine, other_rows)[0]
-            finally:
-                adapters.select(first_role)
 
         first, second = _interleave(torch, blocks, roles, lambda: score(engine, first_rows)[0],
                                     direction, timeout=6, names=names)
