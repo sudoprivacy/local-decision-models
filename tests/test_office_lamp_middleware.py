@@ -50,6 +50,49 @@ class OfficeLampMiddlewareTests(unittest.TestCase):
         cfg = {"configurable": {"thread_id": "test-thread", "user": "test-user"}}
         self.enterContext(patch.dict(self.route.__globals__, {"runtime_config": lambda _: cfg}))
 
+    def test_signed_baseline_belongs_only_to_direct_registered_turn(self):
+        from datetime import UTC, datetime, timedelta
+
+        g = self.route.__globals__
+        key = self.binding.with_name("score.key")
+        key.write_bytes(b"test-only-score" * 4)
+        policy = dict(actor="employee", thread="room", host="127.0.0.1", port=18770, service_key="test-key",
+                      web_score_key_file=str(key), room_named_lamp_control=True, registered_scenes=True,
+                      scene_booking=True, room_property_receipts=True, property_control=True,
+                      property_web_score_key_file="test", lamp_kelvin_choices=[3000])
+        row = dict(product_type=3, display_name="吊灯", online=True,
+                   state=dict(power=False, brightness_percent=60, color_temperature_kelvin=4000))
+        room = dict(absolute_lamp_power=True, observed_at=datetime.now(UTC).isoformat(),
+                    devices=[row], lamp_bindings={"吊灯": dict(bound=True, target_handle="c" * 64)})
+        score = dict(mode="advice", model="home-decision-9b", action="turn_on", executed=False, inference_ms=5)
+        digest = hashlib.sha256(json.dumps(policy, sort_keys=True, separators=(",", ":")).encode()).hexdigest().encode()
+
+        def run(message="turn", **flags):
+            return g["room_power_turn"](None, policy, message, "帮忙开吊灯", [], room, row, score, True, {}, **flags)
+
+        with patch.dict(g, request_lamp=lambda *a, **kw: kw):
+            self.assertNotIn("lamp_baseline", run(direct=True))
+            self.binding.with_name("office-lamp-identity.txt").write_bytes(b"udp-v1 " + digest)
+            self.assertNotIn("lamp_baseline", run(direct=True))
+            marker = self.binding.with_name("office-lamp-baseline.txt")
+            marker.write_bytes(b"baseline-v1 " + digest)
+            sent = run(direct=True)
+            detail, tag = sent["lamp_baseline"]
+            self.assertEqual(detail["score"], sent["prepared_score"]["signature"])
+            self.assertEqual((detail["brightness"], detail["kelvin"], detail["observed_at"]),
+                             (60, 4000, room["observed_at"]))
+            self.assertEqual(len(tag), 64)
+            self.assertNotIn("lamp_baseline", run())
+            self.assertNotIn("lamp_baseline", run(direct=True, restoring=True))
+            self.assertNotIn("lamp_baseline", run(direct=True, receipt_out={}))
+            self.assertNotIn("lamp_baseline", run(direct=True, single_scene_power=True))
+            self.assertNotIn("lamp_baseline", run("cron:" + "a" * 64, direct=True))
+            self.assertFalse(g["_baseline_enabled"]({**policy, "actor": "other"}))
+            room["observed_at"] = (datetime.now(UTC) - timedelta(seconds=4)).isoformat()
+            self.assertIn("未发送设备指令", run(direct=True).result[0].content)
+            marker.write_bytes(b"baseline-v1 " + digest + b"!")
+            self.assertNotIn("lamp_baseline", run(direct=True))
+
     def test_adjustment_help_uses_only_the_selected_online_device_state(self):
         help_text = self.route.__globals__["adjustment_help"]
         lamp = dict(product_type=3, label="light", display_name="壁灯", online=True,

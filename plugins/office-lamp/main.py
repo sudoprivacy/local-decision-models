@@ -1150,7 +1150,7 @@ def open_scored_compound(request, policy, message, text, history, opening, snaps
 
 
 def room_power_turn(request, policy, message, text, history, snapshot, row, result, goal, timings, *, restoring=False,
-                    receipt_out=None, single_scene_power=False):
+                    receipt_out=None, single_scene_power=False, direct=False):
     bound = absolute_binding(policy, snapshot, row)
     if not bound or not room_sample_current(snapshot):
         return chat_reply("未取得目标灯的有效绑定及新鲜读数。", history_read=True)
@@ -1161,6 +1161,14 @@ def room_power_turn(request, policy, message, text, history, snapshot, row, resu
     extra = {} if receipt_out is None else {"receipt_out": receipt_out}
     if single_scene_power:
         extra["single_scene_power"] = True
+    if (direct and not restoring and receipt_out is None and not single_scene_power
+            and not message.startswith("cron:") and _baseline_enabled(policy)):
+        from .lamp_score_receipt import bind_observation
+
+        try:
+            extra["lamp_baseline"] = bind_observation(policy["web_score_key_file"], snapshot, signed)
+        except (KeyError, TypeError, ValueError, OverflowError, OSError):
+            return chat_reply("本次灯态读数不完整或已过期，未发送设备指令。", history_read=True)
     return request_lamp(request, policy, message, history, text, room_named=named, absolute_goal=goal,
                         history_binding=identity, restoring=restoring, prepared_score=signed, timings=timings, **extra)
 
@@ -2082,6 +2090,20 @@ def _parallel_read(policy, with_history):
 def _load_binding():
     path = Path(os.environ.get("MOSSWORK_LAMP_BINDING", str(Path.home() / ".mosswork/office-lamp-binding.json")))
     return json.loads(path.read_bytes()) if path.is_file() else None
+
+
+def _baseline_enabled(policy):
+    """Opt in only for the matching installation, after its field service was upgraded."""
+    if not _identity_enabled(policy):
+        return False
+    path = Path(os.environ.get("MOSSWORK_LAMP_BINDING", str(Path.home() / ".mosswork/office-lamp-binding.json")))
+    try:
+        encoded = json.dumps(policy, sort_keys=True, separators=(",", ":")).encode()
+        expected = b"baseline-v1 " + hashlib.sha256(encoded).hexdigest().encode()
+        with path.with_name("office-lamp-baseline.txt").open("rb") as stream:
+            return stream.read(len(expected) + 1) == expected
+    except (OSError, ValueError, TypeError):
+        return False
 
 
 def _identity_enabled(policy):
@@ -3512,7 +3534,7 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
         if policy.get("legacy_field_transport") and row["product_type"] == 3 and action in ("turn_on", "turn_off"):
             return legacy_lamp_turn(request, policy, message, text, history, snapshot, row, result, timings)
         if with_history and row["product_type"] == 3 and action in ("turn_on", "turn_off") and snapshot.get("absolute_lamp_power") is True:
-            return room_power_turn(request, policy, message, text, history, snapshot, row, result, action == "turn_on", timings)
+            return room_power_turn(request, policy, message, text, history, snapshot, row, result, action == "turn_on", timings, direct=True)
         demo_open = action == "turn_on" and text.strip() in DEMO_OPEN_REQUESTS
         if demo_open:
             if (row["product_type"] != 3 or row.get("demo_lamp") is not True
@@ -3965,7 +3987,7 @@ def route_individual(request, policy, text, message, history):
 def request_lamp(request, policy, message, history, text, *, recheck_open=False, room_named=None,
                  restore_reference=None, room_power=None, employee_text=None, prepared_score=None, after_submit=None,
                  timings=None, absolute_off=False, absolute_goal=None, history_binding=None, restoring=False, receipt_out=None,
-                 single_scene_power=False):
+                 single_scene_power=False, lamp_baseline=None):
     lamp_started = time.perf_counter()
     timings = {} if timings is None else timings
     named = None
@@ -4052,6 +4074,8 @@ def request_lamp(request, policy, message, history, text, *, recheck_open=False,
         path = "/named-lamp-turn" if named is not None else "/scored-lamp-turn"
         if absolute:
             path = "/absolute-lamp-turn"
+            if lamp_baseline is not None:
+                body["baseline"] = lamp_baseline
         before = "开" if advice["power_before"] else "关"
         model_summary = f"操作前网关读数为{before}。DGX 建议 {advice['model_action']}，推理 {advice['inference_ms']} 毫秒。"
         if named is not None:
