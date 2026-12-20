@@ -60,7 +60,57 @@ def measure(row):
                 without_final_window=timing["final"] - bracket, final=timing["final"])
 
 
-def summarize(captures):
+def _read_windows(rows):
+    """Report observed poll starts. A delayed earlier poll may also land here."""
+    slots, first_changes, following = [], 0, []
+    for row in rows:
+        starts = [end - duration - row["ack"] for end, duration in row["trace"][3:]]
+        candidates = [i for i, start in enumerate(starts) if 740 <= start < 900]
+        if len(candidates) != 1:
+            continue
+        i, = candidates
+        slots.append(row["trace"][i + 3][1])
+        if i == len(starts) - 1:
+            first_changes += 1
+        else:
+            following.append(starts[i + 1])
+    return dict(turns_with_one_poll=len(slots), first_changed=first_changes,
+                median_read_ms=median(slots) if slots else None,
+                latest_next_start_ms=max(following, default=None))
+
+
+def _field_spans(rows, values, field):
+    """Cross-check the field monotonic clock against three wall-clock events.
+
+    The sidecar is extracted in pair order from matching ledger receipts.
+    Only elapsed times and sample counts leave the office. Differences of
+    rounded offsets from the two clocks may disagree by one millisecond.
+    """
+    records = field["records"]
+    if (field["same"] is not True or _ms(field, "hardware_writes") != 0
+            or not isinstance(records, list) or len(records) != len(rows)):
+        raise ValueError("incomplete field evidence")
+    upstream, setup = [], []
+    for row, value, record in zip(rows, values, records, strict=True):
+        if (not isinstance(record, list) or len(record) != 5
+                or any(type(v) is not int or v < 0 for v in record)):
+            raise ValueError("invalid field offsets")
+        first, ack, write, observed, count = record
+        before = value["decision_to_send"] + write - ack
+        initial = first - value["first_read"]
+        if (count != len(row["trace"]) or write != value["write_rtt"] or min(before, initial) < 0
+                or not first <= ack - write <= ack < observed
+                or abs(ack - first - (row["ack"] - row["trace"][0][0])) > 1
+                or abs(observed - ack - value["ack_to_readback"]) > 1):
+            raise ValueError("inconsistent field offsets")
+        upstream.append(before)
+        setup.append(initial)
+    return dict(turns=len(upstream), median_decision_to_field_ms=median(upstream),
+                max_decision_to_field_ms=max(upstream), over_one_second=sum(v > 1000 for v in upstream),
+                median_field_to_first_read_ms=median(setup))
+
+
+def summarize(captures, *, field=None):
     rows, networks = [], []
     for batch in captures:
         records = batch["records"]
@@ -74,8 +124,9 @@ def summarize(captures):
     if not rows:
         raise ValueError("missing power captures")
     values = [measure(r) for r in rows]
-    return dict(
+    result = dict(
         turns=len(rows),
+        poll_start_740_to_900_ms=_read_windows(rows),
         turns_with_join=sum("early_join_ms" in r["metrics"] for r in rows),
         optimistic_subsecond_ack=sum(r["optimistic_ack"] < 1000 for r in values),
         optimistic_subsecond_final=sum(r["optimistic_final"] < 1000 for r in values),
@@ -92,14 +143,22 @@ def summarize(captures):
                         ("browser_http", "browser_ws", "browser_off_host", "samples", "link_local_model_ssh")}),
         services=_service_links([(None, r) for r in rows]),
     )
+    if field is not None:
+        result["field"] = _field_spans(rows, values, field)
+    return result
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("captures", nargs="+", type=Path)
+    parser.add_argument("--field-timing", type=Path,
+                        help="private matched receipt offsets in the same order as the captures")
     args = parser.parse_args()
     try:
-        result = summarize(json.loads(p.read_bytes()) for p in args.captures)
+        field = json.loads(args.field_timing.read_bytes()) if args.field_timing else None
+        if args.field_timing and not isinstance(field, dict):
+            raise ValueError("invalid field evidence")
+        result = summarize((json.loads(p.read_bytes()) for p in args.captures), field=field)
     except (OSError, ValueError, KeyError, TypeError):
         parser.error("expected complete, restored office lamp captures")
     print(json.dumps(result, indent=2))

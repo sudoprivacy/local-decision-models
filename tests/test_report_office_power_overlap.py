@@ -111,3 +111,45 @@ def test_do_not_confuse_a_banner_with_confirmed_power():
     row["dom"]["off"] = True
     with pytest.raises(ValueError):
         measure(row)
+
+
+def test_750_ms_window_counts_only_observed_and_unambiguous_reads():
+    b = pair()
+    result = summarize([b])["poll_start_740_to_900_ms"]
+    assert result["turns_with_one_poll"] == 0 and result["median_read_ms"] is None
+    one, two = b["records"]
+    one["trace"][4:] = [[1690, 40]]
+    one["observed"] = 1690
+    two["trace"].insert(4, [1670, 20])
+    assert summarize([b])["poll_start_740_to_900_ms"] == dict(
+        turns_with_one_poll=2, first_changed=1, median_read_ms=30, latest_next_start_ms=1000)
+    two["trace"].insert(5, [1760, 20])
+    assert summarize([b])["poll_start_740_to_900_ms"]["turns_with_one_poll"] == 1
+
+
+def test_separates_field_setup_from_upstream_using_only_aggregate_offsets():
+    b = pair()
+    evidence = dict(records=[[30, 130, 20, 1500, 6], [35, 136, 20, 1505, 6]],
+                    hardware_writes=0, same=True, private="do not publish")
+    result = summarize([b], field=evidence)
+    assert result["field"] == dict(turns=2, median_decision_to_field_ms=27,
+                                   max_decision_to_field_ms=30, over_one_second=0,
+                                   median_field_to_first_read_ms=12.5)
+    assert "do not publish" not in json.dumps(result)
+    assert "field" not in summarize([b])
+
+
+@pytest.mark.parametrize("bad", [
+    dict(same=False), dict(hardware_writes=1), dict(records=[]),
+    dict(records=[[30, 130, 20, 1500, 7]] * 2),
+    dict(records=[[30, 130, 20, 1502, 6]] * 2),
+    dict(records=[[28, 130, 20, 1500, 6]] * 2),
+    dict(records=[[30, 130, 21, 1500, 6]] * 2),
+    dict(records=[[True, 130, 20, 1500, 6]] * 2),
+    dict(records=[[65, 165, 20, 1535, 6]] * 2),
+    dict(records=[[19, 119, 20, 1489, 6]] * 2),
+])
+def test_reject_unmatched_field_timings(bad):
+    field = dict(records=[[30, 130, 20, 1500, 6]] * 2, hardware_writes=0, same=True)
+    with pytest.raises(ValueError, match="field"):
+        summarize([pair()], field={**field, **bad})
