@@ -198,3 +198,75 @@ def test_platform_warmup_requires_exact_boundary(monkeypatch):
         monkeypatch.setattr(boot, "GC_LAUNCHER_SHA256", hashlib.sha256(script).hexdigest())
         with pytest.raises(ValueError, match="boundary"):
             boot.build_platform_launcher(script)
+
+
+@pytest.mark.parametrize(("cpu", "memory", "failure", "result"), [
+    (0x4000, 2, "", "adjusted"),
+    (0x4000, 2, "set", "restored"),
+    (0x4000, 2, "read", "unavailable"),
+    (0x4000, 2, "rollback", "restore_failed"),
+    (0x20, 5, "", "normal"),
+    (0x20, 2, "", "unchanged"),
+    (0x4000, 5, "", "unchanged"),
+    (0x80, 2, "", "unchanged"),
+])
+def test_interactive_worker_only_changes_exact_web_defaults(monkeypatch, cpu, memory, failure, result):
+    import ctypes
+    from unittest.mock import Mock
+
+    kernel = Mock()
+    kernel.GetCurrentProcess.return_value = 42
+    state = [cpu, memory]
+
+    def get_info(handle, key, page, size):
+        assert (handle, key, size) == (42, 0, ctypes.sizeof(page._obj))
+        page._obj.value = state[1]
+        return failure != "read"
+
+    def set_info(handle, key, page, size):
+        assert handle == 42 and key == 0
+        if failure in ("set", "rollback"):
+            return False
+        state[1] = page._obj.value
+        return True
+
+    def update(handle, value):
+        assert handle == 42 and value in (0x20, 0x4000)
+        if value == 0x4000 and failure == "rollback":
+            return False
+        state[0] = value
+        return True
+
+    kernel.GetPriorityClass.side_effect = lambda handle: state[0]
+    kernel.SetPriorityClass.side_effect = update
+    kernel.GetProcessInformation.side_effect = get_info
+    kernel.SetProcessInformation.side_effect = set_info
+    monkeypatch.setattr(ctypes, "WinDLL", lambda *args, **kwargs: kernel, raising=False)
+    monkeypatch.setattr(sys, "platform", "win32")
+    record = Mock()
+    boot._interactive_office_worker(record)
+    record.assert_called_once_with("office-priority", result=result)
+    if result in ("unchanged", "normal", "unavailable"):
+        kernel.SetPriorityClass.assert_not_called()
+        kernel.SetProcessInformation.assert_not_called()
+    if result != "restore_failed":
+        assert state == ([32, 5] if result == "adjusted" else [cpu, memory])
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+def test_interactive_overlay_exact_web_entry(monkeypatch, newline):
+    source = ("def run(web, record):\n    if web:\n        def serve():\n            if web:\n"
+              "                baseline = gc.get_freeze_count()\n        serve()\n").replace("\n", newline).encode()
+    with pytest.raises(ValueError, match="revision"):
+        boot.build_interactive_launcher(source)
+    monkeypatch.setattr(boot, "RECALL_LAUNCHER_SHA256", hashlib.sha256(source).hexdigest())
+    output = boot.build_interactive_launcher(source)
+    assert output.count(b"\r") == (output.count(b"\n") if newline == "\r\n" else 0)
+    assert output.startswith(source.split(b"                baseline")[0])
+    assert output.endswith(source[source.index(b"                baseline"):])
+    assert output.count(b"_interactive_office_worker(record)") == 2
+    with pytest.raises(ValueError, match="revision"):
+        boot.build_interactive_launcher(output)
+    monkeypatch.setattr(boot, "RECALL_LAUNCHER_SHA256", hashlib.sha256(source * 2).hexdigest())
+    with pytest.raises(ValueError, match="boundary"):
+        boot.build_interactive_launcher(source * 2)

@@ -167,3 +167,88 @@ def build_platform_launcher(source: bytes) -> bytes:
     output = "".join(lines).encode()
     compile(output, "<office-web>", "exec")
     return output
+
+
+RECALL_LAUNCHER_SHA256 = "82e8d0fa1d459a8cdbce8dcd8fb3a9c2a9cd6f1180f13fb4fa7f4f69157bae93"
+
+
+def _interactive_office_worker(record):
+    """Normalize only the interactive server's observed background defaults."""
+    import ctypes as ct
+    import sys
+    from ctypes import wintypes as wt
+
+    if sys.platform != "win32":
+        return
+    background, normal = (0x4000, 2), (0x20, 5)
+    try:
+        kernel = ct.WinDLL("kernel32", use_last_error=True)
+
+        def api(name, output, *arguments):
+            fn = getattr(kernel, name)
+            fn.argtypes, fn.restype = arguments, output
+            return fn
+
+        handle = api("GetCurrentProcess", wt.HANDLE)()
+        get_class = api("GetPriorityClass", wt.DWORD, wt.HANDLE)
+        set_class = api("SetPriorityClass", wt.BOOL, wt.HANDLE, wt.DWORD)
+        args = (wt.HANDLE, wt.DWORD, ct.c_void_p, wt.DWORD)
+        get_info = api("GetProcessInformation", wt.BOOL, *args)
+        set_info = api("SetProcessInformation", wt.BOOL, *args)
+
+        def current():
+            page = wt.DWORD()
+            cpu = get_class(handle)
+            if not cpu or not get_info(handle, 0, ct.byref(page), ct.sizeof(page)):
+                raise OSError("cannot inspect web scheduling")
+            return cpu, page.value
+
+        def apply(pair):
+            cpu, value = pair
+            page = wt.DWORD(value)
+            if not set_class(handle, cpu):
+                raise OSError("cannot set web priority")
+            if current()[1] != value and not set_info(handle, 0, ct.byref(page), ct.sizeof(page)):
+                raise OSError("cannot set web memory priority")
+            if current() != pair:
+                raise OSError("scheduling readback mismatch")
+
+        prior = current()
+        if prior != background:
+            record("office-priority", result="normal" if prior == normal else "unchanged")
+            return
+        try:
+            apply(normal)
+        except OSError:
+            try:
+                apply(prior)
+            except OSError:
+                record("office-priority", result="restore_failed")
+            else:
+                record("office-priority", result="restored")
+            return
+    except (AttributeError, OSError):
+        # An optional scheduling hint must never prevent the web server starting.
+        record("office-priority", result="unavailable")
+        return
+    record("office-priority", result="adjusted")
+
+
+def build_interactive_launcher(source: bytes) -> bytes:
+    """Embed the optional policy in the verified web-only path, after bootstrap."""
+    from textwrap import indent
+
+    if hashlib.sha256(source).hexdigest() != RECALL_LAUNCHER_SHA256:
+        raise ValueError("unexpected office web revision")
+    lines = source.decode("utf-8").splitlines(keepends=True)
+    prefix = " " * 16
+    points = [i for i, line in enumerate(lines) if line.rstrip() == prefix + "baseline = gc.get_freeze_count()"]
+    if len(points) != 1:
+        raise ValueError("unexpected server entry boundary")
+    index, = points
+    newline = "\r\n" if lines[index].endswith("\r\n") else "\n"
+    helper = inspect.getsource(_interactive_office_worker).rstrip() + "\n_interactive_office_worker(record)"
+    lines.insert(index, newline.join(indent(helper, prefix).splitlines()) + newline)
+    output = "".join(lines).encode()
+    compile(output, "<office-web>", "exec")
+    return output
