@@ -45,11 +45,11 @@ def registration_scope(enrollment):
     return hashlib.sha256(json.dumps(enrollment, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def preconnect_enabled(registration, scope):
+def ordered_check_enabled(registration, scope):
     """Local performance setting for one tested enrollment. Removing it takes effect next turn."""
     if scope is None:
         return False
-    expected = ("preconnect-v1 " + scope).encode("ascii")
+    expected = ("ordered-v1 " + scope).encode("ascii")
     try:
         with registration.with_name("lamp-transport.txt").open("rb") as stream:
             return stream.read(len(expected) + 1) == expected
@@ -139,9 +139,10 @@ def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_a
             value = read_state(sample, policy)
         elif check_pending and not after_ack:
             check_pending = False
-            if prepared_check is not None and reader is not verified_reader:
+            if final_monitor is not None and reader is not verified_reader:
                 raise ValueError("Missing independent gateway check")
             value = (prepared_check or final_check)(reader, policy, read_state)
+            detail['ordered_stream'] = True
             if prepared_check is not None:
                 detail["preconnected"] = prepared_check.used_stream
         elif initial and overlap_initial_read and command[1] != command[2]:
@@ -319,7 +320,7 @@ def serve(field, archive, expected, registration):
 
     named = expected == NAMED_LAMP_RELEASE
     # Server options only. Some gateways close after a single reply.
-    final_check = reserve_stream = None
+    final_check = None
     overlap_probe = named and os.environ.get("LDM_LAMP_OVERLAP_FINAL_PROBE") == "1"
     if named:
         from ldm.yeelight_room import LampReadback
@@ -328,10 +329,6 @@ def serve(field, archive, expected, registration):
             from ldm.yeelight_room import final_lamp_state
 
             final_check = final_lamp_state
-            if overlap_probe and os.environ.get("LDM_LAMP_PRECONNECT_FINAL") == "1":
-                from ldm.yeelight_room import reserve_lamp_stream
-
-                reserve_stream = reserve_lamp_stream
 
     enrollment = json.loads(registration.read_bytes())
     late_scope = registration_scope(enrollment) if named else None
@@ -406,15 +403,17 @@ def serve(field, archive, expected, registration):
                         with redirect_stdout(out), redirect_stderr(trace):
                             def active():
                                 return approval_active(enrollment) and json.loads(registration.read_bytes()) == enrollment
-                            check, probe, reserve = final_check, monitor if overlap_probe else None, reserve_stream
+                            check, probe = final_check, monitor if overlap_probe else None
                             if (named and request["args"][-5:-4] == ["set-power"]
-                                    and preconnect_enabled(registration, late_scope)):
-                                from ldm.yeelight_room import final_lamp_state, reserve_lamp_stream
+                                    and ordered_check_enabled(registration, late_scope)):
+                                # Leave both TCP slots for the initial reads. The gateway can
+                                # close a fourth socket when a notification listener is active.
+                                from ldm.yeelight_room import final_lamp_state
 
-                                check, probe, reserve = final_lamp_state, monitor, reserve_lamp_stream
+                                check, probe = final_lamp_state, monitor
                             code = run(field, request["args"], overlap_initial_read=named,
                                        group_enrolled=active if named else None,
-                                       final_check=check, final_monitor=probe, reserve_stream=reserve,
+                                       final_check=check, final_monitor=probe,
                                        after_ack_reader=LampReadback if named else None,
                                        late_scope=late_scope,
                                        on_power_ack=emit_ack if named and "observe_power" in request else None)

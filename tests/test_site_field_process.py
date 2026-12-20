@@ -170,7 +170,7 @@ def test_final_check_opt_in_is_owned_by_the_worker(probe_worker, tmp_path, enabl
     _, run = probe_worker
     assert run(None) == ["fresh", "fresh"]
     assert (tmp_path / "single-stream").exists() is enabled
-    assert (tmp_path / "preconnect").exists() is enabled
+    assert not (tmp_path / "preconnect").exists()  # Legacy environment must never open a third connection.
     assert (tmp_path / "probe-enabled").exists() is enabled
 
 
@@ -178,20 +178,26 @@ def test_transport_setting_tracks_the_enrollment_and_can_be_removed_live(probe_w
     _, run = probe_worker
     grant = json.loads((tmp_path / "grant.json").read_bytes())
     scope = hashlib.sha256(json.dumps(grant, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-    option, seen = tmp_path / "lamp-transport.txt", tmp_path / "preconnect"
-    for value in (b"1", b"preconnect-v1 " + b"0" * 64, ("preconnect-v1 " + scope + "x").encode()):
+    option, seen = tmp_path / "lamp-transport.txt", tmp_path / "single-stream"
+    for value in (b"1", b"ordered-v1 " + b"0" * 64, ("ordered-v1 " + scope + "x").encode(),
+                  ("preconnect-v1 " + scope).encode()):
         option.write_bytes(value)
         run(None)
         assert not seen.exists()
-    option.write_bytes(("preconnect-v1 " + scope).encode())
+        assert not (tmp_path / "preconnect").exists()
+    option.write_bytes(("ordered-v1 " + scope).encode())
     run(None, command="other")
     assert not seen.exists()
     run(None)
     assert seen.exists()
+    assert (tmp_path / "probe-enabled").exists()
+    assert not (tmp_path / "preconnect").exists()
+    (tmp_path / "probe-enabled").unlink()
     option.unlink()
     seen.unlink()
     run(None)
     assert not seen.exists()
+    assert not (tmp_path / "probe-enabled").exists()
 
 
 def test_power_probe_overlaps_name_read_and_does_not_supply_final_check(probe_worker, tmp_path):
