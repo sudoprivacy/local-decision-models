@@ -82,7 +82,9 @@ def review_layers(features, model):
 
 
 @contextmanager
-def capture_review(model, dest, original, text, tokenizer):
+def capture_review(model, dest, original, text, tokenizer, *, paired=False):
+    import threading
+
     from home_jev_choice_readout import purpose_collector
     from home_utterance_pool import pool, span
 
@@ -92,9 +94,14 @@ def capture_review(model, dest, original, text, tokenizer):
     if collect is None:
         raise ValueError("Requires the original employee purpose pass")
     cache, handles = {}, []
+    owner = threading.current_thread()
 
     def hook(index):
         def save(module, args, output):
+            # A paired scene vote traverses the same modules on the sibling
+            # thread. Only the purpose thread contributes attribution layers.
+            if paired and threading.current_thread() is not owner:
+                return
             if index in cache:
                 raise ValueError("Duplicate scope layer")
             h = output[0] if isinstance(output, tuple) else output

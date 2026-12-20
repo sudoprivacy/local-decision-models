@@ -138,7 +138,7 @@ def review_flags(config):
     """Support the original combined switch and independent, opt-in batches."""
     legacy = config.get("defer_group_reference") is True
     keys = ("batch_group_direction", "defer_lamp_reference", "batch_kelvin_roles", "batch_named_open",
-            "joint_named_power")
+            "joint_named_power", "joint_scene_purpose")
     if not any(key in config for key in keys):
         return ["--batch-group-direction", "--defer-lamp-reference"] if legacy else []
     if "defer_group_reference" in config:
@@ -151,6 +151,9 @@ def review_flags(config):
         raise ValueError("Named power batching requires both paired role checks and named lamp review")
     if config.get("joint_named_power") and (not config.get("batch_named_open") or config.get("defer_lamp_reference")):
         raise ValueError("Joint scoring requires named opening and full relation ballots")
+    if config.get("joint_scene_purpose") and not all(config.get(k) for k in (
+            "joint_named_power", "scene_intent_adapter", "curtain_adapter", "power_review")):
+        raise ValueError("Joint scene scoring requires both adapters and complete named lamp review")
     return ["--" + key.replace("_", "-") for key in keys if config.get(key) is True]
 
 

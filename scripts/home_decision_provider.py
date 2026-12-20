@@ -458,14 +458,17 @@ class Scorer:
     def kelvin_votes(self, first, second):
         return self.option_votes((first, second), "default")
 
-    def registered_scene(self, text, catalog):
+    def registered_scene(self, text, catalog, *, purpose_ballot=None):
         from home_registered_scene import scene_route
 
         tied = False
 
         def choose(role, state, question, options):
             nonlocal tied
-            votes, elapsed = self.option_votes(((state, question, options),), role)
+            extra = {}
+            if role == "scene_intent" and purpose_ballot is not None and not contextual:
+                extra["ballot"] = purpose_ballot
+            votes, elapsed = self.option_votes(((state, question, options),), role, **extra)
             try:
                 return next(votes), elapsed
             except TiedDecision:
@@ -641,10 +644,10 @@ class Scorer:
             template.truncation_strategy = "raise"
             if ballot is None:
                 responses, elapsed = score_option_rows(self.engine, rows)
-            elif role == "member":
+            elif role in ("member", "scene_intent"):
                 responses, elapsed = ballot.run(self, rows, score_option_rows)
             else:
-                raise ValueError("expected member vote")
+                raise ValueError("unexpected paired vote")
         finally:
             template.truncation_strategy = previous
         return (option_probabilities(response) for response in responses), round(elapsed)
@@ -721,7 +724,7 @@ class Scorer:
         return {"mode": "advice", "model": MODEL, "purpose": purpose, "operation": operation,
                 "executed": False, "inference_ms": elapsed}
 
-    def observed_room(self, text, snapshot):
+    def observed_room(self, text, snapshot, *, purpose_ballot=None):
         from home_room_selection import select_room_action
 
         elapsed = 0
@@ -739,6 +742,11 @@ class Scorer:
             from home_room_request_purpose import purpose_question
 
             if (state, question, options) == purpose_question(text):
+                if purpose_ballot is not None:
+                    paired = purpose_ballot.consume(self, text, (state, question, options),
+                                                    features, named_review, mentions)
+                    if paired is not None:
+                        return paired
                 with capture_one(features, text, self.utterance_tokenizer):
                     from contextlib import ExitStack
 
@@ -1175,6 +1183,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(401, {"error": {"message": "authentication required"}})
         if self.path != "/v1/chat/completions":
             return self.reply(404, {"error": {"message": "unknown path"}})
+        # The local server processes requests serially. Any intervening post
+        # (including a malformed one) discards the previous speculative score.
+        pending = getattr(self.server, "pending_purpose", None)
+        self.server.pending_purpose = None
         try:
             length = int(self.headers.get("Content-Length", "0"))
             if not 0 < length <= MAX_ENVELOPE or self.headers.get_content_type() != "application/json":
@@ -1192,6 +1204,9 @@ class Handler(BaseHTTPRequestHandler):
             messages = query.get("messages")
             text = last_user_text(messages)
             observation = read_observation(messages)
+            turn = query.get("office_turn")
+            if not isinstance(turn, str) or not re.fullmatch("[0-9a-f]{32}", turn):
+                turn = None
             reference = None
             if (
                 len(messages) == 2
@@ -1220,11 +1235,25 @@ class Handler(BaseHTTPRequestHandler):
             elif "scene_steps" in observation:
                 result = self.server.score.score_scene_steps(text, observation["scene_steps"])
             elif "scenes" in observation:
-                result = self.server.score.registered_scene(text, observation)
+                options = {}
+                if (turn and getattr(self.server, "joint_scene_purpose", False)
+                        and not any(s["name"] in text for s in observation["scenes"])):
+                    # Never add speculative work to named scenes. This affects
+                    # scheduling only. All scene decisions still come from the model.
+                    from home_joint_ballot import PurposeBallot
+
+                    options["purpose_ballot"] = PurposeBallot(turn)
+                result = self.server.score.registered_scene(text, observation, **options)
+                ballot = options.get("purpose_ballot")
+                if result["action"] == "delegate" and ballot is not None and ballot.prepared is not None:
+                    self.server.pending_purpose = ballot
             elif observation.get("request_purpose_only") is True:
                 result = self.server.score.request_purpose(text)
             elif "devices" in observation:
-                result = self.server.score.observed_room(text, observation)
+                options = {}
+                if pending is not None and turn == pending.turn and "lamp_kelvin_choices" in observation:
+                    options["purpose_ballot"] = pending
+                result = self.server.score.observed_room(text, observation, **options)
             elif "contact_closed" in observation:
                 result = self.server.score.observed_channel(text, observation)
             elif "device_kind" in observation:
@@ -1351,6 +1380,8 @@ def main():
                         help="Batch power direction with both confirmations for a named, unlit lamp.")
     parser.add_argument("--joint-named-power", action="store_true",
                         help="Experimentally share unadapted MLPs for named single-lamp votes.")
+    parser.add_argument("--joint-scene-purpose", action="store_true",
+                        help="Pair scene intent and request purpose on correlated office model calls.")
     parser.add_argument("--score-room-reads-together", action="store_true",
                         help="Rank all registered read targets in a single V4 target vote after read intent.")
     read_format = parser.add_mutually_exclusive_group()
@@ -1404,6 +1435,9 @@ def main():
         parser.error("--batch-named-open requires --batch-kelvin-roles and --named-lamp-review")
     if args.joint_named_power and not (args.batch_named_open and args.relation_members and not args.defer_lamp_reference):
         parser.error("--joint-named-power requires named opening and full relation ballots")
+    if args.joint_scene_purpose and not (args.joint_named_power and args.named_lamp_review and args.power_veto
+                                         and args.scene_intent_adapter and args.purpose_adapter):
+        parser.error("--joint-scene-purpose requires both adapters and complete named lamp review")
     if args.ground_room_kelvin and not args.score_request_purpose:
         parser.error("--ground-room-kelvin requires --score-request-purpose")
     if args.idle_seconds < 0:
@@ -1426,10 +1460,15 @@ def main():
     with ModelServer(str(args.socket), Handler) as server:
         server.authorization = b"Bearer " + secret
         server.score = score
+        server.joint_scene_purpose = args.joint_scene_purpose
+        server.pending_purpose = None
         server.timeout = 5
         while True:
             server.handle_request()
             score.release_if_idle()
+            if server.pending_purpose is not None and (
+                    score.engine is None or time.monotonic() >= server.pending_purpose.deadline):
+                server.pending_purpose = None
 
 
 if __name__ == "__main__":

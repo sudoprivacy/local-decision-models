@@ -136,6 +136,17 @@ def test_joint_ballot_requires_named_review_and_keeps_the_base_profile_unchanged
     del trial[index-1:index+1]
     trial.remove("--joint-named-power")
     assert trial == original
+    assert launch(joint_scene_purpose=False) == original
+    with pytest.raises(ValueError, match="Joint scene"):
+        launch(joint_scene_purpose=True, scene_intent_adapter="/fixture/scene")
+    with pytest.raises(ValueError, match="Joint scene"):
+        launch(joint_scene_purpose=True, joint_named_power=True, scene_intent_adapter=None)
+    with pytest.raises(ValueError, match="booleans"):
+        launch(joint_scene_purpose=1, joint_named_power=True, scene_intent_adapter="/fixture/scene")
+    scene = dict(joint_named_power=True, scene_intent_adapter="/fixture/scene")
+    enabled = launch(joint_scene_purpose=True, **scene)
+    enabled.remove("--joint-scene-purpose")
+    assert enabled == launch(**scene)
 
 
 def test_named_review_order_is_pinned_and_all_additions_are_read_only(tmp_path, monkeypatch):

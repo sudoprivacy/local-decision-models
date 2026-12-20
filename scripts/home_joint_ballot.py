@@ -6,13 +6,83 @@ code at a time and both use the same CUDA stream. Never use a partially scored
 pair or let a worker survive the lifetime of the model modifications.
 """
 
+import hashlib
+import json
 import threading
 import time
-from contextlib import contextmanager
+import weakref
+from contextlib import ExitStack, contextmanager
 from functools import wraps
 from queue import Empty, Queue
 
 _exclusive = threading.Lock()
+
+
+def _purpose_key(text, state, question, options):
+    # Option order is part of the forward pass. Do not keep the utterance in the slot.
+    encoded = json.dumps([text, state, question, list(options.items())], ensure_ascii=False, allow_nan=False)
+    return hashlib.sha256(encoded.encode()).digest()
+
+
+class PurposeBallot:
+    """One text-only forward for the next authenticated post of this exact turn.
+
+    Never carry over the room, history, target, decision, or any write authority.
+    The normal room scorer must ask for this precise question before using it.
+    """
+
+    def __init__(self, turn):
+        self.turn = turn
+        self.deadline = 0
+        self.prepared = None
+
+    def run(self, scorer, rows, score):
+        from home_lamp_layer_review import capture_review
+        from home_lamp_object_guard import capture_lamp_object
+        from home_power_veto import capture_one
+        from home_room_request_purpose import purpose_question
+
+        start = time.monotonic()
+        if len(rows) != 1 or self.prepared is not None or scorer.room_adapters.active != "scene_intent":
+            raise RuntimeError("expected one initial scene ballot")
+        text = rows[0][0]["用户原话"]
+        state, q, opts = purpose_question(text)
+        specs = [(state, {"question": q, "options": list(opts.values())})]
+        features, layers, mentions = [], [], []
+        model, tokenizer = scorer.engine.model, scorer.utterance_tokenizer
+        try:
+            scorer.room_adapters.select("purpose")
+            with ExitStack() as stack:
+                stack.enter_context(capture_one(features, text, tokenizer))
+                stack.enter_context(capture_review(model, layers, features, text, tokenizer, paired=True))
+                stack.enter_context(capture_lamp_object(text, tokenizer, mentions))
+                choice, scenes, _ = _score_roles(scorer.engine, scorer.room_adapters, specs, rows, score,
+                                                  ("purpose", "scene_intent"))
+        finally:
+            scorer.room_adapters.select("scene_intent")
+        if len(features) != 1 or len(layers) != 3 or len(mentions) != 1 or mentions[0][0] != text:
+            raise RuntimeError("incomplete purpose attribution")
+        self.prepared = (weakref.ref(model), _purpose_key(text, state, q, opts), features, layers,
+                         mentions[0][1:], choice[0])
+        self.deadline = time.monotonic() + 2
+        return scenes, (time.monotonic() - start) * 1000
+
+    def consume(self, scorer, text, spec, features, review, mentions):
+        from home_target_score import option_probabilities
+
+        pending, self.prepared = self.prepared, None
+        if pending is None or time.monotonic() >= self.deadline or review is None:
+            return None
+        model, key, captured, layers, mention, response = pending
+        if (scorer.engine is None or model() is not scorer.engine.model or key != _purpose_key(text, *spec)
+                or features or review.layers or mentions):
+            return None
+        scorer.room_adapters.select("purpose")
+        features.extend(captured)
+        review.layers.extend(layers)
+        mentions.append((text, *mention))
+        # Keep ties and validation at the original decision point. The scene paid for the forward.
+        return scorer.winning_action(option_probabilities(response), list(spec[2]), 0), 0
 
 
 class NamedBallot:
@@ -62,7 +132,7 @@ def _forward(module, replacement):
         del module.forward
 
 
-def _combine(torch, block, original, adapted, left, right):
+def _combine(torch, block, original, adapted, left, right, roles):
     # The pinned Qwen block adds its MLP output exactly once to the residual.
     # Keep the original two attention paths, including their separate adapters.
     features = []
@@ -75,9 +145,9 @@ def _combine(torch, block, original, adapted, left, right):
         saved = [module._active_adapter for module in adapted]
         try:
             for module in adapted:
-                if module.active_adapters != ["default"]:
+                if module.active_adapters != [roles[1]]:
                     raise RuntimeError("unexpected adapter")
-                module._active_adapter = ["member"]
+                module._active_adapter = [roles[0]]
             a = original(left[0], **left[1])
         finally:
             for module, active in zip(adapted, saved, strict=True):
@@ -92,10 +162,8 @@ def _combine(torch, block, original, adapted, left, right):
     return a + x.view_as(a), b + y.view_as(b)
 
 
-def _interleave(torch, blocks, roles, left, right, *, timeout):
-    """The calling thread owns the member head. Release it only after restoring that head."""
-    from contextlib import ExitStack
-
+def _interleave(torch, blocks, roles, left, right, *, timeout, names=("member", "default")):
+    """The calling thread owns the first head. Release it only after restoring that head."""
     submit, ready = Queue(), Queue()
     owner = threading.current_thread()
     stream = torch.cuda.current_stream()
@@ -153,7 +221,7 @@ def _interleave(torch, blocks, roles, left, right, *, timeout):
             expected, hidden, params = wait(submit)
             if index != expected or index != completed:
                 raise RuntimeError("mismatched layer order")
-            a, b = _combine(torch, block, original, roles[index], (hidden, params), (x, kw))
+            a, b = _combine(torch, block, original, roles[index], (hidden, params), (x, kw), names)
             completed += 1
             ready.put(a)
             return b
@@ -177,38 +245,43 @@ def _interleave(torch, blocks, roles, left, right, *, timeout):
 
 
 def score_pair(engine, adapters, member_rows, direction_rows, score):
-    import torch
-
     if len(member_rows) != 2 or len(direction_rows) not in (1, 3):
         raise ValueError("expected one named lamp ballot")
+    return _score_roles(engine, adapters, member_rows, direction_rows, score, ("member", "default"))
+
+
+def _score_roles(engine, adapters, first_rows, other_rows, score, names):
+    import torch
+
+    first_role, second_role = names
     if not _exclusive.acquire(blocking=False):
         raise RuntimeError("concurrent joint scoring")
     try:
         start = time.perf_counter()
         model = engine.model
         blocks = tuple(model.get_base_model().model.language_model.layers)
-        if (model.training or len(blocks) != 32 or adapters.model is not model or adapters.active != "member"
-                or model.active_adapters != ["member"] or engine.template.truncation_strategy != "raise"):
+        if (model.training or len(blocks) != 32 or adapters.model is not model or adapters.active != first_role
+                or model.active_adapters != [first_role] or engine.template.truncation_strategy != "raise"):
             raise RuntimeError("incompatible model or template")
         roles = []
         for block in blocks:
             adapted = [m for m in block.modules() if hasattr(m, "lora_A")]
-            if (not adapted or any("member" not in m.lora_A or "default" not in m.lora_A for m in adapted)
+            if (not adapted or any(first_role not in m.lora_A or second_role not in m.lora_A for m in adapted)
                     or any(hasattr(m, "lora_A") for m in block.mlp.modules())):
                 raise RuntimeError("incompatible layer adapters")
             roles.append(adapted)
 
         def direction():
             try:
-                adapters.select("default")
-                return score(engine, direction_rows)[0]
+                adapters.select(second_role)
+                return score(engine, other_rows)[0]
             finally:
-                adapters.select("member")
+                adapters.select(first_role)
 
-        first, second = _interleave(torch, blocks, roles, lambda: score(engine, member_rows)[0],
-                                    direction, timeout=6)
-        if (adapters.active != "member" or model.active_adapters != ["member"]
-                or len(first) != len(member_rows) or len(second) != len(direction_rows)):
+        first, second = _interleave(torch, blocks, roles, lambda: score(engine, first_rows)[0],
+                                    direction, timeout=6, names=names)
+        if (adapters.active != first_role or model.active_adapters != [first_role]
+                or len(first) != len(first_rows) or len(second) != len(other_rows)):
             raise RuntimeError("invalid joint readout")
         return first, second, (time.perf_counter() - start) * 1000
     finally:
