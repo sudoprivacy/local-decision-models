@@ -85,6 +85,27 @@ def named_profile(root):
     return config
 
 
+def test_named_open_batch_requires_review_and_mounts_the_shared_prompts_read_only(tmp_path, monkeypatch):
+    monkeypatch.setattr(worker, "os", SimpleNamespace(getuid=lambda: 10, getgid=lambda: 20))
+    config = named_profile(tmp_path)
+    config.update(batch_kelvin_roles=True, batch_named_open=True)
+    for key in ("batch_kelvin_roles", "named_lamp_review"):
+        with pytest.raises(ValueError, match="Named power batching"):
+            worker.review_flags({k: v for k, v in config.items() if k != key})
+    with pytest.raises(ValueError, match="booleans"):
+        worker.review_flags({**config, "batch_named_open": 1})
+    with pytest.raises(ValueError, match="Missing task review module"):
+        worker.task_review(tmp_path, config)
+    (tmp_path / "home_room_brightness.py").write_text("# shared questions", encoding="utf-8")
+    (tmp_path / "worker.json").write_text(json.dumps(config), encoding="utf-8")
+    argv = worker.build_argv(tmp_path)
+    assert argv.count("--batch-named-open") == 1
+    assert sum(x.endswith("dst=/app/home_room_brightness.py,readonly") for x in argv) == 1
+    config["batch_named_open"] = False
+    (tmp_path / "worker.json").write_text(json.dumps(config), encoding="utf-8")
+    assert all("home_room_brightness.py" not in x and x != "--batch-named-open" for x in worker.build_argv(tmp_path))
+
+
 def test_named_review_order_is_pinned_and_all_additions_are_read_only(tmp_path, monkeypatch):
     config = named_profile(tmp_path)
     calls = []

@@ -29,13 +29,18 @@ def validate_brightness_request(request, text):
     return request
 
 
-def confirm_power_on(plan, text, choose, choose_pair):
+def power_on_questions(text):
     state = {"员工原话": text, "设备当前电源": "关"}
     question = "这句话现在是否要求改变灯的电源状态？"
     choices = {"power": "现在明确要求打开这盏灯的电源，把关闭状态改为点亮",
                "other": "本次只调亮度、提问、暂缓或谈及开灯，没有要求现在接通电源"}
     first = (state, question, choices)
     second = (state, question, dict(reversed(list(choices.items()))))
+    return first, second
+
+
+def confirm_power_on(plan, text, choose, choose_pair):
+    first, second = power_on_questions(text)
     if choose_pair is not None:
         votes, elapsed = choose_pair(first, second)
         first_vote, second_vote = votes
