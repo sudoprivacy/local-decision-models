@@ -73,6 +73,22 @@ def test_elapsed_budget_keeps_render_and_excludes_parallel_calls():
                                        enter_to_banner=2, enter_to_readback=0, final=0)
 
 
+def test_wait_replay_subtracts_only_exposed_work_and_preserves_paint():
+    capture = pair()
+    # Each turn reports 540 ms of inference but only 490 ms on this span.
+    # The second paint puts the residual exactly at the one-second boundary.
+    capture["records"][1]["dom"]["finalPaint"] = 2860
+    report = summarize([capture])
+    estimate = report["budget"]["wait_sensitivity_ms"]
+    assert estimate == report["sampled_timing"]["wait_sensitivity_ms"]
+    assert estimate == dict(
+        ack_without_decision_wait=dict(fastest_ms=410, median_ms=410, subsecond=2),
+        final_without_decision_wait=dict(fastest_ms=1910, median_ms=2140, subsecond=0),
+        final_without_readback_wait=dict(fastest_ms=1030, median_ms=1260, subsecond=0),
+        final_without_both_waits=dict(fastest_ms=540, median_ms=770, subsecond=1),
+    )
+
+
 def test_elapsed_budget_at_exactly_one_second():
     b = pair()
     for r in b["records"]:
@@ -129,6 +145,9 @@ def test_sampled_timing_does_not_pool_browser_only_or_drop_unexpected_routes():
     measured = report["sampled_timing"]
     assert measured["turns"] == report["services"]["sampled"] == 2
     assert measured["median_ms"]["final"] == 2410
+    key = "final_without_both_waits"
+    assert measured["wait_sensitivity_ms"][key]["median_ms"] == 550
+    assert report["budget"]["wait_sensitivity_ms"][key]["median_ms"] == 2050
     assert measured["decision_split"] == dict(
         enter_to_decision_median_ms=740, decision_to_ack_median_ms=160,
         decision_to_final_median_ms=1670, decision_to_final_fastest_ms=1660, decision_to_final_subsecond=0)

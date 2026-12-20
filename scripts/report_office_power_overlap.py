@@ -79,6 +79,26 @@ def _decision_split(values):
                 decision_to_final_subsecond=sum(t < 1000 for t in after))
 
 
+def _wait_sensitivity(values):
+    """Replay zero-duration waits, one turn at a time, with other costs fixed.
+
+    Only remove the decision wait on the critical path. Earlier work can
+    overlap inference. Keep both pre-write reads, the command RTT and paint.
+    These estimates do not relax the verification needed for actual success.
+    """
+    def stats(times):
+        return dict(fastest_ms=min(times), median_ms=median(times),
+                    subsecond=sum(t < 1000 for t in times))
+
+    return dict(
+        ack_without_decision_wait=stats([v["enter_to_ack"] - v["decision_wait"] for v in values]),
+        final_without_decision_wait=stats([v["final"] - v["decision_wait"] for v in values]),
+        final_without_readback_wait=stats([v["final"] - v["ack_to_readback"] for v in values]),
+        final_without_both_waits=stats([v["final"] - v["decision_wait"] - v["ack_to_readback"]
+                                        for v in values]),
+    )
+
+
 def _latency_budget(values):
     """Partition elapsed time, counting each millisecond only once per turn."""
     stages = ("to_plugin", "setup", "decision_wait", "decision_to_send", "write_rtt",
@@ -90,9 +110,7 @@ def _latency_budget(values):
     for v in values:
         if min(v[k] for k in stages) < 0 or sum(v[k] for k in stages) != v["final"]:
             raise ValueError("inconsistent power latency budget")
-    # Sensitivity only. Keep the final render and every step through ACK.
-    # The actual UI still requires a verified new state to report success.
-    instant = [v["final"] - v["ack_to_readback"] for v in values]
+    estimates = _wait_sensitivity(values)
     # Each capture starts with ON and restores with OFF. Order and action are
     # confounded, so report matched comparisons without inferring a cause.
     first, second = values[::2], values[1::2]
@@ -109,8 +127,8 @@ def _latency_budget(values):
         decision_split=_decision_split(values),
         subsecond={k: sum(v[k] < 1000 for v in values) for k in milestones},
         readback_over_one_second=sum(v["ack_to_readback"] > 1000 for v in values),
-        instant_readback_estimate=dict(fastest_ms=min(instant), median_ms=median(instant),
-                                       subsecond=sum(t < 1000 for t in instant)),
+        wait_sensitivity_ms=estimates,
+        instant_readback_estimate=estimates["final_without_readback_wait"],
     )
 
 
@@ -263,6 +281,7 @@ def _sampled_timing(values):
               "ack_to_readback", "final", "optimistic_saving", "optimistic_final")
     result["median_ms"] = {k: median(v[k] for v in values) for k in fields}
     result["decision_split"] = _decision_split(values)
+    result["wait_sensitivity_ms"] = _wait_sensitivity(values)
     result["optimistic_fastest_final_ms"] = min(v["optimistic_final"] for v in values)
     result["optimistic_subsecond_final"] = sum(v["optimistic_final"] < 1000 for v in values)
     result["prior_poll_started_after_1s"] = sum(v["ack_to_prior_read_start"] >= 1000 for v in values)
