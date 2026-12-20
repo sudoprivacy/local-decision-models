@@ -153,3 +153,62 @@ def test_reject_unmatched_field_timings(bad):
     field = dict(records=[[30, 130, 20, 1500, 6]] * 2, hardware_writes=0, same=True)
     with pytest.raises(ValueError, match="field"):
         summarize([pair()], field={**field, **bad})
+
+
+def offset_trace(b):
+    return dict(same=True, hardware_writes=0,
+                records=[[[end - r["ack"], ms] for end, ms in r["trace"]] for r in b["records"]])
+
+
+def test_independent_monotonic_trace_preserves_ack_and_final_observation():
+    b = pair()
+    t = offset_trace(b)
+    original = summarize([b])
+    # Truncation of wall time is independent of duration rounding.
+    b["records"][1]["trace"][3][0] -= 1
+    with pytest.raises(ValueError, match="out-of-order"):
+        summarize([b])
+    assert summarize([b], field_trace=t) == original
+    assert b["records"][1]["trace"][3] == [929, 30]
+    t["records"][1][3][0] -= 1
+    with pytest.raises(ValueError, match="out-of-order"):
+        summarize([b], field_trace=t)
+
+
+@pytest.mark.parametrize("index,value", [
+    (0, [-102, 20]), (1, [-35, 41]), (2, [1, 0]), (3, [True, 30]), (3, [30, 30, 0]),
+    (4, [1050, False]), (5, [1371, 40]),
+])
+def test_mismatched_monotonic_evidence_is_rejected(index, value):
+    b = pair()
+    t = offset_trace(b)
+    t["records"][0][index] = value
+    with pytest.raises(ValueError, match="field"):
+        summarize([b], field_trace=t)
+
+
+def test_preflight_uses_first_read_start_and_concurrent_components():
+    b = pair()
+    times = dict(names=22, probe=18, both=23, to_worker=2)
+    b["records"][0]["preflight_ms"] = times.copy()
+    evidence = dict(same=True, hardware_writes=0,
+                    records=[[times, 10, 130, 20, 1500, 6], [35, 136, 20, 1505, 6]])
+    out = summarize([b], field=evidence, field_trace=offset_trace(b))["field"]
+    assert out["median_field_to_first_read_ms"] == 12.5
+    assert out["preflight_turns"] == 1 and out["median_preflight_ms"] == times
+    b["records"][0]["preflight_ms"]["both"] += 1
+    with pytest.raises(ValueError, match="preflight"):
+        summarize([b], field=evidence)
+
+
+@pytest.mark.parametrize("change", [
+    dict(probe=21), dict(both=-1), dict(names=True), dict(to_worker=60_001), dict(extra=1), dict(both=40)
+])
+def test_impossible_or_unrecognized_preflight(change):
+    b = pair()
+    times = {**dict(names=20, probe=15, both=20, to_worker=1), **change}
+    b["records"][0]["preflight_ms"] = times
+    evidence = dict(same=True, hardware_writes=0,
+                    records=[[times, 10, 130, 20, 1500, 6], [35, 136, 20, 1505, 6]])
+    with pytest.raises(ValueError, match="preflight"):
+        summarize([b], field=evidence)

@@ -79,6 +79,42 @@ def _read_windows(rows):
                 latest_next_start_ms=max(following, default=None))
 
 
+def _field_records(field, count):
+    records = field["records"]
+    if (field["same"] is not True or _ms(field, "hardware_writes") != 0
+            or not isinstance(records, list) or len(records) != count):
+        raise ValueError("incomplete field evidence")
+    return records
+
+
+def align_field_trace(row, offsets):
+    """Use the worker's monotonic clock for intervals inside one execution.
+
+    Wall times truncate to milliseconds, while durations are rounded. A
+    read immediately following an ACK can appear to start before it. Only
+    use an independent, matching sequence from the ledger. Keep the ACK and
+    final observation fixed and run the normal ordering checks afterwards.
+    """
+    wall = row["trace"]
+    if (not isinstance(wall, list) or not isinstance(offsets, list)
+            or len(wall) < 4 or len(wall) != len(offsets)):
+        raise ValueError("incomplete field trace")
+    ack = _ms(row, "ack")
+    trace = []
+    prior_end = 0
+    for pair, offset in zip(wall, offsets, strict=True):
+        if (not isinstance(pair, list) or not isinstance(offset, list)
+                or len(pair) != 2 or len(offset) != 2 or any(type(x) is not int for x in pair + offset)
+                or min(pair) < 0 or offset[1] != pair[1] or abs(ack + offset[0] - pair[0]) > 1
+                or pair[0] < prior_end):
+            raise ValueError("inconsistent field trace")
+        trace.append([ack + offset[0], offset[1]])
+        prior_end = pair[0]
+    if trace[2] != wall[2] or trace[-1] != wall[-1]:
+        raise ValueError("mismatched field anchors")
+    return {**row, "trace": trace}
+
+
 def _field_spans(rows, values, field):
     """Cross-check the field monotonic clock against three wall-clock events.
 
@@ -86,12 +122,21 @@ def _field_spans(rows, values, field):
     Only elapsed times and sample counts leave the office. Differences of
     rounded offsets from the two clocks may disagree by one millisecond.
     """
-    records = field["records"]
-    if (field["same"] is not True or _ms(field, "hardware_writes") != 0
-            or not isinstance(records, list) or len(records) != len(rows)):
-        raise ValueError("incomplete field evidence")
-    upstream, setup = [], []
+    records = _field_records(field, len(rows))
+    upstream, setup, preflight = [], [], []
     for row, value, record in zip(rows, values, records, strict=True):
+        times = None
+        if isinstance(record, list) and len(record) == 6:
+            # The instrumented worker reports the start of the first
+            # read. Older ledgers report its end, without a preflight.
+            times, start, *rest = record
+            if (not isinstance(times, dict) or set(times) != {"names", "probe", "both", "to_worker"}
+                    or any(type(v) is not int or not 0 <= v <= 60_000 for v in times.values())
+                    or max(times["names"], times["probe"]) > times["both"]
+                    or times != row.get("preflight_ms") or any(type(v) is not int for v in row["preflight_ms"].values())
+                    or type(start) is not int or start < 0):
+                raise ValueError("invalid field preflight")
+            record = [start + value["first_read"], *rest]
         if (not isinstance(record, list) or len(record) != 5
                 or any(type(v) is not int or v < 0 for v in record)):
             raise ValueError("invalid field offsets")
@@ -103,14 +148,22 @@ def _field_spans(rows, values, field):
                 or abs(ack - first - (row["ack"] - row["trace"][0][0])) > 1
                 or abs(observed - ack - value["ack_to_readback"]) > 1):
             raise ValueError("inconsistent field offsets")
+        if times is not None:
+            if times["both"] + times["to_worker"] > before + 1:
+                raise ValueError("field preflight exceeds the upstream interval")
+            preflight.append(times)
         upstream.append(before)
         setup.append(initial)
-    return dict(turns=len(upstream), median_decision_to_field_ms=median(upstream),
-                max_decision_to_field_ms=max(upstream), over_one_second=sum(v > 1000 for v in upstream),
-                median_field_to_first_read_ms=median(setup))
+    result = dict(turns=len(upstream), median_decision_to_field_ms=median(upstream),
+                  max_decision_to_field_ms=max(upstream), over_one_second=sum(v > 1000 for v in upstream),
+                  median_field_to_first_read_ms=median(setup))
+    if preflight:
+        result["preflight_turns"] = len(preflight)
+        result["median_preflight_ms"] = {k: median(t[k] for t in preflight) for k in preflight[0]}
+    return result
 
 
-def summarize(captures, *, field=None):
+def summarize(captures, *, field=None, field_trace=None):
     rows, networks = [], []
     for batch in captures:
         records = batch["records"]
@@ -123,6 +176,9 @@ def summarize(captures, *, field=None):
         rows.extend(records)
     if not rows:
         raise ValueError("missing power captures")
+    if field_trace is not None:
+        offsets = _field_records(field_trace, len(rows))
+        rows = [align_field_trace(r, t) for r, t in zip(rows, offsets, strict=True)]
     values = [measure(r) for r in rows]
     result = dict(
         turns=len(rows),
@@ -153,12 +209,17 @@ def main():
     parser.add_argument("captures", nargs="+", type=Path)
     parser.add_argument("--field-timing", type=Path,
                         help="private matched receipt offsets in the same order as the captures")
+    parser.add_argument("--field-trace", type=Path,
+                        help="private monotonic sample offsets from each matching write ACK")
     args = parser.parse_args()
     try:
         field = json.loads(args.field_timing.read_bytes()) if args.field_timing else None
         if args.field_timing and not isinstance(field, dict):
             raise ValueError("invalid field evidence")
-        result = summarize((json.loads(p.read_bytes()) for p in args.captures), field=field)
+        trace = json.loads(args.field_trace.read_bytes()) if args.field_trace else None
+        if args.field_trace is not None and not isinstance(trace, dict):
+            raise ValueError("invalid field trace")
+        result = summarize((json.loads(p.read_bytes()) for p in args.captures), field=field, field_trace=trace)
     except (OSError, ValueError, KeyError, TypeError):
         parser.error("expected complete, restored office lamp captures")
     print(json.dumps(result, indent=2))
