@@ -290,6 +290,103 @@ class EarlyReadTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(take(self.req, *args))
         self.vote.assert_called_once()
 
+    async def test_agent_read_reaches_graph_once_before_claim_and_does_not_consume_it(self):
+        self.runtime.stream_writer = Mock()
+        await self.mw.abefore_agent(self.state, self.runtime)
+        slot = self.mod._early_read.slot
+        await asyncio.wrap_future(slot[2])
+        self.mw.prepare_read_before_recall(self.state, self.runtime)
+        self.runtime.stream_writer.assert_not_called()
+        await self.mw.abefore_model(self.state, self.runtime)
+        await self.mw.abefore_model(self.state, self.runtime)
+        self.assertIs(self.mod._early_read.slot, slot)
+        self.runtime.stream_writer.assert_called_once_with({"kind": "device_progress", "stage": "state_read"})
+        self.score.assert_not_called()
+        self.send.assert_not_called()
+        self.assertTrue(self.mod._can_prepare(self.policy, "message"))
+        reply = await self.mw.awrap_model_call(self.req, None)
+        timings = reply.result[0].response_metadata["office_room_timing"]
+        self.assertGreaterEqual(timings["graph_read_lead_ms"], 0)
+        self.assertNotIn("entry_read_notice_ms", timings)
+        self.assertNotIn("early_read_notice_ms", timings)
+        self.runtime.stream_writer.assert_called_once()
+        self.read.assert_called_once()
+        self.score.assert_called_once()
+        self.vote.assert_called_once()
+        self.send.assert_not_called()
+        self.assertIsNone(self.mod._early_read.slot)
+        self.assertIsNone(self.mod._early_read.graph_notice)
+
+    async def test_graph_stream_rejects_changed_or_unverifiable_inputs(self):
+        self.runtime.stream_writer = Mock()
+        self.runtime.control = SimpleNamespace(drain_requested=False)
+        await self.mw.abefore_agent(self.state, self.runtime)
+        await asyncio.wrap_future(self.mod._early_read.slot[2])
+        report = self.mod._early_read.report_before_model
+        for key, replacement in (("user", "other"), ("thread_id", "other"), ("model", "other"),
+                                 ("mosswork_cron_occurrence", "job")):
+            with patch.dict(self.cfg, {key: replacement}):
+                report(self.context, self.state, self.runtime)
+        for msg in (self.mod.HumanMessage(content="changed", id="message"),
+                    self.mod.HumanMessage(content="有哪些设备", id="different"),
+                    self.mod.HumanMessage(content="有哪些设备", id="message",
+                                          additional_kwargs={"mosswork_cron_occurrence": "job"})):
+            report(self.context, {"messages": [msg]}, self.runtime)
+        for name, value in (("room_sample_current", False), ("registered_model", False), ("_load_binding", {})):
+            with patch.object(self.mod, name, return_value=value):
+                report(self.context, self.state, self.runtime)
+        with patch.object(self.runtime, "control", object()):
+            report(self.context, self.state, self.runtime)
+        with patch.object(self.runtime.control, "drain_requested", True):
+            report(self.context, self.state, self.runtime)
+        with patch.object(self.context.model_factory, "get_chat_model", return_value=Resident(responses=[])):
+            report(self.context, self.state, self.runtime)
+        self.runtime.stream_writer.assert_not_called()
+        self.score.assert_not_called()
+        self.send.assert_not_called()
+        self.assertIsNone(self.mod._early_read.graph_notice)
+        self.mod._early_read.discard(self.runtime.control)
+
+    async def test_failed_graph_writer_leaves_the_route_notice_available(self):
+        self.runtime.stream_writer = Mock(side_effect=OSError("gone"))
+        await self.mw.abefore_agent(self.state, self.runtime)
+        await asyncio.wrap_future(self.mod._early_read.slot[2])
+        await self.mw.abefore_model(self.state, self.runtime)
+        self.runtime.stream_writer.assert_called_once()
+        self.assertIsNone(self.mod._early_read.graph_notice)
+        self.runtime.stream_writer = Mock()
+        response = await self.mw.awrap_model_call(self.req, None)
+        self.assertIn("entry_read_notice_ms", response.result[0].response_metadata["office_room_timing"])
+        self.runtime.stream_writer.assert_called_once()
+        self.read.assert_called_once()
+        self.vote.assert_called_once()
+        self.score.assert_called_once()
+
+    async def test_delayed_read_does_not_hold_up_model_hook(self):
+        started, release = threading.Event(), threading.Event()
+        original = self.read.side_effect
+
+        def delayed(*args, **kwargs):
+            started.set()
+            if not release.wait(2):
+                raise RuntimeError("blocked before_model")
+            return original(*args, **kwargs)
+
+        self.runtime.stream_writer = Mock()
+        self.read.side_effect = delayed
+        await self.mw.abefore_agent(self.state, self.runtime)
+        self.assertTrue(await asyncio.to_thread(started.wait, 2))
+        try:
+            await self.mw.abefore_model(self.state, self.runtime)
+            self.runtime.stream_writer.assert_not_called()
+        finally:
+            release.set()
+        await asyncio.wrap_future(self.mod._early_read.slot[2])
+        await self.mw.awrap_model_call(self.req, None)
+        self.runtime.stream_writer.assert_called_once()
+        self.read.assert_called_once()
+        self.send.assert_not_called()
+
     async def test_recall_and_original_hook_share_a_single_preparation(self):
         self.mw.prepare_read_before_recall(self.state, self.runtime)
         slot = self.mod._early_read.slot

@@ -41,9 +41,11 @@ def device_progress(request, stage):
         writer = getattr(getattr(request, "runtime", None), "stream_writer", None)
         if callable(writer):
             writer({"kind": "device_progress", "stage": stage})
+            return True
     except Exception:
         # An unavailable stream must not hide the final receipt or cause a retry.
         pass
+    return False
 
 
 def device_readback(rows, query, when):
@@ -2125,11 +2127,13 @@ class _EarlyRead:
     def __init__(self):
         self.lock = threading.Lock()
         self.slot = None
+        self.graph_notice = None
 
     def discard(self, control):
         with self.lock:
             if self.slot and self.slot[0] is control:
                 self.slot = None
+                self.graph_notice = None
 
     def start(self, context, state, runtime):
         control = getattr(runtime, "control", None)
@@ -2154,6 +2158,7 @@ class _EarlyRead:
                 future = pool.submit(copy_context().run, _prepare_read, context, str(cfg["user"]),
                                      str(cfg["thread_id"]), last.id, text, cfg.get("model"), observed)
                 self.slot = control, last.id, future, observed
+                self.graph_notice = None
                 loop.call_later(3, self.discard, control)
             finally:
                 pool.shutdown(wait=False)
@@ -2164,6 +2169,55 @@ class _EarlyRead:
         return (model is request.model and text == original and policy == binding
                 and now - ready <= 1.0 and room_sample_current(snapshot)
                 and not getattr(control, "drain_requested", False))
+
+    def report_before_model(self, context, state, runtime):
+        """Publish only a completed observation to this run's live graph writer.
+
+        Never wait for a pending read here. The usual model hook remains the
+        sole consumer of the result and the owner of the employee receipt.
+        """
+        control = getattr(runtime, "control", None)
+        with self.lock:
+            slot = self.slot
+            if (slot is None or slot[0] is not control or self.graph_notice is not None
+                    or not slot[3].done() or not callable(getattr(runtime, "stream_writer", None))):
+                return
+        last = (state.get("messages") or [None])[-1]
+        if (not isinstance(last, HumanMessage) or last.id != slot[1]
+                or last.additional_kwargs.get("mosswork_cron_occurrence") is not None):
+            return
+        try:
+            cfg = runtime_config(SimpleNamespace(runtime=runtime)).get("configurable") or {}
+            if (cfg.get("user") is None or not cfg.get("thread_id")
+                    or cfg.get("mosswork_cron_occurrence") is not None):
+                return
+            text = employee_text(last.content)
+            binding, model, original, _, _ = slot[3].result()
+            if (text != original or str(cfg["user"]) != binding["actor"]
+                    or str(cfg["thread_id"]) != binding["thread"]):
+                return
+            ref = cfg.get("model") or context.model_factory.resolve_for_turn()
+            if (not ref or ref.rsplit("/", 1)[-1] != "home-decision-9b"
+                    or context.model_factory.get_chat_model(ref) is not model):
+                return
+            request = SimpleNamespace(model=model, runtime=runtime)
+            if (not registered_model(request, binding)
+                    or not self._matches_notice(slot[3], request, _load_binding(), text, control, time.perf_counter())):
+                return
+        except (OSError, KeyError, TypeError, ValueError, RuntimeError, AttributeError, sqlite3.Error):
+            return
+        # Only the graph thread can announce before wrap_model_call. Keep the
+        # run identity check and timestamp together, without holding a lock
+        # during the stream callback.
+        now = time.perf_counter()
+        with self.lock:
+            if self.slot is not slot or self.graph_notice is not None:
+                return
+            self.graph_notice = now
+        if not device_progress(request, "state_read"):
+            with self.lock:
+                if self.slot is slot:
+                    self.graph_notice = None
 
     def notify_ready(self, request, policy, message, text, timings, entered):
         """Only the authenticated stream consumer can announce a completed read.
@@ -2176,12 +2230,16 @@ class _EarlyRead:
             if not self.slot or self.slot[0] is not control or self.slot[1] != message:
                 return
             observed = self.slot[3]
+            announced = self.graph_notice
         try:
             if (not observed.done() or not registered_model(request, policy)
                     or not self._matches_notice(observed, request, policy, text, control, time.perf_counter())):
                 return
         except (KeyError, TypeError, ValueError, RuntimeError):
             # The normal route still owns invalid observations and failures.
+            return
+        if announced is not None:
+            timings["graph_read_lead_ms"] = round(1000 * (entered - announced))
             return
         timings["entry_read_notice_ms"] = round(1000 * (time.perf_counter() - entered))
         device_progress(request, "state_read")
@@ -2193,13 +2251,14 @@ class _EarlyRead:
                 return None
             _, expected, future, observed = self.slot
             self.slot = None
+            self.graph_notice = None
         if message != expected or getattr(control, "drain_requested", False):
             return None
         joined = time.perf_counter()
         # A refused preparation, an error or an empty read can finish without
         # a notice. In that case the normal route/error must remain available.
         wait((future, observed), return_when=FIRST_COMPLETED)
-        if ("entry_read_notice_ms" not in timings and observed.done()
+        if ("entry_read_notice_ms" not in timings and "graph_read_lead_ms" not in timings and observed.done()
                 and self._matches_notice(observed, request, policy, text, control, time.perf_counter())):
             timings["early_read_notice_ms"] = round(1000 * (time.perf_counter() - joined))
             device_progress(request, "state_read")
@@ -3772,10 +3831,15 @@ class LampTurn(AgentMiddleware):
         _idle_collection.cancel_pending()
         _early_read.start(self.context, state, runtime)
 
+    async def abefore_agent(self, state, runtime):
+        _idle_collection.cancel_pending()
+        _early_read.start(self.context, state, runtime)
+
     async def abefore_model(self, state, runtime):
         # Hosts without the recall hook still get the original preparation.
         # If recall already started it, the occupied slot prevents a second read.
         _idle_collection.cancel_pending()
+        _early_read.report_before_model(self.context, state, runtime)
         _early_read.start(self.context, state, runtime)
 
     def before_model(self, state, runtime):
