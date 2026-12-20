@@ -5,7 +5,6 @@ import itertools
 import json
 import re
 
-
 RELATIONS = {
     "all": "所有登记灯具一起改变，不留例外。",
     "only": "只改变点名的灯具，未点名的保持原状。",
@@ -14,7 +13,7 @@ RELATIONS = {
 }
 
 
-def reference_options(names, *, display=None):
+def reference_options(names, *, display=None, compact_combinations=False):
     """Index possible references from the inventory independently of the command."""
     if not names or len(set(names)) != len(names) or any(not name for name in names):
         return None
@@ -23,6 +22,16 @@ def reference_options(names, *, display=None):
         return None
     if display is None:
         display = {name: name for name in names}
+    if compact_combinations and any(display[name] != name for name in names):
+        # The roster and every singleton still show the registered demo role.
+        # Only the repeated role suffix in combinations is omitted. Keep the
+        # original ballot if any option would acquire an ambiguous label.
+        original = reference_options(names, display=display)
+        if original is None:
+            return None
+        plain = reference_options(names)
+        packed = {group: plain[group] if len(group) > 1 else label for group, label in original.items()}
+        return packed if len(set(packed.values())) == len(packed) else original
     options = {(name,): display[name] for name in names}
     families = {}
     for name in names:

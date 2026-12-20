@@ -120,3 +120,24 @@ def test_fallback_can_reuse_exact_member_vote_but_must_repeat_direction_and_conf
     assert scorer.option_votes.call_count == (1 if same_inventory else 2)
     assert scorer.choose.call_count == 2
     scorer.kelvin_votes.assert_called_once_with(*power_on_questions(TEXT))
+
+
+@pytest.mark.parametrize("compact", [None, False, True])
+def test_only_combinations_drop_repeated_demo_annotation(monkeypatch, compact):
+    scorer = setup_scorer(monkeypatch, ([.98, .01, .01], [.99, .01], [.01, .99]))
+    if compact is not None:
+        scorer.args.compact_lamp_combinations = compact
+    room = snapshot()
+    room["devices"][0]["demo_lamp"] = True
+    result = scorer.observed_room(TEXT, room)
+    assert (result["action"], result["target"], result["executed"]) == ("turn_on", "灯1", False)
+    scorer.option_votes.assert_called_once()
+    specs, adapter = scorer.option_votes.call_args.args
+    assert adapter == "member" and len(specs) == 2
+    question, reference = specs
+    assert question[0] == reference[0] == {
+        "员工原话": TEXT, "已登记灯具": ["阅读灯（办公室演示灯）", "壁灯"],
+    }
+    assert reference[2][("阅读灯",)] == "阅读灯（办公室演示灯）"
+    pair = reference[2][tuple(sorted(("阅读灯", "壁灯")))]
+    assert ("办公室演示灯" in pair) is (not compact)

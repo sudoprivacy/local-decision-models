@@ -1,0 +1,55 @@
+"""Compare presentation variants of a lamp scope request without dispatch."""
+
+import itertools
+
+from home_lamp_relation import reference_options
+from home_room_selection import lamp_relation_vote
+
+
+def test_combinations_keep_both_questions_order_and_selection():
+    raw = "  除了演示用灯和壁灯2，其余的都关掉。  "
+    for names in itertools.permutations(("壁灯1", "壁灯2", "柜灯", "顶灯")):
+        ballots = []
+
+        def batch(specs):
+            ballots.append(specs)
+            return iter(["except", tuple(sorted(("柜灯", "壁灯2")))]), 7
+
+        def direction(state, question, options):
+            assert state == {"员工原话": raw}
+            return "turn_off", 3
+
+        for compact in (False, True):
+            result = lamp_relation_vote(raw, names, batch, direction, demo_name="柜灯",
+                                        compact_combinations=compact)
+            assert result == (["preserve" if n in ("柜灯", "壁灯2") else "turn_off" for n in names], 10)
+        old, new = ballots
+        assert new[0] == old[0] and new[1][:2] == old[1][:2]
+        assert new[0][0]["员工原话"] == raw
+        refs, packed = old[1][2], new[1][2]
+        assert list(refs) == list(packed)
+        assert packed[("柜灯",)] == refs[("柜灯",)] == "柜灯（办公室演示灯）"
+        assert packed[("壁灯1", "壁灯2")] == refs[("壁灯1", "壁灯2")]
+        assert sum(refs[k] != packed[k] for k in refs) == 3
+        assert all("办公室演示灯" not in value for group, value in packed.items() if len(group) > 1)
+
+
+def test_ambiguous_combination_uses_original_labels_and_oversized_rooms_still_fall_back():
+    names = ["A", "B", "A、B"]
+    display = {"A": "A（办公室演示灯）", "B": "B", "A、B": "A、B"}
+    assert reference_options(names, display=display, compact_combinations=True) == reference_options(
+        names, display=display)
+    assert reference_options(["X", "X"], compact_combinations=True) is None
+    assert reference_options(list("abcdef"), compact_combinations=True) is None
+    assert reference_options(names, compact_combinations=True) == reference_options(names)
+
+
+def test_family_members_keep_all_identifiers_and_demo_role_on_the_roster():
+    names = ["壁灯1", "壁灯2", "壁灯3", "落地灯"]
+    display = {name: name for name in names}
+    display["壁灯2"] += "（办公室演示灯）"
+    old = reference_options(names, display=display)
+    packed = reference_options(names, display=display, compact_combinations=True)
+    assert list(old) == list(packed)
+    assert packed[("壁灯2",)] == display["壁灯2"]
+    assert packed[tuple(names[:3])] == "壁灯这一类（壁灯1、壁灯2、壁灯3）"
