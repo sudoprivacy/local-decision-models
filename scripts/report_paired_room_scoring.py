@@ -86,15 +86,62 @@ def summarize(records, *, expected_pairs, warmup_pairs=2):
                 baseline_first=_stats(orders[0]), candidate_first=_stats(orders[1]), member_steps=_stats(members))
 
 
+def summarize_layer_replay(records, *, expected_pairs, warmup_pairs=2):
+    """Compare paired subcomputations against both original forwards.
+
+    A trial separately replays the two inputs, then jointly, reversing that
+    order on odd indices. The response always comes from the original model.
+    Do not count replay time as a speedup for the enclosing provider request.
+    """
+    base = summarize(records, expected_pairs=expected_pairs, warmup_pairs=warmup_pairs)
+    times, orders = [], [[], []]
+    changed = [0, 0]
+    blocks = [0, 0]
+    elements = [0, 0]
+    for i in range(warmup_pairs + expected_pairs):
+        pair = records[2 * i:2 * i + 2]
+        ref, trial = pair[i % 2], pair[1 - i % 2]
+        comparisons = [c["comparison"] for c in trial["calls"] if "comparison" in c]
+        if len(comparisons) != 1 or any("comparison" in c for c in ref["calls"]):
+            raise ValueError("expected one paired layer replay in the trial only")
+        comp = comparisons[0]
+        if not isinstance(comp, dict) or not {"separate", "joined"} <= comp.keys():
+            raise ValueError("missing layer replay arm")
+        for j, key in enumerate(("separate", "joined")):
+            arm = comp[key]
+            if not isinstance(arm, list) or len(arm) != 3:
+                raise ValueError("expected time, mismatched elements and affected layer outputs")
+            ms, diff, count = arm
+            if (not _number(ms) or ms == 0 or type(diff) is not int or type(count) is not int
+                    or not 0 <= count <= 64 or diff < count or bool(count) != bool(diff)):
+                raise ValueError("invalid comparison against a pair of 32-layer passes")
+            if i >= warmup_pairs:
+                changed[j] += count > 0
+                blocks[j] += count
+                elements[j] += diff
+        if i >= warmup_pairs:
+            timing = comp["separate"][0], comp["joined"][0]
+            times.append(timing)
+            orders[i % 2].append(timing)
+    return dict(scope="isolated_layer_replay", warmup_pairs=warmup_pairs, elapsed=_stats(times),
+                separate_first=_stats(orders[0]), joined_first=_stats(orders[1]),
+                separate_changed=changed[0], joined_changed=changed[1],
+                affected_layer_outputs=blocks, different_elements=elements,
+                original_equal_decisions=base["identical_decisions"],
+                original_equal_scores=base["identical_scores"])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("path", type=Path)
     parser.add_argument("--pairs", type=int, required=True, help="measured pairs, excluding warmup")
     parser.add_argument("--warmup", type=int, default=2)
+    parser.add_argument("--layer-replay", action="store_true", help="time only the two isolated layer replays")
     args = parser.parse_args()
     try:
         rows = [json.loads(line) for line in args.path.read_bytes().splitlines()]
-        report = summarize(rows, expected_pairs=args.pairs, warmup_pairs=args.warmup)
+        aggregate = summarize_layer_replay if args.layer_replay else summarize
+        report = aggregate(rows, expected_pairs=args.pairs, warmup_pairs=args.warmup)
     except (KeyError, TypeError, ValueError, OSError, OverflowError):
         parser.error("incomplete or invalid private scorer replay")
     print(json.dumps(report, allow_nan=False))
