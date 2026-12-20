@@ -82,6 +82,7 @@ def employee_room(site, tmp_path, monkeypatch, request):
     control.timing_header = lambda _: None
     control.sample_time = lambda: datetime.now(UTC).isoformat()
     control.on_write = None
+    control.observe_power = []
     control.on_contact = None
 
     def invoke(messages, **kwargs):
@@ -206,6 +207,10 @@ def employee_room(site, tmp_path, monkeypatch, request):
             encoded = json.dumps(reply).encode()
             self.send_response(200)
             self.send_header("Content-Length", str(len(encoded)))
+            if self.path == "/absolute-lamp-turn":
+                control.observe_power.append((reply["message"], self.headers.get("X-Office-Observe-Power")))
+                if control.observe_power[-1][1] == "1" and reply["gateway_ack"] is True:
+                    self.send_header("X-Office-Power-Ack", "1")
             if self.path == "/room-property-observation":
                 header = control.timing_header(control.read_count)
                 if header is not None:
@@ -279,7 +284,7 @@ def employee_room(site, tmp_path, monkeypatch, request):
         worker = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})
         worker.start()
         try:
-            control.submit = lambda: app.route(SimpleNamespace(model=model, state={"messages": [user]})).result[0]
+            control.submit = lambda **kw: app.route(SimpleNamespace(model=model, state={"messages": [user]}, **kw)).result[0]
             control.binding = binding
             control.rows = rows
             yield control
@@ -1285,6 +1290,54 @@ def test_parallel_disabled_preserves_one_combined_first_call(employee_room, monk
     assert result.response_metadata["office_scene"]["at_goal"] == 15
     assert [entry[0] for entry in room.frames] == ["residential.room.with_scenes.v1", "residential.scene.steps.v1"]
     assert "scene_catalog" not in result.response_metadata["office_room_timing"]
+
+
+@pytest.mark.parametrize("case", ["one", "multi", "at_goal", "no_ack", "drift", "bad_vote", "draining", "disabled"])
+def test_scene_single_lamp_child_hint_and_ack_stream(employee_room, monkeypatch, case):
+    import employee_scene_plugin as app
+    from employee_scene_plugin.office_scene_plan import direct_approval_key
+
+    room = employee_room
+    policy = json.loads(room.binding.read_bytes())
+    entry, = policy["registered_scenes"]
+    policy["direct_scene_approvals"] = {
+        entry["id"]: direct_approval_key(policy, entry["id"], entry["revision"], entry["description"])
+    }
+    room.binding.write_text(json.dumps(policy))
+    for row in room.rows.values():
+        state = row["state"]
+        if "power" in state:
+            state["power"] = row["label"] == "device-3" and case != "at_goal"
+        if "channel_power" in state:
+            state["channel_power"] = dict.fromkeys(state["channel_power"], False)
+    if case != "multi":
+        room.rows["device-5"]["state"].update(position_percent=50, target_position_percent=50)
+    room.no_ack = case == "no_ack"
+    room.bad_vote = case == "bad_vote"
+    room.drift = case == "drift"
+    events, hints = [], []
+    runtime = SimpleNamespace(control=SimpleNamespace(drain_requested=case == "draining"),
+                              stream_writer=events.append)
+    monkeypatch.setattr(app, "_identity_enabled", lambda _: case != "disabled")
+    monkeypatch.setattr(app, "_start_identity", lambda _, child, control, delay: hints.append((child, control, delay)))
+    response = room.submit(runtime=runtime)
+    report = response.response_metadata["office_scene"]
+    assert report["complete"] is (case not in ("no_ack", "bad_vote", "drift"))
+    assert len(room.writes) == (0 if case in ("bad_vote", "at_goal") else 2 if case == "multi" else 1)
+    if case in ("multi", "at_goal", "draining", "disabled"):
+        assert not hints
+    else:
+        assert len(hints) == 1 and hints[0][1:] == (runtime.control, 0)
+        if room.writes:
+            assert hints[0][0] == room.observe_power[0][0]
+    if room.writes:
+        assert room.observe_power[0][1] == (None if case == "multi" else "1")
+    ack = {"kind": "device_progress", "stage": "power_ack"}
+    assert events.count(ack) == int(case in ("one", "drift", "draining", "disabled"))
+    assert "power_ack" not in response.content
+    before = room.writes[:], hints[:], events.count(ack)
+    room.submit(runtime=runtime)
+    assert (room.writes, hints, events.count(ack)) == before
 
 
 @pytest.mark.parametrize("during_read", ["unchanged", "lamp_reached_goal", "lamp_offline", "wrong_vote"])

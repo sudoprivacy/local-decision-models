@@ -1149,7 +1149,8 @@ def open_scored_compound(request, policy, message, text, history, opening, snaps
                         room_named=named, room_power=False, prepared_score=signed)
 
 
-def room_power_turn(request, policy, message, text, history, snapshot, row, result, goal, timings, *, restoring=False, receipt_out=None):
+def room_power_turn(request, policy, message, text, history, snapshot, row, result, goal, timings, *, restoring=False,
+                    receipt_out=None, single_scene_power=False):
     bound = absolute_binding(policy, snapshot, row)
     if not bound or not room_sample_current(snapshot):
         return chat_reply("未取得目标灯的有效绑定及新鲜读数。", history_read=True)
@@ -1158,6 +1159,8 @@ def room_power_turn(request, policy, message, text, history, snapshot, row, resu
         return chat_reply("目标灯已处于请求的状态。", history_read=True)
     signed = sign_named_room_power(policy, message, text, named, result, action="turn_on" if goal else "turn_off")
     extra = {} if receipt_out is None else {"receipt_out": receipt_out}
+    if single_scene_power:
+        extra["single_scene_power"] = True
     return request_lamp(request, policy, message, history, text, room_named=named, absolute_goal=goal,
                         history_binding=identity, restoring=restoring, prepared_score=signed, timings=timings, **extra)
 
@@ -1819,12 +1822,12 @@ def execute_scene(request, policy, message, text, history, proposal, *, selectio
         response = score_advice(request, "residential.scene.steps.v1\n" + json.dumps(frame, ensure_ascii=False), text)
         return json.loads(response.text)
 
-    def write(child, snapshot, member, decision):
+    def write(child, snapshot, member, decision, *, single_power=False):
         row, = (r for r in snapshot["devices"] if r["label"] == member["label"])
         receipt = {}
         if member["property"] == "power":
             room_power_turn(request, policy, child, text, history, snapshot, row, decision, member["goal"], {},
-                            receipt_out=receipt)
+                            receipt_out=receipt, single_scene_power=single_power)
         elif member["property"] == "position_percent":
             if policy.get("curtain_web_score_key_file"):
                 execute_room_curtain(policy, child, text, snapshot, row, decision, request=request, receipt_out=receipt)
@@ -1864,9 +1867,16 @@ def execute_scene(request, policy, message, text, history, proposal, *, selectio
     def read(timings):
         return read_status(policy, room=True, room_properties=True, timing_out=timings)
 
+    interactive = selection_frame is not None and isinstance(message, str) and not message.startswith("cron:")
+    control = _identity_control(request, policy, message) if interactive and len(selection_frame["steps"]) == 1 else None
+
+    def prepare_identity(child):
+        _start_identity(policy, child, control, 0)
+
     report = room_scene.run(policy, message, proposal, raw=text, read=read,
                             fresh=room_sample_current, score=score, write=write, write_lamps=write_lamps,
-                            selection_frame=selection_frame)
+                            selection_frame=selection_frame, prepare_identity=prepare_identity if control is not None else None,
+                            write_single_power=partial(write, single_power=True) if interactive else None)
     return scene_reply(proposal, report)
 
 
@@ -2106,18 +2116,31 @@ def _hint_gateway(policy, message, control):
         return
 
 
-def _schedule_identity(request, policy, message, vote, *, score_started=None):
+def _identity_control(request, policy, message):
     control = getattr(getattr(request, "runtime", None), "control", None)
     if (control is None or getattr(control, "drain_requested", False) or not isinstance(message, str)
             or not 1 <= len(message) <= 200 or message.startswith("cron:")
-            or not vote or vote.get("action") != "delegate" or not _identity_enabled(policy)):
+            or not _identity_enabled(policy)):
+        return None
+    return control
+
+
+def _schedule_identity(request, policy, message, vote, *, score_started=None):
+    if not vote or vote.get("action") != "delegate":
+        return None
+    control = _identity_control(request, policy, message)
+    if control is None:
         return None
     # A paired vote has already evaluated purpose during the catalog call.
     # Its remaining room call can finish before the ordinary 350 ms timer.
     # Leave time for the probe within the same 250 ms field freshness limit.
     delay = .180 if isinstance(vote, _SceneVote) else .350
     lead = max(0, time.perf_counter() - score_started) if score_started is not None else 0
-    timer = threading.Timer(max(0, delay - lead), _hint_gateway, (policy, message, control))
+    return _start_identity(policy, message, control, max(0, delay - lead))
+
+
+def _start_identity(policy, message, control, delay):
+    timer = threading.Timer(delay, _hint_gateway, (policy, message, control))
     timer.daemon = True
     try:
         timer.start()
@@ -3918,7 +3941,8 @@ def route_individual(request, policy, text, message, history):
 
 def request_lamp(request, policy, message, history, text, *, recheck_open=False, room_named=None,
                  restore_reference=None, room_power=None, employee_text=None, prepared_score=None, after_submit=None,
-                 timings=None, absolute_off=False, absolute_goal=None, history_binding=None, restoring=False, receipt_out=None):
+                 timings=None, absolute_off=False, absolute_goal=None, history_binding=None, restoring=False, receipt_out=None,
+                 single_scene_power=False):
     lamp_started = time.perf_counter()
     timings = {} if timings is None else timings
     named = None
@@ -4029,7 +4053,7 @@ def request_lamp(request, policy, message, history, text, *, recheck_open=False,
         control_started = time.perf_counter()
         timings["lamp_to_submit"] = round((control_started - lamp_started) * 1000)
         headers = {"Authorization": "Bearer " + policy["service_key"], "Content-Type": "application/json"}
-        observe = (path == "/absolute-lamp-turn" and receipt_out is None and after_submit is None
+        observe = (path == "/absolute-lamp-turn" and (receipt_out is None or single_scene_power) and after_submit is None
                    and callable(getattr(getattr(request, "runtime", None), "stream_writer", None)))
         if observe:
             headers["X-Office-Observe-Power"] = "1"

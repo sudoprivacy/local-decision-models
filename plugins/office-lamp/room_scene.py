@@ -160,7 +160,8 @@ def contact_receipts(write, snapshot, jobs):
             yield pending[future], receipt
 
 
-def run(policy, message, approved, *, raw, read, fresh, score, write, write_lamps=None, selection_frame=None):
+def run(policy, message, approved, *, raw, read, fresh, score, write, write_lamps=None, selection_frame=None,
+        prepare_identity=None, write_single_power=None):
     """Read and score the complete change set before the first field submission."""
     started = perf_counter_ns()
     report = {"targets": approved["targets"], "verified_writes": 0, "at_goal": None, "complete": False}
@@ -219,6 +220,23 @@ def run(policy, message, approved, *, raw, read, fresh, score, write, write_lamp
             last_sample, received_ns = stamp, received
             return sample, plan
 
+        def initial_observation():
+            sample, plan = observe("initial_room_read")
+            # Only preflight an identity, never a target or an action. A scene
+            # child is keyed by its registration ordinal, not its change index.
+            if prepare_identity and len(selection_frame["steps"]) == 1:
+                step, = selection_frame["steps"]
+                if step["property"] == "power" and fresh(selection_frame):
+                    changes = [i for i, member in enumerate(plan["members"])
+                               if member["goal"] != plan["observations"][i]]
+                    if len(changes) == 1:
+                        i, = changes
+                        member = plan["members"][i]
+                        if (member["property"] == "power" and member["label"] == step["label"]
+                                and member["goal"] == step["goal"] and plan["observations"][i] == step["before"]):
+                            prepare_identity(room_batch.child_id(code, i))
+            return sample, plan
+
         def readback(baseline):
             sample, observed = observe("final_room_read")
             report["at_goal"] = sum(member["goal"] == value for member, value in
@@ -237,7 +255,7 @@ def run(policy, message, approved, *, raw, read, fresh, score, write, write_lamp
                 # calling thread and join the read before validating or dispatching.
                 last_sample = datetime.fromisoformat(selection_frame["observed_at"])
                 with ThreadPoolExecutor(max_workers=1) as worker:
-                    pending_read = worker.submit(observe, "initial_room_read")
+                    pending_read = worker.submit(initial_observation)
                     earlier_advice = timed("member_scoring", score, selection_frame)
                     snapshot, plan = pending_read.result()
             else:
@@ -328,7 +346,10 @@ def run(policy, message, approved, *, raw, read, fresh, score, write, write_lamp
                     report["unverified_members"] = [identity(i) for i in indices]
                 if len(jobs) == 1:
                     child, member, vote = jobs[0]
-                    indexed = [(0, timed("field_calls", write, child, snapshot, member, vote))]
+                    # A single unit in a larger job does not acknowledge the scene.
+                    single_power = write_single_power is not None and len(units) == 1 and member["property"] == "power"
+                    dispatch = write_single_power if single_power else write
+                    indexed = [(0, timed("field_calls", dispatch, child, snapshot, member, vote))]
                 elif jobs[0][1]["property"] == "power":
                     packet = f"{code}-lamps-{first}"
                     try:
