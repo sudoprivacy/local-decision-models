@@ -168,6 +168,87 @@ class EarlyReadTests(unittest.IsolatedAsyncioTestCase):
             idle.deadline = 0
             self.assertEqual(idle.report(), {})
 
+    def test_persistent_idle_setting_survives_reload_but_can_be_removed_while_armed(self):
+        import gc
+        import sqlite3
+
+        root = self.binding.parent / "native"
+        folder = root / ".mosswork"
+        state = root / "state"
+        state.mkdir(parents=True)
+        folder.mkdir()
+        setting = folder / "office-lamp-idle-maintenance"
+        db = self.enterContext(closing(sqlite3.connect(state / "office.db")))
+        db.executescript("CREATE TABLE execution_runs(state); CREATE TABLE cron_jobs(enabled);")
+        with patch.dict(os.environ, MOSSWORK_LAMP_BINDING=str(folder / "office-lamp-binding.json")), \
+                patch.object(self.mod.threading, "Timer") as timer, patch.object(gc, "collect") as collect, \
+                patch.object(gc, "get_count", return_value=(43, 2, 9)), \
+                patch.object(gc, "get_threshold", return_value=(700, 10, 10)), \
+                patch.object(gc, "get_freeze_count", return_value=200):
+            def fire():
+                args = timer.call_args.args
+                args[1](*args[2])
+
+            idle = self.mod._IdleCollection()
+            for data in (b"", b"idle-v2\n", b"idle-v1\r\n"):
+                setting.write_bytes(data)
+                idle.arm()
+                idle.schedule()
+                timer.assert_not_called()
+            setting.write_bytes(b"idle-v1\n")
+            os.utime(setting, (1000, 1000))
+            idle.arm()
+            timer.assert_called_once()
+            self.assertEqual(0.35, timer.call_args.args[0])
+            idle.cancel_pending()
+            fire()
+            collect.assert_not_called()
+
+            reloaded = self.mod._IdleCollection()
+            reloaded.arm()
+            fire()
+            collect.assert_called_once_with(2)
+            self.assertEqual(reloaded.report()["idle_collections"], 1)
+            reloaded.schedule()
+            fire()
+            collect.assert_called_once()
+            idle.arm()
+            setting.unlink()
+            fire()
+            self.assertEqual(idle.report(), {})
+            idle.schedule()
+            self.assertIsNone(idle.pending)
+            collect.assert_called_once()
+
+    def test_idle_setting_never_runs_at_startup_when_scheduler_is_busy(self):
+        import gc
+        import sqlite3
+
+        root = self.binding.parent / "native"
+        marker = root / ".mosswork" / "office-lamp-idle-maintenance"
+        marker.parent.mkdir(parents=True)
+        marker.write_bytes(b"idle-v1\n")
+        idle = self.mod._idle_collection
+        with patch.dict(os.environ, MOSSWORK_LAMP_BINDING=str(marker.with_name("office-lamp-binding.json"))), \
+                patch.object(self.mod.threading, "Timer") as timer, patch.object(gc, "collect") as collect, \
+                patch.object(gc, "get_count", return_value=(43, 2, 10)), \
+                patch.object(gc, "get_freeze_count", return_value=200), \
+                patch.object(gc, "get_threshold", return_value=(700, 10, 10)):
+            idle.arm()
+            timer.assert_not_called()
+            state = root / "state"
+            state.mkdir()
+            db = self.enterContext(closing(sqlite3.connect(state / "office.db")))
+            db.executescript("CREATE TABLE execution_runs(state); CREATE TABLE cron_jobs(enabled);"
+                             "INSERT INTO execution_runs VALUES ('running');")
+            idle.arm()
+            timer.call_args.args[1](*timer.call_args.args[2])
+            db.executescript("UPDATE execution_runs SET state='completed'; INSERT INTO cron_jobs VALUES (1);")
+            idle.schedule()
+            timer.call_args.args[1](*timer.call_args.args[2])
+            collect.assert_not_called()
+            self.assertIsNone(idle.pending)
+
     def test_failed_idle_check_preserves_automatic_collection(self):
         idle = self.mod._idle_collection
         idle.db = (self.binding.parent / "missing.db").as_uri() + "?mode=ro"

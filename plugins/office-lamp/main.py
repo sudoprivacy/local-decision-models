@@ -2441,34 +2441,57 @@ _collection_timings = _CollectionTimings()
 
 
 class _IdleCollection:
-    """A bounded opt-in experiment for the dedicated office host only.
+    """Optional idle collection for the dedicated office host only.
 
-    Use the same automatic GC policy. After a completed web turn, try one
+    Use the same automatic GC policy. After a reload or web turn, try one
     collection when the old generation is near its threshold and the local
     scheduler is idle. Never wait for a DB lock or retry a missed opportunity.
     """
 
     def __init__(self):
         self.deadline = 0
+        self.setting = None
         self.pending = None
         self.ticket = None
         self.completed = 0
         self.last = None
         self.lock = threading.Lock()
 
+    @staticmethod
+    def enabled(path):
+        """A dedicated host can opt in across reloads. Treat any other content as off."""
+        try:
+            return (not path.is_symlink() and path.is_file() and path.stat().st_size == 8
+                    and path.read_bytes() == b"idle-v1\n")
+        except OSError:
+            return False
+
     def arm(self):
+        self.cancel_pending()
+        self.deadline = 0
+        self.setting = None
         binding = os.environ.get("MOSSWORK_LAMP_BINDING", str(Path.home() / ".mosswork/office-lamp-binding.json"))
         root = Path(binding).parent
         marker = root / "office-lamp-idle-trial"
+        setting = root / "office-lamp-idle-maintenance"
+        persistent = self.enabled(setting)
         try:
-            meta = marker.stat()
-            remaining = meta.st_mtime + 600 - time.time()
-            if not 0 < remaining <= 600 or meta.st_size or not marker.is_file():
-                return
+            if persistent:
+                remaining = float("inf")
+            else:
+                meta = marker.stat()
+                remaining = meta.st_mtime + 600 - time.time()
+                if not 0 < remaining <= 600 or meta.st_size or not marker.is_file():
+                    return
             self.db = (root.parent / "state" / "office.db").resolve(strict=True).as_uri() + "?mode=ro"
         except (OSError, ValueError):
             return
         self.deadline = time.monotonic() + remaining
+        if persistent:
+            self.setting = setting
+            # A reload itself can leave the old generation close to a full
+            # collection. Offer one idle slot before the first employee turn.
+            self.schedule()
 
     def schedule(self):
         if time.monotonic() >= self.deadline:
@@ -2514,6 +2537,12 @@ class _IdleCollection:
             if ticket is not self.ticket:
                 return
             self.pending = None
+        if self.setting is not None and not self.enabled(self.setting):
+            with self.lock:
+                if ticket is self.ticket:
+                    self.ticket = None
+                    self.deadline = 0
+            return
         if time.monotonic() >= self.deadline or not gc.isenabled() or not gc.get_freeze_count():
             return
         if gc.get_count()[2] + 2 < gc.get_threshold()[2] or not self.idle():
