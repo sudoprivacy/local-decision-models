@@ -141,6 +141,22 @@ def _delivery(row, spans):
                 frame_to_paint=spans["final"] - frame)
 
 
+def _progress_delivery(row):
+    """Use the browser clock, never the arrival time at the test driver.
+
+    Legacy captures label the first custom frame without decoding its stage.
+    Keep that distinction in the report. A matching stage, when instrumented,
+    is the stronger clock anchor even if another custom frame arrived first.
+    """
+    edge, dom = row["edge"], row["dom"]
+    anchor = "state_read" if "state_read" in edge else "custom"
+    frame, text = _ms(edge, anchor), _ms(dom, "progress")
+    paint = _ms(dom, "painted")
+    if not _ms(edge, "user_turn") <= frame <= text <= paint <= _ms(dom, "finalPaint"):
+        raise ValueError("inconsistent browser progress times")
+    return dict(frame_to_text=text - frame, text_to_paint=paint - text, frame_to_paint=paint - frame)
+
+
 def summarize(captures, *, workflow=None):
     turns, values, networks, early, notices = [], [], [], 0, 0
     for batch in captures:
@@ -179,6 +195,14 @@ def summarize(captures, *, workflow=None):
         result["browser_delivery"] = dict(
             count=len(deliveries), unobserved=len(turns) - len(deliveries),
             median_ms={k: median(d[k] for d in deliveries) for k in deliveries[0]})
+    for anchor in ("state_read", "custom"):
+        rows = [r for _, r in turns if "progress" in r["dom"] and anchor in r.get("edge", {})
+                and (anchor == "state_read" or "state_read" not in r["edge"])]
+        if rows:
+            progress = [_progress_delivery(r) for r in rows]
+            result[anchor + "_to_progress"] = dict(
+                count=len(rows), unobserved=len(turns) - len(rows),
+                median_ms={k: median(d[k] for d in progress) for k in progress[0]})
     for name, inventory in (("inventory", True), ("status", False)):
         subset = [v for (_, r), v in zip(turns, values, strict=True) if r["inventory"] is inventory]
         if subset:

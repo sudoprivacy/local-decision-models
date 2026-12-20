@@ -196,3 +196,32 @@ def test_serial_join_and_room_must_fit_in_decision_wait_with_rounding():
     metrics["early_join_ms"] = 82
     with pytest.raises(ValueError, match="join"):
         summarize([capture])
+
+
+def test_progress_uses_browser_clock_and_separates_untyped_custom_frames():
+    a, b = with_frames(), with_frames()
+    for sample in (a, b):
+        row = sample["records"][0]
+        row["dom"]["progress"] = 350
+        row["edge"]["custom"] = 320
+        row["ws"]["custom"] = 399
+    b["records"][0]["edge"]["state_read"] = 349
+    report = summarize([a, b, batch()])
+    assert report["custom_to_progress"] == dict(count=1, unobserved=2, median_ms=dict(
+        frame_to_text=30, text_to_paint=20, frame_to_paint=50))
+    assert report["state_read_to_progress"] == dict(count=1, unobserved=2, median_ms=dict(
+        frame_to_text=1, text_to_paint=20, frame_to_paint=21))
+    assert "custom_to_progress" not in summarize([with_frames()])
+
+
+@pytest.mark.parametrize("key,value", [
+    ("custom", 1), ("custom", 351), ("custom", True), ("progress", 371), ("progress", -1),
+])
+def test_progress_rejects_inconsistent_or_invalid_times(key, value):
+    capture = with_frames()
+    row = capture["records"][0]
+    row["dom"]["progress"] = 350
+    row["edge"]["custom"] = 349
+    row["edge" if key == "custom" else "dom"][key] = value
+    with pytest.raises(ValueError):
+        summarize([capture])
