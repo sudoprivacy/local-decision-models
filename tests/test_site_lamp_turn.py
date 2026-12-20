@@ -1,5 +1,5 @@
-import importlib.util
 import http.client
+import importlib.util
 import json
 import sqlite3
 import subprocess
@@ -7,8 +7,8 @@ import sys
 import threading
 import time
 import zipfile
-from hashlib import sha256
 from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
 from pathlib import Path
 
 import pytest
@@ -157,9 +157,10 @@ def test_named_lamp_still_resolves_fresh_nodes_after_overlapping_discovery(tmp_p
 @pytest.mark.parametrize("move_before_dispatch", [False, True])
 def test_signed_turn_rechecks_monitored_target_before_native_dispatch(tmp_path, monkeypatch, move_before_dispatch):
     import site_lamp_status
-    from ldm.yeelight_discovery import Gateway
     from lamp_score_receipt import NAMED_LAMP, request_digest, sign
     from office_lamp_fixture import LampFixture
+
+    from ldm.yeelight_discovery import Gateway
 
     key = tmp_path / "score.key"
     key.write_bytes(b"k" * 48)
@@ -888,3 +889,47 @@ def test_legacy_field_scores_employee_words_against_independently_prepared_power
     assert result["status"] == "action_held" and result["executed"] is False
     score.assert_called_once_with(cfg, req["employee_text"], False)
     device.assert_called_once_with(cfg, "prepare", "on")
+
+
+@pytest.mark.parametrize("kind", ["measured", "busy", "invalid", "extra"])
+def test_named_power_timing_is_private_validated_and_preserves_first_trace(tmp_path, kind):
+    token = tmp_path / "token"
+    token.write_bytes(b"private-key")
+    cfg = dict(lamp_cli=["field"], ledger=tmp_path / "ledger", owner_token_file=token)
+    times = {"names": 120, "probe": 64, "both": 121}
+    if kind == "invalid":
+        times["probe"] = 123
+    if kind == "extra":
+        times["hidden"] = "sensitive"
+    calls = []
+    receipt = {"trial_id": "a" * 32, "status": "applied"}
+
+    class Worker:
+        def probe_while_reading(self, read, target, *, elapsed):
+            if kind == "busy":
+                return read(target), None
+            elapsed.update(times)
+            return read(target), "matched"
+
+        def run_command(self, cmd, **kw):
+            assert kw["gateway_probe"] == (None if kind == "busy" else "matched")
+            assert kw["input"] == b"private-key\n"
+            calls.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, json.dumps(receipt).encode(),
+                                               b'LDM_LAMP_TRACE [{"event":"read"}]\n')
+
+    args = ("set-power", "off", "on", "message", "context")
+    for _ in range(2):
+        dispatch, observe = site.power_handlers(Worker(), str, None)
+        assert observe("name") == "name"
+        assert dispatch(cfg, *args) == receipt
+    assert calls == [["field", *args]] * 2
+    with sqlite3.connect(cfg["ledger"]) as db:
+        ((raw,),) = db.execute("SELECT samples FROM field_readbacks").fetchall()
+    first, = json.loads(raw)
+    if kind == "measured":
+        saved = first["preflight_ms"]
+        assert saved["to_worker"] >= 0 and saved == dict(times, to_worker=saved["to_worker"])
+    else:
+        assert "preflight_ms" not in first
+    assert "sensitive" not in raw and "private-key" not in raw

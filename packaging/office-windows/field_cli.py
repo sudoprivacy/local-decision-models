@@ -215,11 +215,47 @@ def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_a
                 pass
 
 
+def load_resident(expected, registration):
+    """Run the full initial observation alongside imports, only for the pinned named CLI."""
+    from site_field_process import NAMED_LAMP_RELEASE
+
+    import ldm
+
+    if expected != NAMED_LAMP_RELEASE:
+        return importlib.import_module("ldm.lamp_control"), None
+    ldm.__path__.append(str(Path(__file__).resolve().parents[1] / "src" / "ldm"))
+    from ldm.site_approval import approval_active
+
+    enrollment = json.loads(registration.read_bytes())
+    if not approval_active(enrollment):
+        raise ValueError("Expired employee registration")
+    from ldm.lan_probe import first_window
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(first_window)
+        field = importlib.import_module("ldm.lamp_control")
+        # Import the monitor during discovery too. Only serve() may start it.
+        import site_lamp_status  # noqa: F401
+
+        try:
+            window = pending.result()
+        except (ValueError, OSError, field.DomainError):
+            # A failed warm-up contributes no evidence. Require a new complete window.
+            window = None
+    if not approval_active(enrollment) or json.loads(registration.read_bytes()) != enrollment:
+        raise ValueError("Registration changed during startup")
+    return field, (enrollment, window)
+
+
 def serve(field, archive, expected, registration):
+    initial = None
+    if field is None:
+        field, initial = load_resident(expected, registration)
     # The archived native package takes precedence. Add installed companion
     # modules only for names absent from the reviewed field release.
     import ldm
-    ldm.__path__.append(str(Path(__file__).resolve().parents[1] / "src" / "ldm"))
+    if initial is None:
+        ldm.__path__.append(str(Path(__file__).resolve().parents[1] / "src" / "ldm"))
     from site_field_process import NAMED_LAMP_RELEASE
     from site_lamp_status import RegisteredGatewayMonitor, approval_active
 
@@ -234,7 +270,15 @@ def serve(field, archive, expected, registration):
     # web's separate room-read monitor is configured for just one interface.
     config = {**config, "interface": None, "gateway_identity": config["target"]["gateway_identity"]}
     original_reader = field._reader
-    with RegisteredGatewayMonitor(config, track_interfaces=True) as monitor:
+    options = {}
+    if initial is not None:
+        original, window = initial
+        if not named or original != enrollment or not approval_active(enrollment):
+            raise ValueError("Invalid initial discovery scope")
+        options["first_window"] = window
+        del window, initial
+    with RegisteredGatewayMonitor(config, track_interfaces=True, **options) as monitor:
+        options.clear()
         pending_probe = prepared = None
 
         def reader(policy):
@@ -314,7 +358,7 @@ if __name__ == "__main__":
         if expected not in SUPPORTED_FIELD_RELEASES:
             raise SystemExit("Unsupported resident field release")
     sys.path.insert(0, archive)
-    field = importlib.import_module("ldm.lamp_control")
     if len(arguments) == 2 and arguments[0] == "--serve":
-        raise SystemExit(serve(field, Path(archive), expected, Path(arguments[1])))
+        raise SystemExit(serve(None, Path(archive), expected, Path(arguments[1])))
+    field = importlib.import_module("ldm.lamp_control")
     raise SystemExit(run(field, arguments))

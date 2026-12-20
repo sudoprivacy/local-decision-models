@@ -99,7 +99,7 @@ class FieldProcessError(ValueError):
                 self.field_code = code
 
 
-def device(config, *args, run_command=None):
+def device(config, *args, run_command=None, preflight_ms=None):
     if run_command is None:
         run_command = subprocess.run
     secret = Path(config["owner_token_file"]).read_bytes().strip()
@@ -124,6 +124,13 @@ def device(config, *args, run_command=None):
                 samples = json.loads(tail.removeprefix(b"LDM_LAMP_TRACE "))
                 # Absolute power can record one extra, bounded read at 750 ms.
                 if isinstance(samples, list) and 0 < len(samples) <= (26 if absolute else 25):
+                    if (absolute and isinstance(samples[0], dict) and samples[0].get("event") == "read"
+                            and isinstance(preflight_ms, dict)
+                            and preflight_ms.keys() == {"names", "probe", "both", "to_worker"}
+                            and all(type(v) is int and 0 <= v <= 60_000 for v in preflight_ms.values())
+                            and max(preflight_ms["names"], preflight_ms["probe"]) <= preflight_ms["both"]):
+                        # The first two spans overlap. All four are diagnostics only.
+                        samples[0]["preflight_ms"] = preflight_ms
                     with closing(sqlite3.connect(config["ledger"], timeout=1)) as trace_db, trace_db:
                         trace_db.execute("CREATE TABLE IF NOT EXISTS field_readbacks (trial TEXT, action TEXT, "
                                          "samples TEXT NOT NULL, PRIMARY KEY(trial,action))")
@@ -536,16 +543,22 @@ def lamp_target_config(config, handle):
 
 def power_handlers(worker, read, on_ack):
     """Bind the private probe to this invocation, never to the HTTP request body."""
-    probe = None
+    probe = finished = None
+    elapsed = {}
 
     def observe(target):
-        nonlocal probe
-        rows, probe = worker.probe_while_reading(read, target)
+        nonlocal probe, finished
+        rows, probe = worker.probe_while_reading(read, target, elapsed=elapsed)
+        finished = time.perf_counter()
         return rows
 
     def dispatch(local, *args):
-        run = partial(worker.run_command, on_power_ack=on_ack, gateway_probe=probe)
-        return device(local, *args, run_command=run)
+        def run(*cmd, **kwargs):
+            if probe is not None and finished is not None:
+                elapsed["to_worker"] = round(1000 * (time.perf_counter() - finished))
+            return worker.run_command(*cmd, **kwargs, on_power_ack=on_ack, gateway_probe=probe)
+
+        return device(local, *args, run_command=run, preflight_ms=elapsed)
 
     return dispatch, observe
 

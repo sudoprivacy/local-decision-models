@@ -85,7 +85,7 @@ class NativeFieldProcess:
         process.stdin.flush()
         return cls.reply(process, marker)
 
-    def probe_while_reading(self, read, target):
+    def probe_while_reading(self, read, target, *, elapsed=None):
         """Overlap independent identity checks on the enrolled private pipe."""
         if self.cli[-1] != NAMED_LAMP_RELEASE or not self.lock.acquire(blocking=False):
             return read(target), None
@@ -94,9 +94,19 @@ class NativeFieldProcess:
                 return read(target), None
             marker = secrets.token_hex(16)
             frame = json.dumps({"prepare_gateway": marker}).encode() + b"\n"
-            pending = self.io.submit(self.exchange, self.process, frame)
+            started = time.perf_counter()
+
+            def probe():
+                reply = self.exchange(self.process, frame)
+                if elapsed is not None:
+                    elapsed["probe"] = round(1000 * (time.perf_counter() - started))
+                return reply
+
+            pending = self.io.submit(probe)
             try:
                 rows = read(target)
+                if elapsed is not None:
+                    elapsed["names"] = round(1000 * (time.perf_counter() - started))
             finally:
                 # Drain even when name resolution failed. A probe has no command
                 # arguments or token, and its reply must never reach a later turn.
@@ -107,6 +117,8 @@ class NativeFieldProcess:
                 except (TimeoutError, OSError, ValueError):
                     self.close_process(abort=True)
                     raise
+            if elapsed is not None:
+                elapsed["both"] = round(1000 * (time.perf_counter() - started))
             return rows, marker
         finally:
             self.lock.release()

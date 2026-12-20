@@ -85,7 +85,8 @@ def verify_gateway_address(gateway, interface):
 class RegisteredGatewayMonitor:
     """Keep running full discovery windows for one enrolled read service; never store device state."""
 
-    def __init__(self, config, *, track_interfaces=False):
+    def __init__(self, config, *, track_interfaces=False, first_window=None):
+        self.first_window = first_window
         self.config = config
         self.track_interfaces = track_interfaces
         self.stopping = threading.Event()
@@ -130,18 +131,51 @@ class RegisteredGatewayMonitor:
         # A new scan or a slow name lookup requires a fresh identity check.
         return self.reader()
 
+    def _initial_sample(self, window):
+        # This input is internal to the reviewed named worker. Its own protocol
+        # parser, address selection, network checks and directed probe still apply.
+        from ldm import lan_probe
+        from ldm import yeelight_discovery as native
+
+        completed, interfaces, packets = window
+        if (not self.track_interfaces or self.config.get("interface") is not None
+                or not 0 <= time.monotonic() - completed <= 4
+                or interfaces != self.monitored_interfaces()
+                or [(x.address, x.network) for x in native.lan_interfaces()]
+                != [(x.address, x.network) for x in interfaces]
+                or native.PROBES != lan_probe.PROBES or native.DISCOVERY_PORT != lan_probe.DISCOVERY_PORT
+                or len(packets) > native.MAX_DATAGRAMS):
+            raise ValueError("Initial discovery no longer matches the native reader")
+        gateways = set()
+        for payload, source, lan in packets:
+            gateway = native.parse_discovery(payload, source, lan)
+            if gateway is not None:
+                gateways.add(gateway)
+                if len(gateways) > native.MAX_GATEWAYS:
+                    raise ValueError("Too many initial gateways")
+        target = select_registered(gateways, self.config["gateway_identity"])
+        if not approval_active(self.config) or interfaces != self.monitored_interfaces():
+            raise ValueError("Registration or network changed")
+        return completed, target, interfaces
+
+    def _scan_sample(self):
+        window, self.first_window = self.first_window, None
+        if window is not None:
+            return self._initial_sample(window)
+        interfaces = self.monitored_interfaces() if self.track_interfaces else None
+        report = discover_gateways(interface=self.config.get("interface"))
+        if self.track_interfaces and (len(interfaces) != report.interfaces_checked
+                                      or interfaces != self.monitored_interfaces()):
+            raise ValueError("network interfaces changed during discovery")
+        if report.interface_failures:
+            raise ValueError("incomplete office discovery")
+        target = select_registered(report.gateways, self.config["gateway_identity"])
+        return time.monotonic(), target, interfaces
+
     def scan(self):
         while not self.stopping.is_set() and approval_active(self.config):
             try:
-                interfaces = self.monitored_interfaces() if self.track_interfaces else None
-                report = discover_gateways(interface=self.config.get("interface"))
-                if self.track_interfaces and (len(interfaces) != report.interfaces_checked
-                                              or interfaces != self.monitored_interfaces()):
-                    raise ValueError("network interfaces changed during discovery")
-                if report.interface_failures:
-                    raise ValueError("incomplete office discovery")
-                target = select_registered(report.gateways, self.config["gateway_identity"])
-                sample = (time.monotonic(), target, interfaces)
+                sample = self._scan_sample()
             except (ValueError, OSError, DomainError):
                 sample = None
             with self.lock:

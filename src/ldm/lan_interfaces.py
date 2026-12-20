@@ -7,8 +7,6 @@ from dataclasses import dataclass
 
 import psutil
 
-from .contracts import DomainError
-
 PRIVATE_NETWORKS = tuple(
     ipaddress.IPv4Network(value) for value in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
 )
@@ -41,6 +39,8 @@ def lan_interfaces(address: str | None = None) -> list[LanInterface]:
     try:
         rows = active_ipv4()
     except OSError:
+        from .contracts import DomainError
+
         raise DomainError("gateway_interface_inspection_failed") from None
     found = {}
     for ip, mask in rows:
@@ -57,7 +57,11 @@ def lan_interfaces(address: str | None = None) -> list[LanInterface]:
         if address is None or str(interface.ip) == address:
             found[str(interface.ip)] = LanInterface(str(interface.ip), interface.network)
     if not found:
+        from .contracts import DomainError
+
         raise DomainError("gateway_no_active_lan_interface")
     if len(found) > MAX_INTERFACES:
+        from .contracts import DomainError
+
         raise DomainError("gateway_too_many_interfaces_select_one")
     return [found[key] for key in sorted(found)]

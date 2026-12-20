@@ -159,8 +159,11 @@ def test_power_probe_overlaps_name_read_and_does_not_supply_final_check(probe_wo
             time.sleep(.01)
         pytest.fail("Expected overlapping gateway verification")
 
-    row, tag = worker.probe_while_reading(names, "bound")
+    elapsed = {}
+    row, tag = worker.probe_while_reading(names, "bound", elapsed=elapsed)
     assert row == "bound" and tag
+    assert elapsed.keys() == {"names", "probe", "both"}
+    assert all(type(x) is int and 0 <= x <= elapsed["both"] for x in elapsed.values())
     assert run(tag) == ["probe", "fresh"]
     assert run(tag) == ["fresh", "fresh"]
 
