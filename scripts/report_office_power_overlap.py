@@ -60,6 +60,29 @@ def measure(row):
                 without_final_window=timing["final"] - bracket, final=timing["final"])
 
 
+def _latency_budget(values):
+    """Partition elapsed time, counting each millisecond only once per turn."""
+    stages = ("to_plugin", "setup", "decision_wait", "decision_to_send", "write_rtt",
+              "ack_to_readback", "readback_to_paint")
+    milestones = ("first_progress", "enter_to_send", "enter_to_ack", "enter_to_banner",
+                  "enter_to_readback", "final")
+    # Model work overlaps setup. It is measured separately from these elapsed
+    # spans. Medians of the individual spans need not add up to median latency.
+    for v in values:
+        if min(v[k] for k in stages) < 0 or sum(v[k] for k in stages) != v["final"]:
+            raise ValueError("inconsistent power latency budget")
+    # Sensitivity only. Keep the final render and every step through ACK.
+    # The actual UI still requires a verified new state to report success.
+    instant = [v["final"] - v["ack_to_readback"] for v in values]
+    return dict(
+        stage_totals_ms={k: sum(v[k] for v in values) for k in stages},
+        subsecond={k: sum(v[k] < 1000 for v in values) for k in milestones},
+        readback_over_one_second=sum(v["ack_to_readback"] > 1000 for v in values),
+        instant_readback_estimate=dict(fastest_ms=min(instant), median_ms=median(instant),
+                                       subsecond=sum(t < 1000 for t in instant)),
+    )
+
+
 def _read_windows(rows):
     """Report observed poll starts. A delayed earlier poll may also land here."""
     slots, first_changes, following = [], 0, []
@@ -182,6 +205,7 @@ def summarize(captures, *, field=None, field_trace=None):
     values = [measure(r) for r in rows]
     result = dict(
         turns=len(rows),
+        budget=_latency_budget(values),
         poll_start_740_to_900_ms=_read_windows(rows),
         turns_with_join=sum("early_join_ms" in r["metrics"] for r in rows),
         optimistic_subsecond_ack=sum(r["optimistic_ack"] < 1000 for r in values),

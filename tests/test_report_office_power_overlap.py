@@ -33,6 +33,33 @@ def test_overlapping_inference_and_readback_are_not_double_counted():
     assert report["prior_poll_started_after_2s"] == 0
 
 
+def test_elapsed_budget_keeps_render_and_excludes_parallel_calls():
+    b = pair()
+    b["records"][1]["dom"]["finalPaint"] = 2350
+    result = summarize([b])
+    budget = result["budget"]
+    assert sum(budget["stage_totals_ms"].values()) == result["total_ms"]["final"] == 4750
+    assert budget["stage_totals_ms"]["decision_wait"] == 980
+    assert budget["stage_totals_ms"]["readback_to_paint"] == 210
+    assert budget["readback_over_one_second"] == 2
+    assert budget["instant_readback_estimate"] == dict(fastest_ms=980, median_ms=1005, subsecond=1)
+    assert budget["subsecond"] == dict(first_progress=2, enter_to_send=2, enter_to_ack=2,
+                                       enter_to_banner=2, enter_to_readback=0, final=0)
+
+
+def test_elapsed_budget_at_exactly_one_second():
+    b = pair()
+    for r in b["records"]:
+        r["trace"][-2:] = [[1900, 40]]
+        r["observed"] = 1900
+        r["dom"].update(ackPaint=1000, finalPaint=2000)
+    budget = summarize([b])["budget"]
+    assert budget["readback_over_one_second"] == 0
+    assert budget["subsecond"]["enter_to_banner"] == 0
+    assert budget["subsecond"]["enter_to_ack"] == 2
+    assert budget["instant_readback_estimate"] == dict(fastest_ms=1000, median_ms=1000, subsecond=0)
+
+
 def test_first_read_after_ack_and_no_network_coverage():
     b = pair()
     del b["traffic"]
