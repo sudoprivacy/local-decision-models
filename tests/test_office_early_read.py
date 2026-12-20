@@ -701,6 +701,67 @@ class EarlyReadTests(unittest.IsolatedAsyncioTestCase):
         signal.assert_not_called()
         return marker, close, signal
 
+    async def test_stream_reports_before_history_once_and_graph_inherits(self):
+        _, close, signal = await self.prepare_notice()
+        cancel = asyncio.Event()
+        self.assertTrue(close.arm_read_notice(cancel))
+        self.assertFalse(close.arm_read_notice(cancel))
+        await asyncio.sleep(0)
+        signal.assert_called_once_with()
+        self.score.assert_not_called()
+        await self.mw.abefore_agent(self.state, self.runtime)
+        await self.mw.abefore_model(self.state, self.runtime)
+        reply = await self.mw.awrap_model_call(self.req, None)
+        costs = reply.result[0].response_metadata["office_room_timing"]
+        self.assertEqual(costs["dashboard_read_notice"], 1)
+        self.assertIn("graph_read_lead_ms", costs)
+        signal.assert_called_once_with()
+        self.runtime.stream_writer.assert_not_called()
+        self.send.assert_not_called()
+        self.read.assert_called_once()
+        self.score.assert_called_once()
+        self.assertFalse(close.arm_read_notice(cancel))
+
+    async def test_history_notice_requires_the_live_registration_and_observation(self):
+        marker, close, signal = await self.prepare_notice()
+        cancel = asyncio.Event()
+        cancel.set()
+        self.assertFalse(close.arm_read_notice(cancel))
+        self.assertFalse(close.arm_read_notice(None))
+        self.assertTrue(close.arm_read_notice(asyncio.Event()))
+        marker.unlink()
+        await asyncio.sleep(0)
+        signal.assert_not_called()
+
+    async def test_history_notice_is_revoked_on_close(self):
+        _, close, signal = await self.prepare_notice()
+        self.assertTrue(close.arm_read_notice(asyncio.Event()))
+        close()
+        await asyncio.sleep(0)
+        signal.assert_not_called()
+
+    async def test_history_notice_is_revoked_on_cancel(self):
+        _, close, signal = await self.prepare_notice()
+        cancel = asyncio.Event()
+        self.assertTrue(close.arm_read_notice(cancel))
+        cancel.set()
+        await asyncio.sleep(0)
+        signal.assert_not_called()
+
+    async def test_history_notice_rechecks_ledger(self):
+        _, close, signal = await self.prepare_notice()
+        self.assertTrue(close.arm_read_notice(asyncio.Event()))
+        with patch.object(self.mod, "_can_prepare", return_value=False):
+            await asyncio.sleep(0)
+        signal.assert_not_called()
+
+    async def test_history_notice_cannot_publish_stale_read(self):
+        _, close, signal = await self.prepare_notice()
+        self.assertTrue(close.arm_read_notice(asyncio.Event()))
+        with patch.object(self.mod, "room_sample_current", return_value=False):
+            await asyncio.sleep(0)
+        signal.assert_not_called()
+
     async def test_dashboard_notice_only_after_matching_graph_joins(self):
         _, close, signal = await self.prepare_notice()
         await self.mw.abefore_agent(self.state, self.runtime)

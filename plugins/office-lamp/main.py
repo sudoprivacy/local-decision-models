@@ -2283,9 +2283,10 @@ class _EarlyRead:
                                           live=mode in ("live", "overlap"), overlap=mode == "overlap")
                 self.pending = pending
                 close = partial(self._release, pending)
-                pending.ticket = SimpleNamespace(signal=None)
+                pending.ticket = SimpleNamespace(signal=None, armed=False, announced=None)
                 if pending.live and _history_read_mode(policy, notice_only=True):
                     close.bind_read_notice = partial(self._bind_notice, pending)
+                    close.arm_read_notice = partial(self._arm_notice, pending, loop)
                 loop.call_later(3, close)
                 return close
             except BaseException:
@@ -2302,6 +2303,51 @@ class _EarlyRead:
                 return False
             pending.ticket.signal = signal
             return True
+
+    def _arm_notice(self, pending, loop, cancel):
+        # Only the normalized, authenticated stream owns a cancellation event.
+        if (asyncio.get_running_loop() is not loop or not isinstance(cancel, asyncio.Event)
+                or cancel.is_set()):
+            return False
+        with self.lock:
+            if self.pending is not pending or not pending.ticket.signal or pending.ticket.armed:
+                return False
+            pending.ticket.armed = True
+
+        def ready(_):
+            try:
+                loop.call_soon_threadsafe(self._before_graph, pending, cancel)
+            except RuntimeError:
+                pass  # The owner has already closed the loop.
+
+        pending.observed.add_done_callback(ready)
+        return True
+
+    def _before_graph(self, pending, cancel):
+        # Never publish from a worker or wait for the scene vote. Once the
+        # graph joins, the original graph consumer owns progress as usual.
+        with self.lock:
+            if self.pending is not pending or cancel.is_set() or pending.ticket.announced is not None:
+                return
+        try:
+            checked = _checked_request(pending.context, pending.actor, pending.thread, pending.message, pending.ref)
+            if checked is None:
+                return
+            request, policy = checked
+            now = time.perf_counter()
+            if (not _history_read_mode(policy, notice_only=True)
+                    or not self._matches_notice(pending.observed, request, policy, pending.text, None, now)):
+                return
+            ready = pending.observed.result()[-1]
+            with self.lock:
+                if self.pending is not pending or cancel.is_set():
+                    return
+                signal = pending.ticket.signal
+            if signal is not None and signal() is True:
+                # start() and this synchronous registration run on the owner loop.
+                pending.ticket.announced = now, round(1000 * (now - ready))
+        except Exception:
+            return  # The ordinary graph owns all failures and the final answer.
 
     def _release(self, pending):
         with self.lock:
@@ -2363,6 +2409,10 @@ class _EarlyRead:
                 self.live_after_hook = False
                 self.dashboard_notice = False
                 ticket = pending.ticket if pending is not None and pending.live else None
+                if ticket is not None and ticket.announced is not None:
+                    self.graph_notice, self.live_lag_ms = ticket.announced
+                    self.dashboard_notice = True
+                    ticket = None
                 self.live_slot = (ticket, copy_context(), context, state, runtime) if ticket is not None else None
                 self.advice = None
                 loop.call_later(3, self.discard, control)
