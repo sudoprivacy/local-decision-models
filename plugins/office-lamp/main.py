@@ -2112,10 +2112,12 @@ def _schedule_identity(request, policy, message, vote, *, score_started=None):
             or not 1 <= len(message) <= 200 or message.startswith("cron:")
             or not vote or vote.get("action") != "delegate" or not _identity_enabled(policy)):
         return None
-    # The room scorer typically needs 430–550 ms. A slow decision expires
-    # the hint at the field service, without extending any freshness limit.
+    # A paired vote has already evaluated purpose during the catalog call.
+    # Its remaining room call can finish before the ordinary 350 ms timer.
+    # Leave time for the probe within the same 250 ms field freshness limit.
+    delay = .180 if isinstance(vote, _SceneVote) else .350
     lead = max(0, time.perf_counter() - score_started) if score_started is not None else 0
-    timer = threading.Timer(max(0, .350 - lead), _hint_gateway, (policy, message, control))
+    timer = threading.Timer(max(0, delay - lead), _hint_gateway, (policy, message, control))
     timer.daemon = True
     try:
         timer.start()

@@ -402,6 +402,28 @@ class EarlyReadTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(p._schedule_identity(self.req, self.policy, "msg", delegated))
             timer.assert_not_called()
 
+    def test_paired_vote_starts_identity_during_shorter_room_call(self):
+        self.enable_identity()
+        p = self.mod
+        ordinary = {"action": "delegate"}
+        paired = p._SceneVote(ordinary, "a" * 32)
+        with patch.object(p.threading, "Timer") as timer, patch.object(p.time, "perf_counter", return_value=10):
+            for vote, started, delay in (
+                (ordinary, None, .350), (paired, None, .180),
+                (ordinary, 9.900, .250), (paired, 9.900, .080), (paired, 9.800, 0),
+            ):
+                with self.subTest(paired=vote is paired, started=started):
+                    timer.reset_mock()
+                    handle = p._schedule_identity(self.req, self.policy, "msg", vote, score_started=started)
+                    timer.assert_called_once()
+                    wait, callback, args = timer.call_args.args
+                    self.assertAlmostEqual(wait, delay)
+                    self.assertIs(callback, p._hint_gateway)
+                    self.assertEqual(args, (self.policy, "msg", self.runtime.control))
+                    self.assertIs(handle, timer.return_value)
+                    handle.start.assert_called_once_with()
+        self.send.assert_not_called()
+
     async def test_hint_cancelled_after_return_and_after_model_failure(self):
         self.enable_identity()
         p = self.mod
