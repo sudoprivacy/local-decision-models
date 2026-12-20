@@ -221,9 +221,10 @@ def admission_summary(rows):
                 median_ms={k: median(r[k] for r in visible) for k in visible[0]})
 
 
-def dashboard_pairs(capture, *, compare_advice=False, compare_live=False, reversed_order=False):
+def dashboard_pairs(capture, *, compare_advice=False, compare_live=False, compare_context=False, reversed_order=False):
     """Require balanced in-browser pairs and proof of which preparation was consumed."""
-    if (compare_advice and compare_live) or (reversed_order and not compare_live):
+    if (sum((compare_advice, compare_live, compare_context)) > 1
+            or (reversed_order and not (compare_live or compare_context))):
         raise ValueError("only one feature can vary in a pair")
     result = summarize([capture])
     rows = capture["records"]
@@ -233,6 +234,7 @@ def dashboard_pairs(capture, *, compare_advice=False, compare_live=False, revers
     observations = []
     hits = 0
     live_lags = []
+    contexts = []
     for i, row in enumerate(rows):
         on = i in (1, 2, 5, 6)
         if reversed_order:
@@ -240,17 +242,26 @@ def dashboard_pairs(capture, *, compare_advice=False, compare_live=False, revers
         if row["advanced"] is not on or row["inventory"] is not (2 <= i <= 5):
             raise ValueError("expected counterbalanced status and inventory pairs")
         metrics = row["metrics"]
-        if compare_advice or compare_live or on:
+        if compare_advice or compare_live or compare_context or on:
             if _ms(metrics, "before_history") != 1:
                 raise ValueError("preparation not consumed by the graph")
         elif "before_history" in metrics:
             raise ValueError("unexpected preparation in control")
         if "advice_overlap_ms" in metrics:
-            if not (compare_advice and on):
+            if not ((compare_advice or compare_context) and on):
                 raise ValueError("unexpected extra model overlap")
+            if compare_context:
+                cost = _ms(metrics, "score_context_ms")
+                hidden = _ms(metrics, "score_context_hidden_ms")
+                gap = _ms(metrics, "after_scene_ms")
+                if hidden > cost or hidden > _ms(metrics, "early_overlap_ms") or cost - hidden > gap + 1:
+                    raise ValueError("inconsistent history overlap")
+                contexts.append((cost, hidden, gap))
             hits += 1
+        elif any(k in metrics for k in ("score_context_ms", "score_context_hidden_ms", "after_scene_ms")):
+            raise ValueError("unconsumed history timing")
         if "live_read_lag_ms" in metrics:
-            if not (compare_live and on):
+            if not (compare_context or (compare_live and on)):
                 raise ValueError("unexpected live notification")
             live_lags.append(_ms(metrics, "live_read_lag_ms"))
         v = measure(row)
@@ -265,7 +276,12 @@ def dashboard_pairs(capture, *, compare_advice=False, compare_live=False, revers
         stats[key] = dict(reference_ms=median(base), trial_ms=median(trial),
                           median_saved_ms=median(savings), worst_saved_ms=min(savings),
                           faster=sum(s > 0 for s in savings))
-    return dict(pairs=len(pairs), advice_hits=hits, live_hits=len(live_lags),
+    extra = {}
+    if compare_context:
+        extra["context_hits"] = len(contexts)
+        extra["context_median_ms"] = dict(zip(("total", "hidden", "after_scene"),
+                                              [median(column) for column in zip(*contexts)]))
+    return dict(pairs=len(pairs), advice_hits=hits, live_hits=len(live_lags), **extra,
                 live_after_hook=sum("live_after_hook" in row["metrics"] for row in rows),
                 live_lag_median_ms=median(live_lags) if live_lags else None, metrics=stats,
                 trial_progress_under_200=sum(b["progress"] < 200 for _, b in pairs),

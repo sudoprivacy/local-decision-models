@@ -52,6 +52,32 @@ def test_advice_ablation_keeps_all_turns_even_when_unused():
         dashboard_pairs(data)
 
 
+def test_context_trial_keeps_fallbacks_and_checks_history_boundaries():
+    from scripts.report_office_query_overlap import dashboard_pairs
+
+    data = page_trial()
+    for row in data["records"]:
+        row["advanced"] = not row["advanced"]
+        row["metrics"]["before_history"] = 1
+    row = data["records"][1]
+    del row["metrics"]["early_read_notice_ms"]
+    row["metrics"].update(graph_read_lead_ms=80, live_read_lag_ms=3)
+    timing = data["records"][0]["metrics"] = dict(early_advice()["records"][0]["metrics"], before_history=1)
+    timing.update(score_context_ms=7, score_context_hidden_ms=5, after_scene_ms=2)
+    report = dashboard_pairs(data, compare_context=True, reversed_order=True)
+    assert report["pairs"] == 4 and report["live_hits"] == report["context_hits"] == 1
+    assert report["context_median_ms"] == dict(total=7, hidden=5, after_scene=2)
+    for changes in (dict(score_context_hidden_ms=8), dict(after_scene_ms=0), dict(score_context_ms=True)):
+        before = timing.copy()
+        timing.update(changes)
+        with pytest.raises(ValueError):
+            dashboard_pairs(data, compare_context=True, reversed_order=True)
+        timing.update(before)
+    del timing["advice_overlap_ms"]
+    with pytest.raises(ValueError):
+        dashboard_pairs(data, compare_context=True, reversed_order=True)
+
+
 def test_live_counts_only_verified_announcements_and_keeps_fallbacks():
     from scripts.report_office_query_overlap import dashboard_pairs
 
