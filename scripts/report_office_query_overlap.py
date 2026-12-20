@@ -55,6 +55,10 @@ def decision_spans(row):
         notice = -_ms(metrics, "graph_read_lead_ms")
         if has_notice or at_entry or entry + notice < read:
             raise ValueError("inconsistent graph notice")
+    if "live_read_lag_ms" in metrics:
+        if (not graph or "before_history" not in metrics or _ms(metrics, "before_history") != 1
+                or read + _ms(metrics, "live_read_lag_ms") > entry + notice):
+            raise ValueError("live notification requires a verified dashboard observation")
     overlap = _ms(metrics, "early_overlap_ms") if early else 0
     join = _ms(metrics, "early_join_ms") if early else 0
     ahead = _ms(metrics, "advice_overlap_ms") if "advice_overlap_ms" in metrics else 0
@@ -214,8 +218,10 @@ def admission_summary(rows):
                 median_ms={k: median(r[k] for r in visible) for k in visible[0]})
 
 
-def dashboard_pairs(capture, *, compare_advice=False):
+def dashboard_pairs(capture, *, compare_advice=False, compare_live=False):
     """Require balanced in-browser pairs and proof of which preparation was consumed."""
+    if compare_advice and compare_live:
+        raise ValueError("only one feature can vary in a pair")
     result = summarize([capture])
     rows = capture["records"]
     if (capture.get("removed") is not True or len(rows) != 8
@@ -223,12 +229,13 @@ def dashboard_pairs(capture, *, compare_advice=False):
         raise ValueError("expected eight closed local queries with disposable flags")
     observations = []
     hits = 0
+    live_lags = []
     for i, row in enumerate(rows):
         on = i in (1, 2, 5, 6)
         if row["advanced"] is not on or row["inventory"] is not (2 <= i <= 5):
             raise ValueError("expected counterbalanced status and inventory pairs")
         metrics = row["metrics"]
-        if compare_advice or on:
+        if compare_advice or compare_live or on:
             if _ms(metrics, "before_history") != 1:
                 raise ValueError("preparation not consumed by the graph")
         elif "before_history" in metrics:
@@ -237,6 +244,10 @@ def dashboard_pairs(capture, *, compare_advice=False):
             if not (compare_advice and on):
                 raise ValueError("unexpected extra model overlap")
             hits += 1
+        if "live_read_lag_ms" in metrics:
+            if not (compare_live and on):
+                raise ValueError("unexpected live notification")
+            live_lags.append(_ms(metrics, "live_read_lag_ms"))
         v = measure(row)
         observations.append(dict(progress=v["progress"], join=v["join"], final=v["final"],
                                  decision=v["entry"] + v["setup"] + v["decision_wait"]))
@@ -249,7 +260,8 @@ def dashboard_pairs(capture, *, compare_advice=False):
         stats[key] = dict(reference_ms=median(base), trial_ms=median(trial),
                           median_saved_ms=median(savings), worst_saved_ms=min(savings),
                           faster=sum(s > 0 for s in savings))
-    return dict(pairs=len(pairs), advice_hits=hits, metrics=stats,
+    return dict(pairs=len(pairs), advice_hits=hits, live_hits=len(live_lags),
+                live_lag_median_ms=median(live_lags) if live_lags else None, metrics=stats,
                 trial_progress_under_200=sum(b["progress"] < 200 for _, b in pairs),
                 trial_final_under_1000=sum(b["final"] < 1000 for _, b in pairs))
 

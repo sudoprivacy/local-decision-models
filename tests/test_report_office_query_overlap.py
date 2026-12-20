@@ -52,6 +52,46 @@ def test_advice_ablation_keeps_all_turns_even_when_unused():
         dashboard_pairs(data)
 
 
+def test_live_counts_only_verified_announcements_and_keeps_fallbacks():
+    from scripts.report_office_query_overlap import dashboard_pairs
+
+    data = page_trial()
+    for row in data["records"]:
+        row["metrics"]["before_history"] = 1
+    for i in (1, 2, 6):
+        row = data["records"][i]
+        del row["metrics"]["early_read_notice_ms"]
+        row["metrics"].update(graph_read_lead_ms=80, live_read_lag_ms=i)
+        row["dom"]["painted"] = 190
+    report = dashboard_pairs(data, compare_live=True)
+    assert report["live_hits"] == 3 and report["live_lag_median_ms"] == 2
+    assert report["trial_progress_under_200"] == report["metrics"]["progress"]["faster"] == 3
+    assert report["metrics"]["progress"]["worst_saved_ms"] == 0
+    with pytest.raises(ValueError):
+        dashboard_pairs(data, compare_advice=True)
+    with pytest.raises(ValueError):
+        dashboard_pairs(data, compare_advice=True, compare_live=True)
+    data["records"][0]["metrics"] = data["records"][1]["metrics"].copy()
+    with pytest.raises(ValueError):
+        dashboard_pairs(data, compare_live=True)
+
+
+@pytest.mark.parametrize("override", [dict(live_read_lag_ms=-1), dict(live_read_lag_ms=71),
+                                      dict(live_read_lag_ms=False), dict(before_history=True),
+                                      dict(before_history=0), dict(graph_read_lead_ms=200)])
+def test_require_read_duration_and_lag_to_fit_before_announcement(override):
+    data = batch()
+    timing = data["records"][0]["metrics"]
+    timing.update(before_history=1, live_read_lag_ms=3)
+    with pytest.raises(ValueError):
+        summarize([data])
+    del timing["early_read_notice_ms"]
+    timing.update(graph_read_lead_ms=80)
+    timing.update(override)
+    with pytest.raises(ValueError):
+        summarize([data])
+
+
 @pytest.mark.parametrize("fault", ["closed", "removed", "order", "count", "unused", "flag", "extra", "pair"])
 def test_ignore_unverified_or_unbalanced_experiment(fault):
     from scripts.report_office_query_overlap import dashboard_pairs
