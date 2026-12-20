@@ -283,7 +283,17 @@ def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_a
 
     def read_after_ack(reader, policy):
         nonlocal before, pending
-        value = read(reader, policy, after_ack=pending is not None and pending[0] == policy.node_id)
+        acknowledged = pending is not None and pending[0] == policy.node_id
+        # The opted-in office mesh echoed the previous state on both early
+        # polls. Keep the ACK notification immediate, then use the original
+        # 250 ms slot for the first live check. Never move later slots or the
+        # deadline, including when emitting progress itself took time.
+        delayed = acknowledged and absolute and check_name is not None
+        if delayed:
+            remaining = pending[1] + 0.25 - time.monotonic()
+            if remaining > 0:
+                time.sleep(remaining)
+        value = read(reader, policy, after_ack=acknowledged)
         if pending is None:
             before = value
             return value
@@ -294,6 +304,8 @@ def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_a
         # brightness or temperature. Extend reads only while the old state persists.
         if policy.node_id == node:
             for offset in READBACK_OFFSETS_SECONDS:
+                if delayed and offset <= 0.25:
+                    continue
                 if value != before:
                     break
                 # A slow read can cover several scheduled checks. Skip missed slots.

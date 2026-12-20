@@ -482,6 +482,64 @@ def test_change_between_initial_and_final_native_check_prevents_write(office, mo
 
 
 @pytest.mark.parametrize("office", [3], indirect=True)
+@pytest.mark.parametrize("initial", [True, False])
+@pytest.mark.parametrize("case", ["immediate", "stale", "slow_notice", "slow_read", "drift", "wrong_node"])
+def test_joint_polling_keeps_ack_and_original_schedule(office, monkeypatch, initial, case):
+    from types import SimpleNamespace
+    import field_cli
+    from ldm import yeelight_room as wire
+
+    gw, turn, _, _ = office
+    gw.nodes[0]["params"]["p"] = initial
+    turn.joint = True
+    ticks, events = 0, []
+    original = wire.request_replies
+
+    def advance(seconds):
+        nonlocal ticks
+        ticks += round(seconds * 1000)
+
+    def notify():
+        events.append(("ack", ticks))
+        if case == "slow_notice":
+            advance(.36)
+
+    def sample(*args, **kwargs):
+        result = original(*args, **kwargs)
+        if not gw.mock_commands_sent:
+            return result
+        events.append(("read", ticks))
+        node, = result[1]["nodes"]
+        if case in ("stale", "slow_read") and ticks < 750:
+            node["params"]["p"] = initial
+            if case == "slow_read":
+                advance(.39)
+        if case == "wrong_node":
+            node["id"] += 1
+        if case == "drift":
+            node["params"]["l"] += 1
+            gw.nodes[0]["params"]["l"] = node["params"]["l"]
+        return result
+
+    timer = SimpleNamespace(monotonic=lambda: ticks / 1000, sleep=advance)
+    monkeypatch.setattr(field_cli, "time", timer)
+    monkeypatch.setattr(wire, "time", timer)
+    monkeypatch.setattr(wire, "request_replies", sample)
+    turn.on_ack = notify
+    args = ("joint-poll", "切换测试灯", initial, "turn_off" if initial else "turn_on")
+    receipt = turn(*args)
+    assert events[:2] == [("ack", 0), ("read", 360 if case == "slow_notice" else 250)]
+    if case in ("wrong_node", "drift"):
+        assert receipt["executed"] is not True
+    else:
+        times = {"stale": [250, 500, 750], "slow_read": [250, 750], "slow_notice": [360]}.get(case, [250])
+        assert events[1:] == [("read", t) for t in times]
+        assert receipt["executed"] is True and receipt["power_after"] is not initial
+        assert turn(*args) == receipt
+    assert gw.mock_commands_sent == 1 and events.count(("ack", 0)) == 1
+
+
+@pytest.mark.parametrize("office", [3], indirect=True)
 def test_joint_name_and_baseline_do_not_replace_final_or_post_write_reads(office, monkeypatch):
     gw, turn, legacy, _ = office
     turn.joint = True
