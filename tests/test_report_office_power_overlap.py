@@ -47,6 +47,38 @@ def test_first_read_after_ack_and_no_network_coverage():
     assert report["services"]["unobserved"] == 2 and report["network"]["max_gap_ms"] is None
 
 
+def test_call_sensitivity_preserves_state_lag_and_caps_parallel_work():
+    b = pair()
+    # The two calls take 585 ms including 540 ms of inference. Only five
+    # catalog ms and twenty room ms can be removed before the first ACK.
+    first, second = b["records"]
+    first_ms = measure(first)
+    assert first_ms["calls_excluding_inference"] == 45
+    assert first_ms["optimistic_saving"] == 5 + 20 + 20
+    assert first_ms["optimistic_ack"] == 855
+    assert first_ms["optimistic_final"] - first_ms["optimistic_ack"] == 1500
+    second["metrics"]["early_join_ms"] = 0
+    assert measure(second)["optimistic_saving"] == 40
+    # Earlier versions recorded no join. Their optimistic estimate may
+    # remove the full catalog residual, unlike a measured zero wait.
+    del second["metrics"]["early_join_ms"], second["metrics"]["early_overlap_ms"]
+    second["entry_ms"] -= 100
+    second["metrics"]["room_read_to_decision_ms"] += 100
+    report = summarize([b])
+    assert report["turns_with_join"] == 1
+    assert report["optimistic_subsecond_ack"] == 2 and report["optimistic_subsecond_final"] == 0
+    assert report["optimistic_fastest_final_ms"] == 2335
+    assert report["total_ms"] == dict(final=4800, ack_to_readback=2740, write_rtt=40,
+                                      calls_excluding_inference=90, optimistic_saving=110)
+
+
+def test_refuse_an_impossible_join_before_reporting_savings():
+    b = pair()
+    b["records"][1]["metrics"]["early_join_ms"] = 45
+    with pytest.raises(ValueError, match="overlapping join"):
+        summarize([b])
+
+
 def test_off_host_and_unknown_services_are_counted_without_publishing_details():
     b = pair()
     b["traffic"]["off_host"] = 1

@@ -10,10 +10,10 @@ from pathlib import Path
 from statistics import median
 
 if __package__:
-    from .report_office_query_overlap import _service_links, decision_spans
+    from .report_office_query_overlap import _service_links, decision_spans, exposed_call_overhead
     from .report_office_turn_latency import _after_ack, _before_send, _ms, _network_sample
 else:
-    from report_office_query_overlap import _service_links, decision_spans
+    from report_office_query_overlap import _service_links, decision_spans, exposed_call_overhead
     from report_office_turn_latency import _after_ack, _before_send, _ms, _network_sample
 
 
@@ -43,9 +43,17 @@ def measure(row):
     trace = row["trace"]
     last_start = trace[-2][0] - trace[-2][1] if len(trace) > 4 else ack
     bracket = observed - last_start
+    # Keep inference, the two pre-write reads, every post-write poll and
+    # the observed state lag. Erase even gateway processing inside the ACK.
+    # This sensitivity calculation cannot measure wire latency on its own.
+    residual = timing["catalog"] + timing["room"] - timing["inference"]
+    exposed = exposed_call_overhead(timing, joined="early_join_ms" in row["metrics"])
+    removed = sum(exposed.values()) + parts["write_rtt"]
     # Sensitivity only: collapse the entire final observation window, including
     # both reads. This does not date the actual optical transition.
     return dict(**parts, **lead, **tail, first_progress=timing["progress"], inference=timing["inference"],
+                calls_excluding_inference=residual, optimistic_saving=removed,
+                optimistic_ack=ack - removed, optimistic_final=timing["final"] - removed,
                 early_overlap=timing["overlap"], enter_to_send=sent, enter_to_ack=ack,
                 ack_to_banner=banner - ack, enter_to_banner=banner, enter_to_readback=observed,
                 ack_to_prior_read_start=last_start - ack, observation_window=bracket,
@@ -68,6 +76,12 @@ def summarize(captures):
     values = [measure(r) for r in rows]
     return dict(
         turns=len(rows),
+        turns_with_join=sum("early_join_ms" in r["metrics"] for r in rows),
+        optimistic_subsecond_ack=sum(r["optimistic_ack"] < 1000 for r in values),
+        optimistic_subsecond_final=sum(r["optimistic_final"] < 1000 for r in values),
+        optimistic_fastest_final_ms=min(r["optimistic_final"] for r in values),
+        total_ms={k: sum(r[k] for r in values) for k in
+                  ("final", "ack_to_readback", "write_rtt", "calls_excluding_inference", "optimistic_saving")},
         median_ms={k: median(r[k] for r in values) for k in values[0]},
         prior_poll_started_after_1s=sum(r["ack_to_prior_read_start"] >= 1000 for r in values),
         prior_poll_started_after_2s=sum(r["ack_to_prior_read_start"] >= 2000 for r in values),

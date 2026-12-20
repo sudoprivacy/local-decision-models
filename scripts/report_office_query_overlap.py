@@ -79,6 +79,21 @@ def _stats(values):
                 under_one_second=sum(r["final"] < 1000 for r in values))
 
 
+def exposed_call_overhead(row, *, joined):
+    """A generous bound on removable model-call time, including SDK and queueing.
+
+    Legacy captures lack a join timestamp. Count their full catalog residual,
+    even if some of it ran alongside a device read. An observed zero-length
+    join, in contrast, means none of that residual delayed the consumer.
+    """
+    catalog = row["catalog"] - row["catalog_inference"]
+    if joined:
+        if row["join"] + row["room"] > row["decision_wait"] + 1:
+            raise ValueError("overlapping join and room request")
+        catalog = min(row["join"], catalog)
+    return dict(catalog_other=catalog, room_other=row["room"] - row["room_inference"])
+
+
 def _early_call_budget(values):
     """Remove call overhead only where the consumer can still be waiting.
 
@@ -88,13 +103,7 @@ def _early_call_budget(values):
     this remains an optimistic estimate, not a measured network latency.
     The room model is called after the join in this plugin version.
     """
-    pairs = []
-    for row in values:
-        if row["join"] + row["room"] > row["decision_wait"] + 1:
-            raise ValueError("overlapping join and room request")
-        catalog = min(row["join"], row["catalog"] - row["catalog_inference"])
-        room = row["room"] - row["room_inference"]
-        pairs.append((dict(final=row["final"]), dict(catalog_other=catalog, room_other=room)))
+    pairs = [(dict(final=row["final"]), exposed_call_overhead(row, joined=True)) for row in values]
     return _optimistic_call_budget(pairs)
 
 
