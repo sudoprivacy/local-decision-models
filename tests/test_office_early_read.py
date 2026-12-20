@@ -582,6 +582,83 @@ class EarlyReadTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(close)
         return marker, close
 
+    async def overlap_turn(self, *, action="delegate", interrupt=None):
+        p = self.mod
+        release, built, done = threading.Event(), threading.Event(), threading.Event()
+        vote, options, offer = self.vote.side_effect, p._score_options, p._early_read._offer
+
+        def held_vote(*args):
+            self.assertTrue(release.wait(3))
+            return {**vote(*args), "action": action}
+
+        def build(*args):
+            result = options(*args)
+            built.set()
+            return result
+
+        def worker(*args):
+            try:
+                return offer(*args)
+            finally:
+                done.set()
+
+        self.vote.side_effect = held_vote
+        self.runtime.stream_writer = Mock()
+        marker = self.enable_history_read()
+        marker.write_bytes(marker.read_bytes().replace(b"history-v1 ", b"overlap-v1 "))
+        with (patch.object(p, "_score_options", side_effect=build),
+              patch.object(p._early_read, "_offer", side_effect=worker),
+              patch.object(self.history, "begin", wraps=self.history.begin) as begin):
+            self.addCleanup(self.start_history_read())
+            try:
+                await asyncio.wrap_future(p._early_read.pending.observed)
+                self.assertFalse(built.is_set())
+                self.mw.prepare_read_before_recall(self.state, self.runtime)
+                self.assertTrue(await asyncio.to_thread(built.wait, 2))
+                self.score.assert_not_called()
+                self.runtime.stream_writer.assert_called_once()
+                if interrupt:
+                    interrupt(marker)
+            finally:
+                release.set()
+            self.assertTrue(await asyncio.to_thread(done.wait, 2))
+            begin.assert_not_called()
+            self.send.assert_not_called()
+        return marker
+
+    async def test_overlap_builds_context_during_vote_but_scores_only_after_delegation(self):
+        await self.overlap_turn()
+        self.score.assert_called_once()
+        reply = await self.mw.awrap_model_call(self.req, None)
+        metrics = reply.result[0].response_metadata["office_room_timing"]
+        self.assertEqual(metrics["score_context_ms"], metrics["score_context_hidden_ms"])
+        self.assertGreaterEqual(metrics["after_scene_ms"], 0)
+        self.assertIn("advice_overlap_ms", metrics)
+        self.score.assert_called_once()
+        self.vote.assert_called_once()
+        self.send.assert_not_called()
+
+    async def test_overlap_cannot_delegate_a_scene(self):
+        await self.overlap_turn(action="run_scene")
+        self.score.assert_not_called()
+
+    async def test_overlap_stops_on_discard_before_vote(self):
+        await self.overlap_turn(interrupt=lambda _: self.mod._early_read.discard(self.runtime.control))
+        self.score.assert_not_called()
+
+    async def test_overlap_rechecks_expiration_before_score(self):
+        await self.overlap_turn(interrupt=lambda marker: os.utime(marker, (1, 1)))
+        self.score.assert_not_called()
+
+    async def test_overlap_rechecks_mode_at_consumption(self):
+        marker = await self.overlap_turn()
+        self.score.assert_called_once()
+        marker.write_bytes(marker.read_bytes().replace(b"overlap-v1 ", b"live-v1 "))
+        reply = await self.mw.awrap_model_call(self.req, None)
+        self.assertNotIn("advice_overlap_ms", reply.result[0].response_metadata["office_room_timing"])
+        self.assertEqual(self.score.call_count, 2)
+        self.send.assert_not_called()
+
     async def test_ready_observation_uses_the_active_graph_before_model_entry(self):
         self.runtime.stream_writer = Mock()
         self.start_live()

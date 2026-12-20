@@ -2199,11 +2199,17 @@ def _history_read_mode(policy):
                 return False
             marker = stream.read(96)
         digest = hashlib.sha256(encoded).hexdigest().encode()
+        if marker == b"overlap-v1 " + digest:
+            return "overlap"
         if marker == b"live-v1 " + digest:
             return "live"
         return "history" if marker == b"history-v1 " + digest else False
     except (OSError, ValueError, TypeError):
         return False
+
+
+def _offer_enabled(policy, overlap):
+    return _history_read_mode(policy) == "overlap" if overlap else _advice_enabled(policy)
 
 
 def _score_key(snapshot, text, vote, options):
@@ -2245,14 +2251,14 @@ class _EarlyRead:
         with self.lock:
             if self.slot or self.pending:
                 return None
-            pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="office-read")
+            pool = ThreadPoolExecutor(max_workers=2 if mode == "overlap" else 1, thread_name_prefix="office-read")
             try:
                 observed = Future()
                 future = pool.submit(copy_context().run, _prepare_read, context, actor, thread,
                                      message, text, ref, observed, policy)
                 pending = SimpleNamespace(context=context, actor=actor, thread=thread, message=message,
                                           text=text, ref=ref, pool=pool, future=future, observed=observed,
-                                          live=mode == "live")
+                                          live=mode in ("live", "overlap"), overlap=mode == "overlap")
                 self.pending = pending
                 close = partial(self._release, pending)
                 loop.call_later(3, close)
@@ -2323,9 +2329,10 @@ class _EarlyRead:
                 self.live_slot = (ticket, copy_context(), context, state, runtime) if ticket is not None else None
                 self.advice = None
                 loop.call_later(3, self.discard, control)
-                # The single worker continues only after the read and scene
-                # vote. No second worker and no delay to the observation.
-                pool.submit(copy_context().run, self._offer, self.slot, tuple(messages[:-1]))
+                # The optional second worker can prepare read-only context
+                # after observation. Only a completed scene vote can delegate.
+                pool.submit(copy_context().run, self._offer, self.slot, tuple(messages[:-1]),
+                            pending is not None and pending.overlap)
             finally:
                 pool.shutdown(wait=False)
         if ticket is not None:
@@ -2347,32 +2354,50 @@ class _EarlyRead:
         _, graph, context, state, runtime = live
         graph.run(self.report_before_model, context, state, runtime, live=live)
 
-    def _offer(self, slot, history):
+    def _offer(self, slot, history, overlap):
         from . import lamp_review
 
-        control, message, future, _ = slot
+        control, message, future, observed = slot
+        if not isinstance(message, str) or not 1 <= len(message) <= 200 or message.startswith("cron:"):
+            return
+        if overlap:
+            wait((observed, future), return_when=FIRST_COMPLETED)
+            if not observed.done():
+                return
+            policy, model, text, snapshot, _ = observed.result()
+        else:
+            prepared = future.result()
+            if not prepared:
+                return
+            policy, model, text, (snapshot, vote), *_ = prepared
+            if not vote or vote.get("action") != "delegate":
+                return
         with self.lock:
             if self.slot is not slot:
                 return
-        prepared = future.result()
-        if not prepared:
-            return
-        policy, model, text, (snapshot, vote), _, _, _, finished = prepared
-        if (not vote or vote.get("action") != "delegate" or not isinstance(snapshot, dict)
-                or not isinstance(message, str) or not 1 <= len(message) <= 200 or message.startswith("cron:")
-                or not _advice_enabled(policy) or getattr(control, "drain_requested", False)):
+        if (not isinstance(snapshot, dict) or getattr(control, "drain_requested", False)
+                or not _offer_enabled(policy, overlap) or not room_sample_current(snapshot)):
             return
         # The ordinary route still claims the message and computes its own
         # current history. This worker cannot create a database, claim a turn,
         # start a timer, dispatch a device command, or post a response.
+        context_start = time.perf_counter()
         path = lamp_review._database().resolve(strict=True)
         with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0)) as db:
             events, latest = current_room_history(policy, snapshot, message, history, connection=db)
         options = _score_options(policy, events, latest, room_capability_context(policy, text))
+        context_end = time.perf_counter()
+        prepared = future.result()
+        if not prepared:
+            return
+        binding, owner, original, (sample, vote), _, _, _, finished = prepared
+        if (not vote or vote.get("action") != "delegate" or sample is not snapshot
+                or owner is not model or original != text or binding != policy):
+            return
         key = _score_key(snapshot, text, vote, options)
         request = SimpleNamespace(model=model)
         if (_load_binding() != policy or not registered_model(request, policy) or not _can_prepare(policy, message)
-                or not room_sample_current(snapshot) or not _advice_enabled(policy)):
+                or not room_sample_current(snapshot) or not _offer_enabled(policy, overlap)):
             return
         outcome = Future()
         with self.lock:
@@ -2380,10 +2405,14 @@ class _EarlyRead:
             if (self.slot is not slot or getattr(control, "drain_requested", False)
                     or not 0 <= started - finished <= 1):
                 return
-            self.advice = key, started, outcome
+            self.advice = key, started, overlap, outcome
         try:
             result = score_initial_room(request, snapshot, text, vote, **options)
-            outcome.set_result((result, time.perf_counter()))
+            outcome.set_result((result, time.perf_counter(), {
+                "score_context_ms": round(1000 * (context_end - context_start)),
+                "score_context_hidden_ms": round(1000 * max(0, min(context_end, finished) - context_start)),
+                "after_scene_ms": round(1000 * (started - finished)),
+            }))
         except BaseException as exc:
             outcome.set_exception(exc)
             raise
@@ -2430,7 +2459,7 @@ class _EarlyRead:
                 return
             text = employee_text(last.content)
             binding, model, original, _, ready_at = slot[3].result()
-            if live is not None and _history_read_mode(binding) != "live":
+            if live is not None and _history_read_mode(binding) not in ("live", "overlap"):
                 return
             if (text != original or str(cfg["user"]) != binding["actor"]
                     or str(cfg["thread_id"]) != binding["thread"]):
@@ -3009,9 +3038,10 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
         context = room_capability_context(policy, text)
         options = _score_options(policy, events, latest, context)
         prepared = None
-        if offers and _advice_enabled(policy):
-            key, began, outcome = offers[0]
-            if (key == _score_key(snapshot, text, catalog_vote, options) and _load_binding() == policy
+        if offers:
+            key, began, overlap, outcome = offers[0]
+            if (_offer_enabled(policy, overlap) and key == _score_key(snapshot, text, catalog_vote, options)
+                    and _load_binding() == policy
                     and registered_model(request, policy) and room_sample_current(snapshot)):
                 prepared = outcome
         hint = None
@@ -3023,10 +3053,11 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
                 result = timed_call(timings, "room_model", score_initial_room, request, snapshot, text,
                                     catalog_vote, **options)
             else:
-                result, finished = prepared.result()
+                result, finished, context_costs = prepared.result()
                 if (getattr(request.runtime.control, "drain_requested", False) or not room_sample_current(snapshot)
                         or not registered_model(request, policy) or _load_binding() != policy):
                     raise ValueError("Room scoring context changed")
+                timings.update(context_costs)
                 timings["room_model"] = round(1000 * (finished - began))
                 timings["advice_overlap_ms"] = round(1000 * max(0, min(decision_started, finished) - began))
         finally:
