@@ -41,11 +41,18 @@ def decision_spans(row):
     room = _ms(metrics, "room_model")
     early = "early_overlap_ms" in metrics
     has_notice = "early_read_notice_ms" in metrics
-    if early != ("early_join_ms" in metrics) or (has_notice and not early):
+    at_entry = "entry_read_notice_ms" in metrics
+    if early != ("early_join_ms" in metrics) or ((has_notice or at_entry) and not early):
         raise ValueError("incomplete early timing")
+    # With a completed read the verified stream can publish it before the
+    # ledger claim finishes. Require a dedicated offset, never infer it from
+    # the page being faster. Two paths cannot publish the same notification.
+    notice = _ms(metrics, "entry_read_notice_ms") if at_entry else setup
+    if at_entry and (has_notice or notice > setup):
+        raise ValueError("inconsistent entry notice")
     overlap = _ms(metrics, "early_overlap_ms") if early else 0
     join = _ms(metrics, "early_join_ms") if early else 0
-    if (not entry + setup <= progress <= end or not first <= inference or first > catalog
+    if (not entry + notice <= progress <= end or not first <= inference or first > catalog
             or inference - first > room or overlap > entry + setup
             or decision + overlap < max(read, catalog) + room or join > decision
             or has_notice and _ms(metrics, "early_read_notice_ms") > join):
@@ -146,10 +153,21 @@ def summarize(captures, *, workflow=None):
             values.append(measure(row))
             turns.append(("first" if not idx else "subsequent", row))
             early += "early_overlap_ms" in row["metrics"]
-            notices += "early_read_notice_ms" in row["metrics"]
+            notices += "early_read_notice_ms" in row["metrics"] or "entry_read_notice_ms" in row["metrics"]
     if not turns:
         raise ValueError("empty comparison")
     result = dict(overall=_stats(values), early_turns=early, notice_turns=notices)
+    at_entry = [r for _, r in turns if "entry_read_notice_ms" in r["metrics"]]
+    if at_entry:
+        result["entry_notices"] = dict(
+            count=len(at_entry),
+            median_before_setup_complete_ms=median(
+                r["metrics"]["before_room_read"] - r["metrics"]["entry_read_notice_ms"] for r in at_entry
+            ),
+            painted_before_setup_complete=sum(
+                r["dom"]["painted"] < r["entry_ms"] + r["metrics"]["before_room_read"] for r in at_entry
+            ),
+        )
     if early:
         joined = [v for (_, row), v in zip(turns, values, strict=True) if "early_join_ms" in row["metrics"]]
         result["optimistic_without_exposed_call_overhead"] = _early_call_budget(joined)

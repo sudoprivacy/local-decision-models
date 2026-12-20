@@ -26,6 +26,35 @@ def test_inference_may_exceed_remaining_decision_wait():
     assert "omit input" not in json.dumps(result)
 
 
+def test_completed_read_can_paint_while_claim_is_being_saved():
+    capture = batch()
+    row = capture["records"][0]
+    row["dom"]["painted"] = 245
+    with pytest.raises(ValueError):
+        summarize([capture])
+    row["metrics"].pop("early_read_notice_ms")
+    row["metrics"]["entry_read_notice_ms"] = 5
+    result = summarize([capture, batch()])
+    assert result["notice_turns"] == 2
+    assert result["entry_notices"] == dict(count=1, median_before_setup_complete_ms=40,
+                                           painted_before_setup_complete=1)
+    assert result["overall"]["median_ms"]["final"] == 1020
+
+
+@pytest.mark.parametrize("value", [None, 46, 26, -1, False, "duplicate", "missing"])
+def test_entry_notice_requires_verified_clock_and_single_path(value):
+    capture = batch()
+    row = capture["records"][0]
+    row["dom"]["painted"] = 245
+    if value != "duplicate":
+        row["metrics"].pop("early_read_notice_ms")
+    if value == "missing":
+        del row["metrics"]["early_overlap_ms"], row["metrics"]["early_join_ms"]
+    row["metrics"]["entry_read_notice_ms"] = 5 if isinstance(value, str) else value
+    with pytest.raises(ValueError):
+        summarize([capture])
+
+
 def test_pre_overlap_release_and_no_notice():
     old, interim = batch(), batch()
     for b in old, interim:
