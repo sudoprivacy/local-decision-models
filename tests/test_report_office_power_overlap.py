@@ -33,6 +33,32 @@ def test_overlapping_inference_and_readback_are_not_double_counted():
     assert report["prior_poll_started_after_2s"] == 0
 
 
+def test_readback_budget_keeps_earlier_stale_polls_and_last_two_durations():
+    b = pair()
+    b["records"][1]["dom"]["finalPaint"] += 200
+    report = summarize([b])
+    budget = report["readback_budget"]
+    assert report["sampled_readback_budget"] == budget
+    assert budget["median_polls"] == 3 and budget["first_read_changed"] == 0
+    assert budget["total_ms"] == dict(before_prior_start=2000, prior_read=100, last_gap=560, changed_read=80)
+    assert sum(budget["total_ms"].values()) == report["total_ms"]["ack_to_readback"]
+    assert budget["zero_last_gap_median_final_ms"] == 2220
+    assert budget["zero_window_median_final_ms"] == 2130
+    assert budget["zero_window_subsecond"] == budget["zero_last_gap_subsecond"] == 0
+
+
+def test_readback_budget_treats_first_hit_as_no_previous_poll():
+    b = pair()
+    for row, paint in zip(b["records"], [1010, 1009], strict=True):
+        row["trace"][3:] = [[940, 30]]
+        row["observed"] = 940
+        row["dom"]["finalPaint"] = paint
+    budget = summarize([b])["readback_budget"]
+    assert budget["first_read_changed"] == 2
+    assert budget["total_ms"] == dict(before_prior_start=0, prior_read=0, last_gap=20, changed_read=60)
+    assert budget["zero_last_gap_subsecond"] == 1 and budget["zero_window_subsecond"] == 2
+
+
 def test_elapsed_budget_keeps_render_and_excludes_parallel_calls():
     b = pair()
     b["records"][1]["dom"]["finalPaint"] = 2350
@@ -84,6 +110,7 @@ def test_first_read_after_ack_and_no_network_coverage():
     assert report["subsecond_without_final_window"] == 2
     assert report["services"]["unobserved"] == 2 and report["network"]["max_gap_ms"] is None
     assert report["sampled_timing"] == {"turns": 0}
+    assert report["sampled_readback_budget"] == {"turns": 0}
 
 
 def test_sampled_timing_does_not_pool_browser_only_or_drop_unexpected_routes():
@@ -102,6 +129,8 @@ def test_sampled_timing_does_not_pool_browser_only_or_drop_unexpected_routes():
     measured = report["sampled_timing"]
     assert measured["turns"] == report["services"]["sampled"] == 2
     assert measured["median_ms"]["final"] == 2410
+    assert report["sampled_readback_budget"]["zero_last_gap_median_final_ms"] == 2130
+    assert report["readback_budget"]["turns"] == 4 and report["sampled_readback_budget"]["turns"] == 2
     assert measured["median_ms"]["optimistic_saving"] == 45
     assert measured["median_ms"]["optimistic_final"] == 2365
     assert measured["optimistic_fastest_final_ms"] == 2355

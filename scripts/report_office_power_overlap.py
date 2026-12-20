@@ -113,6 +113,37 @@ def _read_windows(rows):
                 latest_next_start_ms=max(following, default=None))
 
 
+def _poll_budget(rows, values):
+    """Split the time to a verified state without treating all gaps as removable.
+
+    A read that still returned the prior value rules out simply assuming
+    success at an earlier poll. Its start, not its end, is the conservative
+    reference. Do not infer the actual switching instant from either read.
+    """
+    polls = [len(r["trace"]) - 3 for r in rows]
+    totals = dict(before_prior_start=0, prior_read=0, last_gap=0, changed_read=0)
+    gap_only, collapsed = [], []
+    for count, v in zip(polls, values, strict=True):
+        prior = v["observation_window"] - v["gap_before_final"] - v["final_read"]
+        if prior < 0 or (count == 1 and (prior or v["ack_to_prior_read_start"])):
+            raise ValueError("inconsistent last poll window")
+        totals["before_prior_start"] += v["ack_to_prior_read_start"]
+        totals["prior_read"] += prior
+        totals["last_gap"] += v["gap_before_final"]
+        totals["changed_read"] += v["final_read"]
+        # In reality moving the last poll earlier can give the old value.
+        gap_only.append(v["final"] - v["gap_before_final"])
+        collapsed.append(v["without_final_window"])
+    if sum(totals.values()) != sum(v["ack_to_readback"] for v in values):
+        raise ValueError("inconsistent readback budget")
+    return dict(turns=len(values), first_read_changed=polls.count(1), median_polls=median(polls),
+                total_ms=totals, median_gap_ms=median(v["gap_before_final"] for v in values),
+                zero_last_gap_median_final_ms=median(gap_only),
+                zero_last_gap_subsecond=sum(t < 1000 for t in gap_only),
+                zero_window_median_final_ms=median(collapsed),
+                zero_window_subsecond=sum(t < 1000 for t in collapsed))
+
+
 def _field_records(field, count):
     records = field["records"]
     if (field["same"] is not True or _ms(field, "hardware_writes") != 0
@@ -235,9 +266,13 @@ def summarize(captures, *, field=None, field_trace=None):
         offsets = _field_records(field_trace, len(rows))
         rows = [align_field_trace(r, t) for r, t in zip(rows, offsets, strict=True)]
     values = [measure(r) for r in rows]
+    sampled_rows = [r for r in rows if "sample" in r]
+    sampled = [v for r, v in zip(rows, values, strict=True) if "sample" in r]
     result = dict(
         turns=len(rows),
-        sampled_timing=_sampled_timing([v for r, v in zip(rows, values, strict=True) if "sample" in r]),
+        sampled_timing=_sampled_timing(sampled),
+        readback_budget=_poll_budget(rows, values),
+        sampled_readback_budget=_poll_budget(sampled_rows, sampled) if sampled else {"turns": 0},
         budget=_latency_budget(values),
         poll_start_740_to_900_ms=_read_windows(rows),
         turns_with_join=sum("early_join_ms" in r["metrics"] for r in rows),
