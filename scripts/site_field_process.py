@@ -127,10 +127,14 @@ class NativeFieldProcess:
         finally:
             self.lock.release()
 
-    def run_command(self, command, *, input, capture_output, timeout, on_power_ack=None, gateway_probe=None):
+    def run_command(self, command, *, input, capture_output, timeout, on_power_ack=None, gateway_probe=None,
+                    checked_lamp=None):
         # A concurrent turn may use its original process *before* dispatch.
         # A dispatched operation is never retried after a missing reply.
         if command[:len(self.cli)] != self.cli or not self.lock.acquire(blocking=False):
+            if checked_lamp is not None:
+                # A one-shot command lacks the resident name verifier.
+                raise ValueError("Checked lamp requires its private worker")
             return subprocess.run(command, input=input, capture_output=capture_output, timeout=timeout)
         try:
             if self.process is None or self.process.poll() is not None:
@@ -140,6 +144,13 @@ class NativeFieldProcess:
             payload = {"args": args, "token": input.decode().rstrip("\r\n")}
             if gateway_probe is not None and args[-5:-4] == ["set-power"] and self.cli[-1] == NAMED_LAMP_RELEASE:
                 payload["gateway_probe"] = gateway_probe
+            if checked_lamp is not None:
+                if "gateway_probe" not in payload:
+                    raise ValueError("Missing checked lamp probe")
+                # Never make this a valid legacy wire command. An older worker
+                # must fail before seeing any executable arguments.
+                payload["checked_args"] = payload.pop("args")
+                payload["checked_lamp"] = checked_lamp
             marker = None
             if on_power_ack is not None and args[-5:-4] == ["set-power"] and self.cli[-1] == NAMED_LAMP_RELEASE:
                 marker = payload["observe_power"] = secrets.token_hex(16)

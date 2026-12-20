@@ -151,6 +151,8 @@ def probe_worker(tmp_path, monkeypatch, request):
                 (root / "preconnect").touch()
             if kw.get("final_check") is object:
                 (root / "single-stream").touch()
+            if kw.get("check_name") is not None:
+                (root / "check-name").touch()
             policy = SimpleNamespace(gateway_identity=args[-1])
             initial = field._reader(policy)
             pair = kw.get("final_seed")
@@ -304,3 +306,40 @@ def test_failed_unpaired_identity_closes_pipe_before_dispatch(probe_worker, tmp_
     with pytest.raises(ValueError, match="Unverified"):
         worker.probe_while_reading(str, 2, previous=marker)
     assert worker.process is None
+
+
+@pytest.mark.parametrize("case", ["verified", "flag_removed", "old_marker", "busy", "wrong_target"])
+def test_joint_selection_never_falls_back_to_unchecked_cli(probe_worker, tmp_path, case):
+    worker, _ = probe_worker
+    cfg = json.loads((tmp_path / "grant.json").read_bytes())
+    scope = hashlib.sha256(json.dumps(cfg, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    setting = tmp_path / "lamp-identity.txt"
+    setting.write_text("udp-joint-v1 " + scope)
+    (tmp_path / "lamp-transport.txt").write_text("ordered-v1 " + scope)
+    marker = worker.probe_while_reading(str, 1)[1]
+    assert marker
+    if case == "flag_removed":
+        setting.unlink()
+    if case == "old_marker":
+        marker = "old"
+    command = [*worker.cli, "set-power", "off", "on", "test-message", "local"]
+
+    def run():
+        return worker.run_command(command, input=b"fixture-secret\n", capture_output=True, timeout=8,
+                                  gateway_probe=marker, checked_lamp={"host": "fixture", "advice": {}})
+
+    if case == "busy":
+        with worker.lock, pytest.raises(ValueError, match="private worker"):
+            run()
+    elif case == "wrong_target":
+        command[0] += "-other"
+        with pytest.raises(ValueError, match="private worker"):
+            run()
+    elif case == "verified":
+        assert json.loads(run().stdout) == ["probe", "independent"]
+        assert (tmp_path / "check-name").exists()
+        assert run().returncode == 1
+        return
+    else:
+        assert run().returncode == 1
+    assert not (tmp_path / "check-name").exists()

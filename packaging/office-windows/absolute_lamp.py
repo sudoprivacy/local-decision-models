@@ -34,7 +34,7 @@ class PriorPowerPending(ValueError):
     """The gateway acknowledged a prior request but its readback did not match."""
 
 
-def previous_trial(field, db, policy, *, late_scope=None, before=None, authorize=None):
+def previous_trial(field, db, policy, *, late_scope=None, before=None, authorize=None, check_name=None):
     binding = policy.binding()
     db.execute("CREATE TABLE IF NOT EXISTS lamp_bindings(binding TEXT PRIMARY KEY, physical TEXT NOT NULL)")
     db.execute("INSERT OR IGNORE INTO lamp_bindings VALUES (?,?)", (binding, policy.physical_key()))
@@ -54,6 +54,8 @@ def previous_trial(field, db, policy, *, late_scope=None, before=None, authorize
                 if late_scope and authorize:
                     from reconcile_late_group import settle_before_new_turn
 
+                    if check_name is not None:
+                        check_name(field._reader(policy), policy)
                     try:
                         settle_before_new_turn(field, db, policy, previous, late_scope, before, authorize)
                     except (KeyError, TypeError, ValueError, field.DomainError, OSError) as exc:
@@ -90,7 +92,7 @@ def reserve_power(field, db, policy, message, context, initial, goal, previous):
 
 
 def set_power(field, token, target, message, context, before, goal, *, late_scope=None, enrolled=None,
-              initial_read=None):
+              initial_read=None, check_name=None):
     if (not all(isinstance(s, str) and re.fullmatch("[0-9a-f]{64}", s) for s in (message, context))
             or type(before) is not bool or type(goal) is not bool):
         raise ValueError("Invalid absolute power request")
@@ -107,6 +109,9 @@ def set_power(field, token, target, message, context, before, goal, *, late_scop
         power_tables(db)
         stored = db.execute("SELECT * FROM absolute_power_messages WHERE message=?", (message,)).fetchone()
         if stored:
+            # Replays still require today's live identity, but never reapply.
+            if check_name is not None:
+                check_name(field._reader(policy), policy)
             if (stored["context"], stored["binding"], stored["before_power"], stored["goal"]) != (
                 context, binding, before, goal
             ):
@@ -124,7 +129,8 @@ def set_power(field, token, target, message, context, before, goal, *, late_scop
             return recovered
 
         with db:
-            previous = previous_trial(field, db, policy, late_scope=late_scope, before=before, authorize=authorize)
+            previous = previous_trial(field, db, policy, late_scope=late_scope, before=before, authorize=authorize,
+                                      check_name=check_name)
             # Earlier settlement may itself read a lamp. Only this snapshot
             # can start independent discovery for the upcoming native check.
             initial = (initial_read or field._state)(field._reader(policy), policy)

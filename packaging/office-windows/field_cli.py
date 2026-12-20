@@ -42,6 +42,53 @@ class InitialLampRead:
         raise ValueError("Unexpected read in the native lamp snapshot")
 
 
+class LampNameMismatch(ValueError):
+    """The live gateway did not confirm the signed lamp selection."""
+
+
+class NamedLampRead:
+    """One in-lock room observation for name resolution and native baseline validation."""
+
+    def __init__(self, reader, policy, *, enrollment, evidence, args, active):
+        from lamp_score_receipt import verify_named
+        from site_lamp_status import named_lamp_rows, room_collections
+
+        handle = args[1] if len(args) == 7 and args[0] == "--target" else None
+        command = args[2:] if handle is not None else args
+        target = enrollment["target"] if handle is None else enrollment["additional_lamps"][handle]
+        advice = evidence["advice"]
+        context = advice["receipt_context"]
+        scope = hashlib.sha256(json.dumps(context, separators=(",", ":")).encode()).hexdigest()
+        if (not active() or not reader.host or reader.host != evidence["host"]
+                or policy.gateway_identity != target["gateway_identity"] or policy.node_id != target["node_id"]
+                or policy.room_id != target["room_id"] or target["product_type"] != 3
+                or (handle is None and not isinstance(context, str))
+                or (handle is not None and not (isinstance(context, list) and len(context) == 2 and context[1] == handle))
+                or command[0] != "set-power" or command[1] == command[2] or command[4] != scope
+                or advice["power_before"] is not (command[1] == "on")
+                or advice["model_action"] != "turn_" + command[2]):
+            raise LampNameMismatch("Registration or decision differs from the lamp selection")
+        self.topology, nodes = room_collections(reader)
+        rows = named_lamp_rows({**target, "read_nodes": [target]}, self.topology, nodes)["lamps"]
+        if len(rows) != 1 or rows[0]["online"] is not True or rows[0]["bound"] is not True or not active():
+            raise LampNameMismatch("No unique online lamp under the active registration")
+        # Verify again AFTER both network reads, using the original key and expiry.
+        try:
+            verify_named(enrollment["web_score_key_file"], advice, context, rows[0]["name"])
+        except (ValueError, TypeError) as error:
+            raise LampNameMismatch("Signed lamp differs from current observation") from error
+        self.node_id = policy.node_id
+        self.nodes = [row for row in nodes if row.get("id") == self.node_id]
+
+    def query(self, method, node_id=None):
+        # Expose only the native snapshot's two lookups. No cross-turn cache.
+        if method == "gateway_get.topology" and node_id is None:
+            return self.topology
+        if method == "gateway_get.node" and node_id == self.node_id:
+            return self.nodes
+        raise ValueError("Unexpected named lamp query")
+
+
 def registration_scope(enrollment):
     # Never accept this identity from the model, employee message, or wire arguments.
     if (enrollment.get("grant_mode") != "repeatable"
@@ -63,6 +110,17 @@ def ordered_check_enabled(registration, scope):
         return False
 
 
+def joint_enabled(registration, scope):
+    if not ordered_check_enabled(registration, scope):
+        return False
+    expected = ("udp-joint-v1 " + scope).encode("ascii")
+    try:
+        with registration.with_name("lamp-identity.txt").open("rb") as stream:
+            return stream.read(len(expected) + 1) == expected
+    except OSError:
+        return False
+
+
 def probe_during_names(registration, scope):
     if not ordered_check_enabled(registration, scope):
         return False
@@ -75,7 +133,8 @@ def probe_during_names(registration, scope):
 
 
 def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_ack_reader=None, late_scope=None,
-        on_power_ack=None, final_check=None, final_monitor=None, reserve_stream=None, final_seed=None):
+        on_power_ack=None, final_check=None, final_monitor=None, reserve_stream=None, final_seed=None,
+        check_name=None):
     if args[:1] == ["set-group-power"]:
         from group_lamp_power import GroupReservationBlocked, set_group_power
 
@@ -164,6 +223,9 @@ def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_a
             detail['ordered_stream'] = True
             if prepared_check is not None:
                 detail["preconnected"] = prepared_check.used_stream
+        elif initial and check_name is not None:
+            value = read_state(check_name(reader, policy), policy)
+            detail["joint_name"] = True
         elif initial and overlap_initial_read and command[1] != command[2]:
             with ThreadPoolExecutor(max_workers=1) as pool:
                 value = read_state(InitialLampRead(reader, policy.node_id, pool), policy)
@@ -288,7 +350,11 @@ def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_a
                     receipt = set_power(field, sys.stdin.readline().rstrip("\r\n"),
                                         args[1] if args[:1] == ["--target"] else None,
                                         command[3], command[4], command[1] == "on", command[2] == "on",
-                                        late_scope=late_scope, enrolled=group_enrolled, initial_read=snapshot)
+                                        late_scope=late_scope, enrolled=group_enrolled, initial_read=snapshot,
+                                        check_name=check_name)
+            except LampNameMismatch:
+                print(json.dumps({"error_code": "lamp_name_mismatch"}))
+                return 1
             except (ValueError, field.DomainError, OSError, sqlite3.Error):
                 print(json.dumps({"error_code": "lamp_absolute_request_unresolved"}))
                 return 1
@@ -431,18 +497,37 @@ def serve(field, archive, expected, registration):
                             outstanding = identity_pool.submit(verify_identity)
                             pending_probe = marker, previous[1], outstanding
                         else:
-                            pending_probe = marker, monitor.prepare_power_reader(), None
+                            first = monitor.prepare_power_reader()
+                            # The merged read no longer has a preceding name lookup
+                            # to hide this independent probe. Prepare identity only.
+                            if "alongside_names" not in request and joint_enabled(registration, late_scope):
+                                outstanding = identity_pool.submit(verify_identity)
+                            pending_probe = marker, first, outstanding
                     except (ValueError, OSError, field.DomainError):
                         print(json.dumps([1, "", ""]), flush=True)
                     else:
                         print(json.dumps([0, marker, ""]), flush=True)
                     continue
+                checked = "checked_args" in request or "checked_lamp" in request
+                if checked:
+                    keys = {"checked_args", "checked_lamp", "token", "gateway_probe"}
+                    if (not named or set(request) - {"observe_power"} != keys or late_scope is None
+                            or not previous or request["gateway_probe"] != previous[0]
+                            or not joint_enabled(registration, late_scope)):
+                        print(json.dumps([1, "", ""]), flush=True)
+                        continue
+                    args = request.pop("checked_args")
+                    if (not isinstance(args, list) or len(args) not in (5, 7)
+                            or len(args) == 7 and (args[0] != "--target" or not isinstance(args[1], str))
+                            or args[-5] != "set-power" or args[-4] == args[-3]):
+                        return 1
+                    request["args"] = args
                 # Only the immediately following matching command may consume
                 # the probes. Each pre-write check uses a distinct reader.
                 if (previous and request.get("gateway_probe") == previous[0]
                         and request["args"][-5:-4] == ["set-power"]):
                     prepared = previous[1]
-                    if previous[2] is not None and probe_during_names(registration, late_scope):
+                    if previous[2] is not None and (checked or probe_during_names(registration, late_scope)):
                         final_seed = prepared[2], previous[2]
                 out, trace = io.StringIO(), io.StringIO()
                 if not approval_active(config):
@@ -467,7 +552,12 @@ def serve(field, archive, expected, registration):
                                 from ldm.yeelight_room import final_lamp_state
 
                                 check, probe = final_lamp_state, monitor
+                            def check_name(reader, policy):
+                                return NamedLampRead(reader, policy, enrollment=enrollment, args=request["args"],
+                                                     evidence=request["checked_lamp"], active=active)
+
                             code = run(field, request["args"], overlap_initial_read=named,
+                                       check_name=check_name if checked else None,
                                        group_enrolled=active if named else None,
                                        final_check=check, final_monitor=probe, final_seed=final_seed,
                                        after_ack_reader=LampReadback if named else None,

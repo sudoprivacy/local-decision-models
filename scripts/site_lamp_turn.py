@@ -558,16 +558,19 @@ class PowerIdentity:
         encoded = json.dumps(enrollment, sort_keys=True, separators=(",", ":")).encode()
         self.expected = b"udp-v1 " + hashlib.sha256(encoded).hexdigest().encode()
         self.with_names = b"udp-names-v1 " + hashlib.sha256(encoded).hexdigest().encode()
+        self.joint = b"udp-joint-v1 " + hashlib.sha256(encoded).hexdigest().encode()
         self.setting = config_path.with_name("lamp-identity.txt")
         self.lock = threading.Lock()
         self.slot = None
 
-    def enabled(self, *, alongside_names=False):
+    def enabled(self, *, alongside_names=False, joint=False):
         # Bind this local opt-in to exactly one active enrollment.
         try:
             with self.setting.open("rb") as stream:
                 mode = stream.read(len(self.with_names) + 1)
-                return mode == self.with_names or (not alongside_names and mode == self.expected)
+                if joint:
+                    return mode == self.joint
+                return mode == self.with_names or (not alongside_names and mode in (self.expected, self.joint))
         except OSError:
             return False
 
@@ -592,7 +595,7 @@ class PowerIdentity:
             pending.set_result(result)
         return result is not None
 
-    def consume(self, message, target, active):
+    def claim(self, message, target, active):
         # Called only after the real request passed signature and grant checks.
         with self.lock:
             if not self.slot or self.slot[0] != message:
@@ -614,11 +617,17 @@ class PowerIdentity:
         if not active():
             raise PermissionError("Enrollment changed during gateway verification")
         # Each monitor independently rechecks identity, interfaces and age.
-        # A replaced worker cannot consume an old marker. Read names only now.
+        # A replaced worker cannot consume an old marker.
+        prepared, marker = pair
+        return self.monitor.consume_power_reader(prepared), marker
+
+    def consume(self, message, target, active):
         from site_lamp_status import named_lamps
 
-        prepared, marker = pair
-        reader = self.monitor.consume_power_reader(prepared)
+        pair = self.claim(message, target, active)
+        if pair is None:
+            return None
+        reader, marker = pair
         if self.enabled(alongside_names=True):
             return self.worker.probe_while_reading(
                 partial(named_lamps, reader=reader), target, previous=marker)
@@ -642,10 +651,37 @@ def prepare_identity(server, config, request, active):
     return {"device_commands_sent": 0}
 
 
+class LampObservation:
+    """The HTTP handler alone can select the resident worker's checked read."""
+
+    def __init__(self, read, combine):
+        self.read = read
+        self.combine = combine
+
+    def __call__(self, target):
+        return self.read(target)
+
+
 def power_handlers(worker, read, on_ack, *, identity=None, message=None, active=None):
     """Bind the private probe to this invocation, never to the HTTP request body."""
-    probe = finished = None
+    probe = finished = checked = None
     elapsed = {}
+
+    def combine(target, advice):
+        nonlocal probe, finished, checked
+        if identity is None or not identity.enabled(joint=True):
+            return False
+        started = time.perf_counter()
+        pair = identity.claim(message, target, active)
+        if not pair:
+            return False
+        reader, probe = pair
+        # Pass no device state. The worker must see the identical gateway and
+        # revalidate the signed name on its own live, locked observation.
+        checked = {"host": reader.host, "advice": advice}
+        finished = time.perf_counter()
+        elapsed.update(prepared_identity=True, both=round(1000 * (finished - started)))
+        return True
 
     def observe(target):
         nonlocal probe, finished
@@ -668,11 +704,13 @@ def power_handlers(worker, read, on_ack, *, identity=None, message=None, active=
         def run(*cmd, **kwargs):
             if probe is not None and finished is not None:
                 elapsed["to_worker"] = round(1000 * (time.perf_counter() - finished))
+            if checked is not None:
+                kwargs["checked_lamp"] = checked
             return worker.run_command(*cmd, **kwargs, on_power_ack=on_ack, gateway_probe=probe)
 
         return device(local, *args, run_command=run, preflight_ms=elapsed)
 
-    return dispatch, observe
+    return dispatch, LampObservation(observe, combine)
 
 
 def absolute_lamp_turn(config, request, call_device, still_enrolled, read=None):
@@ -709,15 +747,17 @@ def absolute_lamp_turn(config, request, call_device, still_enrolled, read=None):
             raise PermissionError("Invalid absolute power decision") from error
 
     verify()
-    rows = (read or named_lamps)({**target, "interface": config.get("interface"), "read_nodes": [target]})["lamps"]
-    if (len(rows) != 1 or rows[0]["name"] != name or rows[0]["bound"] is not True or rows[0]["online"] is not True):
-        raise PermissionError("Model target differs from the enrolled lamp")
     before, action = advice["power_before"], advice["model_action"]
     if action not in ("turn_on", "turn_off", "keep"):
         raise PermissionError("Scored action is outside the power capability")
     goal = before if action == "keep" else action == "turn_on"
     if goal is before and action != "keep":
         raise PermissionError("Power action conflicts with its signed observation")
+    lookup = {**target, "interface": config.get("interface"), "read_nodes": [target]}
+    if not (goal is not before and isinstance(read, LampObservation) and read.combine(lookup, advice)):
+        rows = (read or named_lamps)(lookup)["lamps"]
+        if len(rows) != 1 or rows[0]["name"] != name or rows[0]["bound"] is not True or rows[0]["online"] is not True:
+            raise PermissionError("Model target differs from the enrolled lamp")
     if not still_enrolled() or not approval_active(config):
         raise PermissionError("Room grant changed during observation")
     verify()
@@ -729,6 +769,10 @@ def absolute_lamp_turn(config, request, call_device, still_enrolled, read=None):
         receipt["target_handle"] = handle
     try:
         field = call_device(local, "set-power", "on" if before else "off", "on" if goal else "off", key, scope)
+    except FieldProcessError as error:
+        if error.field_code == "lamp_name_mismatch":
+            raise PermissionError("Model target differs from the enrolled lamp") from error
+        return {**receipt, "status": "pending_reconciliation", "executed": None}
     except (ValueError, OSError, subprocess.TimeoutExpired):
         return {**receipt, "status": "pending_reconciliation", "executed": None}
     return absolute_field_receipt(local, receipt, before, goal, field)

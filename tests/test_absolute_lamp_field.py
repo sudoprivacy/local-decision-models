@@ -93,12 +93,19 @@ def office(tmp_path, monkeypatch, request):
         mode = getattr(request, "param", 0)
         turn_monitor = Monitor()
 
-        def run_native(command, *, input, capture_output, timeout):
+        def run_native(command, *, input, capture_output, timeout, checked_lamp=None, gateway_probe=None,
+                       on_power_ack=None):
+            def check_name(reader, policy):
+                return field_cli.NamedLampRead(reader, policy, enrollment=cfg, evidence=checked_lamp,
+                                                args=command[len(cfg["lamp_cli"]):], active=lambda: turn.active())
+            if checked_lamp is not None:
+                assert gateway_probe == "test-probe"
             out, trace = io.StringIO(), io.StringIO()
             with monkeypatch.context() as m, contextlib.redirect_stdout(out), contextlib.redirect_stderr(trace):
                 m.setattr(sys, "stdin", io.StringIO(input.decode()))
                 code = field_cli.run(field, command[len(cfg["lamp_cli"]):], overlap_initial_read=True,
                                      group_enrolled=lambda: cfg["expires_at"] > time.time(),
+                                     check_name=check_name if checked_lamp is not None else None,
                                      final_check=final_lamp_state if mode & 2 else None,
                                      final_monitor=turn_monitor if mode & 1 else None,
                                      final_seed=getattr(turn, "final_seed", None),
@@ -119,11 +126,22 @@ def office(tmp_path, monkeypatch, request):
             req["advice"] = sign(score_key, advice, lamp_context("employee", "room", message, raw), NAMED_LAMP)
             if tamper:
                 req["text"] += "。"
+            if getattr(turn, "joint", False):
+                from types import SimpleNamespace
+                from site_lamp_turn import power_handlers
+
+                identity = SimpleNamespace(enabled=lambda **kw: True,
+                                           claim=lambda *a: (gateway.reader(), "test-probe"))
+                dispatch, joint = power_handlers(SimpleNamespace(run_command=run_native),
+                                                 lambda _: pytest.fail("extra service read"), None,
+                                                 identity=identity, message=message, active=turn.active)
+                return absolute_lamp_turn(cfg, req, dispatch, turn.active, read=joint)
             return absolute_lamp_turn(cfg, req, call_device, lambda: True, read=read)
 
         def legacy(action, **kw):
             return field.lamp_command(token, action, **kw)
         legacy.config, legacy.call, legacy.field = cfg, call_device, field
+        turn.active = lambda: True
         turn.monitor = turn_monitor
         turn.mode = mode
         yield gateway, turn, legacy, policy_root
@@ -461,6 +479,86 @@ def test_change_between_initial_and_final_native_check_prevents_write(office, mo
     assert turn("changed", "打开测试灯", False, "turn_on")["executed"] is None
     assert node_reads == [101, 101]
     assert gateway.mock_commands_sent == 0
+
+
+@pytest.mark.parametrize("office", [3], indirect=True)
+def test_joint_name_and_baseline_do_not_replace_final_or_post_write_reads(office, monkeypatch):
+    gw, turn, legacy, _ = office
+    turn.joint = True
+    events = []
+    answer = gw.respond
+
+    def capture(req):
+        events.append((req["method"], req.get("params", {}).get("id")))
+        return answer(req)
+
+    monkeypatch.setattr(gw, "respond", capture)
+    on = ("first", "打开测试灯", False, "turn_on")
+    with pytest.raises(PermissionError):
+        turn(*on, tamper=True)
+    assert not events
+    for req in (on, ("second", "关闭测试灯", True, "turn_off")):
+        events.clear()
+        receipt = turn(*req)
+        assert receipt["executed"] is receipt["gateway_ack"] is True
+        assert receipt["power_after"] is (not req[2])
+        topology = ("gateway_get.topology", None)
+        whole, single = ("gateway_get.node", 0), ("gateway_get.node", 101)
+        assert len(events) == 7
+        assert set(events[:2]) == {topology, whole}
+        assert events[2:4] == [topology, single]
+        assert events[4][0] == "gateway_set.prop" and set(events[5:]) == {topology, single}
+        events.clear()
+        assert turn(*req) == receipt
+        assert len(events) == 2 and set(events) == {topology, whole}
+    assert gw.mock_commands_sent == 2
+    with sqlite3.connect(legacy.config["ledger"]) as db:
+        assert all(json.loads(r[0])[0]["joint_name"] for r in db.execute("SELECT samples FROM field_readbacks"))
+    gw.nodes[0]["n"] = "换名"
+    with pytest.raises(PermissionError):
+        turn(*on)
+    assert gw.mock_commands_sent == 2
+
+
+@pytest.mark.parametrize("office", [3], indirect=True)
+@pytest.mark.parametrize("change", ["renamed", "duplicate", "offline", "room", "power", "l", "ct", "revoke", "rotate"])
+def test_joint_observation_fails_closed_on_drift(office, monkeypatch, change):
+    gw, turn, legacy, _ = office
+    turn.joint = True
+    node = gw.nodes[0]
+    if change == "renamed":
+        node["n"] = "其他灯"
+    if change == "duplicate":
+        gw.nodes[1]["n"] = node["n"]
+    if change == "offline":
+        node["o"] = False
+    if change == "room":
+        node["roomid"] += 1
+    answer = gw.respond
+    reads = []
+
+    def drift(req):
+        if req["method"] == "gateway_get.node":
+            ident = req["params"]["id"]
+            reads.append(ident)
+            if ident == 101:
+                if change == "power":
+                    node["params"]["p"] = True
+                if change in ("l", "ct"):
+                    node["params"][change] += 1
+            if change == "revoke":
+                turn.active = lambda: False
+            if change == "rotate":
+                legacy.config["web_score_key_file"].write_bytes(b"b" * 40)
+        return answer(req)
+
+    monkeypatch.setattr(gw, "respond", drift)
+    try:
+        assert turn("one", "打开测试灯", False, "turn_on")["executed"] is not True
+    except PermissionError:
+        pass
+    assert reads == ([0, 101] if change in ("power", "ct", "l") else [0])
+    assert gw.mock_commands_sent == 0
 
 
 def test_pending_native_write_cannot_be_superseded(office):

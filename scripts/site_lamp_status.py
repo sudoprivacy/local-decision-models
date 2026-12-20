@@ -360,7 +360,11 @@ def named_lamps(config, *, reader=None):
     """Resolve user-visible names against both live collections and enrolled room/node bindings."""
     if reader is None:
         reader = registered_gateway_reader(config)
-    topology, nodes = room_collections(reader)
+    return named_lamp_rows(config, *room_collections(reader))
+
+
+def named_lamp_rows(config, topology, nodes):
+    """Validate names on both complete collections from one live room read."""
     topology = [r for r in topology if r.get("nt") == 2]
     lamps = []
     for target in config["read_nodes"]:
