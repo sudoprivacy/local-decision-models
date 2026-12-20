@@ -1090,10 +1090,11 @@ def test_parallel_scene_does_not_run_future_booking_early(employee_room, monkeyp
 
 def test_fixed_scope_conflict_after_both_model_votes_is_replayable(employee_room):
     import asyncio
+    from unittest.mock import AsyncMock
+
     import employee_scene_plugin as app
     from langchain_core.messages import AIMessage, HumanMessage
     from octop.infra.cron.manager import CronCreateSpec
-    from unittest.mock import AsyncMock
 
     if not {"request_key", "origin_thread_id"} <= CronCreateSpec.__dataclass_fields__.keys():
         pytest.skip("requires thread-bound native cron")
@@ -1170,16 +1171,21 @@ def test_broken_progress_stream_does_not_repeat_an_observation(employee_room, mo
 
 def test_parallel_scene_delegates_to_original_room_and_preserves_raw_text(employee_room):
     import employee_scene_plugin as app
+    from employee_scene_plugin import office_scene_plan
     from langchain_core.messages import AIMessage, HumanMessage
 
     room = employee_room
-    scene, = enable_catalog_overlap(room)["registered_scenes"]
+    policy = enable_catalog_overlap(room)
+    scene, = policy["registered_scenes"]
     raw = "  咱们这儿装了哪些东西？\n"
     records = []
+    turns = []
 
     def invoke(messages, **kwargs):
         system, original = messages
         assert original.content == raw
+        turns.append(kwargs["extra_body"]["office_turn"])
+        assert len(turns[-1]) == 32 and turns[-1] not in system.content
         schema, value = system.content.split("\n", 1)
         records.append(schema)
         if schema == "residential.scene.catalog.v1":
@@ -1200,7 +1206,37 @@ def test_parallel_scene_delegates_to_original_room_and_preserves_raw_text(employ
     writer.assert_called_once_with({"kind": "device_progress", "stage": "state_read"})
     assert response.response_metadata["office_room_timing"]["room_model_inference_ms"] == 38
     assert records == ["residential.scene.catalog.v1", "residential.room.lamp_goals.v1"]
+    assert turns[0] == turns[1] and turns[0] not in str(response)
+    vote = app.initial_scene_vote(req, raw, office_scene_plan.catalog(policy))
+    assert turns[2] != turns[0] and turns[2] not in json.dumps(vote)
     assert room.read_count == 1 and not room.questions and not room.writes
+
+
+def test_scene_turn_is_transport_only_in_native_sdk(employee_room):
+    import employee_scene_plugin as app
+    import httpx
+    from langchain_openai import ChatOpenAI
+
+    captured = []
+
+    def respond(request):
+        captured.append(json.loads(request.content))
+        return httpx.Response(200, json={
+            "id": "synthetic", "model": "home-decision-9b", "created": 1, "object": "chat.completion",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "{}"}, "finish_reason": "stop"}],
+        })
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        model = ChatOpenAI(model="home-decision-9b", api_key="test", base_url="http://127.0.0.1:1/v1",
+                           http_client=client, max_retries=0, extra_body={"unrelated": 42})
+        req = SimpleNamespace(model=model)
+        app.score_advice(req, "frame", " first ", office_turn="e" * 32)
+        app.score_advice(req, "frame", "second")
+    first, second = captured
+    assert first["office_turn"] == "e" * 32 and "office_turn" not in second
+    assert first["unrelated"] == second["unrelated"] == 42
+    assert [x["content"] for x in first["messages"]] == ["frame", " first "]
+    assert not employee_room.writes
 
 
 def test_parallel_catalog_cannot_mask_an_expired_room_observation(employee_room, monkeypatch):

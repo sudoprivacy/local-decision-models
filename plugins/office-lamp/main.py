@@ -494,11 +494,16 @@ def registered_model(request, policy):
     )
 
 
-def score_advice(request, frame, text):
+def score_advice(request, frame, text, *, office_turn=None):
     """Keep intermediate decisions out of the employee-facing message stream."""
+    transport = {}
+    if office_turn is not None:
+        original = getattr(request.model, "extra_body", None)
+        transport["extra_body"] = {**(original if isinstance(original, dict) else {}), "office_turn": office_turn}
     return request.model.invoke(
         [SystemMessage(content=frame), HumanMessage(content=text)],
         config={"tags": [TAG_NOSTREAM]},
+        **transport,
     )
 
 
@@ -2026,11 +2031,20 @@ def local_scene_name_review(request, policy, text, entry):
     return vote["purpose"] == "operate"
 
 
+class _SceneVote(dict):
+    """Keep the transport nonce outside the model response, prompt, and signed advice."""
+
+    def __init__(self, vote, turn):
+        super().__init__(vote)
+        self.turn = turn
+
+
 def initial_scene_vote(request, text, catalog):
     """Ask only the catalog question that precedes the resident room decision."""
     frame = "residential.scene.catalog.v1\n" + json.dumps(catalog, ensure_ascii=False)
+    turn = uuid.uuid4().hex
     try:
-        answer = score_advice(request, frame, text)
+        answer = score_advice(request, frame, text, office_turn=turn)
     except BadRequestError as exc:
         if isinstance(exc.body, dict) and exc.body.get("message") == "unsupported residential observation schema":
             # Older providers may support only the combined room contract.
@@ -2048,7 +2062,7 @@ def initial_scene_vote(request, text, catalog):
             raise ValueError("Unregistered scene")
     elif vote["action"] not in ("delegate", "clarify_scene") or vote["scene_id"] is not None:
         raise ValueError("Unknown scene routing decision")
-    return vote
+    return _SceneVote(vote, turn) if vote["action"] == "delegate" else vote
 
 
 def _parallel_read(policy, with_history):
@@ -2605,6 +2619,8 @@ def score_initial_room(request, snapshot, text, vote, *, require_groups, events,
         # The catalog vote carries no device timestamp. The registered scene
         # planner must still bind its steps to the independently validated read.
         return {**vote, "target": "scene" if vote["action"] == "run_scene" else "clarify"}
+    if isinstance(vote, _SceneVote):
+        context["office_turn"] = vote.turn
     result = score_room(request, snapshot, text, require_groups=require_groups, events=events, latest=latest,
                         reviewed_format="lamp_goals", **context)
     if result.get("target") == "scene" or result["action"] in ("run_scene", "clarify_scene", "delegate"):
@@ -2615,7 +2631,7 @@ def score_initial_room(request, snapshot, text, vote, *, require_groups, events,
 
 
 def score_room(request, snapshot, text, *, require_groups, events=None, latest=None, legacy_writer=False,
-               brightness=None, catalog=None, reviewed_format=None, kelvin_choices=None):
+               brightness=None, catalog=None, reviewed_format=None, kelvin_choices=None, office_turn=None):
     model_room = {"devices": snapshot["devices"], "observed_at": snapshot["observed_at"]}
     versions = ["v4"]
     if events is None:
@@ -2654,7 +2670,8 @@ def score_room(request, snapshot, text, *, require_groups, events=None, latest=N
             if catalog is not None:
                 prefix = "residential.room.with_scenes.v1"
                 observation = {"room_schema": version, "room": observation, "catalog": catalog}
-            answer = score_advice(request, prefix + "\n" + json.dumps(observation, ensure_ascii=False), text)
+            extra = {"office_turn": office_turn} if office_turn is not None else {}
+            answer = score_advice(request, prefix + "\n" + json.dumps(observation, ensure_ascii=False), text, **extra)
             break
         except BadRequestError as exc:
             detail = exc.body if isinstance(exc.body, dict) else {}
