@@ -106,16 +106,20 @@ def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_a
     def record(**row):
         # Absolute power has two pre-write reads. Native code can also do
         # three final checks after the wrapper exhausts its polling schedule.
-        if len(samples) < 7 + len(READBACK_OFFSETS_SECONDS):
+        if len(samples) < 7 + int(absolute) + len(READBACK_OFFSETS_SECONDS):
             row["elapsed_ms"] = round((time.monotonic() - start) * 1000)
             row["at"] = datetime.now(UTC).isoformat(timespec="milliseconds")
             samples.append(row)
 
-    def read(reader, policy, *, after_ack=False):
+    def read(reader, policy, *, after_ack=False, next_poll=None):
         started = time.monotonic()
         # The native executor reads again in order immediately before sending.
-        # After an ACK the node read stays on its original polling schedule.
-        if overlap_initial_read and absolute and command[1] != command[2] and before is None:
+        if next_poll is not None:
+            sample = after_ack_reader.try_before(reader, policy.node_id, next_poll)
+            if sample is None:
+                return None
+            value = read_state(sample, policy)
+        elif overlap_initial_read and absolute and command[1] != command[2] and before is None:
             with ThreadPoolExecutor(max_workers=1) as pool:
                 value = read_state(InitialLampRead(reader, policy.node_id, pool), policy)
         elif after_ack and after_ack_reader is not None:
@@ -143,10 +147,22 @@ def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_a
                 if value != before:
                     break
                 # A slow read can cover several scheduled checks. Skip missed slots.
-                remaining = acknowledged_at + offset - time.monotonic()
+                due = acknowledged_at + offset
+                remaining = due - time.monotonic()
                 if remaining <= 0:
                     continue
-                time.sleep(remaining)
+                # Only the enrolled single-lamp worker can fill the long
+                # 500-1000 ms gap. Never replace a scheduled observation.
+                if (absolute and offset == 1.0 and remaining > 0.25
+                        and getattr(reader, "_try_ordered_room_reads", True)
+                        and hasattr(after_ack_reader, "try_before")):
+                    time.sleep(remaining - 0.25)
+                    extra = read(reader, policy, next_poll=due)
+                    if extra is not None and extra != before:
+                        return extra
+                    remaining = due - time.monotonic()
+                if remaining > 0:
+                    time.sleep(remaining)
                 value = read(reader, policy, after_ack=True)
         return value
 

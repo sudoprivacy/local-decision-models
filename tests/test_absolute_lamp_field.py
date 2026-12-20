@@ -26,10 +26,11 @@ def office(tmp_path, monkeypatch):
     for folder in ("scripts", "plugins/office-lamp", "packaging/office-windows"):
         monkeypatch.syspath_prepend(str(root / folder))
     import field_cli
-    from ldm.yeelight_room import LampReadback
     from lamp_score_receipt import NAMED_LAMP, lamp_context, sign
     from site_field_process import NAMED_LAMP_RELEASE
     from site_lamp_turn import absolute_lamp_turn, device
+
+    from ldm.yeelight_room import LampReadback
 
     archive = os.environ.get("LDM_NAMED_FIELD_ARCHIVE")
     if not archive:
@@ -175,6 +176,97 @@ def test_targeted_post_write_reads_keep_full_validation_and_do_not_repeat_writes
     assert seen == [(1, target), (2, target)]
 
 
+@pytest.mark.parametrize("initial", [True, False])
+@pytest.mark.parametrize("scenario", [
+    "ready", "stale", "timeout", "refused", "wrong_node", "conflicting_brightness", "conflicting_kelvin",
+    "late_wakeup", "overrun", "transient_brightness",
+])
+def test_bounded_read_uses_native_validation_and_preserves_one_second_poll(office, monkeypatch, initial, scenario):
+    from types import SimpleNamespace
+
+    import field_cli
+
+    from ldm import yeelight_room as wire
+
+    gateway, turn, _, _ = office
+    node = gateway.nodes[0]
+    node["params"]["p"] = initial
+    read = wire.request_replies
+    clock, samples, notices = 0.0, [], []
+
+    def advance(seconds):
+        nonlocal clock
+        clock += seconds
+        if scenario == "late_wakeup" and round(1000 * clock) == 750:
+            clock = 0.941
+
+    def observe(host, port, requests, timeout):
+        at = round(1000 * clock)
+        samples.append(at)
+        assert gateway.mock_commands_sent == 1
+        assert requests[1]["params"]["id"] == node["id"]
+        if at == 750:
+            assert 0 < timeout <= 0.125
+            if scenario == "timeout":
+                advance(timeout)
+                raise wire.GatewayReadInterrupted("gateway_timeout")
+            if scenario == "overrun":
+                advance(0.26)
+                raise wire.GatewayReadInterrupted("gateway_timeout")
+            if scenario == "refused":
+                raise DomainError("gateway_request_rejected")
+        replies = read(host, port, requests, timeout)
+        row, = replies[1]["nodes"]
+        if at < 750 or (at == 750 and scenario == "stale"):
+            row["params"]["p"] = initial
+        elif at == 750 and scenario == "wrong_node":
+            row["id"] += 1
+        elif at == 750 and scenario in ("conflicting_brightness", "transient_brightness"):
+            row["params"]["l"] += 1
+            if scenario == "conflicting_brightness":
+                node["params"]["l"] = row["params"]["l"]
+        elif at == 750 and scenario == "conflicting_kelvin":
+            row["params"]["ct"] += 1
+            node["params"]["ct"] = row["params"]["ct"]
+        advance(0.03)
+        return replies
+
+    timer = SimpleNamespace(monotonic=lambda: clock, sleep=advance)
+    monkeypatch.setattr(field_cli, "time", timer)
+    monkeypatch.setattr(wire, "time", timer)
+    monkeypatch.setattr(wire, "request_replies", observe)
+    turn.on_ack = lambda: notices.append(clock)
+    request = ("extra-read", "切换测试灯", initial, "turn_off" if initial else "turn_on")
+    receipt = turn(*request)
+    assert notices == [0] and gateway.mock_commands_sent == 1
+    expected = [0, 100, 250, 500]
+    if scenario != "late_wakeup":
+        expected.append(750)
+    if scenario in ("stale", "timeout", "late_wakeup"):
+        expected.append(1000)
+    if scenario == "overrun":
+        expected.append(1010)
+    assert samples[:len(expected)] == expected
+    if scenario in ("conflicting_brightness", "conflicting_kelvin", "transient_brightness"):
+        # The released executor can perform three further native reads after a
+        # mismatch. Check the underlying observations, not just the final status.
+        with sqlite3.connect(office[2].config["ledger"]) as db:
+            trace = json.loads(db.execute("SELECT samples FROM field_readbacks").fetchone()[0])
+        key = "color_temperature_kelvin" if scenario == "conflicting_kelvin" else "brightness_percent"
+        assert trace[7][key] != trace[0][key]
+        if scenario == "transient_brightness":
+            assert len(trace) == 9 and trace[8][key] == trace[0][key]
+        else:
+            assert len(trace) == 11 and all(r[key] != trace[0][key] for r in trace[7:])
+    if scenario in ("refused", "wrong_node", "conflicting_brightness", "conflicting_kelvin"):
+        assert receipt["executed"] is not True
+    else:
+        assert samples == expected
+        assert receipt["executed"] is True and receipt["power_after"] is not initial
+    assert turn(*request)["executed"] is receipt["executed"]
+    assert gateway.mock_commands_sent == 1 and notices == [0]
+
+
 @pytest.mark.parametrize("fault", ["duplicate", "different_node", "offline", "wrong_room"])
 def test_ambiguous_target_read_after_ack_never_confirms_power(office, monkeypatch, fault):
     gateway, turn, _, _ = office
@@ -258,7 +350,7 @@ def test_pending_native_write_cannot_be_superseded(office):
     assert gw.nodes[0]["params"]["p"] is True and gw.mock_commands_sent == 0
 
 def test_regular_open_after_absolute_off_still_supports_undo(office):
-    from site_lamp_turn import run_turn, RESTORE_REQUEST
+    from site_lamp_turn import RESTORE_REQUEST, run_turn
     gw, turn, legacy, _ = office
     gw.nodes[0]["params"]["p"] = False
     def request(message, raw, **extra):
@@ -275,8 +367,8 @@ def test_regular_open_after_absolute_off_still_supports_undo(office):
 @pytest.fixture
 def lamp_group(office, monkeypatch):
     from lamp_score_receipt import ROOM_LAMP_GOALS, ROOM_LAMP_GROUP, request_digest, sign
-    from site_lamp_turn import absolute_lamp_group_turn
     from site_lamp_status import named_lamps
+    from site_lamp_turn import absolute_lamp_group_turn
     gw, _, legacy, directory = office
     config = legacy.config
     raw_policy = json.loads((directory / "policy.private.json").read_bytes())
@@ -612,6 +704,7 @@ def test_group_http_body_and_authentication(lamp_group, tmp_path, goals):
     import http.client
     import threading
     from http.server import ThreadingHTTPServer
+
     from site_lamp_status import named_lamps
     from site_lamp_turn import Handler
 
@@ -647,7 +740,7 @@ def test_group_http_body_and_authentication(lamp_group, tmp_path, goals):
 
 @pytest.mark.parametrize("index", [0, 3])
 def test_late_group_observation_preserves_replay_and_allows_fresh_request(lamp_group, monkeypatch, index):
-    from reconcile_late_group import reconcile, digest
+    from reconcile_late_group import digest, reconcile
     gw, lamps, payload, send, legacy, directory = lamp_group
     request = payload("slow", True)
     handle = request["advice"]["members"][index]["handle"]
@@ -703,7 +796,7 @@ def test_late_group_observation_preserves_replay_and_allows_fresh_request(lamp_g
 
 @pytest.mark.parametrize("problem", ["no_ack", "different_child", "interrupted", "drift", "expired"])
 def test_late_group_observation_rejects_uncertain_history(lamp_group, monkeypatch, problem):
-    from reconcile_late_group import reconcile, digest
+    from reconcile_late_group import digest, reconcile
     gw, lamps, payload, send, legacy, directory = lamp_group
     respond = gw.respond
 

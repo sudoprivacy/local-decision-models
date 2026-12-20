@@ -71,21 +71,25 @@ def inventory_rows(response, field):
     return rows
 
 
+def _ordered_room(reader, node_id, timeout):
+    topology, nodes = request_replies(
+        reader.host, reader.port,
+        ({"id": 1, "method": "gateway_get.topology"},
+         {"id": 2, "method": "gateway_get.node", "params": {"id": node_id}}),
+        min(reader.timeout, timeout),
+    )
+    if topology.get("method") != "gateway_post.topology" or nodes.get("method") is not None:
+        raise DomainError("gateway_unexpected_room_reply")
+    return inventory_rows(topology, "nodes"), inventory_rows(nodes, "nodes")
+
+
 def read_room_after_write(reader, *, node_id=0) -> tuple[list[dict], list[dict]]:
     """Read topology then node state, using two explicit replies from a fresh connection."""
     if type(node_id) is not int or node_id < 0:
         raise DomainError("gateway_invalid_node_id")
     if getattr(reader, "_try_ordered_room_reads", True):
         try:
-            topology, nodes = request_replies(
-                reader.host, reader.port,
-                ({"id": 1, "method": "gateway_get.topology"},
-                 {"id": 2, "method": "gateway_get.node", "params": {"id": node_id}}),
-                min(reader.timeout, 0.25),
-            )
-            if topology.get("method") != "gateway_post.topology" or nodes.get("method") is not None:
-                raise DomainError("gateway_unexpected_room_reply")
-            return inventory_rows(topology, "nodes"), inventory_rows(nodes, "nodes")
+            return _ordered_room(reader, node_id, 0.25)
         except DomainError as error:
             if error.code == "gateway_request_rejected":
                 raise
@@ -98,11 +102,29 @@ def read_room_after_write(reader, *, node_id=0) -> tuple[list[dict], list[dict]]
 class LampReadback:
     """Present both explicit replies to the field driver's original single-node validator."""
 
-    def __init__(self, reader, node_id):
+    def __init__(self, reader, node_id, *, _window=None):
         if type(node_id) is not int or node_id <= 0:
             raise DomainError("gateway_invalid_node_id")
         self.node_id = node_id
-        self.topology, self.nodes = read_room_after_write(reader, node_id=node_id)
+        if _window is None:
+            self.topology, self.nodes = read_room_after_write(reader, node_id=node_id)
+        else:
+            self.topology, self.nodes = _ordered_room(reader, node_id, _window)
+
+    @classmethod
+    def try_before(cls, reader, node_id, next_poll):
+        """One optional paired read. Reserve time for the next normal check.
+
+        Do not fall back to a second connection or change the reader's mode
+        in this slot. An explicit refusal or invalid inventory still fails.
+        """
+        window = min(0.125, next_poll - time.monotonic() - 0.075)
+        if window < 0.025 or not getattr(reader, "_try_ordered_room_reads", True):
+            return None
+        try:
+            return cls(reader, node_id, _window=window)
+        except GatewayReadInterrupted:
+            return None
 
     def query(self, method, node_id=None):
         if method == "gateway_get.topology" and node_id is None:

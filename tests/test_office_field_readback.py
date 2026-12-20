@@ -11,13 +11,44 @@ from types import SimpleNamespace
 
 import pytest
 
-
 spec = importlib.util.spec_from_file_location(
     "field_cli", Path(__file__).resolve().parents[1] / "packaging/office-windows/field_cli.py"
 )
 wrapper = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(wrapper)
 State = namedtuple("State", "power brightness color_temperature")
+
+
+def test_extra_read_deadline_and_incompatible_reader(monkeypatch):
+    from ldm import yeelight_room as wire
+
+    reader = SimpleNamespace(host="synthetic", port=1, timeout=3, _try_ordered_room_reads=False)
+    budgets = []
+
+    def replies(host, port, requests, timeout):
+        budgets.append(timeout)
+        raise wire.GatewayReadInterrupted("gateway_timeout")
+
+    monkeypatch.setattr(wire, "request_replies", replies)
+    monkeypatch.setattr(wire, "time", SimpleNamespace(monotonic=lambda: 0.75))
+    assert wire.LampReadback.try_before(reader, 42, 1.0) is None
+    reader._try_ordered_room_reads = True
+    assert wire.LampReadback.try_before(reader, 42, 0.84) is None
+    assert budgets == []
+    for due in [1.0, 0.91]:
+        assert wire.LampReadback.try_before(reader, 42, due) is None
+    assert budgets == pytest.approx([0.125, 0.085])
+    assert reader._try_ordered_room_reads and reader.timeout == 3
+
+
+def test_extra_read_never_falls_back_after_malformed_inventory(monkeypatch):
+    from ldm import yeelight_room as wire
+
+    reader = SimpleNamespace(host="synthetic", port=1, timeout=3)
+    monkeypatch.setattr(wire, "request_replies", lambda *_: (
+        {"method": "gateway_post.topology", "nodes": []}, {"nodes": "invalid"}))
+    with pytest.raises(wire.DomainError, match="gateway_invalid_inventory"):
+        wire.LampReadback.try_before(reader, 42, wire.time.monotonic() + 0.25)
 
 
 @pytest.mark.parametrize("fault", [None, "topology", "node"])
