@@ -10,9 +10,10 @@ import re
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 import uuid
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, closing
 from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -131,6 +132,13 @@ def device(config, *args, run_command=None, preflight_ms=None):
                             and max(preflight_ms["names"], preflight_ms["probe"]) <= preflight_ms["both"]):
                         # The first two spans overlap. All four are diagnostics only.
                         samples[0]["preflight_ms"] = preflight_ms
+                    elif (absolute and isinstance(samples[0], dict) and samples[0].get("event") == "read"
+                          and isinstance(preflight_ms, dict)
+                          and preflight_ms.keys() == {"prepared_identity", "both", "to_worker"}
+                          and preflight_ms["prepared_identity"] is True
+                          and all(type(preflight_ms[k]) is int and 0 <= preflight_ms[k] <= 60_000
+                                  for k in ("both", "to_worker"))):
+                        samples[0]["prepared_identity_ms"] = {k: preflight_ms[k] for k in ("both", "to_worker")}
                     with closing(sqlite3.connect(config["ledger"], timeout=1)) as trace_db, trace_db:
                         trace_db.execute("CREATE TABLE IF NOT EXISTS field_readbacks (trial TEXT, action TEXT, "
                                          "samples TEXT NOT NULL, PRIMARY KEY(trial,action))")
@@ -541,14 +549,113 @@ def lamp_target_config(config, handle):
     return config
 
 
-def power_handlers(worker, read, on_ack):
+class PowerIdentity:
+    """One short-lived pair of identity probes. Never prepare a lamp or an action."""
+
+    def __init__(self, worker, monitor, config_path, enrollment):
+        self.worker = worker
+        self.monitor = monitor
+        encoded = json.dumps(enrollment, sort_keys=True, separators=(",", ":")).encode()
+        self.expected = b"udp-v1 " + hashlib.sha256(encoded).hexdigest().encode()
+        self.setting = config_path.with_name("lamp-identity.txt")
+        self.lock = threading.Lock()
+        self.slot = None
+
+    def enabled(self):
+        # Bind this local opt-in to exactly one active enrollment.
+        try:
+            with self.setting.open("rb") as stream:
+                return stream.read(len(self.expected) + 1) == self.expected
+        except OSError:
+            return False
+
+    def prepare(self, message, active):
+        # HTTP threads share one native pipe. Drop overlapping hints instead
+        # of queueing work or occupying a second gateway connection.
+        if not self.enabled() or not active():
+            return False
+        with self.lock:
+            if self.slot and (not self.slot[2].done() or time.monotonic() - self.slot[1] <= .25):
+                return False
+            pending = Future()
+            started = time.monotonic()
+            self.slot = message, started, pending
+        result = None
+        try:
+            prepared, marker = self.worker.probe_while_reading(
+                lambda _: self.monitor.prepare_power_reader(), None)
+            if marker and active() and self.enabled() and 0 <= time.monotonic() - started <= .25:
+                result = prepared, marker
+        finally:
+            pending.set_result(result)
+        return result is not None
+
+    def consume(self, message, target, active):
+        # Called only after the real request passed signature and grant checks.
+        with self.lock:
+            if not self.slot or self.slot[0] != message:
+                return None
+            _, started, pending = self.slot
+            self.slot = None
+        if (target["gateway_identity"] != self.monitor.config["gateway_identity"]
+                or target.get("interface") != self.monitor.config.get("interface") or not self.enabled()):
+            return None
+        remaining = .25 - (time.monotonic() - started)
+        if not 0 < remaining <= .25:
+            return None
+        try:
+            pair = pending.result(timeout=remaining)
+        except TimeoutError:
+            return None
+        if not pair or not self.enabled() or time.monotonic() - started > .25:
+            return None
+        if not active():
+            raise PermissionError("Enrollment changed during gateway verification")
+        # Each monitor independently rechecks identity, interfaces and age.
+        # A replaced worker cannot consume an old marker. Read names only now.
+        from site_lamp_status import named_lamps
+
+        prepared, marker = pair
+        reader = self.monitor.consume_power_reader(prepared)
+        return named_lamps(target, reader=reader), marker
+
+
+def prepare_identity(server, config, request, active):
+    from site_field_process import NAMED_LAMP_RELEASE
+
+    identity = getattr(server, "power_identity", None)
+    if (not identity or config.get("environment") != "office" or config.get("grant_mode") != "repeatable"
+            or not config.get("web_score_key_file") or not config.get("lamp_cli")
+            or config["lamp_cli"][-1] != NAMED_LAMP_RELEASE
+            or not isinstance(request, dict) or request.keys() != {"actor", "thread", "message"}
+            or any(request[k] != config[k] for k in ("actor", "thread"))
+            or not isinstance(request["message"], str) or not 1 <= len(request["message"]) <= 200
+            or request["message"].startswith("cron:") or not active()):
+        raise PermissionError("Identity preparation unavailable")
+    identity.prepare(request["message"], active)
+    # Do not reveal probe results, a private pipe marker, or any device data.
+    return {"device_commands_sent": 0}
+
+
+def power_handlers(worker, read, on_ack, *, identity=None, message=None, active=None):
     """Bind the private probe to this invocation, never to the HTTP request body."""
     probe = finished = None
     elapsed = {}
 
     def observe(target):
         nonlocal probe, finished
-        rows, probe = worker.probe_while_reading(read, target, elapsed=elapsed)
+        started = time.perf_counter()
+        pair = identity.consume(message, target, active) if identity is not None else None
+        if pair is None:
+            if identity is not None and not active():
+                raise PermissionError("Enrollment changed before gateway verification")
+            rows, probe = worker.probe_while_reading(read, target, elapsed=elapsed)
+        else:
+            rows, probe = pair
+            # The private ledger distinguishes a prepared identity from the
+            # usual simultaneous name and gateway probes.
+            elapsed["prepared_identity"] = True
+            elapsed["both"] = round(1000 * (time.perf_counter() - started))
         finished = time.perf_counter()
         return rows
 
@@ -846,7 +953,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         self.connection.settimeout(5)
-        if self.path not in ("/request-purpose", "/lamp-turn", "/scored-lamp-turn", "/named-lamp-turn", "/absolute-lamp-turn", "/absolute-lamp-group", "/curtain-turn",
+        if self.path not in ("/request-purpose", "/prepare-lamp-identity", "/lamp-turn", "/scored-lamp-turn", "/named-lamp-turn", "/absolute-lamp-turn", "/absolute-lamp-group", "/curtain-turn",
                              "/room-curtain-turn", "/scene-curtain-request", "/curtain-request", "/channel-turn", "/property-turn", "/property-prepare-kelvin") or not hmac.compare_digest(
             self.headers.get("Authorization", "").encode(), self.server.auth
         ):
@@ -873,7 +980,9 @@ class Handler(BaseHTTPRequestHandler):
 
             request = json.loads(self.rfile.read(size))
             connect_node = getattr(self.server, "connect_node", registered_reader)
-            if self.path == "/request-purpose":
+            if self.path == "/prepare-lamp-identity":
+                result = prepare_identity(self.server, config, request, still_enrolled)
+            elif self.path == "/request-purpose":
                 if (not isinstance(request, dict) or set(request) != {"actor", "thread", "message", "text"}
                         or any(request[k] != config[k] for k in ("actor", "thread")) or not still_enrolled()):
                     return self.send_error(403)
@@ -972,7 +1081,9 @@ class Handler(BaseHTTPRequestHandler):
                     read = getattr(self.server, "read_named_lamps", None)
                     ack = self._power_ack if self.headers.get("X-Office-Observe-Power") == "1" else None
                     if worker is not None and read is not None and self.server.environment == "office":
-                        call_device, read = power_handlers(worker, read, ack)
+                        call_device, read = power_handlers(
+                            worker, read, ack, identity=getattr(self.server, "power_identity", None),
+                            message=request.get("message") if isinstance(request, dict) else None, active=still_enrolled)
                     elif worker is not None and ack is not None:
                         call_device = partial(device, run_command=partial(worker.run_command, on_power_ack=ack))
                     result = absolute_lamp_turn(config, request, call_device, still_enrolled, read=read)
@@ -1078,6 +1189,8 @@ if __name__ == "__main__":
             ))
             server.read_named_lamps = monitor.read_named_lamps
             server.connect_node = monitor.connect_node
+            if worker is not None:
+                server.power_identity = PowerIdentity(worker, monitor, args.config, config)
         from site_server import serve
 
         serve(server, args.stop_directory)

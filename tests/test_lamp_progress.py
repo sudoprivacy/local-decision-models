@@ -4,10 +4,14 @@ import json
 import sys
 import threading
 import time
-from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager
 from functools import partial
+from hashlib import sha256
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -15,7 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plugins" / "office-lamp"))
 from lamp_score_receipt import NAMED_LAMP, lamp_context, sign
 from site_field_process import NAMED_LAMP_RELEASE, NativeFieldProcess
-from site_lamp_turn import Handler, device
+from site_lamp_turn import Handler, PowerIdentity, device
 
 PROCESS = """
 import json, sys, time
@@ -54,7 +58,7 @@ for line in sys.stdin:
 
 
 @contextmanager
-def bridge(root, mode):
+def bridge(root, mode, *, monitor=None):
     cli = root / "fixture.py"
     cli.write_text(PROCESS)
     (root / "mode").write_text(mode)
@@ -66,12 +70,18 @@ def bridge(root, mode):
     config = dict(environment=environment, grant_mode="repeatable", expires_at=time.time() + 180,
                   actor="employee", thread="one", lamp_cli=prefix, target={}, grant="lamp",
                   web_score_key_file=str(key), owner_token_file=str(root / "owner"))
+    if monitor is not None:
+        config["target"] = {"gateway_identity": "bound"}
     path = root / "turn.json"
     path.write_text(json.dumps(config))
     with NativeFieldProcess(prefix, path) as worker, ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
         server.config_path, server.enrollment, server.environment = path, config, environment
         server.auth, server.stop_directory = b"Bearer fixture", None
         server.field_worker = worker
+        if monitor is not None:
+            server.power_identity = PowerIdentity(worker, monitor, path, config)
+            raw = json.dumps(config, sort_keys=True, separators=(",", ":")).encode()
+            server.power_identity.setting.write_bytes(b"udp-v1 " + sha256(raw).hexdigest().encode())
         server.call_device = partial(device, run_command=worker.run_command)
         server.read_named_lamps = lambda _: {"lamps": [dict(name="筒灯", online=True, bound=True)]}
         thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .03})
@@ -90,12 +100,131 @@ def bridge(root, mode):
                     headers["X-Office-Observe-Power"] = "1"
                 conn.request("POST", "/absolute-lamp-turn", json.dumps(req), headers)
                 return conn.getresponse()
+            def hint(auth="Bearer fixture", **fields):
+                data = dict(actor="employee", thread="one", message="m1")
+                data.update(fields)
+                with closing(http.client.HTTPConnection(*server.server_address, timeout=4)) as client:
+                    client.request("POST", "/prepare-lamp-identity", json.dumps(data),
+                                   {"Authorization": auth, "Content-Type": "application/json"})
+                    with client.getresponse() as response:
+                        return response.status, response.read()
+
+            send.hint = hint
             yield send
         finally:
             (root / "release").touch()
             conn.close()
             server.shutdown()
             thread.join()
+
+
+def test_hint_never_contains_or_authorizes_an_operation(tmp_path, monkeypatch):
+    monitor = Mock(config={"gateway_identity": "bound"})
+    live_names = Mock(return_value={"lamps": [dict(name="筒灯", online=True, bound=True)]})
+    monkeypatch.setattr("site_lamp_status.named_lamps", live_names)
+    with bridge(tmp_path, "probe", monitor=monitor) as send:
+        for invalid in (dict(auth="no"), dict(thread="other"), dict(actor="other"), dict(message=""),
+                        dict(message="cron:01"), dict(advice={}), dict(target_handle="private")):
+            assert send.hint(**invalid)[0] == 403
+        monitor.prepare_power_reader.assert_not_called()
+        assert not (tmp_path / "probe").exists()
+        code, raw = send.hint()
+        assert code == 200 and json.loads(raw) == {"device_commands_sent": 0}
+        monitor.prepare_power_reader.assert_called_once()
+        assert (tmp_path / "probe").exists()
+        with send(tamper=True) as response:
+            assert response.status == 403
+        monitor.consume_power_reader.assert_not_called()
+        live_names.assert_not_called()
+        assert not (tmp_path / "writes").exists()
+        with send() as response:
+            assert response.status == 200 and response.getheader("X-Office-Power-Ack") == "1"
+            assert json.loads(response.read())["executed"] is True
+        assert (tmp_path / "writes").read_text() == "1"
+        monitor.consume_power_reader.assert_called_once_with(monitor.prepare_power_reader.return_value)
+        live_names.assert_called_once_with({"gateway_identity": "bound", "interface": None,
+                                            "read_nodes": [{"gateway_identity": "bound"}]},
+                                           reader=monitor.consume_power_reader.return_value)
+
+
+def test_disabled_hint_and_changed_enrollment_do_no_work(tmp_path):
+    monitor = Mock(config={"gateway_identity": "bound"})
+    with bridge(tmp_path, "probe", monitor=monitor) as send:
+        setting = tmp_path / "lamp-identity.txt"
+        setting.write_bytes(b"udp-v1 " + b"1" * 64)
+        send.hint()
+        setting.unlink()
+        send.hint()
+        path = tmp_path / "turn.json"
+        path.write_text(json.dumps({**json.loads(path.read_text()), "grant": "changed"}))
+        assert send.hint()[0] == 403
+        path.write_text("{}")
+        assert send.hint()[0] == 400
+        assert not (tmp_path / "probe").exists() and not (tmp_path / "writes").exists()
+        monitor.prepare_power_reader.assert_not_called()
+
+
+@pytest.mark.parametrize("reason", ["message", "expired", "binding", "revoked", "interface", "disabled", "busy"])
+def test_mismatched_identity_is_never_consumed(reason, tmp_path, monkeypatch):
+    monitor = Mock(config=dict(gateway_identity="bound"))
+    worker = Mock()
+    worker.probe_while_reading.return_value = (object(), None if reason == "busy" else "marker")
+    slot = PowerIdentity(worker, monitor, tmp_path / "turn.json", {"grant": "this"})
+    slot.setting.write_bytes(slot.expected)
+    clock = Mock(return_value=1)
+    monkeypatch.setattr("site_lamp_turn.time", SimpleNamespace(monotonic=clock))
+    assert slot.prepare("m", lambda: True) is (reason != "busy")
+    assert not slot.prepare("repeat", lambda: True)
+    target = dict(gateway_identity="other" if reason == "binding" else "bound")
+    if reason == "expired":
+        clock.return_value += .251
+    if reason == "disabled":
+        slot.setting.unlink()
+    if reason == "interface":
+        target["interface"] = "changed"
+    if reason == "revoked":
+        with pytest.raises(PermissionError):
+            slot.consume("m", target, lambda: False)
+    else:
+        assert slot.consume("other" if reason == "message" else "m", target, lambda: True) is None
+    monitor.consume_power_reader.assert_not_called()
+    worker.run_command.assert_not_called()
+
+
+def test_inflight_identity_is_single_use_and_late_results_cannot_keep_it_alive(tmp_path, monkeypatch):
+    monitor = Mock(config=dict(gateway_identity="bound"))
+    prepared, release = threading.Event(), threading.Event()
+    clock = Mock(return_value=1)
+    monkeypatch.setattr("site_lamp_turn.time", SimpleNamespace(monotonic=clock))
+
+    def probe(read, target):
+        data = read(target)
+        prepared.set()
+        assert release.wait(3)
+        return data, "marker"
+
+    worker = Mock()
+    worker.probe_while_reading.side_effect = probe
+    slot = PowerIdentity(worker, monitor, tmp_path / "turn.json", {"grant": "this"})
+    slot.setting.write_bytes(slot.expected)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(slot.prepare, "m", lambda: True)
+        try:
+            assert prepared.wait(3)
+            assert not slot.prepare("overlap", lambda: True)
+            clock.return_value += .251
+        finally:
+            release.set()
+        assert not pending.result(timeout=3)
+    target = dict(gateway_identity="bound")
+    assert slot.consume("m", target, lambda: True) is None
+    assert slot.prepare("next", lambda: True)
+    read = Mock(return_value={"lamps": []})
+    monkeypatch.setattr("site_lamp_status.named_lamps", read)
+    assert slot.consume("next", target, lambda: True) == ({"lamps": []}, "marker")
+    assert slot.consume("next", target, lambda: True) is None
+    read.assert_called_once()
+    worker.run_command.assert_not_called()
 
 
 @pytest.mark.parametrize("observe", [True, False])
