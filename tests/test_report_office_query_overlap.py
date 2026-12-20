@@ -72,6 +72,24 @@ def test_pre_overlap_release_and_no_notice():
     assert result["inventory"]["fastest_ms"] == 1020
 
 
+def test_graph_notice_can_precede_plugin_entry_only_with_a_verified_read():
+    capture = batch()
+    row = capture["records"][0]
+    row["dom"]["painted"] = 185
+    timing = row["metrics"]
+    del timing["early_read_notice_ms"]
+    timing.update(early_overlap_ms=180, early_join_ms=0, graph_read_lead_ms=80)
+    result = summarize([capture, batch()])
+    assert result["graph_notices"] == dict(count=1, median_lead_ms=80, painted_before_entry=1)
+    assert result["notice_turns"] == 2
+    assert result["overall"]["median_ms"]["final"] == 1020
+    for change in (dict(graph_read_lead_ms=34), dict(graph_read_lead_ms=151), dict(graph_read_lead_ms=True),
+                   dict(entry_read_notice_ms=0), dict(early_read_notice_ms=0), dict(room_read=145)):
+        row["metrics"] = {**timing, **change}
+        with pytest.raises(ValueError):
+            summarize([capture])
+
+
 @pytest.mark.parametrize("bad", [dict(early_read_notice_ms=71), dict(early_overlap_ms=0),
                                  dict(early_join_ms=-1), dict(room_read_to_decision_ms=800),
                                  dict(room_model_inference_ms=730), dict(early_overlap_ms=300)])

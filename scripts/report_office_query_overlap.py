@@ -42,7 +42,8 @@ def decision_spans(row):
     early = "early_overlap_ms" in metrics
     has_notice = "early_read_notice_ms" in metrics
     at_entry = "entry_read_notice_ms" in metrics
-    if early != ("early_join_ms" in metrics) or ((has_notice or at_entry) and not early):
+    graph = "graph_read_lead_ms" in metrics
+    if early != ("early_join_ms" in metrics) or ((has_notice or at_entry or graph) and not early):
         raise ValueError("incomplete early timing")
     # With a completed read the verified stream can publish it before the
     # ledger claim finishes. Require a dedicated offset, never infer it from
@@ -50,6 +51,10 @@ def decision_spans(row):
     notice = _ms(metrics, "entry_read_notice_ms") if at_entry else setup
     if at_entry and (has_notice or notice > setup):
         raise ValueError("inconsistent entry notice")
+    if graph:
+        notice = -_ms(metrics, "graph_read_lead_ms")
+        if has_notice or at_entry or entry + notice < read:
+            raise ValueError("inconsistent graph notice")
     overlap = _ms(metrics, "early_overlap_ms") if early else 0
     join = _ms(metrics, "early_join_ms") if early else 0
     if (not entry + notice <= progress <= end or not first <= inference or first > catalog
@@ -178,10 +183,18 @@ def summarize(captures, *, workflow=None):
             values.append(measure(row))
             turns.append(("first" if not idx else "subsequent", row))
             early += "early_overlap_ms" in row["metrics"]
-            notices += "early_read_notice_ms" in row["metrics"] or "entry_read_notice_ms" in row["metrics"]
+            notices += any(k in row["metrics"] for k in
+                           ("early_read_notice_ms", "entry_read_notice_ms", "graph_read_lead_ms"))
     if not turns:
         raise ValueError("empty comparison")
     result = dict(overall=_stats(values), early_turns=early, notice_turns=notices)
+    graph = [r for _, r in turns if "graph_read_lead_ms" in r["metrics"]]
+    if graph:
+        result["graph_notices"] = dict(
+            count=len(graph),
+            median_lead_ms=median(r["metrics"]["graph_read_lead_ms"] for r in graph),
+            painted_before_entry=sum(r["dom"]["painted"] < r["entry_ms"] for r in graph),
+        )
     at_entry = [r for _, r in turns if "entry_read_notice_ms" in r["metrics"]]
     if at_entry:
         result["entry_notices"] = dict(
