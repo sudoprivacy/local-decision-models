@@ -30,7 +30,7 @@ def office(tmp_path, monkeypatch, request):
     from site_field_process import NAMED_LAMP_RELEASE
     from site_lamp_turn import absolute_lamp_turn, device
 
-    from ldm.yeelight_room import LampReadback, final_lamp_state
+    from ldm.yeelight_room import LampReadback, final_lamp_state, reserve_lamp_stream
 
     archive = os.environ.get("LDM_NAMED_FIELD_ARCHIVE")
     if not archive:
@@ -87,6 +87,7 @@ def office(tmp_path, monkeypatch, request):
                                      group_enrolled=lambda: cfg["expires_at"] > time.time(),
                                      final_check=final_lamp_state if mode & 2 else None,
                                      final_monitor=turn_monitor if mode & 1 else None,
+                                     reserve_stream=reserve_lamp_stream if mode & 4 else None,
                                      after_ack_reader=LampReadback, on_power_ack=getattr(turn, "on_ack", None))
             return subprocess.CompletedProcess(command, code, out.getvalue().encode(), trace.getvalue().encode())
 
@@ -109,10 +110,11 @@ def office(tmp_path, monkeypatch, request):
             return field.lamp_command(token, action, **kw)
         legacy.config, legacy.call, legacy.field = cfg, call_device, field
         turn.monitor = turn_monitor
+        turn.mode = mode
         yield gateway, turn, legacy, policy_root
 
 
-@pytest.mark.parametrize("office", [0, 1, 2, 3], indirect=True)
+@pytest.mark.parametrize("office", [0, 1, 2, 3, 7], indirect=True)
 def test_absolute_off_without_prior_message_and_durable_replay(office):
     gw, turn, legacy, _ = office
     gw.nodes[0]["params"]["p"] = True
@@ -132,6 +134,7 @@ def test_absolute_off_without_prior_message_and_durable_replay(office):
         assert len(writes) == 1
         sent = writes[0]
         assert sent == 2 and rows[sent]["ack"] is True
+        assert ("preconnected" in rows[1]) is (turn.mode == 7)
         assert rows[sent - 1]["power"] is not goal and rows[-1]["power"] is goal
         assert all(0 <= row["read_ms"] <= row["elapsed_ms"] for row in rows if row["event"] == "read")
     assert gw.nodes[0]["params"]["p"] is True
@@ -319,7 +322,7 @@ def test_ambiguous_target_read_after_ack_never_confirms_power(office, monkeypatc
 
 
 @pytest.mark.parametrize("fault", ["room", "offline", "power", "kelvin", "brightness", "rejected", "duplicate"])
-@pytest.mark.parametrize("office", [0, 1, 2, 3], indirect=True)
+@pytest.mark.parametrize("office", [0, 1, 2, 3, 7], indirect=True)
 def test_last_check_revalidates_and_never_writes_on_change(office, monkeypatch, fault):
     gateway, turn, _, _ = office
     gateway.nodes[0]["params"]["p"] = False
@@ -356,7 +359,7 @@ def test_last_check_revalidates_and_never_writes_on_change(office, monkeypatch, 
     assert gateway.mock_commands_sent == 0
 
 
-@pytest.mark.parametrize("office", [1, 3], indirect=True)
+@pytest.mark.parametrize("office", [1, 3, 7], indirect=True)
 def test_probe_is_consumed_once_only_for_a_new_change(office):
     gateway, turn, legacy, _ = office
     original = legacy.field._reader
@@ -371,7 +374,7 @@ def test_probe_is_consumed_once_only_for_a_new_change(office):
     assert legacy.field._reader is original
 
 
-@pytest.mark.parametrize("office", [3], indirect=True)
+@pytest.mark.parametrize("office", [3, 7], indirect=True)
 @pytest.mark.parametrize("fault", ["discovery", "validate", "expire", "initial"])
 def test_probe_failure_or_revocation_never_dispatches_or_leaks(office, monkeypatch, fault):
     gateway, turn, legacy, _ = office

@@ -100,9 +100,11 @@ def probe_worker(tmp_path, monkeypatch, request):
 
     setting = getattr(request, "param", None)
     if setting is None:
+        monkeypatch.delenv("LDM_LAMP_PRECONNECT_FINAL", raising=False)
         monkeypatch.delenv("LDM_LAMP_SINGLE_STREAM_CHECK", raising=False)
         monkeypatch.delenv("LDM_LAMP_OVERLAP_FINAL_PROBE", raising=False)
     else:
+        monkeypatch.setenv("LDM_LAMP_PRECONNECT_FINAL", setting)
         monkeypatch.setenv("LDM_LAMP_SINGLE_STREAM_CHECK", setting)
         monkeypatch.setenv("LDM_LAMP_OVERLAP_FINAL_PROBE", setting)
     archive = tmp_path / "fixture.zip"
@@ -110,7 +112,8 @@ def probe_worker(tmp_path, monkeypatch, request):
     digest = hashlib.sha256(archive.read_bytes()).hexdigest()
     monkeypatch.setattr(transport, "NAMED_LAMP_RELEASE", digest)
     grant = tmp_path / "grant.json"
-    grant.write_text(json.dumps({"target": {"gateway_identity": "local"}}))
+    grant.write_text(json.dumps({"target": {"gateway_identity": "local"}, "actor": "a", "thread": "b",
+                                 "grant": "c", "grant_mode": "repeatable"}))
     cli = tmp_path / "field_cli.py"
     cli.write_text(textwrap.dedent("""
         import json, sys, types
@@ -136,6 +139,8 @@ def probe_worker(tmp_path, monkeypatch, request):
             assert sys.stdin.readline().strip() == "fixture-secret"
             if isinstance(kw.get("final_monitor"), Monitor):
                 (root / "probe-enabled").touch()
+            if kw.get("reserve_stream") is object:
+                (root / "preconnect").touch()
             if kw.get("final_check") is object:
                 (root / "single-stream").touch()
             policy = SimpleNamespace(gateway_identity=args[-1])
@@ -144,7 +149,7 @@ def probe_worker(tmp_path, monkeypatch, request):
         field_cli.run = run
         field = SimpleNamespace(_reader=lambda _: "outside", DomainError=RuntimeError)
         sys.modules["ldm"] = SimpleNamespace(__path__=[])
-        sys.modules["ldm.yeelight_room"] = SimpleNamespace(LampReadback=object, final_lamp_state=object)
+        sys.modules["ldm.yeelight_room"] = SimpleNamespace(LampReadback=object, final_lamp_state=object, reserve_lamp_stream=object)
         sys.modules["site_lamp_status"] = SimpleNamespace(RegisteredGatewayMonitor=Monitor, approval_active=active)
         sys.modules["site_field_process"] = SimpleNamespace(NAMED_LAMP_RELEASE=sys.argv[2])
         sys.exit(field_cli.serve(field, Path(sys.argv[1]), sys.argv[2], Path(sys.argv[-1])))
@@ -165,7 +170,28 @@ def test_final_check_opt_in_is_owned_by_the_worker(probe_worker, tmp_path, enabl
     _, run = probe_worker
     assert run(None) == ["fresh", "fresh"]
     assert (tmp_path / "single-stream").exists() is enabled
+    assert (tmp_path / "preconnect").exists() is enabled
     assert (tmp_path / "probe-enabled").exists() is enabled
+
+
+def test_transport_setting_tracks_the_enrollment_and_can_be_removed_live(probe_worker, tmp_path):
+    _, run = probe_worker
+    grant = json.loads((tmp_path / "grant.json").read_bytes())
+    scope = hashlib.sha256(json.dumps(grant, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    option, seen = tmp_path / "lamp-transport.txt", tmp_path / "preconnect"
+    for value in (b"1", b"preconnect-v1 " + b"0" * 64, ("preconnect-v1 " + scope + "x").encode()):
+        option.write_bytes(value)
+        run(None)
+        assert not seen.exists()
+    option.write_bytes(("preconnect-v1 " + scope).encode())
+    run(None, command="other")
+    assert not seen.exists()
+    run(None)
+    assert seen.exists()
+    option.unlink()
+    seen.unlink()
+    run(None)
+    assert not seen.exists()
 
 
 def test_power_probe_overlaps_name_read_and_does_not_supply_final_check(probe_worker, tmp_path):

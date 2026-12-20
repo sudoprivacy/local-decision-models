@@ -1,6 +1,7 @@
 """The pre-dispatch check uses a fresh, bounded, read-only stream."""
 
 import json
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import pytest
@@ -19,7 +20,13 @@ class Stream:
         return self
 
     def __exit__(self, *_):
+        self.close()
+
+    def close(self):
         self.closed = True
+
+    def getpeername(self):
+        return ("127.0.0.1", 65443)
 
     def settimeout(self, wait):
         assert 0 < wait <= 3
@@ -56,6 +63,51 @@ NODE = b'{"id":42,"nodes":[{"id":101,"p":true}]}\r\n'
 def read(reader, policy):
     assert reader.query("gateway_get.topology") == [{"id": policy.node_id}]
     return reader.query("gateway_get.node", policy.node_id)
+
+
+def test_reservation_never_sends_before_verified_use_and_cannot_be_reused(stream):
+    stream.fragments = [TOPOLOGY.replace(b'":1,', b'":32808,'), NODE]
+    with ThreadPoolExecutor(max_workers=1) as pool, room.reserve_lamp_stream(READER, pool) as check:
+        pool.submit(lambda: None).result()
+        assert not stream.sent
+        assert check(READER, POLICY, read) == [{"id": 101, "p": True}]
+        with pytest.raises(DomainError, match="unexpected_lamp_endpoint"):
+            check(READER, POLICY, read)
+    assert stream.closed and [r["id"] for r in stream.sent] == [32808, 42]
+
+
+@pytest.mark.parametrize("fault", ["unused", "address", "port", "peer", "stale_reply", "refusal"])
+def test_reserved_stream_cannot_change_endpoint_or_replay_an_old_reply(stream, fault):
+    reader = SimpleNamespace(**vars(READER))
+    if fault == "address":
+        reader.host = "127.0.0.2"
+    elif fault == "port":
+        reader.port += 1
+    elif fault == "peer":
+        stream.getpeername = lambda: ("127.0.0.2", 65443)
+    stream.fragments = [TOPOLOGY if fault == "stale_reply" else b'{"id":32808,"error":"denied"}\r\n']
+    with ThreadPoolExecutor(max_workers=1) as pool, room.reserve_lamp_stream(READER, pool) as check:
+        pool.submit(lambda: None).result()
+        if fault != "unused":
+            with pytest.raises(DomainError):
+                check(reader, POLICY, read)
+    assert stream.closed
+    assert len(stream.sent) == (1 if fault in {"stale_reply", "refusal"} else 0)
+
+
+def test_late_handshake_is_discarded_before_any_query(stream, monkeypatch):
+    clock = [0.]
+    monkeypatch.setattr(room, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+
+    def fresh(reader, policy, validate):
+        assert stream.closed and not stream.sent
+        assert (reader, policy, validate) == (READER, POLICY, read)
+        return "fresh"
+
+    monkeypatch.setattr(room, "final_lamp_state", fresh)
+    with ThreadPoolExecutor(max_workers=1) as pool, room.reserve_lamp_stream(READER, pool) as check:
+        clock[0] += 0.26
+        assert check(READER, POLICY, read) == "fresh"
 
 
 def test_final_check_waits_for_validation_and_ignores_fragmented_notifications(stream):

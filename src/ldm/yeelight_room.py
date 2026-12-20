@@ -4,6 +4,7 @@ import json
 import secrets
 import socket
 import time
+from contextlib import contextmanager
 
 from .contracts import DomainError
 
@@ -103,11 +104,12 @@ def read_room_after_write(reader, *, node_id=0) -> tuple[list[dict], list[dict]]
 class _FinalLampCheck:
     """One fresh stream per final check. The native validator drives both queries."""
 
-    def __init__(self, connection, deadline, node_id):
+    def __init__(self, connection, deadline, node_id, *, preconnected=False):
         self.connection = connection
         self.deadline = deadline
         self.node_id = node_id
         self.step = 0
+        self.preconnected = preconnected
         self.buffered = b""
         self.remaining = MAX_RESPONSE_BYTES
 
@@ -148,11 +150,14 @@ class _FinalLampCheck:
 
     def query(self, method, node_id=None):
         if self.step == 0 and method == "gateway_get.topology" and node_id is None:
-            request = {"id": 1, "method": method}
+            # Never accept a queued id=1 reply from before the verification.
+            # Use disjoint ID ranges for the two newly issued requests.
+            request = {"id": 32768 + secrets.randbelow(32768) if self.preconnected else 1, "method": method}
             expected = "gateway_post.topology"
         elif self.step == 1 and method == "gateway_get.node" and type(node_id) is int and node_id == self.node_id:
             # Assign the node request ID only after the native topology check.
-            request = {"id": 2 + secrets.randbelow(65534), "method": method, "params": {"id": node_id}}
+            request = {"id": 2 + secrets.randbelow(32766 if self.preconnected else 65534),
+                       "method": method, "params": {"id": node_id}}
             expected = None
         else:
             raise DomainError("gateway_unexpected_lamp_query")
@@ -166,6 +171,53 @@ class _FinalLampCheck:
         return rows
 
 
+def _check_stream(connection, deadline, policy, read_state, *, preconnected=False):
+    check = _FinalLampCheck(connection, deadline, policy.node_id, preconnected=preconnected)
+    state = read_state(check, policy)
+    if check.step != 2:
+        raise DomainError("gateway_incomplete_lamp_check")
+    return state
+
+
+@contextmanager
+def reserve_lamp_stream(initial, pool):
+    """Prepare only a handshake while the independent final identity check runs."""
+    endpoint = (initial.host, initial.port)
+    started = time.monotonic()
+    pending = pool.submit(socket.create_connection, endpoint, timeout=min(0.25, initial.timeout))
+    used = False
+
+    def verify(reader, policy, read_state):
+        nonlocal used
+        if used or (reader.host, reader.port) != endpoint:
+            raise DomainError("gateway_unexpected_lamp_endpoint")
+        used = True
+        if type(policy.node_id) is not int or policy.node_id <= 0:
+            raise DomainError("gateway_invalid_node_id")
+        try:
+            with pending.result() as connection:
+                if connection.getpeername() != endpoint:
+                    raise DomainError("gateway_unexpected_lamp_endpoint")
+                if 0 <= time.monotonic() - started <= 0.25:
+                    verify.used_stream = True
+                    return _check_stream(connection, started + reader.timeout, policy, read_state, preconnected=True)
+        except TimeoutError:
+            raise GatewayReadInterrupted("gateway_timeout") from None
+        except OSError:
+            raise GatewayReadInterrupted("gateway_protocol_or_connection_error") from None
+        except (UnicodeError, ValueError):
+            raise DomainError("gateway_invalid_response") from None
+        # No request has been sent. A late handshake cannot replace a fresh check.
+        return final_lamp_state(reader, policy, read_state)
+
+    verify.used_stream = False
+    try:
+        yield verify
+    finally:
+        if not pending.cancel() and pending.exception() is None:
+            pending.result().close()
+
+
 def final_lamp_state(reader, policy, read_state):
     """Validate the room before asking for this node. Never retry a failed final check."""
     if type(policy.node_id) is not int or policy.node_id <= 0:
@@ -173,11 +225,7 @@ def final_lamp_state(reader, policy, read_state):
     deadline = time.monotonic() + reader.timeout
     try:
         with socket.create_connection((reader.host, reader.port), timeout=reader.timeout) as connection:
-            check = _FinalLampCheck(connection, deadline, policy.node_id)
-            state = read_state(check, policy)
-            if check.step != 2:
-                raise DomainError("gateway_incomplete_lamp_check")
-            return state
+            return _check_stream(connection, deadline, policy, read_state)
     except TimeoutError:
         raise GatewayReadInterrupted("gateway_timeout") from None
     except OSError:

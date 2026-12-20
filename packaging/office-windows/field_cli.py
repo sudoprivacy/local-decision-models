@@ -45,8 +45,20 @@ def registration_scope(enrollment):
     return hashlib.sha256(json.dumps(enrollment, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
+def preconnect_enabled(registration, scope):
+    """Local performance setting for one tested enrollment. Removing it takes effect next turn."""
+    if scope is None:
+        return False
+    expected = ("preconnect-v1 " + scope).encode("ascii")
+    try:
+        with registration.with_name("lamp-transport.txt").open("rb") as stream:
+            return stream.read(len(expected) + 1) == expected
+    except OSError:
+        return False
+
+
 def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_ack_reader=None, late_scope=None,
-        on_power_ack=None, final_check=None, final_monitor=None):
+        on_power_ack=None, final_check=None, final_monitor=None, reserve_stream=None):
     if args[:1] == ["set-group-power"]:
         from group_lamp_power import GroupReservationBlocked, set_group_power
 
@@ -113,10 +125,12 @@ def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_a
             samples.append(row)
 
     check_pending = False
+    prepared_check = verified_reader = None
 
     def read(reader, policy, *, initial=False, after_ack=False, next_poll=None):
         nonlocal check_pending
         started = time.monotonic()
+        detail = {}
         # The native executor reads again in order immediately before sending.
         if next_poll is not None:
             sample = after_ack_reader.try_before(reader, policy.node_id, next_poll)
@@ -125,7 +139,11 @@ def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_a
             value = read_state(sample, policy)
         elif check_pending and not after_ack:
             check_pending = False
-            value = final_check(reader, policy, read_state)
+            if prepared_check is not None and reader is not verified_reader:
+                raise ValueError("Missing independent gateway check")
+            value = (prepared_check or final_check)(reader, policy, read_state)
+            if prepared_check is not None:
+                detail["preconnected"] = prepared_check.used_stream
         elif initial and overlap_initial_read and command[1] != command[2]:
             with ThreadPoolExecutor(max_workers=1) as pool:
                 value = read_state(InitialLampRead(reader, policy.node_id, pool), policy)
@@ -135,28 +153,33 @@ def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_a
             value = read_state(reader, policy)
         record(event="read", power=value.power, brightness_percent=value.brightness,
                color_temperature_kelvin=value.color_temperature,
-               read_ms=round((time.monotonic() - started) * 1000))
+               read_ms=round((time.monotonic() - started) * 1000), **detail)
         return value
 
     def snapshot(reader, policy):
-        nonlocal before, check_pending
+        nonlocal before, check_pending, prepared_check
         changing = command[1] != command[2]
         if changing and final_monitor is not None and policy.gateway_identity == final_monitor.config["gateway_identity"]:
             if not group_enrolled():
                 raise ValueError("Registration changed before the final probe")
             # The initial reader has already been verified. Start a separate
             # identity probe, never a speculative read of the final lamp state.
-            pool = resources.enter_context(ThreadPoolExecutor(max_workers=1))
+            warm = reserve_stream is not None and final_check is not None
+            pool = resources.enter_context(ThreadPoolExecutor(max_workers=2 if warm else 1))
             probe = pool.submit(final_monitor.prepare_power_reader)
+            if warm:
+                prepared_check = resources.enter_context(reserve_stream(reader, pool))
             original = field._reader
 
             def consume(selected):
+                nonlocal verified_reader
                 field._reader = original
                 if selected != policy or not group_enrolled():
                     raise ValueError("Registration changed during the final probe")
                 result = final_monitor.consume_power_reader(probe.result())
                 if not group_enrolled():
                     raise ValueError("Registration changed after the final probe")
+                verified_reader = result
                 return result
 
             resources.callback(setattr, field, "_reader", original)
@@ -295,8 +318,8 @@ def serve(field, archive, expected, registration):
     from site_lamp_status import RegisteredGatewayMonitor, approval_active
 
     named = expected == NAMED_LAMP_RELEASE
-    # Both are server options only. Some gateways close after a single reply.
-    final_check = None
+    # Server options only. Some gateways close after a single reply.
+    final_check = reserve_stream = None
     overlap_probe = named and os.environ.get("LDM_LAMP_OVERLAP_FINAL_PROBE") == "1"
     if named:
         from ldm.yeelight_room import LampReadback
@@ -305,6 +328,10 @@ def serve(field, archive, expected, registration):
             from ldm.yeelight_room import final_lamp_state
 
             final_check = final_lamp_state
+            if overlap_probe and os.environ.get("LDM_LAMP_PRECONNECT_FINAL") == "1":
+                from ldm.yeelight_room import reserve_lamp_stream
+
+                reserve_stream = reserve_lamp_stream
 
     enrollment = json.loads(registration.read_bytes())
     late_scope = registration_scope(enrollment) if named else None
@@ -379,9 +406,15 @@ def serve(field, archive, expected, registration):
                         with redirect_stdout(out), redirect_stderr(trace):
                             def active():
                                 return approval_active(enrollment) and json.loads(registration.read_bytes()) == enrollment
+                            check, probe, reserve = final_check, monitor if overlap_probe else None, reserve_stream
+                            if (named and request["args"][-5:-4] == ["set-power"]
+                                    and preconnect_enabled(registration, late_scope)):
+                                from ldm.yeelight_room import final_lamp_state, reserve_lamp_stream
+
+                                check, probe, reserve = final_lamp_state, monitor, reserve_lamp_stream
                             code = run(field, request["args"], overlap_initial_read=named,
                                        group_enrolled=active if named else None,
-                                       final_check=final_check, final_monitor=monitor if overlap_probe else None,
+                                       final_check=check, final_monitor=probe, reserve_stream=reserve,
                                        after_ack_reader=LampReadback if named else None,
                                        late_scope=late_scope,
                                        on_power_ack=emit_ack if named and "observe_power" in request else None)
