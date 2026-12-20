@@ -28,7 +28,7 @@ from moss_harness.middleware.runtime import runtime_config
 from moss_harness.plugins import AgentMiddleware
 from openai import APIError, BadRequestError
 
-from . import office_booking
+from . import office_booking, power_delivery
 
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "host.docker.internal"}
 DEMO_OPEN_REQUESTS = {"打开办公室演示灯", "打开办公室的演示灯"}
@@ -1161,8 +1161,11 @@ def room_power_turn(request, policy, message, text, history, snapshot, row, resu
     extra = {} if receipt_out is None else {"receipt_out": receipt_out}
     if single_scene_power:
         extra["single_scene_power"] = True
-    if (direct and not restoring and receipt_out is None and not single_scene_power
-            and not message.startswith("cron:") and _baseline_enabled(policy)):
+    standalone = (direct and not restoring and receipt_out is None and not single_scene_power
+                  and not message.startswith("cron:"))
+    if standalone and power_delivery.active():
+        extra["dashboard_power"] = True
+    if standalone and _baseline_enabled(policy):
         from .lamp_score_receipt import bind_observation
 
         try:
@@ -2324,6 +2327,7 @@ class _EarlyRead:
         self.live_slot = None
         self.live_lag_ms = None
         self.live_after_hook = False
+        self.power_slot = None
         self.dashboard_notice = False
         self.advice = None
 
@@ -2355,6 +2359,7 @@ class _EarlyRead:
                 if pending.live and _history_read_mode(policy, notice_only=True):
                     close.bind_read_notice = partial(self._bind_notice, pending)
                     close.arm_read_notice = partial(self._arm_notice, pending, loop)
+                    close.supports_power_receipt = True
                 loop.call_later(3, close)
                 return close
             except BaseException:
@@ -2372,7 +2377,7 @@ class _EarlyRead:
             pending.ticket.signal = signal
             return True
 
-    def _arm_notice(self, pending, loop, cancel):
+    def _arm_notice(self, pending, loop, cancel, *, offer_power=None):
         # Only the normalized, authenticated stream owns a cancellation event.
         if (asyncio.get_running_loop() is not loop or not isinstance(cancel, asyncio.Event)
                 or cancel.is_set()):
@@ -2381,6 +2386,9 @@ class _EarlyRead:
             if self.pending is not pending or not pending.ticket.signal or pending.ticket.armed:
                 return False
             pending.ticket.armed = True
+            if callable(offer_power):
+                pending.ticket.power = power_delivery.PowerTurn(
+                    (pending.actor, pending.thread, pending.message), offer_power, cancel)
 
         def ready(_):
             try:
@@ -2424,15 +2432,23 @@ class _EarlyRead:
                 self.pending = None
             if self.slot and self.slot[2] is pending.future:
                 self.slot = None
+                self.power_slot = None
                 self.live_slot = None
                 self.graph_notice = None
                 self.advice = None
         pending.pool.shutdown(wait=False)
 
+    def power_ticket(self, control):
+        with self.lock:
+            if self.slot and self.slot[0] is control:
+                ticket, self.power_slot = self.power_slot, None
+                return ticket
+
     def discard(self, control):
         with self.lock:
             if self.slot and self.slot[0] is control:
                 self.slot = None
+                self.power_slot = None
                 self.live_slot = None
                 self.graph_notice = None
                 self.advice = None
@@ -2472,6 +2488,7 @@ class _EarlyRead:
                     future = pool.submit(copy_context().run, _prepare_read, context, str(cfg["user"]),
                                          str(cfg["thread_id"]), last.id, text, cfg.get("model"), observed)
                 self.slot = control, last.id, future, observed
+                self.power_slot = getattr(pending.ticket, "power", None) if pending is not None else None
                 self.graph_notice = None
                 self.live_lag_ms = None
                 self.live_after_hook = False
@@ -2699,6 +2716,7 @@ class _EarlyRead:
             _, expected, future, observed = self.slot
             advice, self.advice = self.advice, None
             self.slot = None
+            self.power_slot = None
             self.live_slot = None
             self.graph_notice = None
         if message != expected or getattr(control, "drain_requested", False):
@@ -3168,7 +3186,8 @@ def _registered_room(request, policy, text, message, history, power_control, tim
     event = extra.pop("room_power_event", None)
     msg = msg.model_copy(update={"additional_kwargs": extra})
     try:
-        room_power_history.finish(policy, message, event, connection=connection)
+        if room_power_history.finish(policy, message, event, connection=connection):
+            power_delivery.recorded(policy, message, event)
     except (OSError, ValueError, sqlite3.Error):
         msg = msg.model_copy(update={"content": msg.content + "\n本机未能登记本次结果，后续恢复需核对现场回执。"})
     reply.result[0] = msg
@@ -4004,7 +4023,7 @@ def route_individual(request, policy, text, message, history):
 def request_lamp(request, policy, message, history, text, *, recheck_open=False, room_named=None,
                  restore_reference=None, room_power=None, employee_text=None, prepared_score=None, after_submit=None,
                  timings=None, absolute_off=False, absolute_goal=None, history_binding=None, restoring=False, receipt_out=None,
-                 single_scene_power=False, lamp_baseline=None):
+                 single_scene_power=False, lamp_baseline=None, dashboard_power=False):
     lamp_started = time.perf_counter()
     timings = {} if timings is None else timings
     named = None
@@ -4133,6 +4152,9 @@ def request_lamp(request, policy, message, history, text, *, recheck_open=False,
         if observe and response.status == 200 and response.getheader("X-Office-Power-Ack") == "1":
             timings["control_to_ack"] = round((time.perf_counter() - control_started) * 1000)
             device_progress(request, "power_ack")
+            if (dashboard_power and absolute and not restoring and receipt_out is None
+                    and not single_scene_power and not message.startswith("cron:")):
+                power_delivery.acknowledge(policy, message, name, history_binding, absolute_goal)
         raw = response.read(4097)
         timings["control_request"] = round((time.perf_counter() - control_started) * 1000)
         if response.status == 403:
@@ -4330,19 +4352,26 @@ def curtain_reply(response, frame):
 class LampTurn(AgentMiddleware):
     def __init__(self, context=None):
         self.context = context
+        self.power = power_delivery.DashboardPower()
 
     def prepare_read_before_history(self, actor, thread, message, text, ref):
+        if self.power.busy():
+            return None
         return _early_read.before_history(self.context, actor, thread, message, text, ref)
 
     def prepare_read_before_recall(self, state, runtime):
+        if self.power.busy():
+            return
         _idle_collection.cancel_pending()
         _early_read.start(self.context, state, runtime)
 
     async def abefore_agent(self, state, runtime):
+        await self.power.wait()
         _idle_collection.cancel_pending()
         _early_read.start(self.context, state, runtime)
 
     async def abefore_model(self, state, runtime):
+        await self.power.wait()
         # Hosts without the recall hook still get the original preparation.
         # If recall already started it, the occupied slot prevents a second read.
         _idle_collection.cancel_pending()
@@ -4364,10 +4393,12 @@ class LampTurn(AgentMiddleware):
         return result if result is not None else handler(request)
 
     async def awrap_model_call(self, request, handler):
+        control = getattr(getattr(request, "runtime", None), "control", None)
         try:
-            result = await asyncio.to_thread(route, request, self.context)
+            await self.power.wait()
+            result = await self.power.route(_early_read.power_ticket(control), route, request, self.context)
         finally:
-            _early_read.discard(getattr(getattr(request, "runtime", None), "control", None))
+            _early_read.discard(control)
         if isinstance(result, office_booking.BookingTurn):
             return await office_booking.handle(result, request, self.context, runtime_config(request))
         if isinstance(result, ModelRequest):

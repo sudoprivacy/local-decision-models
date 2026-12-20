@@ -1,0 +1,107 @@
+"""Split a direct power turn only if its authenticated dashboard accepts the receipt.
+
+The only command still runs inside the original synchronous route. Its response
+socket, history transaction and device checks never move to another thread.
+"""
+
+import asyncio
+from contextvars import ContextVar
+
+from langchain.agents.middleware import ModelResponse
+from langchain_core.messages import AIMessage
+
+
+_current = ContextVar("office_lamp_receipt", default=None)
+
+
+def active():
+    return _current.get() is not None
+
+
+class PowerTurn:
+    def __init__(self, identity, offer, cancel):
+        self.identity = identity
+        self.offer = offer
+        self.cancel = cancel
+        self.loop = asyncio.get_running_loop()
+        self.ack = self.loop.create_future()
+        self.result = self.loop.create_future()
+        self.expected = None
+        self.confirmed = False
+
+    def run(self, route, request, context):
+        token = _current.set(self)
+        try:
+            return route(request, context)
+        finally:
+            _current.reset(token)
+
+    def signal(self, name, goal):
+        if not self.ack.done():
+            self.ack.set_result((name, goal))
+
+
+def acknowledge(policy, message, name, binding, goal):
+    """Called only for a positive ACK on the original direct absolute request."""
+    turn = _current.get()
+    if (turn is None or turn.expected is not None or not binding or type(goal) is not bool
+            or turn.identity != (policy["actor"], policy["thread"], message)):
+        return
+    turn.expected = ("power", binding, not goal, goal)
+    try:
+        turn.loop.call_soon_threadsafe(turn.signal, name, goal)
+    except RuntimeError:
+        pass  # The worker still consumes and verifies the receipt on shutdown.
+
+
+def recorded(policy, message, event):
+    turn = _current.get()
+    if (turn is not None and turn.expected is not None and event == turn.expected
+            and turn.identity == (policy["actor"], policy["thread"], message)):
+        turn.confirmed = True
+
+
+class DashboardPower:
+    """One registered conversation. Never wait for a push under the same session lock."""
+
+    def __init__(self):
+        self.pending = self.worker = None
+
+    def busy(self):
+        return self.pending is not None and not self.pending.done()
+
+    async def wait(self):
+        while self.busy():
+            # Worker settlement precedes delivery, which may queue behind this turn.
+            await asyncio.shield(self.pending)
+
+    async def route(self, ticket, route, request, context):
+        if ticket is None or ticket.cancel.is_set():
+            return await asyncio.to_thread(route, request, context)
+        task = asyncio.create_task(asyncio.to_thread(ticket.run, route, request, context))
+        self.worker = task
+        self.pending = ticket.result
+
+        def finish(worker):
+            succeeded = not worker.cancelled() and worker.exception() is None and ticket.confirmed
+            if not ticket.result.done():
+                ticket.result.set_result(succeeded)
+            if self.pending is ticket.result:
+                self.pending = self.worker = None
+
+        task.add_done_callback(finish)
+        # asyncio.wait does not cancel the field reader if the dashboard disconnects.
+        await asyncio.wait((task, ticket.ack), return_when=asyncio.FIRST_COMPLETED)
+        if not task.done() and not ticket.cancel.is_set():
+            name, goal = ticket.ack.result()
+            message = ticket.identity[-1]
+            provisional = AIMessage(
+                content=f"网关已收到{'打开' if goal else '关闭'}「{name}」的指令，正在核对灯态。",
+                additional_kwargs={"office_power_ack_for": message},
+            )
+            try:
+                if ticket.offer(message, name, goal, ticket.result) is True:
+                    return ModelResponse(result=[provisional])
+            except Exception:
+                pass  # A missing delivery path falls back to the same final response.
+        return await asyncio.shield(task)

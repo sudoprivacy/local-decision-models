@@ -53,8 +53,9 @@ def finish(policy, message, event, *, connection=None):
                                  (*key, *key)).fetchone()
             if overlap:
                 status, binding, before, after = "boundary", None, None, None
-        db.execute("""UPDATE room_power_history SET status=?,binding=?,power_before=?,power_after=?
+        changed = db.execute("""UPDATE room_power_history SET status=?,binding=?,power_before=?,power_after=?
             WHERE actor=? AND thread=? AND message=? AND status='pending'""", (status, binding, before, after, *key))
+    return changed.rowcount == 1 and status == "power"
 
 
 def observed(policy, message, history_ids, labels, *, connection=None):
