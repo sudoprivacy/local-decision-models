@@ -60,6 +60,25 @@ def measure(row):
                 without_final_window=timing["final"] - bracket, final=timing["final"])
 
 
+def _decision_split(values):
+    """Measure the remaining wait once the plugin has the model's answer.
+
+    Take differences per turn. Inference can overlap earlier work and the
+    median of two timestamps need not describe the same request.
+    """
+    before, after, accepted = [], [], []
+    for v in values:
+        decision = v["enter_to_send"] - v["decision_to_send"]
+        before.append(decision)
+        after.append(v["final"] - decision)
+        accepted.append(v["enter_to_ack"] - decision)
+    return dict(enter_to_decision_median_ms=median(before),
+                decision_to_ack_median_ms=median(accepted),
+                decision_to_final_median_ms=median(after),
+                decision_to_final_fastest_ms=min(after),
+                decision_to_final_subsecond=sum(t < 1000 for t in after))
+
+
 def _latency_budget(values):
     """Partition elapsed time, counting each millisecond only once per turn."""
     stages = ("to_plugin", "setup", "decision_wait", "decision_to_send", "write_rtt",
@@ -87,6 +106,7 @@ def _latency_budget(values):
     return dict(
         stage_totals_ms={k: sum(v[k] for v in values) for k in stages},
         paired_timings=order,
+        decision_split=_decision_split(values),
         subsecond={k: sum(v[k] < 1000 for v in values) for k in milestones},
         readback_over_one_second=sum(v["ack_to_readback"] > 1000 for v in values),
         instant_readback_estimate=dict(fastest_ms=min(instant), median_ms=median(instant),
@@ -242,6 +262,7 @@ def _sampled_timing(values):
     fields = ("inference", "calls_excluding_inference", "write_rtt", "enter_to_ack",
               "ack_to_readback", "final", "optimistic_saving", "optimistic_final")
     result["median_ms"] = {k: median(v[k] for v in values) for k in fields}
+    result["decision_split"] = _decision_split(values)
     result["optimistic_fastest_final_ms"] = min(v["optimistic_final"] for v in values)
     result["optimistic_subsecond_final"] = sum(v["optimistic_final"] < 1000 for v in values)
     result["prior_poll_started_after_1s"] = sum(v["ack_to_prior_read_start"] >= 1000 for v in values)

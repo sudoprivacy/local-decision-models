@@ -129,6 +129,10 @@ def test_sampled_timing_does_not_pool_browser_only_or_drop_unexpected_routes():
     measured = report["sampled_timing"]
     assert measured["turns"] == report["services"]["sampled"] == 2
     assert measured["median_ms"]["final"] == 2410
+    assert measured["decision_split"] == dict(
+        enter_to_decision_median_ms=740, decision_to_ack_median_ms=160,
+        decision_to_final_median_ms=1670, decision_to_final_fastest_ms=1660, decision_to_final_subsecond=0)
+    assert report["budget"]["decision_split"]["decision_to_final_median_ms"] == 3170
     assert report["sampled_readback_budget"]["zero_last_gap_median_final_ms"] == 2130
     assert report["readback_budget"]["turns"] == 4 and report["sampled_readback_budget"]["turns"] == 2
     assert measured["median_ms"]["optimistic_saving"] == 45
@@ -305,3 +309,15 @@ def test_impossible_or_unrecognized_preflight(change):
                     records=[[times, 10, 130, 20, 1500, 6], [35, 136, 20, 1505, 6]])
     with pytest.raises(ValueError, match="preflight"):
         summarize([b], field=evidence)
+
+
+def test_decision_split_measures_each_turn_and_excludes_exactly_one_second():
+    from scripts.report_office_power_overlap import _decision_split
+
+    rows = [dict(enter_to_send=d + 100, decision_to_send=100, enter_to_ack=d + 120, final=d + tail)
+            for d, tail in [(200, 1800), (900, 999), (1300, 1000)]]
+    split = _decision_split(rows)
+    assert split["enter_to_decision_median_ms"] == 900
+    assert split["decision_to_final_median_ms"] == 1000
+    assert split["decision_to_final_subsecond"] == 1
+    assert split["decision_to_ack_median_ms"] == 120
