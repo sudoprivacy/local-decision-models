@@ -443,6 +443,32 @@ def test_direct_milestones_do_not_count_receipt_as_device_progress_or_ack_as_lig
     assert str(video["clock"]) not in json.dumps(result)
 
 
+def test_send_budget_keeps_physical_evidence_separate():
+    batch = pair()
+    row = batch["records"][1]
+    row.update(send=1000, ack=1030)
+    row["trace"][2:4] = [[1030, 0], [1060, 30]]
+    row["dom"]["ackPaint"] = 1050
+    report = milestones([batch])
+    assert report["targets"]["optical_change"]["missing"] == 2
+    assert report["send_budget"] == dict(
+        at_or_past_ack_limit_before_send=2, at_or_past_light_limit_before_send=1,
+        positive_light_margin_count=1, largest_positive_light_margin_ms=120,
+        median_decision_to_send_ms=200, median_decision_limit_exclusive_ms=575,
+    )
+
+
+def test_send_budget_has_no_margin_when_all_sends_are_late():
+    batch = pair()
+    for row in batch["records"]:
+        row.update(send=1600, ack=1610)
+        row["trace"][2:4] = [[1610, 0], [1640, 30]]
+        row["dom"]["ackPaint"] = 1650
+    budget = milestones([batch])["send_budget"]
+    assert budget["largest_positive_light_margin_ms"] is None
+    assert budget["median_decision_limit_exclusive_ms"] == -70
+
+
 def test_legacy_first_read_is_reported_as_rejected_no_invented_start():
     batch = pair()
     batch["records"][1]["trace"][3][1] += 1

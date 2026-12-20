@@ -36,6 +36,27 @@ def _check_ends(row, decision, sent, ack, observed):
         raise ValueError("unmatched gateway events")
 
 
+def _send_budget(events, targets):
+    """Where must time be saved, even before dealing with device latency?
+
+    Keep the downstream cost paired to each request. A deadline minus that
+    cost is an exclusive ceiling, possibly negative. Time left after send
+    cannot establish when a lamp actually changed.
+    """
+    ack = targets["gateway_ack"]["limit_exclusive_ms"]
+    light = targets["optical_change"]["limit_exclusive_ms"]
+    remaining = [light - item["send"] for item in events if item["send"] < light]
+    return dict(
+        at_or_past_ack_limit_before_send=sum(item["send"] >= ack for item in events),
+        at_or_past_light_limit_before_send=len(events) - len(remaining),
+        positive_light_margin_count=len(remaining),
+        largest_positive_light_margin_ms=max(remaining, default=None),
+        median_decision_to_send_ms=median(item["send"] - item["decision"] for item in events),
+        median_decision_limit_exclusive_ms=median(ack - (item["enter_to_ack"] - item["decision"])
+                                                  for item in events),
+    )
+
+
 def summarize(captures, *, optical=None):
     rows, _ = _restored_rows(captures)
     events, clocks, detail_failures = [], set(), 0
@@ -65,8 +86,9 @@ def summarize(captures, *, optical=None):
         events.append(dict(first_progress=timing["progress"], enter_to_ack=ack, decision=decision,
                            send=sent, gateway_rtt=ack - sent, ack_paint=banner, readback=observed,
                            after_ack=observed - ack, final=timing["final"]))
+    targets = _response_targets(rows, events, optical)
     return dict(scope="direct_milestones_only", detailed_timing_rejections=detail_failures,
-                targets=_response_targets(rows, events, optical), server_receipt=admission_summary(rows),
+                targets=targets, server_receipt=admission_summary(rows), send_budget=_send_budget(events, targets),
                 median_ms={k: median(event[k] for event in events) for k in events[0]})
 
 
