@@ -147,6 +147,13 @@ def test_joint_ballot_requires_named_review_and_keeps_the_base_profile_unchanged
     enabled = launch(joint_scene_purpose=True, **scene)
     enabled.remove("--joint-scene-purpose")
     assert enabled == launch(**scene)
+    with pytest.raises(ValueError, match="Joint GDN"):
+        launch(joint_gdn_inputs=True, **scene)
+    with pytest.raises(ValueError, match="booleans"):
+        launch(joint_gdn_inputs=1, joint_scene_purpose=True, **scene)
+    enabled = launch(joint_scene_purpose=True, joint_gdn_inputs=True, **scene)
+    enabled.remove("--joint-gdn-inputs")
+    assert enabled == launch(joint_scene_purpose=True, **scene)
 
 
 def test_named_review_order_is_pinned_and_all_additions_are_read_only(tmp_path, monkeypatch):

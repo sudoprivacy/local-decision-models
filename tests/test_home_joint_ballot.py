@@ -144,6 +144,115 @@ def test_reject_concurrent_or_adapted_mlp_before_swapping(torch_cpu):
     check_idle(layers, adapters)
 
 
+def gdn_block(torch):
+    class Wrapped(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.dense = torch.nn.Linear(4, 8, bias=False)
+            self.scale = 0
+
+        def get_base_layer(self):
+            return self.dense
+
+        def forward(self, x):
+            return self.dense(x) + self.scale * x.repeat(1, 1, 2)
+
+    return SimpleNamespace(
+        input_layernorm=torch.nn.LayerNorm(4).eval(),
+        linear_attn=SimpleNamespace(in_proj_qkv=Wrapped().eval(), in_proj_z=torch.nn.Linear(4, 4).eval()),
+    )
+
+
+def test_gdn_pair_keeps_each_padding_mask_and_adapter(torch_cpu):
+    torch = torch_cpu
+    block = gdn_block(torch)
+    attn = block.linear_attn
+    inputs = [
+        (torch.randn(2, 3, 4), {"attention_mask": torch.tensor([[0, 1, 1], [1, 1, 1]])}),
+        (torch.randn(1, 5, 4), {}),
+    ]
+
+    def mask(x, m):
+        return x if m is None else x * m.unsqueeze(-1)
+
+    def project():
+        for scale, (x, kw) in enumerate(inputs, 1):
+            attn.in_proj_qkv.scale = scale
+            y = mask(block.input_layernorm(x), kw.get("attention_mask"))
+            yield attn.in_proj_qkv(y), attn.in_proj_z(y)
+
+    with torch.inference_mode():
+        expected = list(project())
+        checks = []
+        with joint._gdn_inputs(torch, block, *inputs, mask, checks):
+            actual = list(project())
+        assert checks and torch.stack(checks).all()
+        for a, b in zip(expected, actual, strict=True):
+            torch.testing.assert_close(a, b)
+        assert all("forward" not in vars(m) for m in (block.input_layernorm, *joint._gdn_bases(torch, attn)))
+
+
+@pytest.mark.parametrize("fault", ["shape", "omitted", "duplicate", "interrupted", "hook", "values"])
+def test_gdn_rejects_drift_and_restores_scoped_overrides(torch_cpu, fault):
+    torch = torch_cpu
+    block = gdn_block(torch)
+    x = torch.randn(1, 3, 4)
+    attn = block.linear_attn
+    bases = joint._gdn_bases(torch, attn)
+    if fault == "hook":
+        attn.in_proj_z.register_forward_pre_hook(lambda *args: None)
+    checks = []
+    with torch.inference_mode(), pytest.raises(RuntimeError):
+        with joint._gdn_inputs(torch, block, (x, {}), (x, {}), lambda y, _: y, checks):
+            for _ in range(2):
+                y = block.input_layernorm(x)
+                attn.in_proj_qkv(y[:, :1] if fault == "shape" else y)
+                if fault == "interrupted":
+                    raise RuntimeError("interrupted")
+                if fault != "omitted":
+                    attn.in_proj_z(y + 1 if fault == "values" else y)
+            if fault == "duplicate":
+                attn.in_proj_z(y)
+        joint._verify_inputs(torch, checks)
+    assert all("forward" not in vars(m) for m in (block.input_layernorm, *bases))
+
+
+def test_gdn_drift_discards_both_readouts_and_allows_clean_retry(torch_cpu):
+    torch = torch_cpu
+
+    class Block(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            tiny = gdn_block(torch)
+            self.input_layernorm = tiny.input_layernorm
+            self.linear_attn = tiny.linear_attn
+            self.mlp = torch.nn.ReLU()
+
+        def forward(self, x, *, drift):
+            y = self.input_layernorm(x)
+            qkv = self.linear_attn.in_proj_qkv(y)
+            z = self.linear_attn.in_proj_z(y + 1 if drift else y)
+            return x + self.mlp(qkv[..., :4] + z)
+
+    block = Block().eval()
+    left, right = torch.randn(1, 2, 4), torch.randn(2, 3, 4)
+
+    @torch.inference_mode()
+    def run(x, drift=False):
+        return block(x, drift=drift)
+
+    def pair(drift):
+        return joint._interleave(torch, [block], [[]], lambda: run(left), lambda: run(right, drift),
+                                 timeout=1, gdn_mask=lambda y, _: y)
+
+    with pytest.raises(RuntimeError, match="GDN input changed"):
+        pair(True)
+    modules = (block, block.mlp, block.input_layernorm, *joint._gdn_bases(torch, block.linear_attn))
+    assert all("forward" not in vars(m) for m in modules)
+    assert not any(t.name == "lamp-direction" for t in threading.enumerate())
+    torch.testing.assert_close(pair(False), (run(left), run(right)))
+
+
 def test_timeout_while_other_lane_still_loading(torch_cpu):
     import time
 

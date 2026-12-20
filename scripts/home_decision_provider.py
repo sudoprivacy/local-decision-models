@@ -403,6 +403,10 @@ class Scorer:
             member_path = getattr(self.args, "member_adapter", None)
             extra = {"scene_intent_path": scene_path} if scene_path is not None else {}
             self.room_adapters = RoomAdapters(engine.model, purpose_path, member_path, **extra)
+            if getattr(self.args, "joint_gdn_inputs", False):
+                from home_joint_ballot import enable_gdn_inputs
+
+                enable_gdn_inputs(self.room_adapters)
             if member_path:
                 engine.max_batch_size = 4
         if getattr(self.args, "choice_readout", False):
@@ -1394,6 +1398,8 @@ def main():
                         help="Experimentally share unadapted MLPs for named single-lamp votes.")
     parser.add_argument("--joint-scene-purpose", action="store_true",
                         help="Pair scene intent and request purpose on correlated office model calls.")
+    parser.add_argument("--joint-gdn-inputs", action="store_true",
+                        help="Share only dense GDN input projections across the two independent ballots.")
     parser.add_argument("--score-room-reads-together", action="store_true",
                         help="Rank all registered read targets in a single V4 target vote after read intent.")
     read_format = parser.add_mutually_exclusive_group()
@@ -1450,6 +1456,8 @@ def main():
     if args.joint_scene_purpose and not (args.joint_named_power and args.named_lamp_review and args.power_veto
                                          and args.scene_intent_adapter and args.purpose_adapter):
         parser.error("--joint-scene-purpose requires both adapters and complete named lamp review")
+    if args.joint_gdn_inputs and not args.joint_scene_purpose:
+        parser.error("--joint-gdn-inputs requires paired scene and named lamp scoring")
     if args.ground_room_kelvin and not args.score_request_purpose:
         parser.error("--ground-room-kelvin requires --score-request-purpose")
     if args.idle_seconds < 0:

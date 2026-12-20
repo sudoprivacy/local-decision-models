@@ -1,4 +1,4 @@
-"""Share only the unadapted feed-forward computation of two local 9B votes.
+"""Share unadapted feed-forward work and optional dense input projections of two 9B votes.
 
 The UnixStreamServer runs one request at a time. Swift builds the two attention
 masks and scores the two heads independently. Only one lane executes decoder
@@ -13,6 +13,7 @@ import time
 import weakref
 from contextlib import ExitStack, contextmanager
 from functools import wraps
+from pathlib import Path
 from queue import Empty, Queue
 
 _exclusive = threading.Lock()
@@ -132,7 +133,91 @@ def _forward(module, replacement):
         del module.forward
 
 
-def _combine(torch, block, original, adapted, left, right, roles):
+def enable_gdn_inputs(adapters):
+    """Check the exact decoder that normalizes and masks both projection inputs."""
+    import torch
+    from compare_room_prefix import _SOURCE
+    from transformers.models.qwen3_5 import modeling_qwen3_5 as module
+
+    if hashlib.sha256(Path(module.__file__).read_bytes()).hexdigest() != _SOURCE:
+        raise ValueError("Unverified Qwen3.5 input projection path")
+    blocks = adapters.model.get_base_model().model.language_model.layers
+    linear = [b for b in blocks if hasattr(b, "linear_attn")]
+    if len(blocks) != 32 or len(linear) != 24:
+        raise ValueError("Unexpected GDN layer layout")
+    for block in linear:
+        if (type(block) is not module.Qwen3_5DecoderLayer
+                or type(block.linear_attn) is not module.Qwen3_5GatedDeltaNet):
+            raise ValueError("Unexpected GDN implementation")
+        _gdn_bases(torch, block.linear_attn)
+    adapters.gdn_mask = module.apply_mask_to_padding_states
+
+
+def _gdn_bases(torch, attention):
+    # Keep PEFT wrappers live on both paths. The dense weight under the
+    # wrapper is shared, but each lane must still run its own LoRA update.
+    bases = []
+    for projection in (attention.in_proj_qkv, attention.in_proj_z):
+        base = projection.get_base_layer() if hasattr(projection, "get_base_layer") else projection
+        if (type(base) is not torch.nn.Linear or base.training or "forward" in vars(base)
+                or base._forward_hooks or base._forward_pre_hooks):
+            raise RuntimeError("Expected an unmodified dense GDN base")
+        bases.append(base)
+    return bases
+
+
+@contextmanager
+def _gdn_inputs(torch, block, left, right, mask, checks):
+    if mask is None or not hasattr(block, "linear_attn"):
+        yield
+        return
+    norm = block.input_layernorm
+    bases = _gdn_bases(torch, block.linear_attn)
+    lanes = (left, right)
+    raw = [lane[0] for lane in lanes]
+    normalized = [norm(x) for x in raw]
+    inputs = [mask(x, lane[1].get("attention_mask")) for x, lane in zip(normalized, lanes, strict=True)]
+    flat = [x.flatten(0, 1) for x in inputs]
+    joined = torch.cat(flat)
+    pending = []
+    seen = [None, None]
+
+    def consume(expected, outputs):
+        calls = list(enumerate(zip(expected, outputs, strict=True)))
+        pending.append(calls)
+
+        def forward(x):
+            if not calls:
+                raise RuntimeError("Duplicate GDN input")
+            index, (ref, out) = calls.pop(0)
+            if x.shape != ref.shape or x.dtype != ref.dtype or x.device != ref.device:
+                raise RuntimeError("Invalid GDN input layout")
+            last = seen[index]
+            if x is not ref and not (last is not None and x is last[0] and ref is last[1]):
+                # Verify masked copies on-device. Check the combined result
+                # once per pair rather than synchronizing after every layer.
+                checks.append(torch.eq(x, ref).all())
+                seen[index] = x, ref
+            return out
+        return forward
+
+    with ExitStack() as stack:
+        stack.enter_context(_forward(norm, consume(raw, normalized)))
+        for base in bases:
+            pair = base(joined).split([x.size(0) for x in flat], 0)
+            outputs = [y.view(*x.shape[:2], -1) for x, y in zip(inputs, pair, strict=True)]
+            stack.enter_context(_forward(base, consume(inputs, outputs)))
+        yield
+        if any(pending):
+            raise RuntimeError("Incomplete GDN projections")
+
+
+def _verify_inputs(torch, checks):
+    if checks and not torch.stack(checks).all().item():
+        raise RuntimeError("GDN input changed during paired scoring")
+
+
+def _combine(torch, block, original, adapted, left, right, roles, *, gdn_mask=None, checks=None):
     # The pinned Qwen block adds its MLP output exactly once to the residual.
     # Keep the original two attention paths, including their separate adapters.
     features = []
@@ -141,7 +226,7 @@ def _combine(torch, block, original, adapted, left, right, roles):
         features.append(hidden)
         return torch.zeros_like(hidden)
 
-    with _forward(block.mlp, capture):
+    with _gdn_inputs(torch, block, left, right, gdn_mask, checks), _forward(block.mlp, capture):
         if any(module.active_adapters != [roles[0]] for module in adapted):
             raise RuntimeError("unexpected adapter")
         a = original(left[0], **left[1])
@@ -162,7 +247,7 @@ def _combine(torch, block, original, adapted, left, right, roles):
     return a + x.view_as(a), b + y.view_as(b)
 
 
-def _interleave(torch, blocks, roles, left, right, *, timeout, names=("member", "default")):
+def _interleave(torch, blocks, roles, left, right, *, timeout, names=("member", "default"), gdn_mask=None):
     """The calling thread owns the first head. Release it only after restoring that head."""
     submit, ready = Queue(), Queue()
     owner = threading.current_thread()
@@ -170,6 +255,7 @@ def _interleave(torch, blocks, roles, left, right, *, timeout, names=("member", 
     stopped = threading.Event()
     result = []
     errors = []
+    checks = []
     completed = 0
 
     def wait(channel):
@@ -221,7 +307,8 @@ def _interleave(torch, blocks, roles, left, right, *, timeout, names=("member", 
             expected, hidden, params = wait(submit)
             if index != expected or index != completed:
                 raise RuntimeError("mismatched layer order")
-            a, b = _combine(torch, block, original, roles[index], (hidden, params), (x, kw), names)
+            a, b = _combine(torch, block, original, roles[index], (hidden, params), (x, kw), names,
+                            gdn_mask=gdn_mask, checks=checks)
             completed += 1
             ready.put(a)
             return b
@@ -241,6 +328,7 @@ def _interleave(torch, blocks, roles, left, right, *, timeout, names=("member", 
                 worker.join()
         if errors or completed != len(blocks) or len(result) != 1:
             raise RuntimeError("incomplete joint scoring")
+        _verify_inputs(torch, checks)
         return first, result[0]
 
 
@@ -307,7 +395,7 @@ def _score_roles(engine, adapters, first_rows, other_rows, score, names):
                 return score(engine, other_rows)[0]
 
         first, second = _interleave(torch, blocks, roles, lambda: score(engine, first_rows)[0],
-                                    direction, timeout=6, names=names)
+                                    direction, timeout=6, names=names, gdn_mask=getattr(adapters, "gdn_mask", None))
         if (adapters.active != first_role or model.active_adapters != [first_role]
                 or len(first) != len(first_rows) or len(second) != len(other_rows)):
             raise RuntimeError("invalid joint readout")
