@@ -132,7 +132,7 @@ def device(config, *args, run_command=None, preflight_ms=None):
                             and max(preflight_ms["names"], preflight_ms["probe"]) <= preflight_ms["both"]):
                         # The first two spans overlap. All four are diagnostics only.
                         samples[0]["preflight_ms"] = preflight_ms
-                    elif (absolute and isinstance(samples[0], dict) and samples[0].get("event") == "read"
+                    elif (absolute and isinstance(samples[0], dict) and samples[0].get("event") in ("read", "signed_baseline")
                           and isinstance(preflight_ms, dict)
                           and preflight_ms.keys() == {"prepared_identity", "both", "to_worker"}
                           and preflight_ms["prepared_identity"] is True
@@ -667,18 +667,24 @@ def power_handlers(worker, read, on_ack, *, identity=None, message=None, active=
     probe = finished = checked = None
     elapsed = {}
 
-    def combine(target, advice):
+    def combine(target, advice, baseline=None):
         nonlocal probe, finished, checked
         if identity is None or not identity.enabled(joint=True):
             return False
         started = time.perf_counter()
         pair = identity.claim(message, target, active)
+        if not pair and baseline is not None and identity.prepare(message, active):
+            # A missing/expired speculative hint must not disable a normal turn.
+            # This is still before any reservation. Never retry a device command.
+            pair = identity.claim(message, target, active)
         if not pair:
             return False
         reader, probe = pair
-        # Pass no device state. The worker must see the identical gateway and
-        # revalidate the signed name on its own live, locked observation.
+        # The worker independently checks the name and the complete lamp
+        # state on the same gateway under the physical lock before writing.
         checked = {"host": reader.host, "advice": advice}
+        if baseline is not None:
+            checked["baseline"] = baseline
         finished = time.perf_counter()
         elapsed.update(prepared_identity=True, both=round(1000 * (finished - started)))
         return True
@@ -720,7 +726,7 @@ def absolute_lamp_turn(config, request, call_device, still_enrolled, read=None):
     from site_lamp_status import named_lamps
 
     required = {"actor", "thread", "message", "text", "advice"}
-    if (not isinstance(request, dict) or request.keys() - {"target_handle"} != required
+    if (not isinstance(request, dict) or request.keys() - {"target_handle", "baseline"} != required
             or not config.get("web_score_key_file") or config.get("grant_mode") != "repeatable"
             or any(request[k] != config[k] for k in ("actor", "thread"))
             or not isinstance(request["text"], str) or not 1 <= len(request["text"]) <= 1500
@@ -754,7 +760,19 @@ def absolute_lamp_turn(config, request, call_device, still_enrolled, read=None):
     if goal is before and action != "keep":
         raise PermissionError("Power action conflicts with its signed observation")
     lookup = {**target, "interface": config.get("interface"), "read_nodes": [target]}
-    if not (goal is not before and isinstance(read, LampObservation) and read.combine(lookup, advice)):
+    baseline = request.get("baseline")
+    if "baseline" in request:
+        from lamp_score_receipt import verify_lamp_baseline
+
+        try:
+            verify_lamp_baseline(config["web_score_key_file"], context, advice, baseline)
+        except (ValueError, TypeError, OverflowError, KeyError) as error:
+            raise PermissionError("Invalid signed lamp baseline") from error
+        if goal is before:
+            raise PermissionError("A baseline requires a power change")
+    if not (goal is not before and isinstance(read, LampObservation) and read.combine(lookup, advice, baseline)):
+        if baseline is not None:
+            raise PermissionError("No prepared registered lamp reader")
         rows = (read or named_lamps)(lookup)["lamps"]
         if len(rows) != 1 or rows[0]["name"] != name or rows[0]["bound"] is not True or rows[0]["online"] is not True:
             raise PermissionError("Model target differs from the enrolled lamp")

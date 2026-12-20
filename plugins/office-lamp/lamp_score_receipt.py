@@ -326,3 +326,55 @@ def verify_room_kelvin(key_file, advice, context, text):
     if not match or not whole_amount or Decimal(match[1].replace(",", "")) != advice["goal"]:
         raise ValueError("Selected Kelvin literal differs from the signed goal")
     return advice
+
+
+_BASELINE_DOMAIN = b"residential.named-lamp.baseline.v1\0"
+
+
+def validate_lamp_sample(body, advice):
+    from datetime import UTC, datetime
+
+    if not isinstance(body, dict) or set(body) != {"score", "observed_at", "brightness", "kelvin"}:
+        raise ValueError("Incomplete lamp baseline")
+    if (body["score"] != advice["signature"] or type(body["brightness"]) is not int
+            or not 1 <= body["brightness"] <= 100 or type(body["kelvin"]) is not int
+            or not 2700 <= body["kelvin"] <= 6500 or not isinstance(body["observed_at"], str)):
+        raise ValueError("Invalid lamp baseline")
+    when = datetime.fromisoformat(body["observed_at"])
+    # Both clocks are on the office host. Reject a future sample or one
+    # taken after the score. The score timestamp is truncated to seconds.
+    if (when.tzinfo is None or not 0 <= (datetime.now(UTC) - when).total_seconds() <= 2
+            or when.timestamp() >= advice["issued_at"] + 1):
+        raise ValueError("Invalid lamp observation time")
+
+
+def bind_observation(key_file, room, advice):
+    """Called by the trusted scorer on its original room input, never on model output fields."""
+    name = advice["lamp_name"]
+    context = advice["receipt_context"]
+    verify_named(key_file, advice, context, name)
+    binding = room["lamp_bindings"][name]
+    handle = binding.get("target_handle")
+    row, = [device for device in room["devices"] if device.get("display_name") == name]
+    if (row["product_type"] != 3 or row["online"] is not True or binding["bound"] is not True
+            or row["state"]["power"] is not advice["power_before"]
+            or advice["model_action"] != ("turn_off" if advice["power_before"] else "turn_on")
+            or (handle is None and (not isinstance(context, str) or row.get("demo_lamp") is not True))
+            or (handle is not None and (not isinstance(context, list) or len(context) != 2 or context[1] != handle))):
+        raise ValueError("Lamp does not match the scored observation")
+    body = dict(score=advice["signature"], observed_at=room["observed_at"],
+                brightness=row["state"]["brightness_percent"], kelvin=row["state"]["color_temperature_kelvin"])
+    validate_lamp_sample(body, advice)
+    return body, signature(key_file, body, _BASELINE_DOMAIN)
+
+
+def verify_lamp_baseline(key_file, context, advice, signed):
+    verify_named(key_file, advice, context, advice["lamp_name"])
+    if not isinstance(signed, (list, tuple)) or len(signed) != 2:
+        raise ValueError("Malformed lamp observation")
+    body, tag = signed
+    validate_lamp_sample(body, advice)
+    if (not isinstance(tag, str) or not tag.isascii()
+            or not hmac.compare_digest(signature(key_file, body, _BASELINE_DOMAIN), tag)):
+        raise ValueError("Invalid lamp baseline signature")
+    return body

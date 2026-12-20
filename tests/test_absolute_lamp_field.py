@@ -1420,3 +1420,280 @@ def test_rejected_observation_never_retires_a_possible_write(office, monkeypatch
                                 "a" * 64, "b" * 64, False, True)
     with sqlite3.connect(directory / "state/trials.sqlite") as db:
         assert db.execute("SELECT phase, attempts, ack FROM trials").fetchall() == [(phase, attempts, ack)]
+
+
+@pytest.fixture
+def baseline_bridge(office, tmp_path, monkeypatch):
+    """Real HTTP handler, private pipes and pinned native module. Only discovery and the LAN are fake."""
+    import threading
+    from http.server import HTTPServer
+    from types import SimpleNamespace
+
+    import field_cli
+    from site_field_process import NAMED_LAMP_RELEASE, NativeFieldProcess
+    from site_lamp_turn import Handler, PowerIdentity
+
+    gateway, _, legacy, _ = office
+    registration = tmp_path / "test-site.json"
+    cli = tmp_path / "field_cli.py"
+    root = Path(__file__).resolve().parents[1]
+    archive = os.environ["LDM_NAMED_FIELD_ARCHIVE"]
+    cli.write_text("""
+import importlib.util, sys
+from pathlib import Path
+root, project = Path(__file__).parent, Path(PROJECT)
+sys.path[:0] = [str(project / folder) for folder in
+                ("packaging/office-windows", "scripts", "plugins/office-lamp", "src")]
+import field_cli, site_lamp_status
+from ldm.yeelight import YeelightReader
+spec = importlib.util.spec_from_file_location("ldm.reviewed_field", root / "lamp_control.py")
+field = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(field)
+field._policy_directory = lambda: root / "policy"
+
+class Monitor:
+    def __init__(self, config, **kwargs):
+        self.config = config
+    def __enter__(self): return self
+    def __exit__(self, *args): pass
+    def reader(self): return YeelightReader("127.0.0.1", PORT)
+    def prepare_power_reader(self): return (None, None, self.reader())
+    def consume_power_reader(self, prepared):
+        if (root / "fail-second-check").exists():
+            self.consumed = getattr(self, "consumed", 0) + 1
+            if self.consumed == 2:
+                raise ValueError("expired second identity probe")
+        return prepared[2]
+
+site_lamp_status.RegisteredGatewayMonitor = Monitor
+sys.exit(field_cli.serve(field, Path(sys.argv[1]), sys.argv[2], Path(sys.argv[-1])))
+""".replace("PROJECT", repr(str(root))).replace("PORT", str(gateway.address[1])), encoding="utf-8")
+    cmd = [sys.executable, "-B", str(cli), archive, NAMED_LAMP_RELEASE]
+    config = {**legacy.config, "lamp_cli": cmd, "environment": "office"}
+    registration.write_text(json.dumps(config, default=str))
+    cfg = json.loads(registration.read_bytes())
+    scope = field_cli.registration_scope(cfg)
+    for name, version in (("transport", "ordered"), ("identity", "udp-joint"), ("baseline", "baseline")):
+        (tmp_path / f"lamp-{name}.txt").write_bytes(f"{version}-v1 {scope}".encode())
+    events = []
+    answer = gateway.respond
+
+    def capture(req):
+        events.append((req["method"], req.get("params", {}).get("id")))
+        return answer(req)
+
+    monkeypatch.setattr(gateway, "respond", capture)
+    with NativeFieldProcess(cmd, registration) as worker, HTTPServer(("127.0.0.1", 0), Handler) as server:
+        monitor = SimpleNamespace(config=cfg["target"], prepare_power_reader=gateway.reader,
+                                  consume_power_reader=lambda reader: reader)
+
+        server.config_path, server.enrollment, server.environment = registration, cfg, "office"
+        server.field_worker, server.stop_directory = worker, None
+        server.auth = b"Bearer test-service"
+        server.call_device = server.read_named_lamps = lambda *args: pytest.fail("Unregistered fallback")
+        server.power_identity = PowerIdentity(worker, monitor, registration, cfg)
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+        thread.start()
+        try:
+            assert worker.probe_while_reading(lambda _: None, None)[1]  # Warm only the private pipe.
+            yield server, cfg, gateway, events
+        finally:
+            server.shutdown()
+            thread.join(timeout=2)
+
+
+def baseline_request(cfg, gw, msg, goal):
+    from datetime import UTC, datetime
+
+    from lamp_score_receipt import NAMED_LAMP, bind_observation, lamp_context, sign
+
+    node = gw.nodes[0]
+    name, params = node["n"], node["params"]
+    assert params["p"] is not goal
+    text = "打开测试灯" if goal else "关闭测试灯"
+    key = cfg["web_score_key_file"]
+    score = dict(mode="advice", model="home-decision-9b", executed=False, lamp_name=name, power_before=not goal,
+                 model_action="turn_on" if goal else "turn_off", inference_ms=19)
+    context = lamp_context(cfg["actor"], cfg["thread"], msg, text)
+    advice = sign(key, score, context, NAMED_LAMP)
+    state = dict(power=params["p"], brightness_percent=params["l"], color_temperature_kelvin=params["ct"])
+    row = dict(display_name=name, product_type=3, demo_lamp=True, online=True, state=state)
+    room = dict(lamp_bindings={name: {"bound": True}}, devices=[row], absolute_lamp_power=True,
+                observed_at=datetime.now(UTC).isoformat(timespec="milliseconds"))
+    return dict(actor=cfg["actor"], thread=cfg["thread"], text=text, message=msg, advice=advice,
+                baseline=list(bind_observation(key, room, advice))), room
+
+
+def post_power(server, body):
+    import http.client
+    with contextlib.closing(http.client.HTTPConnection(*server.server_address, timeout=8)) as conn:
+        conn.request("POST", "/absolute-lamp-turn", json.dumps(body).encode(),
+                     {"Authorization": "Bearer test-service", "Content-Type": "application/json",
+                      "X-Office-Observe-Power": "1"})
+        response = conn.getresponse()
+        ack = response.getheader("X-Office-Power-Ack")
+        raw = response.read()
+        return response.status, ack, json.loads(raw) if response.status == 200 else {}
+
+
+def test_signed_lamp_http_native_pipe_and_replay(baseline_bridge):
+    from report_office_lamp_latency import report
+
+    server, config, gateway, events = baseline_bridge
+    topology, full, one = ("gateway_get.topology", None), ("gateway_get.node", 0), ("gateway_get.node", 101)
+    for msg, goal in [("first", True), ("second", False)]:
+        events.clear()
+        if goal:
+            assert server.power_identity.prepare(msg, lambda: True)
+        req, _ = baseline_request(config, gateway, msg, goal)
+        status, ack, receipt = post_power(server, req)
+        assert (status, ack) == (200, "1"), receipt
+        assert receipt["gateway_ack"] is receipt["executed"] is True
+        assert receipt["power_after"] is gateway.nodes[0]["params"]["p"] is goal
+        assert len(events) == 5 and events[:2] == [topology, full]
+        assert events[2][0] == "gateway_set.prop" and set(events[3:]) == {topology, one}
+        events.clear()
+        assert post_power(server, req) == (200, None, receipt)
+        assert len(events) == 2 and set(events) == {topology, full}
+    assert gateway.mock_commands_sent == 2
+    report_data = report(Path(config["ledger"]))
+    assert report_data["acknowledged"] == 2 and report_data["excluded"] == 0
+    assert report_data["initial_read_ms"] is None and report_data["baseline_verify_ms"]["n"] == 2
+    assert report_data["pre_send_recheck_ms"]["n"] == report_data["post_ack_read_ms"]["n"] == 2
+
+
+@pytest.mark.parametrize("fault", ["tag", "age", "wrong_turn", "no_marker", "no_probe", "power", "kelvin", "name",
+                                   "offline", "duplicate", "brightness", "expired_grant", "revoke_at_read"])
+def test_signed_lamp_bridge_fails_before_send(baseline_bridge, fault, tmp_path, monkeypatch):
+    from datetime import UTC, datetime, timedelta
+
+    from lamp_score_receipt import signature
+
+    server, cfg, gw, events = baseline_bridge
+    req, _ = baseline_request(cfg, gw, "before", True)
+    if fault == "tag":
+        req["baseline"][1] = "0" * 64
+    if fault == "age":
+        req["baseline"][0]["observed_at"] = (datetime.now(UTC) - timedelta(seconds=4)).isoformat()
+        req["baseline"][1] = signature(cfg["web_score_key_file"], req["baseline"][0],
+                                      b"residential.named-lamp.baseline.v1\0")
+    if fault == "wrong_turn":
+        req["advice"] = baseline_request(cfg, gw, "different", True)[0]["advice"]
+        req["message"] = "different"
+    if fault == "no_marker":
+        (tmp_path / "lamp-baseline.txt").write_bytes(b"wrong registration")
+    if fault == "no_probe":
+        server.power_identity.claim = lambda *args: None
+    if fault == "power":
+        gw.nodes[0]["params"]["p"] = True
+    if fault == "brightness":
+        gw.nodes[0]["params"]["l"] += 1
+    if fault == "kelvin":
+        gw.nodes[0]["params"]["ct"] += 1
+    if fault == "offline":
+        gw.nodes[0]["o"] = False
+    if fault == "name":
+        gw.nodes[0]["n"] = "另一盏灯"
+    if fault == "duplicate":
+        gw.nodes[1]["n"] = gw.nodes[0]["n"]
+    if fault == "expired_grant":
+        server.config_path.write_text(json.dumps({**cfg, "expires_at": 0}))
+    if fault == "revoke_at_read":
+        answer = gw.respond
+
+        def revoke(request):
+            if request["method"] == "gateway_get.node":
+                (tmp_path / "lamp-baseline.txt").write_bytes(b"revoked")
+            return answer(request)
+
+        monkeypatch.setattr(gw, "respond", revoke)
+    status, ack, result = post_power(server, req)
+    assert status == 403 or status == 200 and result["status"] == "pending_reconciliation"
+    assert ack is None and not result.get("executed") and gw.mock_commands_sent == 0
+    assert all(method.startswith("gateway_get.") for method, _ in events)
+
+
+def test_candidate_plugin_http_to_resident_field(baseline_bridge, tmp_path):
+    """Use the candidate web checkout and its own MossWork runtime against a disposable loopback service."""
+    python = os.environ.get("LDM_MOSSWORK_PYTHON")
+    folder = os.environ.get("LDM_OFFICE_LAMP_PLUGIN")
+    if not (python and folder):
+        pytest.skip("Set LDM_MOSSWORK_PYTHON and LDM_OFFICE_LAMP_PLUGIN for paired web/field acceptance")
+    server, cfg, gateway, events = baseline_bridge
+    port = server.server_port
+    status = tmp_path / "LocalDecisionModels" / "OfficeGateway"
+    status.mkdir(parents=True)
+    (status / "status.json").write_text(json.dumps({
+        **cfg["target"], "actor": cfg["actor"], "thread": cfg["thread"],
+        "status_key_file": cfg["owner_token_file"], "port": port,
+    }))
+    policy = dict(actor=cfg["actor"], thread=cfg["thread"], service_key="test-service",
+                  host="127.0.0.1", port=port, web_score_key_file=cfg["web_score_key_file"],
+                  status=dict(host="127.0.0.1", port=port, service_key=Path(cfg["owner_token_file"]).read_text()),
+                  room_lamp_control=True)
+    binding = tmp_path / "binding.json"
+    binding.write_text(json.dumps(policy))
+    env = dict(os.environ, MOSSWORK_LAMP_BINDING=str(binding), LOCALAPPDATA=str(tmp_path), PYTHONUTF8="1")
+    code = """
+import importlib.util, json, sys, os
+from pathlib import Path
+from types import SimpleNamespace
+
+folder = Path(os.environ["LDM_OFFICE_LAMP_PLUGIN"])
+spec = importlib.util.spec_from_file_location("web_fixture", folder / "main.py", submodule_search_locations=[str(folder)])
+plugin = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = plugin
+spec.loader.exec_module(plugin)
+policy = plugin._load_binding()
+# Only eligibility is injected: production markers deliberately require a fixed port.
+plugin._baseline_enabled = lambda p: p == policy
+progress = []
+request = SimpleNamespace(runtime=SimpleNamespace(stream_writer=progress.append))
+print("ready", flush=True)
+for line in sys.stdin:
+    msg, text, goal, room = json.loads(line)
+    result = dict(mode="advice", model="home-decision-9b", executed=False, inference_ms=19,
+                  action="turn_on" if goal else "turn_off")
+    progress.clear()
+    reply = plugin.room_power_turn(request, policy, msg, text, [], room, room["devices"][0], result, goal, {}, direct=True)
+    message = reply.result[0]
+    print(json.dumps([progress, message.additional_kwargs.get("room_power_event"), message.content]), flush=True)
+"""
+    with subprocess.Popen([python, "-B", "-u", "-c", code], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          encoding="utf-8", creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as child:
+        try:
+            assert child.stdout.readline().strip() == "ready"
+            for msg, goal in [("one", True), ("two", False)]:
+                req, room = baseline_request(cfg, gateway, msg, goal)
+                events.clear()
+                child.stdin.write(json.dumps([msg, req["text"], goal, room]) + "\n")
+                child.stdin.flush()
+                progress, event, content = json.loads(child.stdout.readline())
+                assert progress == [{"kind": "device_progress", "stage": "power_ack"}], content
+                assert event[0] == "power" and event[2:] == [not goal, goal]
+                assert len(events) == 5 and events[2][0] == "gateway_set.prop"
+                assert gateway.nodes[0]["params"]["p"] is goal
+                assert '"status": "power_observed"' in content
+        finally:
+            child.stdin.close()
+            child.wait(timeout=10)
+    assert child.returncode == 0 and gateway.mock_commands_sent == 2
+
+
+def test_expired_second_probe_keeps_replay_closed_but_allows_the_next_turn(baseline_bridge, tmp_path):
+    server, cfg, gw, events = baseline_bridge
+    req, _ = baseline_request(cfg, gw, "expired-reader", True)
+    failure = tmp_path / "fail-second-check"
+    failure.touch()
+    status, ack, result = post_power(server, req)
+    assert status == 200 and ack is None and result["executed"] is None
+    assert not events
+    failure.unlink()
+    assert post_power(server, req)[1] is None and gw.mock_commands_sent == 0
+    with sqlite3.connect(tmp_path / "policy/state/trials.sqlite") as db:
+        assert db.execute("SELECT phase, attempts FROM trials").fetchall() == [("superseded", 0)]
+    for msg, goal in [("fresh", True), ("restore", False)]:
+        req, _ = baseline_request(cfg, gw, msg, goal)
+        status, ack, result = post_power(server, req)
+        assert (status, ack, result["power_after"]) == (200, "1", goal)
+    assert gw.mock_commands_sent == 2 and gw.nodes[0]["params"]["p"] is False

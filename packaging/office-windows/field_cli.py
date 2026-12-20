@@ -46,6 +46,52 @@ class LampNameMismatch(ValueError):
     """The live gateway did not confirm the signed lamp selection."""
 
 
+def _lamp_selection(reader, policy, enrollment, evidence, args, active):
+    """Validate the resident worker's exact registration, reader and command."""
+    handle = args[1] if len(args) == 7 and args[0] == "--target" else None
+    command = args[2:] if handle is not None else args
+    target = enrollment["target"] if handle is None else enrollment["additional_lamps"][handle]
+    advice = evidence["advice"]
+    context = advice["receipt_context"]
+    scope = hashlib.sha256(json.dumps(context, separators=(",", ":")).encode()).hexdigest()
+    if (not active() or not reader.host or reader.host != evidence["host"]
+            or policy.gateway_identity != target["gateway_identity"] or policy.node_id != target["node_id"]
+            or policy.room_id != target["room_id"] or target["product_type"] != 3
+            or (handle is None and not isinstance(context, str))
+            or (handle is not None and not (isinstance(context, list) and len(context) == 2 and context[1] == handle))
+            or command[0] != "set-power" or command[1] == command[2] or command[4] != scope
+            or advice["power_before"] is not (command[1] == "on")
+            or advice["model_action"] != "turn_" + command[2]):
+        raise LampNameMismatch("Registration or decision differs from the lamp selection")
+    return target, advice, context
+
+
+class SignedLampBaseline:
+    """An authenticated input to the reservation, never a replacement for the last live check."""
+
+    def __init__(self, field, enrollment, evidence, args, active):
+        self.field = field
+        self.enrollment, self.evidence, self.args, self.active = enrollment, evidence, args, active
+
+    def initial(self, reader, policy):
+        from compare_lamp_baseline import read_baseline
+
+        _, advice, context = _lamp_selection(reader, policy, self.enrollment, self.evidence, self.args, self.active)
+        return read_baseline(self.field, self.enrollment["web_score_key_file"], context, advice, self.evidence["baseline"])
+
+    def final(self, reader, policy, native):
+        from absolute_lamp import FinalObservationRejected
+        from compare_lamp_baseline import final_read
+
+        try:
+            target, advice, context = _lamp_selection(reader, policy, self.enrollment, self.evidence, self.args, self.active)
+        except (KeyError, TypeError, ValueError, OSError) as error:
+            raise FinalObservationRejected("Lamp identity changed") from error
+        return final_read(reader, policy, native, target=target, advice=advice,
+                          key_file=self.enrollment["web_score_key_file"], context=context,
+                          active=self.active, signed=self.evidence["baseline"])
+
+
 class NamedLampRead:
     """One in-lock room observation for name resolution and native baseline validation."""
 
@@ -53,21 +99,7 @@ class NamedLampRead:
         from lamp_score_receipt import verify_named
         from site_lamp_status import named_lamp_rows, room_collections
 
-        handle = args[1] if len(args) == 7 and args[0] == "--target" else None
-        command = args[2:] if handle is not None else args
-        target = enrollment["target"] if handle is None else enrollment["additional_lamps"][handle]
-        advice = evidence["advice"]
-        context = advice["receipt_context"]
-        scope = hashlib.sha256(json.dumps(context, separators=(",", ":")).encode()).hexdigest()
-        if (not active() or not reader.host or reader.host != evidence["host"]
-                or policy.gateway_identity != target["gateway_identity"] or policy.node_id != target["node_id"]
-                or policy.room_id != target["room_id"] or target["product_type"] != 3
-                or (handle is None and not isinstance(context, str))
-                or (handle is not None and not (isinstance(context, list) and len(context) == 2 and context[1] == handle))
-                or command[0] != "set-power" or command[1] == command[2] or command[4] != scope
-                or advice["power_before"] is not (command[1] == "on")
-                or advice["model_action"] != "turn_" + command[2]):
-            raise LampNameMismatch("Registration or decision differs from the lamp selection")
+        target, advice, context = _lamp_selection(reader, policy, enrollment, evidence, args, active)
         self.topology, nodes = room_collections(reader)
         rows = named_lamp_rows({**target, "read_nodes": [target]}, self.topology, nodes)["lamps"]
         if len(rows) != 1 or rows[0]["online"] is not True or rows[0]["bound"] is not True or not active():
@@ -121,6 +153,17 @@ def joint_enabled(registration, scope):
         return False
 
 
+def baseline_enabled(registration, scope):
+    if not joint_enabled(registration, scope):
+        return False
+    expected = ("baseline-v1 " + scope).encode("ascii")
+    try:
+        with registration.with_name("lamp-baseline.txt").open("rb") as stream:
+            return stream.read(len(expected) + 1) == expected
+    except OSError:
+        return False
+
+
 def probe_during_names(registration, scope):
     if not ordered_check_enabled(registration, scope):
         return False
@@ -134,7 +177,12 @@ def probe_during_names(registration, scope):
 
 def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_ack_reader=None, late_scope=None,
         on_power_ack=None, final_check=None, final_monitor=None, reserve_stream=None, final_seed=None,
-        check_name=None):
+        check_name=None, baseline=None):
+    if baseline is not None:
+        if (check_name is None or final_monitor is None or final_check is None or group_enrolled is None
+                or args[-5:-4] != ["set-power"] or args[-4] == args[-3]):
+            raise ValueError("Incomplete baseline verification path")
+        final_check, reserve_stream = baseline.final, None
     if args[:1] == ["set-group-power"]:
         from group_lamp_power import GroupReservationBlocked, set_group_power
 
@@ -193,12 +241,15 @@ def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_a
     pending = None
 
     def record(started, **row):
-        # Absolute power has two pre-write reads. Native code can also do
+        # Absolute power has at most two pre-write reads. Native code can also do
         # three final checks after the wrapper exhausts its polling schedule.
         if len(samples) < 7 + int(absolute) + len(READBACK_OFFSETS_SECONDS):
             elapsed, duration = _sample_offsets(start, started, time.monotonic())
             row["elapsed_ms"] = elapsed
-            row["read_ms" if row["event"] == "read" else "exchange_ms"] = duration
+            if row["event"] == "signed_baseline":
+                row["verify_ms"] = duration
+            else:
+                row["read_ms" if row["event"] == "read" else "exchange_ms"] = duration
             row["at"] = datetime.now(UTC).isoformat(timespec="milliseconds")
             samples.append(row)
 
@@ -223,6 +274,10 @@ def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_a
             detail['ordered_stream'] = True
             if prepared_check is not None:
                 detail["preconnected"] = prepared_check.used_stream
+        elif initial and baseline is not None:
+            value = baseline.initial(reader, policy)
+            record(started, event="signed_baseline", power=value.power)
+            return value
         elif initial and check_name is not None:
             value = read_state(check_name(reader, policy), policy)
             detail["joint_name"] = True
@@ -262,18 +317,27 @@ def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_a
             def consume(selected):
                 nonlocal verified_reader
                 field._reader = original
-                if selected != policy or not group_enrolled():
-                    raise ValueError("Registration changed during the final probe")
-                # Revalidate identity, network and the original 250 ms deadline.
-                # This is only a reader. The final state is always queried live.
-                result = final_monitor.consume_power_reader(probe.result())
-                if not group_enrolled():
-                    raise ValueError("Registration changed after the final probe")
+                try:
+                    if selected != policy or not group_enrolled():
+                        raise ValueError("Registration changed during the final probe")
+                    # Revalidate identity, network and the original 250 ms deadline.
+                    # This is only a reader. The final state is always queried live.
+                    result = final_monitor.consume_power_reader(probe.result())
+                    if not group_enrolled():
+                        raise ValueError("Registration changed after the final probe")
+                except (ValueError, OSError, field.DomainError) as error:
+                    if baseline is None:
+                        raise
+                    from absolute_lamp import FinalObservationRejected
+
+                    raise FinalObservationRejected("Final identity probe failed before dispatch") from error
                 verified_reader = result
                 return result
 
             resources.callback(setattr, field, "_reader", original)
             field._reader = consume
+        if baseline is not None and (not changing or final_monitor.config["gateway_identity"] != policy.gateway_identity):
+            raise ValueError("Baseline requires independent gateway verification")
         before = read(reader, policy, initial=True)
         if changing and final_seed is not None:
             # Surface any failure before the native executor reserves the write.
@@ -528,6 +592,11 @@ def serve(field, archive, expected, registration):
                             or not joint_enabled(registration, late_scope)):
                         print(json.dumps([1, "", ""]), flush=True)
                         continue
+                    evidence = request["checked_lamp"]
+                    if (not isinstance(evidence, dict) or set(evidence) - {"baseline"} != {"host", "advice"}
+                            or ("baseline" in evidence and not baseline_enabled(registration, late_scope))):
+                        print(json.dumps([1, "", ""]), flush=True)
+                        continue
                     args = request.pop("checked_args")
                     if (not isinstance(args, list) or len(args) not in (5, 7)
                             or len(args) == 7 and (args[0] != "--target" or not isinstance(args[1], str))
@@ -568,9 +637,15 @@ def serve(field, archive, expected, registration):
                                 return NamedLampRead(reader, policy, enrollment=enrollment, args=request["args"],
                                                      evidence=request["checked_lamp"], active=active)
 
-                            code = run(field, request["args"], overlap_initial_read=named,
+                            baseline = None
+                            if checked and "baseline" in evidence:
+                                def registered():
+                                    return active() and baseline_enabled(registration, late_scope)
+
+                                baseline = SignedLampBaseline(field, enrollment, evidence, request["args"], registered)
+                            code = run(field, request["args"], overlap_initial_read=named, baseline=baseline,
                                        check_name=check_name if checked else None,
-                                       group_enrolled=active if named else None,
+                                       group_enrolled=(baseline.active if baseline else active) if named else None,
                                        final_check=check, final_monitor=probe, final_seed=final_seed,
                                        after_ack_reader=LampReadback if named else None,
                                        late_scope=late_scope,
