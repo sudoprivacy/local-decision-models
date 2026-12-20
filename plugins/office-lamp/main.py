@@ -2223,18 +2223,41 @@ def _advice_enabled(policy):
         return False
 
 
+def _dashboard_read_registered(path, policy, digest):
+    """Explicit release opt-in for the tested local dashboard and paired scorer."""
+    status = policy.get("status")
+    if (not isinstance(status, dict) or status.get("host") != "127.0.0.1" or status.get("port") != 18774
+            or "model_endpoint_sha256" in policy or policy.get("early_room_read", True) is not True
+            or not policy.get("actor") or not policy.get("thread") or not _identity_enabled(policy)):
+        return False
+    marker = path.with_name("office-lamp-dashboard.txt")
+    if marker.is_symlink():
+        return False
+    # A different binding or plugin release must qualify independently.
+    manifest = Path(__file__).with_name("plugin.yaml").read_bytes()
+    expected = b"dashboard-v1 " + hashlib.sha256(manifest + b"\0" + digest).hexdigest().encode()
+    with marker.open("rb") as stream:
+        return stream.read(len(expected) + 1) == expected
+
+
 def _history_read_mode(policy, *, paired_only=False, notice_only=False):
-    """The local trial only applies to this exact registration, for at most ten minutes."""
+    """An explicit experiment always takes precedence, including on expiration."""
     path = Path(os.environ.get("MOSSWORK_LAMP_BINDING", str(Path.home() / ".mosswork/office-lamp-binding.json")))
     flag = path.with_name("office-lamp-history-read.txt")
     try:
         encoded = json.dumps(policy, sort_keys=True, separators=(",", ":")).encode()
-        with flag.open("rb") as stream:
+        digest = hashlib.sha256(encoded).hexdigest().encode()
+        try:
+            trial = flag.open("rb")
+        except FileNotFoundError:
+            if not flag.is_symlink() and _dashboard_read_registered(path, policy, digest):
+                return "overlap"
+            return False
+        with trial as stream:
             modified = os.fstat(stream.fileno()).st_mtime_ns
             if not 0 <= time.time_ns() - modified < 600_000_000_000:
                 return False
             marker = stream.read(96)
-        digest = hashlib.sha256(encoded).hexdigest().encode()
         if marker == b"notice-v1 " + digest:
             return "overlap"
         if notice_only:
@@ -2713,7 +2736,7 @@ def first_room_read(request, policy, text, timings, server_ms, *, with_history, 
     with ThreadPoolExecutor(max_workers=1) as pool:
         pending = pool.submit(read)
         # Older servers require exactly the original observation fields. Enable
-        # paired scoring only for a short local trial with a matching deployment.
+        # paired scoring only on a qualified installation or in a bounded trial.
         extra = {"paired": True} if _history_read_mode(policy, paired_only=True) else {}
         vote = timed_call(timings, "scene_catalog", initial_scene_vote, request, text, catalog, **extra)
         return pending.result(), vote

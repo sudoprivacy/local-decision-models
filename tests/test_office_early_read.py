@@ -127,7 +127,16 @@ class EarlyReadTests(unittest.IsolatedAsyncioTestCase):
             idle.schedule()
             timer.assert_not_called()
             marker.touch()
-            idle.arm()
+            # Windows file timestamps can lead the process clock just after creation.
+            # Exercise both sides of the boundary deterministically.
+            stamp = marker.stat().st_mtime
+            with patch.object(self.mod.time, "time", return_value=stamp - 1):
+                idle.arm()
+                idle.schedule()
+                timer.assert_not_called()
+            with patch.object(self.mod.time, "time", return_value=stamp + 1):
+                idle.arm()
+            self.assertGreater(idle.deadline, self.mod.time.monotonic())
 
             def tick():
                 idle.schedule()
@@ -700,6 +709,104 @@ class EarlyReadTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wrap_future(self.mod._early_read.pending.future)
         signal.assert_not_called()
         return marker, close, signal
+
+    def register_dashboard(self, **changes):
+        self.policy.update(status={"host": "127.0.0.1", "port": 18774})
+        self.policy.update(changes)
+        self.enable_identity()
+        digest = hashlib.sha256(json.dumps(self.policy, sort_keys=True, separators=(",", ":")).encode())
+        marker = self.binding.with_name("office-lamp-dashboard.txt")
+        manifest = Path(self.mod.__file__).with_name("plugin.yaml").read_bytes()
+        key = hashlib.sha256(manifest + b"\0" + digest.hexdigest().encode()).hexdigest().encode()
+        marker.write_bytes(b"dashboard-v1 " + key)
+        return marker
+
+    def test_dashboard_requires_the_local_release_and_both_matching_bindings(self):
+        mode = self.mod._history_read_mode
+        marker = self.register_dashboard()
+        encoded = marker.read_bytes()
+        for bad in (b"", encoded + b"x", encoded.replace(b"v1", b"v2"), encoded[:-1]):
+            marker.write_bytes(bad)
+            self.assertFalse(mode(self.policy))
+        marker.write_bytes(encoded)
+        for change in (dict(actor="new"), dict(thread="new"), dict(registered_scenes=[])):
+            self.assertFalse(mode({**self.policy, **change}))
+        self.assertEqual(mode(self.policy), "overlap")
+        self.binding.with_name("plugin.yaml").write_bytes(b"another release")
+        with patch.object(self.mod, "__file__", str(self.binding.with_name("main.py"))):
+            self.assertFalse(mode(self.policy))
+        self.binding.with_name("office-lamp-identity.txt").unlink()
+        self.assertFalse(mode(self.policy))
+        for change in (dict(status={"host": "other", "port": 18774}),
+                       dict(status={"host": "127.0.0.1", "port": 18775}),
+                       dict(status=None), dict(model_endpoint_sha256="0" * 64)):
+            self.register_dashboard(**change)
+            self.assertFalse(mode(self.policy))
+        self.read.assert_not_called()
+        self.vote.assert_not_called()
+
+    def test_trial_and_its_expiry_preempt_the_released_dashboard(self):
+        self.register_dashboard()
+        marker = self.enable_history_read()
+        now = marker.stat().st_mtime_ns
+        with patch.object(self.mod.time, "time_ns", return_value=now):
+            self.assertEqual(self.mod._history_read_mode(self.policy), "history")
+            self.assertFalse(self.mod._history_read_mode(self.policy, paired_only=True))
+            self.assertFalse(self.mod._history_read_mode(self.policy, notice_only=True))
+        with patch.object(self.mod.time, "time_ns", return_value=now + 600_000_000_000):
+            self.assertFalse(self.mod._history_read_mode(self.policy))
+            self.assertIsNone(self.start_history_read())
+        marker.write_bytes(b"bad")
+        self.assertFalse(self.mod._history_read_mode(self.policy))
+        self.send.assert_not_called()
+
+    async def test_registered_dashboard_uses_one_read_one_notice_and_one_scored_turn(self):
+        marker = self.register_dashboard()
+        os.utime(marker, (1, 1))
+        for key in ("notice_only", "paired_only"):
+            self.assertEqual(self.mod._history_read_mode(self.policy, **{key: True}), "overlap")
+        original = self.vote.side_effect
+        def catalog(*args, paired=False):
+            self.assertTrue(paired)
+            return self.mod._SceneVote(original(*args), "b" * 32)
+        self.vote.side_effect = catalog
+        self.runtime.stream_writer = Mock()
+        close = self.start_history_read()
+        self.addCleanup(close)
+        signal = Mock(return_value=True)
+        self.assertTrue(close.bind_read_notice(signal))
+        await asyncio.wrap_future(self.mod._early_read.pending.future)
+        self.assertTrue(close.arm_read_notice(asyncio.Event()))
+        await asyncio.sleep(0)
+        signal.assert_called_once_with()
+        self.score.assert_not_called()
+        await self.mw.abefore_agent(self.state, self.runtime)
+        await self.mw.abefore_model(self.state, self.runtime)
+        response = await self.mw.awrap_model_call(self.req, None)
+        timing = response.result[0].response_metadata["office_room_timing"]
+        self.assertEqual(timing["before_history"], 1)
+        self.assertEqual(timing["dashboard_read_notice"], 1)
+        self.read.assert_called_once()
+        self.score.assert_called_once()
+        self.assertEqual(self.score.call_args.kwargs["office_turn"], "b" * 32)
+        signal.assert_called_once_with()
+        self.runtime.stream_writer.assert_not_called()
+        self.send.assert_not_called()
+
+    async def test_dashboard_registration_removed_before_notice(self):
+        marker = self.register_dashboard()
+        self.vote.side_effect = lambda *a, **kw: None
+        close = self.start_history_read()
+        self.addCleanup(close)
+        signal = Mock(return_value=True)
+        self.assertTrue(close.bind_read_notice(signal))
+        await asyncio.wrap_future(self.mod._early_read.pending.future)
+        self.assertTrue(close.arm_read_notice(asyncio.Event()))
+        marker.unlink()
+        await asyncio.sleep(0)
+        signal.assert_not_called()
+        self.score.assert_not_called()
+        self.send.assert_not_called()
 
     async def test_stream_reports_before_history_once_and_graph_inherits(self):
         _, close, signal = await self.prepare_notice()
