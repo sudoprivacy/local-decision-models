@@ -49,7 +49,7 @@ def summarize(records, *, expected_pairs, warmup_pairs=2):
     if (type(expected_pairs) is not int or expected_pairs <= 0 or type(warmup_pairs) is not int
             or warmup_pairs < 0 or len(records) != 2 * (expected_pairs + warmup_pairs)):
         raise ValueError("bad replay size")
-    timings, orders, members, changed_work = [], [[], []], [], []
+    timings, orders, members, changed_work, combined = [], [[], []], [], [], []
     correct = [0, 0]
     same_decision = same_votes = regressed = improved = 0
     for i in range(warmup_pairs + expected_pairs):
@@ -77,13 +77,21 @@ def summarize(records, *, expected_pairs, warmup_pairs=2):
             changed_work.append(elapsed)
         elif any(c["step"] == "member_votes" for c in left):
             # Include repeated scope checks in the same turn exactly once.
-            members.append(tuple(sum(c["ms"] for c in run if c["step"] == "member_votes")
-                                 for run in (left, right)))
+            # Some isolated trials charge both scope and polarity to the first
+            # call. Only compare the same work, including speculative misses.
+            if any(c.get("joint") or c.get("used") for c in left + right):
+                stages = {"member_votes", "named_open_votes", "choose_direction"}
+                combined.append(tuple(sum(c["ms"] for c in run if c["step"] in stages)
+                                      for run in (left, right)))
+            else:
+                members.append(tuple(sum(c["ms"] for c in run if c["step"] == "member_votes")
+                                     for run in (left, right)))
     return dict(scope="isolated_scorer", warmup_pairs=warmup_pairs, baseline_correct=correct[0],
                 candidate_correct=correct[1], regressions=regressed, improvements=improved,
                 identical_decisions=same_decision, identical_scores=same_votes,
                 changed_call_layout=len(changed_work), elapsed=_stats(timings),
-                baseline_first=_stats(orders[0]), candidate_first=_stats(orders[1]), member_steps=_stats(members))
+                baseline_first=_stats(orders[0]), candidate_first=_stats(orders[1]), member_steps=_stats(members),
+                scope_and_direction_steps=_stats(combined))
 
 
 def summarize_layer_replay(records, *, expected_pairs, warmup_pairs=2):

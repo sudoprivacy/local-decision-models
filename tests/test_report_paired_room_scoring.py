@@ -87,6 +87,23 @@ def test_replays_never_use_outer_request_time_or_mask_hidden_state_drift():
     assert "private" not in json.dumps(report)
 
 
+@pytest.mark.parametrize("step", ["choose_direction", "named_open_votes"])
+def test_joint_vote_is_compared_with_both_baseline_calls(step):
+    rows = inputs()
+    for r in rows:
+        member = r["calls"][0]
+        member.update(ms=275 if r["m"] else 200)
+        r["calls"].append(dict(member, step=step, ms=0 if r["m"] else 115, used=bool(r["m"])))
+    # The last invocation paid for polarity but ended without using it.
+    for r in rows[-2:]:
+        r["calls"].pop()
+        r["calls"][0].update(joint=bool(r["m"]))
+    report = summarize(rows, expected_pairs=3)
+    assert report["member_steps"] == {"pairs": 0}
+    assert report["scope_and_direction_steps"] == dict(pairs=3, faster=2, baseline_ms=315,
+                                                       candidate_ms=275, saved_ms=40)
+
+
 @pytest.mark.parametrize("bad", [None, {}, [1], [True, 0, 0], [0, 0, 0], [1, 1, 0], [1, 0, 1],
                                  [1, 65, 65], [1, -1, 0], [1, 2, 3], [1, False, 0]])
 def test_invalid_layer_comparison_even_at_warmup(bad):
