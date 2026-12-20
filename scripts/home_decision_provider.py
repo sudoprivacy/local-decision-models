@@ -627,7 +627,7 @@ class Scorer:
                 "scene_id": frame["scene"]["id"], "observed_at": frame["observed_at"],
                 "inference_ms": elapsed, "steps": steps}
 
-    def option_scores(self, specs, role):
+    def option_scores(self, specs, role, *, ballot=None):
         from home_target_score import option_probabilities, score_option_rows
 
         self.ensure_loaded()
@@ -639,25 +639,31 @@ class Scorer:
         previous = template.truncation_strategy
         try:
             template.truncation_strategy = "raise"
-            responses, elapsed = score_option_rows(self.engine, rows)
+            if ballot is None:
+                responses, elapsed = score_option_rows(self.engine, rows)
+            elif role == "member":
+                responses, elapsed = ballot.run(self, rows, score_option_rows)
+            else:
+                raise ValueError("expected member vote")
         finally:
             template.truncation_strategy = previous
         return (option_probabilities(response) for response in responses), round(elapsed)
 
-    def option_votes(self, specs, role):
-        scores, elapsed = self.option_scores(specs, role)
+    def option_votes(self, specs, role, **kwargs):
+        scores, elapsed = self.option_scores(specs, role, **kwargs)
         # Read the speculative second vote only if the first vote requires it.
         # Its GPU cost is already counted, including when a consumed row ties.
         votes = (self.winning_action(probs, list(spec[2]), 0)
                  for spec, probs in zip(specs, scores, strict=True))
         return votes, elapsed
 
-    def named_open_votes(self, text, direction):
+    def named_open_votes(self, text, direction, *, ballot=None):
         """Only reuse confident rows. Batch shape can change a borderline vote."""
         from home_room_brightness import power_on_questions
 
         specs = (direction, *power_on_questions(text))
-        scores, elapsed = self.option_scores(specs, "default")
+        prepared = ballot.consume(self, specs) if ballot is not None else None
+        scores, elapsed = prepared or self.option_scores(specs, "default")
         answers = []
         for spec, probs in zip(specs, scores, strict=True):
             try:
@@ -775,7 +781,7 @@ class Scorer:
             elapsed += cost
             return votes, cost
 
-        def member_votes(questions, *, opening=False):
+        def member_votes(questions, *, opening=False, ballot=None):
             nonlocal elapsed, opening_scope
             # The named selector can fall back to the general selector, which
             # asks the member adapter the same two questions again. Retain only
@@ -785,7 +791,8 @@ class Scorer:
                 if key == tuple(map(ordered, questions)):
                     opening_scope = None
                     return saved, 0
-            votes, cost = self.option_votes(questions, "member")
+            extra = {"ballot": ballot} if ballot is not None else {}
+            votes, cost = self.option_votes(questions, "member", **extra)
             elapsed += cost
             if opening:
                 votes, saved = tee(votes)
@@ -807,17 +814,26 @@ class Scorer:
                 finally:
                     active_pair = None
 
-        def members(raw, names, *, direction=None, opening=False):
+        def members(raw, names, *, direction=None, opening=False, joint=False):
             from home_room_selection import lamp_member_question, lamp_relation_vote, lamp_scope_vote
+
+            options = {}
+            if joint:
+                from home_joint_ballot import NamedBallot
+
+                options["ballot"] = NamedBallot(raw, opening)
 
             def choose_direction(*spec):
                 nonlocal elapsed, open_votes
                 if opening:
-                    answer, open_votes, cost = self.named_open_votes(raw, spec)
+                    answer, open_votes, cost = self.named_open_votes(raw, spec, **options)
                     elapsed += cost
                     if answer is None:
                         answer, extra = choose(*spec)
                         cost += extra
+                elif joint and options["ballot"].responses is not None:
+                    scores, cost = options["ballot"].consume(self, (spec,))
+                    answer = self.winning_action(next(scores), list(spec[2]), cost)
                 else:
                     answer, cost = choose(*spec) if direction is None else (direction(), 0)
                 if not getattr(self.args, "review_unclear_lamp_direction", False):
@@ -830,7 +846,7 @@ class Scorer:
                 bound = [row.get("display_name", row["label"]) for row in snapshot["devices"]
                          if row["product_type"] == 3 and row.get("demo_lamp") is True]
                 demo_name = bound[0] if len(bound) == 1 else None
-                scope_votes = partial(member_votes, opening=True) if opening else member_votes
+                scope_votes = partial(member_votes, opening=opening, **options) if opening or joint else member_votes
                 return lamp_relation_vote(raw, names, scope_votes, choose_direction, demo_name=demo_name,
                                           defer_reference=getattr(self.args, "defer_lamp_reference", False))
             if getattr(self.args, "scope_only_members", False):
@@ -867,8 +883,12 @@ class Scorer:
                         opening = (getattr(args, "batch_named_open", False)
                                    and getattr(args, "batch_kelvin_roles", False)
                                    and snapshot.get("brightness_request") is not None)
-                        named_review = NamedLampReview(text, room, *named_models,
-                                                       opening_members=partial(members, opening=True) if opening else None)
+                        joint = getattr(args, "joint_named_power", False)
+                        named_review = NamedLampReview(
+                            text, room, *named_models,
+                            named_members=partial(members, joint=True) if joint else None,
+                            opening_members=partial(members, opening=True, joint=joint) if opening else None,
+                        )
                         pair_options["named_review"] = named_review
                     if purpose_review and self.channel_readouts is not None:
                         from home_missed_contact_probe import review_missed_channel
@@ -1329,6 +1349,8 @@ def main():
                         help="Score the two independent Kelvin questions in one model forward.")
     parser.add_argument("--batch-named-open", action="store_true",
                         help="Batch power direction with both confirmations for a named, unlit lamp.")
+    parser.add_argument("--joint-named-power", action="store_true",
+                        help="Experimentally share unadapted MLPs for named single-lamp votes.")
     parser.add_argument("--score-room-reads-together", action="store_true",
                         help="Rank all registered read targets in a single V4 target vote after read intent.")
     read_format = parser.add_mutually_exclusive_group()
@@ -1380,6 +1402,8 @@ def main():
         parser.error("--batch-kelvin-roles requires --ground-room-kelvin")
     if args.batch_named_open and not (args.batch_kelvin_roles and args.named_lamp_review):
         parser.error("--batch-named-open requires --batch-kelvin-roles and --named-lamp-review")
+    if args.joint_named_power and not (args.batch_named_open and args.relation_members and not args.defer_lamp_reference):
+        parser.error("--joint-named-power requires named opening and full relation ballots")
     if args.ground_room_kelvin and not args.score_request_purpose:
         parser.error("--ground-room-kelvin requires --score-request-purpose")
     if args.idle_seconds < 0:

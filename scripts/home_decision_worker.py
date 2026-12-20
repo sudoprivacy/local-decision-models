@@ -52,6 +52,8 @@ def task_review(root, config):
         modules += NAMED_MODULES
         if config.get("batch_named_open") is True:
             modules += ("home_room_brightness.py",)
+        if config.get("joint_named_power") is True:
+            modules += ("home_joint_ballot.py",)
     if "lamp_attribution" in enabled and "named_lamp_review" not in enabled:
         raise ValueError("Lamp attribution requires named lamp task review")
     mounts, flags = [], []
@@ -135,7 +137,8 @@ def scene_review(root, config):
 def review_flags(config):
     """Support the original combined switch and independent, opt-in batches."""
     legacy = config.get("defer_group_reference") is True
-    keys = ("batch_group_direction", "defer_lamp_reference", "batch_kelvin_roles", "batch_named_open")
+    keys = ("batch_group_direction", "defer_lamp_reference", "batch_kelvin_roles", "batch_named_open",
+            "joint_named_power")
     if not any(key in config for key in keys):
         return ["--batch-group-direction", "--defer-lamp-reference"] if legacy else []
     if "defer_group_reference" in config:
@@ -146,6 +149,8 @@ def review_flags(config):
         raise ValueError("Review switches must be booleans")
     if config.get("batch_named_open") and not (config.get("batch_kelvin_roles") and config.get("named_lamp_review")):
         raise ValueError("Named power batching requires both paired role checks and named lamp review")
+    if config.get("joint_named_power") and (not config.get("batch_named_open") or config.get("defer_lamp_reference")):
+        raise ValueError("Joint scoring requires named opening and full relation ballots")
     return ["--" + key.replace("_", "-") for key in keys if config.get(key) is True]
 
 

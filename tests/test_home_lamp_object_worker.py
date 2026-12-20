@@ -106,6 +106,38 @@ def test_named_open_batch_requires_review_and_mounts_the_shared_prompts_read_onl
     assert all("home_room_brightness.py" not in x and x != "--batch-named-open" for x in worker.build_argv(tmp_path))
 
 
+def test_joint_ballot_requires_named_review_and_keeps_the_base_profile_unchanged(tmp_path, monkeypatch):
+    monkeypatch.setattr(worker, "os", SimpleNamespace(getuid=lambda: 10, getgid=lambda: 20))
+    config = named_profile(tmp_path)
+    config.update(batch_kelvin_roles=True, batch_named_open=True)
+    (tmp_path / "home_room_brightness.py").write_text("# prompts", encoding="utf-8")
+
+    def launch(**values):
+        (tmp_path / "worker.json").write_text(json.dumps({**config, **values}), encoding="utf-8")
+        return worker.build_argv(tmp_path)
+
+    original = launch()
+    assert original == launch(joint_named_power=False)
+    with pytest.raises(ValueError, match="booleans"):
+        launch(joint_named_power=1)
+    with pytest.raises(ValueError, match="Joint scoring"):
+        launch(joint_named_power=True, batch_named_open=False)
+    with pytest.raises(ValueError, match="Joint scoring"):
+        launch(joint_named_power=True, defer_lamp_reference=True)
+    with pytest.raises(ValueError, match="Missing task review module"):
+        launch(joint_named_power=True)
+    (tmp_path / "home_joint_ballot.py").write_text("# new module", encoding="utf-8")
+    trial = launch(joint_named_power=True)
+    assert trial.count("--joint-named-power") == 1
+    mount, = [x for x in trial if "home_joint_ballot" in x]
+    assert mount.endswith("dst=/app/home_joint_ballot.py,readonly")
+    index = trial.index(mount)
+    assert trial[index-1] == "--mount"
+    del trial[index-1:index+1]
+    trial.remove("--joint-named-power")
+    assert trial == original
+
+
 def test_named_review_order_is_pinned_and_all_additions_are_read_only(tmp_path, monkeypatch):
     config = named_profile(tmp_path)
     calls = []

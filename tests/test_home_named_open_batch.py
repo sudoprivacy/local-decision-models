@@ -90,6 +90,47 @@ def test_no_cross_turn_reuse_or_suppression_of_final_veto(monkeypatch):
     scorer.kelvin_votes.assert_called_once_with(*power_on_questions(TEXT))
 
 
+@pytest.mark.parametrize("opening", [True, False])
+@pytest.mark.parametrize("tied", [False, True])
+def test_joint_votes_reach_the_original_reviews_without_double_charging(monkeypatch, opening, tied):
+    scorer = setup_scorer(monkeypatch, None)
+    scorer.args.joint_named_power = True
+    scorer.engine.template = SimpleNamespace(truncation_strategy="left")
+    scorer.room_adapters = Mock()
+    del scorer.option_scores, scorer.option_votes
+    room = snapshot()
+    room["devices"][0]["state"]["power"] = not opening
+    direction = "turn_on" if opening else "turn_off"
+    text = TEXT if opening else "麻烦把阅读灯关了。"
+    monkeypatch.setattr("home_lamp_layer_review.review_layers", lambda *_: "named/on" if opening else "named/off")
+    monkeypatch.setattr("home_target_score.option_probabilities", lambda x: x)
+    monkeypatch.setattr("home_target_score.score_option_rows", pytest.fail)
+    calls = []
+
+    def together(engine, adapters, first, second, score):
+        assert engine.template.truncation_strategy == "raise"
+        assert len(first) == 2 and len(second) == (3 if opening else 1)
+        assert second[0][0] == lamp_direction_question(text)[0]
+        assert second[0][1]["options"] == list(lamp_direction_question(text)[2].values())
+        calls.append(len(second))
+        n = len(first[1][1]["options"])
+        scope = [[0, 1, 0, 0], [1] + [0] * (n-1)]
+        votes = [[.5, .5, 0] if tied else [int(opening), int(not opening), 0]]
+        if opening:
+            votes.extend([[.99, .01], [.01, .99]])
+        return scope, votes, 53
+
+    monkeypatch.setattr("home_joint_ballot.score_pair", together)
+    result = scorer.observed_room(text, room)
+    assert calls == [3 if opening else 1]
+    assert result["action"] == ("clarify" if tied and not opening else direction)
+    assert result["inference_ms"] == 12 + 53 + (19 if tied and opening else 0)
+    assert result["executed"] is False
+    assert scorer.engine.template.truncation_strategy == "left"
+    assert scorer.choose.call_count == (2 if opening and tied else 1)
+    scorer.kelvin_votes.assert_not_called()
+
+
 def test_invalid_score_does_not_trigger_a_silent_retry(monkeypatch):
     scorer = setup_scorer(monkeypatch, ([.98, .01, .01], [.99, .01], [float("nan"), .01]))
     with pytest.raises(ValueError, match="invalid scores"):

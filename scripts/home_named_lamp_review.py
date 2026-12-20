@@ -40,12 +40,14 @@ def attribution_context(layers, classifiers):
 class NamedLampReview:
     """Use the paired projection only for the exact corroborated request and plan."""
 
-    def __init__(self, text, room, heads, paired, layer_tasks=None, attribution=None, *, opening_members=None):
+    def __init__(self, text, room, heads, paired, layer_tasks=None, attribution=None, *, opening_members=None,
+                 named_members=None):
         self.text = text
         self.room = room
         self.heads = heads
         self.paired = paired
         self.opening_members = opening_members
+        self.named_members = named_members
         if layer_tasks is not None and (not isinstance(layer_tasks, tuple) or len(layer_tasks) != 2
                                         or any(model is None for model in layer_tasks)):
             raise ValueError("Expected task projections for layers 16 and 24")
@@ -83,7 +85,8 @@ class NamedLampReview:
             return original(text, room, choose, **options)
 
         plan = compare_with_fallback(text, room, options.get("panel_purpose"), self.vote,
-                                     options.get("member_batch"), prior, opening_members=self.opening_members)
+                                    self.named_members or options.get("member_batch"), prior,
+                                    opening_members=self.opening_members)
         if not fallback:
             self.expected = (plan["target"], plan["action"], room["observed_at"])
             self.agreed = True
