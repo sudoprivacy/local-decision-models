@@ -11,6 +11,90 @@ preview = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(preview)
 
 
+@pytest.mark.parametrize("fault", [None, "scene", "member", "direction", "exception"])
+def test_startup_ballots_are_synthetic_unpublished_and_restore_role(monkeypatch, fault):
+    from types import SimpleNamespace
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    from home_joint_ballot import NamedBallot, PurposeBallot
+
+    roles = []
+    calls = []
+
+    def scene(text, catalog, *, purpose_ballot):
+        assert isinstance(purpose_ballot, PurposeBallot)
+        assert catalog["revision"] == "0" * 64
+        assert text == "请打开测试灯甲"
+        calls.append("scene")
+        if fault != "scene":
+            purpose_ballot.prepared = object()
+
+    def member(specs, role, *, ballot):
+        assert role == "member" and isinstance(ballot, NamedBallot)
+        assert len(specs) == 2 and len(ballot.specs) == 3
+        calls.append("member")
+        if fault == "exception":
+            raise RuntimeError("failed forward")
+        ballot.responses = [] if fault == "direction" else [object()] * 3
+        return iter([] if fault == "member" else [object()] * 2), 3
+
+    scorer = SimpleNamespace(room_adapters=SimpleNamespace(active="default", select=roles.append),
+                             registered_scene=scene, option_scores=member)
+    if fault:
+        with pytest.raises(RuntimeError, match="failed forward|Missing startup"):
+            preview.warm_joint_ballots(scorer)
+    else:
+        assert preview.warm_joint_ballots(scorer) is None
+    assert calls == (["scene"] if fault == "scene" else ["scene", "member"])
+    assert roles == ["default"]
+    assert set(vars(scorer)) == {"registered_scene", "option_scores", "room_adapters"}
+
+
+@pytest.mark.parametrize("mode", ["disabled", "enabled", "failed", "evictable"])
+def test_resident_startup_only_binds_after_successful_warmup(monkeypatch, tmp_path, mode):
+    from types import SimpleNamespace
+
+    events = []
+    key_file = tmp_path / "test-key"
+    key_file.write_bytes(b"0" * 32)
+    argv = ["provider", "--base-model", "base", "--adapter", "adapter", "--bundle", "bundle",
+            "--socket", "unused", "--key-file", str(key_file), "--row-id", "test",
+            "--idle-seconds", "1" if mode == "evictable" else "0", "--score-request-purpose",
+            "--purpose-adapter", "purpose", "--member-adapter", "member", "--relation-members",
+            "--scene-intent-adapter", "scene", "--power-veto", "veto", "--ground-room-kelvin",
+            "--batch-kelvin-roles", "--batch-named-open", "--joint-named-power",
+            "--joint-scene-purpose", "--named-lamp-review", *(["projection"] * 10)]
+    if mode != "disabled":
+        argv.append("--warm-joint-ballots")
+    scorer = SimpleNamespace(ensure_loaded=lambda: events.append("loaded"))
+
+    def warm(actual):
+        assert actual is scorer
+        events.append("warm")
+        if mode == "failed":
+            raise RuntimeError("warm failed")
+
+    class SocketProbe:
+        def __init__(self, *args):
+            events.append("bind")
+            raise RuntimeError("bind reached")
+
+    monkeypatch.setattr("sys.argv", argv)
+    monkeypatch.setattr(preview, "os", SimpleNamespace(umask=lambda mask: None))
+    monkeypatch.setattr(preview, "socketserver", SimpleNamespace(UnixStreamServer=SocketProbe))
+    monkeypatch.setattr(preview, "Scorer", lambda args: scorer)
+    monkeypatch.setattr(preview, "warm_joint_ballots", warm)
+    if mode == "evictable":
+        with pytest.raises(SystemExit) as error:
+            preview.main()
+        assert error.value.code == 2 and not events
+        return
+    with pytest.raises(RuntimeError, match="warm failed" if mode == "failed" else "bind reached"):
+        preview.main()
+    assert events == {"enabled": ["loaded", "warm", "bind"], "failed": ["loaded", "warm"],
+                      "disabled": ["loaded", "bind"]}[mode]
+
+
 def test_scene_request_keeps_original_text_revision_and_role_boundaries(monkeypatch):
     from types import SimpleNamespace
 

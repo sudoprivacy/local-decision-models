@@ -147,6 +147,17 @@ def test_joint_ballot_requires_named_review_and_keeps_the_base_profile_unchanged
     enabled = launch(joint_scene_purpose=True, **scene)
     enabled.remove("--joint-scene-purpose")
     assert enabled == launch(**scene)
+    with pytest.raises(ValueError, match="resident paired"):
+        launch(warm_joint_ballots=True, idle_seconds=0, **scene)
+    with pytest.raises(ValueError, match="resident paired"):
+        launch(warm_joint_ballots=True, joint_scene_purpose=True, idle_seconds=120, **scene)
+    with pytest.raises(ValueError, match="booleans"):
+        launch(warm_joint_ballots=1, idle_seconds=0, joint_scene_purpose=True, **scene)
+    resident = dict(scene, idle_seconds=0, joint_scene_purpose=True)
+    assert launch(**resident) == launch(warm_joint_ballots=False, **resident)
+    prepared = launch(warm_joint_ballots=True, **resident)
+    prepared.remove("--warm-joint-ballots")
+    assert prepared == launch(**resident)
 
 
 def test_named_review_order_is_pinned_and_all_additions_are_read_only(tmp_path, monkeypatch):

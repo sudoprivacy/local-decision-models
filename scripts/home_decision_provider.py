@@ -1315,6 +1315,35 @@ class Handler(BaseHTTPRequestHandler):
         self.write_body(200, "".join(chunks).encode(), "text/event-stream")
 
 
+def warm_joint_ballots(score):
+    """Initialize the two resident paired forwards before binding the socket.
+
+    Use synthetic inputs only. No handler, employee context, field transport
+    or pending ballot participates in this startup check.
+    """
+    from home_joint_ballot import NamedBallot, PurposeBallot
+    from home_room_selection import membership_question
+
+    names = ["测试灯甲", "测试灯乙"]
+    text = "请打开测试灯甲"
+    catalog = {"revision": "0" * 64, "scenes": [
+        {"id": "sample", "name": "阅读模式", "description": "调整测试灯亮度"},
+    ]}
+    previous = score.room_adapters.active
+    try:
+        purpose = PurposeBallot("startup")
+        score.registered_scene(text, catalog, purpose_ballot=purpose)
+        if purpose.prepared is None:
+            raise RuntimeError("Missing startup purpose scores")
+        named = NamedBallot(text, True)
+        specs = [membership_question(text, names, name) for name in names]
+        scores, _ = score.option_scores(specs, "member", ballot=named)
+        if len(list(scores)) != len(names) or named.responses is None or len(named.responses) != len(named.specs):
+            raise RuntimeError("Missing startup lamp scores")
+    finally:
+        score.room_adapters.select(previous)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for flag in ("base-model", "adapter", "bundle", "socket", "key-file"):
@@ -1394,6 +1423,8 @@ def main():
                         help="Experimentally share unadapted MLPs for named single-lamp votes.")
     parser.add_argument("--joint-scene-purpose", action="store_true",
                         help="Pair scene intent and request purpose on correlated office model calls.")
+    parser.add_argument("--warm-joint-ballots", action="store_true",
+                        help="Run synthetic paired ballots before the resident scorer accepts requests.")
     parser.add_argument("--score-room-reads-together", action="store_true",
                         help="Rank all registered read targets in a single V4 target vote after read intent.")
     read_format = parser.add_mutually_exclusive_group()
@@ -1452,6 +1483,8 @@ def main():
         parser.error("--joint-scene-purpose requires both adapters and complete named lamp review")
     if args.ground_room_kelvin and not args.score_request_purpose:
         parser.error("--ground-room-kelvin requires --score-request-purpose")
+    if args.warm_joint_ballots and (args.idle_seconds != 0 or not args.joint_scene_purpose):
+        parser.error("--warm-joint-ballots requires resident paired scene and named lamp scoring")
     if args.idle_seconds < 0:
         parser.error("idle-seconds cannot be negative")
     secret = args.key_file.read_bytes().strip()
@@ -1462,6 +1495,8 @@ def main():
     score = Scorer(args)
     if args.idle_seconds == 0:
         score.ensure_loaded()
+        if args.warm_joint_ballots:
+            warm_joint_ballots(score)
 
     class ModelServer(socketserver.UnixStreamServer):
         def get_request(self):
