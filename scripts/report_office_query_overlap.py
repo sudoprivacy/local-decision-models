@@ -221,10 +221,12 @@ def admission_summary(rows):
                 median_ms={k: median(r[k] for r in visible) for k in visible[0]})
 
 
-def dashboard_pairs(capture, *, compare_advice=False, compare_live=False, compare_context=False, reversed_order=False):
+def dashboard_pairs(capture, *, compare_advice=False, compare_live=False, compare_context=False,
+                    compare_paired=False, reversed_order=False):
     """Require balanced in-browser pairs and proof of which preparation was consumed."""
-    if (sum((compare_advice, compare_live, compare_context)) > 1
-            or (reversed_order and not (compare_live or compare_context))):
+    context_enabled = compare_context or compare_paired
+    if (sum((compare_advice, compare_live, compare_context, compare_paired)) > 1
+            or (reversed_order and not (compare_live or context_enabled))):
         raise ValueError("only one feature can vary in a pair")
     result = summarize([capture])
     rows = capture["records"]
@@ -242,15 +244,20 @@ def dashboard_pairs(capture, *, compare_advice=False, compare_live=False, compar
         if row["advanced"] is not on or row["inventory"] is not (2 <= i <= 5):
             raise ValueError("expected counterbalanced status and inventory pairs")
         metrics = row["metrics"]
-        if compare_advice or compare_live or compare_context or on:
+        if compare_paired:
+            # Validate the two selected client modes. This alone cannot prove
+            # that the model could reuse a result within its one-turn window.
+            if row.get("verified_mode") != ("paired-v1" if on else "overlap-v1"):
+                raise ValueError("unverified client comparison")
+        if compare_advice or compare_live or context_enabled or on:
             if _ms(metrics, "before_history") != 1:
                 raise ValueError("preparation not consumed by the graph")
         elif "before_history" in metrics:
             raise ValueError("unexpected preparation in control")
         if "advice_overlap_ms" in metrics:
-            if not ((compare_advice or compare_context) and on):
+            if not (compare_paired or ((compare_advice or compare_context) and on)):
                 raise ValueError("unexpected extra model overlap")
-            if compare_context:
+            if context_enabled:
                 cost = _ms(metrics, "score_context_ms")
                 hidden = _ms(metrics, "score_context_hidden_ms")
                 gap = _ms(metrics, "after_scene_ms")
@@ -261,7 +268,7 @@ def dashboard_pairs(capture, *, compare_advice=False, compare_live=False, compar
         elif any(k in metrics for k in ("score_context_ms", "score_context_hidden_ms", "after_scene_ms")):
             raise ValueError("unconsumed history timing")
         if "live_read_lag_ms" in metrics:
-            if not (compare_context or (compare_live and on)):
+            if not (context_enabled or (compare_live and on)):
                 raise ValueError("unexpected live notification")
             live_lags.append(_ms(metrics, "live_read_lag_ms"))
         v = measure(row)
@@ -277,10 +284,16 @@ def dashboard_pairs(capture, *, compare_advice=False, compare_live=False, compar
                           median_saved_ms=median(savings), worst_saved_ms=min(savings),
                           faster=sum(s > 0 for s in savings))
     extra = {}
-    if compare_context:
+    if context_enabled:
         extra["context_hits"] = len(contexts)
         extra["context_median_ms"] = dict(zip(("total", "hidden", "after_scene"),
                                               [median(column) for column in zip(*contexts)]))
+    if compare_paired:
+        extra["paired_mode_requests"] = len(pairs)
+        extra["context_by_mode"] = {
+            mode: sum("advice_overlap_ms" in row["metrics"] for row in rows if row["verified_mode"] == mode)
+            for mode in ("overlap-v1", "paired-v1")
+        }
     return dict(pairs=len(pairs), advice_hits=hits, live_hits=len(live_lags), **extra,
                 live_after_hook=sum("live_after_hook" in row["metrics"] for row in rows),
                 live_lag_median_ms=median(live_lags) if live_lags else None, metrics=stats,

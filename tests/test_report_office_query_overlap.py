@@ -52,6 +52,28 @@ def test_advice_ablation_keeps_all_turns_even_when_unused():
         dashboard_pairs(data)
 
 
+def test_paired_trial_requires_both_client_modes_and_preserves_fallbacks():
+    from scripts.report_office_query_overlap import dashboard_pairs
+
+    data = page_trial()
+    for row in data["records"]:
+        row["verified_mode"] = "paired-v1" if row["advanced"] else "overlap-v1"
+        row["metrics"] = dict(early_advice()["records"][0]["metrics"], before_history=1,
+                              score_context_ms=7, score_context_hidden_ms=5, after_scene_ms=2)
+    data["records"][2]["metrics"] = dict(batch()["records"][0]["metrics"], before_history=1)
+    report = dashboard_pairs(data, compare_paired=True)
+    assert report["paired_mode_requests"] == 4
+    assert report["context_by_mode"] == {"overlap-v1": 4, "paired-v1": 3}
+    assert report["context_hits"] == 7 and report["pairs"] == 4
+    for options in (dict(compare_context=True), dict(compare_live=True, compare_paired=True)):
+        with pytest.raises(ValueError):
+            dashboard_pairs(data, **options)
+    for bad_mode in ("paired-v1", "live-v1", None):
+        data["records"][0]["verified_mode"] = bad_mode
+        with pytest.raises(ValueError, match="unverified client"):
+            dashboard_pairs(data, compare_paired=True)
+
+
 def test_context_trial_keeps_fallbacks_and_checks_history_boundaries():
     from scripts.report_office_query_overlap import dashboard_pairs
 
