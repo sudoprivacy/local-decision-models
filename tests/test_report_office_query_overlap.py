@@ -26,6 +26,50 @@ def test_inference_may_exceed_remaining_decision_wait():
     assert "omit input" not in json.dumps(result)
 
 
+def early_advice():
+    capture = batch()
+    metrics = capture["records"][0]["metrics"]
+    del metrics["early_read_notice_ms"]
+    metrics.update(early_overlap_ms=125, early_join_ms=2, entry_read_notice_ms=1,
+                   advice_overlap_ms=90, room_read_to_decision_ms=511)
+    return capture
+
+
+def test_room_tail_and_scene_are_counted_once_when_room_advice_is_early():
+    from scripts.report_office_query_overlap import decision_spans, exposed_call_overhead
+
+    early = early_advice()
+    row = decision_spans(early["records"][0])
+    assert row["advice_overlap"] == 90
+    assert exposed_call_overhead(row, joined=True) == dict(catalog_other=0, room_other=10)
+    assert row["entry"] + row["setup"] + row["decision_wait"] + row["decision_to_paint"] == 1020
+    assert summarize([early, batch()])["overall"]["median_ms"]["advice_overlap"] == 45
+
+
+def test_overlap_window_uses_only_covered_turns_and_does_not_infer_gpu_start():
+    old, busy, rounded, ready = batch(), batch(), batch(), early_advice()
+    for key in ("early_overlap_ms", "early_join_ms", "early_read_notice_ms"):
+        del old["records"][0]["metrics"][key]
+    old["records"][0]["metrics"].update(room_read_to_decision_ms=720)
+    assert "early_window" not in summarize([old])
+    rounded["records"][0]["metrics"].update(early_overlap_ms=119)
+    assert summarize([old, busy, rounded, ready])["early_window"] == dict(
+        count=3, median_start_upper_bound_ms=146,
+        still_waiting_for_input=1, room_call_overlap_observed=1,
+    )
+
+
+@pytest.mark.parametrize("changes", [
+    dict(early_overlap_ms=110), dict(early_read_notice_ms=4), dict(advice_overlap_ms=True),
+    dict(advice_overlap_ms=-1), dict(advice_overlap_ms=141), dict(room_read_to_decision_ms=509),
+])
+def test_invalid_advice_offsets_cannot_explain_a_shorter_decision(changes):
+    capture = early_advice()
+    capture["records"][0]["metrics"].update(changes)
+    with pytest.raises(ValueError):
+        summarize([capture])
+
+
 def test_completed_read_can_paint_while_claim_is_being_saved():
     capture = batch()
     row = capture["records"][0]

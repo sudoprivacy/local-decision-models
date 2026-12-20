@@ -57,9 +57,14 @@ def decision_spans(row):
             raise ValueError("inconsistent graph notice")
     overlap = _ms(metrics, "early_overlap_ms") if early else 0
     join = _ms(metrics, "early_join_ms") if early else 0
+    ahead = _ms(metrics, "advice_overlap_ms") if "advice_overlap_ms" in metrics else 0
+    if "advice_overlap_ms" in metrics and (
+            not early or ahead > room or has_notice or overlap < max(read, catalog)):
+        raise ValueError("unverified early room advice")
     if (not entry + notice <= progress <= end or not first <= inference or first > catalog
-            or inference - first > room or overlap > entry + setup
-            or decision + overlap < max(read, catalog) + room or join > decision
+            or inference - first > room or overlap + ahead > entry + setup
+            or decision + overlap + ahead < max(read, catalog) + room or join > decision
+            or room - ahead > decision
             or has_notice and _ms(metrics, "early_read_notice_ms") > join):
         raise ValueError("inconsistent query spans")
     tail = end - entry - setup - decision
@@ -67,7 +72,7 @@ def decision_spans(row):
         raise ValueError("answer before decision")
     return dict(entry=entry, setup=setup, decision_wait=decision, decision_to_paint=tail,
                 inference=inference, catalog_inference=first, room_inference=inference - first,
-                overlap=overlap, join=join, read=read, catalog=catalog, room=room,
+                overlap=overlap, join=join, read=read, catalog=catalog, room=room, advice_overlap=ahead,
                 progress=progress, final=end)
 
 
@@ -92,6 +97,12 @@ def exposed_call_overhead(row, *, joined):
     join, in contrast, means none of that residual delayed the consumer.
     """
     catalog = row["catalog"] - row["catalog_inference"]
+    ahead = row.get("advice_overlap", 0)
+    if ahead:
+        # The catalog finished before the room call started. Its residual
+        # cannot be charged a second time to the consumer. Only the tail of
+        # the room call remains exposed, including any overlap with the join.
+        return dict(catalog_other=0, room_other=min(row["room"] - ahead, row["room"] - row["room_inference"]))
     if joined:
         if row["join"] + row["room"] > row["decision_wait"] + 1:
             raise ValueError("overlapping join and room request")
@@ -106,7 +117,7 @@ def _early_call_budget(values):
     instant catalog response can save no more than the remaining join. Its
     wait also includes the parallel room read and may include a notice, so
     this remains an optimistic estimate, not a measured network latency.
-    The room model is called after the join in this plugin version.
+    A verified early room call can itself overlap the join.
     """
     pairs = [(dict(final=row["final"]), exposed_call_overhead(row, joined=True)) for row in values]
     return _optimistic_call_budget(pairs)
@@ -244,6 +255,15 @@ def summarize(captures, *, workflow=None):
     if early:
         joined = [v for (_, row), v in zip(turns, values, strict=True) if "early_join_ms" in row["metrics"]]
         result["optimistic_without_exposed_call_overhead"] = _early_call_budget(joined)
+        # Overlap stops at the earlier of producer completion and consumer
+        # arrival. Any idle gap after completion makes this a latest possible
+        # start, not the observed start of GPU inference.
+        result["early_window"] = dict(
+            count=len(joined),
+            median_start_upper_bound_ms=median(r["entry"] + r["setup"] - r["overlap"] for r in joined),
+            still_waiting_for_input=sum(max(r["read"], r["catalog"]) > r["overlap"] + 1 for r in joined),
+            room_call_overlap_observed=sum(r["advice_overlap"] > 0 for r in joined),
+        )
     # Separate older captures without in-browser frame times. Make coverage
     # explicit so the subset is never mistaken for the entire comparison.
     deliveries = [_delivery(row, spans) for (_, row), spans in zip(turns, values, strict=True)
