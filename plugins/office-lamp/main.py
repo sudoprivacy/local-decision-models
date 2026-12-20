@@ -2192,10 +2192,11 @@ def _history_read_mode(policy):
     path = Path(os.environ.get("MOSSWORK_LAMP_BINDING", str(Path.home() / ".mosswork/office-lamp-binding.json")))
     flag = path.with_name("office-lamp-history-read.txt")
     try:
-        if not 0 <= time.time() - flag.stat().st_mtime < 600:
-            return False
         encoded = json.dumps(policy, sort_keys=True, separators=(",", ":")).encode()
         with flag.open("rb") as stream:
+            modified = os.fstat(stream.fileno()).st_mtime_ns
+            if not 0 <= time.time_ns() - modified < 600_000_000_000:
+                return False
             marker = stream.read(96)
         digest = hashlib.sha256(encoded).hexdigest().encode()
         if marker == b"live-v1 " + digest:
@@ -2227,6 +2228,7 @@ class _EarlyRead:
         self.graph_notice = None
         self.live_slot = None
         self.live_lag_ms = None
+        self.live_after_hook = False
         self.advice = None
 
     def before_history(self, context, actor, thread, message, text, ref):
@@ -2316,8 +2318,9 @@ class _EarlyRead:
                 self.slot = control, last.id, future, observed
                 self.graph_notice = None
                 self.live_lag_ms = None
-                watch = self.slot if pending is not None and pending.live else None
-                self.live_slot = watch
+                self.live_after_hook = False
+                ticket = object() if pending is not None and pending.live else None
+                self.live_slot = (ticket, copy_context(), context, state, runtime) if ticket is not None else None
                 self.advice = None
                 loop.call_later(3, self.discard, control)
                 # The single worker continues only after the read and scene
@@ -2325,19 +2328,24 @@ class _EarlyRead:
                 pool.submit(copy_context().run, self._offer, self.slot, tuple(messages[:-1]))
             finally:
                 pool.shutdown(wait=False)
-        if watch is not None and callable(getattr(runtime, "stream_writer", None)):
-            # Observe the worker only from the authenticated graph's event loop.
-            # Capture graph context here, not the worker's pre-history context.
-            announce = partial(self.report_before_model, context, state, runtime, live=watch)
-            graph = copy_context()
-
+        if ticket is not None:
+            # Do not attach the graph state or writer to the worker's future.
+            # A delayed callback carries only a ticket for this exact turn.
             def ready(_):
                 try:
-                    loop.call_soon_threadsafe(announce, context=graph)
+                    loop.call_soon_threadsafe(self._announce, ticket)
                 except RuntimeError:
                     pass  # The owner has already closed the loop.
 
             observed.add_done_callback(ready)
+
+    def _announce(self, ticket):
+        with self.lock:
+            live = self.live_slot
+            if live is None or live[0] is not ticket:
+                return
+        _, graph, context, state, runtime = live
+        graph.run(self.report_before_model, context, state, runtime, live=live)
 
     def _offer(self, slot, history):
         from . import lamp_review
@@ -2397,9 +2405,16 @@ class _EarlyRead:
         with self.lock:
             slot = self.slot
             if live is not None:
-                if slot is not live or self.live_slot is not live:
+                if self.live_slot is not live:
                     return
             elif slot is not None and slot[0] is control:
+                if self.live_slot is not None and not slot[3].done():
+                    # The next hook can run before the LAN read completes.
+                    # Switch to its current state and writer until the route
+                    # takes over. The queued callback still rechecks both.
+                    self.live_slot = (self.live_slot[0], copy_context(), context, state, runtime)
+                    self.live_after_hook = True
+                    return
                 self.live_slot = None
             if (slot is None or slot[0] is not control or self.graph_notice is not None
                     or not slot[3].done() or not callable(getattr(runtime, "stream_writer", None))):
@@ -2441,6 +2456,7 @@ class _EarlyRead:
             self.graph_notice = now
             if live is not None:
                 self.live_lag_ms = round(1000 * (now - ready_at))
+                self.live_slot = None
         if not device_progress(request, "state_read"):
             with self.lock:
                 if self.slot is slot:
@@ -2461,6 +2477,7 @@ class _EarlyRead:
             observed = self.slot[3]
             announced = self.graph_notice
             lag = self.live_lag_ms
+            late = self.live_after_hook
         try:
             if (not observed.done() or not registered_model(request, policy)
                     or not self._matches_notice(observed, request, policy, text, control, time.perf_counter())):
@@ -2472,6 +2489,8 @@ class _EarlyRead:
             timings["graph_read_lead_ms"] = round(1000 * (entered - announced))
             if lag is not None:
                 timings["live_read_lag_ms"] = lag
+                if late:
+                    timings["live_after_hook"] = 1
             return
         timings["entry_read_notice_ms"] = round(1000 * (time.perf_counter() - entered))
         device_progress(request, "state_read")

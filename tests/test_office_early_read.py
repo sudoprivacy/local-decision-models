@@ -634,6 +634,75 @@ class EarlyReadTests(unittest.IsolatedAsyncioTestCase):
         self.read.assert_called_once()
         self.send.assert_not_called()
 
+    async def test_live_read_after_model_hook_only_reaches_the_latest_writer(self):
+        release = threading.Event()
+        original = self.read.side_effect
+        sent = asyncio.Event()
+        self.runtime.stream_writer = Mock()
+        updated = SimpleNamespace(config=self.runtime.config, control=self.runtime.control,
+                                  stream_writer=Mock(side_effect=lambda event: sent.set()))
+
+        def slow(*args, **kwargs):
+            assert release.wait(3)
+            return original(*args, **kwargs)
+
+        self.read.side_effect = slow
+        self.start_live()
+        try:
+            await self.mw.abefore_agent(self.state, self.runtime)
+            await self.mw.abefore_model(self.state, updated)
+            self.assertFalse(sent.is_set())
+        finally:
+            release.set()
+        await asyncio.wait_for(sent.wait(), 2)
+        result = await self.mw.awrap_model_call(self.req, None)
+        metrics = result.result[0].response_metadata["office_room_timing"]
+        self.assertEqual(metrics["live_after_hook"], 1)
+        self.assertGreaterEqual(metrics["live_read_lag_ms"], 0)
+        updated.stream_writer.assert_called_once_with({"kind": "device_progress", "stage": "state_read"})
+        self.runtime.stream_writer.assert_not_called()
+        self.assertIsNone(self.mod._early_read.live_slot)
+        self.read.assert_called_once()
+        self.vote.assert_called_once()
+        self.score.assert_called_once()
+        self.send.assert_not_called()
+
+    async def test_delayed_notice_cannot_use_previously_valid_state_after_recall(self):
+        original = self.read.side_effect
+        self.runtime.stream_writer = Mock()
+        for case in ("text", "writer", "release", "takeover"):
+            with self.subTest(case=case):
+                release = threading.Event()
+
+                def slow(*args, gate=release, **kwargs):
+                    assert gate.wait(3)
+                    return original(*args, **kwargs)
+
+                self.read.side_effect = slow
+                _, close = self.start_live()
+                future = self.mod._early_read.pending.future
+                try:
+                    await self.mw.abefore_agent(self.state, self.runtime)
+                    state = self.state
+                    runtime = self.runtime
+                    if case == "text":
+                        state = dict(messages=[self.mod.HumanMessage(id="message", content="changed")])
+                    if case == "writer":
+                        runtime = SimpleNamespace(control=self.runtime.control, config=self.runtime.config)
+                    await self.mw.abefore_model(state, runtime)
+                    if case == "release":
+                        close()
+                    if case == "takeover":
+                        self.mod._early_read.notify_ready(self.req, self.policy, "message", "有哪些设备", {}, 0)
+                finally:
+                    release.set()
+                await asyncio.wrap_future(future)
+                await asyncio.sleep(0)
+                self.runtime.stream_writer.assert_not_called()
+                close()
+        self.score.assert_not_called()
+        self.send.assert_not_called()
+
     async def test_live_notice_expires_on_release_change_or_cancellation(self):
         for case in ("release", "discard", "actor", "thread", "text", "model", "marker", "drain", "binding"):
             with self.subTest(case=case):
@@ -733,8 +802,13 @@ class EarlyReadTests(unittest.IsolatedAsyncioTestCase):
     async def test_history_read_disabled_expired_or_mismatched(self):
         self.assertIsNone(self.start_history_read())
         marker = self.enable_history_read()
-        with patch.object(self.mod.time, "time", return_value=marker.stat().st_mtime + 600):
-            self.assertIsNone(self.start_history_read())
+        base = marker.stat().st_mtime_ns
+        for offset in (-1, 600_000_000_000):
+            with patch.object(self.mod.time, "time_ns", return_value=base + offset):
+                self.assertIsNone(self.start_history_read())
+        for offset in (0, 599_999_999_999):
+            with patch.object(self.mod.time, "time_ns", return_value=base + offset):
+                self.assertEqual(self.mod._history_read_mode(self.policy), "history")
         for diff in (dict(user="other"), dict(thread_id="other")):
             with patch.dict(self.cfg, **diff):
                 self.assertIsNone(self.start_history_read())
