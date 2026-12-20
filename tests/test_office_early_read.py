@@ -1,6 +1,7 @@
 """Check that only read-only work overlaps an authenticated employee turn."""
 
 import asyncio
+import hashlib
 import importlib.util
 import json
 import os
@@ -261,6 +262,88 @@ class EarlyReadTests(unittest.IsolatedAsyncioTestCase):
         if slot:
             await asyncio.wrap_future(slot[2])
         return slot
+
+    def enable_identity(self):
+        self.policy.update(host="127.0.0.1", port=18770, service_key="test")
+        self.binding.write_text(json.dumps(self.policy), encoding="utf8")
+        encoded = json.dumps(self.policy, sort_keys=True, separators=(",", ":")).encode()
+        marker = self.binding.with_name("office-lamp-identity.txt")
+        marker.write_bytes(b"udp-v1 " + hashlib.sha256(encoded).hexdigest().encode())
+        return marker
+
+    def test_gateway_hint_only_sends_bound_identifiers(self):
+        marker = self.enable_identity()
+        p = self.mod
+        with patch.object(p.http.client, "HTTPConnection") as http:
+            p._hint_gateway(self.policy, "message", self.runtime.control)
+            http.assert_called_once_with("127.0.0.1", 18770, timeout=1)
+            call = http.return_value.request
+            call.assert_called_once()
+            method, path, body, headers = call.call_args.args
+            self.assertEqual((method, path), ("POST", "/prepare-lamp-identity"))
+            self.assertEqual(json.loads(body), dict(actor="test", thread="thread", message="message"))
+            self.assertEqual(headers["Authorization"], "Bearer test")
+            http.return_value.close.assert_called_once()
+            http.reset_mock()
+            p._hint_gateway(self.policy, "message", SimpleNamespace(drain_requested=True))
+            self.binding.write_text("{}", encoding="utf8")
+            p._hint_gateway(self.policy, "message", self.runtime.control)
+            marker.unlink()
+            self.binding.write_text(json.dumps(self.policy), encoding="utf8")
+            p._hint_gateway(self.policy, "message", self.runtime.control)
+            http.assert_not_called()
+        self.send.assert_not_called()
+
+    def test_hint_requires_opt_in_and_ordinary_delegated_turn(self):
+        p = self.mod
+        marker = self.enable_identity()
+        with patch.object(p.threading, "Timer") as timer:
+            for vote in (None, {"action": "run_scene"}, {"action": "clarify_scene"}):
+                self.assertIsNone(p._schedule_identity(self.req, self.policy, "msg", vote))
+            delegated = {"action": "delegate"}
+            for key in ("", "cron:future", None):
+                self.assertIsNone(p._schedule_identity(self.req, self.policy, key, delegated))
+            for delta in (dict(host="localhost"), dict(port=18774), dict(thread="wrong"), dict(service_key="")):
+                self.assertIsNone(p._schedule_identity(self.req, {**self.policy, **delta}, "msg", delegated))
+            marker.write_bytes(marker.read_bytes() + b"x")
+            self.assertIsNone(p._schedule_identity(self.req, self.policy, "msg", delegated))
+            timer.assert_not_called()
+
+    async def test_hint_cancelled_after_return_and_after_model_failure(self):
+        self.enable_identity()
+        p = self.mod
+        with patch.object(p, "_schedule_identity") as schedule:
+            await self.mw.awrap_model_call(self.req, None)
+            schedule.assert_called_once()
+            schedule.return_value.cancel.assert_called_once()
+            schedule.reset_mock()
+            self.state["messages"][-1].id = "other"
+            self.score.side_effect = ValueError("invalid decision")
+            await self.mw.awrap_model_call(self.req, None)
+            schedule.assert_called_once()
+            schedule.return_value.cancel.assert_called_once()
+        self.send.assert_not_called()
+
+    async def test_real_score_can_overlap_one_unavailable_identity_request(self):
+        self.enable_identity()
+        p = self.mod
+        arrived = threading.Event()
+
+        def unavailable(*args, **kwargs):
+            arrived.set()
+            raise OSError("no probe server")
+
+        def wait_for_hint(*args, **kwargs):
+            self.assertTrue(arrived.wait(3))
+            return dict(action="list_devices", target="room", inference_ms=1)
+
+        self.score.side_effect = wait_for_hint
+        with patch.object(p.http.client, "HTTPConnection", side_effect=unavailable) as http:
+            reply = await self.mw.awrap_model_call(self.req, None)
+            self.assertIn("office_room_timing", reply.result[0].response_metadata)
+            http.assert_called_once()
+        self.send.assert_not_called()
+        self.score.assert_called_once()
 
     async def test_real_graph_consumes_exactly_one_read_and_vote(self):
         graph = create_agent(self.model, middleware=[self.mw])

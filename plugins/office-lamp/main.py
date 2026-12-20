@@ -2063,6 +2063,55 @@ def _load_binding():
     return json.loads(path.read_bytes()) if path.is_file() else None
 
 
+def _identity_enabled(policy):
+    """Allow a local identity-only hint for exactly one installation."""
+    if (policy.get("host") != "127.0.0.1" or policy.get("port") != 18770
+            or not policy.get("service_key") or not policy.get("web_score_key_file")
+            or not _parallel_read(policy, True)):
+        return False
+    binding = Path(os.environ.get("MOSSWORK_LAMP_BINDING", str(Path.home() / ".mosswork/office-lamp-binding.json")))
+    try:
+        with binding.with_name("office-lamp-identity.txt").open("rb") as stream:
+            data = stream.read(72)
+        encoded = json.dumps(policy, sort_keys=True, separators=(",", ":")).encode()
+        return data == b"udp-v1 " + hashlib.sha256(encoded).hexdigest().encode()
+    except (OSError, TypeError, ValueError):
+        return False
+
+
+def _hint_gateway(policy, message, control):
+    """No utterance, target, action, score, or device command crosses this boundary."""
+    try:
+        if (getattr(control, "drain_requested", False) or not _identity_enabled(policy)
+                or _load_binding() != policy):
+            return
+        body = {"actor": policy["actor"], "thread": policy["thread"], "message": message}
+        headers = {"Authorization": "Bearer " + policy["service_key"], "Content-Type": "application/json"}
+        with closing(http.client.HTTPConnection("127.0.0.1", 18770, timeout=1)) as conn:
+            conn.request("POST", "/prepare-lamp-identity", json.dumps(body), headers)
+            conn.getresponse().read(128)
+    except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException):
+        # No retries. The normal control path obtains its own checks on a miss.
+        return
+
+
+def _schedule_identity(request, policy, message, vote):
+    control = getattr(getattr(request, "runtime", None), "control", None)
+    if (control is None or getattr(control, "drain_requested", False) or not isinstance(message, str)
+            or not 1 <= len(message) <= 200 or message.startswith("cron:")
+            or not vote or vote.get("action") != "delegate" or not _identity_enabled(policy)):
+        return None
+    # The room scorer typically needs 430–550 ms. A slow decision expires
+    # the hint at the field service, without extending any freshness limit.
+    timer = threading.Timer(.350, _hint_gateway, (policy, message, control))
+    timer.daemon = True
+    try:
+        timer.start()
+    except RuntimeError:
+        return None
+    return timer
+
+
 def _can_prepare(policy, message):
     """Read existing tables only. The normal route still owns the atomic claim."""
     from . import lamp_review
@@ -2751,10 +2800,15 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
         events, latest = (current_room_history(policy, snapshot, message, history, connection=connection)
                           if with_history else (None, None))
         context = room_capability_context(policy, text)
-        result = timed_call(timings, "room_model", score_initial_room, request, snapshot, text, catalog_vote,
-                            require_groups=groups_enabled,
-                            events=events, latest=latest, legacy_writer=policy.get("legacy_field_transport") is True,
-                            **context)
+        hint = _schedule_identity(request, policy, message, catalog_vote) if with_history and not independent_request else None
+        try:
+            result = timed_call(timings, "room_model", score_initial_room, request, snapshot, text, catalog_vote,
+                                require_groups=groups_enabled,
+                                events=events, latest=latest, legacy_writer=policy.get("legacy_field_transport") is True,
+                                **context)
+        finally:
+            if hint is not None:
+                hint.cancel()
         if catalog_vote is not None:
             # Wall time includes both legs, without double counting the overlap.
             phases["room_read_to_decision_ms"] = round((time.perf_counter() - decision_started) * 1000)
