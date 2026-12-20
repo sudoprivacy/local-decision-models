@@ -2128,7 +2128,7 @@ def _can_prepare(policy, message):
     return conflict is None
 
 
-def _prepare_read(context, actor, thread, message, text, ref, observed):
+def _prepare_read(context, actor, thread, message, text, ref, observed, history_policy=None):
     """Speculate only on the original catalog vote and status read, never a device plan."""
     try:
         checked = _checked_request(context, actor, thread, message, ref)
@@ -2139,6 +2139,10 @@ def _prepare_read(context, actor, thread, message, text, ref, observed):
         return None
     request, policy = checked
     timings, server = {}, {}
+    if history_policy is not None:
+        if history_policy != policy or not _history_read_enabled(policy):
+            return None
+        timings["before_history"] = 1
     started = time.perf_counter()
 
     def notice(snapshot):
@@ -2183,6 +2187,20 @@ def _advice_enabled(policy):
         return False
 
 
+def _history_read_enabled(policy):
+    """The local trial only applies to this exact registration, for at most ten minutes."""
+    path = Path(os.environ.get("MOSSWORK_LAMP_BINDING", str(Path.home() / ".mosswork/office-lamp-binding.json")))
+    flag = path.with_name("office-lamp-history-read.txt")
+    try:
+        if not 0 <= time.time() - flag.stat().st_mtime < 600:
+            return False
+        encoded = json.dumps(policy, sort_keys=True, separators=(",", ":")).encode()
+        with flag.open("rb") as stream:
+            return stream.read(80) == b"history-v1 " + hashlib.sha256(encoded).hexdigest().encode()
+    except (OSError, ValueError, TypeError):
+        return False
+
+
 def _score_key(snapshot, text, vote, options):
     # The order of history entries, labels, and options matters to the model.
     # Keep this private to a single authenticated message and control object.
@@ -2201,8 +2219,47 @@ class _EarlyRead:
     def __init__(self):
         self.lock = threading.Lock()
         self.slot = None
+        self.pending = None
         self.graph_notice = None
         self.advice = None
+
+    def before_history(self, context, actor, thread, message, text, ref):
+        """Start only the authenticated observation and scene vote, with no history or writer."""
+        if context is None or not message or not ref or employee_text(text) != text or not text:
+            return None
+        policy = _load_binding()
+        if (not policy or actor != policy["actor"] or thread != policy["thread"]
+                or not _history_read_enabled(policy)):
+            return None
+        loop = asyncio.get_running_loop()
+        with self.lock:
+            if self.slot or self.pending:
+                return None
+            pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="office-read")
+            try:
+                observed = Future()
+                future = pool.submit(copy_context().run, _prepare_read, context, actor, thread,
+                                     message, text, ref, observed, policy)
+                pending = SimpleNamespace(context=context, actor=actor, thread=thread, message=message,
+                                          text=text, ref=ref, pool=pool, future=future, observed=observed)
+                self.pending = pending
+                close = partial(self._release, pending)
+                loop.call_later(3, close)
+                return close
+            except BaseException:
+                self.pending = None
+                pool.shutdown(wait=False, cancel_futures=True)
+                raise
+
+    def _release(self, pending):
+        with self.lock:
+            if self.pending is pending:
+                self.pending = None
+            if self.slot and self.slot[2] is pending.future:
+                self.slot = None
+                self.graph_notice = None
+                self.advice = None
+        pending.pool.shutdown(wait=False)
 
     def discard(self, control):
         with self.lock:
@@ -2228,11 +2285,23 @@ class _EarlyRead:
         with self.lock:
             if self.slot:
                 return
-            pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="office-read")
+            pending = self.pending
+            if pending is not None:
+                if (pending.context is not context or pending.actor != str(cfg["user"])
+                        or pending.thread != str(cfg["thread_id"]) or pending.message != last.id
+                        or pending.text != text or (cfg.get("model") or pending.ref) != pending.ref):
+                    return
+                self.pending = None
+                pool = pending.pool
+            else:
+                pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="office-read")
             try:
-                observed = Future()
-                future = pool.submit(copy_context().run, _prepare_read, context, str(cfg["user"]),
-                                     str(cfg["thread_id"]), last.id, text, cfg.get("model"), observed)
+                if pending is not None:
+                    observed, future = pending.observed, pending.future
+                else:
+                    observed = Future()
+                    future = pool.submit(copy_context().run, _prepare_read, context, str(cfg["user"]),
+                                         str(cfg["thread_id"]), last.id, text, cfg.get("model"), observed)
                 self.slot = control, last.id, future, observed
                 self.graph_notice = None
                 self.advice = None
@@ -3972,6 +4041,9 @@ def curtain_reply(response, frame):
 class LampTurn(AgentMiddleware):
     def __init__(self, context=None):
         self.context = context
+
+    def prepare_read_before_history(self, actor, thread, message, text, ref):
+        return _early_read.before_history(self.context, actor, thread, message, text, ref)
 
     def prepare_read_before_recall(self, state, runtime):
         _idle_collection.cancel_pending()

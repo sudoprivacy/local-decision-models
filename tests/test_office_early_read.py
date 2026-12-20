@@ -563,6 +563,101 @@ class EarlyReadTests(unittest.IsolatedAsyncioTestCase):
         self.read.assert_called_once()
         self.send.assert_not_called()
 
+    def enable_history_read(self):
+        marker = self.binding.with_name("office-lamp-history-read.txt")
+        encoded = json.dumps(self.policy, sort_keys=True, separators=(",", ":")).encode()
+        marker.write_bytes(b"history-v1 " + hashlib.sha256(encoded).hexdigest().encode())
+        return marker
+
+    def start_history_read(self):
+        last = self.state["messages"][-1]
+        return self.mw.prepare_read_before_history(
+            self.cfg["user"], self.cfg["thread_id"], last.id, last.content, self.cfg["model"])
+
+    async def test_history_read_waits_for_the_real_graph_before_advice(self):
+        self.enable_history_read()
+        close = self.start_history_read()
+        self.addCleanup(close)
+        early = self.mod._early_read
+        first = early.pending.future
+        await asyncio.wrap_future(first)
+        self.read.assert_called_once()
+        self.vote.assert_called_once()
+        self.score.assert_not_called()
+        self.send.assert_not_called()
+        self.assertIsNone(early.slot)
+        self.assertIsNone(self.start_history_read())
+        self.mw.prepare_read_before_recall(self.state, self.runtime)
+        await self.mw.abefore_agent(self.state, self.runtime)
+        self.assertIsNone(early.pending)
+        self.assertIs(early.slot[2], first)
+        result = await self.mw.awrap_model_call(self.req, None)
+        self.assertIsNone(early.slot)
+        self.assertEqual(result.result[0].response_metadata["office_room_timing"]["before_history"], 1)
+        self.read.assert_called_once()
+        self.vote.assert_called_once()
+        self.score.assert_called_once()
+        self.send.assert_not_called()
+
+    async def test_history_read_disabled_expired_or_mismatched(self):
+        self.assertIsNone(self.start_history_read())
+        marker = self.enable_history_read()
+        with patch.object(self.mod.time, "time", return_value=marker.stat().st_mtime + 600):
+            self.assertIsNone(self.start_history_read())
+        for diff in (dict(user="other"), dict(thread_id="other")):
+            with patch.dict(self.cfg, **diff):
+                self.assertIsNone(self.start_history_read())
+        self.binding.write_text(json.dumps({**self.policy, "extra": "updated"}), encoding="utf8")
+        self.assertIsNone(self.start_history_read())
+        marker.write_bytes(b"history-v1 " + b"0" * 64)
+        self.assertIsNone(self.start_history_read())
+        self.read.assert_not_called()
+        self.vote.assert_not_called()
+
+    async def test_history_preparation_is_bound_to_one_exact_turn(self):
+        self.enable_history_read()
+        close = self.start_history_read()
+        self.addCleanup(close)
+        early = self.mod._early_read
+        pending = early.pending
+        await asyncio.wrap_future(pending.future)
+        for change in (dict(user="other"), dict(thread_id="other"), dict(model="other"),
+                       dict(mosswork_cron_occurrence="x")):
+            with patch.dict(self.cfg, **change):
+                await self.mw.abefore_agent(self.state, self.runtime)
+                self.assertIsNone(early.slot)
+        for diff in (dict(id="replayed"), dict(content="another"),
+                     dict(additional_kwargs={"mosswork_cron_occurrence": "foo"})):
+            modified = self.state["messages"][0].model_copy(update=diff)
+            await self.mw.abefore_agent(dict(messages=[modified]), self.runtime)
+            self.assertIsNone(early.slot)
+        await self.mod.LampTurn(Mock()).abefore_agent(self.state, self.runtime)
+        self.assertIsNone(early.slot)
+        close()
+        self.assertIsNone(early.pending)
+        self.assertIsNone(early.slot)
+        newer = self.start_history_read()
+        self.addCleanup(newer)
+        await asyncio.wrap_future(early.pending.future)
+        await self.mw.abefore_agent(self.state, self.runtime)
+        close()
+        self.assertIsNotNone(early.slot)
+        newer()
+        self.assertIsNone(early.slot)
+        self.score.assert_not_called()
+        self.send.assert_not_called()
+
+    async def test_history_replay_skips_both_network_calls(self):
+        self.enable_history_read()
+        self.state["messages"][0].id = "earlier"
+        close = self.start_history_read()
+        self.addCleanup(close)
+        self.assertIsNone(await asyncio.wrap_future(self.mod._early_read.pending.future))
+        self.read.assert_not_called()
+        self.vote.assert_not_called()
+        self.score.assert_not_called()
+        self.send.assert_not_called()
+
     async def test_recall_and_original_hook_share_a_single_preparation(self):
         self.mw.prepare_read_before_recall(self.state, self.runtime)
         slot = self.mod._early_read.slot
