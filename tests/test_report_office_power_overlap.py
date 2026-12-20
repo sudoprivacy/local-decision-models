@@ -22,6 +22,68 @@ def pair():
                 hardware_writes=2, traffic=dict(http=11, ws=2, off_host=0))
 
 
+def collection_pair():
+    batch = pair()
+    batch["records"][0]["clock"] = 10000
+    batch["records"][1]["clock"] = 13000
+    rows = [[at, at + 12, on, 35, 47] for at, on in [
+        (9600, False), (10895, False), (11100, False), (12000, True), (12700, True),
+        (13300, True), (13891, True), (15300, False), (15500, False)]]
+    batch.update(listener_ready=True, listener_exit=0,
+                 collection=dict(rows=rows, push=[[12400, True], [15000, False]], push_lux=[],
+                                 unmatched=0, closed=False, duration=6000, complete=True))
+    return batch
+
+
+def test_independent_state_observers_compare_receipts_and_preserve_negative_leads():
+    from scripts.report_office_collection_visibility import summarize as visibility
+
+    batch = collection_pair()
+    result = visibility(batch)
+    assert result["samples"] == 9 and result["median_query_ms"] == 12
+    assert result["response_targets"]["optical_change"]["measured"] == 0
+    assert result["after_ack_ms"]["open"] == dict(stale_queries=1, last_stale_start_ms=200,
+                                                   first_room_ms=1112, field_ms=1370, room_lead_ms=258,
+                                                   first_push_ms=1500, push_lead_ms=-130)
+    restore = result["after_ack_ms"]["restore"]
+    assert restore["last_stale_start_ms"] is None and restore["stale_queries"] == 0
+    assert restore["room_lead_ms"] == -42 and restore["push_lead_ms"] == 270
+    batch["collection"]["push"] = []
+    batch["collection"]["rows"][-1][-1] += 3
+    batch["collection"]["push_lux"].append([15440, 0, 99])
+    result = visibility(batch)
+    assert result["sensor_changes"] == result["sensor_reports"] == 1
+    assert result["after_ack_ms"]["restore"]["first_push_ms"] is None
+    assert result["response_targets"]["optical_change"]["measured"] == 0
+    assert "15440" not in json.dumps(result)
+
+
+@pytest.mark.parametrize("path, value", [
+    (("listener_ready",), False), (("listener_exit",), False), (("restored",), False),
+    (("traffic", "off_host"), 1), (("records", 0, "clock"), True), (("records", 1, "clock"), 12000),
+    (("collection", "complete"), False), (("collection", "unmatched"), 1),
+    (("collection", "duration"), 200), (("collection", "closed"), True),
+    (("collection", "timeout"), True), (("collection", "rows"), []),
+    (("collection", "rows", 0, 2), True), (("collection", "rows", 1, 2), True),
+    (("collection", "rows", 2, 0), 10901), (("collection", "rows", 3, 2), 1),
+    (("collection", "rows", 4, 2), False), (("collection", "rows", 7, 3), float("nan")),
+    (("collection", "rows", 8, 4), False), (("collection", "push", 1, 0), 13700),
+    (("collection", "push", 0, 1), 1), (("collection", "push", 1, 0), 15524),
+    (("collection", "push"), [[11400, True], [12100, False]]),
+    (("collection", "push_lux"), [[12130, True, 1]]),
+])
+def test_incomplete_independent_observation_never_counts(path, value):
+    from scripts.report_office_collection_visibility import summarize as visibility
+
+    batch = collection_pair()
+    obj = batch
+    for key in path[:-1]:
+        obj = obj[key]
+    obj[path[-1]] = value
+    with pytest.raises(ValueError):
+        visibility(batch)
+
+
 def test_overlapping_inference_and_readback_are_not_double_counted():
     report = summarize([pair()])
     m = report["median_ms"]
