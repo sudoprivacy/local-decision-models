@@ -19,6 +19,54 @@ READBACK_OFFSETS_SECONDS = (
 )
 
 
+# Additional observations for a fast, ordered reader only. At most six in
+# the 250 ms intervals, plus the midpoints of the two final one-second gaps.
+MAX_SHORT_PROBES = 6
+
+
+def supplemental_delay(offset, remaining, short_left):
+    """Time until an optional read, or None if the previous read ran late."""
+    if offset == 1.0 and remaining > 0.25:
+        return remaining - 0.25
+    # Leave at least 40 ms idle after the previous regular observation.
+    if 1.25 <= offset <= 4.0 and short_left and remaining >= 0.19:
+        return remaining - 0.15
+    if offset in (5.0, 6.0) and remaining >= 0.54:
+        return remaining - 0.5
+    return None
+
+
+def poll_until_change(reader, before, value, acknowledged_at, read, *, supplement):
+    """Use the original ACK clock even when a poll is slow or interrupted."""
+    short_left = MAX_SHORT_PROBES
+    for offset in READBACK_OFFSETS_SECONDS:
+        if value != before:
+            break
+        # A slow read can cover several scheduled checks. Skip missed slots.
+        due = acknowledged_at + offset
+        remaining = due - time.monotonic()
+        if remaining <= 0:
+            continue
+        # An interrupted optional read disables further additions for
+        # this ACK. Refusals and malformed replies still propagate.
+        if supplement and getattr(reader, "_try_ordered_room_reads", True):
+            delay = supplemental_delay(offset, remaining, short_left)
+            if delay is not None:
+                time.sleep(delay)
+                extra = read(next_poll=due)
+                if extra is None:
+                    supplement = False
+                elif extra != before:
+                    return extra
+                if 1.25 <= offset <= 4.0:
+                    short_left -= 1
+                remaining = due - time.monotonic()
+        if remaining > 0:
+            time.sleep(remaining)
+        value = read()
+    return value
+
+
 class InitialLampRead:
     """Overlap the first absolute-power observation's two read-only requests."""
 
@@ -103,10 +151,12 @@ def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_a
     before = None
     pending = None
 
+    max_samples = 7 + len(READBACK_OFFSETS_SECONDS) + (MAX_SHORT_PROBES + 3 if absolute else 0)
+
     def record(**row):
         # Absolute power has two pre-write reads. Native code can also do
         # three final checks after the wrapper exhausts its polling schedule.
-        if len(samples) < 7 + int(absolute) + len(READBACK_OFFSETS_SECONDS):
+        if len(samples) < max_samples:
             row["elapsed_ms"] = round((time.monotonic() - start) * 1000)
             row["at"] = datetime.now(UTC).isoformat(timespec="milliseconds")
             samples.append(row)
@@ -142,29 +192,16 @@ def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_a
         pending = None
         # Preserve the native full-state comparison, including real changes to
         # brightness or temperature. Extend reads only while the old state persists.
-        if policy.node_id == node:
-            for offset in READBACK_OFFSETS_SECONDS:
-                if value != before:
-                    break
-                # A slow read can cover several scheduled checks. Skip missed slots.
-                due = acknowledged_at + offset
-                remaining = due - time.monotonic()
-                if remaining <= 0:
-                    continue
-                # Only the enrolled single-lamp worker can fill the long
-                # 500-1000 ms gap. Never replace a scheduled observation.
-                if (absolute and offset == 1.0 and remaining > 0.25
-                        and getattr(reader, "_try_ordered_room_reads", True)
-                        and hasattr(after_ack_reader, "try_before")):
-                    time.sleep(remaining - 0.25)
-                    extra = read(reader, policy, next_poll=due)
-                    if extra is not None and extra != before:
-                        return extra
-                    remaining = due - time.monotonic()
-                if remaining > 0:
-                    time.sleep(remaining)
-                value = read(reader, policy, after_ack=True)
-        return value
+        if policy.node_id != node:
+            return value
+
+        def observe(*, next_poll=None):
+            return read(reader, policy, after_ack=True, next_poll=next_poll)
+
+        return poll_until_change(
+            reader, before, value, acknowledged_at, observe,
+            supplement=absolute and hasattr(after_ack_reader, "try_before"),
+        )
 
     def send(host, port, request, timeout):
         nonlocal pending

@@ -267,6 +267,93 @@ def test_bounded_read_uses_native_validation_and_preserves_one_second_poll(offic
     assert gateway.mock_commands_sent == 1 and notices == [0]
 
 
+@pytest.mark.parametrize("initial", [False, True])
+@pytest.mark.parametrize("mode", [
+    "hit", "timeout", "refused", "late", "slow", "wrong_node", "long_tail", "last", "kelvin", "stale",
+])
+def test_supplemental_power_reads_use_full_state_and_keep_regular_slots(office, monkeypatch, initial, mode):
+    from types import SimpleNamespace
+
+    import field_cli
+
+    from ldm import yeelight_room as wire
+
+    gateway, turn, legacy, _ = office
+    node = gateway.nodes[0]
+    node["params"]["p"] = initial
+    original = wire.request_replies
+    times, acks = [], []
+    clock = 0.0
+
+    def sleep(seconds):
+        nonlocal clock
+        assert seconds >= 0
+        clock += seconds
+        if mode == "late" and round(1000 * clock) == 1100:
+            clock = 1.216
+
+    def query(host, port, requests, timeout):
+        ms = round(clock * 1000)
+        times.append(ms)
+        assert gateway.mock_commands_sent == 1
+        assert [req["method"] for req in requests] == ["gateway_get.topology", "gateway_get.node"]
+        assert requests[1]["params"]["id"] == node["id"]
+        if ms == 1100:
+            assert 0 < timeout <= 0.076
+            if mode == "timeout":
+                sleep(timeout)
+                raise wire.GatewayReadInterrupted("gateway_timeout")
+            if mode == "refused":
+                raise DomainError("gateway_request_rejected")
+        result = original(host, port, requests, timeout)
+        row, = result[1]["nodes"]
+        if mode == "stale":
+            # Native retries after six seconds use the gateway directly.
+            node["params"]["p"] = initial
+        ready = {"long_tail": 4500, "last": 6000, "stale": 10000, "timeout": 1500}.get(mode, 1100)
+        if ms < ready:
+            row["params"]["p"] = initial
+        if ms == 1100 and mode == "wrong_node":
+            row["id"] += 1
+        if mode == "kelvin" and ms >= 1100:
+            row["params"]["ct"] = 3100
+            node["params"]["ct"] = 3100
+        sleep(0.09 if ms == 1000 and mode == "slow" else 0.03)
+        return result
+
+    timer = SimpleNamespace(monotonic=lambda: clock, sleep=sleep)
+    monkeypatch.setattr(wire, "time", timer)
+    monkeypatch.setattr(field_cli, "time", timer)
+    monkeypatch.setattr(wire, "request_replies", query)
+    turn.on_ack = lambda: acks.append(clock)
+    request = ("mesh-delay", "切换测试灯", initial, "turn_off" if initial else "turn_on")
+    receipt = turn(*request)
+    assert times[:6] == [0, 100, 250, 500, 750, 1000]
+    if mode in ("refused", "wrong_node", "kelvin", "stale"):
+        assert receipt["executed"] is not True
+    else:
+        assert receipt["executed"] is True and receipt["power_after"] is not initial
+    if mode in ("long_tail", "last", "stale"):
+        regular = list(range(1250, 4001, 250))
+        added = list(range(1100, 2351, 250))
+        tail = [4500] if mode == "long_tail" else [4500, 5000, 5500, 6000]
+        expected = sorted(regular + added) + tail
+        assert times[6:6 + len(expected)] == expected
+        with sqlite3.connect(legacy.config["ledger"]) as db:
+            trace = json.loads(db.execute("SELECT samples FROM field_readbacks").fetchone()[0])
+        assert len(trace) == len(times) + 3 + (3 if mode == "stale" else 0)
+        assert trace[-1]["power"] is (initial if mode == "stale" else not initial)
+    elif mode == "timeout":
+        assert times[6:] == [1100, 1250, 1500]
+    elif mode in ("slow", "late"):
+        assert times[6:] == [1250]
+    else:
+        assert times[6] == 1100
+    assert turn(*request)["executed"] is receipt["executed"]
+    assert gateway.mock_commands_sent == 1 and acks == [0]
+
+
+
 @pytest.mark.parametrize("fault", ["duplicate", "different_node", "offline", "wrong_room"])
 def test_ambiguous_target_read_after_ack_never_confirms_power(office, monkeypatch, fault):
     gateway, turn, _, _ = office
