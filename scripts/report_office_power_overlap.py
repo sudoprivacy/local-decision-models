@@ -27,7 +27,7 @@ else:
     from report_office_turn_latency import _after_ack, _before_send, _ms, _network_sample
 
 
-def measure(row):
+def _power_offsets(row):
     dom = row["dom"]
     if (row.get("submitted") is not True or "sent" in row or row.get("state_verified") is not True
             or row.get("receipt_problem") or row.get("no_anchor") or row.get("ui_error")
@@ -42,6 +42,11 @@ def measure(row):
     if not (decision <= sent <= ack <= banner <= timing["final"] and ack <= observed <= timing["final"]
             and timing["progress"] <= banner):
         raise ValueError("out-of-order power timing")
+    return timing, decision, sent, ack, observed, banner
+
+
+def measure(row):
+    timing, decision, sent, ack, observed, banner = _power_offsets(row)
     parts = dict(to_plugin=timing["entry"], setup=timing["setup"], decision_wait=timing["decision_wait"],
                  decision_to_send=sent - decision, write_rtt=ack - sent, ack_to_readback=observed - ack,
                  readback_to_paint=timing["final"] - observed)
@@ -384,7 +389,7 @@ def _response_targets(rows, values, optical):
                 gateway_ack=exact("enter_to_ack", 800), optical_change=light)
 
 
-def summarize(captures, *, field=None, field_trace=None, optical=None):
+def _restored_rows(captures):
     rows, networks = [], []
     for batch in captures:
         records = batch["records"]
@@ -397,6 +402,11 @@ def summarize(captures, *, field=None, field_trace=None, optical=None):
         rows.extend(records)
     if not rows:
         raise ValueError("missing power captures")
+    return rows, networks
+
+
+def summarize(captures, *, field=None, field_trace=None, optical=None):
+    rows, networks = _restored_rows(captures)
     if field_trace is not None:
         offsets = _field_records(field_trace, len(rows))
         rows = [align_field_trace(r, t) for r, t in zip(rows, offsets, strict=True)]

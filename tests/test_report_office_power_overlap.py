@@ -2,6 +2,7 @@ import json
 
 import pytest
 
+from scripts.report_office_power_milestones import summarize as milestones
 from scripts.report_office_power_overlap import measure, summarize
 
 
@@ -423,6 +424,53 @@ def optical_pair():
     video = dict(clock=1700000001000, open=True, source="same_video", press_before_us=50000,
                  press_after_us=60000, change_before_us=1030000, change_after_us=1040000)
     return batch, video
+
+
+def test_direct_milestones_do_not_count_receipt_as_device_progress_or_ack_as_light():
+    batch, video = optical_pair()
+    row = batch["records"][0]
+    row["edge"] = {"user_turn": 5, "execution.state": 51}
+    row.update(correlated_id=True, scope=[["execution.state", True, True, True, True]])
+    row["dom"].update(receipt=80, receiptPaint=100, progress=300)
+    result = milestones([batch], optical=[video])
+    assert result["server_receipt"]["below_200_ms"] == result["server_receipt"]["unobserved"] == 1
+    assert result["targets"]["first_progress"]["below"] == 0
+    assert result["targets"]["gateway_ack"]["below"] == 0
+    assert result["targets"]["optical_change"]["missing"] == 1
+    assert result["median_ms"]["gateway_rtt"] == 20
+    assert result["median_ms"]["after_ack"] == 1370
+    assert result["detailed_timing_rejections"] == 0
+    assert str(video["clock"]) not in json.dumps(result)
+
+
+def test_legacy_first_read_is_reported_as_rejected_no_invented_start():
+    batch = pair()
+    batch["records"][1]["trace"][3][1] += 1
+    with pytest.raises(ValueError, match="out-of-order power trace"):
+        summarize([batch])
+    result = milestones([batch])
+    assert result["scope"] == "direct_milestones_only"
+    assert result["detailed_timing_rejections"] == 1
+    assert result["median_ms"]["enter_to_ack"] == 900 and result["median_ms"]["readback"] == 2270
+    assert result["targets"]["optical_change"]["measured"] == 0
+    assert result["server_receipt"] is None
+    assert "readback_budget" not in result
+
+
+@pytest.mark.parametrize("change", [
+    lambda r: r["trace"][3].__setitem__(1, 32),
+    lambda r: r["trace"][1].__setitem__(1, 66),
+    lambda r: r["trace"][2].__setitem__(0, 899),
+    lambda r: r["trace"][-1].__setitem__(0, 2271),
+    lambda r: r.update(state_verified=False),
+    lambda r: r.update(clock=1700000001000),
+    lambda r: r["dom"].update(receipt=90),
+])
+def test_milestones_reject_mismatched_evidence(change):
+    batch, _ = optical_pair()
+    change(batch["records"][1])
+    with pytest.raises(ValueError):
+        milestones([batch])
 
 
 @pytest.mark.parametrize("end,category", [(1049999, "below"), (1050000, "uncertain"), (1070000, "at_or_above")])
