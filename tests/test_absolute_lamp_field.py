@@ -20,6 +20,20 @@ from ldm.home_mock import MockGateway
 from ldm.yeelight_discovery import Discovery, Gateway
 
 
+def test_adjacent_events_share_the_same_rounded_clock_boundary(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "packaging/office-windows"))
+    import field_cli
+
+    # Independently rounding 27.75 ms would put this read before the ACK.
+    ack, write = field_cli._sample_offsets(1.0, 1.1527, 1.1626)
+    end, duration = field_cli._sample_offsets(1.0, 1.16265, 1.1904)
+    assert (ack, write, end, duration) == (163, 10, 190, 27)
+    assert end - duration == ack
+    # An actual reversal must still be visible to the timing validator.
+    end, duration = field_cli._sample_offsets(1.0, 1.1611, 1.1904)
+    assert end - duration < ack
+
+
 @pytest.fixture
 def office(tmp_path, monkeypatch, request):
     root = Path(__file__).resolve().parents[1]
@@ -139,6 +153,9 @@ def test_absolute_off_without_prior_message_and_durable_replay(office):
         assert ("preconnected" in rows[1]) is (turn.mode == 7)
         assert rows[sent - 1]["power"] is not goal and rows[-1]["power"] is goal
         assert all(0 <= row["read_ms"] <= row["elapsed_ms"] for row in rows if row["event"] == "read")
+        for previous, current in zip(rows, rows[1:]):
+            duration = current["read_ms" if current["event"] == "read" else "exchange_ms"]
+            assert previous["elapsed_ms"] <= current["elapsed_ms"] - duration
     assert gw.nodes[0]["params"]["p"] is True
     assert turn("a", "另一条请求", True, "turn_off")["executed"] is None and gw.mock_commands_sent == 2
 

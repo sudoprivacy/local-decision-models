@@ -20,6 +20,12 @@ READBACK_OFFSETS_SECONDS = (
 )
 
 
+def _sample_offsets(origin, started, finished):
+    """Read and write spans share the same rounded clock boundaries."""
+    end = round((finished - origin) * 1000)
+    return end, end - round((started - origin) * 1000)
+
+
 class InitialLampRead:
     """Overlap the first absolute-power observation's two read-only requests."""
 
@@ -116,11 +122,13 @@ def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_a
     before = None
     pending = None
 
-    def record(**row):
+    def record(started, **row):
         # Absolute power has two pre-write reads. Native code can also do
         # three final checks after the wrapper exhausts its polling schedule.
         if len(samples) < 7 + int(absolute) + len(READBACK_OFFSETS_SECONDS):
-            row["elapsed_ms"] = round((time.monotonic() - start) * 1000)
+            elapsed, duration = _sample_offsets(start, started, time.monotonic())
+            row["elapsed_ms"] = elapsed
+            row["read_ms" if row["event"] == "read" else "exchange_ms"] = duration
             row["at"] = datetime.now(UTC).isoformat(timespec="milliseconds")
             samples.append(row)
 
@@ -152,9 +160,8 @@ def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_a
             value = read_state(after_ack_reader(reader, policy.node_id), policy)
         else:
             value = read_state(reader, policy)
-        record(event="read", power=value.power, brightness_percent=value.brightness,
-               color_temperature_kelvin=value.color_temperature,
-               read_ms=round((time.monotonic() - started) * 1000), **detail)
+        record(started, event="read", power=value.power, brightness_percent=value.brightness,
+               color_temperature_kelvin=value.color_temperature, **detail)
         return value
 
     def snapshot(reader, policy):
@@ -230,7 +237,7 @@ def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_a
         reply = exchange(host, port, request, timeout)
         if request.get("method") == "gateway_set.prop":
             ack = isinstance(reply, dict) and reply.get("result") == "ok"
-            record(event="write_reply", ack=ack, exchange_ms=round((time.monotonic() - started) * 1000))
+            record(started, event="write_reply", ack=ack)
             nodes = request.get("nodes", [])
             if ack and len(nodes) == 1 and before is not None:
                 node = nodes[0]
