@@ -87,3 +87,80 @@ def test_read_only_report_filters_actions_and_omits_private_fields(tmp_path):
     assert data["acknowledged"] == 1
     assert "sensitive-message" not in json.dumps(data)
     assert original == path.read_bytes()
+
+
+@pytest.mark.parametrize("initial", [False, True])
+def test_poll_cost_uses_actual_start_and_stops_at_first_power_change(initial):
+    rows = trace(initial)[:3]
+    rows.extend([
+        dict(event="read", power=initial, elapsed_ms=400, read_ms=180),
+        dict(event="read", power=not initial, elapsed_ms=650, read_ms=30),
+        dict(event="read", power=initial, elapsed_ms=1200, read_ms=70),
+    ])
+    data = summarize([json.dumps(rows)])
+    assert data["post_ack_read_ms"]["n"] == 3
+    assert data["both_pre_write_reads_ms"]["median"] == 40
+    costs = data["through_first_change_or_last_poll"]
+    assert costs["read_ms_per_write"]["median"] == 210
+    assert costs["other_ms_per_write"]["median"] == 320
+    assert [row for row in costs["by_poll_start_after_ack"] if row["reads"]] == [
+        {"start_ms": 50, "reads": 1, "first_new_power": 0, "busy_ms": 180},
+        {"start_ms": 375, "reads": 1, "first_new_power": 1, "busy_ms": 30},
+    ]
+
+
+def test_poll_cost_keeps_unchanged_and_omits_missing_and_rejected_readbacks():
+    rows = trace(change_at=None)
+    rows[3].update(elapsed_ms=139)  # 1 ms rounding overlap with the ACK
+    rows[4].update(elapsed_ms=315)  # start exactly on the 175 ms boundary
+    invalid = trace()
+    invalid[2]["ack"] = False
+    data = summarize(map(json.dumps, (rows, rows[:3], invalid)))
+    costs = data["through_first_change_or_last_poll"]
+    assert costs["read_ms_per_write"] == {"n": 1, "median": 40, "p90": 40}
+    assert costs["other_ms_per_write"]["median"] == 155
+    assert [w["start_ms"] for w in costs["by_poll_start_after_ack"] if w["reads"]] == [0, 175]
+    assert sum(w["first_new_power"] for w in costs["by_poll_start_after_ack"]) == 0
+    assert data["both_pre_write_reads_ms"]["n"] == 2
+
+
+def signed_trace():
+    rows = trace()
+    rows[0] = dict(event="signed_baseline", power=False, elapsed_ms=30, verify_ms=2)
+    rows[1]["read_ms"] = 37
+    return rows
+
+
+def test_mixed_sources_pair_read_costs_only_within_the_same_turn():
+    signed = signed_trace()
+    signed[3].update(elapsed_ms=405, read_ms=35, power=True)
+    data = summarize(map(json.dumps, [signed, trace()]))
+    assert data["acknowledged"] == 2
+    assert data["baseline_verify_ms"] == {"n": 1, "median": 2, "p90": 2}
+    assert data["initial_read_ms"]["n"] == 1
+    assert data["pre_send_recheck_ms"]["n"] == 2
+    assert data["both_pre_write_reads_ms"]["median"] == 40
+    costs = data["through_first_change_or_last_poll"]
+    groups = costs["by_initial_source"]
+    assert [w for w in groups["signed_baseline"] if w["reads"]] == [
+        {"start_ms": 175, "reads": 1, "first_new_power": 1, "busy_ms": 35}
+    ]
+    assert sum(w["reads"] for w in groups["live_initial"]) == 3
+    for i, w in enumerate(costs["by_poll_start_after_ack"]):
+        for name in ("reads", "busy_ms", "first_new_power"):
+            assert w[name] == sum(group[i][name] for group in groups.values())
+
+
+@pytest.mark.parametrize("patch", [
+    {"read_ms": 0}, {"verify_ms": None}, {"verify_ms": -1}, {"verify_ms": True},
+    {"verify_ms": 40}, {"power": True}, {"power": 0},
+])
+def test_invalid_baseline_is_not_a_live_read(patch):
+    bad = signed_trace()
+    bad[0].update(patch)
+    data = summarize(map(json.dumps, [bad, signed_trace()[:3]]))
+    assert data["excluded"] == data["acknowledged"] == data["no_power_change_observed"] == 1
+    assert data["initial_read_ms"] is data["both_pre_write_reads_ms"] is None
+    assert data["baseline_verify_ms"]["n"] == 1
+    assert data["pre_send_recheck_ms"]["median"] == 37
+    assert data["post_ack_read_ms"] is None

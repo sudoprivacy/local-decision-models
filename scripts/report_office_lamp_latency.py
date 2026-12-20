@@ -4,9 +4,14 @@ import argparse
 import json
 import math
 import sqlite3
+from bisect import bisect_right
 from contextlib import closing
 from pathlib import Path
 from statistics import median
+
+# Midpoints between the office worker's early polling slots. Group by
+# actual start, not completion: a slow stale reply can span multiple slots.
+POLL_STARTS_MS = (0, 50, 175, 375, 625, 875, 1125, 1375, 1625, 1875)
 
 
 def _sample(raw):
@@ -63,10 +68,21 @@ def _read_costs(values):
     }
 
 
+def _poll_windows():
+    return [
+        {"start_ms": start, "reads": 0, "first_new_power": 0, "busy_ms": 0}
+        for start in POLL_STARTS_MS
+    ]
+
+
 def summarize(samples):
     """Measure one process clock. Never infer light output or execution from the ACK."""
     exchange, before, changed, last_old, reads, gap = [], [], [], [], [], []
     initial, recheck, poll, verify = [], [], [], []
+    paired_reads = []
+    groups = {name: _poll_windows() for name in ("live_initial", "signed_baseline")}
+    active, waiting = [], []
+    windows = _poll_windows()
     skipped = 0
     for raw in samples:
         rows = _sample(raw)
@@ -76,33 +92,59 @@ def summarize(samples):
         ack = rows[2]
         if rows[0]["event"] == "signed_baseline":
             verify.append(rows[0]["verify_ms"])
+            group = groups["signed_baseline"]
         else:
             initial.append(rows[0]["read_ms"])
+            paired_reads.append(rows[0]["read_ms"] + rows[1]["read_ms"])
+            group = groups["live_initial"]
         recheck.append(rows[1]["read_ms"])
         # Per-read costs include every recorded poll. Do not charge the wait
         # between polls to the gateway or count it as part of a single read.
         poll.extend(row["read_ms"] for row in rows[3:])
         exchange.append(ack["exchange_ms"])
         before.append(ack["elapsed_ms"] - ack["exchange_ms"])
-        stale = 0
+        stale = busy = end = 0
         for n, row in enumerate(rows[3:], 1):
             end = row["elapsed_ms"] - ack["elapsed_ms"]
-            if row["power"] != rows[0]["power"]:
+            # Historical traces can overlap by 1 ms due to clock rounding.
+            start = max(0, end - row["read_ms"])
+            index = bisect_right(POLL_STARTS_MS, start) - 1
+            new_power = row["power"] != rows[0]["power"]
+            for window in (windows[index], group[index]):
+                window["reads"] += 1
+                window["busy_ms"] += row["read_ms"]
+                window["first_new_power"] += int(new_power)
+            busy += row["read_ms"]
+            if new_power:
                 changed.append(end)
                 reads.append(n)
                 gap.append(end - stale)
                 break
             stale = end
         last_old.append(stale)
+        if len(rows) > 3:
+            active.append(busy)
+            waiting.append(max(0, end - busy))
     return {
         "excluded": skipped,
         "acknowledged": len(exchange),
         "no_power_change_observed": len(exchange) - len(changed),
         "field_start_to_send_ms": _timings(before),
         "initial_read_ms": _read_costs(initial),
-        "baseline_verify_ms": _timings(verify),
         "pre_send_recheck_ms": _read_costs(recheck),
+        # A signed initial sample was read earlier by the employee plugin.
+        # Never count its verification as field I/O or pair two different turns.
+        "baseline_verify_ms": _timings(verify),
+        "both_pre_write_reads_ms": _read_costs(paired_reads),
         "post_ack_read_ms": _read_costs(poll),
+        # Include unchanged trials up to their last poll. Exclude late
+        # verification reads after a change and ACKs without any readback.
+        "through_first_change_or_last_poll": {
+            "read_ms_per_write": _timings(active),
+            "other_ms_per_write": _timings(waiting),
+            "by_poll_start_after_ack": windows,
+            "by_initial_source": groups,
+        },
         "gateway_exchange_ms": _timings(exchange),
         "ack_to_first_changed_read_ms": _timings(changed),
         "reads_to_change": _timings(reads),
