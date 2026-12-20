@@ -4,11 +4,12 @@ import hashlib
 import importlib
 import io
 import json
+import os
 import sqlite3
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, closing, redirect_stderr, redirect_stdout
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -45,7 +46,7 @@ def registration_scope(enrollment):
 
 
 def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_ack_reader=None, late_scope=None,
-        on_power_ack=None):
+        on_power_ack=None, final_check=None, final_monitor=None):
     if args[:1] == ["set-group-power"]:
         from group_lamp_power import GroupReservationBlocked, set_group_power
 
@@ -111,7 +112,10 @@ def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_a
             row["at"] = datetime.now(UTC).isoformat(timespec="milliseconds")
             samples.append(row)
 
-    def read(reader, policy, *, after_ack=False, next_poll=None):
+    check_pending = False
+
+    def read(reader, policy, *, initial=False, after_ack=False, next_poll=None):
+        nonlocal check_pending
         started = time.monotonic()
         # The native executor reads again in order immediately before sending.
         if next_poll is not None:
@@ -119,7 +123,10 @@ def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_a
             if sample is None:
                 return None
             value = read_state(sample, policy)
-        elif overlap_initial_read and absolute and command[1] != command[2] and before is None:
+        elif check_pending and not after_ack:
+            check_pending = False
+            value = final_check(reader, policy, read_state)
+        elif initial and overlap_initial_read and command[1] != command[2]:
             with ThreadPoolExecutor(max_workers=1) as pool:
                 value = read_state(InitialLampRead(reader, policy.node_id, pool), policy)
         elif after_ack and after_ack_reader is not None:
@@ -130,6 +137,33 @@ def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_a
                color_temperature_kelvin=value.color_temperature,
                read_ms=round((time.monotonic() - started) * 1000))
         return value
+
+    def snapshot(reader, policy):
+        nonlocal before, check_pending
+        changing = command[1] != command[2]
+        if changing and final_monitor is not None and policy.gateway_identity == final_monitor.config["gateway_identity"]:
+            if not group_enrolled():
+                raise ValueError("Registration changed before the final probe")
+            # The initial reader has already been verified. Start a separate
+            # identity probe, never a speculative read of the final lamp state.
+            pool = resources.enter_context(ThreadPoolExecutor(max_workers=1))
+            probe = pool.submit(final_monitor.prepare_power_reader)
+            original = field._reader
+
+            def consume(selected):
+                field._reader = original
+                if selected != policy or not group_enrolled():
+                    raise ValueError("Registration changed during the final probe")
+                result = final_monitor.consume_power_reader(probe.result())
+                if not group_enrolled():
+                    raise ValueError("Registration changed after the final probe")
+                return result
+
+            resources.callback(setattr, field, "_reader", original)
+            field._reader = consume
+        before = read(reader, policy, initial=True)
+        check_pending = changing and final_check is not None
+        return before
 
     def read_after_ack(reader, policy):
         nonlocal before, pending
@@ -196,10 +230,11 @@ def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_a
             from absolute_lamp import set_power
 
             try:
-                receipt = set_power(field, sys.stdin.readline().rstrip("\r\n"),
-                                    args[1] if args[:1] == ["--target"] else None,
-                                    command[3], command[4], command[1] == "on", command[2] == "on",
-                                    late_scope=late_scope, enrolled=group_enrolled)
+                with ExitStack() as resources:
+                    receipt = set_power(field, sys.stdin.readline().rstrip("\r\n"),
+                                        args[1] if args[:1] == ["--target"] else None,
+                                        command[3], command[4], command[1] == "on", command[2] == "on",
+                                        late_scope=late_scope, enrolled=group_enrolled, initial_read=snapshot)
             except (ValueError, field.DomainError, OSError, sqlite3.Error):
                 print(json.dumps({"error_code": "lamp_absolute_request_unresolved"}))
                 return 1
@@ -260,8 +295,16 @@ def serve(field, archive, expected, registration):
     from site_lamp_status import RegisteredGatewayMonitor, approval_active
 
     named = expected == NAMED_LAMP_RELEASE
+    # Both are server options only. Some gateways close after a single reply.
+    final_check = None
+    overlap_probe = named and os.environ.get("LDM_LAMP_OVERLAP_FINAL_PROBE") == "1"
     if named:
         from ldm.yeelight_room import LampReadback
+
+        if os.environ.get("LDM_LAMP_SINGLE_STREAM_CHECK") == "1":
+            from ldm.yeelight_room import final_lamp_state
+
+            final_check = final_lamp_state
 
     enrollment = json.loads(registration.read_bytes())
     late_scope = registration_scope(enrollment) if named else None
@@ -338,6 +381,7 @@ def serve(field, archive, expected, registration):
                                 return approval_active(enrollment) and json.loads(registration.read_bytes()) == enrollment
                             code = run(field, request["args"], overlap_initial_read=named,
                                        group_enrolled=active if named else None,
+                                       final_check=final_check, final_monitor=monitor if overlap_probe else None,
                                        after_ack_reader=LampReadback if named else None,
                                        late_scope=late_scope,
                                        on_power_ack=emit_ack if named and "observe_power" in request else None)

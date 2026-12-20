@@ -21,7 +21,7 @@ from ldm.yeelight_discovery import Discovery, Gateway
 
 
 @pytest.fixture
-def office(tmp_path, monkeypatch):
+def office(tmp_path, monkeypatch, request):
     root = Path(__file__).resolve().parents[1]
     for folder in ("scripts", "plugins/office-lamp", "packaging/office-windows"):
         monkeypatch.syspath_prepend(str(root / folder))
@@ -30,7 +30,7 @@ def office(tmp_path, monkeypatch):
     from site_field_process import NAMED_LAMP_RELEASE
     from site_lamp_turn import absolute_lamp_turn, device
 
-    from ldm.yeelight_room import LampReadback
+    from ldm.yeelight_room import LampReadback, final_lamp_state
 
     archive = os.environ.get("LDM_NAMED_FIELD_ARCHIVE")
     if not archive:
@@ -64,12 +64,29 @@ def office(tmp_path, monkeypatch):
         node.update(n="测试灯", roomid=201)
         monkeypatch.setattr(field, "YeelightReader", lambda host: gateway.reader())
 
+        class Monitor:
+            config = target
+            started = consumed = 0
+
+            def prepare_power_reader(self):
+                self.started += 1
+                return gateway.reader()
+
+            def consume_power_reader(self, prepared):
+                self.consumed += 1
+                return prepared
+
+        mode = getattr(request, "param", 0)
+        turn_monitor = Monitor()
+
         def run_native(command, *, input, capture_output, timeout):
             out, trace = io.StringIO(), io.StringIO()
             with monkeypatch.context() as m, contextlib.redirect_stdout(out), contextlib.redirect_stderr(trace):
                 m.setattr(sys, "stdin", io.StringIO(input.decode()))
                 code = field_cli.run(field, command[len(cfg["lamp_cli"]):], overlap_initial_read=True,
                                      group_enrolled=lambda: cfg["expires_at"] > time.time(),
+                                     final_check=final_lamp_state if mode & 2 else None,
+                                     final_monitor=turn_monitor if mode & 1 else None,
                                      after_ack_reader=LampReadback, on_power_ack=getattr(turn, "on_ack", None))
             return subprocess.CompletedProcess(command, code, out.getvalue().encode(), trace.getvalue().encode())
 
@@ -91,9 +108,11 @@ def office(tmp_path, monkeypatch):
         def legacy(action, **kw):
             return field.lamp_command(token, action, **kw)
         legacy.config, legacy.call, legacy.field = cfg, call_device, field
+        turn.monitor = turn_monitor
         yield gateway, turn, legacy, policy_root
 
 
+@pytest.mark.parametrize("office", [0, 1, 2, 3], indirect=True)
 def test_absolute_off_without_prior_message_and_durable_replay(office):
     gw, turn, legacy, _ = office
     gw.nodes[0]["params"]["p"] = True
@@ -297,6 +316,87 @@ def test_ambiguous_target_read_after_ack_never_confirms_power(office, monkeypatc
     receipt = turn(*command)
     assert receipt["executed"] is not True
     assert turn(*command)["executed"] is not True and gateway.mock_commands_sent == 1
+
+
+@pytest.mark.parametrize("fault", ["room", "offline", "power", "kelvin", "brightness", "rejected", "duplicate"])
+@pytest.mark.parametrize("office", [0, 1, 2, 3], indirect=True)
+def test_last_check_revalidates_and_never_writes_on_change(office, monkeypatch, fault):
+    gateway, turn, _, _ = office
+    gateway.nodes[0]["params"]["p"] = False
+    respond = gateway.respond
+    counts = {"gateway_get.node": 0, "gateway_get.topology": 0}
+
+    def reply(request):
+        method = request["method"]
+        counts[method] += 1
+        result = respond(request)
+        if counts[method] == 2:
+            if method == "gateway_get.topology" and fault == "room":
+                result["nodes"][0]["roomid"] += 1
+            if method == "gateway_get.node":
+                node = result["nodes"][0]
+                if fault == "offline":
+                    node["o"] = False
+                elif fault == "power":
+                    node["params"]["p"] = True
+                elif fault == "kelvin":
+                    node["params"]["ct"] += 100
+                elif fault == "brightness":
+                    node["params"]["l"] += 10
+                elif fault == "rejected":
+                    result["error"] = "denied"
+                elif fault == "duplicate":
+                    result["nodes"].append(copy.deepcopy(node))
+        return result
+
+    monkeypatch.setattr(gateway, "respond", reply)
+    result = turn("test-check", "打开测试灯", False, "turn_on")
+    assert result["executed"] is not True
+    assert counts == {"gateway_get.node": 1 if fault == "room" else 2, "gateway_get.topology": 2}
+    assert gateway.mock_commands_sent == 0
+
+
+@pytest.mark.parametrize("office", [1, 3], indirect=True)
+def test_probe_is_consumed_once_only_for_a_new_change(office):
+    gateway, turn, legacy, _ = office
+    original = legacy.field._reader
+    gateway.nodes[0]["params"]["p"] = False
+    assert turn("idle", "保持熄灭", False, "keep")["status"] == "already_at_state"
+    assert turn.monitor.started == turn.monitor.consumed == 0
+    command = ("change", "打开测试灯", False, "turn_on")
+    result = turn(*command)
+    assert result["executed"] is True
+    assert turn(*command) == result
+    assert turn.monitor.started == turn.monitor.consumed == gateway.mock_commands_sent == 1
+    assert legacy.field._reader is original
+
+
+@pytest.mark.parametrize("office", [3], indirect=True)
+@pytest.mark.parametrize("fault", ["discovery", "validate", "expire", "initial"])
+def test_probe_failure_or_revocation_never_dispatches_or_leaks(office, monkeypatch, fault):
+    gateway, turn, legacy, _ = office
+    original = legacy.field._reader
+    gateway.nodes[0]["params"]["p"] = False
+
+    def fail(*_):
+        raise ValueError("changed identity")
+
+    def expire(reader):
+        legacy.config["expires_at"] = 0
+        return reader
+
+    if fault == "initial":
+        # A failed first snapshot must discard the extra discovery even if it succeeded.
+        monkeypatch.setattr(legacy.field, "_state", fail)
+    elif fault == "discovery":
+        monkeypatch.setattr(turn.monitor, "prepare_power_reader", fail)
+    else:
+        monkeypatch.setattr(turn.monitor, "consume_power_reader", expire if fault == "expire" else fail)
+    result = turn("invalid", "打开测试灯", False, "turn_on")
+    assert result["executed"] is not True and gateway.mock_commands_sent == 0
+    assert legacy.field._reader is original
+    if fault == "initial":
+        assert turn.monitor.started == 1 and turn.monitor.consumed == 0
 
 
 def test_absolute_off_after_five_minutes_uses_current_brightness(office):

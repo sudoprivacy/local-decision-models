@@ -116,7 +116,7 @@ class RegisteredGatewayMonitor:
         return started, sample, self.reader()
 
     def consume_power_reader(self, prepared):
-        """Only the first read may use this turn's verified address."""
+        """Check freshness for one reader. Each observation requires its own probe."""
         started, sample, reader = prepared
         interfaces = self.monitored_interfaces() if self.track_interfaces else None
         with self.lock:

@@ -94,10 +94,17 @@ def test_changed_archive_is_not_used(native_worker, tmp_path):
 
 
 @pytest.fixture
-def probe_worker(tmp_path, monkeypatch):
+def probe_worker(tmp_path, monkeypatch, request):
     """Exercise the actual private pipe and request loop with no network."""
     import site_field_process as transport
 
+    setting = getattr(request, "param", None)
+    if setting is None:
+        monkeypatch.delenv("LDM_LAMP_SINGLE_STREAM_CHECK", raising=False)
+        monkeypatch.delenv("LDM_LAMP_OVERLAP_FINAL_PROBE", raising=False)
+    else:
+        monkeypatch.setenv("LDM_LAMP_SINGLE_STREAM_CHECK", setting)
+        monkeypatch.setenv("LDM_LAMP_OVERLAP_FINAL_PROBE", setting)
     archive = tmp_path / "fixture.zip"
     archive.write_bytes(b"fixture")
     digest = hashlib.sha256(archive.read_bytes()).hexdigest()
@@ -127,13 +134,17 @@ def probe_worker(tmp_path, monkeypatch):
                 return prepared
         def run(field, args, **kw):
             assert sys.stdin.readline().strip() == "fixture-secret"
+            if isinstance(kw.get("final_monitor"), Monitor):
+                (root / "probe-enabled").touch()
+            if kw.get("final_check") is object:
+                (root / "single-stream").touch()
             policy = SimpleNamespace(gateway_identity=args[-1])
             print(json.dumps([field._reader(policy), field._reader(policy)]))
             return 0
         field_cli.run = run
         field = SimpleNamespace(_reader=lambda _: "outside", DomainError=RuntimeError)
         sys.modules["ldm"] = SimpleNamespace(__path__=[])
-        sys.modules["ldm.yeelight_room"] = SimpleNamespace(LampReadback=object)
+        sys.modules["ldm.yeelight_room"] = SimpleNamespace(LampReadback=object, final_lamp_state=object)
         sys.modules["site_lamp_status"] = SimpleNamespace(RegisteredGatewayMonitor=Monitor, approval_active=active)
         sys.modules["site_field_process"] = SimpleNamespace(NAMED_LAMP_RELEASE=sys.argv[2])
         sys.exit(field_cli.serve(field, Path(sys.argv[1]), sys.argv[2], Path(sys.argv[-1])))
@@ -146,6 +157,15 @@ def probe_worker(tmp_path, monkeypatch):
                                         timeout=8, gateway_probe=marker)
             return json.loads(result.stdout)
         yield worker, run
+
+
+@pytest.mark.parametrize("probe_worker,enabled", [(None, False), ("0", False), ("yes", False), ("1", True)],
+                         indirect=["probe_worker"])
+def test_final_check_opt_in_is_owned_by_the_worker(probe_worker, tmp_path, enabled):
+    _, run = probe_worker
+    assert run(None) == ["fresh", "fresh"]
+    assert (tmp_path / "single-stream").exists() is enabled
+    assert (tmp_path / "probe-enabled").exists() is enabled
 
 
 def test_power_probe_overlaps_name_read_and_does_not_supply_final_check(probe_worker, tmp_path):

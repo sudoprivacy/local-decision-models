@@ -89,7 +89,8 @@ def reserve_power(field, db, policy, message, context, initial, goal, previous):
     return trial, superseded, None
 
 
-def set_power(field, token, target, message, context, before, goal, *, late_scope=None, enrolled=None):
+def set_power(field, token, target, message, context, before, goal, *, late_scope=None, enrolled=None,
+              initial_read=None):
     if (not all(isinstance(s, str) and re.fullmatch("[0-9a-f]{64}", s) for s in (message, context))
             or type(before) is not bool or type(goal) is not bool):
         raise ValueError("Invalid absolute power request")
@@ -124,7 +125,9 @@ def set_power(field, token, target, message, context, before, goal, *, late_scop
 
         with db:
             previous = previous_trial(field, db, policy, late_scope=late_scope, before=before, authorize=authorize)
-            initial = field._state(field._reader(policy), policy)
+            # Earlier settlement may itself read a lamp. Only this snapshot
+            # can start independent discovery for the upcoming native check.
+            initial = (initial_read or field._state)(field._reader(policy), policy)
             if initial.power != before or (late_scope and authorize() != policy):
                 raise ValueError("Lamp state changed after scoring")
             trial, superseded, receipt = reserve_power(field, db, policy, message, context, initial, goal, previous)

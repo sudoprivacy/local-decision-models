@@ -1,6 +1,7 @@
 """Explicit Yeelight replies and ordered inventory reads for installed and archived readers."""
 
 import json
+import secrets
 import socket
 import time
 
@@ -97,6 +98,92 @@ def read_room_after_write(reader, *, node_id=0) -> tuple[list[dict], list[dict]]
             # Remaining polls on this reader use the original two explicit reads.
             reader._try_ordered_room_reads = False
     return reader.query("gateway_get.topology"), reader.query("gateway_get.node", node_id)
+
+
+class _FinalLampCheck:
+    """One fresh stream per final check. The native validator drives both queries."""
+
+    def __init__(self, connection, deadline, node_id):
+        self.connection = connection
+        self.deadline = deadline
+        self.node_id = node_id
+        self.step = 0
+        self.buffered = b""
+        self.remaining = MAX_RESPONSE_BYTES
+
+    def _timeout(self):
+        left = self.deadline - time.monotonic()
+        if left <= 0:
+            raise GatewayReadInterrupted("gateway_timeout")
+        self.connection.settimeout(left)
+
+    def _reply(self, request_id):
+        queued = len(self.buffered)
+        while True:
+            self._timeout()
+            if b"\r\n" not in self.buffered:
+                chunk = self.connection.recv(min(65536, self.remaining + 1))
+                if not chunk:
+                    raise GatewayReadInterrupted("gateway_connection_closed")
+                self.remaining -= len(chunk)
+                if self.remaining < 0:
+                    raise DomainError("gateway_response_too_large")
+                self.buffered += chunk
+                continue
+            line, self.buffered = self.buffered.split(b"\r\n", 1)
+            early = queued > 0
+            queued -= len(line) + 2
+            if not line:
+                continue
+            reply = json.loads(line)
+            if not isinstance(reply, dict):
+                raise DomainError("gateway_invalid_response")
+            if reply.get("method") == "gateway_post.prop":
+                continue
+            if early or type(reply.get("id")) is not int or reply["id"] != request_id:
+                raise DomainError("gateway_unexpected_room_reply")
+            if "error" in reply or reply.get("result") not in (None, "ok"):
+                raise DomainError("gateway_request_rejected")
+            return reply
+
+    def query(self, method, node_id=None):
+        if self.step == 0 and method == "gateway_get.topology" and node_id is None:
+            request = {"id": 1, "method": method}
+            expected = "gateway_post.topology"
+        elif self.step == 1 and method == "gateway_get.node" and type(node_id) is int and node_id == self.node_id:
+            # Assign the node request ID only after the native topology check.
+            request = {"id": 2 + secrets.randbelow(65534), "method": method, "params": {"id": node_id}}
+            expected = None
+        else:
+            raise DomainError("gateway_unexpected_lamp_query")
+        self._timeout()
+        self.connection.sendall((json.dumps(request) + "\r\n").encode())
+        reply = self._reply(request["id"])
+        if reply.get("method") != expected:
+            raise DomainError("gateway_unexpected_room_reply")
+        rows = inventory_rows(reply, "nodes")
+        self.step += 1
+        return rows
+
+
+def final_lamp_state(reader, policy, read_state):
+    """Validate the room before asking for this node. Never retry a failed final check."""
+    if type(policy.node_id) is not int or policy.node_id <= 0:
+        raise DomainError("gateway_invalid_node_id")
+    deadline = time.monotonic() + reader.timeout
+    try:
+        with socket.create_connection((reader.host, reader.port), timeout=reader.timeout) as connection:
+            check = _FinalLampCheck(connection, deadline, policy.node_id)
+            state = read_state(check, policy)
+            if check.step != 2:
+                raise DomainError("gateway_incomplete_lamp_check")
+            return state
+    except TimeoutError:
+        raise GatewayReadInterrupted("gateway_timeout") from None
+    except OSError:
+        raise GatewayReadInterrupted("gateway_protocol_or_connection_error") from None
+    except (UnicodeError, ValueError):
+        raise DomainError("gateway_invalid_response") from None
 
 
 class LampReadback:
