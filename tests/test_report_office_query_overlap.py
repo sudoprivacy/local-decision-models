@@ -76,6 +76,33 @@ def test_live_counts_only_verified_announcements_and_keeps_fallbacks():
         dashboard_pairs(data, compare_live=True)
 
 
+def test_mirrored_live_pairs_require_explicit_order_and_measure_late_reads():
+    from scripts.report_office_query_overlap import dashboard_pairs
+
+    data = page_trial()
+    for row in data["records"]:
+        row["advanced"] = not row["advanced"]
+        timing = row["metrics"]
+        timing["before_history"] = 1
+        if row["advanced"]:
+            del timing["early_read_notice_ms"]
+            timing.update(graph_read_lead_ms=80, live_read_lag_ms=3, live_after_hook=1)
+            row["dom"]["painted"] = 180
+    report = dashboard_pairs(data, compare_live=True, reversed_order=True)
+    assert report["live_hits"] == report["live_after_hook"] == 4
+    assert report["metrics"]["progress"]["median_saved_ms"] == 190
+    with pytest.raises(ValueError):
+        dashboard_pairs(data, compare_live=True)
+    with pytest.raises(ValueError):
+        dashboard_pairs(data, reversed_order=True)
+    data["records"][0]["metrics"]["live_after_hook"] = True
+    with pytest.raises(ValueError):
+        summarize([data])
+    del data["records"][0]["metrics"]["live_read_lag_ms"]
+    with pytest.raises(ValueError):
+        summarize([data])
+
+
 @pytest.mark.parametrize("override", [dict(live_read_lag_ms=-1), dict(live_read_lag_ms=71),
                                       dict(live_read_lag_ms=False), dict(before_history=True),
                                       dict(before_history=0), dict(graph_read_lead_ms=200)])

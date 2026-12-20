@@ -59,6 +59,9 @@ def decision_spans(row):
         if (not graph or "before_history" not in metrics or _ms(metrics, "before_history") != 1
                 or read + _ms(metrics, "live_read_lag_ms") > entry + notice):
             raise ValueError("live notification requires a verified dashboard observation")
+    if "live_after_hook" in metrics and (
+            "live_read_lag_ms" not in metrics or _ms(metrics, "live_after_hook") != 1):
+        raise ValueError("missing live observation after the model hook")
     overlap = _ms(metrics, "early_overlap_ms") if early else 0
     join = _ms(metrics, "early_join_ms") if early else 0
     ahead = _ms(metrics, "advice_overlap_ms") if "advice_overlap_ms" in metrics else 0
@@ -218,9 +221,9 @@ def admission_summary(rows):
                 median_ms={k: median(r[k] for r in visible) for k in visible[0]})
 
 
-def dashboard_pairs(capture, *, compare_advice=False, compare_live=False):
+def dashboard_pairs(capture, *, compare_advice=False, compare_live=False, reversed_order=False):
     """Require balanced in-browser pairs and proof of which preparation was consumed."""
-    if compare_advice and compare_live:
+    if (compare_advice and compare_live) or (reversed_order and not compare_live):
         raise ValueError("only one feature can vary in a pair")
     result = summarize([capture])
     rows = capture["records"]
@@ -232,6 +235,8 @@ def dashboard_pairs(capture, *, compare_advice=False, compare_live=False):
     live_lags = []
     for i, row in enumerate(rows):
         on = i in (1, 2, 5, 6)
+        if reversed_order:
+            on = not on
         if row["advanced"] is not on or row["inventory"] is not (2 <= i <= 5):
             raise ValueError("expected counterbalanced status and inventory pairs")
         metrics = row["metrics"]
@@ -261,6 +266,7 @@ def dashboard_pairs(capture, *, compare_advice=False, compare_live=False):
                           median_saved_ms=median(savings), worst_saved_ms=min(savings),
                           faster=sum(s > 0 for s in savings))
     return dict(pairs=len(pairs), advice_hits=hits, live_hits=len(live_lags),
+                live_after_hook=sum("live_after_hook" in row["metrics"] for row in rows),
                 live_lag_median_ms=median(live_lags) if live_lags else None, metrics=stats,
                 trial_progress_under_200=sum(b["progress"] < 200 for _, b in pairs),
                 trial_final_under_1000=sum(b["final"] < 1000 for _, b in pairs))
