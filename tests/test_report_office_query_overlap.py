@@ -16,6 +16,66 @@ def batch():
                 traffic=dict(http=2, ws=1, off_host=0))
 
 
+def page_trial():
+    result = batch()
+    result.update(removed=True, records=[])
+    for i in range(8):
+        row = batch()["records"][0]
+        row.update(advanced=i in (1, 2, 5, 6), inventory=2 <= i <= 5)
+        if row["advanced"]:
+            row["metrics"]["before_history"] = 1
+        row["dom"]["finalPaint"] += [110, 0, 0, 10, 20, 0, 60, 10][i]
+        result["records"].append(row)
+    return result
+
+
+def test_balanced_dashboard_pairs():
+    from scripts.report_office_query_overlap import dashboard_pairs
+
+    report = dashboard_pairs(page_trial())
+    assert report["metrics"]["final"] == dict(reference_ms=1035, trial_ms=1020, median_saved_ms=15,
+                                               worst_saved_ms=-50, faster=3)
+    assert report["trial_progress_under_200"] == report["trial_final_under_1000"] == 0
+    assert "omit input" not in json.dumps(report)
+
+
+def test_advice_ablation_keeps_all_turns_even_when_unused():
+    from scripts.report_office_query_overlap import dashboard_pairs
+
+    data = page_trial()
+    for row in data["records"]:
+        row["metrics"]["before_history"] = 1
+    assert dashboard_pairs(data, compare_advice=True)["advice_hits"] == 0
+    data["records"][2]["metrics"] = dict(early_advice()["records"][0]["metrics"], before_history=1)
+    assert dashboard_pairs(data, compare_advice=True)["advice_hits"] == 1
+    with pytest.raises(ValueError):
+        dashboard_pairs(data)
+
+
+@pytest.mark.parametrize("fault", ["closed", "removed", "order", "count", "unused", "flag", "extra", "pair"])
+def test_ignore_unverified_or_unbalanced_experiment(fault):
+    from scripts.report_office_query_overlap import dashboard_pairs
+
+    data = page_trial()
+    rows = data["records"]
+    if fault in {"closed", "removed"}:
+        data[fault] = False
+    elif fault == "order":
+        rows[0], rows[1] = rows[1], rows[0]
+    elif fault == "count":
+        rows.pop()
+    elif fault == "unused":
+        rows[1]["metrics"]["before_history"] = 0
+    elif fault == "flag":
+        rows[1]["metrics"]["before_history"] = True
+    elif fault == "extra":
+        rows[0]["metrics"]["before_history"] = 1
+    else:
+        rows[3]["inventory"] = False
+    with pytest.raises(ValueError):
+        dashboard_pairs(data)
+
+
 def test_inference_may_exceed_remaining_decision_wait():
     result = summarize([batch()])
     m = result["overall"]["median_ms"]

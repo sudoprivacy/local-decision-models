@@ -214,6 +214,46 @@ def admission_summary(rows):
                 median_ms={k: median(r[k] for r in visible) for k in visible[0]})
 
 
+def dashboard_pairs(capture, *, compare_advice=False):
+    """Require balanced in-browser pairs and proof of which preparation was consumed."""
+    result = summarize([capture])
+    rows = capture["records"]
+    if (capture.get("removed") is not True or len(rows) != 8
+            or result["early_turns"] != len(rows) or result["notice_turns"] != len(rows)):
+        raise ValueError("expected eight closed local queries with disposable flags")
+    observations = []
+    hits = 0
+    for i, row in enumerate(rows):
+        on = i in (1, 2, 5, 6)
+        if row["advanced"] is not on or row["inventory"] is not (2 <= i <= 5):
+            raise ValueError("expected counterbalanced status and inventory pairs")
+        metrics = row["metrics"]
+        if compare_advice or on:
+            if _ms(metrics, "before_history") != 1:
+                raise ValueError("preparation not consumed by the graph")
+        elif "before_history" in metrics:
+            raise ValueError("unexpected preparation in control")
+        if "advice_overlap_ms" in metrics:
+            if not (compare_advice and on):
+                raise ValueError("unexpected extra model overlap")
+            hits += 1
+        v = measure(row)
+        observations.append(dict(progress=v["progress"], join=v["join"], final=v["final"],
+                                 decision=v["entry"] + v["setup"] + v["decision_wait"]))
+    pairs = [observations[i:i + 2][::-1 if rows[i]["advanced"] else 1] for i in range(0, 8, 2)]
+    stats = {}
+    for key in observations[0]:
+        base = [a[key] for a, _ in pairs]
+        trial = [b[key] for _, b in pairs]
+        savings = [x - y for x, y in zip(base, trial, strict=True)]
+        stats[key] = dict(reference_ms=median(base), trial_ms=median(trial),
+                          median_saved_ms=median(savings), worst_saved_ms=min(savings),
+                          faster=sum(s > 0 for s in savings))
+    return dict(pairs=len(pairs), advice_hits=hits, metrics=stats,
+                trial_progress_under_200=sum(b["progress"] < 200 for _, b in pairs),
+                trial_final_under_1000=sum(b["final"] < 1000 for _, b in pairs))
+
+
 def summarize(captures, *, workflow=None):
     turns, values, networks, early, notices = [], [], [], 0, 0
     for batch in captures:
