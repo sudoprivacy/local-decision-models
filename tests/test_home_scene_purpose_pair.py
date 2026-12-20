@@ -66,7 +66,9 @@ def post(server, prefix, payload, turn, text="帮我开灯", *, authenticated=Tr
     handler = object.__new__(provider.Handler)
     handler.server = server
     handler.path = "/v1/chat/completions"
-    envelope = dict(model=provider.MODEL, office_turn=turn, messages=[
+    if turn is not None and prefix in (provider.SCENE_CATALOG_PREFIX, provider.ROOM_LAMP_GOALS_PREFIX):
+        payload = {**payload, "office_turn": turn}
+    envelope = dict(model=provider.MODEL, messages=[
         dict(role="system", content=prefix + json.dumps(payload)),
         dict(role="user", content=text)])
     body = json.dumps(envelope).encode()
@@ -87,12 +89,14 @@ def test_authenticated_split_turn_only_for_delegated_device_frame(case):
     received = []
 
     def scene(raw, catalog, *, purpose_ballot=None):
+        assert set(catalog) == {"scenes", "revision"}
         offered.append(purpose_ballot)
         if purpose_ballot is not None:
             purpose_ballot.prepared = object()
         return {"action": case if case in ("clarify", "run_scene") else "delegate"}
 
     def room(raw, data, *, purpose_ballot=None):
+        assert "office_turn" not in data
         received.append(purpose_ballot)
         return {"action": "read"}
 
@@ -103,8 +107,12 @@ def test_authenticated_split_turn_only_for_delegated_device_frame(case):
     turn = {"missing": None, "bad": "not-a-nonce"}.get(case, "a" * 32)
     assert post(server, provider.SCENE_CATALOG_PREFIX, catalog, turn, raw, authenticated=False) == 401
     assert not offered
+    if case == "bad":
+        assert post(server, provider.SCENE_CATALOG_PREFIX, catalog, turn, raw) == 400
+        assert not offered
+        return
     assert post(server, provider.SCENE_CATALOG_PREFIX, catalog, turn, raw) == 200
-    assert (offered[0] is None) == (case in ("off", "named", "bad", "missing"))
+    assert (offered[0] is None) == (case in ("off", "named", "missing"))
     if case == "interrupted":
         assert post(server, provider.SCENE_CATALOG_PREFIX, {}, turn) == 400
     snapshot = dict(observed_at="2026-12-20T00:00:00Z", completed_power_changes=[], latest_change=None,

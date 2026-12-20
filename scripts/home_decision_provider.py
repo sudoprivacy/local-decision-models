@@ -37,7 +37,17 @@ SCENE_STEPS_PREFIX = "residential.scene.steps.v1\n"
 CHANNEL_OBSERVATION_PREFIX = "residential.channel.observation.v1\n"
 
 
-def read_observation(messages):
+def _extract_turn(frame, transport):
+    # The cohost forwards only model, messages and stream. Consume this optional
+    # frame header here, before interpreting the observation or building any prompt.
+    if transport is not None and isinstance(frame, dict) and "office_turn" in frame:
+        token = frame.pop("office_turn")
+        if not isinstance(token, str) or not re.fullmatch("[0-9a-f]{32}", token):
+            raise ValueError("invalid observation correlation")
+        transport["office_turn"] = token
+
+
+def read_observation(messages, *, transport=None):
     frames = [
         m["content"]
         for m in messages
@@ -93,6 +103,7 @@ def read_observation(messages):
         from home_registered_scene import scene_catalog
 
         catalog = json.loads(frames[0][len(SCENE_CATALOG_PREFIX):])
+        _extract_turn(catalog, transport)
         if (messages[0].get("role") != "system" or messages[1].get("role") != "user"
                 or not isinstance(catalog, dict) or set(catalog) != {"revision", "scenes"}
                 or not isinstance(catalog["revision"], str) or not re.fullmatch("[0-9a-f]{64}", catalog["revision"])):
@@ -110,6 +121,8 @@ def read_observation(messages):
 
         prefix, payload = frames[0].split("\n", 1)
         obs = json.loads(payload)
+        if prefix + "\n" == ROOM_LAMP_GOALS_PREFIX:
+            _extract_turn(obs, transport)
         if prefix + "\n" in (ROOM_HISTORY_PREFIX, ROOM_BRIGHTNESS_PREFIX, ROOM_LAMP_GOALS_PREFIX):
             from home_recovery_review import indexed_power_changes
 
@@ -1203,10 +1216,9 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("the scorer accepts text-only requests")
             messages = query.get("messages")
             text = last_user_text(messages)
-            observation = read_observation(messages)
-            turn = query.get("office_turn")
-            if not isinstance(turn, str) or not re.fullmatch("[0-9a-f]{32}", turn):
-                turn = None
+            transport = {}
+            observation = read_observation(messages, transport=transport)
+            turn = transport.get("office_turn")
             reference = None
             if (
                 len(messages) == 2
