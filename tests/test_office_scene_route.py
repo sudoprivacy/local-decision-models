@@ -1169,7 +1169,10 @@ def test_broken_progress_stream_does_not_repeat_an_observation(employee_room, mo
     assert not employee_room.writes
 
 
-def test_parallel_scene_delegates_to_original_room_and_preserves_raw_text(employee_room):
+@pytest.mark.parametrize("enabled", [True, False])
+def test_parallel_scene_delegates_to_original_room_and_preserves_raw_text(employee_room, enabled):
+    import hashlib
+
     import employee_scene_plugin as app
     from employee_scene_plugin import office_scene_plan
     from langchain_core.messages import AIMessage, HumanMessage
@@ -1180,13 +1183,18 @@ def test_parallel_scene_delegates_to_original_room_and_preserves_raw_text(employ
     raw = "  咱们这儿装了哪些东西？\n"
     records = []
     turns = []
+    marker = room.binding.with_name("office-lamp-history-read.txt")
+    digest = hashlib.sha256(json.dumps(policy, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    marker.write_text("paired-v1 " + (digest if enabled else "0" * 64))
+    os.utime(marker, (time.time() - 1,) * 2)
+    assert bool(app._history_read_mode(policy, paired_only=True)) == enabled
 
     def invoke(messages, **kwargs):
         system, original = messages
         assert original.content == raw
-        turns.append(kwargs["extra_body"]["office_turn"])
-        assert len(turns[-1]) == 32 and turns[-1] not in system.content
         schema, value = system.content.split("\n", 1)
+        turns.append(json.loads(value).get("office_turn"))
+        assert "extra_body" not in kwargs
         records.append(schema)
         if schema == "residential.scene.catalog.v1":
             return catalog_response(scene, raw, messages, action="delegate", scene_id=None)
@@ -1206,36 +1214,47 @@ def test_parallel_scene_delegates_to_original_room_and_preserves_raw_text(employ
     writer.assert_called_once_with({"kind": "device_progress", "stage": "state_read"})
     assert response.response_metadata["office_room_timing"]["room_model_inference_ms"] == 38
     assert records == ["residential.scene.catalog.v1", "residential.room.lamp_goals.v1"]
-    assert turns[0] == turns[1] and turns[0] not in str(response)
-    vote = app.initial_scene_vote(req, raw, office_scene_plan.catalog(policy))
-    assert turns[2] != turns[0] and turns[2] not in json.dumps(vote)
+    if enabled:
+        assert len(turns[0]) == 32 and turns[0] == turns[1] and turns[0] not in str(response)
+        vote = app.initial_scene_vote(req, raw, office_scene_plan.catalog(policy), paired=True)
+        assert turns[2] != turns[0] and turns[2] not in json.dumps(vote)
+    else:
+        assert turns == [None, None]
+    os.utime(marker, (time.time() - 601,) * 2)
+    assert not app._history_read_mode(policy, paired_only=True)
     assert room.read_count == 1 and not room.questions and not room.writes
 
 
 def test_scene_turn_is_transport_only_in_native_sdk(employee_room):
     import employee_scene_plugin as app
     import httpx
+    from employee_scene_plugin import office_scene_plan
     from langchain_openai import ChatOpenAI
 
     captured = []
+    catalog = office_scene_plan.catalog(enable_catalog_overlap(employee_room))
+    answer = dict(mode="advice", model="home-decision-9b", executed=False, inference_ms=8, scene_id=None,
+                  revision=catalog["revision"], action="delegate")
 
     def respond(request):
         captured.append(json.loads(request.content))
         return httpx.Response(200, json={
             "id": "synthetic", "model": "home-decision-9b", "created": 1, "object": "chat.completion",
-            "choices": [{"index": 0, "message": {"role": "assistant", "content": "{}"}, "finish_reason": "stop"}],
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": json.dumps(answer)},
+                         "finish_reason": "stop"}],
         })
 
     with httpx.Client(transport=httpx.MockTransport(respond)) as client:
         model = ChatOpenAI(model="home-decision-9b", api_key="test", base_url="http://127.0.0.1:1/v1",
                            http_client=client, max_retries=0, extra_body={"unrelated": 42})
         req = SimpleNamespace(model=model)
-        app.score_advice(req, "frame", " first ", office_turn="e" * 32)
-        app.score_advice(req, "frame", "second")
+        vote = app.initial_scene_vote(req, " first ", catalog, paired=True)
+        app.initial_scene_vote(req, "second", catalog)
     first, second = captured
-    assert first["office_turn"] == "e" * 32 and "office_turn" not in second
+    assert "office_turn" not in first and "office_turn" not in json.dumps(second)
     assert first["unrelated"] == second["unrelated"] == 42
-    assert [x["content"] for x in first["messages"]] == ["frame", " first "]
+    assert first["messages"][1]["content"] == " first "
+    assert json.loads(first["messages"][0]["content"].split("\n", 1)[1]) == {**catalog, "office_turn": vote.turn}
     assert not employee_room.writes
 
 

@@ -494,16 +494,11 @@ def registered_model(request, policy):
     )
 
 
-def score_advice(request, frame, text, *, office_turn=None):
+def score_advice(request, frame, text):
     """Keep intermediate decisions out of the employee-facing message stream."""
-    transport = {}
-    if office_turn is not None:
-        original = getattr(request.model, "extra_body", None)
-        transport["extra_body"] = {**(original if isinstance(original, dict) else {}), "office_turn": office_turn}
     return request.model.invoke(
         [SystemMessage(content=frame), HumanMessage(content=text)],
         config={"tags": [TAG_NOSTREAM]},
-        **transport,
     )
 
 
@@ -2039,12 +2034,14 @@ class _SceneVote(dict):
         self.turn = turn
 
 
-def initial_scene_vote(request, text, catalog):
+def initial_scene_vote(request, text, catalog, *, paired=False):
     """Ask only the catalog question that precedes the resident room decision."""
+    turn = uuid.uuid4().hex if paired else None
+    if turn is not None:
+        catalog = {**catalog, "office_turn": turn}
     frame = "residential.scene.catalog.v1\n" + json.dumps(catalog, ensure_ascii=False)
-    turn = uuid.uuid4().hex
     try:
-        answer = score_advice(request, frame, text, office_turn=turn)
+        answer = score_advice(request, frame, text)
     except BadRequestError as exc:
         if isinstance(exc.body, dict) and exc.body.get("message") == "unsupported residential observation schema":
             # Older providers may support only the combined room contract.
@@ -2062,7 +2059,7 @@ def initial_scene_vote(request, text, catalog):
             raise ValueError("Unregistered scene")
     elif vote["action"] not in ("delegate", "clarify_scene") or vote["scene_id"] is not None:
         raise ValueError("Unknown scene routing decision")
-    return _SceneVote(vote, turn) if vote["action"] == "delegate" else vote
+    return _SceneVote(vote, turn) if turn and vote["action"] == "delegate" else vote
 
 
 def _parallel_read(policy, with_history):
@@ -2201,7 +2198,7 @@ def _advice_enabled(policy):
         return False
 
 
-def _history_read_mode(policy):
+def _history_read_mode(policy, *, paired_only=False):
     """The local trial only applies to this exact registration, for at most ten minutes."""
     path = Path(os.environ.get("MOSSWORK_LAMP_BINDING", str(Path.home() / ".mosswork/office-lamp-binding.json")))
     flag = path.with_name("office-lamp-history-read.txt")
@@ -2213,6 +2210,10 @@ def _history_read_mode(policy):
                 return False
             marker = stream.read(96)
         digest = hashlib.sha256(encoded).hexdigest().encode()
+        if marker == b"paired-v1 " + digest:
+            return "overlap"
+        if paired_only:
+            return False
         if marker == b"overlap-v1 " + digest:
             return "overlap"
         if marker == b"live-v1 " + digest:
@@ -2604,7 +2605,10 @@ def first_room_read(request, policy, text, timings, server_ms, *, with_history, 
     # Keep LangGraph's model call and cancellation context on its original thread.
     with ThreadPoolExecutor(max_workers=1) as pool:
         pending = pool.submit(read)
-        vote = timed_call(timings, "scene_catalog", initial_scene_vote, request, text, catalog)
+        # Older servers require exactly the original observation fields. Enable
+        # paired scoring only for a short local trial with a matching deployment.
+        extra = {"paired": True} if _history_read_mode(policy, paired_only=True) else {}
+        vote = timed_call(timings, "scene_catalog", initial_scene_vote, request, text, catalog, **extra)
         return pending.result(), vote
 
 
@@ -2670,8 +2674,11 @@ def score_room(request, snapshot, text, *, require_groups, events=None, latest=N
             if catalog is not None:
                 prefix = "residential.room.with_scenes.v1"
                 observation = {"room_schema": version, "room": observation, "catalog": catalog}
-            extra = {"office_turn": office_turn} if office_turn is not None else {}
-            answer = score_advice(request, prefix + "\n" + json.dumps(observation, ensure_ascii=False), text, **extra)
+            if office_turn is not None:
+                if catalog is not None or version != "lamp_goals" or reviewed_format != "lamp_goals":
+                    raise ValueError("Unexpected continuation frame")
+                observation = {**observation, "office_turn": office_turn}
+            answer = score_advice(request, prefix + "\n" + json.dumps(observation, ensure_ascii=False), text)
             break
         except BadRequestError as exc:
             detail = exc.body if isinstance(exc.body, dict) else {}
