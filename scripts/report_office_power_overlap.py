@@ -74,8 +74,19 @@ def _latency_budget(values):
     # Sensitivity only. Keep the final render and every step through ACK.
     # The actual UI still requires a verified new state to report success.
     instant = [v["final"] - v["ack_to_readback"] for v in values]
+    # Each capture starts with ON and restores with OFF. Order and action are
+    # confounded, so report matched comparisons without inferring a cause.
+    first, second = values[::2], values[1::2]
+    order = {}
+    for k in ("to_plugin", "inference", "enter_to_ack", "final"):
+        deltas = [a[k] - b[k] for a, b in zip(first, second, strict=True)]
+        order[k] = dict(first_on_median_ms=median(v[k] for v in first),
+                        second_off_median_ms=median(v[k] for v in second),
+                        first_slower=sum(delta > 0 for delta in deltas),
+                        paired_delta_median_ms=median(deltas))
     return dict(
         stage_totals_ms={k: sum(v[k] for v in values) for k in stages},
+        paired_timings=order,
         subsecond={k: sum(v[k] < 1000 for v in values) for k in milestones},
         readback_over_one_second=sum(v["ack_to_readback"] > 1000 for v in values),
         instant_readback_estimate=dict(fastest_ms=min(instant), median_ms=median(instant),

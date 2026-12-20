@@ -60,6 +60,17 @@ def test_elapsed_budget_at_exactly_one_second():
     assert budget["instant_readback_estimate"] == dict(fastest_ms=1000, median_ms=1000, subsecond=0)
 
 
+def test_power_order_uses_matched_differences_and_keeps_ties():
+    captures = [pair(), pair(), pair()]
+    for capture, times in zip(captures, [(2600, 2300), (2750, 2750), (2450, 2500)], strict=True):
+        for row, value in zip(capture["records"], times, strict=True):
+            row["dom"]["finalPaint"] = value
+    order = summarize(captures)["budget"]["paired_timings"]
+    assert order["final"] == dict(first_on_median_ms=2600, second_off_median_ms=2500,
+                                   first_slower=1, paired_delta_median_ms=0)
+    assert order["to_plugin"]["first_slower"] == 0
+
+
 def test_first_read_after_ack_and_no_network_coverage():
     b = pair()
     del b["traffic"]
