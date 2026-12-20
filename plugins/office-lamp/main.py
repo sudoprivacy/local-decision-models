@@ -2158,6 +2158,34 @@ class _EarlyRead:
             finally:
                 pool.shutdown(wait=False)
 
+    @staticmethod
+    def _matches_notice(observed, request, policy, text, control, now):
+        binding, model, original, snapshot, ready = observed.result()
+        return (model is request.model and text == original and policy == binding
+                and now - ready <= 1.0 and room_sample_current(snapshot)
+                and not getattr(control, "drain_requested", False))
+
+    def notify_ready(self, request, policy, message, text, timings, entered):
+        """Only the authenticated stream consumer can announce a completed read.
+
+        Never wait for the worker here. The normal path still claims the message,
+        checks history and consumes the prepared result exactly once.
+        """
+        control = getattr(getattr(request, "runtime", None), "control", None)
+        with self.lock:
+            if not self.slot or self.slot[0] is not control or self.slot[1] != message:
+                return
+            observed = self.slot[3]
+        try:
+            if (not observed.done() or not registered_model(request, policy)
+                    or not self._matches_notice(observed, request, policy, text, control, time.perf_counter())):
+                return
+        except (KeyError, TypeError, ValueError, RuntimeError):
+            # The normal route still owns invalid observations and failures.
+            return
+        timings["entry_read_notice_ms"] = round(1000 * (time.perf_counter() - entered))
+        device_progress(request, "state_read")
+
     def take(self, request, policy, message, text, timings, server_ms):
         control = getattr(getattr(request, "runtime", None), "control", None)
         with self.lock:
@@ -2171,13 +2199,10 @@ class _EarlyRead:
         # A refused preparation, an error or an empty read can finish without
         # a notice. In that case the normal route/error must remain available.
         wait((future, observed), return_when=FIRST_COMPLETED)
-        if observed.done():
-            binding, model, original, snapshot, ready = observed.result()
-            if (model is request.model and text == original and policy == binding
-                    and joined - ready <= 1.0 and room_sample_current(snapshot)
-                    and not getattr(control, "drain_requested", False)):
-                timings["early_read_notice_ms"] = round(1000 * (time.perf_counter() - joined))
-                device_progress(request, "state_read")
+        if ("entry_read_notice_ms" not in timings and observed.done()
+                and self._matches_notice(observed, request, policy, text, control, time.perf_counter())):
+            timings["early_read_notice_ms"] = round(1000 * (time.perf_counter() - joined))
+            device_progress(request, "state_read")
         prepared = future.result()
         if prepared is None:
             return None
@@ -2524,9 +2549,10 @@ _idle_collection = _IdleCollection()
 def route_room(request, policy, text, message, history, booking_context=None):
     started = time.perf_counter()
     phases = {"entered_at_ms": time.time_ns() // 1_000_000}
+    timings = {}
+    _early_read.notify_ready(request, policy, message, text, timings, started)
     phases.update(_collection_timings.report(phases["entered_at_ms"]))
     phases.update(_idle_collection.report())
-    timings = {}
     reply = _route_room_with_receipt(request, policy, text, message, history, timings, phases, started, booking_context)
     if isinstance(reply, ModelResponse) and reply.result and isinstance(reply.result[0], AIMessage):
         phases.update(timings)

@@ -250,6 +250,82 @@ class EarlyReadTests(unittest.IsolatedAsyncioTestCase):
         self.read.assert_not_called()
         self.vote.assert_not_called()
 
+    async def test_completed_read_reaches_verified_consumer_before_receipt_registration(self):
+        await self.prepare()
+        self.runtime.stream_writer = Mock()
+        begin = self.history.begin
+
+        def claim(*args, **kwargs):
+            self.runtime.stream_writer.assert_called_once_with({"kind": "device_progress", "stage": "state_read"})
+            self.score.assert_not_called()
+            self.send.assert_not_called()
+            return begin(*args, **kwargs)
+
+        with patch.object(self.history, "begin", side_effect=claim) as register:
+            reply = await self.mw.awrap_model_call(self.req, None)
+        register.assert_called_once()
+        self.runtime.stream_writer.assert_called_once()
+        metrics = reply.result[0].response_metadata["office_room_timing"]
+        self.assertLessEqual(metrics["entry_read_notice_ms"], metrics["before_room_read"])
+        self.assertNotIn("early_read_notice_ms", metrics)
+        self.read.assert_called_once()
+        self.vote.assert_called_once()
+        self.score.assert_called_once()
+
+    async def test_notice_does_not_authorize_a_duplicate_submission(self):
+        await self.prepare()
+        self.history.begin(self.policy, "message", "有哪些设备")
+        self.runtime.stream_writer = Mock()
+        reply = await self.mw.awrap_model_call(self.req, None)
+        self.assertIn("已受理", reply.result[0].content)
+        self.score.assert_not_called()
+        self.send.assert_not_called()
+
+    async def test_notification_cannot_cross_the_run_or_claim_the_slot(self):
+        self.runtime.control = SimpleNamespace(drain_requested=False)
+        slot = await self.prepare()
+        self.runtime.stream_writer = Mock()
+        notify = self.mod._early_read.notify_ready
+        costs = {}
+        for k in ("binding", "text", "message", "model", "endpoint", "control", "drain", "stale", "malformed"):
+            self.runtime.control.drain_requested = k == "drain"
+            with patch.object(self.mod, "room_sample_current", return_value=k != "stale",
+                              side_effect=ValueError if k == "malformed" else None), \
+                    patch.object(self.req, "model", Resident(responses=[]) if k == "model" else self.model), \
+                    patch.object(self.runtime, "control", object() if k == "control" else self.runtime.control), \
+                    patch.object(self.mod, "registered_model", return_value=k != "endpoint"):
+                notify(self.req, {} if k == "binding" else self.policy, "other" if k == "message" else "message",
+                       "other" if k == "text" else "有哪些设备", costs, 0)
+        self.assertIs(self.mod._early_read.slot, slot)
+        self.assertEqual(costs, {})
+        self.runtime.stream_writer.assert_not_called()
+
+    async def test_slow_read_is_announced_only_when_it_arrives(self):
+        started, release = threading.Event(), threading.Event()
+        read, begin = self.read.side_effect, self.history.begin
+
+        def paused(*args, **kwargs):
+            started.set()
+            if not release.wait(4):
+                raise RuntimeError("registration waited for the read")
+            return read(*args, **kwargs)
+
+        def claim(*args, **kwargs):
+            self.runtime.stream_writer.assert_not_called()
+            release.set()
+            return begin(*args, **kwargs)
+
+        self.read.side_effect = paused
+        self.runtime.stream_writer = Mock()
+        await self.mw.abefore_model(self.state, self.runtime)
+        self.assertTrue(await asyncio.to_thread(started.wait, 2))
+        with patch.object(self.history, "begin", side_effect=claim):
+            reply = await self.mw.awrap_model_call(self.req, None)
+        self.runtime.stream_writer.assert_called_once_with({"kind": "device_progress", "stage": "state_read"})
+        metrics = reply.result[0].response_metadata["office_room_timing"]
+        self.assertNotIn("entry_read_notice_ms", metrics)
+        self.assertIn("early_read_notice_ms", metrics)
+
     async def test_real_stream_gets_read_while_catalog_vote_is_still_pending(self):
         started, released = threading.Event(), threading.Event()
         original = self.vote.side_effect
