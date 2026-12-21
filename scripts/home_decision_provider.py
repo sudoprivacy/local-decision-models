@@ -930,6 +930,8 @@ class Scorer:
 
                         pair_options["corroborate_on"] = partial(
                             unanimous_on, features, self.power_veto, self.utterance_readouts)
+                    if getattr(args, "mixed_group_class", False):
+                        pair_options["mixed_group_class"] = True
                     selected = select_purpose_action(
                         *history, brightness_request=snapshot.get("brightness_request"),
                         model_kelvin="lamp_kelvin_choices" in snapshot,
@@ -1398,6 +1400,8 @@ def main():
                         help="Use two further model votes on an unclear uniform power direction")
     parser.add_argument("--batch-kelvin-roles", action="store_true",
                         help="Score the two independent Kelvin questions in one model forward.")
+    parser.add_argument("--mixed-group-class", action="store_true",
+                        help="Experimentally distinguish cross-category requests in the group class vote.")
     parser.add_argument("--batch-named-open", action="store_true",
                         help="Batch power direction with both confirmations for a named, unlit lamp.")
     parser.add_argument("--joint-named-power", action="store_true",

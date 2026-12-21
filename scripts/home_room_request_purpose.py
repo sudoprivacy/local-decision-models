@@ -117,7 +117,8 @@ def select_purpose_action(text, room, completed, latest, choose, *, choose_purpo
                           ground_panel=False, lamp_members=False, review_inventory=False, member_batch=None,
                           use_member_direction=False, score_reads_together=False, brightness_request=None, group_pair=None,
                           direction_pair=None, model_kelvin=False, compact_reads=False, room_pair=None,
-                          corroborate_on=None, channel_review=None, named_review=None, dense_read_json=False):
+                          corroborate_on=None, channel_review=None, named_review=None, dense_read_json=False,
+                          mixed_group_class=False):
     room_state(room)
     devices, receipts = indexed_power_changes(room["devices"], completed, latest)
     intent = choose_purpose or choose
@@ -153,6 +154,10 @@ def select_purpose_action(text, room, completed, latest, choose, *, choose_purpo
     checks = {"room_pair": room_pair} if room_pair is not None and purpose == "operate" else {}
     if channel_review is not None and purpose == "operate":
         checks["channel_review"] = channel_review
+    if mixed_group_class and purpose == "operate":
+        from home_room_selection import mixed_group_class_question
+
+        checks["class_question"] = mixed_group_class_question
     select = select_room_action
     if named_review is not None and purpose == "operate":
         from functools import partial
