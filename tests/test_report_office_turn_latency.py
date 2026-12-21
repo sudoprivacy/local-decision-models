@@ -235,6 +235,51 @@ def test_signed_capture_reports_real_reads_and_paint_not_the_provisional_answer(
     assert ms["key_to_final_paint"]["median"] == 1700
 
 
+def signed_control_pair():
+    data = signed_capture()
+    for row in data["records"]:
+        row.update(metrics=dict(room_read=88, scene_catalog=190, room_model=262, control_to_ack=169),
+                   prepared_identity_ms=dict(both=7, to_worker=3), verify_ms=4)
+    return data
+
+
+def test_signed_control_separates_overlapping_reads_from_submit_to_header():
+    data = signed_control_pair()
+    first, second = data["records"]
+    second["metrics"]["room_read"] = 205
+    second["metrics"]["unrelated"] = "private key"
+    assert "private" not in json.dumps(signed_pairs([data]))
+    result = signed_pairs([data])["signed_control"]
+    assert result["timed_turns"] == 2 and result["room_read_no_longer_than_scene"] == 1
+    del second["metrics"]
+    result = signed_pairs([data])["signed_control"]
+    assert result["timed_turns"] == result["untimed_turns"] == 1
+    assert {k: v["median"] for k, v in result["ms"].items()} == {
+        "room_read": 88, "scene_request": 190, "room_request": 262,
+        "model_requests": 452, "plugin_submit_to_ack": 169, "identity_claim": 7,
+        "identity_to_worker": 3, "signed_verification": 4, "signed_to_recheck": 20,
+        "live_recheck": 45, "recheck_to_send": 25, "write_round_trip": 29, "other_control": 36,
+    }
+    del first["metrics"]
+    assert signed_pairs([data])["signed_control"]["ms"] is None
+
+
+@pytest.mark.parametrize("change", [
+    lambda r: r.update(metrics=None),
+    lambda r: r["metrics"].pop("scene_catalog"),
+    lambda r: r["metrics"].update(control_to_ack=132),
+    lambda r: r["metrics"].update(room_read=True),
+    lambda r: r["prepared_identity_ms"].pop("to_worker"),
+    lambda r: r.update(verify_ms=-1),
+    lambda r: r.pop("verify_ms"),
+])
+def test_reject_inconsistent_signed_control_parts(change):
+    data = signed_control_pair()
+    change(data["records"][0])
+    with pytest.raises(ValueError):
+        signed_pairs([data])
+
+
 def with_read_paths():
     data = signed_capture()
     first, second = data["records"]

@@ -341,6 +341,54 @@ def _early_poll_cost(groups, limit):
     }
 
 
+def _signed_control(row):
+    """Break down the plugin's submit-to-ACK duration, not time from Enter.
+
+    The plugin stops its timer on the ACK header. The field trace ends at
+    the gateway reply, before the header. Subtract enclosed durations only,
+    never align the two clocks or claim the remainder is network latency.
+    Room collection starts alongside scene scoring and is not added to it.
+    """
+    metrics = row.get("metrics", {})
+    if not isinstance(metrics, dict):
+        raise ValueError("invalid plugin timing")
+    if "control_to_ack" not in metrics:
+        return None
+    keys = ("room_read", "scene_catalog", "room_model")
+    identity = row.get("prepared_identity_ms")
+    if (not all(k in metrics for k in keys) or "verify_ms" not in row
+            or not isinstance(identity, dict) or not {"both", "to_worker"} <= identity.keys()):
+        raise ValueError("incomplete signed control timing")
+    room, scene, model = (_ms(metrics, key) for key in keys)
+    control = _ms(metrics, "control_to_ack")
+    # _signed_turn already verified ordering and duration against fresh_ms.
+    (signed_end, _), (check_end, check_ms) = row["trace"][:2]
+    spans = dict(
+        identity_claim=_ms(identity, "both"),
+        identity_to_worker=_ms(identity, "to_worker"),
+        signed_verification=_ms(row, "verify_ms"),
+        signed_to_recheck=check_end - check_ms - signed_end,
+        live_recheck=check_ms,
+        recheck_to_send=row["send"] - check_end,
+        write_round_trip=row["ack"] - row["send"],
+    )
+    other = control - sum(spans.values())
+    if other < 0 or spans["signed_verification"] > signed_end:
+        raise ValueError("inconsistent signed control timing")
+    return dict(room_read=room, scene_request=scene, room_request=model,
+                model_requests=scene + model, plugin_submit_to_ack=control,
+                **spans, other_control=other)
+
+
+def _control_report(rows, total):
+    return {
+        "timed_turns": len(rows),
+        "untimed_turns": total - len(rows),
+        "room_read_no_longer_than_scene": sum(r["room_read"] <= r["scene_request"] for r in rows),
+        "ms": {k: _distribution(r[k] for r in rows) for k in rows[0]} if rows else None,
+    }
+
+
 def _prewrite_budget(rows):
     """Hold all other work fixed and remove only the measured final recheck.
 
@@ -396,6 +444,7 @@ def signed_pairs(captures):
     """Report only complete on/restore pairs, with no identifiers or message content."""
     rows = []
     delivery = []
+    control = []
     intervals = []
     poll_groups = []
     read_paths = []
@@ -412,6 +461,9 @@ def signed_pairs(captures):
             clock = _ms(row, "clock")
             measured, reads = _signed_turn(row)
             read_paths.extend(_read_paths(row, reads))
+            parts = _signed_control(row)
+            if parts is not None:
+                control.append(parts)
             phases = _receipt_delivery(row)
             if phases is not None:
                 delivery.append(phases)
@@ -432,6 +484,7 @@ def signed_pairs(captures):
     poll_counts = [len(group) for group in poll_groups]
     return {
         "prewrite_budget": _prewrite_budget(rows),
+        "signed_control": _control_report(control, len(rows)),
         "receipt_delivery": {
             "timed_turns": len(delivery),
             "untimed_turns": len(rows) - len(delivery),
