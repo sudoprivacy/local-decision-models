@@ -164,3 +164,48 @@ def test_invalid_baseline_is_not_a_live_read(patch):
     assert data["baseline_verify_ms"]["n"] == 1
     assert data["pre_send_recheck_ms"]["median"] == 37
     assert data["post_ack_read_ms"] is None
+
+
+def test_change_costs_match_each_turn_and_keep_censored_requests_visible():
+    fast = signed_trace()
+    fast[3].update(elapsed_ms=400, read_ms=35, power=True)
+    slow = signed_trace()
+    slow[1].update(read_ms=10)
+    unchanged = signed_trace()[:5]
+    rows = [trace(), fast, slow, unchanged, unchanged[:3]]
+    result = summarize(map(json.dumps, rows))["first_change_costs_by_source"]
+    assert result["live_initial"]["acknowledged"] == 1
+    assert result["live_initial"]["no_power_change_observed"] == 0
+    assert result["live_initial"]["poll_ms"]["median"] == 60
+    signed = result["signed_baseline"]
+    assert signed["acknowledged"] == 4
+    assert signed["no_power_change_observed"] == 2
+    assert signed["pre_send_recheck_ms"] == {"n": 2, "median": 23.5, "p90": 37}
+    assert signed["gateway_exchange_ms"]["median"] == 17
+    assert signed["field_start_to_change_ms"]["median"] == 1160
+    assert signed["ack_to_change_ms"]["median"] == 1040
+    assert signed["outside_polls_ms"]["median"] == (245 + 1740) / 2
+    assert signed["recheck_fraction_of_field_time"]["median"] == pytest.approx((37 / 400 + 10 / 1920) / 2)
+    assert signed["poll_fraction_of_ack_to_change"]["median"] == pytest.approx((35 / 280 + 60 / 1800) / 2)
+
+
+@pytest.mark.parametrize("delay, duration", [(0, 0), (19, 20)])
+def test_change_costs_omit_unmeasurable_poll_fraction_but_count_the_change(delay, duration):
+    rows = signed_trace()[:4]
+    rows[3].update(elapsed_ms=120 + delay, read_ms=duration, power=True)
+    data = summarize([json.dumps(rows)])["first_change_costs_by_source"]
+    assert data["live_initial"]["acknowledged"] == 0
+    assert data["live_initial"]["poll_ms"] is None
+    assert data["signed_baseline"]["no_power_change_observed"] == 0
+    assert data["signed_baseline"]["poll_fraction_of_ack_to_change"] is None
+    assert data["signed_baseline"]["outside_polls_ms"]["median"] == 0
+
+
+def test_slow_old_reply_cannot_imply_a_late_poll_and_first_poll_change_is_not_a_stale_read():
+    slow = signed_trace()
+    slow[4].update(elapsed_ms=1420, read_ms=800)  # requested at +500, received at +1300
+    immediate = signed_trace()
+    immediate[3]["power"] = True
+    data = summarize(map(json.dumps, [slow, immediate]))["first_change_costs_by_source"]["signed_baseline"]
+    assert data["last_old_poll_start_ms"] == {"n": 1, "median": 500, "p90": 500}
+    assert data["old_poll_started_at_or_after_ms"] == {"500": 1, "1000": 0, "2000": 0, "3000": 0}

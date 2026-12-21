@@ -8,6 +8,7 @@ from bisect import bisect_right
 from contextlib import closing
 from pathlib import Path
 from statistics import median
+from typing import NamedTuple
 
 # Midpoints between the office worker's early polling slots. Group by
 # actual start, not completion: a slow stale reply can span multiple slots.
@@ -75,12 +76,54 @@ def _poll_windows():
     ]
 
 
+class _Change(NamedTuple):
+    recheck: int
+    exchange: int
+    elapsed: int
+    delay: int
+    polling: int
+    last_old_start: int | None
+
+
+def _change_costs(turns, acknowledged):
+    """Pair costs within a write. The lamp clock excludes chat and model work."""
+    return {
+        "acknowledged": acknowledged,
+        "no_power_change_observed": acknowledged - len(turns),
+        "pre_send_recheck_ms": _timings([t.recheck for t in turns]),
+        "gateway_exchange_ms": _timings([t.exchange for t in turns]),
+        "field_start_to_change_ms": _timings([t.elapsed for t in turns]),
+        "ack_to_change_ms": _timings([t.delay for t in turns]),
+        # Start times avoid mistaking a slow reply for a late status update.
+        # An immediate change has no stale poll and no such timing sample.
+        "last_old_poll_start_ms": _timings([
+            t.last_old_start for t in turns if t.last_old_start is not None
+        ]),
+        "old_poll_started_at_or_after_ms": {
+            str(ms): sum(t.last_old_start is not None and t.last_old_start >= ms for t in turns)
+            for ms in (500, 1000, 2000, 3000)
+        },
+        "poll_ms": _timings([t.polling for t in turns]),
+        "outside_polls_ms": _timings([max(0, t.delay - t.polling) for t in turns]),
+        # Pair before taking medians. Omit undefined ratios and the rare
+        # overrun from independently rounded start and duration values.
+        "recheck_fraction_of_field_time": _timings([
+            t.recheck / t.elapsed for t in turns if t.elapsed > 0 and t.recheck <= t.elapsed
+        ]),
+        "poll_fraction_of_ack_to_change": _timings([
+            t.polling / t.delay for t in turns if t.delay > 0 and t.polling <= t.delay
+        ]),
+    }
+
+
 def summarize(samples):
     """Measure one process clock. Never infer light output or execution from the ACK."""
     exchange, before, changed, last_old, reads, gap = [], [], [], [], [], []
     initial, recheck, poll, verify = [], [], [], []
     paired_reads = []
     groups = {name: _poll_windows() for name in ("live_initial", "signed_baseline")}
+    observed = {name: [] for name in groups}
+    counts = dict.fromkeys(groups, 0)
     active, waiting = [], []
     windows = _poll_windows()
     skipped = 0
@@ -92,11 +135,13 @@ def summarize(samples):
         ack = rows[2]
         if rows[0]["event"] == "signed_baseline":
             verify.append(rows[0]["verify_ms"])
-            group = groups["signed_baseline"]
+            source = "signed_baseline"
         else:
             initial.append(rows[0]["read_ms"])
             paired_reads.append(rows[0]["read_ms"] + rows[1]["read_ms"])
-            group = groups["live_initial"]
+            source = "live_initial"
+        group = groups[source]
+        counts[source] += 1
         recheck.append(rows[1]["read_ms"])
         # Per-read costs include every recorded poll. Do not charge the wait
         # between polls to the gateway or count it as part of a single read.
@@ -104,6 +149,7 @@ def summarize(samples):
         exchange.append(ack["exchange_ms"])
         before.append(ack["elapsed_ms"] - ack["exchange_ms"])
         stale = busy = end = 0
+        last_old_start = None
         for n, row in enumerate(rows[3:], 1):
             end = row["elapsed_ms"] - ack["elapsed_ms"]
             # Historical traces can overlap by 1 ms due to clock rounding.
@@ -116,11 +162,15 @@ def summarize(samples):
                 window["first_new_power"] += int(new_power)
             busy += row["read_ms"]
             if new_power:
+                observed[source].append(_Change(
+                    rows[1]["read_ms"], ack["exchange_ms"], row["elapsed_ms"], end, busy, last_old_start,
+                ))
                 changed.append(end)
                 reads.append(n)
                 gap.append(end - stale)
                 break
             stale = end
+            last_old_start = start
         last_old.append(stale)
         if len(rows) > 3:
             active.append(busy)
@@ -129,6 +179,9 @@ def summarize(samples):
         "excluded": skipped,
         "acknowledged": len(exchange),
         "no_power_change_observed": len(exchange) - len(changed),
+        "first_change_costs_by_source": {
+            source: _change_costs(turns, counts[source]) for source, turns in observed.items()
+        },
         "field_start_to_send_ms": _timings(before),
         "initial_read_ms": _read_costs(initial),
         "pre_send_recheck_ms": _read_costs(recheck),
