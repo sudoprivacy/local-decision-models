@@ -1566,7 +1566,9 @@ def test_signed_readback_reuses_only_this_writes_socket_and_rechecks_actual_powe
         assert post_power(server, req) == (200, None, receipt)
     assert gateway.mock_commands_sent == 2
     assert set(per_write) == {1, 2}
-    assert all(len(ids) == 2 and ids[1] == ids[0] + 2 for ids in per_write.values())
+    # Even when the first hint is positive, require a third, independently
+    # addressed node response paired with a fresh topology on this socket.
+    assert all(ids == [ids[0], ids[0] + 2, ids[0] + 4] for ids in per_write.values())
     stats = report(Path(cfg["ledger"]))["post_ack_by_path"]
     assert stats["connect_poll"]["read_ms"]["n"] == stats["reuse"]["read_ms"]["n"] == 2
     assert not stats["unclassified"]
@@ -1584,7 +1586,7 @@ def test_signed_probe_waits_for_new_full_check_even_after_positive_hint(baseline
         if req["method"] == "gateway_get.node" and req["params"]["id"] == 101:
             samples.append(req["id"])
             # The first signal at 1250 ms is contradicted by a full read.
-            result["nodes"][0]["params"]["p"] = len(samples) in (5, 7)
+            result["nodes"][0]["params"]["p"] = len(samples) in (5, 7, 8)
         return result
 
     monkeypatch.setattr(gw, "respond", changes)
@@ -1592,16 +1594,16 @@ def test_signed_probe_waits_for_new_full_check_even_after_positive_hint(baseline
     status, ack, receipt = post_power(server, req)
     assert (status, ack) == (200, "1")
     assert receipt["gateway_ack"] is receipt["executed"] is receipt["power_after"] is True
-    assert gw.mock_commands_sent == 1 and len(samples) == len(set(samples)) == 7
+    assert gw.mock_commands_sent == 1 and len(samples) == len(set(samples)) == 8
     pair = [("gateway_get.topology", None), ("gateway_get.node", 101)]
-    assert events[3:] == pair * 2 + pair[1:] + pair + pair[1:] + pair * 2
+    assert events[3:] == pair + pair[1:] * 2 + pair + (pair[1:] + pair) * 2
     with contextlib.closing(sqlite3.connect(cfg["ledger"])) as con:
         rows = json.loads(con.execute("select samples from field_readbacks").fetchone()[0])
     assert [row["power"] for row in rows[3:]] == [False] * 5 + [True]
-    assert "probe_ms" in rows[-2] and "probe_ms" not in rows[-1]
-    assert "unchanged_ms" in rows[5]["readback_ms"]
+    assert all("probe_ms" in row and "reuse_ms" in row["readback_ms"] for row in rows[-2:])
+    assert all("unchanged_ms" in row["readback_ms"] for row in rows[4:6])
     data = report(Path(cfg["ledger"]))["post_ack_by_path"]
-    assert data["unchanged"]["read_ms"]["n"] == 1 and data["unclassified"] == 0
+    assert data["unchanged"]["read_ms"]["n"] == 2 and data["unclassified"] == 0
     assert post_power(server, req) == (200, None, receipt)
     assert gw.mock_commands_sent == 1
 
@@ -1628,7 +1630,7 @@ def test_signed_probe_shortens_late_gap_and_never_writes_twice(baseline_bridge, 
         rows = json.loads(con.execute("select samples from field_readbacks").fetchone()[0])
     assert [row["power"] for row in rows[3:]] == [False] * 7 + [True]
     assert "probe_ms" in rows[-1] and "reuse_ms" in rows[-1]["readback_ms"]
-    assert sum("unchanged_ms" in row["readback_ms"] for row in rows[3:]) == 3
+    assert sum("unchanged_ms" in row["readback_ms"] for row in rows[3:]) == 5
     assert events[-3:] == [("gateway_get.node", 101), ("gateway_get.topology", None), ("gateway_get.node", 101)]
 
 
@@ -1702,6 +1704,38 @@ def test_slow_intermediate_poll_never_stacks_retries_before_the_next_full_pair(b
     assert start >= 1499
     assert report(Path(cfg["ledger"]))["missed_probe_ms"]["n"] == 1
     assert post_power(server, req) == (200, None, receipt)
+    assert gw.mock_commands_sent == 1
+
+
+@pytest.mark.parametrize("at", [2, 6])
+def test_half_second_node_timeout_forces_a_new_complete_read(baseline_bridge, monkeypatch, at):
+    server, cfg, gw, events = baseline_bridge
+    respond = gw.respond
+    ids = []
+
+    def slow(req):
+        answer = respond(req)
+        if req["method"] == "gateway_get.node" and req["params"]["id"] == 101:
+            ids.append(req["id"])
+            if len(ids) < at:
+                answer["nodes"][0]["params"]["p"] = False
+            elif len(ids) == at:
+                time.sleep(0.32)
+        return answer
+
+    monkeypatch.setattr(gw, "respond", slow)
+    body, _ = baseline_request(cfg, gw, "lost-hint", True)
+    status, ack, result = post_power(server, body)
+    assert (status, ack, result["executed"], result["power_after"]) == (200, "1", True, True)
+    pair = [("gateway_get.topology", None), ("gateway_get.node", 101)]
+    assert events[3:] == (pair + pair[1:] if at == 2 else (pair + pair[1:] * 2) * 2) + pair
+    assert len(ids) == at + 1
+    with contextlib.closing(sqlite3.connect(cfg["ledger"])) as con:
+        rows = json.loads(con.execute("select samples from field_readbacks").fetchone()[0])
+    assert len(rows[2]["missed_probe_ms"]) == 1
+    assert set(rows[-1]["readback_ms"]) == {"connect_poll_ms"}
+    assert [r["power"] for r in rows[3:]] == [False] * (at - 1) + [True]
+    assert post_power(server, body) == (200, None, result)
     assert gw.mock_commands_sent == 1
 
 

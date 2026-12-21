@@ -284,8 +284,8 @@ def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_a
                 unchanged = session.unchanged(reader, policy.node_id, limit)
             except GatewayReadInterrupted:
                 # A fresh connection, a paired retry and two separate queries
-                # here can swallow multiple full polls. The next one is due
-                # within 250 ms and will start on a fresh connection.
+                # here can swallow multiple polls. A timeout closes the
+                # session, so the next read must establish a fresh pair.
                 missed_probe(started)
                 return None
             cost = round((time.monotonic() - started) * 1000)
@@ -445,9 +445,12 @@ def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_a
                     remaining = due - time.monotonic()
                 if remaining > 0:
                     time.sleep(remaining)
-                # Intermediate node probes (and any pair they trigger)
-                # must finish before the next regular half-second check.
-                probe = offset % 0.5 == 0.25 and session is not None and session.can_probe
+                # Until two seconds, keep the first and whole-second
+                # checkpoints complete. A matching node can save a topology
+                # query at 500 and 1500 ms too. An interrupted probe closes
+                # the stream, forcing the next read to take both replies.
+                intermediate = offset % 0.5 == 0.25 or offset in (0.5, 1.5)
+                probe = intermediate and session is not None and session.can_probe
                 observed = read(reader, policy, after_ack=True, probe=probe,
                                 next_poll=due + 0.25 if probe else None)
                 if observed is not None:
