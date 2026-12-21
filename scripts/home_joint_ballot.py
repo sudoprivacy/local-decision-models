@@ -11,7 +11,7 @@ import json
 import threading
 import time
 import weakref
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from functools import wraps
 from pathlib import Path
 from queue import Empty, Queue
@@ -205,7 +205,9 @@ def _attention_bases(torch, attention):
 
 
 @contextmanager
-def _gdn_inputs(torch, block, left, right, mask, checks, *, member_inputs=False):
+def _gdn_inputs(torch, block, left, right, mask, checks, *, member_inputs=False, reuse_mask=False):
+    if reuse_mask and (mask is None or not hasattr(block, "linear_attn")):
+        raise RuntimeError("Missing GDN mask preparation")
     if mask is None or not (hasattr(block, "linear_attn") or member_inputs):
         yield
         return
@@ -246,7 +248,9 @@ def _gdn_inputs(torch, block, left, right, mask, checks, *, member_inputs=False)
         return forward
 
     with ExitStack() as stack:
-        stack.enter_context(_forward(norm, consume(raw, normalized)))
+        # For the direct GDN call we supply exactly the masked tensor used by
+        # its two base projections to every adapter and remaining projection.
+        stack.enter_context(_forward(norm, consume(raw, inputs if reuse_mask else normalized)))
         for base in bases:
             pair = base(joined).split([x.size(0) for x in flat], 0)
             outputs = [y.view(*x.shape[:2], -1) for x, y in zip(inputs, pair, strict=True)]
@@ -261,7 +265,30 @@ def _verify_inputs(torch, checks):
         raise RuntimeError("GDN input changed during paired scoring")
 
 
-def _gdn_pair(torch, block, original, adapted, left, right, roles):
+def _direct_prefill(block, paired):
+    """Only the source-checked GB10 profile may skip the decoder's dummy residuals."""
+    if not paired or not _pointwise or block.mlp not in _pointwise:
+        return False
+    for module in (block.input_layernorm, block.post_attention_layernorm, block.mlp):
+        known = _pointwise.get(module)
+        if known is None or known() is None or vars(module).get("forward") is not known():
+            raise RuntimeError("Unexpected paired prefill override")
+    return True
+
+
+def _attention_only(block, lane):
+    """Match the pinned decoder up to the first residual addition."""
+    x, kw = lane
+    states = block.input_layernorm(x)
+    if hasattr(block, "linear_attn"):
+        # _gdn_inputs has already applied the original padding mask. In the
+        # pinned implementation it is used only at entry to linear_attn.
+        return block.linear_attn(hidden_states=states, cache_params=kw.get("past_key_values"), attention_mask=None)
+    result, _ = block.self_attn(hidden_states=states, **kw)
+    return result
+
+
+def _gdn_pair(torch, block, original, adapted, left, right, roles, *, direct=False):
     """Keep the native attention paths and share only the dense output product.
 
     The pinned decoder adds attention to its input, then adds the MLP of
@@ -288,10 +315,16 @@ def _gdn_pair(torch, block, original, adapted, left, right, roles):
             for module, active in zip(adapted, saved, strict=True):
                 module._active_adapter = active
 
-    with (_forward(projection, hold), _forward(block.mlp, torch.zeros_like),
-          _forward(block.post_attention_layernorm, lambda x: x)):
-        original(left[0], **left[1])
-        other(lambda: original(right[0], **right[1]))
+    if direct:
+        # out_proj is the last operation. Return its input for the real
+        # paired projection below without constructing a zero output.
+        with _forward(projection, lambda x: x):
+            captured = [_attention_only(block, left), other(lambda: _attention_only(block, right))]
+    else:
+        with (_forward(projection, hold), _forward(block.mlp, torch.zeros_like),
+              _forward(block.post_attention_layernorm, lambda x: x)):
+            original(left[0], **left[1])
+            other(lambda: original(right[0], **right[1]))
     if len(captured) != 2 or any(x.ndim != 3 or x.shape[:2] != lane[0].shape[:2]
                                 for x, lane in zip(captured, (left, right), strict=True)):
         raise RuntimeError("Invalid GDN output layout")
@@ -322,10 +355,11 @@ def _gdn_pair(torch, block, original, adapted, left, right, roles):
 
 def _combine(torch, block, original, adapted, left, right, roles, *, gdn_mask=None, checks=None,
              paired_prefill=False):
+    direct = _direct_prefill(block, paired_prefill)
     if (paired_prefill and hasattr(block, "linear_attn")
             and (roles == ("purpose", "scene_intent") or right[0].size(0) == 3)):
-        with _gdn_inputs(torch, block, left, right, gdn_mask, checks):
-            return _gdn_pair(torch, block, original, adapted, left, right, roles)
+        with _gdn_inputs(torch, block, left, right, gdn_mask, checks, reuse_mask=direct):
+            return _gdn_pair(torch, block, original, adapted, left, right, roles, direct=direct)
     # The pinned Qwen block adds its MLP output exactly once to the residual.
     # Keep the original two attention paths, including their separate adapters.
     features = []
@@ -337,16 +371,25 @@ def _combine(torch, block, original, adapted, left, right, roles, *, gdn_mask=No
     # The single-row scene/purpose pair must retain its original matmul shapes.
     members = (paired_prefill and roles == ("member", "default")
                and left[0].size(0) == 2 and right[0].size(0) == 3)
-    with (_gdn_inputs(torch, block, left, right, gdn_mask, checks, member_inputs=members),
-          _forward(block.mlp, capture)):
+
+    def residual(lane):
+        if not direct:
+            return original(lane[0], **lane[1])
+        value = lane[0] + _attention_only(block, lane)
+        features.append(block.post_attention_layernorm(value))
+        return value
+
+    use_mask = direct and hasattr(block, "linear_attn")
+    with (_gdn_inputs(torch, block, left, right, gdn_mask, checks, member_inputs=members, reuse_mask=use_mask),
+          nullcontext() if direct else _forward(block.mlp, capture)):
         if any(module.active_adapters != [roles[0]] for module in adapted):
             raise RuntimeError("unexpected adapter")
-        a = original(left[0], **left[1])
+        a = residual(left)
         saved = [module._active_adapter for module in adapted]
         try:
             for module in adapted:
                 module._active_adapter = [roles[1]]
-            b = original(right[0], **right[1])
+            b = residual(right)
         finally:
             for module, active in zip(adapted, saved, strict=True):
                 module._active_adapter = active

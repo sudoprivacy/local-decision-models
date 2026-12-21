@@ -367,7 +367,8 @@ def test_only_three_direction_rows_batch_self_attention_inputs(torch_cpu, monkey
     layer = SimpleNamespace(mlp=torch.nn.ReLU())
     calls = []
 
-    def inputs(*args, member_inputs=False):
+    def inputs(*args, member_inputs=False, reuse_mask=False):
+        assert not reuse_mask
         calls.append(member_inputs)
         return nullcontext()
 

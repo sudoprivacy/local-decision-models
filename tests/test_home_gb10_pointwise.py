@@ -127,3 +127,82 @@ def test_plan_requires_all_exact_layer_types_before_installation(cpu):
     blocks[0].linear_attn.norm.bfloat16()
     with pytest.raises(ValueError, match="gated"):
         fast._plan(ops, blocks, classes, torch.nn.SiLU)
+
+
+@pytest.mark.parametrize("linear", [True, False])
+@pytest.mark.parametrize("direction_rows", [1, 3])
+def test_direct_prefill_keeps_masks_and_both_residuals(cpu, linear, direction_rows):
+    def projection():
+        result = torch.nn.Linear(4, 4, bias=False).eval()
+        torch.nn.init.eye_(result.weight)
+        return result
+
+    masks = []
+
+    def mask(hidden, pad):
+        if pad is None:
+            return hidden
+        masks.append(pad)
+        return hidden * pad.unsqueeze(-1)
+
+    class Attention(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            if linear:
+                self.in_proj_qkv, self.in_proj_z, self.out_proj = projection(), projection(), projection()
+            else:
+                self.q_proj, self.k_proj, self.v_proj = projection(), projection(), projection()
+
+        def forward(self, hidden_states, attention_mask, **kw):
+            h = mask(hidden_states, attention_mask)
+            if linear:
+                assert kw == {"cache_params": None}
+                return self.out_proj(self.in_proj_qkv(h) + self.in_proj_z(h) + h)
+            assert kw == {"position_embeddings": "pos", "past_key_values": None}
+            return self.q_proj(hidden_states) + self.k_proj(hidden_states) + self.v_proj(hidden_states) + h, None
+
+    block = SimpleNamespace(input_layernorm=projection(), post_attention_layernorm=projection(), mlp=projection())
+    attn = Attention().eval()
+    setattr(block, "linear_attn" if linear else "self_attn", attn)
+
+    def lane(count, n):
+        x = torch.arange(count * n * 4, dtype=torch.float32).reshape(count, n, 4)
+        pad = torch.ones(count, n)
+        pad[:, 0] = 0
+        return x, {"attention_mask": pad, "position_embeddings": "pos", "past_key_values": None}
+
+    left, right = lane(2, 3), lane(direction_rows, 5)
+
+    def native(x, **kw):
+        y = block.input_layernorm(x)
+        if linear:
+            y = attn(y, kw["attention_mask"], cache_params=kw["past_key_values"])
+        else:
+            y = attn(y, **kw)[0]
+        value = x + y
+        return value + block.mlp(block.post_attention_layernorm(value))
+
+    def discarded(*args, **kw):
+        pytest.fail("re-entered dummy decoder computation")
+
+    with torch.inference_mode():
+        expected = [native(x, **kw) for x, kw in (left, right)]
+        masks.clear()
+        modules = (block.input_layernorm, block.post_attention_layernorm, block.mlp)
+        bindings = [(m, m.forward) for m in modules]
+        joint.install_pointwise(bindings)
+        checks = []
+        args = torch, block, discarded, [], left, right, ("member", "default")
+        actual = joint._combine(*args, gdn_mask=mask, checks=checks, paired_prefill=True)
+        joint._verify_inputs(torch, checks)
+        assert len(masks) == 2 and masks[0] is left[1]["attention_mask"] and masks[1] is right[1]["attention_mask"]
+        for x, y in zip(actual, expected, strict=True):
+            assert torch.equal(x, y)
+        assert all(m.forward is f for m, f in bindings)
+        if linear:
+            assert "forward" not in vars(attn.out_proj)
+            with pytest.raises(RuntimeError, match="mask preparation"):
+                joint._combine(*args, paired_prefill=True)
+        block.post_attention_layernorm.forward = lambda x: x
+        with pytest.raises(RuntimeError, match="override"):
+            joint._combine(*args, gdn_mask=mask, checks=[], paired_prefill=True)
