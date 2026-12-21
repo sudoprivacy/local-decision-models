@@ -673,10 +673,14 @@ def power_handlers(worker, read, on_ack, *, identity=None, message=None, active=
             return False
         started = time.perf_counter()
         pair = identity.claim(message, target, active)
-        if not pair and baseline is not None and identity.prepare(message, active):
-            # A missing/expired speculative hint must not disable a normal turn.
-            # This is still before any reservation. Never retry a device command.
-            pair = identity.claim(message, target, active)
+        if not pair and baseline is not None:
+            # A scheduled hint can win the slot between claim and prepare.
+            # prepare() then returns False even for this exact message. Claim
+            # once under the original age, enrollment and target checks. This
+            # neither starts another probe nor retries a device command.
+            identity.prepare(message, active)
+            if identity.enabled(joint=True) and active():
+                pair = identity.claim(message, target, active)
         if not pair:
             return False
         reader, probe = pair

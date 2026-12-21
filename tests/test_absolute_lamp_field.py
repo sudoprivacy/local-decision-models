@@ -1811,6 +1811,55 @@ def test_early_node_timeout_forces_a_new_complete_read(baseline_bridge, monkeypa
     assert gw.mock_commands_sent == 1
 
 
+@pytest.mark.parametrize("late", ["same", "different", "revoked", "expired", "disabled"])
+def test_signed_power_can_claim_a_matching_hint_arriving_between_checks(
+        baseline_bridge, monkeypatch, late):
+    """The scheduled hint starts after claim missed, before inline preparation enters its lock."""
+    server, cfg, gw, events = baseline_bridge
+    identity = server.power_identity
+    request, _ = baseline_request(cfg, gw, "selected", True)
+    original, probes = identity.prepare, []
+    reader = identity.monitor.prepare_power_reader
+
+    def counted():
+        probes.append(True)
+        return reader()
+
+    def race(message, active):
+        # Publish exactly one real private-pipe marker between the two calls.
+        assert original("another" if late == "different" else message, active)
+        if late == "revoked":
+            server.config_path.write_text(json.dumps({**cfg, "expires_at": 0}))
+        if late == "disabled":
+            identity.setting.write_bytes(identity.expected)
+        prepared = original(message, active)
+        assert not prepared
+        if late == "expired":
+            # Expire the already prepared marker, without sleeping in the HTTP handler.
+            with identity.lock:
+                key, started, pending = identity.slot
+                identity.slot = key, started - 1, pending
+        return prepared
+
+    monkeypatch.setattr(identity.monitor, "prepare_power_reader", counted)
+    monkeypatch.setattr(identity, "prepare", race)
+    status, ack, result = post_power(server, request)
+    assert probes == [True]
+    if late == "same":
+        assert (status, ack) == (200, "1")
+        assert result["executed"] is result["gateway_ack"] is result["power_after"] is True
+        assert [method for method, _ in events] == [
+            "gateway_get.topology", "gateway_get.node", "gateway_set.prop",
+            "gateway_get.node", "gateway_get.topology", "gateway_get.node",
+        ]
+        assert gw.mock_commands_sent == 1
+    else:
+        assert (status, ack) == (403, None)
+        assert gw.mock_commands_sent == 0 and not events
+        if late == "different":
+            assert identity.slot[0] == "another"
+
+
 def test_signed_lamp_http_native_pipe_and_replay(baseline_bridge, monkeypatch):
     from report_office_lamp_latency import report
 
