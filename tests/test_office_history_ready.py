@@ -25,8 +25,9 @@ def test_unrecognized_source_and_missing_binding():
         history.IdleHistory(" ")
 
 
-def test_no_hidden_reads_or_error_masking():
-    h = history.IdleHistory("office")
+@pytest.mark.parametrize("factory", [history.IdleHistory, history.PackedHistory])
+def test_no_hidden_reads_or_error_masking(factory):
+    h = factory("office")
     assert not h.prepare(idle)
 
     class Bad:
@@ -68,8 +69,9 @@ def test_once_only_and_no_mutable_alias(sample):
 
 
 @pytest.mark.parametrize("reason", ["other", "namespace", "channel", "mixed", "empty"])
-def test_ignores_other_reads(sample, reason):
-    h = history.IdleHistory("office")
+@pytest.mark.parametrize("factory", [history.IdleHistory, history.PackedHistory])
+def test_ignores_other_reads(factory, sample, reason):
+    h = factory("office")
     cfg = {
         "configurable": {
             "thread_id": "other" if reason == "other" else "office",
@@ -88,10 +90,11 @@ def test_ignores_other_reads(sample, reason):
 
 
 @pytest.mark.parametrize("reason", ["new bytes", "serializer", "policy", "clear", "ttl", "late", "busy"])
-def test_fallback(sample, reason):
+@pytest.mark.parametrize("factory", [history.IdleHistory, history.PackedHistory])
+def test_fallback(factory, sample, reason):
     base, data = sample
     now = [0.0]
-    h = history.IdleHistory("office", clock=lambda: now[0])
+    h = factory("office", clock=lambda: now[0])
     fetch(h, base, data)
     if reason == "late":
         now[0] = history.MAX_AGE
@@ -110,12 +113,13 @@ def test_fallback(sample, reason):
     assert h.hits == 0
 
 
-def test_reject_unsafe_or_unexpected_payloads(sample):
+@pytest.mark.parametrize("factory", [history.IdleHistory, history.PackedHistory])
+def test_reject_unsafe_or_unexpected_payloads(factory, sample):
     from langchain_core.messages import SystemMessage
     from langgraph.checkpoint.serde.jsonplus import _DeltaSnapshot
 
     base, data = sample
-    h = history.IdleHistory("office")
+    h = factory("office")
     for serializer in (
         type(base)(pickle_fallback=True),
         type(base)(__unpack_ext_hook__=base._unpack_ext_hook),
@@ -134,8 +138,9 @@ def test_reject_unsafe_or_unexpected_payloads(sample):
 
 
 @pytest.mark.parametrize("invalidate", [True, False])
-def test_slow_prepare_cannot_hold_reader_or_publish_stale_result(sample, invalidate):
-    h = history.IdleHistory("office")
+@pytest.mark.parametrize("factory", [history.IdleHistory, history.PackedHistory])
+def test_slow_prepare_cannot_hold_reader_or_publish_stale_result(factory, sample, invalidate):
+    h = factory("office")
     expected = fetch(h, *sample)
     entered, release = Event(), Event()
 
@@ -158,8 +163,9 @@ def test_slow_prepare_cannot_hold_reader_or_publish_stale_result(sample, invalid
     assert h.hits == 0
 
 
-def test_no_result_after_idle_failure(sample):
-    h = history.IdleHistory("office")
+@pytest.mark.parametrize("factory", [history.IdleHistory, history.PackedHistory])
+def test_no_result_after_idle_failure(factory, sample):
+    h = factory("office")
     fetch(h, *sample)
 
     def fail():
@@ -171,9 +177,10 @@ def test_no_result_after_idle_failure(sample):
 
 
 @pytest.mark.parametrize("phase", ["inspect", "construct", "expired", "new_read"])
-def test_interruption_drops_partial_snapshot_without_changing_live_hook(sample, monkeypatch, phase):
+@pytest.mark.parametrize("factory", [history.IdleHistory, history.PackedHistory])
+def test_interruption_drops_partial_snapshot_without_changing_live_hook(factory, sample, monkeypatch, phase):
     now = [0.0]
-    h = history.IdleHistory("office", clock=lambda: now[0])
+    h = factory("office", clock=lambda: now[0])
     base, data = sample
     first = fetch(h, base, data)
     hook, calls = base._unpack_ext_hook, []
@@ -212,8 +219,9 @@ def test_interruption_drops_partial_snapshot_without_changing_live_hook(sample, 
     assert h.hits == 1
 
 
-def test_changed_serde_cannot_publish(sample, monkeypatch):
-    h = history.IdleHistory("office")
+@pytest.mark.parametrize("factory", [history.IdleHistory, history.PackedHistory])
+def test_changed_serde_cannot_publish(factory, sample, monkeypatch):
+    h = factory("office")
     first = fetch(h, *sample)
     monkeypatch.setattr(history, "SERDE_SHA", "different")
     assert not h.prepare(idle)
@@ -221,7 +229,8 @@ def test_changed_serde_cannot_publish(sample, monkeypatch):
     assert h.hits == 0
 
 
-def test_overlay_if_pinned_office_source_available(sample):
+@pytest.mark.parametrize("factory", [history.IdleHistory, history.PackedHistory])
+def test_overlay_if_pinned_office_source_available(factory, sample):
     import os
     import sqlite3
     from contextlib import closing
@@ -232,7 +241,7 @@ def test_overlay_if_pinned_office_source_available(sample):
         pytest.skip("requires the matching office web source")
     sc = ModuleType("offline_saver")
     exec(history.build_checkpoint_overlay(Path(path).read_bytes()), sc.__dict__)
-    h = history.IdleHistory("office")
+    h = factory("office")
     with closing(sqlite3.connect(":memory:")) as conn:
         saver = sc.CompactSqliteSaver(conn)
         saver.setup()
@@ -258,8 +267,9 @@ def test_overlay_if_pinned_office_source_available(sample):
         assert h.hits == 0
 
 
-def test_clear_during_read_discards_in_flight_object(sample):
-    h = history.IdleHistory("office")
+@pytest.mark.parametrize("factory", [history.IdleHistory, history.PackedHistory])
+def test_clear_during_read_discards_in_flight_object(factory, sample):
+    h = factory("office")
     fetch(h, *sample)
     assert h.prepare(idle)
     with h.reading(BOUND, CHANNEL):
@@ -267,3 +277,319 @@ def test_clear_during_read_discards_in_flight_object(sample):
         assert h.decode(*sample) == sample[0].loads_typed(sample[1])
     assert h.hits == 0
     assert not h.prepare(idle)
+
+
+def test_packed_history_rebuilds_every_message_and_private_container(sample):
+    from langchain_core.messages import AIMessage, HumanMessage
+    from langgraph.checkpoint.serde.jsonplus import _DeltaSnapshot
+
+    base, _ = sample
+    h = history.PackedHistory("office")
+    payload = base.dumps_typed({"channel_values": {"messages": _DeltaSnapshot([
+        HumanMessage(content="x" * history.MIN_BYTES, id="human", additional_kwargs={"nested": [{"ok": 1}]}),
+        AIMessage(content="reply", id="ack", response_metadata={"timing": [1, 2]}, extra_marker="nested"),
+    ])}})
+    original = base.loads_typed(payload)
+    for i in range(3):
+        result = fetch(h, base, payload)
+        assert h.hits == i
+        if i == 0:
+            assert h.prepare(idle)
+        assert base.dumps_typed(result) == base.dumps_typed(original)
+        messages = result["channel_values"]["messages"].value
+        for new, old in zip(messages, original["channel_values"]["messages"].value, strict=True):
+            assert type(new) is type(old) and new.__getstate__() == old.__getstate__()
+        messages[0].additional_kwargs["nested"][0]["ok"] = 0
+        messages[1].response_metadata["timing"].clear()
+        messages[1].__pydantic_fields_set__.clear()
+        messages[1].__pydantic_extra__.clear()
+        messages.clear()
+    assert isinstance(h._slot[1], bytes) and isinstance(h._slot[3], bytes)
+
+
+@pytest.mark.parametrize("reason", [
+    "thread", "channel", "nested", "changed", "expired", "reset", "interrupted", "different_serializer",
+])
+def test_packed_scope_invalidations(sample, reason):
+    clock = [0.0]
+    h = history.PackedHistory("office", clock=lambda: clock[0])
+    base, data = sample
+    if reason == "interrupted":
+        with pytest.raises(ValueError, match="aborted"), h.reading(BOUND, CHANNEL):
+            h.decode(base, data)
+            raise ValueError("aborted")
+    else:
+        fetch(h, base, data)
+        assert h.prepare(idle)
+    cfg, channels = BOUND, CHANNEL
+    if reason == "thread":
+        cfg = {"configurable": {"thread_id": "other"}}
+    if reason == "channel":
+        channels = ["messages", "other"]
+    if reason == "nested":
+        cfg = {"configurable": {"thread_id": "office", "checkpoint_ns": "sub"}}
+    if reason == "changed":
+        data = data[0], data[1].replace(b"xxxx", b"yyyy")
+    if reason == "expired":
+        clock[0] = history.MAX_AGE
+    if reason == "reset":
+        h.clear()
+    if reason == "different_serializer":
+        base = type(base)()
+    assert fetch(h, base, data, cfg, channels) == base.loads_typed(data)
+    assert h.hits == 0
+
+
+def test_packed_read_does_not_extend_ttl(sample):
+    clock = [0.0]
+    h = history.PackedHistory("office", clock=lambda: clock[0])
+    for tick in [0, history.MAX_AGE - 0.5, history.MAX_AGE]:
+        clock[0] = tick
+        fetch(h, *sample)
+        if tick == 0:
+            assert h.prepare(idle)
+    assert h.hits == 1
+
+
+def test_packed_falls_back_on_optional_error_and_never_swallows_corruption(sample, monkeypatch):
+    h = history.PackedHistory("office")
+    base, data = sample
+    expected = fetch(h, base, data)
+    assert h.prepare(idle)
+
+    def rejected(*_):
+        raise ValueError("unsupported")
+
+    monkeypatch.setattr(history, "_unpack_messages", rejected)
+    monkeypatch.setattr(history, "_pack_messages", rejected)
+    assert fetch(h, base, data) == expected
+    assert h.hits == 0 and not h.prepare(idle) and h._slot is None
+    with pytest.raises(ValueError):
+        fetch(h, base, ("msgpack", data[1][:-1]))
+
+
+@pytest.mark.parametrize("case", ["already_done", "other", "late", "cold", "shutdown", "wrong_loop", "fast"])
+def test_background_skips_unusable_windows(sample, monkeypatch, case):
+    import asyncio
+
+    async def run():
+        h = history.PackedHistory("office")
+        if case != "cold":
+            fetch(h, *sample)
+        loop = asyncio.get_running_loop()
+        alternate = asyncio.new_event_loop()
+        try:
+            result = (alternate if case == "wrong_loop" else loop).create_future()
+            if case == "already_done":
+                result.set_result(True)
+            attempts = []
+
+            def submit(*args):
+                attempts.append(args)
+                raise RuntimeError("executor shutting down")
+
+            monkeypatch.setattr(loop, "run_in_executor", submit)
+            thread = "different" if case == "other" else "office"
+            with h.during_readback(thread, result, timeout=0 if case == "late" else 4):
+                if case != "fast":
+                    await asyncio.sleep(2 * history.PREPARE_DELAY)
+                if not result.done():
+                    result.set_result(True)
+            if case == "fast":
+                await asyncio.sleep(2 * history.PREPARE_DELAY)
+            assert result.result() is True
+            assert len(attempts) == int(case == "shutdown")
+            assert h.hits == 0
+        finally:
+            alternate.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_readback_completes_while_optional_work_is_parked(sample, monkeypatch, cancel):
+    import asyncio
+
+    async def run():
+        h = history.PackedHistory("office")
+        before = fetch(h, *sample)
+        loop = asyncio.get_running_loop()
+        entered, finished = asyncio.Event(), asyncio.Event()
+        release = Event()
+        result = loop.create_future()
+
+        def parked(base, raw, available):
+            loop.call_soon_threadsafe(entered.set)
+            try:
+                release.wait(4)
+                return b"must never be delivered"
+            finally:
+                loop.call_soon_threadsafe(finished.set)
+
+        monkeypatch.setattr(h, "_prepare", parked)
+        try:
+            with h.during_readback("office", result, timeout=4):
+                await asyncio.wait_for(entered.wait(), timeout=2)
+                if cancel:
+                    result.cancel()
+                else:
+                    result.set_result(True)
+                await asyncio.wait((result,), timeout=2)
+            assert result.done() and result.cancelled() is cancel
+            assert not finished.is_set()
+            assert fetch(h, *sample) == before and h.hits == 0
+        finally:
+            release.set()
+            await asyncio.wait_for(finished.wait(), timeout=2)
+
+    asyncio.run(run())
+
+
+def test_queued_work_cannot_consume_new_turn_or_retain_failed_wait(sample, monkeypatch):
+    import asyncio
+
+    async def run():
+        h = history.PackedHistory("office")
+        fetch(h, *sample)
+        loop = asyncio.get_running_loop()
+        result = loop.create_future()
+        queued = []
+
+        def hold(_, fn, *args):
+            queued.append((fn, args))
+
+        monkeypatch.setattr(loop, "run_in_executor", hold)
+        with pytest.raises(TimeoutError), h.during_readback("office", result, timeout=4):
+            await asyncio.sleep(2 * history.PREPARE_DELAY)
+            raise TimeoutError
+        assert not result.done()
+        fetch(h, *sample)
+        fn, args = queued.pop()
+        assert not fn(*args)
+        assert h.prepare(idle)
+        assert fetch(h, *sample) and h.hits == 1
+        result.cancel()
+
+    asyncio.run(run())
+
+
+def test_receipt_source_refuses_unknown_version():
+    with pytest.raises(ValueError, match="unverified"):
+        history.build_receipt_overlay(b"new host")
+
+
+@pytest.mark.parametrize("item", ["actor", "agent", "thread", "session", "model"])
+def test_receipt_never_arms_a_different_owner(item):
+    from types import SimpleNamespace
+
+    attrs = dict(actor=1, agent="agent", thread="office", session="session", model="home")
+    owner = history.ReceiptHistory(**attrs)
+    attrs[item] = True if item == "actor" else "other"
+    receipt = SimpleNamespace(**attrs)
+    assert not owner.matches(receipt)
+    owner.arm(receipt)
+    with owner.waiting(receipt, None, 4):
+        assert owner._history is None
+    owner.close()
+
+
+def test_receipt_detachment_and_rebinding(sample, monkeypatch):
+    import asyncio
+    from types import SimpleNamespace as Obj
+
+    async def run():
+        attrs = dict(actor=1, agent="agent", thread="office", session="session", model="home")
+        owner = history.ReceiptHistory(**attrs)
+        saver = Obj(codec=Obj())
+        harness = Obj(_checkpointer_instance=Obj(_checkpointer=saver))
+        receipt = Obj(manager=Obj(get_agent=lambda _: harness), _session=lambda: None, **attrs)
+        owner.arm(receipt)
+        assert owner._history is None
+        saver._office_history_sha = history.CHECKPOINT_SHA
+        owner.arm(receipt)
+        old = saver.codec
+        h = old.office_history
+        fetch(h, *sample)
+        timer = owner._timer
+        owner.arm(receipt)
+        assert old.office_history is h and timer is owner._timer
+        result = asyncio.get_running_loop().create_future()
+        with owner.waiting(receipt, result, 4):
+            await asyncio.sleep(2 * history.PREPARE_DELAY)
+        assert h.prepare(idle)  # No session, so no background work.
+        saver.codec = Obj()
+        monkeypatch.setattr(history, "MAX_AGE", 0.02)
+        owner.arm(receipt)
+        assert timer.cancelled() and old.office_history is None and h._slot is None
+        assert saver.codec.office_history is not None
+        await asyncio.sleep(0.1)
+        assert saver.codec.office_history is None
+        owner.arm(receipt)
+        other = saver.codec.office_history = object()
+        owner.close()
+        owner.arm(receipt)
+        assert saver.codec.office_history is other and owner._history is None
+        result.cancel()
+
+    asyncio.run(run())
+
+
+def test_receipt_wait_preserves_access_and_delivery_if_pinned_host_available(sample):
+    import asyncio
+    import os
+    import time
+    from contextlib import asynccontextmanager
+    from types import ModuleType
+    from types import SimpleNamespace as Obj
+
+    path = os.environ.get("LDM_OFFICE_RECEIPT_SOURCE")
+    if not path:
+        pytest.skip("requires the matching office receipt source")
+    rc = ModuleType("candidate_receipt")
+    exec(history.build_receipt_overlay(Path(path).read_bytes()), rc.__dict__)
+
+    @asynccontextmanager
+    async def lock(*_):
+        yield
+
+    async def session(_, key, locked):
+        assert key == "key"
+        return await locked()
+
+    async def run(owner, verified):
+        saver = Obj(codec=Obj(), _office_history_sha=history.CHECKPOINT_SHA)
+        harness = Obj(_checkpointer_instance=Obj(_checkpointer=saver))
+        manager = Obj(get_agent=lambda _: harness, _thread_execution_lock=lock)
+        if owner is not None:
+            manager.office_receipt_history = owner
+        auth = Obj(user_id=1, agent_id="agent", thread_id="office", session_key="key", channel_type="dashboard")
+        gateway = Obj(channel_manager=Obj(run_in_session=session), dashboard_channel_id="dash",
+                      require_session=lambda *_: auth)
+        r = rc.DashboardPowerReceipt(manager, gateway, 1, "agent", "office", "key", "home", "request")
+        delivered = []
+
+        async def deliver(text):
+            delivered.append(text)
+
+        r._deliver = deliver
+        r._origin = time.perf_counter_ns()
+        r._times = {}
+        enabled = isinstance(owner, history.ReceiptHistory)
+        if enabled:
+            h = saver.codec.office_history
+            fetch(h, *sample)
+        loop = asyncio.get_running_loop()
+        result = loop.create_future()
+        loop.call_later(0.2 if enabled else 0, result.set_result, verified)
+        await r._complete("lamp", True, result, "key")
+        assert result.result() is verified and len(delivered) == 1
+        if enabled:
+            assert fetch(h, *sample) == sample[0].loads_typed(sample[1]) and h.hits == 1
+            owner.close()
+            assert saver.codec.office_history is None
+        return delivered
+
+    for verified in (True, False):
+        owner = history.ReceiptHistory(1, "agent", "office", "key", "home")
+        ordinary = asyncio.run(run(None, verified))
+        assert ordinary == asyncio.run(run(owner, verified)) == asyncio.run(run(object(), verified))

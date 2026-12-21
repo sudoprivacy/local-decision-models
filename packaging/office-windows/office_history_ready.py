@@ -1,23 +1,25 @@
-"""Optional one-shot preparation of an office message snapshot.
+"""Optional preparation of an office message snapshot.
 
-Only for the dedicated, registered office conversation. The owner calls
-prepare() on an idle worker AFTER a successful turn, and clear() on idle
-expiry, cancellation, unbinding or shutdown. This module schedules no work.
+Only for the dedicated, registered office conversation. The owner may prepare
+a previously read snapshot during the wait for a verified device result.
+The owner must clear on idle expiry, unbinding and shutdown.
 The saver still reads the current row and validates external fields on every
 request. No message reducer, final history, hardware reading or action is cached.
 """
 
+import asyncio
 import hashlib
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
-from threading import Lock, local
+from threading import Event, Lock, local
 
 CHECKPOINT_SHA = "ea34180585fd40c09427a24476836b635fc818b79e4e2d7afa97f2686f9ece3d"
 MIN_BYTES = 256 * 1024
 MAX_BYTES = 2 * 1024 * 1024
 MAX_AGE = 60.0
+PREPARE_DELAY = 0.05
 SERDE_SHA = "daad0d87adccf5a2b135e9c10b2e85ac200dd5576a3b729a03caf90b727215c8"
 
 
@@ -106,7 +108,7 @@ class _Read:
 
 
 class IdleHistory:
-    """One pending payload or one fresh decoded object per saver, never shared."""
+    """Scope a single slot to a successful read of one thread's root message channel."""
 
     def __init__(self, thread, *, clock=time.monotonic):
         if type(thread) is not str or not thread.strip():
@@ -147,9 +149,16 @@ class IdleHistory:
             if state.pending is not None:
                 with self._lock:
                     if self._generation == generation:
-                        self._slot = (*state.pending, self._clock() + MAX_AGE, None)
+                        self._slot = state.pending
         finally:
             self._scope.state = previous
+
+    def _prepare(self, base, raw, available):
+        return _idle_decode(base, raw, available)
+
+    def _take(self, slot):
+        policy, raw, deadline, value = slot
+        return value, (policy, raw, deadline, None)
 
     def decode(self, base, data):
         """Called on the inner checkpoint only, after normal blob validation."""
@@ -176,22 +185,34 @@ class IdleHistory:
                 and raw == old_raw
             ):
                 with self._lock:
-                    if self._generation == state.generation:
-                        state.ready = None
-                        state.pending = policy, raw
-                        self.hits += 1
-                        return result
+                    current = self._generation == state.generation
+                if not current:
+                    return base.loads_typed(data)
+                try:
+                    restored, next_slot = self._take(ready)
+                except Exception:
+                    state.ready = None
+                else:
+                    with self._lock:
+                        if (self._generation == state.generation and self._clock() < deadline
+                                and _policy(base) == policy):
+                            state.ready = None
+                            state.pending = next_slot
+                            self.hits += 1
+                            return restored
         result = base.loads_typed(data)
         from langgraph.checkpoint.serde.jsonplus import _DeltaSnapshot
 
         channels = result.get("channel_values") if type(result) is dict else None
         if type(channels) is dict and type(channels.get("messages")) is _DeltaSnapshot:
-            state.pending = policy, raw
+            state.pending = policy, raw, self._clock() + MAX_AGE, None
         return result
 
-    def prepare(self, idle):
+    def prepare(self, idle, expected_generation=None):
         """Do optional work outside the lock. A new read always takes priority."""
         with self._lock:
+            if expected_generation is not None and self._generation != expected_generation:
+                return False
             if self._busy or self._slot is None or self._slot[3] is not None:
                 return False
             (policy, raw, deadline, _), self._slot = self._slot, None
@@ -209,7 +230,7 @@ class IdleHistory:
             with self._lock:
                 if generation != self._generation:
                     return False
-            result = _idle_decode(base, raw, available)
+            result = self._prepare(base, raw, available)
             if not idle() or self._clock() >= deadline or _policy(base) != policy:
                 return False
             with self._lock:
@@ -225,6 +246,116 @@ class IdleHistory:
                 self._busy = False
 
 
+def _pack_messages(snapshot, available):
+    """Only called on the result of the original, policy-checked decoder."""
+    import ormsgpack
+    from langchain_core.messages import AIMessage, HumanMessage
+
+    if type(snapshot.value) is not list or not 0 < len(snapshot.value) <= 4096:
+        raise ValueError("unexpected snapshot size")
+    rows = []
+    for message in snapshot.value:
+        if not available():
+            raise InterruptedError
+        if type(message) not in (HumanMessage, AIMessage) or message.__pydantic_private__ is not None:
+            raise ValueError("unsupported message state")
+        rows.append([
+            int(type(message) is AIMessage), message.__dict__, message.__pydantic_extra__,
+            list(message.__pydantic_fields_set__),
+        ])
+    packed = ormsgpack.packb(rows)
+    if len(packed) > MAX_BYTES:
+        raise ValueError("oversize message state")
+    return packed
+
+
+def _unpack_messages(raw, packed):
+    """Rebuild fresh objects from private, in-memory state for these identical bytes."""
+    import ormsgpack
+    from langchain_core.messages import AIMessage, HumanMessage
+    from langgraph.checkpoint.serde import jsonplus as jp
+
+    def snapshot(tag, _):
+        if tag != jp.EXT_DELTA_SNAPSHOT:
+            raise ValueError("unexpected extension")
+        messages = []
+        for kind, fields, extra, keys in ormsgpack.unpackb(packed):
+            obj = object.__new__((HumanMessage, AIMessage)[kind])
+            obj.__setstate__({
+                "__dict__": fields, "__pydantic_extra__": extra,
+                "__pydantic_fields_set__": set(keys), "__pydantic_private__": None,
+            })
+            messages.append(obj)
+        return jp._DeltaSnapshot(messages)
+
+    return ormsgpack.unpackb(raw, ext_hook=snapshot, option=ormsgpack.OPT_NON_STR_KEYS)
+
+
+class PackedHistory(IdleHistory):
+    """After the ACK, prepare immutable state for repeated identical seeds.
+
+    All packaging work runs in prepare(), never in a foreground cache miss.
+    The caller must schedule it only while waiting for device verification.
+    Each hit gets new message objects. A hit does not extend the deadline.
+    """
+
+    @contextmanager
+    def during_readback(self, thread, result, *, timeout):
+        """Run optional work inside the existing owner session's ACK wait.
+
+        Entry is after a committed dashboard turn and authenticated positive
+        ACK. Nothing here reads the DB, joins the worker, dispatches a command,
+        changes the receipt deadline or consumes the gateway result.
+        """
+        loop = asyncio.get_running_loop()
+        if (thread != self._thread or not isinstance(result, asyncio.Future)
+                or result.get_loop() is not loop or result.done() or timeout <= PREPARE_DELAY):
+            yield
+            return
+        with self._lock:
+            eligible = self._slot is not None and self._slot[3] is None and not self._busy
+            generation = self._generation
+        if not eligible:
+            yield
+            return
+        stop = Event()
+        deadline = self._clock() + timeout
+
+        def finish(_):
+            stop.set()
+
+        def available():
+            return not stop.is_set() and self._clock() < deadline
+
+        def submit():
+            if result.done() or not available():
+                return
+            try:
+                loop.run_in_executor(None, self.prepare, available, generation)
+            except RuntimeError:
+                # Shutdown can race the reservation. The actual receipt still runs.
+                stop.set()
+
+        # If the device is already responding, leave the event loop and workers
+        # alone. Never delay the actual wait or extend the session reservation.
+        timer = loop.call_later(PREPARE_DELAY, submit)
+        result.add_done_callback(finish)
+        try:
+            yield
+        finally:
+            stop.set()
+            timer.cancel()
+            result.remove_done_callback(finish)
+
+    def _prepare(self, base, raw, available):
+        result = _idle_decode(base, raw, available)
+        return _pack_messages(result["channel_values"]["messages"], available)
+
+    def _take(self, slot):
+        _, raw, _, packed = slot
+        return _unpack_messages(raw, packed), slot
+
+
 def build_checkpoint_overlay(source: bytes) -> bytes:
     """Build a disabled-by-default copy for the pinned office web runtime."""
     text = source.decode("utf-8").replace("\r\n", "\n")
@@ -237,7 +368,7 @@ def build_checkpoint_overlay(source: bytes) -> bytes:
         else:
             checkpoint = history.decode(self.base, (inner_kind, payload))"""
     entry = "    def setup(self) -> None:"
-    reader = """    def get_delta_channel_history(self, *, config, channels):
+    reader = "    _office_history_sha = " + repr(CHECKPOINT_SHA) + "\n\n" + """    def get_delta_channel_history(self, *, config, channels):
         history = getattr(self.codec, "office_history", None)
         if history is None:
             return super().get_delta_channel_history(config=config, channels=channels)
@@ -249,4 +380,95 @@ def build_checkpoint_overlay(source: bytes) -> bytes:
         raise ValueError("unexpected saver layout")
     text = text.replace(original, hook).replace(entry, reader + entry)
     compile(text, "<office-checkpoint>", "exec")
+    return text.encode()
+
+
+RECEIPT_SHA = "573764914adf412ba907d304cfda3d634ed77e01a3fd78aa43c3a191a180fc95"
+
+
+class ReceiptHistory:
+    """Opt in one existing, authenticated dashboard binding on its original loop.
+
+    Never create the agent, the connection or the binding here. The owner
+    calls close() on cancellation, revocation or shutdown. A timer detaches
+    the single slot even when the employee does not send another message.
+    """
+
+    def __init__(self, actor, agent, thread, session, model):
+        if type(actor) is not int or actor <= 0 or not all(
+            type(v) is str and v.strip() for v in (agent, thread, session, model)
+        ):
+            raise ValueError("missing receipt scope")
+        self._scope = actor, agent, thread, session, model
+        self._timer = self._codec = self._history = None
+
+    def _detach(self):
+        if self._timer is not None:
+            self._timer.cancel()
+        if self._history is not None:
+            self._history.clear()
+            if getattr(self._codec, "office_history", None) is self._history:
+                self._codec.office_history = None
+        self._timer = self._codec = self._history = None
+
+    def close(self):
+        self._scope = None
+        self._detach()
+
+    def matches(self, receipt):
+        return type(receipt.actor) is int and self._scope == (
+            receipt.actor, receipt.agent, receipt.thread, receipt.session, receipt.model
+        )
+
+    def arm(self, receipt):
+        if not self.matches(receipt):
+            return
+        loop = asyncio.get_running_loop()
+        harness = receipt.manager.get_agent(receipt.agent)
+        saver = getattr(getattr(harness, "_checkpointer_instance", None), "_checkpointer", None)
+        if getattr(saver, "_office_history_sha", None) != CHECKPOINT_SHA:
+            return
+        codec = saver.codec
+        if codec is self._codec or getattr(codec, "office_history", None) is not None:
+            return
+        self._detach()
+        self._history = PackedHistory(receipt.thread)
+        self._timer = loop.call_later(MAX_AGE, self._detach)
+        self._codec = codec
+        codec.office_history = self._history
+
+    def waiting(self, receipt, result, timeout):
+        if (self.matches(receipt) and self._history is not None
+                and self._history is getattr(self._codec, "office_history", None)
+                and receipt._session() is not None):
+            return self._history.during_readback(receipt.thread, result, timeout=timeout)
+        return nullcontext()
+
+
+def build_receipt_overlay(source: bytes) -> bytes:
+    """Only replace the pinned receipt's existing wait, preserving its timeout."""
+    text = source.decode("utf-8").replace("\r\n", "\n")
+    if hashlib.sha256(text.encode()).hexdigest() != RECEIPT_SHA:
+        raise ValueError("unverified office receipt module")
+    arm = "        self.used = False"
+    wait = "                    await asyncio.wait((result,), timeout=_RECEIPT_QUEUE_SECONDS)"
+    if text.count(arm) != 1 or text.count(wait) != 1:
+        raise ValueError("unexpected receipt layout")
+    text = text.replace(arm, arm + """
+        self._history_owner = getattr(manager, "office_receipt_history", None)
+        if self._history_owner is not None:
+            try:
+                self._history_owner.arm(self)
+            except Exception:
+                self._history_owner = None""")
+    text = text.replace(wait, """                    from contextlib import nullcontext
+                    window = nullcontext()
+                    if self._history_owner is not None:
+                        try:
+                            window = self._history_owner.waiting(self, result, _RECEIPT_QUEUE_SECONDS)
+                        except Exception:
+                            pass
+                    with window:
+                        await asyncio.wait((result,), timeout=_RECEIPT_QUEUE_SECONDS)""")
+    compile(text, "<office-receipt>", "exec")
     return text.encode()
