@@ -839,7 +839,8 @@ def test_receipt_pilot_can_stop_without_consuming_worker(tmp_path, stop):
 @pytest.mark.parametrize("change", [
     "none", "missing_session", "disabled", "other_thread", "changed_model", "other_channel",
 ])
-def test_pilot_only_selects_an_existing_dashboard_binding(tmp_path, monkeypatch, change):
+@pytest.mark.parametrize("mode", ["pilot", "registered"])
+def test_pilot_only_selects_an_existing_dashboard_binding(tmp_path, monkeypatch, change, mode):
     import sqlite3
     import time
     from contextlib import closing
@@ -870,8 +871,124 @@ def test_pilot_only_selects_an_existing_dashboard_binding(tmp_path, monkeypatch,
     before = path.read_bytes()
     deadline = int(time.time() + 300)
     marker = tmp_path / "flag"
-    marker.write_bytes(history.pilot_marker(_PILOT_SCOPE, deadline))
-    monkeypatch.setattr(history, "install_pilot", lambda *args: args[-1]._enabled())
-    result = history.start_registered_pilot(tmp_path / "web-releases", tmp_path, marker, deadline)
+    releases = tmp_path / "web-releases"
+    if mode == "pilot":
+        marker.write_bytes(history.pilot_marker(_PILOT_SCOPE, deadline))
+        monkeypatch.setattr(history, "install_pilot", lambda *args: args[-1]._enabled())
+        result = history.start_registered_pilot(releases, tmp_path, marker, deadline)
+    else:
+        binding = (home / ".mosswork/office-lamp-binding.json").read_bytes()
+        marker.write_bytes(history.receipt_marker(_PILOT_SCOPE, binding))
+        monkeypatch.setattr(history, "_install", lambda *args: args[-1]._enabled())
+        result = history.start_registered_history(releases, tmp_path, marker)
     assert result is (change == "none")
     assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("stop", ["disable", "rotate", "binding_missing", "corrupt", "pilot", "other_actor"])
+def test_registration_stops_in_flight_and_cannot_restart_on_its_own(tmp_path, stop, sample):
+    import asyncio
+    import time
+    from types import SimpleNamespace as Obj
+
+    async def run():
+        path, binding = tmp_path / "flag", tmp_path / "binding"
+        raw = b'{"actor":"1","name":"private-name"}'
+        binding.write_bytes(raw)
+        data = history.receipt_marker(_PILOT_SCOPE, raw)
+        assert all(value not in data for value in [b"desk", b"session", b"private-name"])
+        path.write_bytes(data)
+        owner = history.RegisteredHistory(_PILOT_SCOPE, path, binding, raw)
+        assert not history.install_pilot(tmp_path, tmp_path, owner)
+        saver = Obj(codec=Obj(), _office_history_sha=history.CHECKPOINT_SHA)
+        harness = Obj(_checkpointer_instance=Obj(_checkpointer=saver))
+        req = Obj(actor=2, agent="desk", thread="office", session="session", model="model",
+                  manager=Obj(get_agent=lambda _: harness), _session=lambda: True,
+                  _origin=time.perf_counter_ns())
+        owner.arm(req)
+        assert owner._history is None
+        req.actor = 1
+        owner.arm(req)
+        current = saver.codec.office_history
+        assert isinstance(current, history.ReceiptPairHistory)
+        fetch(current, *sample)
+        result = asyncio.get_running_loop().create_future()
+        with owner.waiting(req, result, 4):
+            assert current.prepare(idle)
+            if stop == "disable":
+                path.unlink()
+            elif stop == "rotate":
+                binding.write_bytes(raw.replace(b'1', b'2'))
+            elif stop == "binding_missing":
+                binding.unlink()
+            elif stop == "corrupt":
+                path.write_bytes(data + b" ")
+            elif stop == "pilot":
+                path.write_bytes(history.pilot_marker(_PILOT_SCOPE, int(time.time()) + 300))
+            elif stop == "other_actor":
+                path.write_bytes(history.receipt_marker((2, *_PILOT_SCOPE[1:]), raw))
+        assert not result.done() and current._slot is None
+        assert saver.codec.office_history is None and owner._scope is None
+        path.write_bytes(data)
+        binding.write_bytes(raw)
+        owner.arm(req)
+        assert owner._history is None
+        fresh = history.RegisteredHistory(_PILOT_SCOPE, path, binding, raw)
+        fresh.arm(req)
+        assert fresh._history is not current and fresh._history._slot is None
+        # The feature remains configured. The individual prefetch expires.
+        fresh._timer._callback()
+        assert saver.codec.office_history is None and fresh._enabled()
+        fresh.arm(req)
+        assert fresh._history._slot is None
+        fresh.close()
+        result.cancel()
+
+    asyncio.run(run())
+
+
+def test_registered_receipt_never_reuses_a_test_window(tmp_path):
+    import time
+
+    path, binding = tmp_path / "flag", tmp_path / "binding"
+    raw = b'{}'
+    binding.write_bytes(raw)
+    deadline = int(time.time() + 600)
+    path.write_bytes(history.pilot_marker(_PILOT_SCOPE, deadline))
+    assert not history.RegisteredHistory(_PILOT_SCOPE, path, binding, raw)._enabled()
+    path.write_bytes(history.receipt_marker(_PILOT_SCOPE, raw))
+    assert not history.ReceiptPilot(_PILOT_SCOPE, path, deadline)._enabled()
+    assert not history.RegisteredHistory(_PILOT_SCOPE, path, binding, b'[]')._enabled()
+
+
+def test_registered_stage_pins_files_and_keeps_launcher_untouched(tmp_path, monkeypatch):
+    import hashlib
+
+    source = b'if True:\n                _context_os.environ["MOSSWORK_OFFICE_ASYNC_ACK"] = "1"\n'
+    helper = b"# fixture"
+    digest = hashlib.sha256(helper).hexdigest()
+    with pytest.raises(ValueError, match="unverified office launcher"):
+        history.build_history_launcher(source, digest)
+    monkeypatch.setattr(history, "WEB_LAUNCHER_SHA", hashlib.sha256(source).hexdigest())
+    raw = b'{"actor":"1","thread":"office","api_key":"private-value"}'
+    monkeypatch.setattr(history, "_dashboard", lambda _: (_PILOT_SCOPE, None, raw))
+    monkeypatch.setattr(history, "pilot_sources",
+                        lambda _: {"fixture": (Path("source.py"), b"# fixture saver")})
+    with pytest.raises(ValueError, match="invalid office history digest"):
+        history.build_history_launcher(source, digest[:-1] + "'")
+    with pytest.raises(ValueError, match="office history module changed"):
+        history.stage_registered_history(tmp_path, source, helper + b" ", digest)
+    old = tmp_path / "office-web.py"
+    old.write_bytes(source)
+    updated, flag = history.stage_registered_history(tmp_path, source, helper, digest)
+    assert old.read_bytes() == source
+    assert b"private-value" not in updated and b"private-value" not in flag.read_bytes()
+    assert str(tmp_path).encode() not in updated
+    assert flag.read_bytes() == history.receipt_marker(_PILOT_SCOPE, raw)
+    assert (flag.parent / "modules/source.py").read_bytes() == b"# fixture saver"
+    assert (flag.parent / "office_history_ready.py").read_bytes() == helper
+    assert digest.encode() in updated
+    with pytest.raises(FileExistsError):
+        history.stage_registered_history(tmp_path, source, helper, digest)
+    with pytest.raises(ValueError, match="unverified office launcher"):
+        history.build_history_launcher(updated, digest)

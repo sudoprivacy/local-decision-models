@@ -527,39 +527,22 @@ def pilot_marker(scope, expires):
     return f"receipt-pair-v1 {hashlib.sha256(data).hexdigest()} {expires}\n".encode("ascii")
 
 
-class ReceiptPilot(ReceiptHistory):
-    """One startup opt-in. Removing or replacing the marker ends this run."""
-
-    def __init__(self, scope, path, expires):
-        super().__init__(*scope, prepare_pair=True)
-        self._marker = pilot_marker(self._scope, expires)
-        self._path = Path(path)
-        remaining = expires - time.time()
-        self._expires = expires
-        self._deadline = time.monotonic() + remaining
-        self._end = None
-        if not 0 < remaining <= PILOT_SECONDS or not self._enabled():
-            self.close()
+class _MarkedHistory(ReceiptHistory):
+    """A release can prepare history only for its original dashboard binding."""
 
     def _enabled(self):
         if self._scope is None:
             return False
         try:
-            p = self._path
-            if (time.monotonic() < self._deadline and time.time() < self._expires
-                    and p.is_absolute() and p.resolve(strict=True) == p and p.is_file()
-                    and p.stat().st_size == len(self._marker) and p.read_bytes() == self._marker):
+            if self._current() and _matches_file(self._path, self._marker):
                 return True
         except (OSError, RuntimeError, ValueError):
             pass
         self.close()
         return False
 
-    def close(self):
-        if self._end is not None:
-            self._end.cancel()
-            self._end = None
-        super().close()
+    def _start(self):
+        pass
 
     def arm(self, receipt):
         if not self.matches(receipt) or not self._enabled():
@@ -571,9 +554,7 @@ class ReceiptPilot(ReceiptHistory):
         if session is None:
             self._detach()
             return
-        if self._end is None:
-            loop = asyncio.get_running_loop()
-            self._end = loop.call_later(self._deadline - time.monotonic(), self.close)
+        self._start()
         super().arm(receipt)
 
     @contextmanager
@@ -595,6 +576,69 @@ class ReceiptPilot(ReceiptHistory):
         finally:
             # No prepared copy survives a stop while the device was pending.
             self._enabled()
+
+
+def _matches_file(path, data):
+    return (path.is_absolute() and path.resolve(strict=True) == path and path.is_file()
+            and path.stat().st_size == len(data) and path.read_bytes() == data)
+
+
+class ReceiptPilot(_MarkedHistory):
+    """One startup opt-in. Removing or replacing the marker ends this run."""
+
+    def __init__(self, scope, path, expires):
+        super().__init__(*scope, prepare_pair=True)
+        self._marker = pilot_marker(self._scope, expires)
+        self._path = Path(path)
+        remaining = expires - time.time()
+        self._expires = expires
+        self._deadline = time.monotonic() + remaining
+        self._end = None
+        if not 0 < remaining <= PILOT_SECONDS or not self._enabled():
+            self.close()
+
+    def _current(self):
+        return time.monotonic() < self._deadline and time.time() < self._expires
+
+    def close(self):
+        if self._end is not None:
+            self._end.cancel()
+            self._end = None
+        super().close()
+
+    def _start(self):
+        if self._end is None:
+            loop = asyncio.get_running_loop()
+            self._end = loop.call_later(self._deadline - time.monotonic(), self.close)
+
+
+def receipt_marker(scope, binding_bytes):
+    """A distinct, revocable performance setting. It grants no device access."""
+    fingerprint = hashlib.sha256(binding_bytes).hexdigest()
+    data = json.dumps([*scope, fingerprint], ensure_ascii=False, separators=(",", ":")).encode()
+    return f"receipt-history-v1 {hashlib.sha256(data).hexdigest()}\n".encode("ascii")
+
+
+class RegisteredHistory(_MarkedHistory):
+    """Recheck the registration and switch on every turn and while waiting.
+
+    The switch can survive a restart. Prepared objects never survive the
+    original short timeout. No access decision or device reading is retained.
+    """
+
+    def __init__(self, scope, path, binding_path, binding_bytes):
+        super().__init__(*scope, prepare_pair=True)
+        self._marker = receipt_marker(scope, binding_bytes)
+        self._path = Path(path)
+        self._binding = Path(binding_path)
+        self._size = len(binding_bytes)
+        self._digest = hashlib.sha256(binding_bytes).digest()
+        self._enabled()
+
+    def _current(self):
+        p = self._binding
+        return (p.is_absolute() and p.resolve(strict=True) == p and p.is_file()
+                and p.stat().st_size == self._size and hashlib.sha256(p.read_bytes()).digest() == self._digest)
 
 
 def build_receipt_overlay(source: bytes) -> bytes:
@@ -658,6 +702,12 @@ def pilot_sources(releases):
 
 
 def install_pilot(releases, staged, owner):
+    if not isinstance(owner, ReceiptPilot):
+        return False
+    return _install(releases, staged, owner)
+
+
+def _install(releases, staged, owner):
     """Fresh single-worker startup only, before importing the app or accepting traffic.
 
     No search path survives startup. A verification failure aborts this candidate
@@ -668,7 +718,7 @@ def install_pilot(releases, staged, owner):
     from importlib import import_module
     from importlib.util import find_spec
 
-    if not isinstance(owner, ReceiptPilot) or not owner._enabled():
+    if type(owner) not in (ReceiptPilot, RegisteredHistory) or not owner._enabled():
         return False
     staged = Path(staged)
     if not sys.dont_write_bytecode or staged.resolve(strict=True) != staged:
@@ -699,13 +749,17 @@ def install_pilot(releases, staged, owner):
     return True
 
 
-def start_registered_pilot(releases, staged, marker, expires):
+def _dashboard(releases):
     """Resolve only the current employee's active binding from the local office DB."""
     import sqlite3
     from contextlib import closing
 
     home = releases.parent / "office-web"
-    binding = json.loads((home / ".mosswork/office-lamp-binding.json").read_bytes())
+    binding_path = home / ".mosswork/office-lamp-binding.json"
+    if binding_path.resolve(strict=True) != binding_path or not binding_path.is_file():
+        return None
+    binding_bytes = binding_path.read_bytes()
+    binding = json.loads(binding_bytes)
     uri = (home / "state/office.db").as_uri() + "?mode=ro"
     with closing(sqlite3.connect(uri, uri=True, timeout=2)) as db:
         rows = db.execute(
@@ -718,7 +772,85 @@ def start_registered_pilot(releases, staged, marker, expires):
             (binding["thread"], int(binding["actor"])),
         ).fetchall()
     if len(rows) != 1:
-        return False
+        return None
     actor, agent, thread, session, model, default = rows[0]
-    owner = ReceiptPilot((actor, agent, thread, session, model or default), marker, expires)
+    return (actor, agent, thread, session, model or default), binding_path, binding_bytes
+
+
+def start_registered_pilot(releases, staged, marker, expires):
+    selected = _dashboard(releases)
+    if selected is None:
+        return False
+    owner = ReceiptPilot(selected[0], marker, expires)
     return install_pilot(releases, staged, owner)
+
+
+def start_registered_history(releases, staged, marker):
+    """Activate an existing local setting without creating or modifying it."""
+    selected = _dashboard(releases)
+    if selected is None:
+        return False
+    scope, binding_path, raw = selected
+    owner = RegisteredHistory(scope, marker, binding_path, raw)
+    if not owner._enabled():
+        return False
+    return _install(releases, staged, owner)
+
+
+WEB_LAUNCHER_SHA = "32452a902ad797cb5f3b4dd3372b006c4dc714e5a4a21c7425327de9ba772937"
+
+
+def build_history_launcher(source, helper_digest):
+    """Add one verified module pair to the office launcher, without changing its task."""
+    if hashlib.sha256(source).hexdigest() != WEB_LAUNCHER_SHA:
+        raise ValueError("unverified office launcher")
+    if (not isinstance(helper_digest, str) or len(helper_digest) != 64
+            or any(ch not in "0123456789abcdef" for ch in helper_digest)):
+        raise ValueError("invalid office history digest")
+    anchor = b'                _context_os.environ["MOSSWORK_OFFICE_ASYNC_ACK"] = "1"'
+    if source.count(anchor) != 1:
+        raise ValueError("unexpected office launcher layout")
+    block = f"""
+                _pair_dir = _read_root.parent / "office-history-{helper_digest[:16]}"
+                _pair_flag = _pair_dir / "receipt-marker.txt"
+                _pair_src = _pair_dir / "office_history_ready.py"
+                _pair_active = False
+                if _pair_flag.is_file():
+                    if (_pair_src.resolve(strict=True) != _pair_src
+                            or _read_digest(_pair_src.read_bytes()).hexdigest() != {helper_digest!r}):
+                        raise RuntimeError("unverified receipt package")
+                    _pair_boot = runpy.run_path(str(_pair_src))
+                    _pair_active = _pair_boot["start_registered_history"](
+                        _read_root.parent, _pair_dir / "modules", _pair_flag)
+                record("office-receipt-history-v1", active=bool(_pair_active))
+"""
+    updated = source.replace(anchor, anchor + block.encode())
+    compile(updated, "office-web.py", "exec")
+    return updated
+
+
+def stage_registered_history(releases, source, helper, digest):
+    """Stage immutable, versioned copies. The deployment owner switches the idle web service."""
+    updated = build_history_launcher(source, digest)
+    if hashlib.sha256(helper).hexdigest() != digest:
+        raise ValueError("office history module changed")
+    if releases.resolve(strict=True) != releases:
+        raise ValueError("unexpected office release root")
+    selected = _dashboard(releases)
+    if selected is None:
+        raise ValueError("no unique registered dashboard")
+    scope, _, raw = selected
+    files = pilot_sources(releases)
+    root = releases / ("office-history-" + digest[:16])
+    root.mkdir()
+    modules = root / "modules"
+    modules.mkdir()
+    for original, data in files.values():
+        with (modules / original.name).open("xb") as fp:
+            fp.write(data)
+    with (root / "office_history_ready.py").open("xb") as fp:
+        fp.write(helper)
+    marker = root / "receipt-marker.txt"
+    with marker.open("xb") as fp:
+        fp.write(receipt_marker(scope, raw))
+    return updated, marker
