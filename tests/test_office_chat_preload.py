@@ -81,7 +81,7 @@ def test_launcher_keeps_integrity_check_and_original_overlay(tmp_path):
     original = tmp_path / "web-releases" / "office-gc-r1577" / "launch.py"
     original.parent.mkdir(parents=True)
     original.write_bytes(OVERLAY)
-    target = original.parents[1] / "office-chat-r2323" / "launch.py"
+    target = original.parents[1] / "office-chat-r2327" / "launch.py"
     target.parent.mkdir()
     target.write_bytes(candidate)
     env = {"sha256": hashlib.sha256, "root": tmp_path}
@@ -107,12 +107,19 @@ def test_require_exact_pair_and_single_insertion_point():
         build(build()[1])
 
 
-def test_sdk_preload_before_gc_never_sends_a_request():
-    pytest.importorskip("octop.infra.metrics")
-    pytest.importorskip("langchain_core")
-    pytest.importorskip("openai")
-    from openai.types.chat.chat_completion import ChatCompletion
+def test_preload_only_message_modules():
+    with patch("importlib.import_module") as load:
+        assert _preload_office_chat() is not None
+    assert [args.args[0] for args in load.call_args_list] == [
+        "octop.infra.metrics",
+        "octop.infra.history.recorder",
+        "octop.infra.history.trajectory.turn_context",
+        "octop.infra.agents.conversation_mode",
+    ]
 
+
+def test_worker_preloads_before_gc_without_connecting():
+    pytest.importorskip("octop.infra.metrics")
     _, candidate = build()
     env = {"logger": Mock(spec=logging.Logger)}
     exec(candidate, env)
@@ -128,17 +135,3 @@ def test_sdk_preload_before_gc_never_sends_a_request():
         assert events[0][0] == "Office chat preload elapsed_ms=%d"
         assert events[0][1] >= 0
         assert events[1] == "freeze"
-        example = ChatCompletion.model_validate(
-            {
-                "id": "synthetic",
-                "model": "test",
-                "object": "chat.completion",
-                "created": 1,
-                "choices": [
-                    {"finish_reason": "stop", "index": 0, "message": {"role": "assistant", "content": "ok"}}
-                ],
-            }
-        )
-        assert example.choices[0].message.content == "ok"
-        with patch.object(ChatCompletion, "model_rebuild", return_value=False):
-            assert _preload_office_chat() is None

@@ -1,8 +1,8 @@
 """Build (without installing) the dedicated Office startup overlay for chat.
 
 Run the preload once, after ordinary imports and inside the existing single-worker
-bootstrap guard.  Never rebuild a Pydantic schema in a request or a background
-thread.  Keep the original overlay intact for rollback.
+bootstrap guard.  Leave model client initialization untouched.
+Keep the original overlay intact for rollback.
 """
 
 import hashlib
@@ -11,7 +11,7 @@ from textwrap import indent
 
 
 def _preload_office_chat() -> int | None:
-    """Resolve lazy imports and schemas only. No model instances or requests."""
+    """Resolve lazy message imports only. No model instances or requests."""
     import time
     from importlib import import_module
 
@@ -22,20 +22,6 @@ def _preload_office_chat() -> int | None:
             "octop.infra.history.recorder",
             "octop.infra.history.trajectory.turn_context",
             "octop.infra.agents.conversation_mode",
-        ):
-            import_module(name)
-        from openai.types.chat.chat_completion import ChatCompletion, Choice
-        from openai.types.chat.chat_completion_message import ChatCompletionMessage
-        from openai.types.completion_usage import CompletionUsage
-
-        for schema in (ChatCompletion, Choice, ChatCompletionMessage, CompletionUsage):
-            if schema.model_rebuild() is False:
-                return None
-        for name in (
-            "langchain_core.messages.block_translators.langchain_v0",
-            "langchain_core.tracers.context",
-            "langchain_core.tracers.run_collector",
-            "langchain_core.tracers.stdout",
         ):
             import_module(name)
     except Exception:
@@ -75,7 +61,7 @@ def build_chat_preload(
     )
     candidate = text.replace(boundary, hook + boundary).replace("\n", "\r\n").encode("utf-8")
     new_pin = b'candidate = "' + hashlib.sha256(candidate).hexdigest().encode("ascii") + b'"'
-    updated = launcher.replace(pin, new_pin).replace(old, b'root / "web-releases" / "office-chat-r2323"')
+    updated = launcher.replace(pin, new_pin).replace(old, b'root / "web-releases" / "office-chat-r2327"')
     compile(candidate, "<office-chat-overlay>", "exec")
     compile(updated, "<office-web>", "exec")
     return updated, candidate
