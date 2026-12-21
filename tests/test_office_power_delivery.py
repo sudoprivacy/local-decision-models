@@ -35,6 +35,7 @@ class PowerDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.ack = "1"
         self.status = 200
         self.goal = True
+        self.model_costs = {"scene_routing_ms": 2, "inference_ms": 5}
         self.mutate = {}
         self.disconnect = False
         self.direct = True
@@ -70,7 +71,6 @@ class PowerDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(site.server_close)
         self.addCleanup(t.join)
         self.addCleanup(site.shutdown)
-        self.addCleanup(self.release.set)
         cfg = root / "binding.json"
         self.policy = dict(actor="1", thread="room", host="127.0.0.1", port=site.server_port, service_key="test-key",
                            web_score_key_file=str(key), room_named_lamp_control=True, room_advice=True)
@@ -79,6 +79,8 @@ class PowerDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.req = SimpleNamespace(runtime=SimpleNamespace(control=object(), stream_writer=Mock()),
                                    state={"messages": [p.HumanMessage(content="开吊灯", id="m")]})
         self.mw = p.LampTurn()
+        self.addAsyncCleanup(self.mw.power.wait)
+        self.addCleanup(self.release.set)
         self.enterContext(patch.object(p, "runtime_config", return_value={"configurable": {"user": 1, "thread_id": "room"}}))
         self.offer = Mock(return_value=True)
         self.cancel = asyncio.Event()
@@ -90,7 +92,8 @@ class PowerDeliveryTests(unittest.IsolatedAsyncioTestCase):
             room = dict(absolute_lamp_power=True, observed_at=datetime.now(timezone.utc).isoformat(),
                         devices=[row], lamp_bindings={"吊灯": dict(bound=True, target_handle="c" * 64)})
             score = dict(mode="advice", model="home-decision-9b", action="turn_on" if self.goal else "turn_off",
-                         executed=False, inference_ms=5)
+                         executed=False, **self.model_costs)
+            timings.update(scene_catalog=19, room_model=27)
             return p.room_power_turn(req, policy, message, text, history, room, row, score, self.goal, timings,
                                      direct=self.direct, restoring=self.restoring)
 
@@ -110,7 +113,9 @@ class PowerDeliveryTests(unittest.IsolatedAsyncioTestCase):
         response = await asyncio.wait_for(await self.start(), 2)
         msg = response.result[0]
         self.assertEqual(msg.additional_kwargs, {"office_power_ack_for": "m"})
-        self.assertIn("正在核对", msg.content)
+        action = "打开" if self.goal else "关闭"
+        self.assertEqual(msg.content, f"网关已收到{action}「吊灯」的指令。灯态以读回结果为准。")
+        self.assertNotIn("正在核对", msg.content)
         self.assertNotIn("已读回", msg.content)
         self.assertEqual(self.history.begin(self.policy, "m", "开吊灯"), "pending")
         self.assertTrue(self.mw.power.busy())
@@ -135,10 +140,31 @@ class PowerDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(turn.costs, {**gap, "score_before_graph": 1, "room_model": 420, "graph_identity_lead_ms": 113})
         task = await self.start()
         msg = (await task).result[0]
-        self.assertIn("control_to_ack", msg.response_metadata["office_room_timing"])
+        costs = msg.response_metadata["office_room_timing"]
+        self.assertIn("control_to_ack", costs)
+        self.assertEqual((costs["scene_catalog"], costs["room_model"]), (19, 27))
+        self.assertEqual((costs["scene_inference_ms"], costs["device_inference_ms"]), (2, 3))
         self.assertNotIn("office_room_timing", msg.content)
         self.release.set()
         await self.mw.power.wait()
+
+    async def test_no_split_when_only_the_total_is_known(self):
+        self.model_costs = {"inference_ms": 5}
+        task = await self.start()
+        msg = (await task).result[0]
+        costs = msg.response_metadata["office_room_timing"]
+        self.assertNotIn("scene_inference_ms", costs)
+        self.assertNotIn("device_inference_ms", costs)
+        self.release.set()
+        await self.mw.power.wait()
+
+    def test_inconsistent_inference_costs_do_not_create_a_split(self):
+        for scene, total in [(6, 5), (True, 5), (1, False), (-1, 5), (0, 120001), (None, 5)]:
+            with self.subTest(scene=scene, total=total):
+                self.assertEqual(self.mod.power_delivery.inference_costs(
+                    dict(scene_routing_ms=scene, inference_ms=total)), {})
+        self.assertEqual(self.mod.power_delivery.inference_costs(dict(scene_routing_ms=0, inference_ms=0)),
+                         {"scene_inference_ms": 0, "device_inference_ms": 0})
 
     async def test_next_turn_waits_for_settlement_then_undo_sees_confirmed_change(self):
         future = await self.provisional()
@@ -290,7 +316,8 @@ class PowerDeliveryTests(unittest.IsolatedAsyncioTestCase):
         state = (await graph.aget_state(config)).values["messages"]
         self.assertEqual(state[-2].id, "m")
         self.assertEqual(state[-1].additional_kwargs.get("office_power_ack_for"), "m")
-        self.assertIn("正在核对", state[-1].content)
+        self.assertEqual(state[-1].content, "网关已收到打开「吊灯」的指令。灯态以读回结果为准。")
+        self.assertNotIn("已核实", state[-1].content)
         self.assertTrue(self.mw.power.busy())
         self.release.set()
         self.assertTrue(await asyncio.wait_for(self.offer.call_args.args[-1], 2))

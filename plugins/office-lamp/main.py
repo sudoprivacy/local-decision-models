@@ -1165,6 +1165,7 @@ def room_power_turn(request, policy, message, text, history, snapshot, row, resu
                   and not message.startswith("cron:"))
     if standalone and power_delivery.active():
         extra["dashboard_power"] = True
+        timings.update(power_delivery.inference_costs(result))
     # The interactive scene runner sets single_scene_power only for one
     # power change in the entire validated plan. Use its latest room read,
     # never the older selection frame. The field still checks live state

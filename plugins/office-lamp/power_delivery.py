@@ -17,6 +17,15 @@ def active():
     return _current.get() is not None
 
 
+def inference_costs(result):
+    """The paired advice includes the scene vote in its reported total."""
+    scene = result.get("scene_routing_ms")
+    total = result.get("inference_ms")
+    if type(scene) is int and type(total) is int and 0 <= scene <= total <= 120000:
+        return {"scene_inference_ms": scene, "device_inference_ms": total - scene}
+    return {}
+
+
 class PowerTurn:
     def __init__(self, identity, offer, cancel):
         self.identity = identity
@@ -59,6 +68,7 @@ def acknowledge(policy, message, name, binding, goal, *, timings=None):
                 "score_context_ms", "score_context_hidden_ms", "control_to_ack", "graph_identity_lead_ms",
                 "score_start_lag_ms", "score_ids_tail_ms", "score_history_tail_ms", "score_resume_ms",
                 "score_binding_ms", "score_conflict_check_ms", "score_handoff_ms",
+                "scene_inference_ms", "device_inference_ms", "control_connect", "lamp_to_submit",
             ) if type(timings.get(k)) is int and 0 <= timings[k] <= 120000
         }
     try:
@@ -108,8 +118,10 @@ class DashboardPower:
         if not task.done() and not ticket.cancel.is_set():
             name, goal = ticket.ack.result()
             message = ticket.identity[-1]
+            # The dashboard can display this event and the later readback in
+            # one bubble. Keep the first statement true after settlement too.
             provisional = AIMessage(
-                content=f"网关已收到{'打开' if goal else '关闭'}「{name}」的指令，正在核对灯态。",
+                content=f"网关已收到{'打开' if goal else '关闭'}「{name}」的指令。灯态以读回结果为准。",
                 additional_kwargs={"office_power_ack_for": message},
                 response_metadata={"office_room_timing": ticket.costs},
             )
