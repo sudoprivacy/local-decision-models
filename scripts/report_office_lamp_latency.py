@@ -154,12 +154,44 @@ def _readback_costs(polls):
     }
 
 
+def _completed_queries(polls):
+    """Count logical requests in completed response paths, never TCP packets or blind retries."""
+    pairs = hints = hinted_pairs = unknown = 0
+    for row in polls:
+        timing = row.get("readback_ms")
+        probe = row.get("probe_ms", 0)
+        if (not isinstance(timing, dict) or type(probe) is not int or probe < 0
+                or any(type(ms) is not int or ms < 0 for ms in timing.values())
+                or sum(timing.values()) + probe > row["read_ms"] + 2):
+            unknown += 1
+            continue
+        if set(timing) == {"unchanged_ms"} and "probe_ms" not in row:
+            hints += 1
+        elif set(timing) in ({"ordered_ms"}, {"reuse_ms"}, {"connect_poll_ms"}, {"topology_ms", "node_ms"}):
+            pairs += 1
+            hinted_pairs += int("probe_ms" in row)
+        else:
+            # A disrupted pair followed by separate reads has an unknown
+            # number of requests which made it to the gateway.
+            unknown += 1
+    return {
+        "counted_polls": pairs + hints,
+        "unclassified_or_fallback_polls": unknown,
+        "target_only_polls": hints,
+        "pairs_after_probe": hinted_pairs,
+        "topology_requests": pairs,
+        "node_requests": pairs + hints + hinted_pairs,
+        "logical_requests": 2 * pairs + hints + hinted_pairs,
+        "two_requests_per_counted_poll": 2 * (pairs + hints),
+    }
+
+
 def summarize(samples):
     """Measure one process clock. Never infer light output or execution from the ACK."""
     exchange, before, changed, last_old, reads, gap = [], [], [], [], [], []
     initial, recheck, verify = [], [], []
     paired_reads = []
-    readback_rows, missed_probes = [], []
+    readback_rows, missed_probes, completed_polls = [], [], []
     groups = {name: _poll_windows() for name in ("live_initial", "signed_baseline")}
     observed = {name: [] for name in groups}
     counts = dict.fromkeys(groups, 0)
@@ -184,6 +216,7 @@ def summarize(samples):
         recheck.append(rows[1]["read_ms"])
         # Per-read costs include every recorded poll. Do not charge the wait
         # between polls to the gateway or count it as part of a single read.
+        completed_polls.extend(rows[3:])
         readback_rows.extend((row["read_ms"], row.get("readback_ms")) for row in rows[3:])
         exchange.append(ack["exchange_ms"])
         before.append(ack["elapsed_ms"] - ack["exchange_ms"])
@@ -233,6 +266,7 @@ def summarize(samples):
         "both_pre_write_reads_ms": _read_costs(paired_reads),
         "post_ack_read_ms": _read_costs([ms for ms, _ in readback_rows]),
         "post_ack_by_path": _readback_costs(readback_rows),
+        "post_ack_completed_queries": _completed_queries(completed_polls),
         "missed_probe_ms": _read_costs(missed_probes),
         # Include unchanged trials up to their last poll. Exclude late
         # verification reads after a change and ACKs without any readback.

@@ -269,3 +269,27 @@ def test_invalid_probe_durations_are_not_observations(value):
     rows[2]["missed_probe_ms"] = value
     result = summarize([json.dumps(rows)])
     assert result["excluded"] == 1 and result["missed_probe_ms"] is None
+
+
+def test_completed_queries_count_target_only_and_extra_node_before_a_positive_pair():
+    rows = trace()
+    rows[0] = dict(event="signed_baseline", elapsed_ms=30, verify_ms=2, power=False)
+    rows[3]["readback_ms"] = {"connect_poll_ms": 17}
+    rows[4]["readback_ms"] = {"unchanged_ms": 5}
+    rows[5].update(probe_ms=0, readback_ms={"reuse_ms": 15})
+    rows[6]["readback_ms"] = {"topology_ms": 5, "node_ms": 8}
+    assert summarize([json.dumps(rows)])["post_ack_completed_queries"] == {
+        "counted_polls": 4, "unclassified_or_fallback_polls": 0, "target_only_polls": 1,
+        "pairs_after_probe": 1, "topology_requests": 3, "node_requests": 5,
+        "logical_requests": 8, "two_requests_per_counted_poll": 8,
+    }
+
+
+def test_completed_queries_exclude_fallback_missing_and_impossible_timings():
+    rows = trace()
+    rows[3]["readback_ms"] = {"reuse_ms": 5, "topology_ms": 6, "node_ms": 7}
+    rows[4].update(probe_ms=True, readback_ms={"reuse_ms": 10})
+    rows[5].update(probe_ms=11, readback_ms={"reuse_ms": 18})
+    data = summarize([json.dumps(rows)])["post_ack_completed_queries"]
+    assert data["counted_polls"] == data["logical_requests"] == 0
+    assert data["unclassified_or_fallback_polls"] == 4
