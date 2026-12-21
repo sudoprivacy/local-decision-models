@@ -2322,6 +2322,25 @@ def _score_options(policy, events, latest, context):
                 legacy_writer=policy.get("legacy_field_transport") is True, **context)
 
 
+def _score_join_costs(finished, context_start, ids_end, context_end, resumed, binding_end, claim_end, started):
+    """Split the pause between votes, omitting work already hidden by the first vote."""
+    # Round cumulative boundaries once so individual sub-ms calls cannot inflate the gap.
+    offsets = [max(0, round(1000 * (t - finished))) for t in
+               (context_start, ids_end, context_end, resumed, binding_end, claim_end, started)]
+    return {
+        "score_context_ms": round(1000 * (context_end - context_start)),
+        "score_context_hidden_ms": round(1000 * max(0, min(context_end, finished) - context_start)),
+        "after_scene_ms": offsets[-1],
+        "score_start_lag_ms": offsets[0],
+        "score_ids_tail_ms": offsets[1] - offsets[0],
+        "score_history_tail_ms": offsets[2] - offsets[1],
+        "score_resume_ms": offsets[3] - offsets[2],
+        "score_binding_ms": offsets[4] - offsets[3],
+        "score_conflict_check_ms": offsets[5] - offsets[4],
+        "score_handoff_ms": offsets[6] - offsets[5],
+    }
+
+
 class _EarlyRead:
     """One short-lived, single-consumer slot for the bound office conversation."""
 
@@ -2654,6 +2673,7 @@ class _EarlyRead:
                     or not all(type(i) is str and 0 < len(i) <= 200 for i in ids)
                     or message in ids or len(set(ids)) != len(ids)):
                 return
+        ids_end = time.perf_counter() if pending is not None else context_start
         path = lamp_review._database().resolve(strict=True)
         with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0)) as db:
             if pending is None:
@@ -2664,6 +2684,7 @@ class _EarlyRead:
         options = _score_options(policy, events, latest, room_capability_context(policy, text))
         context_end = time.perf_counter()
         prepared = future.result()
+        resumed = time.perf_counter()
         if not prepared:
             return
         binding, owner, original, (sample, vote), _, _, _, finished = prepared
@@ -2672,8 +2693,13 @@ class _EarlyRead:
             return
         key = _score_key(snapshot, text, vote, options)
         request = SimpleNamespace(model=model)
-        if (_load_binding() != policy or not registered_model(request, policy) or not _can_prepare(policy, message)
-                or not room_sample_current(snapshot) or not _offer_enabled(policy, overlap)):
+        if _load_binding() != policy or not registered_model(request, policy):
+            return
+        binding_end = time.perf_counter()
+        if not _can_prepare(policy, message):
+            return
+        claim_end = time.perf_counter()
+        if not room_sample_current(snapshot) or not _offer_enabled(policy, overlap):
             return
         outcome = Future()
         with self.lock:
@@ -2689,13 +2715,12 @@ class _EarlyRead:
                 self.advice = key, started, overlap, outcome
         try:
             result = score_initial_room(request, snapshot, text, vote, **options)
-            outcome.set_result((result, time.perf_counter(), {
-                "score_context_ms": round(1000 * (context_end - context_start)),
-                "score_context_hidden_ms": round(1000 * max(0, min(context_end, finished) - context_start)),
-                "after_scene_ms": round(1000 * (started - finished)),
-                **({"early_history_score": 1, "score_before_graph": int(before_join)}
-                   if pending is not None else {}),
-            }))
+            scored_at = time.perf_counter()
+            costs = _score_join_costs(finished, context_start, ids_end, context_end, resumed,
+                                      binding_end, claim_end, started)
+            if pending is not None:
+                costs.update(early_history_score=1, score_before_graph=int(before_join))
+            outcome.set_result((result, scored_at, costs))
         except BaseException as exc:
             outcome.set_exception(exc)
             raise

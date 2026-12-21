@@ -943,6 +943,36 @@ class EarlyReadTests(unittest.IsolatedAsyncioTestCase):
                     p._early_read._arm_identity(asyncio.Event(), slot[2])
             timer.assert_not_called()
 
+    def assert_stage_sum(self, costs):
+        pieces = [costs[k] for k in ("score_start_lag_ms", "score_ids_tail_ms", "score_history_tail_ms",
+                                    "score_resume_ms", "score_binding_ms", "score_conflict_check_ms",
+                                    "score_handoff_ms")]
+        self.assertTrue(all(type(v) is int and v >= 0 for v in pieces))
+        self.assertEqual(sum(pieces), costs["after_scene_ms"])
+
+    def test_scene_gap_if_context_finishes_before_vote(self):
+        costs = self.mod._score_join_costs(1., .900, .925, .980, 1.002, 1.004, 1.011, 1.013)
+        self.assert_stage_sum(costs)
+        self.assertEqual(costs["score_context_hidden_ms"], 80)
+        self.assertEqual(costs["score_history_tail_ms"], 0)
+        self.assertEqual(costs["score_resume_ms"], 2)
+        self.assertEqual(costs["score_conflict_check_ms"], 7)
+
+    def test_scene_gap_when_history_overlaps_vote(self):
+        costs = self.mod._score_join_costs(1., .990, 1.005, 1.020, 1.020, 1.022, 1.022, 1.023)
+        self.assert_stage_sum(costs)
+        self.assertEqual(costs["score_context_hidden_ms"], 10)
+        self.assertEqual(costs["score_ids_tail_ms"], 5)
+        self.assertEqual(costs["score_history_tail_ms"], 15)
+        self.assertEqual(costs["score_start_lag_ms"], 0)
+
+    def test_late_start_and_shared_rounding_do_not_inflate_the_gap(self):
+        costs = self.mod._score_join_costs(1., 1.015, 1.015, 1.0156, 1.0162, 1.0168, 1.0174, 1.018)
+        self.assert_stage_sum(costs)
+        self.assertEqual(costs["score_context_hidden_ms"], 0)
+        self.assertEqual(costs["score_start_lag_ms"], 15)
+        self.assertEqual(costs["after_scene_ms"], 18)
+
     async def test_ready_projection_prepares_only_advice_before_graph(self):
         ticket, _ = await self.early_hint()
         await asyncio.wrap_future(ticket.prefetch)
@@ -951,6 +981,7 @@ class EarlyReadTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.mod._early_read.slot)
         self.assertTrue(self.mod._can_prepare(self.policy, "message"))
         costs = await self.hint_reply()
+        self.assert_stage_sum(costs)
         self.assertEqual(costs["score_before_graph"], 1)
         self.assertEqual(costs["early_history_score"], 1)
         self.score.assert_called_once()
@@ -1015,6 +1046,7 @@ class EarlyReadTests(unittest.IsolatedAsyncioTestCase):
         release.set()
         await asyncio.wrap_future(ticket.prefetch)
         costs = await self.hint_reply()
+        self.assert_stage_sum(costs)
         self.assertEqual(costs["score_before_graph"], 0)
         self.score.assert_called_once()
 

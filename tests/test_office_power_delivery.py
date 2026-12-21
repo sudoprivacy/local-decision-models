@@ -123,13 +123,16 @@ class PowerDeliveryTests(unittest.IsolatedAsyncioTestCase):
     async def test_ack_snapshots_only_numeric_timings_before_settlement(self):
         p = self.mod
         turn = p.power_delivery.PowerTurn(self.identity, self.offer, self.cancel)
-        timing = {"score_before_graph": 1, "room_model": 420, "early_history_score": True,
+        gap = {"score_start_lag_ms": 1, "score_ids_tail_ms": 2, "score_history_tail_ms": 3,
+               "score_resume_ms": 4, "score_binding_ms": 5, "score_conflict_check_ms": 6,
+               "score_handoff_ms": 7, "score_context_hidden_ms": 30}
+        timing = {**gap, "score_before_graph": 1, "room_model": 420, "early_history_score": True,
                   "graph_identity_lead_ms": 113, "control_to_ack": -2, "content": "private", "room_read": 300000}
         def signal(*args):
             p.power_delivery.acknowledge(self.policy, "m", "吊灯", "bound", True, timings=timing)
         turn.run(signal, None, None)
         timing.update(room_model=12345)
-        self.assertEqual(turn.costs, {"score_before_graph": 1, "room_model": 420, "graph_identity_lead_ms": 113})
+        self.assertEqual(turn.costs, {**gap, "score_before_graph": 1, "room_model": 420, "graph_identity_lead_ms": 113})
         task = await self.start()
         msg = (await task).result[0]
         self.assertIn("control_to_ack", msg.response_metadata["office_room_timing"])
