@@ -405,6 +405,34 @@ def _prewrite_budget(rows):
     }
 
 
+def _readback_budget(rows, groups, first_stale_paths):
+    """Cost of polling versus when an explicit change was actually seen.
+
+    Keep later poll starts fixed. Making stale probes free cannot advance a
+    scheduled confirming poll. Even a free confirming read still has to wait
+    for its slot. This sensitivity check does not predict device timing.
+    """
+    next_starts = []
+    late_stale = 0
+    estimates = []
+    for row, polls in zip(rows, groups, strict=True):
+        estimates.append(row["key_to_final_paint"] - row["confirming_poll"])
+        if len(polls) > 1:
+            next_starts.append(polls[1][0] - polls[1][1] - row["key_to_ack"])
+            late_stale += polls[-2][0] - polls[-2][1] >= 1000
+    return {
+        "first_read_already_changed": len(rows) - len(next_starts),
+        "first_stale_queries": {
+            **completed_queries(first_stale_paths),
+            "polls_without_paths": len(next_starts) - len(first_stale_paths),
+        },
+        "ack_to_second_poll_start_ms": _distribution(next_starts) if next_starts else None,
+        "old_poll_started_at_or_after_1s_from_enter": late_stale,
+        "estimated_final_paint_ms_if_polls_free_at_fixed_starts": _distribution(estimates),
+        "estimated_under_1s_if_polls_free_at_fixed_starts": sum(ms < 1000 for ms in estimates),
+    }
+
+
 def _receipt_delivery(row):
     """Partition the delay *after* a changed reading using dashboard offsets.
 
@@ -448,6 +476,7 @@ def signed_pairs(captures):
     intervals = []
     poll_groups = []
     read_paths = []
+    first_stale_paths = []
     last_old_starts = []
     for capture in captures:
         records = capture["records"]
@@ -460,7 +489,10 @@ def signed_pairs(captures):
         for row in records:
             clock = _ms(row, "clock")
             measured, reads = _signed_turn(row)
-            read_paths.extend(_read_paths(row, reads))
+            paths = _read_paths(row, reads)
+            read_paths.extend(paths)
+            if len(reads) > 1 and paths:
+                first_stale_paths.append(paths[0])
             parts = _signed_control(row)
             if parts is not None:
                 control.append(parts)
@@ -484,6 +516,7 @@ def signed_pairs(captures):
     poll_counts = [len(group) for group in poll_groups]
     return {
         "prewrite_budget": _prewrite_budget(rows),
+        "readback_budget": _readback_budget(rows, poll_groups, first_stale_paths),
         "signed_control": _control_report(control, len(rows)),
         "receipt_delivery": {
             "timed_turns": len(delivery),

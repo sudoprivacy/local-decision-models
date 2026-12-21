@@ -306,6 +306,40 @@ def test_count_actual_read_paths_including_changed_probes_and_legacy_gaps():
     assert partial["counted_polls"] == partial["logical_requests"] == 1
 
 
+def test_fixed_poll_times_credit_only_the_confirming_read():
+    data = with_read_paths()
+    first, second = data["records"]
+    # Both final reads cost 40 ms. One turn also spent 30 ms on a stale
+    # poll outside the critical path. Count neither that time nor the gap.
+    result = signed_pairs([data])["readback_budget"]
+    assert result["first_read_already_changed"] == 1
+    assert result["first_stale_queries"]["logical_requests"] == 1
+    assert result["first_stale_queries"]["polls_without_paths"] == 0
+    assert result["ack_to_second_poll_start_ms"] == {"median": 500, "p90": 500}
+    assert result["old_poll_started_at_or_after_1s_from_enter"] == 1
+    assert result["estimated_final_paint_ms_if_polls_free_at_fixed_starts"] == {"median": 1660, "p90": 1660}
+    assert result["estimated_under_1s_if_polls_free_at_fixed_starts"] == 0
+    # Missing paths and fallback reads do not count as known savings.
+    del second["read_paths"]
+    assert signed_pairs([data])["readback_budget"]["first_stale_queries"]["polls_without_paths"] == 1
+    first["trace"].insert(3, [1030, 30])
+    first["read_paths"].insert(0, dict(cost=30, same=True, parts={"connect_poll_ms": 10, "node_ms": 20}))
+    result = signed_pairs([data])["readback_budget"]
+    assert result["old_poll_started_at_or_after_1s_from_enter"] == 2
+    assert result["first_stale_queries"]["unclassified_or_fallback_polls"] == 1
+    assert result["first_stale_queries"]["logical_requests"] == 0
+
+
+def test_immediate_changes_do_not_imply_a_second_poll():
+    data = signed_capture()
+    data["records"][1]["trace"].pop(3)
+    result = signed_pairs([data])["readback_budget"]
+    assert result["first_read_already_changed"] == 2
+    assert result["first_stale_queries"]["polls_without_paths"] == 0
+    assert result["ack_to_second_poll_start_ms"] is None
+    assert result["old_poll_started_at_or_after_1s_from_enter"] == 0
+
+
 @pytest.mark.parametrize("change", [
     lambda paths: paths.pop(),
     lambda paths: paths[-1].update(cost=41),
