@@ -237,3 +237,16 @@ def test_invalid_path_data_does_not_disclose_values_or_drop_verified_turns(bad):
     data = summarize([json.dumps(rows)])
     assert data["post_ack_by_path"]["unclassified"] == 4
     assert data["acknowledged"] == 1 and "sensitive" not in json.dumps(data)
+
+
+def test_report_separates_connections_from_reused_and_recovered_polls():
+    rows = trace()
+    rows[3]["readback_ms"] = {"connect_poll_ms": 15}
+    rows[4]["readback_ms"] = {"reuse_ms": 7}
+    rows[5]["readback_ms"] = {"reuse_ms": 5, "topology_ms": 6, "node_ms": 7}
+    data = summarize([json.dumps(rows)])["post_ack_by_path"]
+    assert data["unclassified"] == 1
+    assert data["connect_poll"]["connect_poll_ms"]["median"] == 15
+    assert data["reuse"]["reuse_ms"]["median"] == 7
+    assert data["reuse_fallback"]["topology_ms"]["median"] == 6
+    assert data["ordered"]["read_ms"] is None

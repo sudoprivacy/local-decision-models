@@ -255,6 +255,7 @@ def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_a
 
     check_pending = False
     prepared_check = verified_reader = None
+    poll_options = {}
 
     def read(reader, policy, *, initial=False, after_ack=False, next_poll=None):
         nonlocal check_pending
@@ -263,7 +264,7 @@ def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_a
         sample = None
         # The native executor reads again in order immediately before sending.
         if next_poll is not None:
-            sample = after_ack_reader.try_before(reader, policy.node_id, next_poll)
+            sample = after_ack_reader.try_before(reader, policy.node_id, next_poll, **poll_options)
             if sample is None:
                 return None
             value = read_state(sample, policy)
@@ -286,7 +287,7 @@ def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_a
             with ThreadPoolExecutor(max_workers=1) as pool:
                 value = read_state(InitialLampRead(reader, policy.node_id, pool), policy)
         elif after_ack and after_ack_reader is not None:
-            sample = after_ack_reader(reader, policy.node_id)
+            sample = after_ack_reader(reader, policy.node_id, **poll_options)
             value = read_state(sample, policy)
         else:
             value = read_state(reader, policy)
@@ -358,6 +359,14 @@ def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_a
         # 250 ms slot for the first live check. Never move later slots or the
         # deadline, including when emitting progress itself took time.
         delayed = acknowledged and absolute and check_name is not None
+        if delayed and baseline is not None and after_ack_reader is not None:
+            from ldm.yeelight_room import LampReadbackSession
+
+            # The native pre-write check and write have completed. The scope
+            # closes the read-only socket before the next worker request.
+            session = LampReadbackSession(reader, policy.node_id)
+            resources.callback(session.close)
+            poll_options["session"] = session
         if delayed:
             remaining = pending[1] + 0.25 - time.monotonic()
             if remaining > 0:

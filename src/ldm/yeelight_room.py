@@ -73,27 +73,38 @@ def inventory_rows(response, field):
     return rows
 
 
+def _room_requests(node_id, first):
+    return ({"id": first, "method": "gateway_get.topology"},
+            {"id": first + 1, "method": "gateway_get.node", "params": {"id": node_id}})
+
+
 def _ordered_room(reader, node_id, timeout):
-    topology, nodes = request_replies(
-        reader.host, reader.port,
-        ({"id": 1, "method": "gateway_get.topology"},
-         {"id": 2, "method": "gateway_get.node", "params": {"id": node_id}}),
-        min(reader.timeout, timeout),
-    )
+    replies = request_replies(reader.host, reader.port, _room_requests(node_id, 1), min(reader.timeout, timeout))
+    return _room_rows(*replies)
+
+
+def _room_rows(topology, nodes):
     if topology.get("method") != "gateway_post.topology" or nodes.get("method") is not None:
         raise DomainError("gateway_unexpected_room_reply")
     return inventory_rows(topology, "nodes"), inventory_rows(nodes, "nodes")
 
 
-def read_room_after_write(reader, *, node_id=0, timing=None) -> tuple[list[dict], list[dict]]:
-    """Read topology then node state, using two explicit replies from a fresh connection."""
+def read_room_after_write(reader, *, node_id=0, timing=None, session=None) -> tuple[list[dict], list[dict]]:
+    """Require a new topology and node reply even when the transport is shared."""
     if type(node_id) is not int or node_id < 0:
         raise DomainError("gateway_invalid_node_id")
     if getattr(reader, "_try_ordered_room_reads", True):
         started = time.monotonic()
+        span = "ordered_ms" if session is None else session.span
         try:
+            if session is not None:
+                return session.poll(reader, node_id, 0.25)
             return _ordered_room(reader, node_id, 0.25)
         except DomainError as error:
+            # An interrupted stream may use the two original reads. A
+            # mismatched reply, invalid state or refusal is never retried.
+            if session is not None and not isinstance(error, GatewayReadInterrupted):
+                raise
             if error.code == "gateway_request_rejected":
                 raise
             # Some gateways do not process two requests on the same connection.
@@ -101,7 +112,7 @@ def read_room_after_write(reader, *, node_id=0, timing=None) -> tuple[list[dict]
             reader._try_ordered_room_reads = False
         finally:
             if timing is not None:
-                timing["ordered_ms"] = round((time.monotonic() - started) * 1000)
+                timing[span] = round((time.monotonic() - started) * 1000)
     started = time.monotonic()
     topology = reader.query("gateway_get.topology")
     split = time.monotonic()
@@ -112,15 +123,10 @@ def read_room_after_write(reader, *, node_id=0, timing=None) -> tuple[list[dict]
     return topology, nodes
 
 
-class _FinalLampCheck:
-    """One fresh stream per final check. The native validator drives both queries."""
-
-    def __init__(self, connection, deadline, node_id, *, preconnected=False):
+class _ReplyStream:
+    def __init__(self, connection, deadline):
         self.connection = connection
         self.deadline = deadline
-        self.node_id = node_id
-        self.step = 0
-        self.preconnected = preconnected
         self.buffered = b""
         self.remaining = MAX_RESPONSE_BYTES
 
@@ -130,8 +136,8 @@ class _FinalLampCheck:
             raise GatewayReadInterrupted("gateway_timeout")
         self.connection.settimeout(left)
 
-    def _reply(self, request_id):
-        queued = len(self.buffered)
+    def _reply(self, request_id, *, batched=False):
+        queued = 0 if batched else len(self.buffered)
         while True:
             self._timeout()
             if b"\r\n" not in self.buffered:
@@ -158,6 +164,16 @@ class _FinalLampCheck:
             if "error" in reply or reply.get("result") not in (None, "ok"):
                 raise DomainError("gateway_request_rejected")
             return reply
+
+
+class _FinalLampCheck(_ReplyStream):
+    """One fresh stream per final check. The native validator drives both queries."""
+
+    def __init__(self, connection, deadline, node_id, *, preconnected=False):
+        super().__init__(connection, deadline)
+        self.node_id = node_id
+        self.step = 0
+        self.preconnected = preconnected
 
     def query(self, method, node_id=None):
         if self.step == 0 and method == "gateway_get.topology" and node_id is None:
@@ -245,23 +261,87 @@ def final_lamp_state(reader, policy, read_state):
         raise DomainError("gateway_invalid_response") from None
 
 
+class LampReadbackSession:
+    """Keep a socket only for the explicit checks following one lamp ACK."""
+
+    def __init__(self, reader, node_id):
+        if type(node_id) is not int or node_id <= 0:
+            raise DomainError("gateway_invalid_node_id")
+        self.reader = reader
+        self.endpoint = reader.host, reader.port
+        self.node_id = node_id
+        self.stream = None
+        self.next_id = 1000 + secrets.randbelow(100_000_000)
+
+    @property
+    def span(self):
+        return "reuse_ms" if self.stream is not None else "connect_poll_ms"
+
+    def close(self):
+        stream, self.stream = self.stream, None
+        if stream is not None:
+            stream.connection.close()
+
+    def poll(self, reader, node_id, timeout):
+        if (reader is not self.reader or self.endpoint != (reader.host, reader.port)
+                or type(node_id) is not int or node_id != self.node_id):
+            self.close()
+            raise DomainError("gateway_unexpected_lamp_endpoint")
+        timeout = min(timeout, reader.timeout)
+        deadline = time.monotonic() + timeout
+        try:
+            if self.stream is None:
+                self.stream = _ReplyStream(socket.create_connection(self.endpoint, timeout=timeout), deadline)
+            wire = self.stream
+            wire.deadline = deadline
+            wire.remaining = MAX_RESPONSE_BYTES - len(wire.buffered)
+            # One fresh pair per poll. Previous replies and push notifications
+            # cannot stand in for either answer, even on a reused connection.
+            first = self.next_id
+            self.next_id += 2
+            packet = _room_requests(node_id, first)
+            wire._timeout()
+            wire.connection.sendall(b"".join((json.dumps(q) + "\r\n").encode() for q in packet))
+            topology = wire._reply(first)
+            nodes = wire._reply(first + 1, batched=True)
+            return _room_rows(topology, nodes)
+        except TimeoutError:
+            self.close()
+            raise GatewayReadInterrupted("gateway_timeout") from None
+        except OSError:
+            self.close()
+            raise GatewayReadInterrupted("gateway_protocol_or_connection_error") from None
+        except (ValueError, UnicodeError):
+            self.close()
+            raise DomainError("gateway_invalid_response") from None
+        except DomainError:
+            self.close()
+            raise
+
+
 class LampReadback:
     """Present both explicit replies to the field driver's original single-node validator."""
 
-    def __init__(self, reader, node_id, *, _window=None):
+    def __init__(self, reader, node_id, *, _window=None, session=None):
         if type(node_id) is not int or node_id <= 0:
             raise DomainError("gateway_invalid_node_id")
         self.node_id = node_id
         self.timing = {}
         if _window is None:
-            self.topology, self.nodes = read_room_after_write(reader, node_id=node_id, timing=self.timing)
+            self.topology, self.nodes = read_room_after_write(
+                reader, node_id=node_id, timing=self.timing, session=session,
+            )
         else:
             started = time.monotonic()
-            self.topology, self.nodes = _ordered_room(reader, node_id, _window)
-            self.timing["ordered_ms"] = round((time.monotonic() - started) * 1000)
+            span = "ordered_ms" if session is None else session.span
+            if session is None:
+                self.topology, self.nodes = _ordered_room(reader, node_id, _window)
+            else:
+                self.topology, self.nodes = session.poll(reader, node_id, _window)
+            self.timing[span] = round((time.monotonic() - started) * 1000)
 
     @classmethod
-    def try_before(cls, reader, node_id, next_poll):
+    def try_before(cls, reader, node_id, next_poll, *, session=None):
         """One optional paired read. Reserve time for the next normal check.
 
         Do not fall back to a second connection or change the reader's mode
@@ -271,7 +351,7 @@ class LampReadback:
         if window < 0.025 or not getattr(reader, "_try_ordered_room_reads", True):
             return None
         try:
-            return cls(reader, node_id, _window=window)
+            return cls(reader, node_id, _window=window, session=session)
         except GatewayReadInterrupted:
             return None
 

@@ -6,7 +6,7 @@ import socketserver
 import subprocess
 import sys
 import threading
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 from textwrap import dedent
 
@@ -322,3 +322,124 @@ def test_paired_read_timing_keeps_compatibility_fallback_distinct(monkeypatch):
     assert second.timing == {"topology_ms": 350, "node_ms": 31}
     assert calls == ["ordered", "gateway_get.topology", "gateway_get.node",
                      "gateway_get.topology", "gateway_get.node"]
+
+
+class _LampSocket:
+    """Wire fixtures can leave a fragmented notification for the next poll."""
+
+    def __init__(self, fault=None):
+        self.closed = False
+        self.packets = []
+        self.chunks = []
+        self.fault = fault
+
+    def settimeout(self, value):
+        assert 0 < value <= .25
+
+    def sendall(self, packet):
+        first, second = (json.loads(row) for row in packet.splitlines())
+        assert first["method"] == "gateway_get.topology"
+        assert second["method"] == "gateway_get.node" and second["params"] == {"id": 5}
+        assert second["id"] == first["id"] + 1 and not self.closed
+        self.packets.append(first["id"])
+        topology = {"id": first["id"], "method": "gateway_post.topology", "nodes": [{"id": 5}]}
+        state = {"id": second["id"], "nodes": [{"id": 5, "params": {"p": len(self.packets) == 2}}]}
+        if len(self.packets) == 2:
+            if self.fault == "closed":
+                self.chunks.append(b"")
+                return
+            if self.fault == "timeout":
+                return
+            if self.fault == "stale":
+                state["id"] = self.packets[0] + 1
+            if self.fault == "denied":
+                state["error"] = "no"
+            if self.fault == "inventory":
+                state["nodes"] = None
+            if self.fault == "order":
+                state, topology = topology, state
+        notice = {"id": second["id"], "method": "gateway_post.prop", "nodes": [{"id": 5, "params": {"p": True}}]}
+
+        def frame(row):
+            return json.dumps(row).encode() + b"\r\n"
+
+        # Leave the rest of a push in the kernel receive queue until the next poll.
+        self.chunks.extend([frame(topology) + frame(notice) + frame(state) + frame(notice)[:6], frame(notice)[6:]])
+
+    def recv(self, count):
+        if not self.chunks:
+            raise TimeoutError
+        part = self.chunks.pop(0)
+        assert len(part) <= count
+        return part
+
+    def close(self):
+        self.closed = True
+
+
+def _lamp_series(monkeypatch, fault=None):
+    from ldm import yeelight_room as wire
+
+    connection = _LampSocket(fault)
+    sockets = [connection]
+    monkeypatch.setattr(wire.socket, "create_connection", lambda *a, **k: sockets.pop())
+    reader = YeelightReader("127.0.0.1", 12345)
+    session = wire.LampReadbackSession(reader, 5)
+    first = wire.LampReadback(reader, 5, session=session)
+    assert first.nodes[0]["params"]["p"] is False
+    assert set(first.timing) == {"connect_poll_ms"}
+    return wire, reader, session, connection
+
+
+def test_readback_series_matches_both_new_replies_across_fragmented_push(monkeypatch):
+    wire, reader, session, connection = _lamp_series(monkeypatch)
+    with closing(session):
+        second = wire.LampReadback.try_before(reader, 5, wire.time.monotonic() + .25, session=session)
+        assert set(second.timing) == {"reuse_ms"}
+        assert second.query("gateway_get.node", 5)[0]["params"]["p"] is True
+        assert connection.packets[1] == connection.packets[0] + 2
+    assert connection.closed
+
+
+@pytest.mark.parametrize("fault", ["stale", "order", "inventory", "denied", "endpoint", "node", "reader"])
+def test_readback_series_never_confirms_or_retries_bad_replies(monkeypatch, fault):
+    wire, reader, session, connection = _lamp_series(monkeypatch, fault)
+    if fault == "endpoint":
+        reader.port += 1
+    if fault == "reader":
+        reader = YeelightReader("127.0.0.1", 12345)
+    with pytest.raises(DomainError) as error:
+        wire.LampReadback(reader, 6 if fault == "node" else 5, session=session)
+    assert not isinstance(error.value, wire.GatewayReadInterrupted)
+    assert connection.closed and getattr(reader, "_try_ordered_room_reads", True)
+    assert len(connection.packets) == (1 if fault in {"reader", "node", "endpoint"} else 2)
+
+
+@pytest.mark.parametrize("fault", ["closed", "timeout"])
+def test_interrupted_session_releases_socket_before_compatibility_reads(monkeypatch, fault):
+    wire, reader, session, connection = _lamp_series(monkeypatch, fault)
+    seen = []
+
+    def fallback(method, *args):
+        assert connection.closed
+        seen.append((method, args))
+        return [{"id": 5}]
+
+    monkeypatch.setattr(reader, "query", fallback)
+    second = wire.LampReadback(reader, 5, session=session)
+    assert set(second.timing) == {"reuse_ms", "topology_ms", "node_ms"}
+    assert seen == [("gateway_get.topology", ()), ("gateway_get.node", (5,))]
+    assert reader._try_ordered_room_reads is False and session.stream is None
+
+
+def test_missed_optional_read_does_not_change_poll_mode_or_retry(monkeypatch):
+    wire, reader, session, connection = _lamp_series(monkeypatch, "timeout")
+    assert wire.LampReadback.try_before(reader, 5, wire.time.monotonic() + .25, session=session) is None
+    assert connection.closed and getattr(reader, "_try_ordered_room_reads", True)
+    fresh = _LampSocket()
+    monkeypatch.setattr(wire.socket, "create_connection", lambda *a, **k: fresh)
+    with closing(session):
+        sample = wire.LampReadback(reader, 5, session=session)
+        assert set(sample.timing) == {"connect_poll_ms"}
+        assert fresh.packets[0] == connection.packets[1] + 2
+    assert fresh.closed

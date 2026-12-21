@@ -120,6 +120,9 @@ def _readback_costs(polls):
     """Separate actual read paths. Never infer a retry from an old sample's duration."""
     ordered, split = ("ordered_ms",), ("topology_ms", "node_ms")
     paths = {"ordered": ordered, "fallback": ordered + split, "separate": split}
+    for path, metric in (("connect_poll", "connect_poll_ms"), ("reuse", "reuse_ms")):
+        paths[path] = (metric,)
+        paths[path + "_fallback"] = (metric, *split)
     values = {name: {k: [] for k in (*keys, "read_ms")} for name, keys in paths.items()}
     unknown = 0
     for duration, timing in polls:

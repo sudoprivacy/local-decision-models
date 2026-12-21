@@ -1539,6 +1539,39 @@ def post_power(server, body):
         return response.status, ack, json.loads(raw) if response.status == 200 else {}
 
 
+def test_signed_readback_reuses_only_this_writes_socket_and_rechecks_actual_power(baseline_bridge, monkeypatch):
+    from report_office_lamp_latency import report
+
+    server, cfg, gateway, events = baseline_bridge
+    answer = gateway.respond
+    per_write = {}
+
+    def stale_first(req):
+        result = answer(req)
+        if req["method"] == "gateway_get.node" and req["params"]["id"] == 101:
+            seen = per_write.setdefault(gateway.mock_commands_sent, [])
+            seen.append(req["id"])
+            if len(seen) == 1:
+                state = result["nodes"][0]["params"]
+                state["p"] = not state["p"]
+        return result
+
+    monkeypatch.setattr(gateway, "respond", stale_first)
+    for message, goal in [("on", True), ("off", False)]:
+        req, _ = baseline_request(cfg, gateway, message, goal)
+        status, ack, receipt = post_power(server, req)
+        assert (status, ack) == (200, "1")
+        assert receipt["gateway_ack"] is receipt["executed"] is True
+        assert receipt["power_after"] is gateway.nodes[0]["params"]["p"] is goal
+        assert post_power(server, req) == (200, None, receipt)
+    assert gateway.mock_commands_sent == 2
+    assert set(per_write) == {1, 2}
+    assert all(len(ids) == 2 and ids[1] == ids[0] + 2 for ids in per_write.values())
+    stats = report(Path(cfg["ledger"]))["post_ack_by_path"]
+    assert stats["connect_poll"]["read_ms"]["n"] == stats["reuse"]["read_ms"]["n"] == 2
+    assert not stats["unclassified"]
+
+
 def test_signed_lamp_http_native_pipe_and_replay(baseline_bridge):
     from report_office_lamp_latency import report
 
@@ -1637,6 +1670,10 @@ def test_candidate_plugin_http_to_resident_field(baseline_bridge, tmp_path):
     binding = tmp_path / "binding.json"
     binding.write_text(json.dumps(policy))
     env = dict(os.environ, MOSSWORK_LAMP_BINDING=str(binding), LOCALAPPDATA=str(tmp_path), PYTHONUTF8="1")
+    # The portable server has its own interpreter and binary dependencies.
+    # Never put those on the native field worker's import path.
+    if packages := os.environ.get("LDM_MOSSWORK_PACKAGES"):
+        env["PYTHONPATH"] = packages
     code = """
 import importlib.util, json, sys, os
 from pathlib import Path
