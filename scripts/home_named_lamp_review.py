@@ -117,9 +117,12 @@ class NamedLampReview:
         if self.review_exclusion and not self.attributed:
             from home_named_lamp_power import review_excluded_lamp
 
-            group = review_excluded_lamp(text, room, self.vote, choose, options)
-            if group is not None:
-                return group
+            checked = review_excluded_lamp(
+                text, room, self.vote, choose, options,
+                verify_single=lambda: original(text, room, choose, **options),
+            )
+            if checked is not None:
+                return checked
         fallback = False
 
         def prior():

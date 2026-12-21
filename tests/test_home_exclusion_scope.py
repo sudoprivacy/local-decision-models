@@ -1,9 +1,11 @@
 """Exercise the complete exclusion path without an executor or a device connection."""
 
+from collections import Counter
 from itertools import permutations
 
 import pytest
 from home_decision_worker import review_flags
+from home_lamp_exclusion_cases import cases
 from home_named_lamp_power import review_excluded_lamp
 from home_named_lamp_review import NamedLampReview
 
@@ -46,7 +48,7 @@ def route(*, excluded=NAMES[:1], vote="rest/off", order=NAMES, response="exact",
     return room, choose, options, calls
 
 
-@pytest.mark.parametrize("order", permutations(NAMES))
+@pytest.mark.parametrize("order", tuple(permutations(NAMES)))
 @pytest.mark.parametrize("power", ("on", "off"))
 def test_proposal_comes_from_entire_group_with_explicit_exception(order, power):
     # Synthetic model votes deliberately vary independently of the surface verb.
@@ -111,3 +113,69 @@ def test_default_off_and_config_requires_attribution_and_joint_model_paths(monke
         cfg.pop(missing)
         with pytest.raises(ValueError):
             review_flags(cfg)
+
+
+@pytest.mark.parametrize("order", tuple(permutations(NAMES)))
+def test_singleton_requires_full_agreement_and_keeps_original_checks(monkeypatch, order):
+    room, choose, options, calls = route(named=True, excluded=NAMES[1:], order=order)
+    monkeypatch.setattr("home_lamp_layer_review.review_layers", lambda *_: "rest/off")
+    check = NamedLampReview(RAW, room, None, None, review_exclusion=True)
+
+    def original(text, inventory, chooser, **flags):
+        assert text == RAW and inventory is room and chooser is choose and options == flags
+        calls.append("original")
+        return {"target": "id" + NAMES[0], "action": "turn_off", "inference_ms": 31}
+
+    result = check.select(original, RAW, room, choose, **options)
+    assert calls == ["class", "members", "verify", "original"]
+    assert result == {"target": "id" + NAMES[0], "action": "turn_off", "inference_ms": 64}
+    assert not check.agreed and check.expected is None
+
+
+@pytest.mark.parametrize("overrides", [
+    {"action": "keep"}, {"action": "turn_on"}, {"target": "id" + NAMES[1]},
+    {"target": "group", "members": ["id" + NAMES[0]]}, {"members": []}, {"room_contact": {}},
+])
+def test_member_vote_alone_cannot_rewrite_a_single(overrides):
+    room, choose, options, calls = route(named=True, excluded=NAMES[1:])
+    prior = {"target": "id" + NAMES[0], "action": "turn_off", "inference_ms": 30, **overrides}
+    result = review_excluded_lamp(RAW, room, "rest/off", choose, options, verify_single=lambda: prior)
+    assert calls == ["class", "members", "verify"]
+    assert result == {"target": "clarify", "action": "clarify", "inference_ms": 63}
+
+
+@pytest.mark.parametrize("args", [
+    {"excluded": NAMES[1:], "response": "different"},
+    {"excluded": NAMES[1:], "direction": "turn_on"},
+    {"excluded": NAMES[:2] + NAMES[3:]},
+])
+def test_no_second_opinion_on_rejected_or_unrelated_singleton(args):
+    room, choose, options, calls = route(named=True, **args)
+    result = review_excluded_lamp(RAW, room, "rest/off", choose, options,
+                                  verify_single=lambda: pytest.fail("invalid recheck"))
+    assert result["action"] == "clarify" and calls == ["class", "members", "verify"]
+
+
+def test_synthetic_cases_balance_both_directions_and_keep_opposite_requests_separate():
+    rows = cases(NAMES)
+    assert len(rows) == len({row[1] for row in rows}) == 144
+    for idx, name in enumerate(NAMES):
+        for power in (0, 1):
+            block = [(kind, text, key) for kind, text, k, state, key in rows if (k, state) == (idx, power)]
+            assert [key for _, _, key in block] == list(range(18))
+            assert all(name in text for _, text, _ in block)
+            assert Counter(kind for kind, _, _ in block) == {
+                "except": 5, "now": 3, "pair": 2, "group": 2, "opposite": 1, "mixed": 1,
+                "later": 1, "guide": 1, "cancel": 1, "reported": 1,
+            }
+            for kind, text, _ in block:
+                if kind == "pair":
+                    assert NAMES[(idx + 1) % 4] in text
+                if kind == "opposite":
+                    assert "打开" in text and "关闭" in text
+
+
+@pytest.mark.parametrize("invalid", [NAMES[:3], NAMES + ("门灯",), ("a", "a", "b", "c"), "abcd", (*NAMES[:3], "")])
+def test_synthetic_cases_reject_ambiguous_catalogs(invalid):
+    with pytest.raises(ValueError):
+        cases(invalid)

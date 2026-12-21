@@ -149,12 +149,12 @@ def compare_named_candidate(raw, room, purpose, vote, member_batch, *, opening_m
     return {"target": lamps[idx]["label"], "action": action, "inference_ms": cost}, cost
 
 
-def review_excluded_lamp(raw, room, vote, choose, options):
+def review_excluded_lamp(raw, room, vote, choose, options, *, verify_single=None):
     """Cross-check a learned exclusion against the existing whole-room group scorer.
 
     A scope head may route a request to group review. Only the independent
-    proposal supplies the action and members. Never repair a partial proposal
-    or retry a conflicting decision as a single-lamp command.
+    proposal supplies the action and members. A separately confirmed singleton
+    can be checked by the original selector. Never repair a partial proposal.
     """
     if vote not in ("rest/on", "rest/off") or options.get("panel_purpose") != "operate":
         return None
@@ -182,13 +182,25 @@ def review_excluded_lamp(raw, room, vote, choose, options):
         raw, room, choose, review_all_lamps=True, member_batch=options["member_batch"],
         use_member_direction=True, direction_pair=options["direction_pair"],
         channel_review=options.get("channel_review"),
+        check_named_member=labels[excluded] if verify_single is not None else None,
     )
     members = proposal.get("members") or []
-    if (proposal.get("target") == "group" and proposal.get("action") == "turn_" + vote.split("/")[1]
-            and len(members) == len(labels) - 1 and set(members) == set(labels) - {labels[excluded]}
-            and not incomplete_series(raw, {"全部灯具": lamps}, members)):
-        return proposal
-    return {"target": "clarify", "action": "clarify", "inference_ms": proposal["inference_ms"]}
+    cost = proposal["inference_ms"]
+    action = "turn_" + vote.split("/")[1]
+    if proposal.get("target") == "group" and proposal.get("action") == action:
+        if (len(members) == len(labels) - 1 and set(members) == set(labels) - {labels[excluded]}
+                and not incomplete_series(raw, {"全部灯具": lamps}, members)):
+            return proposal
+        # "Only this lamp; leave the others alone" can confuse the scope head.
+        # Require the full two-list check above AND a matching original single
+        # proposal. A group-of-one is never converted into a single instruction.
+        if verify_single is not None and members == [labels[excluded]]:
+            prior = verify_single()
+            cost += prior["inference_ms"]
+            if (prior.get("target") == labels[excluded] and prior.get("action") == action
+                    and not any(k in prior for k in ("members", "group", "room_contact"))):
+                return {**prior, "inference_ms": cost}
+    return {"target": "clarify", "action": "clarify", "inference_ms": cost}
 
 
 def compare_with_fallback(raw, room, purpose, vote, member_batch, original, *, opening_members=None):

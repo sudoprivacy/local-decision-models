@@ -272,7 +272,8 @@ def review_whole_lamp_selection(text, groups, choose, pair):
 
 
 def select_power_group(text, snapshot, choose, *, lamp_members=False, review_all_lamps=False, member_batch=None,
-                       use_member_direction=False, device_class=None, direction_pair=None, channel_review=None):
+                       use_member_direction=False, device_class=None, direction_pair=None, channel_review=None,
+                       check_named_member=None):
     """Score all registered scopes, then score the requested action on that scope."""
     groups = room_power_groups(snapshot)
     if not groups:
@@ -298,6 +299,14 @@ def select_power_group(text, snapshot, choose, *, lamp_members=False, review_all
         if direction is not None:
             from functools import partial
             member_batch = partial(member_batch, direction=direction)
+        # Include the competing singleton only for the exclusion experiment. The
+        # member model still votes on every lamp before any list can be scored.
+        if check_named_member is not None:
+            rows = [row for row in groups["全部灯具"] if row["label"] == check_named_member]
+            if len(rows) != 1:
+                raise ValueError("Expected one registered lamp for scope review")
+            if not any(group == rows for group in groups.values()):
+                groups["指名的单盏灯"] = rows
         selected, member_action, elapsed = lamp_group_by_member(
             text, snapshot, groups, choose, member_batch, allow_subsets=use_member_direction
         )
