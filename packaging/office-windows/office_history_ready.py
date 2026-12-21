@@ -20,6 +20,7 @@ MIN_BYTES = 256 * 1024
 MAX_BYTES = 2 * 1024 * 1024
 MAX_AGE = 60.0
 PREPARE_DELAY = 0.05
+PREPARE_SLICE = 0.002
 SERDE_SHA = "daad0d87adccf5a2b135e9c10b2e85ac200dd5576a3b729a03caf90b727215c8"
 
 
@@ -220,7 +221,16 @@ class IdleHistory:
             self._busy = True
         try:
             base = policy[0]
+            # The native unpacker can call thousands of Python constructors
+            # without a scheduler handoff. Yield only in speculative work, while
+            # no history lock is held. Recheck cancellation after each yield.
+            resume = time.monotonic() + PREPARE_SLICE
+
             def available():
+                nonlocal resume
+                if time.monotonic() >= resume:
+                    time.sleep(0.001)
+                    resume = time.monotonic() + PREPARE_SLICE
                 return idle() and generation == self._generation and self._clock() < deadline
 
             if not available() or not _plain_messages(raw, available):

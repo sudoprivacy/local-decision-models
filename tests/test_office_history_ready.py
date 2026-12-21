@@ -176,6 +176,33 @@ def test_no_result_after_idle_failure(factory, sample):
     assert h.hits == 0
 
 
+@pytest.mark.parametrize("cancel", [False, True])
+def test_slice_yield_rechecks_worker_and_never_blocks_the_live_reader(sample, monkeypatch, cancel):
+    from types import SimpleNamespace
+
+    h = history.PackedHistory("office", clock=lambda: 0)
+    expected = fetch(h, *sample)
+    yielded = []
+    tick = 0
+
+    def clock():
+        nonlocal tick
+        tick += 2 * history.PREPARE_SLICE
+        return tick
+
+    def handoff(seconds):
+        assert not h._lock.locked()
+        yielded.append(seconds)
+
+    monkeypatch.setattr(history, "time", SimpleNamespace(monotonic=clock, sleep=handoff))
+    assert h.prepare(lambda: not cancel or not yielded) == (not cancel)
+    assert yielded and set(yielded) == {0.001}
+    count = len(yielded)
+    assert fetch(h, *sample) == expected
+    assert len(yielded) == count
+    assert h.hits == int(not cancel)
+
+
 @pytest.mark.parametrize("phase", ["inspect", "construct", "expired", "new_read"])
 @pytest.mark.parametrize("factory", [history.IdleHistory, history.PackedHistory])
 def test_interruption_drops_partial_snapshot_without_changing_live_hook(factory, sample, monkeypatch, phase):
