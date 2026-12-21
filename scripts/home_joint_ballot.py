@@ -128,15 +128,33 @@ class NamedBallot:
         return (option_probabilities(r) for r in responses), 0
 
 
+_pointwise = weakref.WeakKeyDictionary()
+
+
+def install_pointwise(bindings):
+    """Pin known local forwards without accepting foreign overrides during scoring."""
+    if any("forward" in vars(m) or m in _pointwise for m, _ in bindings):
+        raise RuntimeError("layer already overridden")
+    for module, forward in bindings:
+        _pointwise[module] = weakref.ref(forward)
+        module.forward = forward
+
+
 @contextmanager
 def _forward(module, replacement):
-    if "forward" in vars(module):
+    previous = vars(module).get("forward")
+    known = _pointwise.get(module) if _pointwise else None
+    if (known is None and "forward" in vars(module)) or (
+            known is not None and (previous is None or known() is not previous)):
         raise RuntimeError("layer already overridden")
     module.forward = replacement
     try:
         yield
     finally:
-        del module.forward
+        if known is None:
+            del module.forward
+        else:
+            module.forward = previous
 
 
 def enable_gdn_inputs(adapters, *, paired=False):

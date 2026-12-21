@@ -1,0 +1,55 @@
+"""GB10 checks for the opt-in pointwise operators in the residential worker."""
+
+import unittest
+from types import SimpleNamespace
+
+
+class PointwiseTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        import torch
+
+        if not torch.cuda.is_available() or torch.cuda.get_device_name(0) != "NVIDIA GB10":
+            raise unittest.SkipTest("Requires the office GB10 runtime")
+        import cupy
+        from transformers.models.qwen3_5 import modeling_qwen3_5
+
+        from scripts import home_gb10_pointwise
+
+        cls.torch = torch
+        cls.qwen = modeling_qwen3_5
+        cls.device = torch.device("cuda", 0)
+        cls.ops = home_gb10_pointwise._Kernels(cupy, cls.device)
+
+    def test_gated_rms_matches_even_at_tiny_negative_activations(self):
+        torch = self.torch
+        generator = torch.Generator(device=self.device).manual_seed(2455)
+        with torch.inference_mode():
+            x = torch.randn((128, 128), device=self.device, dtype=torch.bfloat16, generator=generator)
+            gate = torch.randn(x.shape, device=self.device, dtype=x.dtype, generator=generator).mul_(32)
+            gate[:, :4] = torch.tensor([-88.5, -88.0, -87.5, -86.5], device=self.device)
+            w = torch.randn(128, device=self.device, generator=generator)
+            layer = SimpleNamespace(weight=w, variance_epsilon=1e-6)
+            expected = self.qwen.Qwen3_5RMSNormGated.forward(layer, x, gate)
+            actual = self.ops.norm(x, w, layer.variance_epsilon, gate)
+            self.assertTrue(torch.equal(expected.view(torch.int16), actual.view(torch.int16)))
+
+    def test_rms_and_product_across_worker_streams(self):
+        torch = self.torch
+        generator = torch.Generator(device=self.device).manual_seed(2456)
+        with torch.inference_mode():
+            layer = self.qwen.Qwen3_5RMSNorm(4096, eps=1e-6).to(self.device, dtype=torch.bfloat16)
+            layer.weight.normal_(generator=generator)
+            original = torch.cuda.current_stream()
+            for stream in (torch.cuda.Stream(), original):
+                stream.wait_stream(original)
+                with torch.cuda.stream(stream):
+                    x = torch.randn((2, 207, 4096), device=self.device, dtype=torch.bfloat16, generator=generator)
+                    actual = self.ops.norm(x, layer.weight, layer.eps)
+                    self.assertTrue(torch.equal(actual.view(torch.int16), layer(x).view(torch.int16)))
+                    a = torch.randn((7, 12288), device=self.device, dtype=torch.bfloat16, generator=generator)
+                    b = a.roll(5, dims=-1)
+                    a.mul_(32)
+                    expected = torch.nn.functional.silu(a) * b
+                    self.assertTrue(torch.equal(self.ops.multiply(a, b).view(torch.int16), expected.view(torch.int16)))
+                original.wait_stream(stream)

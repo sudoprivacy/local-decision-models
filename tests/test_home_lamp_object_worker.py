@@ -162,6 +162,22 @@ def test_joint_ballot_requires_named_review_and_keeps_the_base_profile_unchanged
     with pytest.raises(ValueError, match="booleans"):
         launch(**paired, paired_prefill=1)
     candidate = launch(**paired, paired_prefill=True)
+    assert launch(**paired, paired_prefill=True, gb10_pointwise=False) == candidate
+    with pytest.raises(ValueError, match="GB10 pointwise"):
+        launch(**paired, gb10_pointwise=True)
+    with pytest.raises(ValueError, match="booleans"):
+        launch(**paired, paired_prefill=True, gb10_pointwise=1)
+    with pytest.raises(ValueError, match="Missing task review module"):
+        launch(**paired, paired_prefill=True, gb10_pointwise=True)
+    (tmp_path / "home_gb10_pointwise.py").write_text("# cuda helper", encoding="utf-8")
+    fast = launch(**paired, paired_prefill=True, gb10_pointwise=True)
+    mount, = [x for x in fast if "home_gb10_pointwise" in x]
+    assert mount.endswith("dst=/app/home_gb10_pointwise.py,readonly")
+    index = fast.index(mount)
+    assert fast[index - 1] == "--mount"
+    del fast[index - 1:index + 1]
+    fast.remove("--gb10-pointwise")
+    assert fast == candidate
     candidate.remove("--paired-prefill")
     assert candidate == launch(**paired)
 

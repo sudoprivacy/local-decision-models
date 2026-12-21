@@ -1,0 +1,209 @@
+"""Opt-in pointwise CUDA kernels for the pinned residential Qwen3.5 GB10 worker.
+
+Only replace elementwise arithmetic. Keep the torch reduction, matmul shapes,
+adapter selection, input checks and both precision boundaries in gated RMSNorm.
+"""
+import hashlib
+from pathlib import Path
+
+import numpy as np
+import torch
+
+KERNELS = r"""
+typedef unsigned short Bf16;
+__device__ __forceinline__ float mul_ieee(float a, float b){
+    float c;
+    asm("mul.rn.f32 %0, %1, %2;" : "=f"(c) : "f"(a), "f"(b));
+    return c;
+}
+__device__ __forceinline__ float unpack(Bf16 v) {
+    return __uint_as_float(((unsigned)v) << 16);
+}
+__device__ __forceinline__ Bf16 cast(float x) {
+    unsigned v=__float_as_uint(x);
+    if ((v&0x7fffffffU)>0x7f800000U) return 0x7fff;
+    return ((v+0x7fffU+((v>>16)&1U))>>16);
+}
+extern "C" __global__ void squares(const Bf16 *x, float *y, int n) {
+    int i=blockDim.x*blockIdx.x+threadIdx.x;
+    if (i>=n) return;
+    float a=unpack(x[i]);
+    y[i]=mul_ieee(a,a);
+}
+extern "C" __global__ void apply(const Bf16 *x, const float* rs, const Bf16 *w, Bf16 *out, int width, int n) {
+    int i=blockDim.x*blockIdx.x+threadIdx.x;
+    if (i>=n) return;
+    float a=mul_ieee(unpack(x[i]),rs[i/width]);
+    out[i]=cast(mul_ieee(a,__fadd_rn(1.f,unpack(w[i%width]))));
+}
+extern "C" __global__ void gated(const Bf16 *x, const float* rs, const float *w, Bf16 *out, int width, int n, const Bf16 *g, const float* gate_table) {
+    int i=blockDim.x*blockIdx.x+threadIdx.x;
+    if (i>=n) return;
+    float a=unpack(cast(mul_ieee(unpack(x[i]),rs[i/width])));
+    float t=mul_ieee(a,w[i%width]);
+    float gate=gate_table[g[i]];
+    out[i]=cast(mul_ieee(t,gate));
+}
+extern "C" __global__ void product(const Bf16 *x, const Bf16 *w, Bf16 *out, int n, const Bf16* gate_table) {
+    int i=blockDim.x*blockIdx.x+threadIdx.x;
+    if (i>=n) return;
+    float gate=unpack(gate_table[x[i]]);
+    out[i]=cast(mul_ieee(unpack(w[i]),gate));
+}
+"""
+
+
+def _layout(x, device, dtype):
+    return (x.device == device and x.dtype == dtype and x.layout == torch.strided
+            and x.is_contiguous() and not x.is_neg() and not x.is_conj()
+            and 0 < x.numel() < 2**31)
+
+
+class _Kernels:
+    def __init__(self, cp, device):
+        self.device = device
+        self.cp = cp
+        self.stream_id = None
+        # Index by unsigned BF16 bits. Use torch's own evaluation of every SiLU
+        # input, once per worker. GDN takes FP32 SiLU, MLP rounds it to BF16.
+        grid = torch.arange(65536, device=device, dtype=torch.int32).to(torch.int16).view(torch.bfloat16)
+        self.full = torch.nn.functional.silu(grid.float())
+        self.rounded = torch.nn.functional.silu(grid)
+        self.module = cp.RawModule(code=KERNELS, options=("--std=c++17", "--ftz=false"))
+        self.squares, self.apply, self.gated, self.product = (
+            self.module.get_function(name) for name in ("squares", "apply", "gated", "product")
+        )
+
+    def launch(self, kernel, x, *args):
+        # The serial worker can borrow another thread for a paired score.
+        # The active torch stream, not the CuPy default, owns every buffer.
+        active = torch.cuda.current_stream(self.device)
+        if self.stream_id != active.cuda_stream:
+            self.stream = self.cp.cuda.Stream.from_external(active)
+            self.stream_id = active.cuda_stream
+        values = tuple(np.int32(v) if type(v) is int else np.uint64(v.data_ptr()) for v in (x, *args))
+        kernel(((x.numel() + 255) // 256,), (256,), values, stream=self.stream)
+
+    def norm(self, x, weight, eps, gate=None):
+        width = x.size(-1)
+        sq = torch.empty_like(x, dtype=torch.float32)
+        self.launch(self.squares, x, sq, x.numel())
+        inv = torch.rsqrt(sq.mean(-1, keepdim=True) + eps)
+        out = torch.empty_like(x)
+        if gate is None:
+            self.launch(self.apply, x, inv, weight, out, width, x.numel())
+        else:
+            self.launch(self.gated, x, inv, weight, out, width, x.numel(), gate, self.full)
+        return out
+
+    def multiply(self, x, y):
+        out = torch.empty_like(x)
+        self.launch(self.product, x, y, out, x.numel(), self.rounded)
+        return out
+
+
+def _wrap_norm(ops, layer, gated):
+    original = layer.forward
+    dtype = torch.float32 if gated else torch.bfloat16
+    width = 128 if gated else 4096
+
+    def forward(hidden_states, gate=None):
+        x = hidden_states
+        if (not torch.is_grad_enabled() and not layer.training
+                and x.ndim >= 2 and x.shape[-1] == width and layer.weight.shape == (width,)
+                and _layout(x, ops.device, torch.bfloat16) and _layout(layer.weight, ops.device, dtype)
+                and ((not gated and gate is None) or
+                     (gated and gate is not None and gate.shape == x.shape
+                      and _layout(gate, ops.device, torch.bfloat16)))):
+            eps = layer.variance_epsilon if gated else layer.eps
+            return ops.norm(x, layer.weight, eps, gate)
+        return original(x, gate) if gated else original(x)
+
+    return forward
+
+
+def _wrap_mlp(ops, layer):
+    original = layer.forward
+
+    def forward(x):
+        if torch.is_grad_enabled() or layer.training or not _layout(x, ops.device, torch.bfloat16):
+            return original(x)
+        a, b = layer.gate_proj(x), layer.up_proj(x)
+        if (a.shape == b.shape and _layout(a, ops.device, torch.bfloat16)
+                and _layout(b, ops.device, torch.bfloat16)):
+            return layer.down_proj(ops.multiply(a, b))
+        return layer.down_proj(layer.act_fn(a) * b)
+
+    return forward
+
+
+def _self_test(ops, block):
+    generator = torch.Generator(device=ops.device).manual_seed(2452)
+
+    def sample(width):
+        return torch.randn((37, width), dtype=torch.bfloat16, generator=generator, device=ops.device)
+
+    def check(native, actual):
+        if not torch.equal(native.view(torch.int16), actual.view(torch.int16)):
+            raise ValueError("GB10 startup comparison failed")
+
+    rms, gated = block.input_layernorm, block.linear_attn.norm
+    x, y, v = sample(4096), sample(128), sample(128)
+    v[0, :4] = torch.tensor([-88.5, -88, -87.5, -86.5], device=ops.device)
+    check(rms(x), ops.norm(x, rms.weight, rms.eps))
+    check(gated(y, v), ops.norm(y, gated.weight, gated.variance_epsilon, v))
+    a, b = sample(12288), sample(12288)
+    a.mul_(32)
+    check(block.mlp.act_fn(a) * b, ops.multiply(a, b))
+    check(block.mlp(x), _wrap_mlp(ops, block.mlp)(x))
+
+
+def _plan(ops, blocks, q, silu_type):
+    # Check all modules before mutating any of them. Pair scoring temporarily
+    # intercepts a subset of these same forwards and restores the exact callable.
+    bindings = []
+    for block in blocks:
+        for norm in (block.input_layernorm, block.post_attention_layernorm):
+            if type(norm) is not q.Qwen3_5RMSNorm or norm.weight.dtype != torch.bfloat16:
+                raise ValueError("Unexpected input or residual normalization")
+            bindings.append((norm, _wrap_norm(ops, norm, False)))
+        if hasattr(block, "linear_attn"):
+            n = block.linear_attn.norm
+            if type(n) is not q.Qwen3_5RMSNormGated or n.weight.dtype != torch.float32:
+                raise ValueError("Unexpected gated normalization")
+            bindings.append((n, _wrap_norm(ops, n, True)))
+        mlp = block.mlp
+        if (type(mlp) is not q.Qwen3_5MLP or type(mlp.act_fn) is not silu_type or "forward" in vars(mlp.act_fn)
+                or mlp.act_fn._forward_hooks or mlp.act_fn._forward_pre_hooks):
+            raise ValueError("Unexpected feed-forward activation")
+        bindings.append((mlp, _wrap_mlp(ops, mlp)))
+    if (len(bindings) != 120 or len({id(m) for m, _ in bindings}) != len(bindings)
+            or any(m.training or "forward" in vars(m) for m, _ in bindings)):
+        raise ValueError("Expected an unmodified residential decoder")
+    return bindings
+
+
+def enable_pointwise(adapters):
+    """Require the registered single-device inference profile before installing."""
+    import cupy
+    from compare_room_prefix import _SOURCE
+    from home_joint_ballot import install_pointwise
+    from transformers.activations import SiLUActivation
+    from transformers.models.qwen3_5 import modeling_qwen3_5 as q
+
+    model = adapters.model
+    if (not adapters.paired_prefill or model.training or torch.__version__ != "2.11.0+cu130"
+            or cupy.__version__ != "14.0.1" or hashlib.sha256(Path(q.__file__).read_bytes()).hexdigest() != _SOURCE):
+        raise ValueError("Unexpected pointwise inference profile")
+    blocks = model.get_base_model().model.language_model.layers
+    device = next(model.parameters()).device
+    if (device.type != "cuda" or device.index != 0 or torch.cuda.device_count() != 1
+            or torch.cuda.get_device_name(device) != "NVIDIA GB10"
+            or any(p.device != device for p in model.parameters())):
+        raise ValueError("Expected a single GB10 with a resident model")
+    with torch.cuda.device(device), torch.inference_mode():
+        ops = _Kernels(cupy, device)
+        bindings = _plan(ops, blocks, q, SiLUActivation)
+        _self_test(ops, next(b for b in blocks if hasattr(b, "linear_attn")))
+        torch.cuda.synchronize(device)
+    install_pointwise(bindings)
