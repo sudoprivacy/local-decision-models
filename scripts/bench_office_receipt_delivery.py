@@ -34,6 +34,7 @@ AGENT, THREAD, SESSION, MODEL = "fixture", "room", "desk", "fixture/model"
 # Coprime with the eight graph updates per group, to rotate snapshot boundaries.
 SNAPSHOT_INTERVAL = 13
 WAIT_MS = {"quick": 4, "overlap": 65, "before": 110, "edge": 145, "poll": 250, "short": 350}
+POLL_MS = {"first_read": 270, "after_first": 350, "second_read": 520, "third_read": 770}
 
 
 def pinned(path, expected):
@@ -178,7 +179,7 @@ async def transcript(env):
     )
 
 
-async def trial(env, index, mode, recorder=None, wait_ms=350):
+async def trial(env, index, mode, recorder=None, wait_ms=350, *, overlap_ack=False):
     from langchain_core.messages import AIMessage, HumanMessage
 
     mid = f"request-{index}"
@@ -187,7 +188,7 @@ async def trial(env, index, mode, recorder=None, wait_ms=350):
     # clear this object during the wait. Never reattach or extend the deadline.
     meter = env.owner._history if env.owner else None
     submissions = meter.submissions if meter else 0
-    if meter and (mode == "normal" or mode in WAIT_MS):
+    if meter and (mode == "normal" or mode in WAIT_MS or mode in POLL_MS):
         # Model an expired preparation, even if a previous trial just completed.
         meter.clear()
     before = await transcript(env)
@@ -198,18 +199,49 @@ async def trial(env, index, mode, recorder=None, wait_ms=350):
     ]
     if mode == "unmatched":
         pair[1].additional_kwargs["office_power_ack_for"] = "another-request"
-    await env.harness.aappend_messages(THREAD, pair)
-    env.length += 2
     worker = asyncio.get_running_loop().create_future()
-    assert receipt.offer(mid, "fixture", True, worker)
+    pending = None
+    if overlap_ack:
+        from moss_gateway.models import InboundMessage
+
+        manager = env.gateway.channel_manager
+        channel = env.gateway.dashboard_channel_id
+        key = manager.get_channel(channel).get_debounce_key(
+            InboundMessage(channel_id=channel, channel_type="dashboard", content=[],
+                           metadata={"session_key": SESSION, "thread_id": THREAD})
+        )
+        offered = asyncio.Event()
+
+        async def save_ack():
+            # The real dashboard starts waiting for readback as soon as the
+            # gateway accepts, while this session still owns the first write.
+            assert receipt.offer(mid, "fixture", True, worker)
+            offered.set()
+            await env.harness.aappend_messages(THREAD, pair)
+            assert not env.frames
+            return time.perf_counter_ns()
+
+        pending = asyncio.create_task(manager.run_in_session(channel, key, save_ack))
+        try:
+            await asyncio.wait_for(offered.wait(), 5)
+        except BaseException:
+            pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)
+            if not pending.cancelled():
+                pending.result()
+            raise
+    else:
+        await env.harness.aappend_messages(THREAD, pair)
+        assert receipt.offer(mid, "fixture", True, worker)
+    env.length += 2
     tasks = tuple(env.rc._deliveries)
     assert len(tasks) == 1
-    delay_ms = WAIT_MS.get(mode, wait_ms)
-    scheduled = time.perf_counter_ns() + delay_ms * 1_000_000
+    delay_ms = POLL_MS.get(mode, WAIT_MS.get(mode, wait_ms))
+    scheduled = (receipt._origin if overlap_ack else time.perf_counter_ns()) + delay_ms * 1_000_000
     # Windows timers can fire early. Use a bounded worker sleep for the
     # simulated device. Include event-loop wakeup slippage in the comparison.
     def ready():
-        time.sleep(delay_ms / 1000)
+        time.sleep(max(0, scheduled - time.perf_counter_ns()) / 1e9)
         return time.perf_counter_ns()
 
     ready_at = await asyncio.to_thread(ready)
@@ -221,6 +253,7 @@ async def trial(env, index, mode, recorder=None, wait_ms=350):
         recorder.start()
     start = time.perf_counter_ns()
     worker.set_result(mode != "unknown")
+    saved_at = await pending if pending else None
     await asyncio.wait_for(asyncio.gather(*tasks), 10)
     events = recorder.stop() if recorder else None
     delta = meter.hits - hits if meter else 0
@@ -246,7 +279,10 @@ async def trial(env, index, mode, recorder=None, wait_ms=350):
     assert frame["text"] == after[-1].content
     assert ("仍待核对" if mode == "unknown" else "已读回") in frame["text"]
     marks = receipt._times
+    if saved_at is not None:
+        assert saved_at <= arrival
     return dict(
+        ack_save=(saved_at - receipt._origin) / 1e6 if saved_at is not None else 0,
         spans=spans.measure(events, start, arrival) if recorder else None,
         total=(arrival - start) / 1e6,
         from_due=(arrival - scheduled) / 1e6,
@@ -274,11 +310,14 @@ async def run(args, root):
         results = {"normal": [], "reuse": [], "quick": [], "overlap": []}
         if getattr(args, "boundary", False):
             results.update({k: [] for k in WAIT_MS if k not in results})
+        if getattr(args, "cadence", False):
+            results.update({k: [] for k in POLL_MS})
+        overlap_ack = getattr(args, "overlap_ack", False)
         for i, mode in enumerate(
             ["warmup"] + list(results) * args.pairs + ["unknown", "unmatched", "revoked"]
         ):
             order = (0, 1) if (i + i // len(results)) % 2 == 0 else (1, 0)
-            rows = {k: await trial(sides[k], i, mode, recorder, args.wait_ms) for k in order}
+            rows = {k: await trial(sides[k], i, mode, recorder, args.wait_ms, overlap_ack=overlap_ack) for k in order}
             if mode not in ("revoked", "unmatched"):
                 assert rows[0]["text"] == rows[1]["text"]
             if mode in results:
@@ -306,7 +345,11 @@ async def run(args, root):
                 json.dumps(
                     dict(
                         mode=mode,
-                        wait_ms=WAIT_MS.get(mode, args.wait_ms),
+                        wait_ms=POLL_MS.get(mode, WAIT_MS.get(mode, args.wait_ms)),
+                        overlap_ack=overlap_ack,
+                        by_condition=[
+                            spans.summary([row[k]["spans"] for row in pairs]) for k in (0, 1)
+                        ] if recorder else None,
                         comparison="baseline_baseline"
                         if args.control
                         else ("baseline_pair" if args.prepare_pair else "baseline_candidate"),
@@ -315,11 +358,12 @@ async def run(args, root):
                         medians_ms=[
                             {
                                 f: round(statistics.median(pair[k][f] for pair in pairs), 2)
-                                for f in ("total", "history", "tail", "wakeup", "from_due", "resume")
+                                for f in ("ack_save", "total", "history", "tail", "wakeup", "from_due", "resume")
                             }
                             for k in (0, 1)
                         ],
                         faster=sum(b["total"] < a["total"] for a, b in pairs),
+                        faster_from_due=sum(b["from_due"] < a["from_due"] for a, b in pairs),
                         paired_saving_ms=round(
                             statistics.median(a["total"] - b["total"] for a, b in pairs), 2
                         ),
@@ -346,6 +390,11 @@ if __name__ == "__main__":
     parser.add_argument("--size", type=int, choices=(120, 1200, 2400), default=1200)
     parser.add_argument("--profile", action="store_true", help="Collect GC, commit and executor timing.")
     parser.add_argument("--boundary", action="store_true", help="Also sample around preparation and poll times.")
+    parser.add_argument("--cadence", action="store_true", help="Include the first three simulated lamp readbacks.")
+    parser.add_argument(
+        "--overlap-ack", action="store_true",
+        help="Save the provisional turn under its session lock while waiting.",
+    )
     parser.add_argument(
         "--wait-ms",
         type=int,

@@ -21,6 +21,7 @@ MAX_BYTES = 2 * 1024 * 1024
 MAX_AGE = 60.0
 PREPARE_DELAY = 0.05
 PAIR_DELAY = 0.125
+PAIR_AFTER_ACK = 0.325
 PREPARE_SLICE = 0.002
 SERDE_SHA = "daad0d87adccf5a2b135e9c10b2e85ac200dd5576a3b729a03caf90b727215c8"
 
@@ -314,9 +315,10 @@ class PackedHistory(IdleHistory):
     """
 
     _start_after = PREPARE_DELAY
+    _after_ack = 0.0
 
     @contextmanager
-    def during_readback(self, thread, result, *, timeout):
+    def during_readback(self, thread, result, *, timeout, accepted_ns=None):
         """Run optional work inside the existing owner session's ACK wait.
 
         Entry is after a committed dashboard turn and authenticated positive
@@ -328,6 +330,19 @@ class PackedHistory(IdleHistory):
                 or result.get_loop() is not loop or result.done() or timeout <= self._start_after):
             yield
             return
+        now = time.perf_counter()
+        earliest = now + self._start_after
+        if self._after_ack and accepted_ns is not None:
+            if type(accepted_ns) is not int or not 0 < accepted_ns <= time.perf_counter_ns():
+                yield
+                return
+            # The ACK turn may already have spent time saving history. The
+            # session reservation and the service ACK have different origins.
+            earliest = max(earliest, accepted_ns / 1_000_000_000 + self._after_ack)
+        delay = max(self._start_after, earliest - now)
+        if delay >= timeout:
+            yield
+            return
         with self._lock:
             eligible = self._slot is not None and self._slot[3] is None and not self._busy
             generation = self._generation
@@ -336,7 +351,6 @@ class PackedHistory(IdleHistory):
             return
         stop = Event()
         deadline = self._clock() + timeout
-        earliest = time.perf_counter() + self._start_after
 
         def finish(_):
             stop.set()
@@ -363,7 +377,7 @@ class PackedHistory(IdleHistory):
 
         # If the device is already responding, leave the event loop and workers
         # alone. Never delay the actual wait or extend the session reservation.
-        timer = loop.call_later(self._start_after, submit)
+        timer = loop.call_later(delay, submit)
         result.add_done_callback(finish)
         try:
             yield
@@ -389,9 +403,10 @@ class ReceiptPairHistory(PackedHistory):
     checkpoint and writes, and revalidates the bytes, policy and deadline.
     """
 
-    # Leave quick completions alone. A normal signed lamp's first live check
-    # starts 250 ms after ACK. This never changes that schedule or its timeout.
+    # Allow the 250 ms check and its response to finish, while retaining a
+    # minimum quiet interval after the session lock. Only preparation waits.
     _start_after = PAIR_DELAY
+    _after_ack = PAIR_AFTER_ACK
 
     def _prepare(self, base, raw, available):
         first = _idle_decode(base, raw, available)
@@ -494,7 +509,9 @@ class ReceiptHistory:
         if (self.matches(receipt) and self._history is not None
                 and self._history is getattr(self._codec, "office_history", None)
                 and receipt._session() is not None):
-            return self._history.during_readback(receipt.thread, result, timeout=timeout)
+            return self._history.during_readback(
+                receipt.thread, result, timeout=timeout, accepted_ns=receipt._origin
+            )
         return nullcontext()
 
 

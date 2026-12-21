@@ -490,6 +490,54 @@ def test_pair_does_not_compete_with_quick_results_or_leave_an_early_timer(sample
     asyncio.run(run())
 
 
+@pytest.mark.parametrize(("age_ms", "timeout", "delay_ms"), [
+    (0, 4, 325), (175, 4, 150), (240, 4, 125), (900, 4, 125),
+    (-10, 4, None), (0, 0.25, None), (175, 0.14, None),
+])
+def test_pair_discounts_elapsed_ack_turn_without_moving_result_or_expiry(
+    sample, monkeypatch, age_ms, timeout, delay_ms
+):
+    import asyncio
+    from types import SimpleNamespace
+
+    async def run():
+        h = history.ReceiptPairHistory("office")
+        fetch(h, *sample)
+        loop = asyncio.get_running_loop()
+        result = loop.create_future()
+        calls, submissions = [], []
+        stamp = [10.0]
+
+        def later(delay, callback):
+            handle = asyncio.Handle(callback, (), loop)
+            calls.append((delay, callback, handle))
+            return handle
+
+        clock = SimpleNamespace(perf_counter=lambda: stamp[0], perf_counter_ns=lambda: int(stamp[0] * 1e9),
+                                get_clock_info=lambda _: SimpleNamespace(resolution=0.015625))
+        with monkeypatch.context() as patch:
+            patch.setattr(history, "time", clock)
+            patch.setattr(loop, "call_later", later)
+            patch.setattr(loop, "run_in_executor", lambda *args: submissions.append(args))
+            accepted = clock.perf_counter_ns() - age_ms * 1_000_000
+            with h.during_readback("office", result, timeout=timeout, accepted_ns=accepted):
+                if delay_ms is None:
+                    assert not calls
+                else:
+                    assert len(calls) == 1 and calls[0][0] == pytest.approx(delay_ms / 1000)
+                    stamp[0] += (delay_ms - 1) / 1000
+                    calls[0][1]()  # a coarse Windows timer may return early
+                    assert len(calls) == 2 and not submissions
+                result.set_result(False)
+                stamp[0] += 1
+                if calls:
+                    calls[-1][1]()
+            assert result.result() is False and not submissions and not h.submissions
+            assert not calls or calls[-1][2].cancelled()
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("cancel", [False, True])
 def test_readback_completes_while_optional_work_is_parked(sample, monkeypatch, cancel):
     import asyncio
@@ -651,8 +699,12 @@ def test_receipt_detachment_and_rebinding(sample, monkeypatch, prepare_pair):
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("prepare_pair", [False, True])
-def test_receipt_wait_preserves_access_and_delivery_if_pinned_host_available(sample, prepare_pair):
+@pytest.mark.parametrize(("prepare_pair", "saved_ms", "expected_hits"), [
+    (False, 0, 1), (True, 0, 0), (True, 225, 1),
+])
+def test_receipt_wait_preserves_access_and_delivery_if_pinned_host_available(
+    sample, prepare_pair, saved_ms, expected_hits
+):
     import asyncio
     import os
     import time
@@ -690,7 +742,8 @@ def test_receipt_wait_preserves_access_and_delivery_if_pinned_host_available(sam
             delivered.append(text)
 
         r._deliver = deliver
-        r._origin = time.perf_counter_ns()
+        # Hold worker time fixed, varying only time spent saving the ACK.
+        r._origin = time.perf_counter_ns() - saved_ms * 1_000_000
         r._times = {}
         enabled = isinstance(owner, history.ReceiptHistory)
         if enabled:
@@ -702,7 +755,8 @@ def test_receipt_wait_preserves_access_and_delivery_if_pinned_host_available(sam
         await r._complete("lamp", True, result, "key")
         assert result.result() is verified and len(delivered) == 1
         if enabled:
-            assert fetch(h, *sample) == sample[0].loads_typed(sample[1]) and h.hits == 1
+            assert fetch(h, *sample) == sample[0].loads_typed(sample[1])
+            assert h.hits == h.submissions == expected_hits
             owner.close()
             assert saver.codec.office_history is None
         return delivered
