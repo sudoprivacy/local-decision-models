@@ -236,7 +236,7 @@ def summarize(captures):
     return result
 
 
-def _signed_turn(row):
+def _signed_turn(row, *, ack_only=False):
     """One verified, same-host browser turn with a signed pre-command sample."""
     dom = row["dom"]
     if (any(row.get(k) is not True for k in (
@@ -246,9 +246,13 @@ def _signed_turn(row):
             or dom.get("visible") != "visible" or dom.get("visibleEnd") != "visible"):
         raise ValueError("missing verified lamp delivery")
     send, ack, observed = (_ms(row, key) for key in ("send", "ack", "observed"))
-    receipt, provisional, final = (_ms(dom, k) for k in ("receiptPaint", "provisionalPaint", "finalPaint"))
+    # An older capture can lack the first receipt paint. It can still
+    # substantiate the gateway budget. Never infer a paint from insertion.
+    receipt = None if ack_only and "receiptPaint" not in dom else _ms(dom, "receiptPaint")
+    provisional, final = (_ms(dom, k) for k in ("provisionalPaint", "finalPaint"))
     push = _ms(row["ws"], "final_push")
-    if not (receipt <= final and send <= ack <= observed <= push <= final and ack <= provisional <= final):
+    if ((receipt is not None and receipt > final)
+            or not (send <= ack <= observed <= push <= final and ack <= provisional <= final)):
         raise ValueError("out-of-order delivery")
 
     # A transient status may be replaced by the persisted provisional
@@ -556,11 +560,79 @@ def _device_line(row):
     }
 
 
-def signed_pairs(captures):
+def _ack_budget(rows, *, deadline=800):
+    """Compare observed paths, and estimate one stage at a time against faster turns.
+
+    Model and control have distinct timers. The control timer stops at the
+    plugin, slightly after gateway reply. The residual is therefore only a
+    difference of durations, never a measured network or scheduler interval.
+    """
+    under, missed = [], []
+    for ack, parts in rows:
+        control = parts["plugin_submit_to_ack"]
+        exchange = parts["write_round_trip"]
+        models = parts["model_requests"]
+        record = {
+            "key_to_ack": ack,
+            "key_to_send": ack - exchange,
+            "model_requests": models,
+            "scene_request": parts["scene_request"],
+            "room_request": parts["room_request"],
+            "room_read": parts["room_read"],
+            "control_before_or_after_exchange": control - exchange,
+            "live_recheck": parts["live_recheck"],
+            "write_round_trip": exchange,
+            "plugin_submit_to_ack_header": control,
+            "ack_minus_models_and_control": ack - models - control,
+            "ack_to_change": parts["change_delay"],
+        }
+        (under if ack < deadline else missed).append(record)
+
+    def cohort(group):
+        return {
+            "turns": len(group),
+            "ms": {k: _distribution(r[k] for r in group) for k in group[0]} if group else None,
+            "room_read_no_longer_than_scene": sum(r["room_read"] <= r["scene_request"] for r in group),
+        }
+
+    # These are separate what-ifs. They overlap and cannot be added. Ignore
+    # the initial room read, which can be hidden by the scene request.
+    cases = {}
+    if under and missed:
+        for name in ("scene_request", "room_request", "model_requests", "write_round_trip",
+                     "live_recheck", "control_before_or_after_exchange", "plugin_submit_to_ack_header"):
+            baseline = median(r[name] for r in under)
+            possible = 0
+            for r in missed:
+                saving = max(0, r[name] - baseline)
+                # With aligned starts the parallel room read sets a floor on
+                # the first stage. The second model request needs both.
+                if name == "scene_request":
+                    saving = min(saving, max(0, r[name] - r["room_read"]))
+                elif name == "model_requests" and saving:
+                    # Reduce the two calls proportionally. Only the first
+                    # overlaps the room read. Neither grows in this estimate.
+                    scene = r["scene_request"]
+                    reduced_scene = scene * baseline / r[name]
+                    overlap_lost = min(scene, r["room_read"]) - min(reduced_scene, r["room_read"])
+                    saving -= overlap_lost
+                possible += r["key_to_ack"] - saving < deadline
+            cases[name] = {"reference_ms": baseline, "estimated_extra_under_deadline": possible}
+    return {
+        "deadline_ms": deadline,
+        "under": cohort(under),
+        "at_or_above": cohort(missed),
+        "already_late_before_send": sum(r["key_to_send"] >= deadline for r in missed),
+        "single_stage_estimates": cases or None,
+    }
+
+
+def signed_pairs(captures, *, ack_only=False):
     """Report only complete on/restore pairs, with no identifiers or message content."""
     rows = []
     delivery = []
     timing_lines = []
+    budgets = []
     control = []
     intervals = []
     poll_groups = []
@@ -583,7 +655,7 @@ def signed_pairs(captures):
             timing_lines.extend(_device_line(r) for r in records)
         for row in records:
             clock = _ms(row, "clock")
-            measured, reads = _signed_turn(row)
+            measured, reads = _signed_turn(row, ack_only=ack_only)
             paths = _read_paths(row, reads)
             read_paths.extend(paths)
             if len(reads) > 1 and paths:
@@ -591,6 +663,10 @@ def signed_pairs(captures):
             parts = _signed_control(row)
             if parts is not None:
                 control.append(parts)
+            if ack_only:
+                if parts is None:
+                    raise ValueError("missing signed control timing")
+                budgets.append((measured["key_to_ack"], dict(parts, change_delay=measured["ack_to_changed_read"])))
             phases = _receipt_delivery(row)
             if phases is not None:
                 delivery.append(phases)
@@ -608,6 +684,8 @@ def signed_pairs(captures):
         raise ValueError("overlapping or repeated turns")
     if not rows:
         raise ValueError("missing power pairs")
+    if ack_only:
+        return _ack_budget(budgets)
     poll_counts = [len(group) for group in poll_groups]
     return {
         "device_timing_line": {
@@ -645,12 +723,16 @@ def signed_pairs(captures):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("captures", type=Path, nargs="+")
-    parser.add_argument("--signed-pairs", action="store_true",
-                        help="compare verified on/restore turns using signed baselines and owner pushes")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--ack-budget", action="store_true",
+                      help="split verified pairs around the 800 ms gateway budget, including legacy receipt captures")
+    mode.add_argument("--signed-pairs", action="store_true",
+                      help="compare verified on/restore turns using signed baselines and owner pushes")
     args = parser.parse_args()
     try:
         report = signed_pairs if args.signed_pairs else summarize
-        result = report(json.loads(p.read_bytes()) for p in args.captures)
+        captures = (json.loads(p.read_bytes()) for p in args.captures)
+        result = signed_pairs(captures, ack_only=True) if args.ack_budget else report(captures)
     except (AttributeError, OSError, ValueError, KeyError, TypeError):
         parser.error("expected complete same-host office timing captures")
     print(json.dumps(result, indent=2))

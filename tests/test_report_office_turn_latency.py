@@ -668,3 +668,88 @@ def test_early_poll_cost_counts_busy_time_per_turn_and_keeps_zero_gap():
     assert result["stale_read_ms"] == {"median": 95, "p90": 110}
     assert result["gap_to_next_read_ms"] == {"median": 110, "p90": 220}
     assert result["shortest_gap_ms"] == 0
+
+
+def test_ack_only_uses_real_exchange_and_an_exclusive_deadline():
+    pair = signed_control_pair()
+    first, second = pair["records"]
+    # The second turn sends exactly as early. Its reply arrives one ms later.
+    second["metrics"]["control_to_ack"] += 1
+    result = signed_pairs([pair], ack_only=True)
+    assert result["under"]["turns"] == result["at_or_above"]["turns"] == 1
+    assert result["under"]["ms"]["key_to_ack"]["median"] == 799
+    assert result["at_or_above"]["ms"]["key_to_ack"]["median"] == 800
+    assert result["already_late_before_send"] == 0
+    assert result["at_or_above"]["ms"]["key_to_send"]["median"] == 770
+    assert result["under"]["ms"]["control_before_or_after_exchange"]["median"] == 140
+    assert result["under"]["ms"]["ack_minus_models_and_control"]["median"] == 178
+    assert result["single_stage_estimates"]["write_round_trip"] == {
+        "reference_ms": 29, "estimated_extra_under_deadline": 1,
+    }
+    assert result["single_stage_estimates"]["model_requests"]["estimated_extra_under_deadline"] == 0
+    assert "never export a turn" not in json.dumps(result)
+
+
+def test_ack_report_respects_the_parallel_room_read_and_late_send():
+    pair = signed_control_pair()
+    first, second = pair["records"]
+    second.update(send=800, ack=820)
+    second["trace"][2][0] = 820
+    second["metrics"].update(room_read=238, scene_catalog=240)
+    result = signed_pairs([pair], ack_only=True)
+    assert result["already_late_before_send"] == 1
+    assert result["single_stage_estimates"]["scene_request"]["estimated_extra_under_deadline"] == 0
+    # Proportional shortening saves ~26 ms on the second request and
+    # only 2 ms on the first. This can cover 20 ms of excess but not 30.
+    assert result["single_stage_estimates"]["model_requests"]["estimated_extra_under_deadline"] == 1
+    second["ack"] = second["trace"][2][0] = 830
+    result = signed_pairs([pair], ack_only=True)
+    assert result["single_stage_estimates"]["model_requests"]["estimated_extra_under_deadline"] == 0
+    assert result["single_stage_estimates"]["write_round_trip"]["estimated_extra_under_deadline"] == 0
+    second["metrics"]["room_read"] = 104
+    assert signed_pairs([pair], ack_only=True)["single_stage_estimates"]["model_requests"] == {
+        "reference_ms": 452, "estimated_extra_under_deadline": 1,
+    }
+
+
+def test_ack_budget_legacy_pair_never_infers_missing_paint(tmp_path, monkeypatch, capsys):
+    pair = signed_control_pair()
+    first, second = pair["records"]
+    del first["dom"]["receiptPaint"]
+    with pytest.raises(KeyError):
+        signed_pairs([pair])
+    path = tmp_path / "private.json"
+    path.write_text(json.dumps(pair))
+    monkeypatch.setattr(sys, "argv", ["report", "--ack-budget", str(path)])
+    main()
+    report = json.loads(capsys.readouterr().out)
+    assert report["under"]["turns"] == 1 and "key_to_receipt" not in report["under"]["ms"]
+    with pytest.raises(ValueError):
+        signed_pairs([pair, pair], ack_only=True)
+    first["dom"]["receiptPaint"] = False
+    with pytest.raises(ValueError):
+        signed_pairs([pair], ack_only=True)
+
+
+@pytest.mark.parametrize("change", [
+    lambda pair: pair.update(restored=False),
+    lambda pair: pair["records"][0].pop("metrics"),
+    lambda pair: pair["records"][1].update(state_verified=False),
+    lambda pair: pair["records"][0]["trace"][2].__setitem__(0, 0),
+    lambda pair: pair["records"][1].update(correlated_id=False),
+    lambda pair: pair["records"][0]["dom"].update(failed=True),
+])
+def test_ack_budget_needs_complete_verified_control_evidence(change):
+    pair = signed_control_pair()
+    change(pair)
+    with pytest.raises(ValueError):
+        signed_pairs([pair], ack_only=True)
+
+
+def test_ack_budget_no_surrogate_fast_group():
+    pair = signed_control_pair()
+    first = pair["records"][0]
+    first["ack"] = first["trace"][2][0] = 810
+    result = signed_pairs([pair], ack_only=True)
+    assert result["under"] == {"turns": 0, "ms": None, "room_read_no_longer_than_scene": 0}
+    assert result["single_stage_estimates"] is None
