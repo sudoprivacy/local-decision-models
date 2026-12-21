@@ -128,6 +128,70 @@ class NamedBallot:
         return (option_probabilities(r) for r in responses), 0
 
 
+class GroupBallot:
+    """Score the two lamp membership rows alongside the group class and direction.
+
+    This object lives in one selection only. The class still decides whether
+    membership is read at all. Neither head can bypass the final scope review.
+    """
+
+    @staticmethod
+    def _key(specs):
+        return tuple((state, q, tuple(options.items())) for state, q, options in specs)
+
+    @classmethod
+    def prepare(cls, text, devices, first, second):
+        from home_lamp_relation import relation_questions
+        from home_room_selection import (
+            group_device_class_question,
+            lamp_direction_question,
+            lamp_relation_inputs,
+        )
+
+        # The same callback is used for the independent family review.
+        if cls._key((first, second)) != cls._key((group_device_class_question(text), lamp_direction_question(text))):
+            return None
+        lamps = [d for d in devices if d["product_type"] == 3]
+        names = [d.get("display_name", d["label"]) for d in lamps]
+        if len(names) != 4 or len(set(names)) != 4 or len({d["label"] for d in lamps}) != 4:
+            return None
+        bound = [name for name, d in zip(names, lamps, strict=True) if d.get("demo_lamp") is True]
+        display, refs = lamp_relation_inputs(names, bound[0] if len(bound) == 1 else None)
+        if refs is None:
+            return None
+        return cls((first, second), relation_questions(text, display, refs))
+
+    def __init__(self, specs, questions):
+        from copy import deepcopy
+
+        self.specs = specs
+        self.questions = questions
+        self.key = deepcopy(self._key(questions))
+        self.responses = self.pending = None
+
+    def run(self, scorer, rows, score):
+        if len(rows) != 2 or self.responses is not None:
+            raise ValueError("expected one full lamp group ballot")
+        other = [(state, {"question": q, "options": list(opts.values())}) for state, q, opts in self.specs]
+        first, self.responses, cost = _score_roles(
+            scorer.engine, scorer.room_adapters, rows, other, score, ("member", "default"))
+        return first, cost
+
+    def score(self, scorer):
+        from home_target_score import option_probabilities
+
+        self.pending, cost = scorer.option_votes(self.questions, "member", ballot=self)
+        votes = (scorer.winning_action(option_probabilities(r), list(spec[2]), 0)
+                 for r, spec in zip(self.responses, self.specs, strict=True))
+        return votes, cost
+
+    def consume(self, questions):
+        pending, self.pending = self.pending, None
+        if pending is None or self._key(questions) != self.key:
+            raise ValueError("group member ballot changed or already consumed")
+        return pending, 0
+
+
 _pointwise = weakref.WeakKeyDictionary()
 
 

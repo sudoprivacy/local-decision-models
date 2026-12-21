@@ -22,6 +22,95 @@ def test_ballot_is_bound_to_one_ordered_direction_and_consumed_once(monkeypatch)
     assert joint.NamedBallot("关闭阅读灯", False).consume(dummy, ballot.specs) is None
 
 
+def group_devices():
+    return [{"product_type": 3, "label": f"L{i}", "display_name": name, "demo_lamp": i == 2}
+            for i, name in enumerate(("灯带1", "灯带2", "筒灯", "阅读灯"))]
+
+
+def test_group_ballot_binds_role_order_inventory_and_one_use():
+    from home_room_selection import group_device_class_question, lamp_direction_question
+
+    raw = "  只关两根灯带  "
+    first, second = group_device_class_question(raw), lamp_direction_question(raw)
+    devices = group_devices()
+    prepare = joint.GroupBallot.prepare
+    assert prepare(raw, devices[:3], first, second) is None
+    assert prepare(raw, devices[:3] + [devices[0]], first, second) is None
+    assert prepare(raw, devices, first, lamp_direction_question(raw.strip())) is None
+    assert prepare(raw, devices, (*first[:2], dict(reversed(first[2].items()))), second) is None
+    ballot = prepare(raw, devices, first, second)
+    assert ballot.questions[0][0]["已登记灯具"][2] == "筒灯（办公室演示灯）"
+    ballot.pending = iter(("all",))
+    reordered = prepare(raw, devices[::-1], first, second)
+    with pytest.raises(ValueError):
+        ballot.consume(reordered.questions)
+    with pytest.raises(ValueError):
+        ballot.consume(ballot.questions)
+
+
+@pytest.mark.parametrize(("enabled", "category", "review", "action"), [
+    (False, "lamp", "exact", "turn_off"),
+    (True, "lamp", "exact", "turn_off"),
+    (True, "lamp", "different", "clarify"),
+    (True, "other", None, "clarify"),
+    (True, "tie", None, "clarify"),
+])
+def test_group_ballot_keeps_class_family_and_exact_review(monkeypatch, enabled, category, review, action):
+    from home_decision_provider import Scorer
+    from home_room_selection import select_power_group
+
+    raw = "  把灯带都关上吧  "
+    snapshot = dict(devices=group_devices(), observed_at="fixture", completed_power_changes=[], latest_change=None)
+    scorer = Scorer.__new__(Scorer)
+    scorer.args = SimpleNamespace(joint_group_power=enabled, batch_group_direction=True,
+                                  relation_members=True, member_adapter="test", score_request_purpose=True)
+    scorer.power_veto = None
+    scorer.ensure_loaded = lambda: None
+    scorer.room_adapters = SimpleNamespace(select=lambda _: None)
+    scorer.engine = SimpleNamespace(template=SimpleNamespace(truncation_strategy="prior"))
+    calls = []
+
+    def route(text, room, *args, direction_pair, member_batch, use_member_direction, **kwargs):
+        def verify(state, question, choices):
+            calls.append("verify")
+            assert state["员工原话"] == raw and state["将被操作的全部设备"] == ["灯带1", "灯带2"]
+            return review, 3
+
+        return select_power_group(text, room, verify, member_batch=member_batch,
+                                  use_member_direction=use_member_direction, direction_pair=direction_pair)
+
+    def rows(engine, specs):
+        assert len(specs) == 2 and all(s["员工原话"] == raw for s, _ in specs)
+        if "已登记灯具" in specs[0][0]:
+            calls.append("members")
+            # The second row is deliberately invalid. "all" needs no reference.
+            return [[1, 0, 0, 0], None], 8
+        if "同类灯" in specs[0][0]:
+            calls.append("family")
+            return [[1, 0], [0, 1]], 5
+        calls.append("class")
+        if category == "tie":
+            return [[0.5, 0.5, 0, 0, 0], None], 7
+        if category == "other":
+            return [[0, 0, 0, 0, 1], None], 7
+        return [[1, 0, 0, 0, 0], [0, 1, 0]], 7
+
+    def both(engine, adapters, left, right, score, roles):
+        assert roles == ("member", "default") and engine.template.truncation_strategy == "raise"
+        return score(engine, left)[0], score(engine, right)[0], 10
+
+    monkeypatch.setattr("home_room_request_purpose.select_purpose_action", route)
+    monkeypatch.setattr("home_target_score.score_option_rows", rows)
+    monkeypatch.setattr("home_target_score.option_probabilities", lambda x: x)
+    monkeypatch.setattr(joint, "_score_roles", both)
+    advice = scorer.observed_room(raw, snapshot)
+    assert advice["action"] == action and not advice["executed"]
+    assert advice["inference_ms"] == (10 if enabled else 15) + (8 if review else 0)
+    assert calls == (["members", "class"] if enabled else ["class", "members"]) + (
+        ["family", "verify"] if review else [])
+    assert scorer.engine.template.truncation_strategy == "prior"
+
+
 @pytest.fixture
 def torch_cpu(monkeypatch):
     import torch
@@ -124,6 +213,20 @@ def test_tiny_paired_forward_matches_both_independent_adapter_passes(torch_cpu):
         a, b, elapsed = joint.score_pair(engine, adapters, left, right, score)
         assert (a, b) == (first, second) and elapsed > 0
         check_idle(layers, adapters)
+
+
+def test_group_two_by_two_prefill_keeps_each_readout_and_adapter(torch_cpu):
+    engine, adapters, left, right, score, layers = tiny_model(torch_cpu)
+    right.pop()
+    first = score(engine, left)[0]
+    adapters.select("default")
+    second = score(engine, right)[0]
+    adapters.select("member")
+    a, b, elapsed = joint._score_roles(engine, adapters, left, right, score, ("member", "default"))
+    assert (a, b) == (first, second) and elapsed > 0
+    check_idle(layers, adapters)
+    with pytest.raises(ValueError, match="named lamp ballot"):
+        joint.score_pair(engine, adapters, left, right, score)
 
 
 @pytest.mark.parametrize("fault", ["member", "default", "interrupt", "short", "shape"])

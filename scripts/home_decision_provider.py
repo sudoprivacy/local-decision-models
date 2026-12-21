@@ -756,6 +756,7 @@ class Scorer:
         named_review = None
         open_votes = None
         opening_scope = None
+        group_scope = None
         lamp_objects = getattr(self, "lamp_object_models", None)
         mentions = []
         active_pair = None
@@ -809,6 +810,20 @@ class Scorer:
                     votes, open_votes = open_votes, None
                     return votes, 0
             votes, cost = self.kelvin_votes(first, second)
+            elapsed += cost
+            return votes, cost
+
+        def group_paired(first, second):
+            nonlocal elapsed, group_scope
+            if (not getattr(args, "joint_group_power", False) or opening_scope is not None
+                    or group_scope is not None):
+                return paired(first, second)
+            from home_joint_ballot import GroupBallot
+
+            group_scope = GroupBallot.prepare(text, snapshot["devices"], first, second)
+            if group_scope is None:
+                return paired(first, second)
+            votes, cost = group_scope.score(self)
             elapsed += cost
             return votes, cost
 
@@ -878,6 +893,8 @@ class Scorer:
                          if row["product_type"] == 3 and row.get("demo_lamp") is True]
                 demo_name = bound[0] if len(bound) == 1 else None
                 scope_votes = partial(member_votes, opening=opening, **options) if opening or joint else member_votes
+                if direction is not None and group_scope is not None and not (opening or joint):
+                    scope_votes = group_scope.consume
                 return lamp_relation_vote(raw, names, scope_votes, choose_direction, demo_name=demo_name,
                                           defer_reference=getattr(self.args, "defer_lamp_reference", False))
             if getattr(self.args, "scope_only_members", False):
@@ -938,7 +955,7 @@ class Scorer:
                                         partial(choose, purpose=True) if getattr(args, "purpose_adapter", None) else None),
                         choose_pair=paired if getattr(args, "batch_kelvin_roles", False) else None,
                         group_pair=paired if getattr(args, "batch_group_class", False) else None,
-                        direction_pair=paired if getattr(args, "batch_group_direction", False) else None,
+                        direction_pair=group_paired if getattr(args, "batch_group_direction", False) else None,
                         ground_panel=getattr(args, "ground_room_panel", False),
                         lamp_members=getattr(args, "score_lamp_members", False),
                         review_inventory=getattr(args, "review_room_inventory", False),
@@ -1402,6 +1419,8 @@ def main():
                         help="Batch power direction with both confirmations for a named, unlit lamp.")
     parser.add_argument("--joint-named-power", action="store_true",
                         help="Experimentally share unadapted MLPs for named single-lamp votes.")
+    parser.add_argument("--joint-group-power", action="store_true",
+                        help="Experimentally pair group class and direction with full lamp membership votes.")
     parser.add_argument("--joint-scene-purpose", action="store_true",
                         help="Pair scene intent and request purpose on correlated office model calls.")
     parser.add_argument("--gb10-pointwise", action="store_true",
@@ -1465,6 +1484,8 @@ def main():
         parser.error("--batch-named-open requires --batch-kelvin-roles and --named-lamp-review")
     if args.joint_named_power and not (args.batch_named_open and args.relation_members and not args.defer_lamp_reference):
         parser.error("--joint-named-power requires named opening and full relation ballots")
+    if args.joint_group_power and not (args.joint_named_power and args.batch_group_direction and args.paired_prefill):
+        parser.error("--joint-group-power requires paired prefill, joint named power and batched group direction")
     if args.joint_scene_purpose and not (args.joint_named_power and args.named_lamp_review and args.power_veto
                                          and args.scene_intent_adapter and args.purpose_adapter):
         parser.error("--joint-scene-purpose requires both adapters and complete named lamp review")

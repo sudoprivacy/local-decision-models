@@ -141,14 +141,20 @@ def review_unclear_direction(text, direction, elapsed, paired):
     return "unclear", elapsed + cost
 
 
-def lamp_relation_vote(text, names, batch, choose, *, demo_name=None, defer_reference=False):
-    from home_lamp_relation import reference_options, relation_questions, resolve
+def lamp_relation_inputs(names, demo_name):
+    from home_lamp_relation import reference_options
 
     # Keep canonical binding names for resolution; expose the registered role
     # in the two model questions that have no access to the full room snapshot.
     display = {name: (f"{name}（办公室演示灯）" if name == demo_name else name) for name in names}
     descriptions = [display[name] for name in names]
-    references = reference_options(names, display=display)
+    return descriptions, reference_options(names, display=display)
+
+
+def lamp_relation_vote(text, names, batch, choose, *, demo_name=None, defer_reference=False):
+    from home_lamp_relation import relation_questions, resolve
+
+    descriptions, references = lamp_relation_inputs(names, demo_name)
     if references is None:
         return lamp_scope_vote(text, descriptions, batch, choose)
     questions = relation_questions(text, descriptions, references)
