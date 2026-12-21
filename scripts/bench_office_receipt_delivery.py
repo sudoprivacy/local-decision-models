@@ -243,7 +243,10 @@ async def trial(env, index, mode):
 async def run(args, root):
     memory, versions = load_versions(args)
     with ExitStack() as stack:
-        sides = [await fixture(root / str(k), stack, memory, v, k, args.size) for k, v in enumerate(versions)]
+        sides = [
+            await fixture(root / str(k), stack, memory, versions[variant], variant, args.size)
+            for k, variant in enumerate((0, 0 if args.control else 1))
+        ]
         results = {"normal": [], "reuse": [], "quick": [], "overlap": []}
         for i, mode in enumerate(
             ["warmup"] + list(results) * args.pairs + ["unknown", "unmatched", "revoked"]
@@ -259,6 +262,7 @@ async def run(args, root):
                 json.dumps(
                     dict(
                         mode=mode,
+                        comparison="baseline_baseline" if args.control else "baseline_candidate",
                         pairs=len(pairs),
                         seed=args.size,
                         medians_ms=[
@@ -290,6 +294,11 @@ if __name__ == "__main__":
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--pairs", type=int, choices=range(1, 31), default=13)
     parser.add_argument("--size", type=int, choices=(120, 1200, 2400), default=1200)
+    parser.add_argument(
+        "--control",
+        action="store_true",
+        help="Use the original handler for both sides to measure run-to-run variation.",
+    )
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp:
         os.environ.update(
