@@ -1,6 +1,6 @@
 """Opt-in CUDA kernels for the pinned residential Qwen3.5 GB10 worker.
 
-Keep the torch reduction, matmul shapes, adapter selection, input checks and
+Keep the reduction order, matmul shapes, adapter selection, input checks and
 both precision boundaries in gated RMSNorm. Causal convolution is a separate
 opt-in and uses the same BF16 SiLU table as the feed-forward path.
 """
@@ -70,6 +70,77 @@ extern "C" __global__ void causal_silu(const Bf16 *x, const Bf16 *w, Bf16 *out, 
 """
 
 
+# Each lane sums groups of four FP32 squares in strided order, then
+# combines its four accumulators before the warp reduction. The 128-wide
+# gate also rounds the normalized value to BF16 before applying its weight.
+ROW_NORMS = r"""
+__device__ __forceinline__ float norm_reduce(float t) {
+    #pragma unroll
+    for (int i=16; i>0; i>>=1) t=__fadd_rn(t,__shfl_down_sync(0xffffffff,t,i));
+    return __shfl_sync(0xffffffff,t,0);
+}
+extern "C" __global__ void gate_row(const Bf16 *x, const float *w, Bf16 *out, const Bf16 *g, const float* gate_table, float eps, int n) {
+    int row=blockIdx.x*8+threadIdx.x/32, lane=threadIdx.x%32;
+    if(row>=n)return;
+    int i=128*row+lane*4;
+    float t=0.f;
+    float a[4];
+    #pragma unroll
+    for(int j=0;j<4;++j){
+        a[j]=unpack(x[i+j]);
+        t=__fadd_rn(t,mul_ieee(a[j],a[j]));
+    }
+    float rs=rsqrtf(__fadd_rn(mul_ieee(norm_reduce(t),1.f/128),eps));
+    #pragma unroll
+    for(int j=0;j<4;++j){
+        float v=unpack(cast(mul_ieee(a[j],rs)));
+        out[i+j]=cast(mul_ieee(mul_ieee(v,w[lane*4+j]),gate_table[g[i+j]]));
+    }
+}
+extern "C" __global__ void norm_row(const Bf16 *x, const Bf16 *w, Bf16 *out, float eps, int n) {
+    int row=blockIdx.x*4+threadIdx.x/32, lane=threadIdx.x%32;
+    if(row>=n)return;
+    const auto* src=reinterpret_cast<const uint2*>(x)+1024*row+lane;
+    const auto* weight=reinterpret_cast<const uint2*>(w)+lane;
+    auto* dst=reinterpret_cast<uint2*>(out)+1024*row+lane;
+    float sums[4]={};
+    #pragma unroll 4
+    for(int j=0;j<32;++j){
+        uint2 a=src[j*32];
+        #pragma unroll
+        for(int k=0;k<4;++k){
+            float v=unpack(reinterpret_cast<const Bf16*>(&a)[k]);
+            sums[k]=__fadd_rn(sums[k],mul_ieee(v,v));
+        }
+    }
+    float t=__fadd_rn(__fadd_rn(__fadd_rn(sums[0],sums[1]),sums[2]),sums[3]);
+    float rs=rsqrtf(__fadd_rn(mul_ieee(norm_reduce(t),1.f/4096),eps));
+    #pragma unroll 4
+    for(int j=0;j<32;++j){
+        uint2 a=src[j*32],b=weight[j*32],z;
+        #pragma unroll
+        for(int k=0;k<4;++k){
+            float v=unpack(reinterpret_cast<const Bf16*>(&a)[k]);
+            float wt=unpack(reinterpret_cast<const Bf16*>(&b)[k]);
+            reinterpret_cast<Bf16*>(&z)[k]=cast(mul_ieee(mul_ieee(v,rs),__fadd_rn(1.f,wt)));
+        }
+        dst[j*32]=z;
+    }
+}
+"""
+
+
+def _row_eligible(x, weight, gate):
+    # The FP32 mean uses a different reduction tree for short inputs.
+    # Only handle inference shapes tested against this exact GB10 build.
+    if not torch.is_inference_mode_enabled() or torch.is_autocast_enabled():
+        return False
+    if gate is None:
+        return (x.size(-1) == 4096 and 16 <= x.numel() // 4096 <= 2048
+                and x.data_ptr() % 8 == 0 and weight.data_ptr() % 8 == 0)
+    return x.size(-1) == 128 and 16 <= x.numel() // 128 <= 32768
+
+
 def _layout(x, device, dtype):
     return (x.device == device and x.dtype == dtype and x.layout == torch.strided
             and x.is_contiguous() and not x.is_neg() and not x.is_conj()
@@ -77,7 +148,7 @@ def _layout(x, device, dtype):
 
 
 class _Kernels:
-    def __init__(self, cp, device):
+    def __init__(self, cp, device, *, row_norms=False):
         self.device = device
         self.cp = cp
         self.stream_id = None
@@ -86,22 +157,47 @@ class _Kernels:
         grid = torch.arange(65536, device=device, dtype=torch.int32).to(torch.int16).view(torch.bfloat16)
         self.full = torch.nn.functional.silu(grid.float())
         self.rounded = torch.nn.functional.silu(grid)
-        self.module = cp.RawModule(code=KERNELS, options=("--std=c++17", "--ftz=false"))
+        self.row_norms = row_norms
+        code = KERNELS + ROW_NORMS if row_norms else KERNELS
+        self.module = cp.RawModule(code=code, options=("--std=c++17", "--ftz=false"))
         self.squares, self.apply, self.gated, self.product = (
             self.module.get_function(name) for name in ("squares", "apply", "gated", "product")
         )
 
-    def launch(self, kernel, x, *args):
+        if row_norms:
+            self.regular = self.module.get_function("norm_row")
+            self.gated_row = self.module.get_function("gate_row")
+
+    def _torch_stream(self):
         # The serial worker can borrow another thread for a paired score.
         # The active torch stream, not the CuPy default, owns every buffer.
         active = torch.cuda.current_stream(self.device)
         if self.stream_id != active.cuda_stream:
             self.stream = self.cp.cuda.Stream.from_external(active)
             self.stream_id = active.cuda_stream
+        return self.stream
+
+    def launch(self, kernel, x, *args):
         values = tuple(np.int32(v) if type(v) is int else np.uint64(v.data_ptr()) for v in (x, *args))
-        kernel(((x.numel() + 255) // 256,), (256,), values, stream=self.stream)
+        kernel(((x.numel() + 255) // 256,), (256,), values, stream=self._torch_stream())
+
+    def _row_norm(self, x, weight, eps, gate):
+        # One warp owns the whole row. Reuse only the requesting torch
+        # stream, including when scoring a pair from the worker thread.
+        out = torch.empty_like(x)
+        if gate is None:
+            args, kernel, warps = (x, weight, out), self.regular, 4
+        else:
+            args, kernel, warps = (x, weight, out, gate, self.full), self.gated_row, 8
+        rows = x.numel() // x.size(-1)
+        ptrs = tuple(np.uint64(v.data_ptr()) for v in args)
+        kernel(((rows + warps - 1) // warps,), (warps * 32,), (*ptrs, np.float32(eps), np.int32(rows)),
+               stream=self._torch_stream())
+        return out
 
     def norm(self, x, weight, eps, gate=None):
+        if self.row_norms and _row_eligible(x, weight, gate):
+            return self._row_norm(x, weight, eps, gate)
         width = x.size(-1)
         sq = torch.empty_like(x, dtype=torch.float32)
         self.launch(self.squares, x, sq, x.numel())
@@ -257,7 +353,7 @@ def _plan(ops, blocks, q, silu_type):
     return bindings
 
 
-def enable_pointwise(adapters, *, causal_conv=False):
+def enable_pointwise(adapters, *, causal_conv=False, row_norms=False):
     """Require the registered single-device inference profile before installing."""
     import cupy
     from compare_room_prefix import _SOURCE
@@ -276,7 +372,7 @@ def enable_pointwise(adapters, *, causal_conv=False):
             or any(p.device != device for p in model.parameters())):
         raise ValueError("Expected a single GB10 with a resident model")
     with torch.cuda.device(device), torch.inference_mode():
-        ops = _Kernels(cupy, device)
+        ops = _Kernels(cupy, device, row_norms=row_norms)
         bindings = _plan(ops, blocks, q, SiLUActivation)
         _self_test(ops, next(b for b in blocks if hasattr(b, "linear_attn")))
         plan = []

@@ -21,6 +21,37 @@ class PointwiseTest(unittest.TestCase):
         cls.device = torch.device("cuda", 0)
         cls.ops = home_gb10_pointwise._Kernels(cupy, cls.device)
 
+    def test_row_norm_bitwise_on_both_streams_and_reduction_boundaries(self):
+        import cupy
+
+        from scripts.home_gb10_pointwise import _Kernels, _row_eligible
+
+        torch = self.torch
+        gen = torch.Generator(device=self.device).manual_seed(2646)
+        original = torch.cuda.current_stream()
+        with torch.inference_mode():
+            fast = _Kernels(cupy, self.device, row_norms=True)
+            for stream in (torch.cuda.Stream(), original):
+                stream.wait_stream(original)
+                with torch.cuda.stream(stream):
+                    for width, limit in [(128, 32768), (4096, 2048)]:
+                        weight = torch.randn((width,), device=self.device, generator=gen,
+                                             dtype=torch.float32 if width == 128 else torch.bfloat16)
+                        for n in (1, 13, 15, 16, 17, 31, 37, 88, 177, 257, 956, limit, limit + 1):
+                            x = torch.randn((n, width), device=self.device, generator=gen, dtype=torch.bfloat16)
+                            x[::3, ::11] *= 37
+                            x[1::7] *= 1e-6
+                            x[2::11] = 0
+                            gate = None if width == 4096 else x.roll(7, dims=-1)
+                            if gate is not None:
+                                gate[0, :4] = torch.tensor([-88.5, -88, -87.5, -86.5], device=self.device)
+                            self.assertEqual(_row_eligible(x, weight, gate), 16 <= n <= limit)
+                            expected = self.ops.norm(x, weight, 1e-6, gate)
+                            actual = fast.norm(x, weight, 1e-6, gate)
+                            self.assertTrue(torch.equal(expected.view(torch.int16), actual.view(torch.int16)),
+                                            (n, width))
+                original.wait_stream(stream)
+
     def test_causal_silu_keeps_batch_boundaries_and_bf16_rounding(self):
         from scripts.home_gb10_pointwise import _check_conv, _wrap_conv
 

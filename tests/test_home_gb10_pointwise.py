@@ -12,6 +12,21 @@ def cpu(monkeypatch):
     return torch.device("cpu")
 
 
+@pytest.mark.parametrize(("width", "upper"), [(4096, 2048), (128, 32768)])
+def test_row_norm_limits_and_input_alignment(cpu, width, upper):
+    x = torch.empty((upper + 1, width), dtype=torch.bfloat16)
+    weight = torch.empty(width + 1, dtype=x.dtype if width == 4096 else torch.float32)
+    gate = None if width == 4096 else x
+    assert not fast._row_eligible(x[:19], weight[:-1], gate)
+    with torch.inference_mode():
+        for size in (15, 16, 17, upper, upper + 1):
+            assert fast._row_eligible(x[:size], weight[:-1], gate) == (16 <= size <= upper)
+        if width == 4096:
+            assert not fast._row_eligible(x[:19], weight[1:], None)
+            misaligned = x.flatten()[1:1 + 19 * width].reshape(19, width)
+            assert not fast._row_eligible(misaligned, weight[:-1], None)
+
+
 def _conv():
     return torch.nn.Conv1d(8192, 8192, 4, padding=3, groups=8192, bias=False, dtype=torch.bfloat16).eval()
 

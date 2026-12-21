@@ -179,6 +179,14 @@ def test_joint_ballot_requires_named_review_and_keeps_the_base_profile_unchanged
     fused = launch(**paired, paired_prefill=True, gb10_pointwise=True, gb10_causal_conv=True)
     fused.remove("--gb10-causal-conv")
     assert fused == fast
+    assert launch(**paired, paired_prefill=True, gb10_pointwise=True, gb10_row_norms=False) == fast
+    with pytest.raises(ValueError, match="GB10 row norms"):
+        launch(**paired, paired_prefill=True, gb10_row_norms=True)
+    with pytest.raises(ValueError, match="booleans"):
+        launch(**paired, paired_prefill=True, gb10_pointwise=True, gb10_row_norms=1)
+    norms = launch(**paired, paired_prefill=True, gb10_pointwise=True, gb10_row_norms=True)
+    norms.remove("--gb10-row-norms")
+    assert norms == fast
     mount, = [x for x in fast if "home_gb10_pointwise" in x]
     assert mount.endswith("dst=/app/home_gb10_pointwise.py,readonly")
     index = fast.index(mount)
