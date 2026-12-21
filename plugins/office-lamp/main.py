@@ -2184,15 +2184,20 @@ def _can_prepare(policy, message):
     """Read existing tables only. The normal route still owns the atomic claim."""
     from . import lamp_review
 
-    key = policy["actor"], policy["thread"], message
     path = lamp_review._database().resolve(strict=True)
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0)) as db:
-        conflict = db.execute(
-            "SELECT 1 FROM room_power_history WHERE actor=? AND thread=? AND (message=? OR status='pending') "
-            "UNION ALL SELECT 1 FROM reviews WHERE actor=? AND thread=? AND message=? LIMIT 1",
-            (*key, *key),
-        ).fetchone()
-    return conflict is None
+        return _unclaimed(db, policy, message)
+
+
+def _unclaimed(db, policy, message):
+    key = policy["actor"], policy["thread"], message
+    with closing(db.execute(
+        "SELECT 1 FROM room_power_history WHERE actor=? AND thread=? AND (message=? OR status='pending') "
+        "UNION ALL SELECT 1 FROM reviews WHERE actor=? AND thread=? AND message=? LIMIT 1",
+        (*key, *key),
+    )) as cursor:
+        return cursor.fetchone() is None
+
 
 
 def _prepare_read(context, actor, thread, message, text, ref, observed, history_policy=None):
@@ -2675,55 +2680,65 @@ class _EarlyRead:
                 return
         ids_end = time.perf_counter() if pending is not None else context_start
         path = lamp_review._database().resolve(strict=True)
-        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0)) as db:
+        identity = path.stat()
+        if not identity.st_ino:
+            return
+        # Own a read-only connection for this offer only. No cursor, transaction or
+        # snapshot may span the wait for the scene vote or the device model call.
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0, isolation_level=None)) as db:
             if pending is None:
                 events, latest = current_room_history(policy, snapshot, message, history, connection=db)
             else:
                 events, latest = room_power_history.observed(
                     policy, message, dict.fromkeys(ids), history_bindings(policy, snapshot), connection=db)
-        options = _score_options(policy, events, latest, room_capability_context(policy, text))
-        context_end = time.perf_counter()
-        prepared = future.result()
-        resumed = time.perf_counter()
-        if not prepared:
-            return
-        binding, owner, original, (sample, vote), _, _, _, finished = prepared
-        if (not vote or vote.get("action") != "delegate" or sample is not snapshot
-                or owner is not model or original != text or binding != policy):
-            return
-        key = _score_key(snapshot, text, vote, options)
-        request = SimpleNamespace(model=model)
-        if _load_binding() != policy or not registered_model(request, policy):
-            return
-        binding_end = time.perf_counter()
-        if not _can_prepare(policy, message):
-            return
-        claim_end = time.perf_counter()
-        if not room_sample_current(snapshot) or not _offer_enabled(policy, overlap):
-            return
-        outcome = Future()
-        with self.lock:
-            started = time.perf_counter()
-            if not self._owns_offer(slot, pending) or not 0 <= started - finished <= 1:
+            # While the scene call runs, reject known conflicts and prepare the SQL.
+            # The cached statement is reused below, never its previous result.
+            if overlap and not _unclaimed(db, policy, message):
                 return
-            # take() still requires the actual graph, current registration,
-            # successful claim and exact score key recomputed from full history.
-            before_join = pending is not None and self.pending is pending
-            if before_join:
-                pending.ticket.advice = key, started, overlap, outcome
-            else:
-                self.advice = key, started, overlap, outcome
-        try:
-            result = score_initial_room(request, snapshot, text, vote, **options)
-            scored_at = time.perf_counter()
-            costs = _score_join_costs(finished, context_start, ids_end, context_end, resumed,
-                                      binding_end, claim_end, started)
-            if pending is not None:
-                costs.update(early_history_score=1, score_before_graph=int(before_join))
-            outcome.set_result((result, scored_at, costs))
-        except BaseException as exc:
-            outcome.set_exception(exc)
-            raise
+            options = _score_options(policy, events, latest, room_capability_context(policy, text))
+            context_end = time.perf_counter()
+            prepared = future.result()
+            resumed = time.perf_counter()
+            if not prepared:
+                return
+            binding, owner, original, (sample, vote), _, _, _, finished = prepared
+            if (not vote or vote.get("action") != "delegate" or sample is not snapshot
+                    or owner is not model or original != text or binding != policy):
+                return
+            key = _score_key(snapshot, text, vote, options)
+            request = SimpleNamespace(model=model)
+            if _load_binding() != policy or not registered_model(request, policy):
+                return
+            binding_end = time.perf_counter()
+            if (db.in_transaction or not os.path.samestat(identity, lamp_review._database().stat())
+                    or not _unclaimed(db, policy, message)):
+                return
+            claim_end = time.perf_counter()
+            if not room_sample_current(snapshot) or not _offer_enabled(policy, overlap):
+                return
+            outcome = Future()
+            with self.lock:
+                started = time.perf_counter()
+                if not self._owns_offer(slot, pending) or not 0 <= started - finished <= 1:
+                    return
+                # take() still requires the actual graph, current registration,
+                # successful claim and exact score key recomputed from full history.
+                before_join = pending is not None and self.pending is pending
+                if before_join:
+                    pending.ticket.advice = key, started, overlap, outcome
+                else:
+                    self.advice = key, started, overlap, outcome
+            try:
+                result = score_initial_room(request, snapshot, text, vote, **options)
+                scored_at = time.perf_counter()
+                costs = _score_join_costs(finished, context_start, ids_end, context_end, resumed,
+                                          binding_end, claim_end, started)
+                if pending is not None:
+                    costs.update(early_history_score=1, score_before_graph=int(before_join))
+                outcome.set_result((result, scored_at, costs))
+            except BaseException as exc:
+                outcome.set_exception(exc)
+                raise
 
     @staticmethod
     def _matches_notice(observed, request, policy, text, control, now):

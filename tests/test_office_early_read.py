@@ -5,6 +5,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import sqlite3
 import sys
 import tempfile
 import threading
@@ -684,6 +685,57 @@ class EarlyReadTests(unittest.IsolatedAsyncioTestCase):
         self.score.assert_called_once()
         self.vote.assert_called_once()
         self.send.assert_not_called()
+
+    async def test_overlap_ledger_rechecks_after_another_writer_commits(self):
+        # A read transaction across the vote would block this independent commit
+        # or serve the old answer from the earlier query.
+        def concurrent_insert(_):
+            with self.history.open_turn() as db:
+                db.execute("PRAGMA busy_timeout=0")
+                db.execute("INSERT INTO room_power_history VALUES (?,?,?,?,?,NULL,NULL,NULL)",
+                           ("test", "thread", "different", "digest", "pending"))
+                db.commit()
+
+        await self.overlap_turn(interrupt=concurrent_insert)
+        self.score.assert_not_called()
+
+    async def test_overlap_rechecks_a_new_review_after_the_scene_vote(self):
+        from early_plugin import lamp_review
+
+        def add_review(_):
+            lamp_review.lookup(self.policy, "message", offer={"goal": True})
+
+        await self.overlap_turn(interrupt=add_review)
+        self.score.assert_not_called()
+
+    async def test_overlap_rejects_another_history_directory_after_the_vote(self):
+        from early_plugin import lamp_review
+
+        def switch_path(_):
+            # Even an identical copy at the new path must not reuse the handle.
+            source = lamp_review._database()
+            new = source.with_suffix(".replacement")
+            new.write_bytes(source.read_bytes())
+            self.enterContext(patch.object(lamp_review, "_database", return_value=new))
+
+        await self.overlap_turn(interrupt=switch_path)
+        self.score.assert_not_called()
+
+    async def test_overlap_reuses_one_read_only_connection_and_releases_it(self):
+        handles = []
+        check = self.mod._unclaimed
+
+        def checked(db, *args):
+            self.assertFalse(db.in_transaction)
+            handles.append(db)
+            return check(db, *args)
+
+        with patch.object(self.mod, "_unclaimed", side_effect=checked):
+            await self.overlap_turn()
+        self.score.assert_called_once()
+        self.assertEqual(sum(h is handles[-1] for h in handles), 2)
+        with self.assertRaises(sqlite3.ProgrammingError):
+            handles[-1].execute("SELECT 1")
 
     async def test_overlap_cannot_delegate_a_scene(self):
         await self.overlap_turn(action="run_scene")
