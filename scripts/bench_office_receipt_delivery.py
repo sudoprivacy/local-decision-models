@@ -33,6 +33,7 @@ ACCESS = "5439380e12ae15c8550b20e89082aaf8c31b2887ff1b8418dd9762cc68379ed2"
 AGENT, THREAD, SESSION, MODEL = "fixture", "room", "desk", "fixture/model"
 # Coprime with the eight graph updates per group, to rotate snapshot boundaries.
 SNAPSHOT_INTERVAL = 13
+WAIT_MS = {"quick": 4, "overlap": 65, "before": 110, "edge": 145, "poll": 250, "short": 350}
 
 
 def pinned(path, expected):
@@ -185,7 +186,8 @@ async def trial(env, index, mode, recorder=None, wait_ms=350):
     # Keep only a reference for accounting. The owner's timer may detach and
     # clear this object during the wait. Never reattach or extend the deadline.
     meter = env.owner._history if env.owner else None
-    if meter and mode in ("normal", "quick", "overlap"):
+    submissions = meter.submissions if meter else 0
+    if meter and (mode == "normal" or mode in WAIT_MS):
         # Model an expired preparation, even if a previous trial just completed.
         meter.clear()
     before = await transcript(env)
@@ -202,11 +204,16 @@ async def trial(env, index, mode, recorder=None, wait_ms=350):
     assert receipt.offer(mid, "fixture", True, worker)
     tasks = tuple(env.rc._deliveries)
     assert len(tasks) == 1
-    delay_ms = {"quick": 4, "overlap": 65}.get(mode, wait_ms)
+    delay_ms = WAIT_MS.get(mode, wait_ms)
     scheduled = time.perf_counter_ns() + delay_ms * 1_000_000
     # Windows timers can fire early. Use a bounded worker sleep for the
     # simulated device. Include event-loop wakeup slippage in the comparison.
-    await asyncio.to_thread(time.sleep, delay_ms / 1000)
+    def ready():
+        time.sleep(delay_ms / 1000)
+        return time.perf_counter_ns()
+
+    ready_at = await asyncio.to_thread(ready)
+    resumed = time.perf_counter_ns()
     if mode == "revoked":
         env.repos.user_repo.set_disabled(env.uid, True)
     hits = meter.hits if meter else 0
@@ -244,6 +251,8 @@ async def trial(env, index, mode, recorder=None, wait_ms=350):
         total=(arrival - start) / 1e6,
         from_due=(arrival - scheduled) / 1e6,
         wakeup=(start - scheduled) / 1e6,
+        resume=(resumed - ready_at) / 1e6,
+        submissions=meter.submissions - submissions if meter else 0,
         history=marks["history"] - marks["agent"],
         tail=(arrival - receipt._origin) / 1e6 - marks["checked"],
         hits=delta,
@@ -263,6 +272,8 @@ async def run(args, root):
             for k, variant in enumerate((0, 0 if args.control else 1))
         ]
         results = {"normal": [], "reuse": [], "quick": [], "overlap": []}
+        if getattr(args, "boundary", False):
+            results.update({k: [] for k in WAIT_MS if k not in results})
         for i, mode in enumerate(
             ["warmup"] + list(results) * args.pairs + ["unknown", "unmatched", "revoked"]
         ):
@@ -295,7 +306,7 @@ async def run(args, root):
                 json.dumps(
                     dict(
                         mode=mode,
-                        wait_ms={"quick": 4, "overlap": 65}.get(mode, args.wait_ms),
+                        wait_ms=WAIT_MS.get(mode, args.wait_ms),
                         comparison="baseline_baseline"
                         if args.control
                         else ("baseline_pair" if args.prepare_pair else "baseline_candidate"),
@@ -304,7 +315,7 @@ async def run(args, root):
                         medians_ms=[
                             {
                                 f: round(statistics.median(pair[k][f] for pair in pairs), 2)
-                                for f in ("total", "history", "tail", "wakeup", "from_due")
+                                for f in ("total", "history", "tail", "wakeup", "from_due", "resume")
                             }
                             for k in (0, 1)
                         ],
@@ -316,6 +327,8 @@ async def run(args, root):
                             statistics.median(a["from_due"] - b["from_due"] for a, b in pairs), 2
                         ),
                         prepared_receipts=sum(b["hits"] > 0 for _, b in pairs),
+                        submissions=sum(b["submissions"] for _, b in pairs),
+                        worst_resume_ms=[round(max(pair[k]["resume"] for pair in pairs), 2) for k in (0, 1)],
                         detached=sum(b["detached"] for _, b in pairs),
                         hits=sum(b["hits"] for _, b in pairs),
                     )
@@ -332,6 +345,7 @@ if __name__ == "__main__":
     parser.add_argument("--pairs", type=int, choices=range(1, 31), default=13)
     parser.add_argument("--size", type=int, choices=(120, 1200, 2400), default=1200)
     parser.add_argument("--profile", action="store_true", help="Collect GC, commit and executor timing.")
+    parser.add_argument("--boundary", action="store_true", help="Also sample around preparation and poll times.")
     parser.add_argument(
         "--wait-ms",
         type=int,

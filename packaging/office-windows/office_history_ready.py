@@ -20,6 +20,7 @@ MIN_BYTES = 256 * 1024
 MAX_BYTES = 2 * 1024 * 1024
 MAX_AGE = 60.0
 PREPARE_DELAY = 0.05
+PAIR_DELAY = 0.125
 PREPARE_SLICE = 0.002
 SERDE_SHA = "daad0d87adccf5a2b135e9c10b2e85ac200dd5576a3b729a03caf90b727215c8"
 
@@ -122,6 +123,7 @@ class IdleHistory:
         self._busy = False
         self._slot = None
         self.hits = 0
+        self.submissions = 0
 
     def clear(self):
         with self._lock:
@@ -311,6 +313,8 @@ class PackedHistory(IdleHistory):
     Each hit gets new message objects. A hit does not extend the deadline.
     """
 
+    _start_after = PREPARE_DELAY
+
     @contextmanager
     def during_readback(self, thread, result, *, timeout):
         """Run optional work inside the existing owner session's ACK wait.
@@ -321,7 +325,7 @@ class PackedHistory(IdleHistory):
         """
         loop = asyncio.get_running_loop()
         if (thread != self._thread or not isinstance(result, asyncio.Future)
-                or result.get_loop() is not loop or result.done() or timeout <= PREPARE_DELAY):
+                or result.get_loop() is not loop or result.done() or timeout <= self._start_after):
             yield
             return
         with self._lock:
@@ -332,6 +336,7 @@ class PackedHistory(IdleHistory):
             return
         stop = Event()
         deadline = self._clock() + timeout
+        earliest = time.perf_counter() + self._start_after
 
         def finish(_):
             stop.set()
@@ -340,17 +345,25 @@ class PackedHistory(IdleHistory):
             return not stop.is_set() and self._clock() < deadline
 
         def submit():
+            nonlocal timer
             if result.done() or not available():
+                return
+            # A coarse event-loop clock can dispatch a timer early on Windows.
+            # Re-arm only the optional work, never sleep in the result path.
+            remaining = earliest - time.perf_counter()
+            if remaining > 0:
+                timer = loop.call_later(max(remaining, time.get_clock_info("monotonic").resolution), submit)
                 return
             try:
                 loop.run_in_executor(None, self.prepare, available, generation)
+                self.submissions += 1
             except RuntimeError:
                 # Shutdown can race the reservation. The actual receipt still runs.
                 stop.set()
 
         # If the device is already responding, leave the event loop and workers
         # alone. Never delay the actual wait or extend the session reservation.
-        timer = loop.call_later(PREPARE_DELAY, submit)
+        timer = loop.call_later(self._start_after, submit)
         result.add_done_callback(finish)
         try:
             yield
@@ -375,6 +388,10 @@ class ReceiptPairHistory(PackedHistory):
     delta seed. Only that seed is prepared. Each call still reads the current
     checkpoint and writes, and revalidates the bytes, policy and deadline.
     """
+
+    # Leave quick completions alone. A normal signed lamp's first live check
+    # starts 250 ms after ACK. This never changes that schedule or its timeout.
+    _start_after = PAIR_DELAY
 
     def _prepare(self, base, raw, available):
         first = _idle_decode(base, raw, available)

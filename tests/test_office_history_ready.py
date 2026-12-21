@@ -443,6 +443,53 @@ def test_background_skips_unusable_windows(sample, monkeypatch, case):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("elapsed", [0.004, 0.065, 0.110, 0.124, 0.126])
+@pytest.mark.parametrize("cancel", [False, True])
+def test_pair_does_not_compete_with_quick_results_or_leave_an_early_timer(sample, monkeypatch, elapsed, cancel):
+    import asyncio
+    from types import SimpleNamespace
+
+    async def run():
+        h = history.ReceiptPairHistory("office")
+        fetch(h, *sample)
+        calls = []
+        loop = asyncio.get_running_loop()
+        result = loop.create_future()
+        now = [10.0]
+
+        def later(delay, callback):
+            handle = asyncio.Handle(callback, (), loop)
+            calls.append((delay, callback, handle))
+            return handle
+
+        queued = []
+        with monkeypatch.context() as patch:
+            patch.setattr(history, "time", SimpleNamespace(
+                perf_counter=lambda: now[0], get_clock_info=lambda _: SimpleNamespace(resolution=0.015625)))
+            patch.setattr(loop, "call_later", later)
+            patch.setattr(loop, "run_in_executor", lambda *args: queued.append(args))
+            with h.during_readback("office", result, timeout=4):
+                assert len(calls) == 1 and calls[0][0] == history.PAIR_DELAY
+                now[0] += elapsed
+                calls[0][1]()  # Simulate early dispatch even for sub-tick differences.
+                ready = elapsed >= history.PAIR_DELAY
+                assert len(queued) == h.submissions == int(ready)
+                if not ready:
+                    assert len(calls) == 2 and calls[1][0] >= 0.015625
+                if cancel:
+                    result.cancel()
+                else:
+                    result.set_result(True)
+                now[0] += 1
+                calls[-1][1]()  # A completion already queued wins even before its callback.
+                assert len(queued) == int(ready)
+            assert calls[-1][2].cancelled() and result.done() and result.cancelled() is cancel
+            if queued:
+                assert not queued[0][2]()  # Work still queued after exit cannot run.
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("cancel", [False, True])
 def test_readback_completes_while_optional_work_is_parked(sample, monkeypatch, cancel):
     import asyncio
