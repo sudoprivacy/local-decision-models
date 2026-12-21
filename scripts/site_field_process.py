@@ -85,13 +85,15 @@ class NativeFieldProcess:
         process.stdin.flush()
         return cls.reply(process, marker)
 
-    def probe_while_reading(self, read, target, *, elapsed=None, previous=None):
+    def probe_while_reading(self, read, target, *, elapsed=None, previous=None, require_marker=False):
         """Overlap independent identity checks on the enrolled private pipe."""
+        # An identity hint is unusable without the matching private marker.
+        # Ordinary callers still need the name rows when the pipe is busy.
         if self.cli[-1] != NAMED_LAMP_RELEASE or not self.lock.acquire(blocking=False):
-            return read(target), None
+            return (None, None) if require_marker else (read(target), None)
         try:
             if self.process is None or self.process.poll() is not None:
-                return read(target), None
+                return (None, None) if require_marker else (read(target), None)
             marker = secrets.token_hex(16)
             payload = {"prepare_gateway": marker}
             if previous is not None:

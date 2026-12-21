@@ -206,7 +206,8 @@ def test_inflight_identity_is_single_use_and_late_results_cannot_keep_it_alive(t
     clock = Mock(return_value=1)
     monkeypatch.setattr("site_lamp_turn.time", SimpleNamespace(monotonic=clock))
 
-    def probe(read, target):
+    def probe(read, target, *, require_marker):
+        assert require_marker is True
         data = read(target)
         prepared.set()
         assert release.wait(3)
@@ -279,3 +280,32 @@ def test_partial_or_wrong_ack_is_not_a_completed_write(tmp_path, mode):
         receipt = json.loads(response.read(4097))
         assert receipt["executed"] is None and receipt["status"] == "pending_reconciliation"
         assert (tmp_path / "writes").read_text() == "1"
+
+
+@pytest.mark.parametrize("state", ["busy", "unstarted", "exited", "unsupported"])
+def test_identity_without_a_pipe_cannot_start_an_unusable_lan_probe(tmp_path, state):
+    from site_field_process import SINGLE_LAMP_RELEASE
+
+    monitor = Mock(config={"gateway_identity": "bound"})
+    worker = NativeFieldProcess([SINGLE_LAMP_RELEASE if state == "unsupported" else NAMED_LAMP_RELEASE],
+                                tmp_path / "turn.json")
+    if state != "unstarted":
+        worker.process = Mock()
+        worker.process.poll.return_value = 0 if state == "exited" else None
+    identity = PowerIdentity(worker, monitor, tmp_path / "turn.json", {"grant": "this"})
+    identity.setting.write_bytes(identity.joint)
+    if state == "busy":
+        worker.lock.acquire()
+    try:
+        assert identity.prepare("m", lambda: True) is False
+        assert identity.claim("m", {"gateway_identity": "bound"}, lambda: True) is None
+        monitor.prepare_power_reader.assert_not_called()
+        monitor.consume_power_reader.assert_not_called()
+        # The same failure must not suppress ordinary name resolution.
+        called = Mock(return_value="name")
+        assert worker.probe_while_reading(called, "target") == ("name", None)
+        called.assert_called_once_with("target")
+    finally:
+        if state == "busy":
+            worker.lock.release()
+        worker.io.shutdown(wait=True)

@@ -588,7 +588,7 @@ class PowerIdentity:
         result = None
         try:
             prepared, marker = self.worker.probe_while_reading(
-                lambda _: self.monitor.prepare_power_reader(), None)
+                lambda _: self.monitor.prepare_power_reader(), None, require_marker=True)
             if marker and active() and self.enabled() and 0 <= time.monotonic() - started <= .25:
                 result = prepared, marker
         finally:
