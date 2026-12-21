@@ -213,6 +213,7 @@ def signed_capture():
 
 def test_signed_capture_reports_real_reads_and_paint_not_the_provisional_answer():
     report = signed_pairs([signed_capture()])
+    assert report["receipt_delivery"] == {"timed_turns": 0, "untimed_turns": 2, "ms": None}
     assert report["turns"] == 2
     assert report["post_ack_polls"] == 3 and report["first_poll_changed"] == 1
     assert report["ack_under_800_ms"] == 1
@@ -230,6 +231,38 @@ def test_signed_capture_reports_real_reads_and_paint_not_the_provisional_answer(
     assert ms["changed_read_to_owner_push"]["median"] == 160
     assert ms["owner_push_to_final_paint"]["median"] == 200
     assert ms["key_to_final_paint"]["median"] == 1700
+
+
+def delivery_marks():
+    return dict(accepted_at_ms=801, worker=609, session_lock=609, thread_lock=611,
+                access=612, employee=613, agent=614, history=650, checked=651)
+
+
+def test_delivery_timings_use_dashboard_origin_and_exclude_missing_offsets():
+    data = signed_capture()
+    data["records"][0]["stages"] = {**delivery_marks(), "unrelated": "never export"}
+    data["records"][1]["stages"] = {}
+    delivery = signed_pairs([data])["receipt_delivery"]
+    assert delivery["timed_turns"] == delivery["untimed_turns"] == 1
+    assert {k: v["median"] for k, v in delivery["ms"].items()} == {
+        "read_to_worker_done": 70, "worker_done_to_locks": 2, "locks_to_agent": 3,
+        "read_history": 36, "match_receipt": 1, "append_and_push": 48, "push_to_paint": 200,
+    }
+    assert sum(v["median"] for v in delivery["ms"].values()) == 1700 - 1340
+    assert "never export" not in json.dumps(delivery)
+
+
+@pytest.mark.parametrize("bad", [
+    None, [], {"worker": 609}, {**delivery_marks(), "accepted_at_ms": 798},
+    {**delivery_marks(), "accepted_at_ms": 1341}, {**delivery_marks(), "worker": 538},
+    {**delivery_marks(), "session_lock": 608}, {**delivery_marks(), "access": True},
+    {**delivery_marks(), "history": 652}, {**delivery_marks(), "checked": 700},
+])
+def test_delivery_rejects_partial_or_inconsistent_timing(bad):
+    data = signed_capture()
+    data["records"][0]["stages"] = bad
+    with pytest.raises(ValueError):
+        signed_pairs([data])
 
 
 @pytest.mark.parametrize("field", [

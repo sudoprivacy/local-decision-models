@@ -329,9 +329,45 @@ def _prewrite_budget(rows):
     }
 
 
+def _receipt_delivery(row):
+    """Partition the delay *after* a changed reading using dashboard offsets.
+
+    The browser capture has already rebased accepted_at_ms to Enter. All
+    other marks are cumulative monotonic offsets from dashboard acceptance.
+    There is no mark between appending the receipt and the push arriving.
+    """
+    marks = row.get("stages", {})
+    if not isinstance(marks, dict):
+        raise ValueError("invalid delivery timing")
+    if not marks:
+        return None  # Earlier releases only captured the overall delay.
+    phases = ("worker", "session_lock", "thread_lock", "access", "employee", "agent", "history", "checked")
+    if not all(k in marks for k in ("accepted_at_ms", *phases)):
+        raise ValueError("incomplete delivery timing")
+    origin = _ms(marks, "accepted_at_ms")
+    if not row["ack"] <= origin <= row["observed"]:
+        raise ValueError("unmatched gateway acceptance")
+    times = [origin + _ms(marks, k) for k in phases]
+    push = row["ws"]["final_push"]
+    points = [row["observed"], *times, push, row["dom"]["finalPaint"]]
+    if points != sorted(points):
+        raise ValueError("out-of-order delivery phases")
+    worker, _, locked, _, _, agent, history, checked = times
+    return {
+        "read_to_worker_done": worker - row["observed"],
+        "worker_done_to_locks": locked - worker,
+        "locks_to_agent": agent - locked,
+        "read_history": history - agent,
+        "match_receipt": checked - history,
+        "append_and_push": push - checked,
+        "push_to_paint": row["dom"]["finalPaint"] - push,
+    }
+
+
 def signed_pairs(captures):
     """Report only complete on/restore pairs, with no identifiers or message content."""
     rows = []
+    delivery = []
     intervals = []
     poll_groups = []
     last_old_starts = []
@@ -346,6 +382,9 @@ def signed_pairs(captures):
         for row in records:
             clock = _ms(row, "clock")
             measured, reads = _signed_turn(row)
+            phases = _receipt_delivery(row)
+            if phases is not None:
+                delivery.append(phases)
             intervals.append((clock, clock + measured["key_to_final_paint"]))
             rows.append(measured)
             poll_groups.append(reads)
@@ -363,6 +402,11 @@ def signed_pairs(captures):
     poll_counts = [len(group) for group in poll_groups]
     return {
         "prewrite_budget": _prewrite_budget(rows),
+        "receipt_delivery": {
+            "timed_turns": len(delivery),
+            "untimed_turns": len(rows) - len(delivery),
+            "ms": {k: _distribution(d[k] for d in delivery) for k in delivery[0]} if delivery else None,
+        },
         "early_poll_cost": {str(n): _early_poll_cost(poll_groups, n) for n in (1, 2)},
         "turns": len(rows),
         "post_ack_polls": sum(poll_counts),
