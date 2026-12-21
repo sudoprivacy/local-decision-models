@@ -96,11 +96,13 @@ def prime(history, saver, path, generation, deadline, config):
 class OpenOnView:
     """Use the existing attachment, cancellation and expiry paths unchanged."""
 
-    def __init__(self, owner, database):
+    def __init__(self, owner, database=None, *, enabled=None, report=None):
         if not isinstance(owner, RegisteredHistory):
             raise TypeError("expected the registered receipt owner")
         self.owner = owner
-        self.database = Path(database)
+        self.database = Path(database) if database is not None else None
+        self.enabled = enabled
+        self.report = report
 
     def after_page(self, server, user, row, page, *, offset, cursor, as_user):
         owner = self.owner
@@ -111,6 +113,8 @@ class OpenOnView:
                 or type(user.id) is not int or row.user_id != user.id or owner._scope is None
                 or owner._scope[:4] != (user.id, row.agent_id, row.thread_id, row.session_key)
                 or not owner._enabled() or owner._history is not None):
+            return
+        if self.enabled is not None and not self.enabled():
             return
         manager = server.app_runtime.agent_registry
         gateway = server.app_runtime.gateway
@@ -126,19 +130,50 @@ class OpenOnView:
         model = row.model_ref or manager.get_row(row.agent_id).default_model
         scope = SimpleNamespace(actor=user.id, agent=row.agent_id, thread=row.thread_id,
                                 session=row.session_key, model=model, manager=manager, _session=session)
+        started = time.monotonic()
         owner.arm(scope)
         history = owner._history
         if not isinstance(history, ReceiptPairHistory):
+            if self.report:
+                self.report("unattached", elapsed_ms=round(1000 * (time.monotonic() - started)))
             return
         try:
             loop = asyncio.get_running_loop()
             harness = manager.get_agent(row.agent_id)
-            saver = harness._checkpointer_instance._checkpointer
+            memory = harness._checkpointer_instance
+            saver = memory._checkpointer
+            database = self.database or Path(memory._backend._db_path)
             cfg = {"configurable": {"thread_id": row.thread_id, "checkpoint_ns": ""}}
-            loop.run_in_executor(None, prime, history, saver, self.database,
-                                 history._generation, time.monotonic() + OPEN_BUDGET, cfg)
+            work = loop.run_in_executor(None, prime, history, saver, database,
+                                        history._generation, started + OPEN_BUDGET, cfg)
         except Exception:
             owner._detach()
+            if self.report:
+                self.report("unavailable", elapsed_ms=round(1000 * (time.monotonic() - started)))
+            return
+        if self.report is not None:
+            def measure(future):
+                if future.cancelled() or self.owner._history is not history:
+                    return
+                elapsed = round(1000 * (time.monotonic() - started))
+                try:
+                    ready = future.result()
+                except Exception:
+                    ready = False
+                self.report("ready" if ready else "skipped", elapsed_ms=elapsed)
+                if ready:
+                    loop.call_later(0.5, check)
+
+            def check():
+                # Only count a hit before receipt preparation can provide another copy.
+                if self.owner._history is not history or history.submissions:
+                    return
+                if history.hits:
+                    self.report("consumed", elapsed_ms=round(1000 * (time.monotonic() - started)))
+                elif history._generation == 0 and time.monotonic() - started < MAX_AGE:
+                    loop.call_later(0.5, check)
+
+            work.add_done_callback(measure)
 
 
 def build_page_overlay(source: bytes) -> bytes:

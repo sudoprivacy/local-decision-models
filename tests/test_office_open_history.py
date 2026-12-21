@@ -16,6 +16,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "packaging" / "office-windows"))
 import office_history_ready as history  # noqa: E402
 import office_open_history as opened  # noqa: E402
+import office_open_rollout as rollout  # noqa: E402
 
 ROOT = {"configurable": {"thread_id": "demo", "checkpoint_ns": ""}}
 SCOPE = (1, "agent", "demo", "session", "model")
@@ -247,7 +248,15 @@ def test_hook_runs_after_original_checks_and_preserves_page(route, fixture_db, m
         harness = Obj(_checkpointer_instance=Obj(_checkpointer=fixture_db.saver))
         gateway.require_session = lambda *_: row
         app.agent_registry = Obj(get_agent=lambda _: harness)
-        route._office_open_history = opened.OpenOnView(owner, fixture_db.path)
+        reports = []
+        allow = False
+        harness._checkpointer_instance._backend = Obj(_db_path=str(fixture_db.path))
+        route._office_open_history = opened.OpenOnView(
+            owner, enabled=lambda: allow, report=lambda phase, **kw: reports.append(phase)
+        )
+        assert await get(1) == first
+        assert owner._history is None
+        allow = True
         done = asyncio.get_running_loop().create_future()
         original = opened.prime
         loop = asyncio.get_running_loop()
@@ -263,6 +272,11 @@ def test_hook_runs_after_original_checks_and_preserves_page(route, fixture_db, m
             assert await asyncio.wait_for(done, 3)
             assert current(fixture_db).content.startswith("a")
             assert owner._history.hits == 1
+            for _ in range(25):
+                if "consumed" in reports:
+                    break
+                await asyncio.sleep(0.05)
+            assert reports == ["ready", "consumed"]
         finally:
             owner.close()
         assert fixture_db.saver.codec.office_history is None
@@ -295,3 +309,34 @@ def test_optional_work_cannot_create_or_rebind(fixture_db, case):
     assert h._slot is None or h._slot[3] is None
     if case == "missing":
         assert not path.exists()
+
+
+def test_release_rejects_unpinned_entry_and_malformed_digests(monkeypatch):
+    source = b'if True:\n                record("office-receipt-history-v1", active=bool(_pair_active))\n'
+    with pytest.raises(ValueError, match="unverified"):
+        rollout.build_launcher(source, "a" * 64, "b" * 64)
+    monkeypatch.setattr(rollout, "LAUNCHER_SHA", rollout._hash(source))
+    with pytest.raises(ValueError, match="digest"):
+        rollout.build_launcher(source, "a" * 64, "." * 64)
+    staged = rollout.build_launcher(source, "a" * 64, "b" * 64)
+    assert b"office-open-history-v1" in staged and staged.startswith(source.rstrip())
+    with pytest.raises(ValueError, match="unverified"):
+        rollout.build_launcher(staged, "a" * 64, "b" * 64)
+
+
+def test_missing_open_switch_does_not_import_or_replace_owner(tmp_path, monkeypatch):
+    scope = SCOPE
+    owner = Obj(_enabled=lambda: True, _scope=scope, _marker=b"receipt")
+    monkeypatch.setitem(sys.modules, "octop.infra.agents.dashboard_receipt", Obj(_office_receipt_pilot=owner))
+    pair = {"_dashboard": lambda _: (scope, None, b"binding")}
+    assert not rollout.activate(tmp_path, tmp_path, pair, {}, None)
+    (tmp_path / "open.txt").write_bytes(b"office-open-v1 " + b"a" * 64)
+    assert not rollout.activate(tmp_path, tmp_path, pair, {}, None)
+    assert owner._scope == scope
+
+
+def test_reject_loading_after_router_import(tmp_path, monkeypatch):
+    monkeypatch.setattr(sys, "dont_write_bytecode", True)
+    monkeypatch.setitem(sys.modules, rollout.CHAT, Obj())
+    with pytest.raises(RuntimeError, match="fresh office bootstrap"):
+        rollout.load_dashboard(tmp_path, tmp_path, {}, None)
