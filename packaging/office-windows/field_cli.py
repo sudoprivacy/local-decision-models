@@ -257,26 +257,37 @@ def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_a
     prepared_check = verified_reader = None
     poll_options = {}
 
+    def missed_probe(started):
+        # A timeout is neither an old state nor a new state. Keep its cost
+        # separate from explicit observations, without consuming a sample slot.
+        for row in reversed(samples):
+            if row["event"] == "write_reply":
+                row.setdefault("missed_probe_ms", []).append(round((time.monotonic() - started) * 1000))
+                break
+
     def read(reader, policy, *, initial=False, after_ack=False, next_poll=None, probe=False):
         nonlocal check_pending
         started = time.monotonic()
         detail = {}
         sample = None
         session = poll_options.get("session")
-        if probe and session is not None and session.can_probe:
+        probing = probe and session is not None and session.can_probe
+        if probing:
             from ldm.yeelight_room import GatewayReadInterrupted
 
             # No topology from a previous poll is ever served to the validator.
             # An identical target only means "keep waiting".
-            limit = 0.060 if next_poll is None else min(0.060, next_poll - started - 0.075)
+            limit = min(0.060, next_poll - started - 0.075)
             if limit < 0.010:
                 return None
             try:
                 unchanged = session.unchanged(reader, policy.node_id, limit)
             except GatewayReadInterrupted:
-                if next_poll is not None:
-                    return None
-                unchanged = False
+                # A fresh connection, a paired retry and two separate queries
+                # here can swallow multiple full polls. The next one is due
+                # within 250 ms and will start on a fresh connection.
+                missed_probe(started)
+                return None
             cost = round((time.monotonic() - started) * 1000)
             if unchanged:
                 record(started, event="read", power=before.power, brightness_percent=before.brightness,
@@ -288,6 +299,8 @@ def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_a
         if next_poll is not None:
             sample = after_ack_reader.try_before(reader, policy.node_id, next_poll, **poll_options)
             if sample is None:
+                if probing:
+                    missed_probe(started)
                 return None
             value = read_state(sample, policy)
         elif check_pending and not after_ack:
@@ -432,7 +445,11 @@ def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_a
                     remaining = due - time.monotonic()
                 if remaining > 0:
                     time.sleep(remaining)
-                observed = read(reader, policy, after_ack=True, probe=offset % 0.5 == 0.25)
+                # Intermediate node probes (and any pair they trigger)
+                # must finish before the next regular half-second check.
+                probe = offset % 0.5 == 0.25 and session is not None and session.can_probe
+                observed = read(reader, policy, after_ack=True, probe=probe,
+                                next_poll=due + 0.25 if probe else None)
                 if observed is not None:
                     value = observed
         return value

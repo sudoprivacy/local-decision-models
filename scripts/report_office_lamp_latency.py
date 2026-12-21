@@ -37,6 +37,11 @@ def _sample(raw):
             if row.get("event") != "write_reply" or row.get("ack") is not True:
                 return None
             duration = row.get("exchange_ms")
+            misses = row.get("missed_probe_ms", [])
+            if (not isinstance(misses, list) or len(misses) > 8
+                    or any(type(v) is not int or v < 0 for v in misses)
+                    or (misses and rows[0]["event"] != "signed_baseline")):
+                return None
         else:
             if row.get("event") != "read" or type(row.get("power")) is not bool:
                 return None
@@ -154,7 +159,7 @@ def summarize(samples):
     exchange, before, changed, last_old, reads, gap = [], [], [], [], [], []
     initial, recheck, verify = [], [], []
     paired_reads = []
-    readback_rows = []
+    readback_rows, missed_probes = [], []
     groups = {name: _poll_windows() for name in ("live_initial", "signed_baseline")}
     observed = {name: [] for name in groups}
     counts = dict.fromkeys(groups, 0)
@@ -182,6 +187,9 @@ def summarize(samples):
         readback_rows.extend((row["read_ms"], row.get("readback_ms")) for row in rows[3:])
         exchange.append(ack["exchange_ms"])
         before.append(ack["elapsed_ms"] - ack["exchange_ms"])
+        missed_probes.extend(ack.get("missed_probe_ms", []))
+        # Misses occur in a gap between completed reads. Report these
+        # separately, since a failed read establishes neither lamp state.
         stale = busy = end = 0
         last_old_start = None
         for n, row in enumerate(rows[3:], 1):
@@ -225,6 +233,7 @@ def summarize(samples):
         "both_pre_write_reads_ms": _read_costs(paired_reads),
         "post_ack_read_ms": _read_costs([ms for ms, _ in readback_rows]),
         "post_ack_by_path": _readback_costs(readback_rows),
+        "missed_probe_ms": _read_costs(missed_probes),
         # Include unchanged trials up to their last poll. Exclude late
         # verification reads after a change and ACKs without any readback.
         "through_first_change_or_last_poll": {

@@ -260,3 +260,12 @@ def test_target_only_hint_cannot_be_counted_as_a_confirmed_change():
     assert stats["post_ack_by_path"]["unchanged"]["read_ms"]["median"] == 20
     rows[4]["power"] = True
     assert summarize([json.dumps(rows)])["excluded"] == 1
+
+
+@pytest.mark.parametrize("value", [[False], [-2], {}, ["bad"], [10] * 9])
+def test_invalid_probe_durations_are_not_observations(value):
+    rows = trace()
+    rows[0] = dict(event="signed_baseline", elapsed_ms=30, verify_ms=2, power=False)
+    rows[2]["missed_probe_ms"] = value
+    result = summarize([json.dumps(rows)])
+    assert result["excluded"] == 1 and result["missed_probe_ms"] is None

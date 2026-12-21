@@ -1668,6 +1668,43 @@ def test_late_probe_never_substitutes_for_room_validation(baseline_bridge, monke
     assert gw.mock_commands_sent == 1
 
 
+@pytest.mark.parametrize("late", ["probe", "pair"])
+def test_slow_intermediate_poll_never_stacks_retries_before_the_next_full_pair(baseline_bridge, monkeypatch, late):
+    from report_office_lamp_latency import report
+
+    server, cfg, gw, events = baseline_bridge
+    answer = gw.respond
+    requests = []
+
+    def lag(req):
+        result = answer(req)
+        if req["method"] == "gateway_get.node" and req["params"]["id"] == 101:
+            requests.append(req["id"])
+            if len(requests) <= 4:
+                result["nodes"][0]["params"]["p"] = False
+            if len(requests) == (5 if late == "probe" else 6):
+                time.sleep(0.32)  # force timeout on the intermediate socket
+        return result
+
+    monkeypatch.setattr(gw, "respond", lag)
+    req, _ = baseline_request(cfg, gw, "timeout", True)
+    status, ack, receipt = post_power(server, req)
+    assert (status, ack, receipt["executed"], receipt["power_after"]) == (200, "1", True, True)
+    assert gw.mock_commands_sent == 1 and len(requests) == (6 if late == "probe" else 7)
+    assert events[-2:] == [("gateway_get.topology", None), ("gateway_get.node", 101)]
+    with contextlib.closing(sqlite3.connect(cfg["ledger"])) as con:
+        rows = json.loads(con.execute("select samples from field_readbacks").fetchone()[0])
+    assert len(rows) == 8 and len(rows[2]["missed_probe_ms"]) == 1
+    assert rows[2]["missed_probe_ms"][0] > 0
+    assert [r["power"] for r in rows[3:]] == [False] * 4 + [True]
+    assert set(rows[-1]["readback_ms"]) == {"connect_poll_ms"}
+    start = rows[-1]["elapsed_ms"] - rows[-1]["read_ms"] - rows[2]["elapsed_ms"]
+    assert start >= 1499
+    assert report(Path(cfg["ledger"]))["missed_probe_ms"]["n"] == 1
+    assert post_power(server, req) == (200, None, receipt)
+    assert gw.mock_commands_sent == 1
+
+
 def test_signed_lamp_http_native_pipe_and_replay(baseline_bridge):
     from report_office_lamp_latency import report
 
