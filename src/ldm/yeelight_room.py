@@ -85,11 +85,12 @@ def _ordered_room(reader, node_id, timeout):
     return inventory_rows(topology, "nodes"), inventory_rows(nodes, "nodes")
 
 
-def read_room_after_write(reader, *, node_id=0) -> tuple[list[dict], list[dict]]:
+def read_room_after_write(reader, *, node_id=0, timing=None) -> tuple[list[dict], list[dict]]:
     """Read topology then node state, using two explicit replies from a fresh connection."""
     if type(node_id) is not int or node_id < 0:
         raise DomainError("gateway_invalid_node_id")
     if getattr(reader, "_try_ordered_room_reads", True):
+        started = time.monotonic()
         try:
             return _ordered_room(reader, node_id, 0.25)
         except DomainError as error:
@@ -98,7 +99,17 @@ def read_room_after_write(reader, *, node_id=0) -> tuple[list[dict], list[dict]]
             # Some gateways do not process two requests on the same connection.
             # Remaining polls on this reader use the original two explicit reads.
             reader._try_ordered_room_reads = False
-    return reader.query("gateway_get.topology"), reader.query("gateway_get.node", node_id)
+        finally:
+            if timing is not None:
+                timing["ordered_ms"] = round((time.monotonic() - started) * 1000)
+    started = time.monotonic()
+    topology = reader.query("gateway_get.topology")
+    split = time.monotonic()
+    nodes = reader.query("gateway_get.node", node_id)
+    if timing is not None:
+        timing["topology_ms"] = round((split - started) * 1000)
+        timing["node_ms"] = round((time.monotonic() - split) * 1000)
+    return topology, nodes
 
 
 class _FinalLampCheck:
@@ -241,10 +252,13 @@ class LampReadback:
         if type(node_id) is not int or node_id <= 0:
             raise DomainError("gateway_invalid_node_id")
         self.node_id = node_id
+        self.timing = {}
         if _window is None:
-            self.topology, self.nodes = read_room_after_write(reader, node_id=node_id)
+            self.topology, self.nodes = read_room_after_write(reader, node_id=node_id, timing=self.timing)
         else:
+            started = time.monotonic()
             self.topology, self.nodes = _ordered_room(reader, node_id, _window)
+            self.timing["ordered_ms"] = round((time.monotonic() - started) * 1000)
 
     @classmethod
     def try_before(cls, reader, node_id, next_poll):

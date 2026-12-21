@@ -209,3 +209,31 @@ def test_slow_old_reply_cannot_imply_a_late_poll_and_first_poll_change_is_not_a_
     data = summarize(map(json.dumps, [slow, immediate]))["first_change_costs_by_source"]["signed_baseline"]
     assert data["last_old_poll_start_ms"] == {"n": 1, "median": 500, "p90": 500}
     assert data["old_poll_started_at_or_after_ms"] == {"500": 1, "1000": 0, "2000": 0, "3000": 0}
+
+
+def test_report_counts_recorded_paths_without_deducing_them_from_duration():
+    rows = trace()
+    rows[3]["readback_ms"] = {"ordered_ms": 15}
+    rows[4].update(read_ms=631, readback_ms={"ordered_ms": 250, "topology_ms": 350, "node_ms": 31})
+    rows[5]["readback_ms"] = {"topology_ms": 12, "node_ms": 8}
+    rows[6]["read_ms"] = 631  # Historic records do not establish a fallback.
+    data = summarize([json.dumps(rows)])["post_ack_by_path"]
+    assert data["unclassified"] == 1
+    assert data["ordered"]["ordered_ms"]["median"] == 15
+    assert data["fallback"]["read_ms"]["n"] == 1
+    assert data["fallback"]["ordered_ms"]["median"] == 250
+    assert data["fallback"]["node_ms"]["median"] == 31
+    assert data["fallback"]["topology_ms"]["median"] == 350
+    assert data["separate"]["read_ms"]["median"] == 20
+
+
+@pytest.mark.parametrize("bad", [
+    False, {}, {"ordered_ms": True}, {"ordered_ms": -1}, {"node_ms": 9}, {"ordered_ms": 23},
+    {"ordered_ms": 1, "private": "sensitive"}, {"node_ms": 11, "topology_ms": 16},
+])
+def test_invalid_path_data_does_not_disclose_values_or_drop_verified_turns(bad):
+    rows = trace()
+    rows[3]["readback_ms"] = bad
+    data = summarize([json.dumps(rows)])
+    assert data["post_ack_by_path"]["unclassified"] == 4
+    assert data["acknowledged"] == 1 and "sensitive" not in json.dumps(data)

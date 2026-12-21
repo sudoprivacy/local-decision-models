@@ -116,11 +116,37 @@ def _change_costs(turns, acknowledged):
     }
 
 
+def _readback_costs(polls):
+    """Separate actual read paths. Never infer a retry from an old sample's duration."""
+    ordered, split = ("ordered_ms",), ("topology_ms", "node_ms")
+    paths = {"ordered": ordered, "fallback": ordered + split, "separate": split}
+    values = {name: {k: [] for k in (*keys, "read_ms")} for name, keys in paths.items()}
+    unknown = 0
+    for duration, timing in polls:
+        if not isinstance(timing, dict):
+            unknown += 1
+            continue
+        path = next((name for name, keys in paths.items() if timing.keys() == set(keys)), None)
+        # Independent rounding of the inner spans and total may differ slightly.
+        if (not path or any(type(v) is not int or v < 0 for v in timing.values())
+                or sum(timing.values()) > duration + 2):
+            unknown += 1
+            continue
+        for key in paths[path]:
+            values[path][key].append(timing[key])
+        values[path]["read_ms"].append(duration)
+    return {
+        "unclassified": unknown,
+        **{name: {k: _read_costs(v) for k, v in group.items()} for name, group in values.items()},
+    }
+
+
 def summarize(samples):
     """Measure one process clock. Never infer light output or execution from the ACK."""
     exchange, before, changed, last_old, reads, gap = [], [], [], [], [], []
-    initial, recheck, poll, verify = [], [], [], []
+    initial, recheck, verify = [], [], []
     paired_reads = []
+    readback_rows = []
     groups = {name: _poll_windows() for name in ("live_initial", "signed_baseline")}
     observed = {name: [] for name in groups}
     counts = dict.fromkeys(groups, 0)
@@ -145,7 +171,7 @@ def summarize(samples):
         recheck.append(rows[1]["read_ms"])
         # Per-read costs include every recorded poll. Do not charge the wait
         # between polls to the gateway or count it as part of a single read.
-        poll.extend(row["read_ms"] for row in rows[3:])
+        readback_rows.extend((row["read_ms"], row.get("readback_ms")) for row in rows[3:])
         exchange.append(ack["exchange_ms"])
         before.append(ack["elapsed_ms"] - ack["exchange_ms"])
         stale = busy = end = 0
@@ -189,7 +215,8 @@ def summarize(samples):
         # Never count its verification as field I/O or pair two different turns.
         "baseline_verify_ms": _timings(verify),
         "both_pre_write_reads_ms": _read_costs(paired_reads),
-        "post_ack_read_ms": _read_costs(poll),
+        "post_ack_read_ms": _read_costs([ms for ms, _ in readback_rows]),
+        "post_ack_by_path": _readback_costs(readback_rows),
         # Include unchanged trials up to their last poll. Exclude late
         # verification reads after a change and ACKs without any readback.
         "through_first_change_or_last_poll": {

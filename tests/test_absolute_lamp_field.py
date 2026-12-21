@@ -168,6 +168,9 @@ def test_absolute_off_without_prior_message_and_durable_replay(office):
         assert len(writes) == 1
         sent = writes[0]
         assert sent == 2 and rows[sent]["ack"] is True
+        assert all("readback_ms" not in r for r in rows[:sent + 1])
+        assert rows[-1]["readback_ms"]["ordered_ms"] >= 0
+        assert "readback_ms" not in result
         assert bool(rows[1].get("ordered_stream")) == bool(turn.mode & 2)
         assert "ordered_stream" not in rows[0] and "ordered_stream" not in rows[-1]
         assert ("preconnected" in rows[1]) is (turn.mode == 7)

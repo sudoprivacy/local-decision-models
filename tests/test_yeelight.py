@@ -290,3 +290,35 @@ def test_gateway_silence_is_bounded_by_the_read_budget():
 def test_gateway_must_be_an_explicit_local_address(host):
     with pytest.raises(DomainError, match="gateway_private_ipv4_required"):
         YeelightReader(host)
+
+
+def test_paired_read_timing_keeps_compatibility_fallback_distinct(monkeypatch):
+    from types import SimpleNamespace
+
+    from ldm import yeelight_room as wire
+
+    ticks = 0
+    calls = []
+
+    def ordered(*_args):
+        nonlocal ticks
+        calls.append("ordered")
+        ticks += 250
+        raise wire.GatewayReadInterrupted("gateway_timeout")
+
+    def query(method, *_args):
+        nonlocal ticks
+        calls.append(method)
+        ticks += {"gateway_get.topology": 350, "gateway_get.node": 31}[method]
+        return []
+
+    monkeypatch.setattr(wire, "_ordered_room", ordered)
+    monkeypatch.setattr(wire, "time", SimpleNamespace(monotonic=lambda: ticks / 1000))
+    reader = SimpleNamespace(query=query)
+    first = wire.LampReadback(reader, 5)
+    assert first.timing == {"ordered_ms": 250, "topology_ms": 350, "node_ms": 31}
+    assert wire.LampReadback.try_before(reader, 5, 3) is None
+    second = wire.LampReadback(reader, 5)
+    assert second.timing == {"topology_ms": 350, "node_ms": 31}
+    assert calls == ["ordered", "gateway_get.topology", "gateway_get.node",
+                     "gateway_get.topology", "gateway_get.node"]

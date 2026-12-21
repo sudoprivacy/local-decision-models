@@ -260,6 +260,7 @@ def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_a
         nonlocal check_pending
         started = time.monotonic()
         detail = {}
+        sample = None
         # The native executor reads again in order immediately before sending.
         if next_poll is not None:
             sample = after_ack_reader.try_before(reader, policy.node_id, next_poll)
@@ -285,9 +286,13 @@ def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_a
             with ThreadPoolExecutor(max_workers=1) as pool:
                 value = read_state(InitialLampRead(reader, policy.node_id, pool), policy)
         elif after_ack and after_ack_reader is not None:
-            value = read_state(after_ack_reader(reader, policy.node_id), policy)
+            sample = after_ack_reader(reader, policy.node_id)
+            value = read_state(sample, policy)
         else:
             value = read_state(reader, policy)
+        timing = getattr(sample, "timing", None)
+        if timing:
+            detail["readback_ms"] = timing
         record(started, event="read", power=value.power, brightness_percent=value.brightness,
                color_temperature_kelvin=value.color_temperature, **detail)
         return value
