@@ -251,6 +251,15 @@ def _signed_turn(row):
     if not (receipt <= final and send <= ack <= observed <= push <= final and ack <= provisional <= final):
         raise ValueError("out-of-order delivery")
 
+    # A transient status may be replaced by the persisted provisional
+    # answer before it paints. Never infer a paint from DOM insertion alone.
+    first_ack = provisional
+    if "ackPaint" in dom:
+        painted = _ms(dom, "ackPaint")
+        if not (ack <= _ms(dom, "ack") <= painted <= final
+                and ack <= _ms(row["ws"], "power_ack") <= painted):
+            raise ValueError("unanchored gateway status paint")
+        first_ack = min(painted, provisional)
     trace = _field_trace(row, earliest=0)
     if trace[0][1] != 0 or trace[1][1] != _ms(row, "fresh_ms"):
         raise ValueError("signed check does not match the field trace")
@@ -264,7 +273,10 @@ def _signed_turn(row):
         "key_to_send": send,
         "key_to_ack": ack,
         "key_to_provisional": provisional,
+        "key_to_first_ack_paint": first_ack,
+        "ack_to_first_ack_paint": first_ack - ack,
         "key_to_changed_read": observed,
+        "key_to_push": push,
         "key_to_final_paint": final,
         "pre_write_recheck": trace[1][1],
         "write_round_trip": ack - send,
@@ -386,6 +398,43 @@ def _control_report(rows, total):
         "untimed_turns": total - len(rows),
         "room_read_no_longer_than_scene": sum(r["room_read"] <= r["scene_request"] for r in rows),
         "ms": {k: _distribution(r[k] for r in rows) for k in rows[0]} if rows else None,
+    }
+
+
+def _deadline_report(rows, *, deadline=1000):
+    """Locate the missing milestone at a strict same-host deadline.
+
+    A gateway ACK and its first paint can both arrive before the changed
+    reading. The paint is not a prerequisite for a changed reading. Classify
+    each chain independently, including values exactly on the deadline.
+    """
+    def counts(steps):
+        buckets = dict.fromkeys([name for _, name in steps] + ["complete"], 0)
+        for row in rows:
+            first_missing = next((name for field, name in steps if row[field] >= deadline), "complete")
+            buckets[first_missing] += 1
+        return buckets
+
+    ack = ("key_to_ack", "awaiting_ack")
+    return {
+        "under_ms": deadline,
+        "ack_display": counts([ack, ("key_to_first_ack_paint", "awaiting_ack_paint")]),
+        "provisional_display": counts([ack, ("key_to_provisional", "awaiting_provisional_paint")]),
+        "earlier_status_paints": sum(row["key_to_first_ack_paint"] < row["key_to_provisional"] for row in rows),
+        "verified_display": counts([
+            ack,
+            ("key_to_changed_read", "awaiting_changed_read"),
+            ("key_to_push", "awaiting_owner_push"),
+            ("key_to_final_paint", "awaiting_final_paint"),
+        ]),
+        # These two durations exclude the entire path to gateway acceptance.
+        # Preserve actual post-ACK delays. They cannot date physical switching.
+        "ack_to_verified_paint_ms": _distribution(row["key_to_final_paint"] - row["key_to_ack"]
+                                                   for row in rows),
+        "ack_to_changed_read_under_deadline": sum(row["ack_to_changed_read"] < deadline for row in rows),
+        "ack_to_verified_paint_under_deadline": sum(
+            row["key_to_final_paint"] - row["key_to_ack"] < deadline for row in rows
+        ),
     }
 
 
@@ -515,6 +564,7 @@ def signed_pairs(captures):
         raise ValueError("missing power pairs")
     poll_counts = [len(group) for group in poll_groups]
     return {
+        "delivery_deadline": _deadline_report(rows),
         "prewrite_budget": _prewrite_budget(rows),
         "readback_budget": _readback_budget(rows, poll_groups, first_stale_paths),
         "signed_control": _control_report(control, len(rows)),

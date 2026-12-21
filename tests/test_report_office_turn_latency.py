@@ -235,6 +235,80 @@ def test_signed_capture_reports_real_reads_and_paint_not_the_provisional_answer(
     assert ms["key_to_final_paint"]["median"] == 1700
 
 
+def test_deadline_counts_the_first_missing_stage_per_chain():
+    data = signed_capture()
+    first, second = data["records"]
+    first["dom"]["provisionalPaint"] = 1000
+    report = signed_pairs([data])["delivery_deadline"]
+    assert report["under_ms"] == 1000
+    assert report["ack_display"] == dict(awaiting_ack=0, awaiting_ack_paint=1, complete=1)
+    assert report["verified_display"] == dict(awaiting_ack=0, awaiting_changed_read=2,
+                                               awaiting_owner_push=0, awaiting_final_paint=0, complete=0)
+    assert report["ack_to_verified_paint_ms"] == {"median": 900.5, "p90": 901}
+    assert report["ack_to_changed_read_under_deadline"] == 2
+    assert report["ack_to_verified_paint_under_deadline"] == 2
+    # Provisional paint needs no state change. Verification needs no provisional paint.
+    first["observed"] = first["trace"][-1][0] = 941
+    first["ws"]["final_push"] = 1000
+    second["ack"] = second["trace"][2][0] = 1000
+    second["dom"]["provisionalPaint"] = 1001
+    result = signed_pairs([data])["delivery_deadline"]
+    assert result["ack_display"] == dict(awaiting_ack=1, awaiting_ack_paint=1, complete=0)
+    assert result["verified_display"] == dict(awaiting_ack=1, awaiting_changed_read=0,
+                                               awaiting_owner_push=1, awaiting_final_paint=0, complete=0)
+
+
+def test_deadline_uses_paint_not_push_and_measures_post_ack_per_turn():
+    data = signed_capture()
+    first, second = data["records"]
+    second["trace"].pop(3)
+    for row in (first, second):
+        row["observed"] = row["trace"][-1][0] = 900
+        row["ws"]["final_push"] = 950
+    first["dom"]["finalPaint"] = 999
+    second["dom"]["finalPaint"] = 1000
+    result = signed_pairs([data])["delivery_deadline"]
+    assert result["verified_display"] == dict(awaiting_ack=0, awaiting_changed_read=0,
+                                               awaiting_owner_push=0, awaiting_final_paint=1, complete=1)
+    second["observed"] = second["trace"][-1][0] = 1800
+    second["ws"]["final_push"] = second["dom"]["finalPaint"] = 1800
+    result = signed_pairs([data])["delivery_deadline"]
+    assert result["ack_to_changed_read_under_deadline"] == 1
+    assert result["ack_to_verified_paint_under_deadline"] == 1
+
+
+def test_first_gateway_status_must_paint_and_can_be_later_than_the_provisional_answer():
+    data = signed_capture()
+    first, second = data["records"]
+    first["dom"].update(ack=804, ackPaint=823, provisionalPaint=1005)
+    first["ws"]["power_ack"] = 805
+    second["dom"].update(ack=819, ackPaint=925)
+    second["ws"]["power_ack"] = 814
+    result = signed_pairs([data])
+    budget = result["delivery_deadline"]
+    assert budget["ack_display"]["complete"] == 2
+    assert budget["provisional_display"]["complete"] == budget["earlier_status_paints"] == 1
+    assert budget["verified_display"]["complete"] == 0
+    assert result["ms"]["key_to_first_ack_paint"] == {"median": 838, "p90": 853}
+    assert result["ms"]["ack_to_first_ack_paint"] == {"median": 38.5, "p90": 53}
+    del first["dom"]["ackPaint"]
+    assert signed_pairs([data])["delivery_deadline"]["ack_display"]["complete"] == 1
+
+
+@pytest.mark.parametrize(("frame", "field", "value"), [
+    ("dom", "ack", 798), ("dom", "ackPaint", False), ("dom", "ackPaint", 803),
+    ("dom", "ackPaint", 1701), ("ws", "power_ack", 825), ("ws", "power_ack", 798),
+])
+def test_no_credit_for_an_unanchored_or_inconsistent_status(frame, field, value):
+    data = signed_capture()
+    row = data["records"][0]
+    row["dom"].update(ack=804, ackPaint=823)
+    row["ws"]["power_ack"] = 805
+    row[frame][field] = value
+    with pytest.raises(ValueError):
+        signed_pairs([data])
+
+
 def signed_control_pair():
     data = signed_capture()
     for row in data["records"]:
