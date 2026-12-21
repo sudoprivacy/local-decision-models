@@ -1165,7 +1165,13 @@ def room_power_turn(request, policy, message, text, history, snapshot, row, resu
                   and not message.startswith("cron:"))
     if standalone and power_delivery.active():
         extra["dashboard_power"] = True
-    if standalone and _baseline_enabled(policy):
+    # The interactive scene runner sets single_scene_power only for one
+    # power change in the entire validated plan. Use its latest room read,
+    # never the older selection frame. The field still checks live state
+    # under its lock and the scene still requires a final whole-room read.
+    scene_lamp = (single_scene_power and not direct and not restoring and receipt_out is not None
+                  and not message.startswith("cron:"))
+    if (standalone or scene_lamp) and _baseline_enabled(policy):
         from .lamp_score_receipt import bind_observation
 
         try:

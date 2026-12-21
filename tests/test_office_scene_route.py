@@ -83,6 +83,7 @@ def employee_room(site, tmp_path, monkeypatch, request):
     control.sample_time = lambda: datetime.now(UTC).isoformat()
     control.on_write = None
     control.observe_power = []
+    control.lamp_requests = []
     control.on_contact = None
 
     def invoke(messages, **kwargs):
@@ -174,6 +175,7 @@ def employee_room(site, tmp_path, monkeypatch, request):
         if path == "/absolute-lamp-turn":
             label = advice["lamp_name"]
             sig.verify_named(key, advice, sig.lamp_context(*args, body.get("target_handle")), label)
+            control.lamp_requests.append(body)
             rows[label]["state"]["power"] = False
             receipt.update(status="power_observed", requested_power=False, power_after=False,
                            lamp_name=label, target_handle=body.get("target_handle"))
@@ -1338,6 +1340,72 @@ def test_scene_single_lamp_child_hint_and_ack_stream(employee_room, monkeypatch,
     before = room.writes[:], hints[:], events.count(ack)
     room.submit(runtime=runtime)
     assert (room.writes, hints, events.count(ack)) == before
+
+
+@pytest.mark.parametrize("case", ["primary", "named", "disabled", "multi", "bad_vote", "missing_state", "lost_ack"])
+def test_only_interactive_single_change_scene_binds_latest_lamp_sample(employee_room, monkeypatch, case):
+    from hashlib import sha256
+
+    import employee_scene_plugin as app
+    from employee_scene_plugin import lamp_score_receipt as sig
+    from employee_scene_plugin.office_scene_plan import direct_approval_key
+
+    room = employee_room
+    policy = json.loads(room.binding.read_bytes())
+    entry, = policy["registered_scenes"]
+    policy["direct_scene_approvals"] = {
+        entry["id"]: direct_approval_key(policy, entry["id"], entry["revision"], entry["description"])
+    }
+    room.binding.write_text(json.dumps(policy))
+    # The fixture uses an ephemeral port. Exercise the actual installation
+    # digest check after the endpoint and identity precondition.
+    monkeypatch.setattr(app, "_identity_enabled", lambda _: True)
+    digest = sha256(json.dumps(policy, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    marker = room.binding.with_name("office-lamp-baseline.txt")
+    marker.write_text("baseline-v1 " + ("0" * 64 if case == "disabled" else digest))
+    target = "device-1" if case == "primary" else "device-3"
+    for label, row in room.rows.items():
+        state = row["state"]
+        if "power" in state:
+            state.update(power=label == target, color_temperature_kelvin=4100)
+        if "channel_power" in state:
+            state["channel_power"] = dict.fromkeys(state["channel_power"], False)
+    if case != "multi":
+        room.rows["device-5"]["state"].update(position_percent=50, target_position_percent=50)
+    room.bad_vote = case == "bad_vote"
+    room.no_ack = case == "lost_ack"
+    samples = []
+
+    def sampled():
+        if room.read_count == 2:
+            current = room.rows[target]["state"]
+            current["brightness_percent"] = 71
+            if case == "missing_state":
+                del current["color_temperature_kelvin"]
+        samples.append(datetime.now(UTC).isoformat())
+        return samples[-1]
+
+    room.sample_time = sampled
+    report = room.submit().response_metadata["office_scene"]
+    if case in ("missing_state", "bad_vote"):
+        assert not room.writes and not report["complete"]
+        return
+    assert report["complete"] is (case != "lost_ack")
+    body, = room.lamp_requests
+    if case in ("disabled", "multi"):
+        assert "baseline" not in body
+        return
+    assert report["selection_score_reused"]
+    assert len(samples) == 3 and report["final_observed_at"] == samples[-1]
+    context = sig.lamp_context(policy["actor"], policy["thread"], body["message"], body["text"],
+                               body.get("target_handle"))
+    signed = sig.verify_lamp_baseline(policy["web_score_key_file"], context, body["advice"], body["baseline"])
+    assert body["advice"]["lamp_name"] == target
+    assert (signed["observed_at"], signed["brightness"], signed["kelvin"]) == (samples[1], 71, 4100)
+    assert samples[0] != samples[1]
+    assert report["verified_writes"] == int(case != "lost_ack")
+    room.submit()
+    assert len(room.lamp_requests) == 1
 
 
 @pytest.mark.parametrize("during_read", ["unchanged", "lamp_reached_goal", "lamp_offline", "wrong_vote"])
