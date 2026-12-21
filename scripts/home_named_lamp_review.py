@@ -72,7 +72,7 @@ class NamedLampReview:
     """Use the paired projection only for the exact corroborated request and plan."""
 
     def __init__(self, text, room, heads, paired, layer_tasks=None, attribution=None, *, opening_members=None,
-                 named_members=None, short_scope=None):
+                 named_members=None, short_scope=None, review_exclusion=False):
         self.text = text
         self.room = room
         self.heads = heads
@@ -80,6 +80,7 @@ class NamedLampReview:
         self.opening_members = opening_members
         self.named_members = named_members
         self.short_scope = short_scope
+        self.review_exclusion = review_exclusion
         if layer_tasks is not None and (not isinstance(layer_tasks, tuple) or len(layer_tasks) != 2
                                         or any(model is None for model in layer_tasks)):
             raise ValueError("Expected task projections for layers 16 and 24")
@@ -113,6 +114,12 @@ class NamedLampReview:
             if self.attributed:
                 self.layer_tasks = tasks[:2]
                 self.paired = tasks[2]
+        if self.review_exclusion and not self.attributed:
+            from home_named_lamp_power import review_excluded_lamp
+
+            group = review_excluded_lamp(text, room, self.vote, choose, options)
+            if group is not None:
+                return group
         fallback = False
 
         def prior():

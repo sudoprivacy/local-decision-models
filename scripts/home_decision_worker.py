@@ -146,7 +146,8 @@ def review_flags(config):
     """Support the original combined switch and independent, opt-in batches."""
     legacy = config.get("defer_group_reference") is True
     keys = ("batch_group_direction", "defer_lamp_reference", "batch_kelvin_roles", "batch_named_open",
-            "joint_named_power", "joint_scene_purpose", "joint_gdn_inputs", "paired_prefill", "gb10_pointwise")
+            "joint_named_power", "joint_scene_purpose", "joint_gdn_inputs", "paired_prefill", "gb10_pointwise",
+            "review_lamp_exclusion")
     if not any(key in config for key in keys):
         return ["--batch-group-direction", "--defer-lamp-reference"] if legacy else []
     if "defer_group_reference" in config:
@@ -162,6 +163,9 @@ def review_flags(config):
     if config.get("joint_scene_purpose") and not all(config.get(k) for k in (
             "joint_named_power", "scene_intent_adapter", "curtain_adapter", "power_review")):
         raise ValueError("Joint scene scoring requires both adapters and complete named lamp review")
+    if config.get("review_lamp_exclusion") and not all(config.get(k) for k in (
+            "batch_group_direction", "joint_scene_purpose", "lamp_attribution")):
+        raise ValueError("Lamp exclusion requires group direction, joint purpose and attribution review")
     if config.get("gb10_pointwise") and not config.get("paired_prefill"):
         raise ValueError("GB10 pointwise scoring requires paired prefill")
     if config.get("paired_prefill") and not (

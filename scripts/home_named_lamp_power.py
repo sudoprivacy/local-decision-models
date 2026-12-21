@@ -149,6 +149,48 @@ def compare_named_candidate(raw, room, purpose, vote, member_batch, *, opening_m
     return {"target": lamps[idx]["label"], "action": action, "inference_ms": cost}, cost
 
 
+def review_excluded_lamp(raw, room, vote, choose, options):
+    """Cross-check a learned exclusion against the existing whole-room group scorer.
+
+    A scope head may route a request to group review. Only the independent
+    proposal supplies the action and members. Never repair a partial proposal
+    or retry a conflicting decision as a single-lamp command.
+    """
+    if vote not in ("rest/on", "rest/off") or options.get("panel_purpose") != "operate":
+        return None
+    if not (options.get("include_groups") and options.get("use_member_direction")
+            and options.get("member_batch") and options.get("direction_pair")):
+        return None
+    lamps = [item for item in room["devices"] if item["product_type"] == 3]
+    if not 3 <= len(lamps) <= 13:
+        return None
+
+    from home_group_shadow import incomplete_series
+    from home_room_selection import select_power_group
+
+    names = [item.get("display_name", item["label"]) for item in lamps]
+    excluded = bind_one(raw, names)
+    if excluded is None:
+        return None
+    labels = [item["label"] for item in lamps]
+    if len(set(labels)) != len(labels):
+        raise ValueError("Ambiguous lamp labels")
+    if any(item.get("online") is not True or type(item.get("state", {}).get("power")) is not bool
+           for item in lamps):
+        return {"target": "clarify", "action": "clarify", "inference_ms": 0}
+    proposal = select_power_group(
+        raw, room, choose, review_all_lamps=True, member_batch=options["member_batch"],
+        use_member_direction=True, direction_pair=options["direction_pair"],
+        channel_review=options.get("channel_review"),
+    )
+    members = proposal.get("members") or []
+    if (proposal.get("target") == "group" and proposal.get("action") == "turn_" + vote.split("/")[1]
+            and len(members) == len(labels) - 1 and set(members) == set(labels) - {labels[excluded]}
+            and not incomplete_series(raw, {"全部灯具": lamps}, members)):
+        return proposal
+    return {"target": "clarify", "action": "clarify", "inference_ms": proposal["inference_ms"]}
+
+
 def compare_with_fallback(raw, room, purpose, vote, member_batch, original, *, opening_members=None):
     """Lab-only join. Check the roster even when a disputed turn uses the old selector."""
     from home_group_shadow import incomplete_series

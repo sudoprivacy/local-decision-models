@@ -931,6 +931,7 @@ class Scorer:
                         joint = getattr(args, "joint_named_power", False)
                         named_review = NamedLampReview(
                             text, room, *named_models, short_scope=self.short_scope,
+                            review_exclusion=getattr(args, "review_lamp_exclusion", False),
                             named_members=partial(members, joint=True) if joint else None,
                             opening_members=partial(members, opening=True, joint=joint) if opening else None,
                         )
@@ -1363,6 +1364,8 @@ def main():
     parser.add_argument("--named-lamp-review", nargs=10, type=Path,
                         help="Named scope, then three task projections for each of layers 16, 24 and final")
     parser.add_argument("--named-lamp-review-sha256", nargs=10, help="Matching digests in the same order")
+    parser.add_argument("--review-lamp-exclusion", action="store_true",
+                        help="Cross-check a named exception with the complete group proposal")
     parser.add_argument("--short-named-review", type=Path,
                         help="Optional unanimous supplemental lamp scope on an abstention")
     parser.add_argument("--short-named-review-sha256", help="Pinned supplemental scope digest")
@@ -1478,6 +1481,9 @@ def main():
         parser.error("--batch-kelvin-roles requires --ground-room-kelvin")
     if args.batch_named_open and not (args.batch_kelvin_roles and args.named_lamp_review):
         parser.error("--batch-named-open requires --batch-kelvin-roles and --named-lamp-review")
+    if args.review_lamp_exclusion and not (
+            args.batch_group_direction and args.joint_scene_purpose and args.lamp_attribution):
+        parser.error("Lamp exclusion requires group direction, joint purpose and attribution review")
     if args.joint_named_power and not (args.batch_named_open and args.relation_members and not args.defer_lamp_reference):
         parser.error("--joint-named-power requires named opening and full relation ballots")
     if args.joint_scene_purpose and not (args.joint_named_power and args.named_lamp_review and args.power_veto
