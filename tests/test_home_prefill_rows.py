@@ -47,6 +47,38 @@ class PrefillRowsTest(unittest.TestCase):
             with torch.cuda.stream(torch.cuda.Stream()):
                 self.assertIsNone(chunks.run(args))
 
+    def test_first_product_requires_incoming_state(self):
+        import sys
+        from pathlib import Path
+        from unittest.mock import patch
+
+        with patch.object(sys, "path", [str(Path(self.prefill.__file__).parent), *sys.path]):
+            from compare_room_prefix import _ACTIVE
+
+        self.addCleanup(_ACTIVE.reset, _ACTIVE.set(Mock()))
+        torch = self.torch
+        gen = torch.Generator(device="cuda").manual_seed(2300)
+
+        def random(shape, dtype=torch.bfloat16):
+            return torch.randn(shape, generator=gen, device="cuda", dtype=dtype)
+
+        with torch.inference_mode():
+            for length in (64, 65, 192, 256):
+                shape = (2, length, 32, 128)
+                inputs = [random(shape) for _ in range(3)]
+                g = -random(shape[:-1], torch.float32).abs()
+                inputs.extend((g, g.sigmoid().bfloat16()))
+                for incoming in (None, random((2, 32, 128, 128), torch.float32)):
+                    with self.subTest(length=length, continued=incoming is not None):
+                        kwargs = dict(use_qk_l2norm_in_kernel=True, initial_state=incoming,
+                                      prefix_layer=7, output_final_state=True)
+                        rows = Mock(wraps=type(self).rows)
+                        full = self.prefill._graph_prefill(rows, *inputs, **kwargs)
+                        trimmed = self.prefill._graph_prefill(rows, *inputs, trim_first=True, **kwargs)
+                        self.assertEqual(rows.call_count, 2)
+                        for expected, actual in zip(full, trimmed, strict=True):
+                            self.assertTrue(torch.equal(expected, actual))
+
     def test_each_row_matches_the_original_reduction(self):
         torch = self.torch
         generator = torch.Generator(device="cuda").manual_seed(7751)

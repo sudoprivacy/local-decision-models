@@ -182,7 +182,7 @@ class _ChunkGraphs:
         side.wait_stream(self.stream)
 
         def compute():
-            return _graph_prefill(rows, *static, use_qk_l2norm_in_kernel=True)[0]
+            return _graph_prefill(rows, *static, use_qk_l2norm_in_kernel=True, trim_first=True)[0]
 
         with torch.cuda.stream(side):
             compute()
@@ -231,6 +231,7 @@ def _graph_prefill(
     *,
     prefix_layer=None,
     chunks=None,
+    trim_first=False,
 ):
     prefix = None
     if prefix_layer is not None:
@@ -308,8 +309,15 @@ def _graph_prefill(
     state_shape = (batch_size, num_heads, k_head_dim, v_head_dim)
     if initial_state is not None and (initial_state.shape != state_shape or initial_state.dtype != value.dtype):
         raise ValueError("Unexpected precision or shape in GDN continuation")
+    # Only the validated fixed graphs trim the unused product. The first
+    # chunk still contributes its full value and outgoing recurrent state.
+    # Prefix continuations need the product starting at index zero.
+    first = 1 if trim_first and initial_state is None else 0
     if initial_state is not None or total_sequence_length > chunk_size:
-        k_cumdecay = attn @ (k_beta * g.exp().unsqueeze(-1))
+        if first:
+            k_cumdecay = attn[:, :, 1:] @ (k_beta[:, :, 1:] * g[:, :, 1:].exp().unsqueeze(-1))
+        else:
+            k_cumdecay = attn @ (k_beta * g.exp().unsqueeze(-1))
     core_attn_out = value.new_empty(
         (batch_size, sequence_length, num_heads, v_head_dim), dtype=initial_dtype,
     )
@@ -322,7 +330,7 @@ def _graph_prefill(
             v_new = v_i
             output = attn @ v_new
         else:
-            v_prime = k_cumdecay[:, :, i] @ last_recurrent_state
+            v_prime = k_cumdecay[:, :, i - first] @ last_recurrent_state
             v_new = v_i - v_prime
             attn_inter = (q_i * g[:, :, i, :, None].exp()) @ last_recurrent_state
             output = attn_inter + attn @ v_new
