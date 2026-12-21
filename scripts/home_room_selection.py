@@ -632,7 +632,7 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
                        completed_power_changes=None, latest_change=None, ground_kelvin=False, choose_pair=None,
                        panel_purpose=None, lamp_members=False, member_batch=None, use_member_direction=False,
                        direct_read_target=False, group_pair=None, direction_pair=None, model_kelvin=False,
-                       class_question=group_device_class_question,
+                       class_question=group_device_class_question, single_review_members=None,
                        compact_read=False, room_pair=None, channel_review=None, dense_read_json=False):
     state, kinds = room_state(snapshot)
     if direct_read_target and (not include_inventory or panel_purpose != "read" or include_groups
@@ -807,7 +807,8 @@ def select_room_action(text, snapshot, choose, *, include_inventory=True, includ
     if (use_member_direction and member_batch and groups_available and kinds.get(target) == 3
             and action in ("turn_on", "turn_off")):
         # A missed group at the initial routing stage must not become a partial single write.
-        return verify_single_lamp_scope(text, snapshot, choose, member_batch, target, action, scope_ms + elapsed,
+        review = member_batch if single_review_members is None else single_review_members
+        return verify_single_lamp_scope(text, snapshot, choose, review, target, action, scope_ms + elapsed,
                                         class_question=class_question)
     return {"target": target, "action": action, "inference_ms": scope_ms + elapsed}
 

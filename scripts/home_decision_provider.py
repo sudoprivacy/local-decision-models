@@ -915,6 +915,10 @@ class Scorer:
                                    and getattr(args, "batch_kelvin_roles", False)
                                    and snapshot.get("brightness_request") is not None)
                         joint = getattr(args, "joint_named_power", False)
+                        if joint and getattr(args, "joint_fallback_power", False):
+                            # Only a single-lamp proposal from the general selector
+                            # needs this pair. Group votes may already have a direction.
+                            pair_options["single_review_members"] = partial(members, joint=True)
                         named_review = NamedLampReview(
                             text, room, *named_models,
                             named_members=partial(members, joint=True) if joint else None,
@@ -1406,6 +1410,8 @@ def main():
                         help="Batch power direction with both confirmations for a named, unlit lamp.")
     parser.add_argument("--joint-named-power", action="store_true",
                         help="Experimentally share unadapted MLPs for named single-lamp votes.")
+    parser.add_argument("--joint-fallback-power", action="store_true",
+                        help="Pair member scope and direction when checking a general lamp proposal.")
     parser.add_argument("--joint-scene-purpose", action="store_true",
                         help="Pair scene intent and request purpose on correlated office model calls.")
     parser.add_argument("--gb10-pointwise", action="store_true",
@@ -1467,6 +1473,8 @@ def main():
         parser.error("--batch-named-open requires --batch-kelvin-roles and --named-lamp-review")
     if args.joint_named_power and not (args.batch_named_open and args.relation_members and not args.defer_lamp_reference):
         parser.error("--joint-named-power requires named opening and full relation ballots")
+    if args.joint_fallback_power and not args.joint_named_power:
+        parser.error("--joint-fallback-power requires --joint-named-power")
     if args.joint_scene_purpose and not (args.joint_named_power and args.named_lamp_review and args.power_veto
                                          and args.scene_intent_adapter and args.purpose_adapter):
         parser.error("--joint-scene-purpose requires both adapters and complete named lamp review")
