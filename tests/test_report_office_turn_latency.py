@@ -309,6 +309,66 @@ def test_no_credit_for_an_unanchored_or_inconsistent_status(frame, field, value)
         signed_pairs([data])
 
 
+def displayed_pair():
+    data = signed_capture()
+    data["refresh"] = dict(clockCleared=True, paired=True)
+    for row in data["records"]:
+        row.update(
+            timing_line=dict(count=1, visible=True, match=True, transcript=False, ms=[53, 170, 802]),
+            scope=[["execution.state", True, True, True, True], ["turn.started", True, True, True, False],
+                   ["custom", True, True, True, False], ["custom", True, True, True, False]],
+            edge={"execution.state": 56, "state_read": 173, "power_ack": 804},
+        )
+    return data
+
+
+def test_device_timing_checks_displayed_intervals_without_imputing_legacy_turns():
+    capture = displayed_pair()
+    older = signed_capture()
+    for row in older["records"]:
+        row["clock"] -= 5000
+    line = signed_pairs([older, capture])["device_timing_line"]
+    assert line["timed_turns"] == line["untimed_turns"] == 2
+    assert line["ms"]["client_to_accepted"]["median"] == 53
+    assert line["ms"]["client_to_first_read"]["median"] == 170
+    assert line["ms"]["client_to_ack_notice"]["median"] == 802
+    assert line["ms"]["max_abs_enter_frame_difference"]["median"] == 3
+    assert line["ms"]["max_abs_interval_difference"]["median"] == 1
+    assert signed_pairs([older])["device_timing_line"]["ms"] is None
+    assert "never export" not in json.dumps(line)
+
+
+@pytest.mark.parametrize("change", [
+    lambda r: r.update(timing_line_error="read failed"),
+    lambda r: r.pop("timing_line"),
+    lambda r: r["timing_line"].update(ms=[False, 0, 2]),
+    lambda r: r["timing_line"].update(ms=[53, 26, 800]),
+    lambda r: r["timing_line"].update(ms=[55, 95]),
+    lambda r: r["timing_line"].update(visible=False),
+    lambda r: r["timing_line"].update(count=2),
+    lambda r: r["timing_line"].update(transcript=True),
+    lambda r: r["timing_line"].update(match=False),
+    lambda r: r["edge"].update(power_ack=798),
+    lambda r: r["edge"].update(state_read=55),
+    lambda r: r["scope"][2].__setitem__(3, False),
+    lambda r: r["scope"].pop(0),
+    lambda r: r["scope"].append(r["scope"][-1]),
+])
+def test_device_timing_rejects_stale_ambiguous_or_partial_evidence(change):
+    data = displayed_pair()
+    change(data["records"][0])
+    with pytest.raises(ValueError):
+        signed_pairs([data])
+
+
+@pytest.mark.parametrize("key", ["clockCleared", "paired"])
+def test_device_timing_requires_refresh_to_clear_clock_and_keep_receipts(key):
+    data = displayed_pair()
+    data["refresh"][key] = False
+    with pytest.raises(ValueError):
+        signed_pairs([data])
+
+
 def signed_control_pair():
     data = signed_capture()
     for row in data["records"]:

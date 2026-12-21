@@ -517,10 +517,50 @@ def _receipt_delivery(row):
     }
 
 
+def _device_line(row):
+    """Compare client send-to-event labels with the browser's Enter-to-frame clock.
+
+    The start points differ. Show the absolute difference and the difference
+    between intervals, without treating either as a lamp response or paint.
+    """
+    line = row["timing_line"]
+    if (not isinstance(line, dict) or row.get("timing_line_error")
+            or _ms(line, "count") != 1 or line.get("visible") is not True
+            or line.get("match") is not True or line.get("transcript") is not False):
+        raise ValueError("missing visible device timing line")
+    values = line.get("ms")
+    if not isinstance(values, list) or len(values) != 3:
+        raise ValueError("expected three device event offsets")
+    accepted, read, ack = (_ms(values, i) for i in range(3))
+    scope = row["scope"]
+    if not isinstance(scope, list) or any(not isinstance(frame, list) or len(frame) != 5 for frame in scope):
+        raise ValueError("invalid frame scope")
+    # This capture format records the event kind and correlation flags, not
+    # the employee, request id, or text. Do not infer a missing admission.
+    selected = [f for f in scope if f[0] == "custom" or (f[0] == "execution.state" and f[4] is True)]
+    if ([f[0] for f in selected] != ["execution.state", "custom", "custom"]
+            or any(flag is not True for f in selected for flag in f[1:4])):
+        raise ValueError("ambiguous device timing frames")
+    edge = row["edge"]
+    queued, initial, power = (_ms(edge, k) for k in ("execution.state", "state_read", "power_ack"))
+    if not (accepted <= read <= ack and queued <= initial <= power <= row["dom"]["finalPaint"]
+            and row["ack"] <= power):
+        raise ValueError("inconsistent device event order")
+    return {
+        "client_to_accepted": accepted,
+        "client_to_first_read": read,
+        "client_to_ack_notice": ack,
+        "max_abs_enter_frame_difference": max(abs(accepted - queued), abs(read - initial), abs(ack - power)),
+        "max_abs_interval_difference": max(abs((read - accepted) - (initial - queued)),
+                                           abs((ack - read) - (power - initial))),
+    }
+
+
 def signed_pairs(captures):
     """Report only complete on/restore pairs, with no identifiers or message content."""
     rows = []
     delivery = []
+    timing_lines = []
     control = []
     intervals = []
     poll_groups = []
@@ -535,6 +575,12 @@ def signed_pairs(captures):
             raise ValueError("expected an open and restore pair")
         if _ms(records[0], "clock") >= _ms(records[1], "clock"):
             raise ValueError("out-of-order pair")
+        if any("timing_line" in r or "timing_line_error" in r for r in records):
+            refreshed = capture.get("refresh")
+            if (not isinstance(refreshed, dict) or refreshed.get("paired") is not True
+                    or refreshed.get("clockCleared") is not True or not all("timing_line" in r for r in records)):
+                raise ValueError("incomplete device timing pair")
+            timing_lines.extend(_device_line(r) for r in records)
         for row in records:
             clock = _ms(row, "clock")
             measured, reads = _signed_turn(row)
@@ -564,6 +610,11 @@ def signed_pairs(captures):
         raise ValueError("missing power pairs")
     poll_counts = [len(group) for group in poll_groups]
     return {
+        "device_timing_line": {
+            "timed_turns": len(timing_lines),
+            "untimed_turns": len(rows) - len(timing_lines),
+            "ms": {k: _distribution(r[k] for r in timing_lines) for k in timing_lines[0]} if timing_lines else None,
+        },
         "delivery_deadline": _deadline_report(rows),
         "prewrite_budget": _prewrite_budget(rows),
         "readback_budget": _readback_budget(rows, poll_groups, first_stale_paths),
