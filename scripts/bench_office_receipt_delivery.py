@@ -24,7 +24,9 @@ from types import SimpleNamespace as NS
 from typing import Annotated, TypedDict
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "packaging" / "office-windows"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import office_history_ready as history  # noqa: E402
+import office_receipt_spans as spans  # noqa: E402
 
 CORE = "1ada7462c1e2bfa7fc57215c971f034d300519faa0b9edb95b58d69cd34dc424"
 ACCESS = "5439380e12ae15c8550b20e89082aaf8c31b2887ff1b8418dd9762cc68379ed2"
@@ -114,7 +116,7 @@ def dashboard(root, stack, harness):
     return NS(manager=mgr, gateway=gw, uid=uid, repos=repos, frames=frames, others=others)
 
 
-async def fixture(root, stack, memory, pair, prepared, size):
+async def fixture(root, stack, memory, pair, prepared, size, prepare_pair):
     from langchain_core.messages import AIMessage, HumanMessage
     from langgraph.channels.delta import DeltaChannel
     from langgraph.checkpoint.base import BaseCheckpointSaver
@@ -151,7 +153,9 @@ async def fixture(root, stack, memory, pair, prepared, size):
     env.scope = (env.uid, AGENT, THREAD, SESSION, MODEL)
     env.owner = None
     if prepared:
-        env.owner = env.manager.office_receipt_history = history.ReceiptHistory(*env.scope)
+        env.owner = env.manager.office_receipt_history = history.ReceiptHistory(
+            *env.scope, prepare_pair=prepare_pair
+        )
         stack.callback(env.owner.close)
 
     # All messages are invented here. No imported thread, credentials or employee records.
@@ -173,14 +177,17 @@ async def transcript(env):
     )
 
 
-async def trial(env, index, mode):
+async def trial(env, index, mode, recorder=None, wait_ms=350):
     from langchain_core.messages import AIMessage, HumanMessage
 
     mid = f"request-{index}"
     receipt = env.rc.DashboardPowerReceipt(env.manager, env.gateway, *env.scope, mid)
-    if env.owner and mode in ("normal", "quick", "overlap"):
+    # Keep only a reference for accounting. The owner's timer may detach and
+    # clear this object during the wait. Never reattach or extend the deadline.
+    meter = env.owner._history if env.owner else None
+    if meter and mode in ("normal", "quick", "overlap"):
         # Model an expired preparation, even if a previous trial just completed.
-        env.owner._history.clear()
+        meter.clear()
     before = await transcript(env)
     assert len(before) == env.length
     pair = [
@@ -195,18 +202,21 @@ async def trial(env, index, mode):
     assert receipt.offer(mid, "fixture", True, worker)
     tasks = tuple(env.rc._deliveries)
     assert len(tasks) == 1
-    delay_ms = {"quick": 4, "overlap": 65}.get(mode, 350)
+    delay_ms = {"quick": 4, "overlap": 65}.get(mode, wait_ms)
     scheduled = time.perf_counter_ns() + delay_ms * 1_000_000
     # Windows timers can fire early. Use a bounded worker sleep for the
     # simulated device. Include event-loop wakeup slippage in the comparison.
     await asyncio.to_thread(time.sleep, delay_ms / 1000)
     if mode == "revoked":
         env.repos.user_repo.set_disabled(env.uid, True)
-    hits = env.owner._history.hits if env.owner else 0
+    hits = meter.hits if meter else 0
+    if recorder:
+        recorder.start()
     start = time.perf_counter_ns()
     worker.set_result(mode != "unknown")
     await asyncio.wait_for(asyncio.gather(*tasks), 10)
-    delta = env.owner._history.hits - hits if env.owner else 0
+    events = recorder.stop() if recorder else None
+    delta = meter.hits - hits if meter else 0
     if mode == "quick":
         assert delta == 0, "early completion reused an unrelated preparation"
     after = await transcript(env)
@@ -230,12 +240,14 @@ async def trial(env, index, mode):
     assert ("仍待核对" if mode == "unknown" else "已读回") in frame["text"]
     marks = receipt._times
     return dict(
+        spans=spans.measure(events, start, arrival) if recorder else None,
         total=(arrival - start) / 1e6,
         from_due=(arrival - scheduled) / 1e6,
         wakeup=(start - scheduled) / 1e6,
         history=marks["history"] - marks["agent"],
         tail=(arrival - receipt._origin) / 1e6 - marks["checked"],
         hits=delta,
+        detached=meter is not None and meter is not env.owner._history,
         text=frame["text"],
     )
 
@@ -243,8 +255,11 @@ async def trial(env, index, mode):
 async def run(args, root):
     memory, versions = load_versions(args)
     with ExitStack() as stack:
+        recorder = stack.enter_context(spans.instrument()) if args.profile else None
         sides = [
-            await fixture(root / str(k), stack, memory, versions[variant], variant, args.size)
+            await fixture(
+                root / str(k), stack, memory, versions[variant], variant, args.size, args.prepare_pair
+            )
             for k, variant in enumerate((0, 0 if args.control else 1))
         ]
         results = {"normal": [], "reuse": [], "quick": [], "overlap": []}
@@ -252,17 +267,38 @@ async def run(args, root):
             ["warmup"] + list(results) * args.pairs + ["unknown", "unmatched", "revoked"]
         ):
             order = (0, 1) if (i + i // len(results)) % 2 == 0 else (1, 0)
-            rows = {k: await trial(sides[k], i, mode) for k in order}
+            rows = {k: await trial(sides[k], i, mode, recorder, args.wait_ms) for k in order}
             if mode not in ("revoked", "unmatched"):
                 assert rows[0]["text"] == rows[1]["text"]
             if mode in results:
                 results[mode].append((rows[0], rows[1]))
+        if recorder:
+            groups = [[pair[k]["spans"] for pairs in results.values() for pair in pairs] for k in (0, 1)]
+            print(
+                json.dumps(
+                    dict(
+                        mode="breakdown",
+                        wait_ms=args.wait_ms,
+                        waiting=[
+                            spans.summary(
+                                [pair[k]["spans"] for mode in ("normal", "reuse") for pair in results[mode]]
+                            )
+                            for k in (0, 1)
+                        ],
+                        sides=[spans.summary(g) for g in groups],
+                        combined=spans.summary(groups[0] + groups[1]) if args.control else None,
+                    )
+                )
+            )
         for mode, pairs in results.items():
             print(
                 json.dumps(
                     dict(
                         mode=mode,
-                        comparison="baseline_baseline" if args.control else "baseline_candidate",
+                        wait_ms={"quick": 4, "overlap": 65}.get(mode, args.wait_ms),
+                        comparison="baseline_baseline"
+                        if args.control
+                        else ("baseline_pair" if args.prepare_pair else "baseline_candidate"),
                         pairs=len(pairs),
                         seed=args.size,
                         medians_ms=[
@@ -280,6 +316,7 @@ async def run(args, root):
                             statistics.median(a["from_due"] - b["from_due"] for a, b in pairs), 2
                         ),
                         prepared_receipts=sum(b["hits"] > 0 for _, b in pairs),
+                        detached=sum(b["detached"] for _, b in pairs),
                         hits=sum(b["hits"] for _, b in pairs),
                     )
                 )
@@ -294,7 +331,19 @@ if __name__ == "__main__":
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--pairs", type=int, choices=range(1, 31), default=13)
     parser.add_argument("--size", type=int, choices=(120, 1200, 2400), default=1200)
+    parser.add_argument("--profile", action="store_true", help="Collect GC, commit and executor timing.")
     parser.add_argument(
+        "--wait-ms",
+        type=int,
+        choices=(350, 1200),
+        default=350,
+        help="Synthetic worker delay for normal and reuse runs.",
+    )
+    strategy = parser.add_mutually_exclusive_group()
+    strategy.add_argument(
+        "--prepare-pair", action="store_true", help="Prepare two single-use message snapshots."
+    )
+    strategy.add_argument(
         "--control",
         action="store_true",
         help="Use the original handler for both sides to measure run-to-run variation.",

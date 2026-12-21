@@ -10,6 +10,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "packaging" / "office-windows"))
 import office_history_ready as history  # noqa: E402
 
+FACTORIES = [history.IdleHistory, history.PackedHistory, history.ReceiptPairHistory]
 CHANNEL = ["messages"]
 BOUND = {"configurable": {"thread_id": "office", "checkpoint_ns": ""}}
 
@@ -25,7 +26,7 @@ def test_unrecognized_source_and_missing_binding():
         history.IdleHistory(" ")
 
 
-@pytest.mark.parametrize("factory", [history.IdleHistory, history.PackedHistory])
+@pytest.mark.parametrize("factory", FACTORIES)
 def test_no_hidden_reads_or_error_masking(factory):
     h = factory("office")
     assert not h.prepare(idle)
@@ -69,7 +70,7 @@ def test_once_only_and_no_mutable_alias(sample):
 
 
 @pytest.mark.parametrize("reason", ["other", "namespace", "channel", "mixed", "empty"])
-@pytest.mark.parametrize("factory", [history.IdleHistory, history.PackedHistory])
+@pytest.mark.parametrize("factory", FACTORIES)
 def test_ignores_other_reads(factory, sample, reason):
     h = factory("office")
     cfg = {
@@ -90,7 +91,7 @@ def test_ignores_other_reads(factory, sample, reason):
 
 
 @pytest.mark.parametrize("reason", ["new bytes", "serializer", "policy", "clear", "ttl", "late", "busy"])
-@pytest.mark.parametrize("factory", [history.IdleHistory, history.PackedHistory])
+@pytest.mark.parametrize("factory", FACTORIES)
 def test_fallback(factory, sample, reason):
     base, data = sample
     now = [0.0]
@@ -113,7 +114,7 @@ def test_fallback(factory, sample, reason):
     assert h.hits == 0
 
 
-@pytest.mark.parametrize("factory", [history.IdleHistory, history.PackedHistory])
+@pytest.mark.parametrize("factory", FACTORIES)
 def test_reject_unsafe_or_unexpected_payloads(factory, sample):
     from langchain_core.messages import SystemMessage
     from langgraph.checkpoint.serde.jsonplus import _DeltaSnapshot
@@ -138,7 +139,7 @@ def test_reject_unsafe_or_unexpected_payloads(factory, sample):
 
 
 @pytest.mark.parametrize("invalidate", [True, False])
-@pytest.mark.parametrize("factory", [history.IdleHistory, history.PackedHistory])
+@pytest.mark.parametrize("factory", FACTORIES)
 def test_slow_prepare_cannot_hold_reader_or_publish_stale_result(factory, sample, invalidate):
     h = factory("office")
     expected = fetch(h, *sample)
@@ -163,7 +164,7 @@ def test_slow_prepare_cannot_hold_reader_or_publish_stale_result(factory, sample
     assert h.hits == 0
 
 
-@pytest.mark.parametrize("factory", [history.IdleHistory, history.PackedHistory])
+@pytest.mark.parametrize("factory", FACTORIES)
 def test_no_result_after_idle_failure(factory, sample):
     h = factory("office")
     fetch(h, *sample)
@@ -204,7 +205,7 @@ def test_slice_yield_rechecks_worker_and_never_blocks_the_live_reader(sample, mo
 
 
 @pytest.mark.parametrize("phase", ["inspect", "construct", "expired", "new_read"])
-@pytest.mark.parametrize("factory", [history.IdleHistory, history.PackedHistory])
+@pytest.mark.parametrize("factory", FACTORIES)
 def test_interruption_drops_partial_snapshot_without_changing_live_hook(factory, sample, monkeypatch, phase):
     now = [0.0]
     h = factory("office", clock=lambda: now[0])
@@ -246,7 +247,7 @@ def test_interruption_drops_partial_snapshot_without_changing_live_hook(factory,
     assert h.hits == 1
 
 
-@pytest.mark.parametrize("factory", [history.IdleHistory, history.PackedHistory])
+@pytest.mark.parametrize("factory", FACTORIES)
 def test_changed_serde_cannot_publish(factory, sample, monkeypatch):
     h = factory("office")
     first = fetch(h, *sample)
@@ -256,7 +257,7 @@ def test_changed_serde_cannot_publish(factory, sample, monkeypatch):
     assert h.hits == 0
 
 
-@pytest.mark.parametrize("factory", [history.IdleHistory, history.PackedHistory])
+@pytest.mark.parametrize("factory", FACTORIES)
 def test_overlay_if_pinned_office_source_available(factory, sample):
     import os
     import sqlite3
@@ -294,7 +295,7 @@ def test_overlay_if_pinned_office_source_available(factory, sample):
         assert h.hits == 0
 
 
-@pytest.mark.parametrize("factory", [history.IdleHistory, history.PackedHistory])
+@pytest.mark.parametrize("factory", FACTORIES)
 def test_clear_during_read_discards_in_flight_object(factory, sample):
     h = factory("office")
     fetch(h, *sample)
@@ -306,12 +307,13 @@ def test_clear_during_read_discards_in_flight_object(factory, sample):
     assert not h.prepare(idle)
 
 
-def test_packed_history_rebuilds_every_message_and_private_container(sample):
+@pytest.mark.parametrize("factory", [history.PackedHistory, history.ReceiptPairHistory])
+def test_packed_history_rebuilds_every_message_and_private_container(sample, factory):
     from langchain_core.messages import AIMessage, HumanMessage
     from langgraph.checkpoint.serde.jsonplus import _DeltaSnapshot
 
     base, _ = sample
-    h = history.PackedHistory("office")
+    h = factory("office")
     payload = base.dumps_typed({"channel_values": {"messages": _DeltaSnapshot([
         HumanMessage(content="x" * history.MIN_BYTES, id="human", additional_kwargs={"nested": [{"ok": 1}]}),
         AIMessage(content="reply", id="ack", response_metadata={"timing": [1, 2]}, extra_marker="nested"),
@@ -331,7 +333,14 @@ def test_packed_history_rebuilds_every_message_and_private_container(sample):
         messages[1].__pydantic_fields_set__.clear()
         messages[1].__pydantic_extra__.clear()
         messages.clear()
-    assert isinstance(h._slot[1], bytes) and isinstance(h._slot[3], bytes)
+    assert isinstance(h._slot[1], bytes)
+    if factory is history.PackedHistory:
+        assert isinstance(h._slot[3], bytes)
+    else:
+        assert h._slot[3] is None
+        assert fetch(h, base, payload) == original and h.hits == 2
+        assert h.prepare(idle)
+        assert fetch(h, base, payload) == original and h.hits == 3
 
 
 @pytest.mark.parametrize("reason", [
@@ -367,9 +376,10 @@ def test_packed_scope_invalidations(sample, reason):
     assert h.hits == 0
 
 
-def test_packed_read_does_not_extend_ttl(sample):
+@pytest.mark.parametrize("factory", [history.PackedHistory, history.ReceiptPairHistory])
+def test_packed_read_does_not_extend_ttl(sample, factory):
     clock = [0.0]
-    h = history.PackedHistory("office", clock=lambda: clock[0])
+    h = factory("office", clock=lambda: clock[0])
     for tick in [0, history.MAX_AGE - 0.5, history.MAX_AGE]:
         clock[0] = tick
         fetch(h, *sample)
@@ -503,6 +513,37 @@ def test_queued_work_cannot_consume_new_turn_or_retain_failed_wait(sample, monke
 def test_receipt_source_refuses_unknown_version():
     with pytest.raises(ValueError, match="unverified"):
         history.build_receipt_overlay(b"new host")
+    with pytest.raises(ValueError, match="mode"):
+        history.ReceiptHistory(1, "agent", "office", "key", "home", prepare_pair="false")
+
+
+def test_pair_rechecks_bytes_between_first_and_second_consumption(sample):
+    h = history.ReceiptPairHistory("office")
+    base, data = sample
+    fetch(h, base, data)
+    assert h.prepare(idle)
+    assert fetch(h, base, data) == base.loads_typed(data) and h.hits == 1
+    changed = data[0], data[1].replace(b"xxxx", b"yyyy")
+    assert fetch(h, base, changed) == base.loads_typed(changed)
+    assert fetch(h, base, data) == base.loads_typed(data)
+    assert h.hits == 1
+
+
+def test_pair_cancel_during_second_copy_discards_both(sample, monkeypatch):
+    h = history.ReceiptPairHistory("office")
+    base, data = sample
+    expected = fetch(h, base, data)
+    unpack = history._unpack_messages
+    attempted = []
+
+    def cancel(raw, packed, available):
+        attempted.append(available())
+        return unpack(raw, packed, lambda: False)
+
+    monkeypatch.setattr(history, "_unpack_messages", cancel)
+    assert not h.prepare(idle)
+    assert attempted == [True] and h._slot is None
+    assert fetch(h, base, data) == expected and h.hits == 0
 
 
 @pytest.mark.parametrize("item", ["actor", "agent", "thread", "session", "model"])
@@ -520,13 +561,14 @@ def test_receipt_never_arms_a_different_owner(item):
     owner.close()
 
 
-def test_receipt_detachment_and_rebinding(sample, monkeypatch):
+@pytest.mark.parametrize("prepare_pair", [False, True])
+def test_receipt_detachment_and_rebinding(sample, monkeypatch, prepare_pair):
     import asyncio
     from types import SimpleNamespace as Obj
 
     async def run():
         attrs = dict(actor=1, agent="agent", thread="office", session="session", model="home")
-        owner = history.ReceiptHistory(**attrs)
+        owner = history.ReceiptHistory(**attrs, prepare_pair=prepare_pair)
         saver = Obj(codec=Obj())
         harness = Obj(_checkpointer_instance=Obj(_checkpointer=saver))
         receipt = Obj(manager=Obj(get_agent=lambda _: harness), _session=lambda: None, **attrs)
@@ -536,6 +578,7 @@ def test_receipt_detachment_and_rebinding(sample, monkeypatch):
         owner.arm(receipt)
         old = saver.codec
         h = old.office_history
+        assert type(h) is (history.ReceiptPairHistory if prepare_pair else history.PackedHistory)
         fetch(h, *sample)
         timer = owner._timer
         owner.arm(receipt)
@@ -561,7 +604,8 @@ def test_receipt_detachment_and_rebinding(sample, monkeypatch):
     asyncio.run(run())
 
 
-def test_receipt_wait_preserves_access_and_delivery_if_pinned_host_available(sample):
+@pytest.mark.parametrize("prepare_pair", [False, True])
+def test_receipt_wait_preserves_access_and_delivery_if_pinned_host_available(sample, prepare_pair):
     import asyncio
     import os
     import time
@@ -617,6 +661,6 @@ def test_receipt_wait_preserves_access_and_delivery_if_pinned_host_available(sam
         return delivered
 
     for verified in (True, False):
-        owner = history.ReceiptHistory(1, "agent", "office", "key", "home")
+        owner = history.ReceiptHistory(1, "agent", "office", "key", "home", prepare_pair=prepare_pair)
         ordinary = asyncio.run(run(None, verified))
         assert ordinary == asyncio.run(run(owner, verified)) == asyncio.run(run(object(), verified))

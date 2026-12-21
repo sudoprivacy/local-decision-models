@@ -279,7 +279,7 @@ def _pack_messages(snapshot, available):
     return packed
 
 
-def _unpack_messages(raw, packed):
+def _unpack_messages(raw, packed, available=None):
     """Rebuild fresh objects from private, in-memory state for these identical bytes."""
     import ormsgpack
     from langchain_core.messages import AIMessage, HumanMessage
@@ -290,6 +290,8 @@ def _unpack_messages(raw, packed):
             raise ValueError("unexpected extension")
         messages = []
         for kind, fields, extra, keys in ormsgpack.unpackb(packed):
+            if available is not None and not available():
+                raise InterruptedError
             obj = object.__new__((HumanMessage, AIMessage)[kind])
             obj.__setstate__({
                 "__dict__": fields, "__pydantic_extra__": extra,
@@ -366,6 +368,27 @@ class PackedHistory(IdleHistory):
         return _unpack_messages(raw, packed), slot
 
 
+class ReceiptPairHistory(PackedHistory):
+    """Prepare two independent, single-use decodes while awaiting verification.
+
+    Both the transcript check and the subsequent graph update reconstruct the
+    delta seed. Only that seed is prepared. Each call still reads the current
+    checkpoint and writes, and revalidates the bytes, policy and deadline.
+    """
+
+    def _prepare(self, base, raw, available):
+        first = _idle_decode(base, raw, available)
+        packed = _pack_messages(first["channel_values"]["messages"], available)
+        if not available():
+            raise InterruptedError
+        second = _unpack_messages(raw, packed, available)
+        return first, second
+
+    def _take(self, slot):
+        policy, raw, deadline, copies = slot
+        return copies[0], (policy, raw, deadline, copies[1:] or None)
+
+
 def build_checkpoint_overlay(source: bytes) -> bytes:
     """Build a disabled-by-default copy for the pinned office web runtime."""
     text = source.decode("utf-8").replace("\r\n", "\n")
@@ -404,7 +427,10 @@ class ReceiptHistory:
     the single slot even when the employee does not send another message.
     """
 
-    def __init__(self, actor, agent, thread, session, model):
+    def __init__(self, actor, agent, thread, session, model, *, prepare_pair=False):
+        if type(prepare_pair) is not bool:
+            raise ValueError("invalid receipt preparation mode")
+        self._factory = ReceiptPairHistory if prepare_pair else PackedHistory
         if type(actor) is not int or actor <= 0 or not all(
             type(v) is str and v.strip() for v in (agent, thread, session, model)
         ):
@@ -442,7 +468,7 @@ class ReceiptHistory:
         if codec is self._codec or getattr(codec, "office_history", None) is not None:
             return
         self._detach()
-        self._history = PackedHistory(receipt.thread)
+        self._history = self._factory(receipt.thread)
         self._timer = loop.call_later(MAX_AGE, self._detach)
         self._codec = codec
         codec.office_history = self._history
