@@ -158,7 +158,7 @@ def _readback_costs(polls):
     }
 
 
-def _completed_queries(polls):
+def completed_queries(polls):
     """Count logical requests in completed response paths, never TCP packets or blind retries."""
     pairs = hints = hinted_pairs = unknown = 0
     for row in polls:
@@ -270,7 +270,7 @@ def summarize(samples):
         "both_pre_write_reads_ms": _read_costs(paired_reads),
         "post_ack_read_ms": _read_costs([ms for ms, _ in readback_rows]),
         "post_ack_by_path": _readback_costs(readback_rows),
-        "post_ack_completed_queries": _completed_queries(completed_polls),
+        "post_ack_completed_queries": completed_queries(completed_polls),
         "missed_probe_ms": _read_costs(missed_probes),
         # Include unchanged trials up to their last poll. Exclude late
         # verification reads after a change and ACKs without any readback.

@@ -11,6 +11,11 @@ import json
 from pathlib import Path
 from statistics import median
 
+if __package__:
+    from .report_office_lamp_latency import completed_queries
+else:
+    from report_office_lamp_latency import completed_queries
+
 
 def _ms(obj, key):
     value = obj[key]
@@ -294,6 +299,29 @@ def _poll_coverage(counts):
     }
 
 
+def _read_paths(row, polls):
+    """Match the browser's optional field records to the verified trace in order."""
+    if "read_paths" not in row:
+        return []
+    paths = row["read_paths"]
+    if not isinstance(paths, list) or len(paths) != len(polls):
+        raise ValueError("incomplete read paths")
+    result = []
+    for index, (path, (_, duration)) in enumerate(zip(paths, polls, strict=True)):
+        # Only the last read can establish a change, and a node-only probe
+        # can never establish it even if its timing matches the trace.
+        stale = index < len(polls) - 1
+        if (not isinstance(path, dict) or path.get("same") is not stale
+                or _ms(path, "cost") != duration or not isinstance(path.get("parts"), dict)
+                or (not stale and "unchanged_ms" in path["parts"])):
+            raise ValueError("read path disagrees with the verified trace")
+        item = {"read_ms": duration, "readback_ms": path["parts"]}
+        if path.get("probe_ms") is not None:
+            item["probe_ms"] = _ms(path, "probe_ms")
+        result.append(item)
+    return result
+
+
 def _early_poll_cost(groups, limit):
     """Separate stale work from time to the next scheduled observation.
 
@@ -370,6 +398,7 @@ def signed_pairs(captures):
     delivery = []
     intervals = []
     poll_groups = []
+    read_paths = []
     last_old_starts = []
     for capture in captures:
         records = capture["records"]
@@ -382,6 +411,7 @@ def signed_pairs(captures):
         for row in records:
             clock = _ms(row, "clock")
             measured, reads = _signed_turn(row)
+            read_paths.extend(_read_paths(row, reads))
             phases = _receipt_delivery(row)
             if phases is not None:
                 delivery.append(phases)
@@ -410,6 +440,10 @@ def signed_pairs(captures):
         "early_poll_cost": {str(n): _early_poll_cost(poll_groups, n) for n in (1, 2)},
         "turns": len(rows),
         "post_ack_polls": sum(poll_counts),
+        "post_ack_queries": {
+            **completed_queries(read_paths),
+            "polls_without_paths": sum(poll_counts) - len(read_paths),
+        },
         "first_poll_changed": poll_counts.count(1),
         **_poll_coverage(poll_counts),
         "old_poll_started_at_or_after_ms": {

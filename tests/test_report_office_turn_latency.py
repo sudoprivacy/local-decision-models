@@ -213,6 +213,8 @@ def signed_capture():
 
 def test_signed_capture_reports_real_reads_and_paint_not_the_provisional_answer():
     report = signed_pairs([signed_capture()])
+    assert report["post_ack_queries"]["polls_without_paths"] == 3
+    assert report["post_ack_queries"]["counted_polls"] == 0
     assert report["receipt_delivery"] == {"timed_turns": 0, "untimed_turns": 2, "ms": None}
     assert report["turns"] == 2
     assert report["post_ack_polls"] == 3 and report["first_poll_changed"] == 1
@@ -231,6 +233,46 @@ def test_signed_capture_reports_real_reads_and_paint_not_the_provisional_answer(
     assert ms["changed_read_to_owner_push"]["median"] == 160
     assert ms["owner_push_to_final_paint"]["median"] == 200
     assert ms["key_to_final_paint"]["median"] == 1700
+
+
+def with_read_paths():
+    data = signed_capture()
+    first, second = data["records"]
+    first["read_paths"] = [dict(cost=40, same=False, probe_ms=6, parts={"reuse_ms": 34})]
+    second["read_paths"] = [
+        dict(cost=30, same=True, probe_ms=None, parts={"unchanged_ms": 30}),
+        dict(cost=40, same=False, probe_ms=None, parts={"connect_poll_ms": 40}),
+    ]
+    return data
+
+
+def test_count_actual_read_paths_including_changed_probes_and_legacy_gaps():
+    data = with_read_paths()
+    summary = signed_pairs([data])["post_ack_queries"]
+    assert summary == {
+        "counted_polls": 3, "polls_without_paths": 0, "unclassified_or_fallback_polls": 0,
+        "target_only_polls": 1, "pairs_after_probe": 1, "topology_requests": 2,
+        "node_requests": 4, "logical_requests": 6, "two_requests_per_counted_poll": 6,
+    }
+    del data["records"][0]["read_paths"]
+    data["records"][1]["read_paths"][1]["parts"] = {"connect_poll_ms": 9, "topology_ms": 15, "node_ms": 16}
+    partial = signed_pairs([data])["post_ack_queries"]
+    assert partial["polls_without_paths"] == partial["unclassified_or_fallback_polls"] == 1
+    assert partial["counted_polls"] == partial["logical_requests"] == 1
+
+
+@pytest.mark.parametrize("change", [
+    lambda paths: paths.pop(),
+    lambda paths: paths[-1].update(cost=41),
+    lambda paths: paths[0].update(same=1),
+    lambda paths: paths[0].update(same=False),
+    lambda paths: paths[-1].update(parts={"unchanged_ms": 40}),
+])
+def test_reject_read_paths_inconsistent_with_trace_or_confirmation(change):
+    data = with_read_paths()
+    change(data["records"][1]["read_paths"])
+    with pytest.raises(ValueError):
+        signed_pairs([data])
 
 
 def delivery_marks():
