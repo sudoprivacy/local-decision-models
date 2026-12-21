@@ -110,8 +110,8 @@ def test_joint_votes_reach_the_original_reviews_without_double_charging(monkeypa
     def together(engine, adapters, first, second, score):
         assert engine.template.truncation_strategy == "raise"
         assert len(first) == 2 and len(second) == (3 if opening else 1)
-        assert second[0][0] == lamp_direction_question(text)[0]
-        assert second[0][1]["options"] == list(lamp_direction_question(text)[2].values())
+        assert second[0][0] == lamp_direction_question(text, named=True)[0]
+        assert second[0][1]["options"] == list(lamp_direction_question(text, named=True)[2].values())
         calls.append(len(second))
         n = len(first[1][1]["options"])
         scope = [[0, 1, 0, 0], [1] + [0] * (n-1)]

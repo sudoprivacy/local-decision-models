@@ -108,16 +108,18 @@ def lamp_scope_vote(text, names, batch, choose):
     return lamp_direction_vote(text, roles, elapsed, choose)
 
 
-def lamp_direction_question(text):
+def lamp_direction_question(text, *, named=False):
     return (
         {"员工原话": text},
         "对这次明确要求操作的灯具，员工想怎样改变电源？只选本次统一要求的方向。",
-        {"turn_on": "现在开灯", "turn_off": "现在关灯", "unclear": "方向不明确、各灯不同或没有即时开关请求"},
+        {"turn_on": "现在开灯，打开或点亮" if named else "现在开灯",
+         "turn_off": "现在关灯，关闭或熄灭" if named else "现在关灯",
+         "unclear": "方向不明确、各灯不同或没有即时开关请求"},
     )
 
 
-def lamp_direction_vote(text, roles, elapsed, choose):
-    direction, cost = choose(*lamp_direction_question(text))
+def lamp_direction_vote(text, roles, elapsed, choose, *, named=False):
+    direction, cost = choose(*lamp_direction_question(text, named=named))
     if direction not in {"turn_on", "turn_off", "unclear"}:
         raise ValueError("Unknown power direction")
     return [direction if role == "included" else "preserve" for role in roles], elapsed + cost
@@ -141,7 +143,7 @@ def review_unclear_direction(text, direction, elapsed, paired):
     return "unclear", elapsed + cost
 
 
-def lamp_relation_vote(text, names, batch, choose, *, demo_name=None, defer_reference=False):
+def lamp_relation_vote(text, names, batch, choose, *, demo_name=None, defer_reference=False, named=False):
     from home_lamp_relation import reference_options, relation_questions, resolve
 
     # Keep canonical binding names for resolution; expose the registered role
@@ -170,7 +172,7 @@ def lamp_relation_vote(text, names, batch, choose, *, demo_name=None, defer_refe
     if not members:
         return ["unclear"] * len(names), elapsed
     roles = ["included" if name in members else "unchanged" for name in names]
-    return lamp_direction_vote(text, roles, elapsed, choose)
+    return lamp_direction_vote(text, roles, elapsed, choose, named=named)
 
 
 def lamp_group_by_member(text, snapshot, groups, choose, member_batch=None, *, allow_subsets=False):

@@ -96,7 +96,7 @@ class NamedBallot:
         from home_room_brightness import power_on_questions
         from home_room_selection import lamp_direction_question
 
-        self.specs = (lamp_direction_question(text),)
+        self.specs = (lamp_direction_question(text, named=True),)
         if opening:
             self.specs += tuple(power_on_questions(text))
         self.responses = None

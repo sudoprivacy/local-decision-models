@@ -892,6 +892,7 @@ class Scorer:
                 demo_name = bound[0] if len(bound) == 1 else None
                 scope_votes = partial(member_votes, opening=opening, **options) if opening or joint else member_votes
                 return lamp_relation_vote(raw, names, scope_votes, choose_direction, demo_name=demo_name,
+                                          named=joint,
                                           defer_reference=getattr(self.args, "defer_lamp_reference", False))
             if getattr(self.args, "scope_only_members", False):
                 return lamp_scope_vote(raw, names, member_votes, choose_direction)
