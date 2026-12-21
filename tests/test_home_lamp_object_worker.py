@@ -287,3 +287,37 @@ def test_context_and_specialist_are_pinned_after_named_review(tmp_path):
     pins[first] = cfg["named_lamp_review"]["scope"]
     with pytest.raises(ValueError, match="reused"):
         worker.task_review(tmp_path, cfg)
+
+
+def test_short_scope_needs_pinned_distinct_models_and_paired_reviews(tmp_path):
+    config = named_profile(tmp_path)
+    config.update(joint_named_power=True, joint_scene_purpose=True, batch_named_open=True)
+    for leaf in ("home_joint_ballot.py", "home_room_brightness.py"):
+        (tmp_path / leaf).write_text("# module", encoding="utf-8")
+    for group in ("lamp_attribution", "short_named_review"):
+        pins = config[group] = {}
+        for view in worker.TASK_VIEWS[group]:
+            path = tmp_path / (group.replace("_", "-") + "-" + view + ".npz")
+            path.write_bytes(path.name.encode())
+            pins[view] = hashlib.sha256(path.read_bytes()).hexdigest()
+    key = "short_named_review"
+    mounted, flags = worker.task_review(tmp_path, config)
+    path = tmp_path / "short-named-review-scope.npz"
+    assert (path, "/app/" + path.name, False) in mounted
+    at = flags.index("--short-named-review")
+    assert flags[at:at+4] == ["--short-named-review", "/app/" + path.name,
+                              "--short-named-review-sha256", config[key]["scope"]]
+    ordinary = {k: v for k, v in config.items() if k != key}
+    files, original = worker.task_review(tmp_path, ordinary)
+    assert flags[:at] + flags[at+4:] == original
+    assert files == [f for f in mounted if f[0] != path]
+    for drop in ("named_lamp_review", "lamp_attribution", "joint_named_power", "joint_scene_purpose"):
+        with pytest.raises(ValueError, match="Short named"):
+            worker.task_review(tmp_path, {k: v for k, v in config.items() if k != drop})
+    path.write_bytes(b"changed")
+    with pytest.raises(ValueError, match="changed"):
+        worker.task_review(tmp_path, config)
+    path.write_bytes((tmp_path / "named-lamp-review-scope.npz").read_bytes())
+    config[key]["scope"] = config["named_lamp_review"]["scope"]
+    with pytest.raises(ValueError, match="reused"):
+        worker.task_review(tmp_path, config)

@@ -37,17 +37,49 @@ def attribution_context(layers, classifiers):
     return sum(votes) >= 2
 
 
+def unanimous_named(layers, auxiliary):
+    """Require all nine views to independently agree on scope, direction and their joint label."""
+    import numpy as np
+
+    if np.shape(layers) != (3, 3, 4096) or not np.isfinite(layers).all():
+        raise ValueError("invalid scope representations")
+    agreed = None
+    for layer, features in enumerate(layers, start=1):
+        for view, features_row in enumerate(features):
+            delta = features_row - auxiliary[f"c{layer}{view}"]
+            scale = np.linalg.norm(delta)
+            if not np.isfinite(scale) or scale <= 1e-9:
+                raise ValueError("invalid scope norm")
+            labels = []
+            for component in range(3):
+                logits = (delta / scale) @ auxiliary[f"w{layer}{view}{component}"]
+                if not np.isfinite(logits).all():
+                    raise ValueError("invalid scope logits")
+                picks = np.flatnonzero(logits == logits.max())
+                if len(picks) != 1:
+                    return None
+                labels.append(str(auxiliary[f"n{component}"][picks.item()]))
+            scope, direction, joint = labels
+            if scope != "named" or direction not in ("on", "off") or joint != f"named/{direction}":
+                return None
+            if agreed is not None and joint != agreed:
+                return None
+            agreed = joint
+    return agreed
+
+
 class NamedLampReview:
     """Use the paired projection only for the exact corroborated request and plan."""
 
     def __init__(self, text, room, heads, paired, layer_tasks=None, attribution=None, *, opening_members=None,
-                 named_members=None):
+                 named_members=None, short_scope=None):
         self.text = text
         self.room = room
         self.heads = heads
         self.paired = paired
         self.opening_members = opening_members
         self.named_members = named_members
+        self.short_scope = short_scope
         if layer_tasks is not None and (not isinstance(layer_tasks, tuple) or len(layer_tasks) != 2
                                         or any(model is None for model in layer_tasks)):
             raise ValueError("Expected task projections for layers 16 and 24")
@@ -71,6 +103,10 @@ class NamedLampReview:
             raise ValueError("Expected one selection for this observation")
         self.used = True
         self.vote = review_layers(self.layers, self.heads)
+        # The supplement can only propose the existing named review. It
+        # cannot replace a vote or skip the independent whole-inventory check.
+        if self.vote is None and self.short_scope is not None:
+            self.vote = unanimous_named(self.layers, self.short_scope)
         if self.attribution is not None:
             classifiers, tasks = self.attribution
             self.attributed = attribution_context(self.layers, classifiers)

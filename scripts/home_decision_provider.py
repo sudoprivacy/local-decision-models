@@ -260,6 +260,7 @@ class Scorer:
     lamp_object_models = None
     lamp_object_veto = None
     named_lamp_models = None
+    short_scope = None
     scene_context = None
 
     def __init__(self, args):
@@ -331,6 +332,18 @@ class Scorer:
             from home_named_lamp_review import load_attribution
 
             self.named_lamp_models += (load_attribution(paths, digests, task_digests),)
+            task_digests.update(digests)
+        path = getattr(args, "short_named_review", None)
+        digest_short = getattr(args, "short_named_review_sha256", None)
+        if path is not None or digest_short is not None:
+            if not (self.named_lamp_models and len(self.named_lamp_models) == 4
+                    and getattr(args, "joint_named_power", False) and getattr(args, "joint_scene_purpose", False)):
+                raise ValueError("Short named review requires the original attributed and joint reviews")
+            if path is None or not digest_short or digest_short in task_digests:
+                raise ValueError("Expected a distinct pinned short named review")
+            from home_named_lamp_power import load_named
+
+            self.short_scope = load_named(path, digest_short)
         self.engine = None
         self.last_use = 0
         self.brightness = BrightnessPreview(args.demo_database)
@@ -916,7 +929,7 @@ class Scorer:
                                    and snapshot.get("brightness_request") is not None)
                         joint = getattr(args, "joint_named_power", False)
                         named_review = NamedLampReview(
-                            text, room, *named_models,
+                            text, room, *named_models, short_scope=self.short_scope,
                             named_members=partial(members, joint=True) if joint else None,
                             opening_members=partial(members, opening=True, joint=joint) if opening else None,
                         )
@@ -1349,6 +1362,9 @@ def main():
     parser.add_argument("--named-lamp-review", nargs=10, type=Path,
                         help="Named scope, then three task projections for each of layers 16, 24 and final")
     parser.add_argument("--named-lamp-review-sha256", nargs=10, help="Matching digests in the same order")
+    parser.add_argument("--short-named-review", type=Path,
+                        help="Optional unanimous supplemental lamp scope on an abstention")
+    parser.add_argument("--short-named-review-sha256", help="Pinned supplemental scope digest")
     parser.add_argument("--lamp-attribution", nargs=18, type=Path,
                         help="Three layers of speech context views, then their three layers of task views")
     parser.add_argument("--lamp-attribution-sha256", nargs=18, help="Pinned digests in the same order")

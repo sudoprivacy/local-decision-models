@@ -28,6 +28,7 @@ TASK_VIEWS = {
     "lamp_object_review": OBJECT_VIEWS,
     "lamp_object_veto": OBJECT_VIEWS,
     "named_lamp_review": NAMED_VIEWS,
+    "short_named_review": ("scope",),
     "lamp_attribution": tuple(f"{task}_{view}" for task in ("context", "task") for view in NAMED_VIEWS[1:]),
 }
 
@@ -56,6 +57,11 @@ def task_review(root, config):
             modules += ("home_joint_ballot.py",)
             if config.get("gb10_pointwise") is True:
                 modules += ("home_gb10_pointwise.py",)
+    if "short_named_review" in enabled and not (
+        "named_lamp_review" in enabled and "lamp_attribution" in enabled
+        and config.get("joint_named_power") is True and config.get("joint_scene_purpose") is True
+    ):
+        raise ValueError("Short named review requires attributed named and paired scene scoring")
     if "lamp_attribution" in enabled and "named_lamp_review" not in enabled:
         raise ValueError("Lamp attribution requires named lamp task review")
     mounts, flags = [], []
