@@ -11,7 +11,7 @@ def read_baseline(field, key_file, context, advice, signed):
     return field.LampState(p=advice["power_before"], l=body["brightness"], ct=body["kelvin"])
 
 
-def _final_read(reader, policy, native_state, *, target, advice, key_file, context, active):
+def _final_read(reader, policy, native_state, *, target, advice, key_file, context, active, claim):
     """One ordered, live read. Native code checks the room before querying all node names."""
     import socket
     import time
@@ -43,9 +43,14 @@ def _final_read(reader, policy, native_state, *, target, advice, key_file, conte
             self.target_nodes = [node for node in nodes if node.get("id") == node_id]
             return self.target_nodes
 
-    end = time.monotonic() + reader.timeout
-    with socket.create_connection((reader.host, reader.port), timeout=reader.timeout) as connection:
-        stream = _FinalLampCheck(connection, end, 0)
+    prepared = claim(reader) if claim is not None else None
+    if prepared is None:
+        end = time.monotonic() + reader.timeout
+        connection = socket.create_connection((reader.host, reader.port), timeout=reader.timeout)
+    else:
+        connection, end = prepared
+    with connection:
+        stream = _FinalLampCheck(connection, end, 0, preconnected=prepared is not None)
         live = NamedStream()
         result = native_state(live, policy)
         if stream.step != 2 or not active():
@@ -54,14 +59,14 @@ def _final_read(reader, policy, native_state, *, target, advice, key_file, conte
 
 
 def final_read(reader, policy, native_state, *, target, advice, key_file, context, active, signed=None,
-               with_nodes=False):
+               with_nodes=False, claim=None):
     from absolute_lamp import FinalObservationRejected
 
     from ldm.contracts import DomainError
 
     try:
         state, nodes = _final_read(reader, policy, native_state, target=target, advice=advice, key_file=key_file,
-                                   context=context, active=active)
+                                   context=context, active=active, claim=claim)
         # A replay needs only live identity. A new write must still be within
         # the original observation window when the gateway finishes replying.
         if signed is not None:

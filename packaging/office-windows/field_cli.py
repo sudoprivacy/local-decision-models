@@ -73,6 +73,7 @@ class SignedLampBaseline:
         self.field = field
         self.enrollment, self.evidence, self.args, self.active = enrollment, evidence, args, active
         self._checked = None
+        self.claim_connection = None
 
     def initial(self, reader, policy):
         from compare_lamp_baseline import read_baseline
@@ -91,7 +92,8 @@ class SignedLampBaseline:
         self._checked = None
         state, nodes = final_read(reader, policy, native, target=target, advice=advice,
                                   key_file=self.enrollment["web_score_key_file"], context=context,
-                                  active=self.active, signed=self.evidence["baseline"], with_nodes=True)
+                                  active=self.active, signed=self.evidence["baseline"], with_nodes=True,
+                                  claim=self.claim_connection)
         self._checked = reader, (reader.host, reader.port), policy, state, nodes
         return state
 
@@ -326,6 +328,8 @@ def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_a
             detail['ordered_stream'] = True
             if prepared_check is not None:
                 detail["preconnected"] = prepared_check.used_stream
+            elif baseline is not None and baseline.claim_connection is not None:
+                detail["preconnected"] = baseline.claim_connection.used_stream
         elif initial and baseline is not None:
             value = baseline.initial(reader, policy)
             record(started, event="signed_baseline", power=value.power)
@@ -400,6 +404,12 @@ def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_a
         if changing and final_seed is not None:
             # Surface any failure before the native executor reserves the write.
             final_seed[1].result()
+            if baseline is not None and final_seed[0] is reader:
+                # The signed initial read opened no TCP sockets. Overlap one
+                # handshake with the ledger commit, never an actual query.
+                from ldm.yeelight_room import reserve_lamp_connection
+
+                baseline.claim_connection = resources.enter_context(reserve_lamp_connection(reader, pool))
         check_pending = changing and final_check is not None
         return before
 

@@ -1811,13 +1811,22 @@ def test_early_node_timeout_forces_a_new_complete_read(baseline_bridge, monkeypa
     assert gw.mock_commands_sent == 1
 
 
-def test_signed_lamp_http_native_pipe_and_replay(baseline_bridge):
+def test_signed_lamp_http_native_pipe_and_replay(baseline_bridge, monkeypatch):
     from report_office_lamp_latency import report
 
     server, config, gateway, events = baseline_bridge
+    ids = []
+    respond = gateway.respond
+
+    def record_ids(request):
+        ids.append(request["id"])
+        return respond(request)
+
+    monkeypatch.setattr(gateway, "respond", record_ids)
     topology, full, one = ("gateway_get.topology", None), ("gateway_get.node", 0), ("gateway_get.node", 101)
     for msg, goal in [("first", True), ("second", False)]:
         events.clear()
+        ids.clear()
         if goal:
             assert server.power_identity.prepare(msg, lambda: True)
         req, _ = baseline_request(config, gateway, msg, goal)
@@ -1826,11 +1835,15 @@ def test_signed_lamp_http_native_pipe_and_replay(baseline_bridge):
         assert receipt["gateway_ack"] is receipt["executed"] is True
         assert receipt["power_after"] is gateway.nodes[0]["params"]["p"] is goal
         assert len(events) == 6 and events[:2] == [topology, full]
+        assert 2 <= ids[1] < 32768 <= ids[0] < 65536
         assert events[2][0] == "gateway_set.prop" and events[3:] == [one, topology, one]
         events.clear()
         assert post_power(server, req) == (200, None, receipt)
         assert len(events) == 2 and set(events) == {topology, full}
     assert gateway.mock_commands_sent == 2
+    with contextlib.closing(sqlite3.connect(config["ledger"])) as con:
+        samples = [json.loads(row[0]) for row in con.execute("select samples from field_readbacks")]
+    assert len(samples) == 2 and all(rows[1]["preconnected"] is True for rows in samples)
     report_data = report(Path(config["ledger"]))
     assert report_data["acknowledged"] == 2 and report_data["excluded"] == 0
     assert report_data["initial_read_ms"] is None and report_data["baseline_verify_ms"]["n"] == 2
@@ -1838,7 +1851,8 @@ def test_signed_lamp_http_native_pipe_and_replay(baseline_bridge):
 
 
 @pytest.mark.parametrize("fault", ["tag", "age", "wrong_turn", "no_marker", "no_probe", "power", "kelvin", "name",
-                                   "offline", "duplicate", "brightness", "expired_grant", "revoke_at_read"])
+                                   "offline", "duplicate", "brightness", "expired_grant", "revoke_at_read",
+                                   "queued_topology"])
 def test_signed_lamp_bridge_fails_before_send(baseline_bridge, fault, tmp_path, monkeypatch):
     from datetime import UTC, datetime, timedelta
 
@@ -1873,6 +1887,16 @@ def test_signed_lamp_bridge_fails_before_send(baseline_bridge, fault, tmp_path, 
         gw.nodes[1]["n"] = gw.nodes[0]["n"]
     if fault == "expired_grant":
         server.config_path.write_text(json.dumps({**cfg, "expires_at": 0}))
+    if fault == "queued_topology":
+        answer = gw.respond
+
+        def old_reply(request):
+            result = answer(request)
+            if request["method"] == "gateway_get.topology":
+                result["id"] = 1
+            return result
+
+        monkeypatch.setattr(gw, "respond", old_reply)
     if fault == "revoke_at_read":
         answer = gw.respond
 
@@ -1886,6 +1910,8 @@ def test_signed_lamp_bridge_fails_before_send(baseline_bridge, fault, tmp_path, 
     assert status == 403 or status == 200 and result["status"] == "pending_reconciliation"
     assert ack is None and not result.get("executed") and gw.mock_commands_sent == 0
     assert all(method.startswith("gateway_get.") for method, _ in events)
+    if fault == "queued_topology":
+        assert events == [("gateway_get.topology", None)]
 
 
 def test_candidate_plugin_http_to_resident_field(baseline_bridge, tmp_path):

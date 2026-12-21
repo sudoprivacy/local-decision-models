@@ -207,27 +207,48 @@ def _check_stream(connection, deadline, policy, read_state, *, preconnected=Fals
 
 
 @contextmanager
-def reserve_lamp_stream(initial, pool):
-    """Prepare only a handshake while the independent final identity check runs."""
+def reserve_lamp_connection(initial, pool):
+    """Hand off one unused socket to the same independently verified endpoint."""
     endpoint = (initial.host, initial.port)
     started = time.monotonic()
     pending = pool.submit(socket.create_connection, endpoint, timeout=min(0.25, initial.timeout))
     used = False
 
-    def verify(reader, policy, read_state):
+    def claim(reader):
         nonlocal used
         if used or (reader.host, reader.port) != endpoint:
             raise DomainError("gateway_unexpected_lamp_endpoint")
         used = True
+        connection = pending.result()
+        if connection.getpeername() != endpoint:
+            raise DomainError("gateway_unexpected_lamp_endpoint")
+        if not 0 <= time.monotonic() - started <= 0.25:
+            connection.close()
+            return None
+        claim.used_stream = True
+        return connection, started + reader.timeout
+
+    claim.used_stream = False
+    try:
+        yield claim
+    finally:
+        if not pending.cancel() and pending.exception() is None:
+            pending.result().close()
+
+
+@contextmanager
+def reserve_lamp_stream(initial, pool):
+    """Prepare only a handshake while the independent final identity check runs."""
+    def verify(reader, policy, read_state):
         if type(policy.node_id) is not int or policy.node_id <= 0:
             raise DomainError("gateway_invalid_node_id")
         try:
-            with pending.result() as connection:
-                if connection.getpeername() != endpoint:
-                    raise DomainError("gateway_unexpected_lamp_endpoint")
-                if 0 <= time.monotonic() - started <= 0.25:
+            prepared = claim(reader)
+            if prepared is not None:
+                connection, deadline = prepared
+                with connection:
                     verify.used_stream = True
-                    return _check_stream(connection, started + reader.timeout, policy, read_state, preconnected=True)
+                    return _check_stream(connection, deadline, policy, read_state, preconnected=True)
         except TimeoutError:
             raise GatewayReadInterrupted("gateway_timeout") from None
         except OSError:
@@ -238,11 +259,8 @@ def reserve_lamp_stream(initial, pool):
         return final_lamp_state(reader, policy, read_state)
 
     verify.used_stream = False
-    try:
+    with reserve_lamp_connection(initial, pool) as claim:
         yield verify
-    finally:
-        if not pending.cancel() and pending.exception() is None:
-            pending.result().close()
 
 
 def final_lamp_state(reader, policy, read_state):
