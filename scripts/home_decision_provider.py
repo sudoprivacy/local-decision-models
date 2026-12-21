@@ -410,7 +410,7 @@ class Scorer:
                 if getattr(self.args, "gb10_pointwise", False):
                     from home_gb10_pointwise import enable_pointwise
 
-                    enable_pointwise(self.room_adapters)
+                    enable_pointwise(self.room_adapters, causal_conv=getattr(self.args, "gb10_causal_conv", False))
             if member_path:
                 engine.max_batch_size = 4
         if getattr(self.args, "choice_readout", False):
@@ -1406,6 +1406,8 @@ def main():
                         help="Pair scene intent and request purpose on correlated office model calls.")
     parser.add_argument("--gb10-pointwise", action="store_true",
                         help="Enable verified GB10 RMSNorm and SiLU products for the resident paired model.")
+    parser.add_argument("--gb10-causal-conv", action="store_true",
+                        help="Fuse checked four-tap depthwise convolution and SiLU on GB10.")
     parser.add_argument("--paired-prefill", action="store_true",
                         help="Opt into fixed-shape office GB10 prefill and paired dense projections.")
     parser.add_argument("--joint-gdn-inputs", action="store_true",
@@ -1468,6 +1470,8 @@ def main():
         parser.error("--joint-scene-purpose requires both adapters and complete named lamp review")
     if args.gb10_pointwise and not args.paired_prefill:
         parser.error("--gb10-pointwise requires --paired-prefill")
+    if args.gb10_causal_conv and not args.gb10_pointwise:
+        parser.error("--gb10-causal-conv requires --gb10-pointwise")
     if args.paired_prefill and not (args.joint_gdn_inputs and args.prefill_graph and args.idle_seconds == 0):
         parser.error("--paired-prefill requires resident joint GDN and prefill graph scoring")
     if args.joint_gdn_inputs and not args.joint_scene_purpose:

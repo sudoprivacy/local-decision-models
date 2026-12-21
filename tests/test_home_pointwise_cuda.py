@@ -21,6 +21,29 @@ class PointwiseTest(unittest.TestCase):
         cls.device = torch.device("cuda", 0)
         cls.ops = home_gb10_pointwise._Kernels(cupy, cls.device)
 
+    def test_causal_silu_keeps_batch_boundaries_and_bf16_rounding(self):
+        from scripts.home_gb10_pointwise import _check_conv, _wrap_conv
+
+        torch = self.torch
+        gen = torch.Generator(device=self.device).manual_seed(2554)
+        with torch.inference_mode():
+            ops = self.ops
+            ops.causal = ops.module.get_function("causal_silu")
+            conv = torch.nn.Conv1d(8192, 8192, 4, padding=3, groups=8192, bias=False,
+                                   dtype=torch.bfloat16, device=self.device).eval()
+            conv.weight.normal_(generator=gen)
+            _check_conv(ops, conv)
+            fused = _wrap_conv(ops, conv)
+            for length in (1, 2, 3, 4, 79, 84, 88, 128, 167, 177, 207, 256):
+                raw = torch.randn((3, length, 8192), dtype=torch.bfloat16, device=self.device, generator=gen)
+                raw[0, -1].mul_(64)
+                raw[1].zero_()
+                for x in (raw.transpose(1, 2), raw.transpose(1, 2).contiguous()):
+                    expected = torch.nn.functional.silu(conv(x)[:, :, :length])
+                    actual = fused(x=x, weight=conv.weight.squeeze(1), bias=None, activation="silu", seq_idx=None)
+                    self.assertTrue(torch.equal(expected.view(torch.int16), actual.view(torch.int16)),
+                                    (length, x.stride()))
+
     def test_gated_rms_matches_even_at_tiny_negative_activations(self):
         torch = self.torch
         generator = torch.Generator(device=self.device).manual_seed(2455)

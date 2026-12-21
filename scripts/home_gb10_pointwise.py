@@ -1,7 +1,8 @@
-"""Opt-in pointwise CUDA kernels for the pinned residential Qwen3.5 GB10 worker.
+"""Opt-in CUDA kernels for the pinned residential Qwen3.5 GB10 worker.
 
-Only replace elementwise arithmetic. Keep the torch reduction, matmul shapes,
-adapter selection, input checks and both precision boundaries in gated RMSNorm.
+Keep the torch reduction, matmul shapes, adapter selection, input checks and
+both precision boundaries in gated RMSNorm. Causal convolution is a separate
+opt-in and uses the same BF16 SiLU table as the feed-forward path.
 """
 import hashlib
 from pathlib import Path
@@ -49,6 +50,22 @@ extern "C" __global__ void product(const Bf16 *x, const Bf16 *w, Bf16 *out, int 
     if (i>=n) return;
     float gate=unpack(gate_table[x[i]]);
     out[i]=cast(mul_ieee(unpack(w[i]),gate));
+}
+extern "C" __global__ void causal_silu(const Bf16 *x, const Bf16 *w, Bf16 *out, const Bf16 *act,
+                                      int length, int width, int n, int channels_last) {
+    int i=blockDim.x*blockIdx.x+threadIdx.x;
+    if (i>=n) return;
+    int c=channels_last ? i%width : (i/length)%width;
+    int t=channels_last ? (i/width)%length : i%length;
+    int stride=channels_last ? width : 1;
+    float v=0;
+    #pragma unroll
+    for(int j=0;j<4;++j) {
+        int back=3-j;
+        if (t>=back) v=__fmaf_rn(unpack(x[i-back*stride]),unpack(w[4*c+j]),v);
+    }
+    // Conv1d rounds before SiLU. Never read into the preceding batch item.
+    out[i]=act[cast(v)];
 }
 """
 
@@ -100,6 +117,63 @@ class _Kernels:
         out = torch.empty_like(x)
         self.launch(self.product, x, y, out, x.numel(), self.rounded)
         return out
+
+    def causal_silu(self, x, weight):
+        # Shape is always [batch, channels, time]. Accept the transposed
+        # projection and a contiguous cache continuation without reordering.
+        out = torch.empty_like(x)
+        self.launch(self.causal, x, weight, out, self.rounded, x.size(2), x.size(1), x.numel(),
+                    int(x.transpose(1, 2).is_contiguous()))
+        return out
+
+
+def _wrap_conv(ops, conv):
+    def apply(*, x, weight, bias, activation, seq_idx):
+        if (seq_idx is not None or activation not in ("silu", "swish") or bias is not None
+                or weight.data_ptr() != conv.weight.data_ptr() or weight.shape != (conv.groups, 4)):
+            raise RuntimeError("Unexpected GDN convolution arguments")
+        if (not torch.is_inference_mode_enabled() or torch.is_autocast_enabled() or conv.training
+                or x.ndim != 3 or x.size(1) != conv.groups
+                or not _layout(weight, ops.device, torch.bfloat16)
+                or not (_layout(x, ops.device, torch.bfloat16)
+                        or _layout(x.transpose(1, 2), ops.device, torch.bfloat16))):
+            return torch.nn.functional.silu(conv(x)[:, :, :x.size(-1)])
+        return ops.causal_silu(x, weight)
+    return apply
+
+
+def _conv_plan(ops, blocks):
+    plan = []
+    for block in blocks:
+        if not hasattr(block, "linear_attn"):
+            continue
+        layer = block.linear_attn
+        conv = layer.conv1d
+        if (layer.causal_conv1d_fn is not None or layer.activation not in ("silu", "swish")
+                or type(conv) is not torch.nn.Conv1d or conv.bias is not None
+                or conv.training or conv.padding_mode != "zeros" or conv.padding != (3,)
+                or conv.kernel_size != (4,) or conv.dilation != (1,) or conv.stride != (1,)
+                or not (conv.in_channels == conv.out_channels == conv.groups == 8192)
+                or "forward" in vars(conv) or conv._forward_hooks or conv._forward_pre_hooks
+                or not _layout(conv.weight, ops.device, torch.bfloat16)):
+            raise ValueError("Unexpected GDN causal convolution")
+        plan.append((layer, _wrap_conv(ops, conv)))
+    if len(plan) != 24 or len({id(layer) for layer, _ in plan}) != 24:
+        raise ValueError("Expected 24 GDN convolutions")
+    return plan
+
+
+def _check_conv(ops, conv):
+    generator = torch.Generator(device=ops.device).manual_seed(2555)
+    for length, channels_last in ((177, True), (88, False)):
+        x = torch.randn((2, length, conv.groups), dtype=torch.bfloat16, generator=generator,
+                        device=ops.device).transpose(1, 2)
+        if not channels_last:
+            x = x.contiguous()
+        reference = torch.nn.functional.silu(conv(x)[:, :, :length])
+        actual = ops.causal_silu(x, conv.weight.squeeze(1))
+        if not torch.equal(reference.view(torch.int16), actual.view(torch.int16)):
+            raise ValueError("GB10 convolution startup comparison failed")
 
 
 def _wrap_norm(ops, layer, gated):
@@ -183,7 +257,7 @@ def _plan(ops, blocks, q, silu_type):
     return bindings
 
 
-def enable_pointwise(adapters):
+def enable_pointwise(adapters, *, causal_conv=False):
     """Require the registered single-device inference profile before installing."""
     import cupy
     from compare_room_prefix import _SOURCE
@@ -205,5 +279,12 @@ def enable_pointwise(adapters):
         ops = _Kernels(cupy, device)
         bindings = _plan(ops, blocks, q, SiLUActivation)
         _self_test(ops, next(b for b in blocks if hasattr(b, "linear_attn")))
+        plan = []
+        if causal_conv:
+            plan = _conv_plan(ops, blocks)
+            ops.causal = ops.module.get_function("causal_silu")
+            _check_conv(ops, plan[0][0].conv1d)
         torch.cuda.synchronize(device)
     install_pointwise(bindings)
+    for layer, fn in plan:
+        layer.causal_conv1d_fn = fn

@@ -171,6 +171,14 @@ def test_joint_ballot_requires_named_review_and_keeps_the_base_profile_unchanged
         launch(**paired, paired_prefill=True, gb10_pointwise=True)
     (tmp_path / "home_gb10_pointwise.py").write_text("# cuda helper", encoding="utf-8")
     fast = launch(**paired, paired_prefill=True, gb10_pointwise=True)
+    assert launch(**paired, paired_prefill=True, gb10_pointwise=True, gb10_causal_conv=False) == fast
+    with pytest.raises(ValueError, match="GB10 causal convolution"):
+        launch(**paired, paired_prefill=True, gb10_causal_conv=True)
+    with pytest.raises(ValueError, match="booleans"):
+        launch(**paired, paired_prefill=True, gb10_pointwise=True, gb10_causal_conv=1)
+    fused = launch(**paired, paired_prefill=True, gb10_pointwise=True, gb10_causal_conv=True)
+    fused.remove("--gb10-causal-conv")
+    assert fused == fast
     mount, = [x for x in fast if "home_gb10_pointwise" in x]
     assert mount.endswith("dst=/app/home_gb10_pointwise.py,readonly")
     index = fast.index(mount)

@@ -12,6 +12,52 @@ def cpu(monkeypatch):
     return torch.device("cpu")
 
 
+def _conv():
+    return torch.nn.Conv1d(8192, 8192, 4, padding=3, groups=8192, bias=False, dtype=torch.bfloat16).eval()
+
+
+def test_conv_plan_does_not_replace_existing_callbacks_or_partial_profiles(cpu):
+    ops = SimpleNamespace(device=cpu)
+    blocks = [SimpleNamespace(linear_attn=SimpleNamespace(
+        conv1d=_conv(), activation="silu", causal_conv1d_fn=None)) for _ in range(24)]
+    assert len(fast._conv_plan(ops, blocks)) == 24
+    with pytest.raises(ValueError, match="24 GDN"):
+        fast._conv_plan(ops, blocks[:-1])
+    with pytest.raises(ValueError, match="24 GDN"):
+        fast._conv_plan(ops, blocks[1:] + [blocks[1]])
+    last = blocks[-1].linear_attn
+    last.causal_conv1d_fn = object()
+    with pytest.raises(ValueError, match="convolution"):
+        fast._conv_plan(ops, blocks)
+    last.causal_conv1d_fn = None
+    last.conv1d.padding = (1,)
+    with pytest.raises(ValueError, match="convolution"):
+        fast._conv_plan(ops, blocks)
+    assert all(b.linear_attn.causal_conv1d_fn is None for b in blocks)
+
+
+def test_conv_dispatch_preserves_torch_for_training_and_strided_views(cpu):
+    conv = _conv()
+    calls = []
+    ops = SimpleNamespace(device=cpu, causal_silu=lambda x, w: calls.append(x) or x)
+    apply = fast._wrap_conv(ops, conv)
+    args = dict(weight=conv.weight.squeeze(1), bias=None, activation="silu", seq_idx=None)
+    x = torch.randn(2, 7, 8192, dtype=torch.bfloat16).transpose(1, 2)
+    torch.testing.assert_close(apply(x=x, **args), torch.nn.functional.silu(conv(x)[:, :, :7]))
+    assert not calls
+    with torch.inference_mode():
+        assert apply(x=x, **args) is x
+        assert apply(x=x.contiguous(), **args).is_contiguous()
+        padded = x[:, :, ::2]
+        torch.testing.assert_close(apply(x=padded, **args), torch.nn.functional.silu(conv(padded)[:, :, :4]))
+        conv.train()
+        torch.testing.assert_close(apply(x=x, **args), torch.nn.functional.silu(conv(x)[:, :, :7]))
+        for changes in (dict(seq_idx=4), dict(weight=args["weight"].clone()), dict(activation="tanh"), dict(bias=x)):
+            with pytest.raises(RuntimeError):
+                apply(x=x, **{**args, **changes})
+    assert len(calls) == 2
+
+
 def test_forward_interception_restores_only_registered_layers(cpu):
     module = torch.nn.Identity()
     def registered(x):
