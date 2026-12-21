@@ -180,6 +180,18 @@ def baseline_enabled(registration, scope):
         return False
 
 
+def half_second_first_read(registration, scope, node_id):
+    """Opt in a measured slow-reporting lamp, never an entire room or a request."""
+    if scope is None or type(node_id) is not int or node_id <= 0:
+        return False
+    expected = f"half-second-v1 {scope} {node_id}".encode("ascii")
+    try:
+        with registration.with_name("lamp-first-read.txt").open("rb") as stream:
+            return stream.read(len(expected) + 1) == expected
+    except OSError:
+        return False
+
+
 def probe_during_names(registration, scope):
     if not ordered_check_enabled(registration, scope):
         return False
@@ -193,7 +205,7 @@ def probe_during_names(registration, scope):
 
 def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_ack_reader=None, late_scope=None,
         on_power_ack=None, final_check=None, final_monitor=None, reserve_stream=None, final_seed=None,
-        check_name=None, baseline=None):
+        check_name=None, baseline=None, first_read_setting=None):
     if baseline is not None:
         if (check_name is None or final_monitor is None or final_check is None or group_enrolled is None
                 or args[-5:-4] != ["set-power"] or args[-4] == args[-3]):
@@ -308,7 +320,7 @@ def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_a
             if unchanged:
                 record(started, event="read", power=before.power, brightness_percent=before.brightness,
                        color_temperature_kelvin=before.color_temperature, readback_ms={"unchanged_ms": cost},
-                       **({"prewrite_reference": True} if next_poll is None else {}))
+                       **({"prewrite_reference": True} if len(samples) == 3 and baseline is not None else {}))
                 return None
             # A change, even in just a secondary field, requires a new pair.
             detail["probe_ms"] = cost
@@ -416,10 +428,8 @@ def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_a
     def read_after_ack(reader, policy):
         nonlocal before, pending
         acknowledged = pending is not None and pending[0] == policy.node_id
-        # The opted-in office mesh echoed the previous state on both early
-        # polls. Keep the ACK notification immediate, then use the original
-        # 250 ms slot for the first live check. Never move later slots or the
-        # deadline, including when emitting progress itself took time.
+        # Keep the ACK notification immediate. A measured mesh can omit its
+        # 250 ms probe, but never move the later slots or the deadline.
         delayed = acknowledged and absolute and check_name is not None
         first_probe = False
         if delayed and baseline is not None and after_ack_reader is not None:
@@ -434,13 +444,18 @@ def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_a
             resources.callback(session.close)
             poll_options["session"] = session
             first_probe = session.can_probe
-        if delayed:
+        omit_first = (first_probe and first_read_setting is not None
+                      and half_second_first_read(first_read_setting, late_scope, policy.node_id)
+                      and time.monotonic() < pending[1] + 0.25)
+        if delayed and not omit_first:
             remaining = pending[1] + 0.25 - time.monotonic()
             if remaining > 0:
                 time.sleep(remaining)
         # A changed first probe goes straight to the normal full read.
         # A timeout drops the reference. A negative hint is never a result.
-        value = read(reader, policy, after_ack=acknowledged, probe=first_probe)
+        # Fall through to the normal bounded 500 ms check, with no fabricated
+        # old sample. A failed probe still requires a fresh, complete pair.
+        value = None if omit_first else read(reader, policy, after_ack=acknowledged, probe=first_probe)
         if pending is None:
             before = value
             return value
@@ -742,6 +757,7 @@ def serve(field, archive, expected, registration):
 
                                 baseline = SignedLampBaseline(field, enrollment, evidence, request["args"], registered)
                             code = run(field, request["args"], overlap_initial_read=named, baseline=baseline,
+                                       first_read_setting=registration if baseline is not None else None,
                                        check_name=check_name if checked else None,
                                        group_enrolled=(baseline.active if baseline else active) if named else None,
                                        final_check=check, final_monitor=probe, final_seed=final_seed,

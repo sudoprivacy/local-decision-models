@@ -1562,6 +1562,85 @@ def test_last_live_node_reference_is_single_use_and_bound_to_the_check(monkeypat
     assert baseline.consume_checked_nodes(reader, "target", False) is None
 
 
+def test_half_second_setting_is_local_exact_and_bound_to_one_lamp(monkeypatch, tmp_path):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "packaging/office-windows"))
+    import field_cli
+
+    registration = tmp_path / "test-site.json"
+    path = tmp_path / "lamp-first-read.txt"
+    scope = field_cli.registration_scope(dict(grant_mode="repeatable", grant="test", actor="tester", thread="test"))
+    assert scope is not None
+    enabled = field_cli.half_second_first_read
+    assert not enabled(registration, scope, 101)
+    setting = f"half-second-v1 {scope} 101".encode()
+    path.write_bytes(setting)
+    assert enabled(registration, scope, 101)
+    for other in (None, "unmatched"):
+        assert not enabled(registration, other, 101)
+    for other in (102, "101", True, None, -1):
+        assert not enabled(registration, scope, other)
+    for invalid in (setting + b"\n", setting + b"1", setting[:-1], b"", b"\xff"):
+        path.write_bytes(invalid)
+        assert not enabled(registration, scope, 101)
+
+
+@pytest.mark.parametrize("scenario", ["fast", "stale", "wrong_room", "lost_hint"])
+def test_half_second_single_lamp_still_checks_before_and_after(
+        baseline_bridge, monkeypatch, tmp_path, scenario):
+    import field_cli
+    from report_office_lamp_latency import report
+
+    server, cfg, gw, events = baseline_bridge
+    marker = tmp_path / "lamp-first-read.txt"
+    marker.write_bytes(f"half-second-v1 {field_cli.registration_scope(cfg)} 101".encode())
+    original = gw.respond
+    ids = []
+
+    def respond(request):
+        answer = original(request)
+        if request["method"] == "gateway_get.node" and request["params"]["id"] == 101:
+            ids.append(request["id"])
+            if scenario == "stale" and len(ids) == 1:
+                answer["nodes"][0]["params"]["p"] = False
+            if scenario == "lost_hint" and len(ids) == 1:
+                time.sleep(0.32)
+        if ids and scenario == "wrong_room" and request["method"] == "gateway_get.topology":
+            for node in answer["nodes"]:
+                if node["id"] == 101:
+                    node["roomid"] += 1
+        return answer
+
+    monkeypatch.setattr(gw, "respond", respond)
+    body, _ = baseline_request(cfg, gw, "half-second", True)
+    status, ack, receipt = post_power(server, body)
+    assert (status, ack) == (200, "1")
+    assert [method for method, _ in events[:3]] == [
+        "gateway_get.topology", "gateway_get.node", "gateway_set.prop"
+    ]
+    node = ("gateway_get.node", 101)
+    pair = [("gateway_get.topology", None), node]
+    assert events[3:] == [node] * (2 if scenario == "stale" else 1) + pair
+    if scenario == "wrong_room":
+        assert receipt["executed"] is not True
+    else:
+        assert receipt["gateway_ack"] is receipt["executed"] is receipt["power_after"] is True
+        with contextlib.closing(sqlite3.connect(cfg["ledger"])) as con:
+            rows = json.loads(con.execute("select samples from field_readbacks").fetchone()[0])
+        assert rows[0]["event"] == "signed_baseline" and rows[1]["ordered_stream"] is True
+        observed = rows[3:]
+        starts = [r["elapsed_ms"] - r["read_ms"] - rows[2]["elapsed_ms"] for r in observed]
+        assert starts[0] >= (749 if scenario == "lost_hint" else 499)
+        assert observed[-1]["power"] is True and "unchanged_ms" not in observed[-1]["readback_ms"]
+        if scenario == "stale":
+            assert len(starts) == 2 and starts[1] >= 749
+            assert observed[0]["prewrite_reference"] is True
+            assert report(Path(cfg["ledger"]))["post_ack_by_path"]["unchanged"]["read_ms"]["n"] == 1
+        if scenario == "lost_hint":
+            assert len(rows[2]["missed_probe_ms"]) == 1
+    assert post_power(server, body)[2].get("executed") == receipt.get("executed")
+    assert gw.mock_commands_sent == 1
+
+
 def test_signed_readback_reuses_only_this_writes_socket_and_rechecks_actual_power(baseline_bridge, monkeypatch):
     from report_office_lamp_latency import report
 
@@ -1963,13 +2042,20 @@ def test_signed_lamp_bridge_fails_before_send(baseline_bridge, fault, tmp_path, 
         assert events == [("gateway_get.topology", None)]
 
 
-def test_candidate_plugin_http_to_resident_field(baseline_bridge, tmp_path):
+@pytest.mark.parametrize("omit_first", [False, True])
+def test_candidate_plugin_http_to_resident_field(baseline_bridge, tmp_path, omit_first):
     """Use the candidate web checkout and its own MossWork runtime against a disposable loopback service."""
     python = os.environ.get("LDM_MOSSWORK_PYTHON")
     folder = os.environ.get("LDM_OFFICE_LAMP_PLUGIN")
     if not (python and folder):
         pytest.skip("Set LDM_MOSSWORK_PYTHON and LDM_OFFICE_LAMP_PLUGIN for paired web/field acceptance")
+    import field_cli
+
     server, cfg, gateway, events = baseline_bridge
+    if omit_first:
+        (tmp_path / "lamp-first-read.txt").write_bytes(
+            f"half-second-v1 {field_cli.registration_scope(cfg)} 101".encode()
+        )
     port = server.server_port
     status = tmp_path / "LocalDecisionModels" / "OfficeGateway"
     status.mkdir(parents=True)
@@ -2031,6 +2117,12 @@ for line in sys.stdin:
                                       ("gateway_get.node", 101)]
                 assert gateway.nodes[0]["params"]["p"] is goal
                 assert '"status": "power_observed"' in content
+                with contextlib.closing(sqlite3.connect(cfg["ledger"])) as con:
+                    samples = json.loads(con.execute(
+                        "SELECT samples FROM field_readbacks ORDER BY rowid DESC LIMIT 1"
+                    ).fetchone()[0])
+                first = samples[3]["elapsed_ms"] - samples[3]["read_ms"] - samples[2]["elapsed_ms"]
+                assert first >= (499 if omit_first else 249)
         finally:
             child.stdin.close()
             child.wait(timeout=10)
