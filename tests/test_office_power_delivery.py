@@ -1,7 +1,6 @@
 """Check two-stage dashboard replies against a real loopback server and a synthetic lamp."""
 
 import asyncio
-from concurrent.futures import Future
 import importlib.util
 import json
 import os
@@ -9,6 +8,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from concurrent.futures import Future
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -124,12 +124,12 @@ class PowerDeliveryTests(unittest.IsolatedAsyncioTestCase):
         p = self.mod
         turn = p.power_delivery.PowerTurn(self.identity, self.offer, self.cancel)
         timing = {"score_before_graph": 1, "room_model": 420, "early_history_score": True,
-                  "control_to_ack": -2, "content": "private", "room_read": 300000}
+                  "graph_identity_lead_ms": 113, "control_to_ack": -2, "content": "private", "room_read": 300000}
         def signal(*args):
             p.power_delivery.acknowledge(self.policy, "m", "吊灯", "bound", True, timings=timing)
         turn.run(signal, None, None)
         timing.update(room_model=12345)
-        self.assertEqual(turn.costs, {"score_before_graph": 1, "room_model": 420})
+        self.assertEqual(turn.costs, {"score_before_graph": 1, "room_model": 420, "graph_identity_lead_ms": 113})
         task = await self.start()
         msg = (await task).result[0]
         self.assertIn("control_to_ack", msg.response_metadata["office_room_timing"])
@@ -263,6 +263,7 @@ class PowerDeliveryTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_real_graph_releases_ack_before_http_body_and_saves_it(self):
         import hashlib
+
         from langchain.agents import create_agent
         from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
         from langgraph.checkpoint.memory import InMemorySaver

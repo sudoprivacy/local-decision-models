@@ -849,6 +849,100 @@ class EarlyReadTests(unittest.IsolatedAsyncioTestCase):
         self.send.assert_not_called()
         return response.result[0].response_metadata["office_room_timing"]
 
+    async def graph_identity(self):
+        marker = self.enable_identity()
+        p = self.mod
+        cancel = asyncio.Event()
+        send = self.enterContext(patch.object(p, "_hint_gateway"))
+        ticket, close = await self.early_hint(cancel=cancel)
+        await asyncio.wrap_future(ticket.prefetch)
+        # Even completed advice from the dashboard cannot start a check.
+        self.assertIsNone(p._early_read.identity_timer)
+        send.assert_not_called()
+        with patch.object(p.threading, "Timer") as timer:
+            await self.mw.abefore_agent(self.state, self.runtime)
+            timer.assert_called_once()
+            delay, callback, args = timer.call_args.args
+            self.assertGreaterEqual(delay, 0)
+            self.assertLessEqual(delay, .250)
+            self.assertIs(p._early_read.identity_timer, timer.return_value)
+            timer.return_value.start.assert_called_once()
+        return send, lambda: callback(*args), cancel, close, marker, timer.return_value
+
+    async def test_graph_probe_replaces_only_the_hint_never_the_read_or_score(self):
+        send, invoke, _, _, _, timer = await self.graph_identity()
+        invoke()
+        invoke()
+        with patch.object(self.mod, "_schedule_identity") as regular:
+            timings = await self.hint_reply()
+            regular.assert_not_called()
+        invoke()
+        timer.cancel.assert_called_once()
+        send.assert_called_once_with(self.policy, "message", self.runtime.control)
+        self.assertGreaterEqual(timings["graph_identity_lead_ms"], 0)
+        self.assertEqual(timings["early_history_score"], 1)
+        self.score.assert_called_once()
+        self.send.assert_not_called()
+
+    async def test_normal_turn_wins_before_graph_timer_and_cancels_it(self):
+        send, invoke, _, _, _, timer = await self.graph_identity()
+        with patch.object(self.mod, "_schedule_identity") as regular:
+            timings = await self.hint_reply()
+            regular.assert_called_once()
+        invoke()
+        timer.cancel.assert_called_once()
+        send.assert_not_called()
+        self.assertNotIn("graph_identity_lead_ms", timings)
+
+    async def test_graph_probe_rechecks_opt_in_and_expiry(self):
+        send, invoke, _, _, marker, _ = await self.graph_identity()
+        with patch.object(self.mod, "room_sample_current", return_value=False):
+            invoke()
+        with patch.object(self.mod, "_can_prepare", return_value=False):
+            invoke()
+        with patch.object(self.mod, "_load_binding", return_value={}):
+            invoke()
+        marker.unlink()
+        invoke()
+        send.assert_not_called()
+
+    async def test_graph_probe_requires_live_owner_at_dispatch(self):
+        send, invoke, cancel, close, _, timer = await self.graph_identity()
+        cancel.set()
+        invoke()
+        close()
+        timer.cancel.assert_called_once()
+        cancel.clear()
+        invoke()
+        send.assert_not_called()
+
+    async def test_discard_wins_while_graph_probe_is_checking_registration(self):
+        send, invoke, _, _, _, timer = await self.graph_identity()
+
+        def lose_ownership(*args):
+            self.mod._early_read.discard(self.runtime.control)
+            return True
+
+        with patch.object(self.mod, "_can_prepare", side_effect=lose_ownership):
+            invoke()
+        timer.cancel.assert_called_once()
+        send.assert_not_called()
+
+    async def test_only_paired_delegate_with_current_offer_can_prepare(self):
+        send, invoke, _, _, _, _ = await self.graph_identity()
+        p = self.mod
+        slot = p._early_read.slot
+        with patch.object(p._early_read, "advice", None):
+            invoke()
+        send.assert_not_called()
+        prepared = list(slot[2].result())
+        with patch.object(p.threading, "Timer") as timer:
+            for vote in (None, {"action": "delegate"}, p._SceneVote({"action": "run_scene"}, "a" * 32)):
+                prepared[3] = ({}, vote)
+                with patch.object(slot[2], "result", return_value=prepared):
+                    p._early_read._arm_identity(asyncio.Event(), slot[2])
+            timer.assert_not_called()
+
     async def test_ready_projection_prepares_only_advice_before_graph(self):
         ticket, _ = await self.early_hint()
         await asyncio.wrap_future(ticket.prefetch)

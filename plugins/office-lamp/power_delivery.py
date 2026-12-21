@@ -10,7 +10,6 @@ from contextvars import ContextVar
 from langchain.agents.middleware import ModelResponse
 from langchain_core.messages import AIMessage
 
-
 _current = ContextVar("office_lamp_receipt", default=None)
 
 
@@ -57,7 +56,7 @@ def acknowledge(policy, message, name, binding, goal, *, timings=None):
                 "room_read", "scene_catalog", "room_model", "graph_read_lead_ms",
                 "advice_overlap_ms", "early_join_ms", "prepared_wait_ms",
                 "after_scene_ms", "early_history_score", "score_before_graph",
-                "score_context_ms", "control_to_ack",
+                "score_context_ms", "control_to_ack", "graph_identity_lead_ms",
             ) if type(timings.get(k)) is int and 0 <= timings[k] <= 120000
         }
     try:

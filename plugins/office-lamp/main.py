@@ -2330,6 +2330,60 @@ class _EarlyRead:
         self.power_slot = None
         self.dashboard_notice = False
         self.advice = None
+        self.identity_timer = None
+        self.identity_started = None
+
+    def _clear_identity(self):
+        # Caller owns the slot lock. A fired timer must still win that lock
+        # against take/discard before it can send an identity-only request.
+        if self.identity_timer is not None:
+            self.identity_timer.cancel()
+        self.identity_timer = self.identity_started = None
+
+    def _arm_identity(self, cancel, future):
+        """Only the admitted graph may overlap a gateway check with its own work."""
+        try:
+            prepared = future.result()
+            if not prepared:
+                return
+            policy, _, _, (snapshot, vote), _, _, _, finished = prepared
+            if (not isinstance(vote, _SceneVote) or vote.get("action") != "delegate"
+                    or not isinstance(snapshot, dict) or cancel.is_set()):
+                return
+            # Leave headroom for graph work and transport. Starting 200 ms
+            # after the vote expired the field's 250 ms hint on slow joins.
+            delay = max(0, finished + .250 - time.perf_counter())
+            with self.lock:
+                slot = self.slot
+                if slot is None or slot[2] is not future or cancel.is_set():
+                    return
+                timer = threading.Timer(delay, self._probe_identity, (slot, cancel, policy, snapshot))
+                timer.daemon = True
+                self.identity_timer = timer
+                timer.start()
+        except Exception:
+            return  # A missing hint leaves the regular turn unchanged.
+
+    def _probe_identity(self, slot, cancel, policy, snapshot):
+        control, message, _, _ = slot
+        with self.lock:
+            if self.slot is not slot or self.advice is None or cancel.is_set():
+                return
+        try:
+            if (not _history_read_mode(policy, notice_only=True) or not _identity_enabled(policy)
+                    or _load_binding() != policy or not _can_prepare(policy, message)
+                    or not room_sample_current(snapshot)):
+                return
+        except (OSError, sqlite3.Error, TypeError, KeyError, ValueError):
+            return
+        with self.lock:
+            if (self.slot is not slot or self.identity_started is not None or cancel.is_set()
+                    or getattr(control, "drain_requested", False)):
+                return
+            self.identity_started = time.perf_counter()
+        # No utterance, device or action. The field validates both identities
+        # on use or repeats the checks itself if the hint missed its window.
+        _hint_gateway(policy, message, control)
 
     def before_history(self, context, actor, thread, message, text, ref):
         """Start only the authenticated observation and scene vote, with no history or writer."""
@@ -2443,6 +2497,7 @@ class _EarlyRead:
             if self.pending is pending:
                 self.pending = None
             if self.slot and self.slot[2] is pending.future:
+                self._clear_identity()
                 self.slot = None
                 self.power_slot = None
                 self.live_slot = None
@@ -2459,6 +2514,7 @@ class _EarlyRead:
     def discard(self, control):
         with self.lock:
             if self.slot and self.slot[0] is control:
+                self._clear_identity()
                 self.slot = None
                 self.power_slot = None
                 self.live_slot = None
@@ -2501,6 +2557,10 @@ class _EarlyRead:
                                          str(cfg["thread_id"]), last.id, text, cfg.get("model"), observed)
                 self.slot = control, last.id, future, observed
                 self.power_slot = getattr(pending.ticket, "power", None) if pending is not None else None
+                probe_cancel = self.power_slot.cancel if (
+                    self.power_slot is not None and pending.overlap
+                    and callable(getattr(pending.ticket, "recent_ids", None))
+                ) else None
                 self.graph_notice = None
                 self.live_lag_ms = None
                 self.live_after_hook = False
@@ -2521,6 +2581,8 @@ class _EarlyRead:
                                 pending is not None and pending.overlap)
             finally:
                 pool.shutdown(wait=False)
+        if probe_cancel is not None:
+            future.add_done_callback(partial(self._arm_identity, probe_cancel))
         if ticket is not None:
             # Do not attach the graph state or writer to the worker's future.
             # A delayed callback carries only a ticket for this exact turn.
@@ -2758,6 +2820,8 @@ class _EarlyRead:
                 return None
             _, expected, future, observed = self.slot
             advice, self.advice = self.advice, None
+            identity_started = self.identity_started
+            self._clear_identity()
             self.slot = None
             self.power_slot = None
             self.live_slot = None
@@ -2785,6 +2849,8 @@ class _EarlyRead:
                 or joined - finished > 1.0
                 or (isinstance(pair[0], dict) and not room_sample_current(pair[0]))):
             return None
+        if identity_started is not None:
+            timings["graph_identity_lead_ms"] = round(1000 * (joined - identity_started))
         timings.update(costs)
         server_ms.update(server)
         timings["early_overlap_ms"] = round(1000 * max(0, min(joined, finished) - started))
@@ -3300,7 +3366,7 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
                     and registered_model(request, policy) and room_sample_current(snapshot)):
                 prepared = outcome
         hint = None
-        if with_history and not independent_request:
+        if with_history and not independent_request and "graph_identity_lead_ms" not in timings:
             hint = _schedule_identity(request, policy, message, catalog_vote,
                                       score_started=began if prepared is not None else None)
         try:
