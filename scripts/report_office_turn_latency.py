@@ -49,17 +49,12 @@ def segments(row, *, power):
     return parts
 
 
-def _before_send(row, parts):
-    """Partition the decision-to-send span of a verified absolute-power turn.
-
-    Field trace pairs are [end relative to Enter, read duration]. The third
-    pair is the write acknowledgement with duration zero, not a third read.
-    Gaps include other work (e.g. name verification), not just idle time.
-    """
+def _field_trace(row, *, earliest):
+    """Validate [end from Enter, read duration] pairs including the zero-duration ACK marker."""
     trace = row["trace"]
     if not isinstance(trace, list) or len(trace) < 4:
         raise ValueError("incomplete power trace")
-    previous = row["send"] - parts["decision_to_send"]
+    previous = earliest
     for i, pair in enumerate(trace):
         if not isinstance(pair, list) or len(pair) != 2 or any(type(x) is not int or x < 0 for x in pair):
             raise ValueError("invalid power trace point")
@@ -72,6 +67,17 @@ def _before_send(row, parts):
         previous = end
     if previous != row["observed"]:
         raise ValueError("inconsistent power observation")
+    return trace
+
+
+def _before_send(row, parts):
+    """Partition the decision-to-send span of a verified absolute-power turn.
+
+    Field trace pairs are [end relative to Enter, read duration]. The third
+    pair is the write acknowledgement with duration zero, not a third read.
+    Gaps include other work (e.g. name verification), not just idle time.
+    """
+    trace = _field_trace(row, earliest=row["send"] - parts["decision_to_send"])
     (first, read1), (second, read2) = trace[:2]
     decision = row["send"] - parts["decision_to_send"]
     return dict(decision_to_first_read=first - read1 - decision, first_read=read1,
@@ -225,12 +231,106 @@ def summarize(captures):
     return result
 
 
+def _signed_turn(row):
+    """One verified, same-host browser turn with a signed pre-command sample."""
+    dom = row["dom"]
+    if (any(row.get(k) is not True for k in (
+        "submitted", "state_verified", "signed_baseline", "correlated_id",
+        "provisional_saved", "confirmed_saved", "owner_push",
+    )) or dom.get("failed") is not False or row.get("no_anchor") or row.get("ui_error")
+            or dom.get("visible") != "visible" or dom.get("visibleEnd") != "visible"):
+        raise ValueError("missing verified lamp delivery")
+    send, ack, observed = (_ms(row, key) for key in ("send", "ack", "observed"))
+    receipt, provisional, final = (_ms(dom, k) for k in ("receiptPaint", "provisionalPaint", "finalPaint"))
+    push = _ms(row["ws"], "final_push")
+    if not (receipt <= final and send <= ack <= observed <= push <= final and ack <= provisional <= final):
+        raise ValueError("out-of-order delivery")
+
+    trace = _field_trace(row, earliest=0)
+    if trace[0][1] != 0 or trace[1][1] != _ms(row, "fresh_ms"):
+        raise ValueError("signed check does not match the field trace")
+    polls = trace[3:]
+    busy = sum(duration for _, duration in polls)
+    # Only the field trace provides a single strict clock for individual polls.
+    # The gaps are scheduled waits plus any other work, not gateway latency.
+    return {
+        "key_to_receipt": receipt,
+        "key_to_send": send,
+        "key_to_ack": ack,
+        "key_to_provisional": provisional,
+        "key_to_changed_read": observed,
+        "key_to_final_paint": final,
+        "pre_write_recheck": trace[1][1],
+        "write_round_trip": ack - send,
+        "ack_to_changed_read": observed - ack,
+        "polls_busy": busy,
+        "between_ack_and_change_outside_polls": observed - ack - busy,
+        "changed_read_to_owner_push": push - observed,
+        "owner_push_to_final_paint": final - push,
+        "changed_read_to_final_paint": final - observed,
+    }, polls
+
+
+def _distribution(values):
+    values = sorted(values)
+    return {"median": median(values), "p90": values[-1 - len(values) // 10]}
+
+
+def signed_pairs(captures):
+    """Report only complete on/restore pairs, with no identifiers or message content."""
+    rows = []
+    intervals = []
+    polls = first_only = 0
+    last_old_starts = []
+    for capture in captures:
+        records = capture["records"]
+        if (capture["phase"] != "done" or capture["closed"] is not True or capture["restored"] is not True
+                or _ms(capture, "hardware_writes") != 2 or not isinstance(records, list) or len(records) != 2
+                or records[0]["open"] is not True or records[1]["open"] is not False):
+            raise ValueError("expected an open and restore pair")
+        if _ms(records[0], "clock") >= _ms(records[1], "clock"):
+            raise ValueError("out-of-order pair")
+        for row in records:
+            clock = _ms(row, "clock")
+            measured, reads = _signed_turn(row)
+            intervals.append((clock, clock + measured["key_to_final_paint"]))
+            rows.append(measured)
+            polls += len(reads)
+            if len(reads) == 1:
+                first_only += 1
+            else:
+                # These captures end at the first changed power sample. A late
+                # stale reply proves only when its query started, not how long
+                # the lamp or gateway actually took to update.
+                end, duration = reads[-2]
+                last_old_starts.append(end - duration - row["ack"])
+    intervals.sort()
+    if any(a[1] >= b[0] for a, b in zip(intervals, intervals[1:])):
+        raise ValueError("overlapping or repeated turns")
+    if not rows:
+        raise ValueError("missing power pairs")
+    return {
+        "turns": len(rows),
+        "post_ack_polls": polls,
+        "first_poll_changed": first_only,
+        "old_poll_started_at_or_after_ms": {
+            str(ms): sum(start >= ms for start in last_old_starts) for ms in (500, 1000, 2000)
+        },
+        "last_old_poll_start_ms": _distribution(last_old_starts) if last_old_starts else None,
+        "ack_under_800_ms": sum(x["key_to_ack"] < 800 for x in rows),
+        "ms": {k: _distribution(row[k] for row in rows) for k in rows[0]},
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("captures", type=Path, nargs="+")
+    parser.add_argument("--signed-pairs", action="store_true",
+                        help="compare verified on/restore turns using signed baselines and owner pushes")
     args = parser.parse_args()
     try:
-        result = summarize(json.loads(p.read_bytes()) for p in args.captures)
+        report = signed_pairs if args.signed_pairs else summarize
+        result = report(json.loads(p.read_bytes()) for p in args.captures)
     except (AttributeError, OSError, ValueError, KeyError, TypeError):
         parser.error("expected complete same-host office timing captures")
     print(json.dumps(result, indent=2))

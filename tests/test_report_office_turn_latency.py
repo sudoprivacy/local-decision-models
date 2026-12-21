@@ -3,7 +3,7 @@ import sys
 
 import pytest
 
-from scripts.report_office_turn_latency import main, segments, summarize
+from scripts.report_office_turn_latency import main, segments, signed_pairs, summarize
 
 
 def query():
@@ -193,3 +193,113 @@ def test_reject_invalid_network_measurements(bad):
     data = {**capture(row), "traffic": dict(http=5, ws=2, off_host=0)}
     with pytest.raises(ValueError):
         summarize([data])
+
+
+def signed_capture():
+    rows = []
+    for index, ack in enumerate((799, 800)):
+        rows.append(dict(
+            clock=5000 + index * 3000, open=not index, submitted=True, state_verified=True,
+            signed_baseline=True, correlated_id=True, provisional_saved=True, confirmed_saved=True,
+            owner_push=True, send=770, ack=ack, fresh_ms=45, observed=1340,
+            dom=dict(receiptPaint=110, provisionalPaint=853, finalPaint=1700,
+                     visible="visible", visibleEnd="visible", failed=False),
+            trace=[[680, 0], [745, 45], [ack, 0], [1080, 30], [1340, 40]],
+            ws=dict(final_push=1500), text="never export a turn",
+        ))
+    rows[0]["trace"].pop(3)
+    return capture(*rows, writes=2)
+
+
+def test_signed_capture_reports_real_reads_and_paint_not_the_provisional_answer():
+    report = signed_pairs([signed_capture()])
+    assert report["turns"] == 2
+    assert report["post_ack_polls"] == 3 and report["first_poll_changed"] == 1
+    assert report["ack_under_800_ms"] == 1
+    assert report["last_old_poll_start_ms"] == {"median": 250, "p90": 250}
+    assert report["old_poll_started_at_or_after_ms"]["500"] == 0
+    assert "never export" not in json.dumps(report)
+    ms = report["ms"]
+    assert ms["key_to_ack"] == {"median": 799.5, "p90": 800}
+    assert ms["key_to_receipt"]["median"] == 110
+    assert ms["pre_write_recheck"]["median"] == 45
+    assert ms["key_to_provisional"]["median"] == 853
+    assert ms["ack_to_changed_read"]["median"] == 540.5
+    assert ms["polls_busy"]["median"] == 55
+    assert ms["between_ack_and_change_outside_polls"]["median"] == 485.5
+    assert ms["changed_read_to_owner_push"]["median"] == 160
+    assert ms["owner_push_to_final_paint"]["median"] == 200
+    assert ms["key_to_final_paint"]["median"] == 1700
+
+
+@pytest.mark.parametrize("field", [
+    "open", "state_verified", "owner_push", "correlated_id", "signed_baseline",
+    "provisional_saved", "confirmed_saved", "submitted",
+])
+def test_signed_capture_requires_both_complete_verified_turns(field):
+    data = signed_capture()
+    data["records"][0][field] = False
+    with pytest.raises(ValueError):
+        signed_pairs([data])
+
+
+@pytest.mark.parametrize("fault", [
+    "duplicate", "overlap", "missing_restore", "bad_trace", "wrong_fresh", "bool",
+    "hidden", "early_push", "late_push", "missing_poll", "negative", "false_initial",
+])
+def test_signed_capture_rejects_ambiguous_times(fault):
+    data = signed_capture()
+    sample = data["records"][1]
+    if fault == "overlap":
+        sample["clock"] = 5100
+    if fault == "missing_restore":
+        data["restored"] = False
+    if fault == "bad_trace":
+        sample["trace"][3][1] = 281
+    if fault == "wrong_fresh":
+        sample["fresh_ms"] += 2
+    if fault == "bool":
+        sample["dom"]["receiptPaint"] = True
+    if fault == "hidden":
+        sample["dom"]["visibleEnd"] = "hidden"
+    if fault == "early_push":
+        sample["ws"]["final_push"] = 1339
+    if fault == "late_push":
+        sample["ws"]["final_push"] = 1701
+    if fault == "missing_poll":
+        sample["trace"] = sample["trace"][:3]
+    if fault == "negative":
+        sample["dom"]["receiptPaint"] = -1
+    if fault == "false_initial":
+        sample["trace"][0][1] = 1
+    with pytest.raises(ValueError):
+        signed_pairs([data] * (2 if fault == "duplicate" else 1))
+
+
+def test_signed_cli_does_not_leak_source(tmp_path, capsys, monkeypatch):
+    file = tmp_path / "unpublished.json"
+    file.write_text(json.dumps(signed_capture()), encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", ["report", "--signed-pairs", str(file)])
+    main()
+    output = capsys.readouterr().out
+    assert json.loads(output)["turns"] == 2 and "never export" not in output and file.name not in output
+
+
+def test_signed_pairs_time_stale_replies_by_start_and_do_not_invent_old_polls():
+    data = signed_capture()
+    data["records"][1]["trace"][3] = [1300, 250]
+    assert signed_pairs([data])["old_poll_started_at_or_after_ms"]["500"] == 0
+    data["records"][1]["trace"].pop(3)
+    assert signed_pairs([data])["last_old_poll_start_ms"] is None
+    assert signed_pairs([data])["first_poll_changed"] == 2
+
+
+def test_signed_pairs_detect_overlap_between_files_regardless_of_argument_order():
+    first, second = signed_capture(), signed_capture()
+    for item in second["records"]:
+        item["clock"] += 4600
+    with pytest.raises(ValueError):
+        signed_pairs([second, first])
+    for item in second["records"]:
+        item["clock"] += 200
+    assert signed_pairs([second, first])["turns"] == 4
