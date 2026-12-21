@@ -1641,6 +1641,104 @@ def test_half_second_single_lamp_still_checks_before_and_after(
     assert gw.mock_commands_sent == 1
 
 
+def test_midpoint_is_specific_to_one_registration_and_lamp(monkeypatch, tmp_path):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "packaging/office-windows"))
+    import field_cli
+
+    registration = tmp_path / "turn.json"
+    setting = tmp_path / "lamp-readback-slot.txt"
+    enabled = field_cli.early_midpoint
+    assert not enabled(registration, "one", 101)
+    setting.write_bytes(b"early-midpoint-v1 one 101")
+    assert enabled(registration, "one", 101)
+    for scope, node in [(None, 101), ("two", 101), ("one", True), ("one", "101"), ("one", 102)]:
+        assert not enabled(registration, scope, node)
+    assert not enabled(None, "one", 101)
+    for bad in (b"early-midpoint-v1 one 101\n", b"early-midpoint-v1 one 1010", b"\xff"):
+        setting.write_bytes(bad)
+        assert not enabled(registration, "one", 101)
+
+
+@pytest.mark.parametrize("mode", [
+    "early", "contradiction", "stale", "late_timeout", "interrupt_pair", "interrupt_hint", "wrong_room", "another_lamp",
+])
+def test_early_midpoint_still_requires_a_full_live_pair_and_one_write(
+        baseline_bridge, tmp_path, monkeypatch, mode):
+    import field_cli
+    from report_office_lamp_latency import report
+
+    server, cfg, gw, events = baseline_bridge
+    node_id = 102 if mode == "another_lamp" else 101
+    (tmp_path / "lamp-readback-slot.txt").write_bytes(
+        f"early-midpoint-v1 {field_cli.registration_scope(cfg)} {node_id}".encode()
+    )
+    original = gw.respond
+    requests = []
+
+    def delayed(req):
+        result = original(req)
+        if req["method"] == "gateway_get.node" and req["params"]["id"] == 101:
+            requests.append(req["id"])
+            n = len(requests)
+            if n == {"interrupt_pair": 4, "interrupt_hint": 5, "late_timeout": 9}.get(mode):
+                time.sleep(.32)
+            result["nodes"][0]["params"]["p"] = n >= (9 if mode in ("stale", "late_timeout") else 5)
+            if mode == "contradiction" and n == 6:
+                result["nodes"][0]["params"]["p"] = False
+        if mode == "wrong_room" and len(requests) == 5 and req["method"] == "gateway_get.topology":
+            for node in result["nodes"]:
+                if node["id"] == 101:
+                    node["roomid"] += 1
+        return result
+
+    monkeypatch.setattr(gw, "respond", delayed)
+    body, _ = baseline_request(cfg, gw, "midpoint", True)
+    status, ack, receipt = post_power(server, body)
+    assert (status, ack) == (200, "1")
+    assert events[:3] == [("gateway_get.topology", None), ("gateway_get.node", 0), ("gateway_set.prop", None)]
+    assert gw.mock_commands_sent == 1
+    if mode == "wrong_room":
+        assert receipt["executed"] is not True
+        return
+    assert receipt["gateway_ack"] is receipt["power_after"] is receipt["executed"] is True
+    assert events[-2:] == [("gateway_get.topology", None), ("gateway_get.node", 101)]
+    with contextlib.closing(sqlite3.connect(cfg["ledger"])) as db:
+        rows = json.loads(db.execute("SELECT samples FROM field_readbacks").fetchone()[0])
+    assert report(Path(cfg["ledger"]))["acknowledged"] == 1
+    observed = rows[3:]
+    assert [r["power"] for r in observed] == [False] * (len(observed) - 1) + [True]
+    starts = [r["elapsed_ms"] - r["read_ms"] - rows[2]["elapsed_ms"] for r in observed]
+    assert starts[0] >= 249
+    flagged = [i for i, r in enumerate(observed) if r.get("early_midpoint")]
+    assert flagged == ([] if mode in ("interrupt_pair", "interrupt_hint", "another_lamp") else [4])
+    if mode in ("interrupt_pair", "interrupt_hint"):
+        assert len(rows[2]["missed_probe_ms"]) == 1
+        assert set(observed[-1]["readback_ms"]) == {"connect_poll_ms"}
+        assert starts[-1] >= 1249 and len(requests) == (5 if mode == "interrupt_pair" else 6)
+    elif mode == "another_lamp":
+        assert starts[4] >= 1249
+    else:
+        assert 1124 <= starts[4] < 1250
+        if mode == "early":
+            assert len(observed) == 5 and len(requests) == 6 and "probe_ms" in observed[-1]
+        if mode == "contradiction":
+            assert "probe_ms" in observed[4] and len(observed) == 6 and starts[-1] >= 1249
+        if mode == "stale":
+            assert len(observed) == 9 and len(requests) == 9 and starts[-1] >= 1999
+            assert "probe_ms" not in observed[-1]  # No second midpoint before 2 s.
+        if mode == "late_timeout":
+            assert len(rows[2]["missed_probe_ms"]) == 1
+            assert starts[-1] >= 2249 and len(requests) == 10
+            assert set(observed[-1]["readback_ms"]) == {"connect_poll_ms"}
+    if mode in ("stale", "late_timeout"):
+        # The two-second observation has expired during this long readback.
+        # The stored receipt is intact, but replay must fail authentication.
+        assert post_power(server, body) == (403, None, {})
+    else:
+        assert post_power(server, body) == (200, None, receipt)
+    assert gw.mock_commands_sent == 1
+
+
 def test_signed_readback_reuses_only_this_writes_socket_and_rechecks_actual_power(baseline_bridge, monkeypatch):
     from report_office_lamp_latency import report
 

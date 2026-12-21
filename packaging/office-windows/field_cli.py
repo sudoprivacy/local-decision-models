@@ -180,16 +180,25 @@ def baseline_enabled(registration, scope):
         return False
 
 
-def half_second_first_read(registration, scope, node_id):
-    """Opt in a measured slow-reporting lamp, never an entire room or a request."""
-    if scope is None or type(node_id) is not int or node_id <= 0:
+def _lamp_setting(registration, scope, node_id, filename, version):
+    if registration is None or scope is None or type(node_id) is not int or node_id <= 0:
         return False
-    expected = f"half-second-v1 {scope} {node_id}".encode("ascii")
+    expected = f"{version} {scope} {node_id}".encode("ascii")
     try:
-        with registration.with_name("lamp-first-read.txt").open("rb") as stream:
+        with registration.with_name(filename).open("rb") as stream:
             return stream.read(len(expected) + 1) == expected
     except OSError:
         return False
+
+
+def half_second_first_read(registration, scope, node_id):
+    """Opt in a measured slow-reporting lamp, never an entire room or a request."""
+    return _lamp_setting(registration, scope, node_id, "lamp-first-read.txt", "half-second-v1")
+
+
+def early_midpoint(registration, scope, node_id):
+    """Move the later optional poll only for the registered lamp and grant."""
+    return _lamp_setting(registration, scope, node_id, "lamp-readback-slot.txt", "early-midpoint-v1")
 
 
 def probe_during_names(registration, scope):
@@ -447,6 +456,8 @@ def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_a
         omit_first = (first_probe and first_read_setting is not None
                       and half_second_first_read(first_read_setting, late_scope, policy.node_id)
                       and time.monotonic() < pending[1] + 0.25)
+        move_slot = (first_probe and not omit_first and hasattr(after_ack_reader, "try_before")
+                     and early_midpoint(first_read_setting, late_scope, policy.node_id))
         if delayed and not omit_first:
             remaining = pending[1] + 0.25 - time.monotonic()
             if remaining > 0:
@@ -465,6 +476,7 @@ def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_a
         # Preserve the native full-state comparison, including real changes to
         # brightness or temperature. Extend reads only while the old state persists.
         if policy.node_id == node:
+            full_second_stale = midpoint_used = False
             for offset in READBACK_OFFSETS_SECONDS:
                 if delayed and offset <= 0.25:
                     continue
@@ -481,14 +493,26 @@ def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_a
                 if (absolute and offset == 1.0 and getattr(reader, "_try_ordered_room_reads", True)
                         and hasattr(after_ack_reader, "try_before")):
                     lead = 0.25
-                elif offset == 2.0 and session is not None and session.can_probe:
-                    # Reinvest one saved request just before the two-second check.
-                    lead = 0.125
+                elif session is not None and session.can_probe:
+                    # Use only one midpoint per turn. A late first full check
+                    # keeps the original 1.875 s opportunity. Do not combine
+                    # two experimental schedules on the same lamp.
+                    if offset == 1.25 and move_slot and full_second_stale:
+                        lead = 0.125
+                    elif offset == 2.0 and not midpoint_used:
+                        lead = 0.125
                 if lead is not None and remaining > lead:
                     time.sleep(remaining - lead)
-                    extra = read(reader, policy, next_poll=due, probe=True)
-                    if extra is not None and extra != before:
-                        return extra
+                    # Leave at least 25 ms for a possible full pair in
+                    # addition to its existing 75 ms scheduling reserve.
+                    if offset != 1.25 or due - time.monotonic() >= 0.100:
+                        midpoint_used = offset == 1.25
+                        count = len(samples)
+                        extra = read(reader, policy, next_poll=due, probe=True)
+                        if midpoint_used and len(samples) > count:
+                            samples[-1]["early_midpoint"] = True
+                        if extra is not None and extra != before:
+                            return extra
                     remaining = due - time.monotonic()
                 if remaining > 0:
                     time.sleep(remaining)
@@ -496,8 +520,21 @@ def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_a
                 # the stream, forcing the next read to take both replies.
                 intermediate = offset % 0.5 == 0.25 or offset in (0.5, 1.5)
                 probe = intermediate and session is not None and session.can_probe
+                # Bound the 1 s and 2 s pairs while another regular check
+                # is due in 250 ms. Timeout invalidates the connection and
+                # reference. The next check requires both replies anew.
+                bounded_pair = (move_slot and offset in (1.0, 2.0)
+                                and getattr(reader, "_try_ordered_room_reads", True))
+                if bounded_pair:
+                    started = time.monotonic()
                 observed = read(reader, policy, after_ack=True, probe=probe,
-                                next_poll=due + 0.25 if probe else None)
+                                next_poll=due + 0.25 if probe or bounded_pair else None)
+                if bounded_pair:
+                    if observed is None:
+                        session.close()
+                        missed_probe(started)
+                    elif offset == 1.0:
+                        full_second_stale = observed == before
                 if observed is not None:
                     value = observed
         # If scheduling skipped every complete check, do not return a hint.

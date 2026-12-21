@@ -23,6 +23,7 @@ def _sample(raw):
     if not isinstance(rows, list) or not 3 <= len(rows) <= 25:
         return None
     previous = 0
+    midpoint = False
     for i, row in enumerate(rows):
         if not isinstance(row, dict):
             return None
@@ -57,6 +58,12 @@ def _sample(raw):
         # The start and duration are rounded separately to the nearest millisecond.
         if type(duration) is not int or not 0 <= duration <= elapsed - previous + 1:
             return None
+        if "early_midpoint" in row:
+            if (i <= 3 or midpoint or row["early_midpoint"] is not True
+                    or rows[0]["event"] != "signed_baseline" or rows[i - 1]["power"] is not rows[0]["power"]
+                    or not hint and "probe_ms" not in row):
+                return None
+            midpoint = True
         previous = elapsed
     if rows[0]["power"] != rows[1]["power"]:
         return None
@@ -201,6 +208,7 @@ def summarize(samples):
     counts = dict.fromkeys(groups, 0)
     active, waiting = [], []
     windows = _poll_windows()
+    midpoint_reads, midpoint_changes = [], 0
     skipped = 0
     for raw in samples:
         rows = _sample(raw)
@@ -235,6 +243,9 @@ def summarize(samples):
             start = max(0, end - row["read_ms"])
             index = bisect_right(POLL_STARTS_MS, start) - 1
             new_power = row["power"] != rows[0]["power"]
+            if row.get("early_midpoint"):
+                midpoint_reads.append(row["read_ms"])
+                midpoint_changes += int(new_power)
             for window in (windows[index], group[index]):
                 window["reads"] += 1
                 window["busy_ms"] += row["read_ms"]
@@ -272,6 +283,8 @@ def summarize(samples):
         "post_ack_by_path": _readback_costs(readback_rows),
         "post_ack_completed_queries": completed_queries(completed_polls),
         "missed_probe_ms": _read_costs(missed_probes),
+        "early_midpoint": {"completed": len(midpoint_reads), "first_new_power": midpoint_changes,
+                           "read_ms": _read_costs(midpoint_reads)},
         # Include unchanged trials up to their last poll. Exclude late
         # verification reads after a change and ACKs without any readback.
         "through_first_change_or_last_poll": {

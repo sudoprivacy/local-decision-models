@@ -311,3 +311,30 @@ def test_first_negative_hint_needs_the_verified_prewrite_observation():
     rows[3]["power"] = False
     rows[4]["prewrite_reference"] = True
     assert summarize([json.dumps(rows)])["excluded"] == 1
+
+
+def test_completed_midpoints_are_measured_separately_from_the_next_regular_poll():
+    early = signed_trace()
+    early[5].update(early_midpoint=True, probe_ms=5, readback_ms={"reuse_ms": 14}, elapsed_ms=1265)
+    unchanged = signed_trace()
+    unchanged[5].update(early_midpoint=True, readback_ms={"unchanged_ms": 20}, elapsed_ms=1265, power=False)
+    unchanged[6].update(elapsed_ms=1390, power=True)
+    result = summarize(map(json.dumps, (early, unchanged, signed_trace())))
+    assert result["early_midpoint"]["completed"] == 2
+    assert result["early_midpoint"]["first_new_power"] == 1
+    assert result["early_midpoint"]["read_ms"]["median"] == 20
+    assert result["acknowledged"] == 3
+
+
+@pytest.mark.parametrize("case", ("live", "double", "no_probe", "invalid"))
+def test_midpoint_attribution_rejects_impossible_samples(case):
+    rows = trace() if case == "live" else signed_trace()
+    rows[5].update(early_midpoint=True, readback_ms={"reuse_ms": 15}, probe_ms=5)
+    if case == "double":
+        rows[4].update(early_midpoint=True, readback_ms={"unchanged_ms": 20})
+    if case == "no_probe":
+        rows[5].pop("probe_ms")
+    if case == "invalid":
+        rows[5]["early_midpoint"] = 1
+    data = summarize([json.dumps(rows)])
+    assert data["excluded"] == 1 and data["early_midpoint"]["completed"] == 0
