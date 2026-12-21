@@ -255,6 +255,7 @@ def _signed_turn(row):
     # The gaps are scheduled waits plus any other work, not gateway latency.
     return {
         "key_to_receipt": receipt,
+        "key_to_recheck_start": trace[1][0] - trace[1][1],
         "key_to_send": send,
         "key_to_ack": ack,
         "key_to_provisional": provisional,
@@ -312,6 +313,22 @@ def _early_poll_cost(groups, limit):
     }
 
 
+def _prewrite_budget(rows):
+    """Hold all other work fixed and remove only the measured final recheck.
+
+    Room collection overlaps scoring. Subtracting that too would count time
+    twice. This is a per-turn sensitivity estimate, never a measured speedup.
+    """
+    estimates = [x["key_to_ack"] - x["pre_write_recheck"] for x in rows]
+    return {
+        "estimated_ack_ms_if_recheck_free": _distribution(estimates),
+        "estimated_under_800_ms_if_recheck_free": sum(ms < 800 for ms in estimates),
+        "already_at_or_over_800_ms_when_recheck_started": sum(
+            x["key_to_recheck_start"] >= 800 for x in rows
+        ),
+    }
+
+
 def signed_pairs(captures):
     """Report only complete on/restore pairs, with no identifiers or message content."""
     rows = []
@@ -345,6 +362,7 @@ def signed_pairs(captures):
         raise ValueError("missing power pairs")
     poll_counts = [len(group) for group in poll_groups]
     return {
+        "prewrite_budget": _prewrite_budget(rows),
         "early_poll_cost": {str(n): _early_poll_cost(poll_groups, n) for n in (1, 2)},
         "turns": len(rows),
         "post_ack_polls": sum(poll_counts),

@@ -294,6 +294,33 @@ def test_signed_pairs_time_stale_replies_by_start_and_do_not_invent_old_polls():
     assert signed_pairs([data])["first_poll_changed"] == 2
 
 
+def test_recheck_estimate_keeps_real_ack_and_excludes_parallel_room_read():
+    data = signed_capture()
+    for row in data["records"]:
+        row["metrics"] = {"room_read": 300}
+    report = signed_pairs([data])
+    assert report["prewrite_budget"] == {
+        "estimated_ack_ms_if_recheck_free": {"median": 754.5, "p90": 755},
+        "estimated_under_800_ms_if_recheck_free": 2,
+        "already_at_or_over_800_ms_when_recheck_started": 0,
+    }
+    assert report["ms"]["key_to_recheck_start"]["median"] == 700
+    assert report["ack_under_800_ms"] == 1
+
+
+def test_recheck_deadline_uses_actual_start_and_strict_cutoff():
+    data = signed_capture()
+    for row, start, ack in zip(data["records"], (799, 800), (845, 846), strict=True):
+        row.update(send=start + 45, ack=ack)
+        row["trace"][1:3] = [[start + 45, 45], [ack, 0]]
+    report = signed_pairs([data])
+    assert report["prewrite_budget"] == {
+        "estimated_ack_ms_if_recheck_free": {"median": 800.5, "p90": 801},
+        "estimated_under_800_ms_if_recheck_free": 0,
+        "already_at_or_over_800_ms_when_recheck_started": 1,
+    }
+
+
 def test_poll_budget_counts_observations_at_original_times_including_the_final_read():
     data = signed_capture()
     result = signed_pairs([data])
