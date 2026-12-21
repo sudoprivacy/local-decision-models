@@ -522,6 +522,32 @@ def _second_readout(torch, adapters, first, second):
             raise
 
 
+def _paired_layers(model, blocks, first_role, second_role):
+    """Validate all adapters on each call without scanning every layer twice."""
+    roles = []
+    inspected = set()
+    for block in blocks:
+        members = set()
+        adapted = [m for _, m in block.named_modules(memo=members) if hasattr(m, "lora_A")]
+        if (not adapted or any(first_role not in m.lora_A or second_role not in m.lora_A for m in adapted)
+                or any(hasattr(m, "lora_A") for m in block.mlp.modules())):
+            raise RuntimeError("incompatible layer adapters")
+        roles.append(adapted)
+        inspected.update(members)
+    # Traverse the model outside the decoder. Still visit each block root
+    # to ensure the exact blocks we inspected are attached to this model.
+    missing = set(blocks)
+    inspected.difference_update(missing)
+    for _, module in model.named_modules(memo=inspected):
+        if module in missing:
+            missing.remove(module)
+        elif hasattr(module, "lora_A"):
+            raise RuntimeError("adapter outside paired decoder blocks")
+    if missing:
+        raise RuntimeError("detached paired decoder blocks")
+    return roles
+
+
 def _score_roles(engine, adapters, first_rows, other_rows, score, names):
     import torch
 
@@ -535,16 +561,7 @@ def _score_roles(engine, adapters, first_rows, other_rows, score, names):
         if (model.training or len(blocks) != 32 or adapters.model is not model or adapters.active != first_role
                 or model.active_adapters != [first_role] or engine.template.truncation_strategy != "raise"):
             raise RuntimeError("incompatible model or template")
-        roles = []
-        for block in blocks:
-            adapted = [m for m in block.modules() if hasattr(m, "lora_A")]
-            if (not adapted or any(first_role not in m.lora_A or second_role not in m.lora_A for m in adapted)
-                    or any(hasattr(m, "lora_A") for m in block.mlp.modules())):
-                raise RuntimeError("incompatible layer adapters")
-            roles.append(adapted)
-        if ({id(m) for m in model.modules() if hasattr(m, "lora_A")}
-                != {id(m) for row in roles for m in row}):
-            raise RuntimeError("adapter outside paired decoder blocks")
+        roles = _paired_layers(model, blocks, first_role, second_role)
 
         def direction():
             with _second_readout(torch, adapters, first_role, second_role):

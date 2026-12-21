@@ -163,9 +163,11 @@ class _ChunkGraphs:
 
     shapes = ((1, 192), (1, 128), (2, 256), (2, 128), (3, 128))
 
-    def __init__(self, rows, device):
+    def __init__(self, rows, device, *, packer=None):
         if not isinstance(rows, _FusedRowUpdate):
             raise ValueError("Paired prefill requires the checked GB10 kernel")
+        # CUDA records raw pointers, so the table and kernel must outlive every replay.
+        self.packer = packer
         self.stream = torch.cuda.current_stream(device)
         self.entries = {}
         with torch.cuda.device(device), torch.inference_mode():
@@ -182,7 +184,7 @@ class _ChunkGraphs:
         side.wait_stream(self.stream)
 
         def compute():
-            return _graph_prefill(rows, *static, use_qk_l2norm_in_kernel=True)[0]
+            return _graph_prefill(rows, *static, use_qk_l2norm_in_kernel=True, packer=self.packer)[0]
 
         with torch.cuda.stream(side):
             compute()
@@ -217,47 +219,12 @@ class _ChunkGraphs:
         return output[:, :length].clone(memory_format=torch.contiguous_format), None
 
 
-def _graph_prefill(
-    update_rows,
-    query,
-    key,
-    value,
-    g,
-    beta,
-    chunk_size=64,
-    initial_state=None,
-    output_final_state=False,
-    use_qk_l2norm_in_kernel=False,
-    *,
-    prefix_layer=None,
-    chunks=None,
-):
-    prefix = None
-    if prefix_layer is not None:
-        from compare_room_prefix import _ACTIVE
-
-        prefix = _ACTIVE.get()
-    cached = initial_state is not None or output_final_state
-    if (
-        torch.is_grad_enabled() or (cached and prefix is None) or chunk_size != 64
-        or not query.is_cuda or query.dtype != torch.bfloat16 or not 1 <= query.shape[0] <= 4
-        or not 1 <= query.shape[1] <= 2048
-    ):
-        return torch_chunk_gated_delta_rule(
-            query, key, value, g, beta, chunk_size, initial_state, output_final_state, use_qk_l2norm_in_kernel,
-        )
-    if chunks is not None and not cached and prefix is None and use_qk_l2norm_in_kernel:
-        replay = chunks.run((query, key, value, g, beta))
-        if replay is not None:
-            return replay
-    initial_dtype = query.dtype
+def _prepare_chunks(query, key, value, g, beta, total_sequence_length, use_qk_l2norm_in_kernel):
+    batch_size, sequence_length, num_heads, _ = key.shape
+    pad_size = total_sequence_length - sequence_length
     if use_qk_l2norm_in_kernel:
         query = l2norm(query, dim=-1, eps=1e-6)
         key = l2norm(key, dim=-1, eps=1e-6)
-    batch_size, sequence_length, num_heads, k_head_dim = key.shape
-    v_head_dim = value.shape[-1]
-    pad_size = (-sequence_length) % chunk_size
-    total_sequence_length = sequence_length + pad_size
 
     # Produce the chunk layout in one copy. Only the tail needs initialization.
     # A private buffer is important: the caller can pass overlapping Q/K views.
@@ -284,6 +251,57 @@ def _graph_prefill(
     query = scaled(query, beta.new_full((1,), scale))
     v_beta = scaled(value, beta[:, :, :sequence_length, None])
     k_beta = key * beta.unsqueeze(-1)
+    return query, key, k_beta, v_beta, g
+
+
+def _graph_prefill(
+    update_rows,
+    query,
+    key,
+    value,
+    g,
+    beta,
+    chunk_size=64,
+    initial_state=None,
+    output_final_state=False,
+    use_qk_l2norm_in_kernel=False,
+    *,
+    prefix_layer=None,
+    chunks=None,
+    packer=None,
+):
+    prefix = None
+    if prefix_layer is not None:
+        from compare_room_prefix import _ACTIVE
+
+        prefix = _ACTIVE.get()
+    cached = initial_state is not None or output_final_state
+    if (
+        torch.is_grad_enabled() or (cached and prefix is None) or chunk_size != 64
+        or not query.is_cuda or query.dtype != torch.bfloat16 or not 1 <= query.shape[0] <= 4
+        or not 1 <= query.shape[1] <= 2048
+    ):
+        return torch_chunk_gated_delta_rule(
+            query, key, value, g, beta, chunk_size, initial_state, output_final_state, use_qk_l2norm_in_kernel,
+        )
+    if chunks is not None and not cached and prefix is None and use_qk_l2norm_in_kernel:
+        replay = chunks.run((query, key, value, g, beta))
+        if replay is not None:
+            return replay
+    initial_dtype = query.dtype
+    batch_size, sequence_length, num_heads, k_head_dim = key.shape
+    v_head_dim = value.shape[-1]
+    pad_size = (-sequence_length) % chunk_size
+    total_sequence_length = sequence_length + pad_size
+
+    if packer is not None:
+        if pad_size or not use_qk_l2norm_in_kernel or cached or prefix is not None or chunks is not None:
+            raise ValueError("Packed inputs require an independent, padded prefill graph")
+        query, key, k_beta, v_beta, g = packer(query, key, value, g, beta)
+    else:
+        query, key, k_beta, v_beta, g = _prepare_chunks(
+            query, key, value, g, beta, total_sequence_length, use_qk_l2norm_in_kernel,
+        )
     # reshape to chunks
     query, key, k_beta, v_beta = [
         x.reshape(x.shape[0], x.shape[1], -1, chunk_size, x.shape[-1]) for x in (query, key, k_beta, v_beta)
@@ -308,7 +326,12 @@ def _graph_prefill(
     state_shape = (batch_size, num_heads, k_head_dim, v_head_dim)
     if initial_state is not None and (initial_state.shape != state_shape or initial_state.dtype != value.dtype):
         raise ValueError("Unexpected precision or shape in GDN continuation")
-    if initial_state is not None or total_sequence_length > chunk_size:
+    # In a packed graph the first chunk has no incoming state. Avoid
+    # producing a decay matrix for it. Later chunks reuse the same exp(g)
+    # for both products, without changing the FP32 multiplication order.
+    if packer is not None:
+        row_weights = attn
+    elif initial_state is not None or total_sequence_length > chunk_size:
         k_cumdecay = attn @ (k_beta * g.exp().unsqueeze(-1))
     core_attn_out = value.new_empty(
         (batch_size, sequence_length, num_heads, v_head_dim), dtype=initial_dtype,
@@ -322,9 +345,14 @@ def _graph_prefill(
             v_new = v_i
             output = attn @ v_new
         else:
-            v_prime = k_cumdecay[:, :, i] @ last_recurrent_state
+            decay = g[:, :, i, :, None].exp()
+            if packer is not None:
+                keys = row_weights[:, :, i] @ (k_beta[:, :, i] * decay)
+            else:
+                keys = k_cumdecay[:, :, i]
+            v_prime = keys @ last_recurrent_state
             v_new = v_i - v_prime
-            attn_inter = (q_i * g[:, :, i, :, None].exp()) @ last_recurrent_state
+            attn_inter = (q_i * decay) @ last_recurrent_state
             output = attn_inter + attn @ v_new
         # Cast straight into the final sequence-major layout, excluding padding.
         dest = core_attn_out[:, i * chunk_size:(i + 1) * chunk_size]

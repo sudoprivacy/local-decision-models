@@ -144,6 +144,38 @@ def test_reject_concurrent_or_adapted_mlp_before_swapping(torch_cpu):
     check_idle(layers, adapters)
 
 
+@pytest.mark.parametrize("mutation", ["detached", "external", "incomplete", "adapted_mlp"])
+def test_paired_traversal_checks_attachment_and_adapters_again_after_a_good_call(torch_cpu, mutation):
+    engine, adapters, left, right, score, layers = tiny_model(torch_cpu)
+    assert joint._paired_layers(engine.model, layers, "member", "default") == [[b.role] for b in layers]
+    if mutation == "detached":
+        del engine.model[-1]
+    elif mutation == "external":
+        engine.model.add_module("unexpected", type(layers[0].role)())
+    elif mutation == "incomplete":
+        del layers[-1].role.lora_A["default"]
+    else:
+        layers[-1].mlp.lora_A = dict(layers[-1].role.lora_A)
+    with pytest.raises(RuntimeError, match="detached|outside|incompatible"):
+        joint.score_pair(engine, adapters, left, right, score)
+    check_idle(layers, adapters)
+
+
+def test_paired_validation_revisits_roots_without_rewalking_children(torch_cpu, monkeypatch):
+    engine, _, _, _, _, layers = tiny_model(torch_cpu)
+    visited = []
+    original = layers[-1].role.named_modules
+
+    def trace(*args, **kw):
+        for name, item in original(*args, **kw):
+            visited.append(item)
+            yield name, item
+
+    monkeypatch.setattr(layers[-1].role, "named_modules", trace)
+    joint._paired_layers(engine.model, layers, "member", "default")
+    assert visited == [layers[-1].role]
+
+
 def gdn_block(torch):
     class Wrapped(torch.nn.Module):
         def __init__(self):

@@ -47,6 +47,76 @@ class PrefillRowsTest(unittest.TestCase):
             with torch.cuda.stream(torch.cuda.Stream()):
                 self.assertIsNone(chunks.run(args))
 
+    def test_packed_inputs_match_norm_and_scaling_at_rounding_boundaries(self):
+        from scripts.home_gb10_pack import PackedInputs
+
+        torch = self.torch
+        device = torch.device("cuda", 0)
+        gen = torch.Generator(device=device).manual_seed(2576)
+        with torch.inference_mode():
+            pack = PackedInputs(self.rows.cupy, device)
+            for batch, length in self.prefill._ChunkGraphs.shapes:
+                shape = (batch, length, 32, 128)
+                q, k, v = (torch.randn(shape, device=device, dtype=torch.bfloat16, generator=gen)
+                           for _ in range(3))
+                # The squared sum is close to 1 + 2**-8. Small positive
+                # terms decide which BF16 value it rounds to. Move large
+                # terms across, and within, the eight-element groups.
+                q.zero_()
+                q[..., 0] = 1
+                q[..., 1:5] = 1 / 32
+                q[..., 5:10] = 1 / 8192
+                q[:, ::2, :, 5:24] = 1 / 16384
+                k.copy_(q)
+                k[..., 5:] = 0
+                k[..., 5:10] = torch.rand((*shape[:-1], 5), device=device, generator=gen) / 4096
+                for x, width in ((q, 128), (k, 8)):
+                    idx = torch.rand((*shape[:-1], width), device=device, generator=gen).argsort(-1)
+                    x[..., :width] = x[..., :width].gather(-1, idx)
+                k[:, ::7].zero_()
+                g = -torch.rand(shape[:-1], device=device, generator=gen)
+                args = q, k, v, g, g.sigmoid().bfloat16()
+                expected = self.prefill._prepare_chunks(*args, length, True)
+                for ref, actual in zip(expected, pack(*args), strict=True):
+                    self.assertEqual(ref.dtype, actual.dtype)
+                    self.assertTrue(torch.equal(ref, actual))
+                with self.assertRaises(ValueError):
+                    pack(q.transpose(0, 1), *args[1:])
+                # A slice can have the right shape and contiguous strides
+                # but still start two bytes past the vector alignment.
+                misaligned = q.new_empty(q.numel() + 1)[1:].view_as(q)
+                self.assertTrue(misaligned.is_contiguous())
+                with self.assertRaises(ValueError):
+                    pack(misaligned, *args[1:])
+
+    def test_packed_graph_retains_table_and_clears_shorter_inputs(self):
+        import gc
+        import weakref
+
+        from scripts.home_gb10_pack import PackedInputs
+
+        torch = self.torch
+        device = torch.device("cuda", 0)
+        gen = torch.Generator(device=device).manual_seed(2578)
+        with torch.inference_mode():
+            pack = PackedInputs(self.rows.cupy, device)
+            table_ref = weakref.ref(pack.table)
+            graphs = self.prefill._ChunkGraphs(self.rows, device, packer=pack)
+            del pack
+            gc.collect()
+            self.assertIsNotNone(table_ref())
+            for batch, padded in graphs.shapes:
+                for length in (padded, padded - 51, padded - 1, padded - 27, padded):
+                    shape = (batch, length, 32, 128)
+                    q, k, v = (torch.randn(shape, device=device, dtype=torch.bfloat16, generator=gen)
+                               for _ in range(3))
+                    g = -torch.rand(shape[:-1], device=device, generator=gen)
+                    args = q, k, v, g, g.sigmoid().bfloat16()
+                    ref, _ = self.prefill._graph_prefill(self.rows, *args, use_qk_l2norm_in_kernel=True)
+                    actual, state = graphs.run(args)
+                    self.assertIsNone(state)
+                    self.assertTrue(torch.equal(ref, actual))
+
     def test_each_row_matches_the_original_reduction(self):
         torch = self.torch
         generator = torch.Generator(device="cuda").manual_seed(7751)
