@@ -58,8 +58,24 @@ def load_versions(args):
 
     memory = module("moss_memory.offline_batch", pinned(args.core, CORE)).Memory
     read = pinned(args.agents / "dashboard_read.py", ACCESS)
-    module(agents.__name__ + ".dashboard_read", read)
     receipt = pinned(args.agents / "dashboard_receipt.py", history.RECEIPT_SHA)
+    if getattr(args, "pilot", False):
+        from octop.infra.agents import dashboard_read
+        from octop.infra.agents import dashboard_receipt as candidate
+
+        if Path(dashboard_read.__file__) != args.agents / "dashboard_read.py":
+            raise ValueError("unexpected office access checks")
+        if not isinstance(getattr(candidate, "_office_receipt_pilot", None), history.ReceiptPilot):
+            raise ValueError("missing isolated office pilot")
+        checkpoint, delivery = history.pilot_sources(args.agents.parents[2]).values()
+        if (Path(sc.__file__).read_bytes() != checkpoint[1]
+                or Path(candidate.__file__).read_bytes() != delivery[1]):
+            raise ValueError("office pilot differs from pinned copies")
+        return memory, [
+            (module("original_saver", checkpoint[0].read_bytes()), module("original_delivery", receipt)),
+            (sc, candidate),
+        ]
+    module(agents.__name__ + ".dashboard_read", read)
     saver = pinned(Path(sc.__file__), history.CHECKPOINT_SHA)
     return memory, [
         (sc, module("original_delivery", receipt)),
@@ -154,7 +170,11 @@ async def fixture(root, stack, memory, pair, prepared, size, prepare_pair):
     env.harness, env.rc = harness, rc
     env.scope = (env.uid, AGENT, THREAD, SESSION, MODEL)
     env.owner = None
-    if prepared:
+    if prepared and hasattr(rc, "_office_receipt_pilot"):
+        env.owner = rc._office_receipt_pilot
+        stack.callback(env.owner.close)
+        assert env.owner._scope == env.scope and not hasattr(env.manager, "office_receipt_history")
+    elif prepared:
         env.owner = env.manager.office_receipt_history = history.ReceiptHistory(
             *env.scope, prepare_pair=prepare_pair
         )
@@ -279,6 +299,10 @@ async def trial(env, index, mode, recorder=None, wait_ms=350, *, overlap_ack=Fal
     assert frame["text"] == after[-1].content
     assert ("仍待核对" if mode == "unknown" else "已读回") in frame["text"]
     marks = receipt._times
+    if isinstance(env.owner, history.ReceiptPilot) and meter and env.owner._history is meter:
+        assert "receipt_pilot" in marks or worker.done() and not delta
+        assert ("receipt_reused" in marks) == (delta > 0)
+        assert ("receipt_submitted" in marks) == (meter.submissions > submissions)
     if saved_at is not None:
         assert saved_at <= arrival
     return dict(

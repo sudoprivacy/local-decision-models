@@ -9,6 +9,7 @@ request. No message reducer, final history, hardware reading or action is cached
 
 import asyncio
 import hashlib
+import json
 import time
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
@@ -515,6 +516,87 @@ class ReceiptHistory:
         return nullcontext()
 
 
+PILOT_SECONDS = 1800
+
+
+def pilot_marker(scope, expires):
+    """The marker selects an existing binding. It never authorizes a request."""
+    if type(expires) is not int:
+        raise ValueError("invalid receipt expiry")
+    data = json.dumps(scope, ensure_ascii=False, separators=(",", ":")).encode()
+    return f"receipt-pair-v1 {hashlib.sha256(data).hexdigest()} {expires}\n".encode("ascii")
+
+
+class ReceiptPilot(ReceiptHistory):
+    """One startup opt-in. Removing or replacing the marker ends this run."""
+
+    def __init__(self, scope, path, expires):
+        super().__init__(*scope, prepare_pair=True)
+        self._marker = pilot_marker(self._scope, expires)
+        self._path = Path(path)
+        remaining = expires - time.time()
+        self._expires = expires
+        self._deadline = time.monotonic() + remaining
+        self._end = None
+        if not 0 < remaining <= PILOT_SECONDS or not self._enabled():
+            self.close()
+
+    def _enabled(self):
+        if self._scope is None:
+            return False
+        try:
+            p = self._path
+            if (time.monotonic() < self._deadline and time.time() < self._expires
+                    and p.is_absolute() and p.resolve(strict=True) == p and p.is_file()
+                    and p.stat().st_size == len(self._marker) and p.read_bytes() == self._marker):
+                return True
+        except (OSError, RuntimeError, ValueError):
+            pass
+        self.close()
+        return False
+
+    def close(self):
+        if self._end is not None:
+            self._end.cancel()
+            self._end = None
+        super().close()
+
+    def arm(self, receipt):
+        if not self.matches(receipt) or not self._enabled():
+            return
+        try:
+            session = receipt._session()
+        except Exception:
+            session = None
+        if session is None:
+            self._detach()
+            return
+        if self._end is None:
+            loop = asyncio.get_running_loop()
+            self._end = loop.call_later(self._deadline - time.monotonic(), self.close)
+        super().arm(receipt)
+
+    @contextmanager
+    def waiting(self, receipt, result, timeout):
+        if not self.matches(receipt) or not self._enabled():
+            yield
+            return
+        try:
+            meter = self._history
+            if meter is not None:
+                receipt._office_meter = meter, meter.submissions, meter.hits
+            window = super().waiting(receipt, result, timeout)
+        except Exception:
+            self._detach()
+            window = nullcontext()
+        try:
+            with window:
+                yield
+        finally:
+            # No prepared copy survives a stop while the device was pending.
+            self._enabled()
+
+
 def build_receipt_overlay(source: bytes) -> bytes:
     """Only replace the pinned receipt's existing wait, preserving its timeout."""
     text = source.decode("utf-8").replace("\r\n", "\n")
@@ -522,10 +604,13 @@ def build_receipt_overlay(source: bytes) -> bytes:
         raise ValueError("unverified office receipt module")
     arm = "        self.used = False"
     wait = "                    await asyncio.wait((result,), timeout=_RECEIPT_QUEUE_SECONDS)"
-    if text.count(arm) != 1 or text.count(wait) != 1:
+    measured = '        self._mark("history")'
+    if any(text.count(line) != 1 for line in (arm, wait, measured)):
         raise ValueError("unexpected receipt layout")
     text = text.replace(arm, arm + """
-        self._history_owner = getattr(manager, "office_receipt_history", None)
+        self._history_owner = globals().get("_office_receipt_pilot")
+        if self._history_owner is None:
+            self._history_owner = getattr(manager, "office_receipt_history", None)
         if self._history_owner is not None:
             try:
                 self._history_owner.arm(self)
@@ -540,5 +625,100 @@ def build_receipt_overlay(source: bytes) -> bytes:
                             pass
                     with window:
                         await asyncio.wait((result,), timeout=_RECEIPT_QUEUE_SECONDS)""")
+    text = text.replace(measured, measured + """
+        meter = getattr(self, "_office_meter", None)
+        if meter is not None:
+            history, submitted, hits = meter
+            self._mark("receipt_pilot")
+            if history.submissions > submitted:
+                self._mark("receipt_submitted")
+            if history.hits > hits:
+                self._mark("receipt_reused")""")
     compile(text, "<office-receipt>", "exec")
     return text.encode()
+
+
+def pilot_sources(releases):
+    """Rebuild both copies from the versions used by the pinned office launcher."""
+    root = Path(releases)
+    inputs = (
+        ("moss_memory.storage.backends.sqlite_checkpoint",
+         root / "office-recall-r1366/packages/moss_memory/storage/backends/sqlite_checkpoint.py",
+         build_checkpoint_overlay),
+        ("octop.infra.agents.dashboard_receipt",
+         root / "office-projected-read-r2282/infra/agents/dashboard_receipt.py",
+         build_receipt_overlay),
+    )
+    result = {}
+    for name, origin, build in inputs:
+        if origin.resolve(strict=True) != origin:
+            raise ValueError("unexpected office source path")
+        result[name] = origin, build(origin.read_bytes())
+    return result
+
+
+def install_pilot(releases, staged, owner):
+    """Fresh single-worker startup only, before importing the app or accepting traffic.
+
+    No search path survives startup. A verification failure aborts this candidate
+    process, so the supervisor can restore the original release without sharing
+    partially imported modules with the live service.
+    """
+    import sys
+    from importlib import import_module
+    from importlib.util import find_spec
+
+    if not isinstance(owner, ReceiptPilot) or not owner._enabled():
+        return False
+    staged = Path(staged)
+    if not sys.dont_write_bytecode or staged.resolve(strict=True) != staged:
+        raise ValueError("unexpected office pilot runtime")
+    sources = pilot_sources(releases)
+    if set(staged.iterdir()) != {staged / p.name for p, _ in sources.values()}:
+        raise ValueError("unexpected office pilot files")
+    for name, (origin, data) in sources.items():
+        entry = staged / origin.name
+        spec = find_spec(name)
+        if (name in sys.modules or not spec or spec.origin != str(origin)
+                or entry.resolve(strict=True) != entry or entry.read_bytes() != data):
+            raise ValueError("unverified office pilot source")
+    for name, (origin, _) in sources.items():
+        package = import_module(name.rpartition(".")[0])
+        original = package.__path__
+        try:
+            package.__path__ = [str(staged), *original]
+            spec = find_spec(name)
+            if name in sys.modules or not spec or spec.origin != str(staged / origin.name):
+                raise ValueError("unexpected office pilot import")
+            loaded = import_module(name)
+            if loaded.__file__ != spec.origin:
+                raise ValueError("unexpected office pilot module")
+        finally:
+            package.__path__ = original
+    sys.modules["octop.infra.agents.dashboard_receipt"]._office_receipt_pilot = owner
+    return True
+
+
+def start_registered_pilot(releases, staged, marker, expires):
+    """Resolve only the current employee's active binding from the local office DB."""
+    import sqlite3
+    from contextlib import closing
+
+    home = releases.parent / "office-web"
+    binding = json.loads((home / ".mosswork/office-lamp-binding.json").read_bytes())
+    uri = (home / "state/office.db").as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True, timeout=2)) as db:
+        rows = db.execute(
+            """SELECT t.user_id, t.agent_id, t.thread_id, t.session_key, t.model_ref, a.default_model
+               FROM threads t JOIN agents a ON a.agent_id=t.agent_id AND a.user_id=t.user_id
+               JOIN sessions s ON s.session_key=t.session_key AND s.agent_id=t.agent_id
+                 AND s.user_id=t.user_id AND s.thread_id=t.thread_id
+               WHERE t.thread_id=? AND t.user_id=? AND t.channel_type='dashboard'
+                 AND s.channel_type='dashboard' AND a.enabled=1""",
+            (binding["thread"], int(binding["actor"])),
+        ).fetchall()
+    if len(rows) != 1:
+        return False
+    actor, agent, thread, session, model, default = rows[0]
+    owner = ReceiptPilot((actor, agent, thread, session, model or default), marker, expires)
+    return install_pilot(releases, staged, owner)

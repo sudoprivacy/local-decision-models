@@ -765,3 +765,113 @@ def test_receipt_wait_preserves_access_and_delivery_if_pinned_host_available(
         owner = history.ReceiptHistory(1, "agent", "office", "key", "home", prepare_pair=prepare_pair)
         ordinary = asyncio.run(run(None, verified))
         assert ordinary == asyncio.run(run(owner, verified)) == asyncio.run(run(object(), verified))
+
+
+_PILOT_SCOPE = (1, "desk", "office", "session", "model")
+
+
+@pytest.mark.parametrize("condition", [
+    "missing", "expired", "unbounded", "mismatch", "extra", "directory", "relative",
+])
+def test_receipt_pilot_requires_local_opt_in(tmp_path, condition):
+    import time
+
+    deadline = int(time.time() + {"expired": -1, "unbounded": 3600}.get(condition, 300))
+    path = tmp_path / "pilot"
+    data = history.pilot_marker(_PILOT_SCOPE, deadline)
+    assert b"desk" not in data and b"session" not in data
+    if condition == "mismatch":
+        data = history.pilot_marker((2, *_PILOT_SCOPE[1:]), deadline)
+    if condition == "directory":
+        path.mkdir()
+    elif condition != "missing":
+        path.write_bytes(data + (b"x" if condition == "extra" else b""))
+    owner = history.ReceiptPilot(_PILOT_SCOPE, path.name if condition == "relative" else path, deadline)
+    assert owner._scope is None and not owner._enabled()
+    assert not history.install_pilot(tmp_path, tmp_path, owner)
+
+
+@pytest.mark.parametrize("stop", ["removed", "changed", "wall", "elapsed", "session", "timer"])
+def test_receipt_pilot_can_stop_without_consuming_worker(tmp_path, stop):
+    import asyncio
+    import time
+    from types import SimpleNamespace as Obj
+
+    async def run():
+        path = tmp_path / "pilot"
+        expiry = int(time.time() + 300)
+        path.write_bytes(history.pilot_marker(_PILOT_SCOPE, expiry))
+        owner = history.ReceiptPilot(_PILOT_SCOPE, path, expiry)
+        saver = Obj(codec=Obj(), _office_history_sha=history.CHECKPOINT_SHA)
+        harness = Obj(_checkpointer_instance=Obj(_checkpointer=saver))
+        req = Obj(actor=2, agent="desk", thread="office", session="session", model="model",
+                  manager=Obj(get_agent=lambda _: harness), _session=lambda: True,
+                  _origin=time.perf_counter_ns())
+        owner.arm(req)
+        assert owner._history is None
+        req.actor = 1
+        owner.arm(req)
+        assert isinstance(saver.codec.office_history, history.ReceiptPairHistory)
+        result = asyncio.get_running_loop().create_future()
+        if stop == "session":
+            req._session = lambda: 1 / 0
+        with owner.waiting(req, result, 4):
+            if stop == "removed":
+                path.unlink()
+            elif stop == "changed":
+                path.write_bytes(history.pilot_marker(_PILOT_SCOPE, expiry + 1))
+            elif stop == "wall":
+                owner._expires = 0
+            elif stop == "elapsed":
+                owner._deadline = 0
+            elif stop == "timer":
+                owner._end._callback()
+        assert not result.done() and saver.codec.office_history is None
+        path.write_bytes(history.pilot_marker(_PILOT_SCOPE, expiry))
+        owner.arm(req)
+        assert owner._history is None
+        owner.close()
+        result.cancel()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("change", [
+    "none", "missing_session", "disabled", "other_thread", "changed_model", "other_channel",
+])
+def test_pilot_only_selects_an_existing_dashboard_binding(tmp_path, monkeypatch, change):
+    import sqlite3
+    import time
+    from contextlib import closing
+
+    home = tmp_path / "office-web"
+    (home / ".mosswork").mkdir(parents=True)
+    (home / "state").mkdir()
+    (home / ".mosswork/office-lamp-binding.json").write_text('{"actor":"1","thread":"office"}')
+    path = home / "state/office.db"
+    with closing(sqlite3.connect(path)) as db:
+        db.executescript("""
+            CREATE TABLE agents(user_id, agent_id, default_model, enabled);
+            CREATE TABLE threads(user_id, agent_id, thread_id, session_key, model_ref, channel_type);
+            CREATE TABLE sessions(user_id, agent_id, thread_id, session_key, channel_type);
+            INSERT INTO agents VALUES (1, 'desk', 'model', 1);
+            INSERT INTO threads VALUES (1, 'desk', 'office', 'session', NULL, 'dashboard');
+            INSERT INTO sessions VALUES (1, 'desk', 'office', 'session', 'dashboard');
+        """)
+        if change != "none":
+            db.execute({
+                "missing_session": "DELETE FROM sessions",
+                "disabled": "UPDATE agents SET enabled=0",
+                "other_thread": "UPDATE sessions SET thread_id='other'",
+                "changed_model": "UPDATE threads SET model_ref='alt'",
+                "other_channel": "UPDATE threads SET channel_type='api'",
+            }[change])
+            db.commit()
+    before = path.read_bytes()
+    deadline = int(time.time() + 300)
+    marker = tmp_path / "flag"
+    marker.write_bytes(history.pilot_marker(_PILOT_SCOPE, deadline))
+    monkeypatch.setattr(history, "install_pilot", lambda *args: args[-1]._enabled())
+    result = history.start_registered_pilot(tmp_path / "web-releases", tmp_path, marker, deadline)
+    assert result is (change == "none")
+    assert path.read_bytes() == before
