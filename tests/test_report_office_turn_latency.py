@@ -326,3 +326,30 @@ def test_signed_pairs_detect_overlap_between_files_regardless_of_argument_order(
     for item in second["records"]:
         item["clock"] += 200
     assert signed_pairs([second, first])["turns"] == 4
+
+
+def test_early_poll_cost_excludes_turns_that_already_confirmed():
+    result = signed_pairs([signed_capture()])["early_poll_cost"]
+    assert result["1"] == {
+        "still_unconfirmed_turns": 1, "stale_polls": 1,
+        "stale_read_ms": {"median": 30, "p90": 30}, "stale_read_total_ms": 30,
+        "gap_to_next_read_ms": {"median": 220, "p90": 220}, "shortest_gap_ms": 220,
+    }
+    assert result["2"] == {
+        "still_unconfirmed_turns": 0, "stale_polls": 0,
+        "stale_read_ms": None, "stale_read_total_ms": 0,
+        "gap_to_next_read_ms": None, "shortest_gap_ms": None,
+    }
+
+
+def test_early_poll_cost_counts_busy_time_per_turn_and_keeps_zero_gap():
+    data = signed_capture()
+    for row in data["records"]:
+        row["trace"][3:] = [[900, 50], [1080, 30], [1340, 40]]
+    data["records"][1]["trace"][4] = [1300, 60]
+    result = signed_pairs([data])["early_poll_cost"]["2"]
+    assert result["stale_polls"] == 4 and result["still_unconfirmed_turns"] == 2
+    assert result["stale_read_total_ms"] == 190
+    assert result["stale_read_ms"] == {"median": 95, "p90": 110}
+    assert result["gap_to_next_read_ms"] == {"median": 110, "p90": 220}
+    assert result["shortest_gap_ms"] == 0

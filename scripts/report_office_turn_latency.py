@@ -293,11 +293,30 @@ def _poll_coverage(counts):
     }
 
 
+def _early_poll_cost(groups, limit):
+    """Separate stale work from time to the next scheduled observation.
+
+    Exclude turns already confirmed by the cutoff. A gap after a stale
+    response is recorded time, not a prediction of savings if it is removed.
+    """
+    stale = [reads for reads in groups if len(reads) > limit]
+    busy = [sum(duration for _, duration in reads[:limit]) for reads in stale]
+    gaps = [reads[limit][0] - reads[limit][1] - reads[limit - 1][0] for reads in stale]
+    return {
+        "still_unconfirmed_turns": len(stale),
+        "stale_polls": limit * len(stale),
+        "stale_read_ms": _distribution(busy) if busy else None,
+        "stale_read_total_ms": sum(busy),
+        "gap_to_next_read_ms": _distribution(gaps) if gaps else None,
+        "shortest_gap_ms": min(gaps, default=None),
+    }
+
+
 def signed_pairs(captures):
     """Report only complete on/restore pairs, with no identifiers or message content."""
     rows = []
     intervals = []
-    poll_counts = []
+    poll_groups = []
     last_old_starts = []
     for capture in captures:
         records = capture["records"]
@@ -312,7 +331,7 @@ def signed_pairs(captures):
             measured, reads = _signed_turn(row)
             intervals.append((clock, clock + measured["key_to_final_paint"]))
             rows.append(measured)
-            poll_counts.append(len(reads))
+            poll_groups.append(reads)
             if len(reads) > 1:
                 # These captures end at the first changed power sample. A late
                 # stale reply proves only when its query started, not how long
@@ -324,7 +343,9 @@ def signed_pairs(captures):
         raise ValueError("overlapping or repeated turns")
     if not rows:
         raise ValueError("missing power pairs")
+    poll_counts = [len(group) for group in poll_groups]
     return {
+        "early_poll_cost": {str(n): _early_poll_cost(poll_groups, n) for n in (1, 2)},
         "turns": len(rows),
         "post_ack_polls": sum(poll_counts),
         "first_poll_changed": poll_counts.count(1),
