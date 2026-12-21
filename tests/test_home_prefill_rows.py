@@ -130,6 +130,59 @@ class PrefillRowsTest(unittest.TestCase):
                     self.rows(actual)
                     self.assertTrue(torch.equal(expected, actual))
 
+    def test_fixed_column_graph_handles_the_worker_value_stride_and_changes_of_length(self):
+        import sys
+        from pathlib import Path
+        from unittest.mock import patch
+
+        torch = self.torch
+        device = torch.device("cuda", 0)
+        gen = torch.Generator(device=device).manual_seed(2694)
+        with patch.object(sys, "path", [str(Path(self.prefill.__file__).parent), *sys.path]):
+            with patch.object(self.prefill, "_row_update_for_device", return_value=object()):
+                with self.assertRaisesRegex(ValueError, "verified GB10"):
+                    self.prefill._fixed_graphs(self.rows, device, packed_columns=True)
+            graphs = self.prefill._fixed_graphs(self.rows, device, packed_columns=True)
+        with torch.inference_mode():
+            for batch, padded in graphs.shapes:
+                prior = None
+                for length in (padded, padded - 63, padded - 5, padded - 1, padded):
+                    args = dict(dtype=torch.bfloat16, device=device, generator=gen)
+                    shape = batch, length, 32, 128
+                    q, k = torch.randn(shape, **args), torch.randn(shape, **args)
+                    # Last half of the convolution's 8192 channels is V.
+                    v = torch.randn((batch, length, 64, 128), **args)[:, :, 32:, :]
+                    g = -torch.rand(shape[:-1], device=device, generator=gen)
+                    inputs = q, k, v, g, g.sigmoid().bfloat16()
+                    ref, _ = self.prefill._graph_prefill(self.rows, *inputs, use_qk_l2norm_in_kernel=True)
+                    out, state = graphs.run(inputs)
+                    self.assertIsNone(state)
+                    self.assertTrue(torch.equal(ref.view(torch.int16), out.view(torch.int16)))
+                    if prior is not None:
+                        self.assertTrue(torch.equal(prior[0].view(torch.int16), prior[1].view(torch.int16)))
+                    prior = out, ref
+
+    def test_column_update_preserves_fp32_order_and_untouched_entries(self):
+        torch = self.torch
+        device = torch.device("cuda", 0)
+        generator = torch.Generator(device=device).manual_seed(2692)
+        with torch.inference_mode():
+            update = self.prefill._row_update_for_device(device, columns=True)
+            self.assertIsInstance(update, self.prefill._FusedRowUpdate)
+            for count in (64, 96, 128, 192, 256, 512):
+                with self.subTest(count=count):
+                    x = torch.randn((count, 64, 64), device=device, generator=generator)
+                    x.tril_(-1).mul_(0.09)
+                    x[::15].zero_()
+                    x[1::15].mul_(1e-21)
+                    x[2::15].neg_()
+                    x[3::15].mul_(6.4)
+                    x[4::15].tril_(-52)
+                    ref = x.clone()
+                    self.prefill._update_rows(ref)
+                    update(x)
+                    self.assertTrue(torch.equal(ref.view(torch.int32), x.view(torch.int32)))
+
     def test_scoring_batches_use_the_kernel_and_match_stock_prefill(self):
         torch = self.torch
         generator = torch.Generator(device="cuda").manual_seed(558609)

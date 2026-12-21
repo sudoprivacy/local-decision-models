@@ -56,6 +56,8 @@ def task_review(root, config):
             modules += ("home_joint_ballot.py",)
             if config.get("gb10_pointwise") is True:
                 modules += ("home_gb10_pointwise.py",)
+                if config.get("gb10_packed_columns") is True:
+                    modules += ("home_gb10_pack.py",)
     if "lamp_attribution" in enabled and "named_lamp_review" not in enabled:
         raise ValueError("Lamp attribution requires named lamp task review")
     mounts, flags = [], []
@@ -141,7 +143,7 @@ def review_flags(config):
     legacy = config.get("defer_group_reference") is True
     keys = ("batch_group_direction", "defer_lamp_reference", "batch_kelvin_roles", "batch_named_open",
             "joint_named_power", "joint_scene_purpose", "joint_gdn_inputs", "paired_prefill", "gb10_pointwise",
-            "gb10_causal_conv", "gb10_row_norms")
+            "gb10_causal_conv", "gb10_row_norms", "gb10_packed_columns")
     if not any(key in config for key in keys):
         return ["--batch-group-direction", "--defer-lamp-reference"] if legacy else []
     if "defer_group_reference" in config:
@@ -163,6 +165,9 @@ def review_flags(config):
         raise ValueError("GB10 causal convolution requires pointwise scoring")
     if config.get("gb10_row_norms") and not config.get("gb10_pointwise"):
         raise ValueError("GB10 row norms require pointwise scoring")
+    if config.get("gb10_packed_columns") and not (
+            config.get("gb10_causal_conv") and config.get("gb10_row_norms")):
+        raise ValueError("GB10 packed columns require causal convolution and row norms")
     if config.get("paired_prefill") and not (
             config.get("joint_gdn_inputs") and config.get("prefill_graph") is True and config.get("idle_seconds") == 0):
         raise ValueError("Paired prefill requires resident joint GDN and prefill graph scoring")

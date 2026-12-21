@@ -187,6 +187,25 @@ def test_joint_ballot_requires_named_review_and_keeps_the_base_profile_unchanged
     norms = launch(**paired, paired_prefill=True, gb10_pointwise=True, gb10_row_norms=True)
     norms.remove("--gb10-row-norms")
     assert norms == fast
+    packed = dict(**paired, paired_prefill=True, gb10_pointwise=True, gb10_causal_conv=True,
+                  gb10_row_norms=True)
+    standard = launch(**packed)
+    assert launch(**packed, gb10_packed_columns=False) == standard
+    with pytest.raises(ValueError, match="booleans"):
+        launch(**packed, gb10_packed_columns=1)
+    for required in ("gb10_row_norms", "gb10_causal_conv"):
+        with pytest.raises(ValueError, match="GB10 packed columns"):
+            launch(**{**packed, required: False}, gb10_packed_columns=True)
+    with pytest.raises(ValueError, match="Missing task review module"):
+        launch(**packed, gb10_packed_columns=True)
+    (tmp_path / "home_gb10_pack.py").write_text("# preparation helper", encoding="utf-8")
+    accelerated = launch(**packed, gb10_packed_columns=True)
+    helper, = [x for x in accelerated if "home_gb10_pack.py" in x]
+    pos = accelerated.index(helper)
+    assert accelerated[pos - 1] == "--mount" and helper.endswith("dst=/app/home_gb10_pack.py,readonly")
+    del accelerated[pos - 1:pos + 1]
+    accelerated.remove("--gb10-packed-columns")
+    assert accelerated == standard
     mount, = [x for x in fast if "home_gb10_pointwise" in x]
     assert mount.endswith("dst=/app/home_gb10_pointwise.py,readonly")
     index = fast.index(mount)

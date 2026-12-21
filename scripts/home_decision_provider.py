@@ -392,7 +392,8 @@ class Scorer:
         if getattr(self.args, "prefill_graph", False):
             from home_prefill_graph import enable_prefill_graph
 
-            enable_prefill_graph(engine.model, paired=getattr(self.args, "paired_prefill", False))
+            enable_prefill_graph(engine.model, paired=getattr(self.args, "paired_prefill", False),
+                                 packed_columns=getattr(self.args, "gb10_packed_columns", False))
         if getattr(self.args, "batch_kelvin_roles", False) or getattr(self.args, "batch_group_class", False):
             engine.max_batch_size = 2
         purpose_path = getattr(self.args, "purpose_adapter", None)
@@ -1407,6 +1408,8 @@ def main():
                         help="Pair scene intent and request purpose on correlated office model calls.")
     parser.add_argument("--gb10-pointwise", action="store_true",
                         help="Enable verified GB10 RMSNorm and SiLU products for the resident paired model.")
+    parser.add_argument("--gb10-packed-columns", action="store_true",
+                        help="Use checked column recurrence and packed inputs for the fixed GB10 graphs")
     parser.add_argument("--gb10-row-norms", action="store_true",
                         help="Use the pinned GB10 warp reductions on supported inference rows")
     parser.add_argument("--gb10-causal-conv", action="store_true",
@@ -1477,6 +1480,8 @@ def main():
         parser.error("--gb10-row-norms requires --gb10-pointwise")
     if args.gb10_causal_conv and not args.gb10_pointwise:
         parser.error("--gb10-causal-conv requires --gb10-pointwise")
+    if args.gb10_packed_columns and not (args.gb10_causal_conv and args.gb10_row_norms):
+        parser.error("--gb10-packed-columns requires --gb10-causal-conv and --gb10-row-norms")
     if args.paired_prefill and not (args.joint_gdn_inputs and args.prefill_graph and args.idle_seconds == 0):
         parser.error("--paired-prefill requires resident joint GDN and prefill graph scoring")
     if args.joint_gdn_inputs and not args.joint_scene_purpose:

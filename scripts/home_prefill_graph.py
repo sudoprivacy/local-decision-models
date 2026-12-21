@@ -73,9 +73,10 @@ class _RowGraphs:
 class _FusedRowUpdate:
     """One block per chunk on the validated GB10 runtime."""
 
-    def __init__(self, cupy):
+    def __init__(self, cupy, *, columns=False):
         self.cupy = cupy
-        self.kernel = cupy.RawKernel(_ROW_KERNEL, "update_chunk_rows", options=("--std=c++17",))
+        source = _COLUMN_KERNEL if columns else _ROW_KERNEL
+        self.kernel = cupy.RawKernel(source, "update_chunk_rows", options=("--std=c++17",))
         self.other_shapes = _RowGraphs()
 
     def __call__(self, attn):
@@ -124,7 +125,48 @@ extern "C" __global__ void update_chunk_rows(float* matrices) {
 """
 
 
-def _row_update_for_device(device):
+_COLUMN_KERNEL = r"""
+// Read the original coefficients once. Each column depends only on those
+// coefficients and its own previously updated values. Preserve every FP32
+// product and the four-accumulator sum, including terms above the diagonal.
+// Unrolling lets NVRTC place the column in registers on the pinned GB10.
+extern "C" __global__ void update_chunk_rows(float* matrices) {
+    const int col=threadIdx.x;
+    float *matrix=matrices + static_cast<size_t>(blockIdx.x)*4096;
+    __shared__ float orig[64][64];
+    float work[64];
+    #pragma unroll
+    for(int i=0;i<64;++i) {
+        float val=matrix[64*i+col];
+        orig[i][col]=val;
+        work[i]=val;
+    }
+    __syncthreads();
+    #pragma unroll
+    for(int i=1;i<64;++i) {
+        float sums[4]={};
+        int k=0;
+        #pragma unroll
+        for(;k+3<i;k+=4){
+            #pragma unroll
+            for(int j=0;j<4;++j){
+                sums[j]=__fadd_rn(sums[j],__fmul_rn(orig[i][k+j],work[k+j]));
+            }
+        }
+        #pragma unroll
+        for(int j=0;j<3;++j) {
+            if(k+j<i)sums[j]=__fadd_rn(sums[j],__fmul_rn(orig[i][k+j],work[k+j]));
+        }
+        float delta=__fadd_rn(__fadd_rn(__fadd_rn(sums[0],sums[1]),sums[2]),sums[3]);
+        if(col < i) work[i]=__fadd_rn(orig[i][col],delta);
+    }
+    #pragma unroll
+    for(int i=1;i<64;++i) matrix[i*64+col]=work[i];
+}
+"""
+
+
+def _row_update_for_device(device, *, columns=False):
     fallback = _RowGraphs()
     if (device.type != "cuda" or torch.__version__ != "2.11.0+cu130"
             or torch.cuda.get_device_name(device) != "NVIDIA GB10"):
@@ -136,7 +178,7 @@ def _row_update_for_device(device):
     if cupy.__version__ != "14.0.1":
         return fallback
     try:
-        fused = _FusedRowUpdate(cupy)
+        fused = _FusedRowUpdate(cupy, columns=columns)
         # Check the pinned reduction order before using the kernel for employee requests.
         with torch.inference_mode(), torch.cuda.device(device):
             generator = torch.Generator(device=device).manual_seed(1209)
@@ -145,7 +187,7 @@ def _row_update_for_device(device):
             expected = matrices.clone()
             _update_rows(expected)
             fused(matrices)
-            if not torch.equal(expected, matrices):
+            if not torch.equal(expected.view(torch.int32), matrices.view(torch.int32)):
                 raise ValueError("Fused prefill startup comparison failed")
     except (cupy.cuda.compiler.CompileException, OSError, RuntimeError, ValueError) as exc:
         logging.getLogger(__name__).warning("Using CUDA row graphs after fused prefill check: %s", type(exc).__name__)
@@ -373,7 +415,18 @@ def _graph_prefill(
     return core_attn_out, last_recurrent_state if output_final_state else None
 
 
-def enable_prefill_graph(model, *, paired=False):
+def _fixed_graphs(rows, device, *, packed_columns):
+    if not packed_columns:
+        return _ChunkGraphs(rows, device)
+    from home_gb10_pack import PackedInputs
+
+    accelerated = _row_update_for_device(device, columns=True)
+    if not isinstance(rows, _FusedRowUpdate) or not isinstance(accelerated, _FusedRowUpdate):
+        raise ValueError("Packed prefill requires verified GB10 row and column kernels")
+    return _ChunkGraphs(accelerated, device, packer=PackedInputs(accelerated.cupy, device))
+
+
+def enable_prefill_graph(model, *, paired=False, packed_columns=False):
     """Install on the pinned fallback only. Leave other models and fast kernels alone."""
     digest = hashlib.sha256(inspect.getsource(torch_chunk_gated_delta_rule).encode()).hexdigest()
     layers = [m for m in model.modules() if isinstance(m, Qwen3_5GatedDeltaNet)]
@@ -381,8 +434,11 @@ def enable_prefill_graph(model, *, paired=False):
         raise ValueError("Unsupported Qwen3.5 gated delta implementation for captured row operations")
     if any(layer.chunk_gated_delta_rule is not torch_chunk_gated_delta_rule for layer in layers):
         raise ValueError("Prefill graph requires the stock PyTorch gated delta rule")
-    update_rows = _row_update_for_device(next(layers[0].parameters()).device)
-    chunks = _ChunkGraphs(update_rows, next(layers[0].parameters()).device) if paired else None
+    if packed_columns and not paired:
+        raise ValueError("Packed columns require paired prefill")
+    device = next(layers[0].parameters()).device
+    update_rows = _row_update_for_device(device)
+    chunks = _fixed_graphs(update_rows, device, packed_columns=packed_columns) if paired else None
     prefill = partial(_graph_prefill, update_rows, chunks=chunks)
     for layer in layers:
         layer.chunk_gated_delta_rule = prefill
