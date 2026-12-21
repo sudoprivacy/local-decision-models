@@ -264,6 +264,9 @@ def _signed_turn(row):
         "write_round_trip": ack - send,
         "ack_to_changed_read": observed - ack,
         "polls_busy": busy,
+        "ack_to_first_poll_start": polls[0][0] - polls[0][1] - ack,
+        "unchanged_polls_busy": busy - polls[-1][1],
+        "confirming_poll": polls[-1][1],
         "between_ack_and_change_outside_polls": observed - ack - busy,
         "changed_read_to_owner_push": push - observed,
         "owner_push_to_final_paint": final - push,
@@ -276,11 +279,25 @@ def _distribution(values):
     return {"median": median(values), "p90": values[-1 - len(values) // 10]}
 
 
+def _poll_coverage(counts):
+    """Count actual confirmations at the existing times, with no rescheduling.
+
+    A read is a complete field observation, not a packet. A turn that needed
+    more reads would still be unverified at the cutoff. It did not fail.
+    """
+    return {
+        "polls_per_turn": _distribution(counts),
+        "confirmed_within_first_n_polls": {
+            str(n): sum(count <= n for count in counts) for n in (1, 2, 3, 4, 8)
+        },
+    }
+
+
 def signed_pairs(captures):
     """Report only complete on/restore pairs, with no identifiers or message content."""
     rows = []
     intervals = []
-    polls = first_only = 0
+    poll_counts = []
     last_old_starts = []
     for capture in captures:
         records = capture["records"]
@@ -295,10 +312,8 @@ def signed_pairs(captures):
             measured, reads = _signed_turn(row)
             intervals.append((clock, clock + measured["key_to_final_paint"]))
             rows.append(measured)
-            polls += len(reads)
-            if len(reads) == 1:
-                first_only += 1
-            else:
+            poll_counts.append(len(reads))
+            if len(reads) > 1:
                 # These captures end at the first changed power sample. A late
                 # stale reply proves only when its query started, not how long
                 # the lamp or gateway actually took to update.
@@ -311,8 +326,9 @@ def signed_pairs(captures):
         raise ValueError("missing power pairs")
     return {
         "turns": len(rows),
-        "post_ack_polls": polls,
-        "first_poll_changed": first_only,
+        "post_ack_polls": sum(poll_counts),
+        "first_poll_changed": poll_counts.count(1),
+        **_poll_coverage(poll_counts),
         "old_poll_started_at_or_after_ms": {
             str(ms): sum(start >= ms for start in last_old_starts) for ms in (500, 1000, 2000)
         },

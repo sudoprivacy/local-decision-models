@@ -294,6 +294,29 @@ def test_signed_pairs_time_stale_replies_by_start_and_do_not_invent_old_polls():
     assert signed_pairs([data])["first_poll_changed"] == 2
 
 
+def test_poll_budget_counts_observations_at_original_times_including_the_final_read():
+    data = signed_capture()
+    result = signed_pairs([data])
+    assert result["polls_per_turn"] == {"median": 1.5, "p90": 2}
+    assert result["confirmed_within_first_n_polls"] == {"1": 1, "2": 2, "3": 2, "4": 2, "8": 2}
+    ms = result["ms"]
+    assert ms["ack_to_first_poll_start"] == {"median": 375.5, "p90": 501}
+    assert ms["unchanged_polls_busy"] == {"median": 15, "p90": 30}
+    assert ms["confirming_poll"] == {"median": 40, "p90": 40}
+
+
+def test_poll_budget_includes_late_turns_even_if_none_fit_within_eight_checks():
+    data = signed_capture()
+    for row in data["records"]:
+        row["trace"][3:] = [[840 + n * 50, 20] for n in range(8)] + [[1340, 50]]
+    report = signed_pairs([data])
+    assert report["turns"] == 2 and report["post_ack_polls"] == 18
+    assert report["polls_per_turn"]["median"] == 9
+    assert set(report["confirmed_within_first_n_polls"].values()) == {0}
+    assert report["ms"]["unchanged_polls_busy"]["median"] == 160
+    assert report["ms"]["confirming_poll"]["median"] == 50
+
+
 def test_signed_pairs_detect_overlap_between_files_regardless_of_argument_order():
     first, second = signed_capture(), signed_capture()
     for item in second["records"]:
