@@ -443,3 +443,50 @@ def test_missed_optional_read_does_not_change_poll_mode_or_retry(monkeypatch):
         assert set(sample.timing) == {"connect_poll_ms"}
         assert fresh.packets[0] == connection.packets[1] + 2
     assert fresh.closed
+
+
+@pytest.mark.parametrize("case", ["same", "power", "kelvin", "brightness", "renamed", "stale_id",
+                                  "rejected", "duplicate", "wrong", "push", "partial", "mismatch", "timeout"])
+def test_node_hint_only_allows_waiting_on_the_same_reply(monkeypatch, case):
+    wire, reader, session, connection = _lamp_series(monkeypatch)
+    base = {"id": 5, "n": "test", "pt": 3, "o": True, "params": {"p": False, "l": 90, "ct": 4000}}
+    assert not session.can_probe
+    session.remember_unchanged([base])
+    assert session.can_probe
+
+    def respond(data):
+        request, = map(json.loads, data.splitlines())
+        assert request["method"] == "gateway_get.node" and request["params"] == {"id": 5}
+        node = json.loads(json.dumps(base))
+        reply = {"id": request["id"], "nodes": [node]}
+        if case == "power":
+            node["params"]["p"] = True
+        if case == "brightness":
+            node["params"]["l"] = 89
+        if case == "kelvin":
+            node["params"]["ct"] = 3999
+        if case == "renamed":
+            node["n"] = "another"
+        if case == "stale_id":
+            reply["id"] -= 2
+        if case == "wrong":
+            node["id"] = 17
+        if case == "partial":
+            node.pop("params")
+        if case == "duplicate":
+            reply["nodes"].append(node)
+        if case == "rejected":
+            reply["error"] = "no"
+        if case == "push":
+            reply["method"] = "gateway_post.prop"
+        if case != "timeout":
+            connection.chunks.append(json.dumps(reply).encode() + b"\r\n")
+
+    monkeypatch.setattr(connection, "sendall", respond)
+    if case in {"same", "power", "brightness", "kelvin", "renamed"}:
+        assert session.unchanged(reader, 5, .060) is (case == "same")
+        session.close()
+    else:
+        with pytest.raises(DomainError):
+            session.unchanged(reader, 7 if case == "mismatch" else 5, .060)
+    assert not session.can_probe and connection.closed

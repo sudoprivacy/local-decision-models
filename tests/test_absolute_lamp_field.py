@@ -1572,6 +1572,102 @@ def test_signed_readback_reuses_only_this_writes_socket_and_rechecks_actual_powe
     assert not stats["unclassified"]
 
 
+def test_signed_probe_waits_for_new_full_check_even_after_positive_hint(baseline_bridge, monkeypatch):
+    from report_office_lamp_latency import report
+
+    server, cfg, gw, events = baseline_bridge
+    answer = gw.respond
+    samples = []
+
+    def changes(req):
+        result = answer(req)
+        if req["method"] == "gateway_get.node" and req["params"]["id"] == 101:
+            samples.append(req["id"])
+            # The first signal at 1250 ms is contradicted by a full read.
+            result["nodes"][0]["params"]["p"] = len(samples) in (5, 7)
+        return result
+
+    monkeypatch.setattr(gw, "respond", changes)
+    req, _ = baseline_request(cfg, gw, "lag", True)
+    status, ack, receipt = post_power(server, req)
+    assert (status, ack) == (200, "1")
+    assert receipt["gateway_ack"] is receipt["executed"] is receipt["power_after"] is True
+    assert gw.mock_commands_sent == 1 and len(samples) == len(set(samples)) == 7
+    pair = [("gateway_get.topology", None), ("gateway_get.node", 101)]
+    assert events[3:] == pair * 2 + pair[1:] + pair + pair[1:] + pair * 2
+    with contextlib.closing(sqlite3.connect(cfg["ledger"])) as con:
+        rows = json.loads(con.execute("select samples from field_readbacks").fetchone()[0])
+    assert [row["power"] for row in rows[3:]] == [False] * 5 + [True]
+    assert "probe_ms" in rows[-2] and "probe_ms" not in rows[-1]
+    assert "unchanged_ms" in rows[5]["readback_ms"]
+    data = report(Path(cfg["ledger"]))["post_ack_by_path"]
+    assert data["unchanged"]["read_ms"]["n"] == 1 and data["unclassified"] == 0
+    assert post_power(server, req) == (200, None, receipt)
+    assert gw.mock_commands_sent == 1
+
+
+def test_signed_probe_shortens_late_gap_and_never_writes_twice(baseline_bridge, monkeypatch):
+    server, cfg, gw, events = baseline_bridge
+    answer = gw.respond
+    samples = []
+
+    def lag(req):
+        result = answer(req)
+        if req["method"] == "gateway_get.node" and req["params"]["id"] == 101:
+            samples.append(req["id"])
+            result["nodes"][0]["params"]["p"] = len(samples) >= 8
+        return result
+
+    monkeypatch.setattr(gw, "respond", lag)
+    req, _ = baseline_request(cfg, gw, "slow", True)
+    status, ack, receipt = post_power(server, req)
+    assert (status, ack) == (200, "1")
+    assert receipt["executed"] is receipt["power_after"] is True
+    assert gw.mock_commands_sent == 1 and len(samples) == len(set(samples)) == 9
+    with contextlib.closing(sqlite3.connect(cfg["ledger"])) as con:
+        rows = json.loads(con.execute("select samples from field_readbacks").fetchone()[0])
+    assert [row["power"] for row in rows[3:]] == [False] * 7 + [True]
+    assert "probe_ms" in rows[-1] and "reuse_ms" in rows[-1]["readback_ms"]
+    assert sum("unchanged_ms" in row["readback_ms"] for row in rows[3:]) == 3
+    assert events[-3:] == [("gateway_get.node", 101), ("gateway_get.topology", None), ("gateway_get.node", 101)]
+
+
+@pytest.mark.parametrize("fault", ["changed_room", "offline", "duplicate", "rejected", "stale_id"])
+def test_late_probe_never_substitutes_for_room_validation(baseline_bridge, monkeypatch, fault):
+    server, cfg, gw, events = baseline_bridge
+    answer = gw.respond
+    probes = []
+
+    def invalid(req):
+        result = answer(req)
+        if req["method"] == "gateway_get.node" and req["params"]["id"] == 101:
+            probes.append(req["id"])
+            if len(probes) <= 2:
+                result["nodes"][0]["params"]["p"] = False
+            elif fault == "offline":
+                result["nodes"][0]["o"] = False
+            elif fault == "duplicate":
+                result["nodes"] *= 2
+            elif fault == "rejected":
+                result["error"] = "refused"
+            elif fault == "stale_id":
+                result["id"] = probes[0]
+        if len(probes) >= 3 and req["method"] == "gateway_get.topology" and fault == "changed_room":
+            for row in result["nodes"]:
+                if row["id"] == 101:
+                    row["roomid"] += 1
+        return result
+
+    monkeypatch.setattr(gw, "respond", invalid)
+    req, _ = baseline_request(cfg, gw, "invalid", True)
+    status, ack, result = post_power(server, req)
+    assert (status, ack) == (200, "1")
+    assert result["executed"] is not True
+    assert len(probes) == (4 if fault == "changed_room" else 3)
+    assert post_power(server, req)[2].get("executed") is not True
+    assert gw.mock_commands_sent == 1
+
+
 def test_signed_lamp_http_native_pipe_and_replay(baseline_bridge):
     from report_office_lamp_latency import report
 

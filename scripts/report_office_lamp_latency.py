@@ -41,6 +41,10 @@ def _sample(raw):
             if row.get("event") != "read" or type(row.get("power")) is not bool:
                 return None
             duration = row.get("read_ms")
+        if i > 2 and isinstance(row.get("readback_ms"), dict) and "unchanged_ms" in row["readback_ms"]:
+            if (rows[0]["event"] != "signed_baseline" or i == 3 or row["power"] is not rows[0]["power"]
+                    or set(row["readback_ms"]) != {"unchanged_ms"}):
+                return None
         # The start and duration are rounded separately to the nearest millisecond.
         if type(duration) is not int or not 0 <= duration <= elapsed - previous + 1:
             return None
@@ -123,6 +127,7 @@ def _readback_costs(polls):
     for path, metric in (("connect_poll", "connect_poll_ms"), ("reuse", "reuse_ms")):
         paths[path] = (metric,)
         paths[path + "_fallback"] = (metric, *split)
+    paths["unchanged"] = ("unchanged_ms",)
     values = {name: {k: [] for k in (*keys, "read_ms")} for name, keys in paths.items()}
     unknown = 0
     for duration, timing in polls:

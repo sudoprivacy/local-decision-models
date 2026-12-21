@@ -271,6 +271,7 @@ class LampReadbackSession:
         self.endpoint = reader.host, reader.port
         self.node_id = node_id
         self.stream = None
+        self._unchanged = None
         self.next_id = 1000 + secrets.randbelow(100_000_000)
 
     @property
@@ -278,11 +279,47 @@ class LampReadbackSession:
         return "reuse_ms" if self.stream is not None else "connect_poll_ms"
 
     def close(self):
+        self._unchanged = None
         stream, self.stream = self.stream, None
         if stream is not None:
             stream.connection.close()
 
+    @staticmethod
+    def _fingerprint(nodes, node_id):
+        # Compare the entire reply for one node, including online status,
+        # type, name and all parameters. JSON keeps booleans distinct from 0/1.
+        if len(nodes) != 1 or type(nodes[0].get("id")) is not int or nodes[0]["id"] != node_id:
+            raise DomainError("gateway_unexpected_lamp_node")
+        node = nodes[0]
+        params = node.get("params")
+        if (type(node.get("pt")) is not int or node["pt"] != 3 or node.get("o") is not True
+                or type(node.get("nt", 2)) is not int or node.get("nt", 2) != 2
+                or not isinstance(params, dict) or type(params.get("p")) is not bool
+                or type(params.get("l")) is not int or type(params.get("ct")) is not int):
+            raise DomainError("gateway_invalid_lamp_probe")
+        return json.dumps(node, sort_keys=True, allow_nan=False, separators=(",", ":"))
+
+    def remember_unchanged(self, nodes):
+        # Only called after the native validator accepted a full pair which
+        # still matched the old state. No hint can ever establish a reference.
+        if self.stream is not None:
+            self._unchanged = self._fingerprint(nodes, self.node_id)
+
+    @property
+    def can_probe(self):
+        return self.stream is not None and self._unchanged is not None
+
+    def unchanged(self, reader, node_id, timeout):
+        """A negative hint can only defer work. Never return a new lamp state."""
+        if not self.can_probe:
+            raise DomainError("gateway_no_lamp_reference")
+        return self._exchange(reader, node_id, timeout, probe=True)
+
     def poll(self, reader, node_id, timeout):
+        self._unchanged = None
+        return self._exchange(reader, node_id, timeout, probe=False)
+
+    def _exchange(self, reader, node_id, timeout, *, probe):
         if (reader is not self.reader or self.endpoint != (reader.host, reader.port)
                 or type(node_id) is not int or node_id != self.node_id):
             self.close()
@@ -295,13 +332,19 @@ class LampReadbackSession:
             wire = self.stream
             wire.deadline = deadline
             wire.remaining = MAX_RESPONSE_BYTES - len(wire.buffered)
-            # One fresh pair per poll. Previous replies and push notifications
-            # cannot stand in for either answer, even on a reused connection.
+            # Even on the same socket, every explicit reply has its own ID.
             first = self.next_id
-            self.next_id += 2
             packet = _room_requests(node_id, first)
+            if probe:
+                packet = packet[1:]
+            self.next_id += 2
             wire._timeout()
             wire.connection.sendall(b"".join((json.dumps(q) + "\r\n").encode() for q in packet))
+            if probe:
+                reply = wire._reply(first + 1)
+                if reply.get("method") is not None:
+                    raise DomainError("gateway_unexpected_room_reply")
+                return self._fingerprint(inventory_rows(reply, "nodes"), node_id) == self._unchanged
             topology = wire._reply(first)
             nodes = wire._reply(first + 1, batched=True)
             return _room_rows(topology, nodes)

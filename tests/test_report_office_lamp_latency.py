@@ -250,3 +250,13 @@ def test_report_separates_connections_from_reused_and_recovered_polls():
     assert data["reuse"]["reuse_ms"]["median"] == 7
     assert data["reuse_fallback"]["topology_ms"]["median"] == 6
     assert data["ordered"]["read_ms"] is None
+
+
+def test_target_only_hint_cannot_be_counted_as_a_confirmed_change():
+    rows = trace()
+    rows[0] = dict(event="signed_baseline", elapsed_ms=30, verify_ms=2, power=False)
+    rows[4]["readback_ms"] = {"unchanged_ms": 18}
+    stats = summarize([json.dumps(rows)])
+    assert stats["post_ack_by_path"]["unchanged"]["read_ms"]["median"] == 20
+    rows[4]["power"] = True
+    assert summarize([json.dumps(rows)])["excluded"] == 1

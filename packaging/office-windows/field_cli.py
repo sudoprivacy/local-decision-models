@@ -257,11 +257,33 @@ def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_a
     prepared_check = verified_reader = None
     poll_options = {}
 
-    def read(reader, policy, *, initial=False, after_ack=False, next_poll=None):
+    def read(reader, policy, *, initial=False, after_ack=False, next_poll=None, probe=False):
         nonlocal check_pending
         started = time.monotonic()
         detail = {}
         sample = None
+        session = poll_options.get("session")
+        if probe and session is not None and session.can_probe:
+            from ldm.yeelight_room import GatewayReadInterrupted
+
+            # No topology from a previous poll is ever served to the validator.
+            # An identical target only means "keep waiting".
+            limit = 0.060 if next_poll is None else min(0.060, next_poll - started - 0.075)
+            if limit < 0.010:
+                return None
+            try:
+                unchanged = session.unchanged(reader, policy.node_id, limit)
+            except GatewayReadInterrupted:
+                if next_poll is not None:
+                    return None
+                unchanged = False
+            cost = round((time.monotonic() - started) * 1000)
+            if unchanged:
+                record(started, event="read", power=before.power, brightness_percent=before.brightness,
+                       color_temperature_kelvin=before.color_temperature, readback_ms={"unchanged_ms": cost})
+                return None
+            # A change, even in just a secondary field, requires a new pair.
+            detail["probe_ms"] = cost
         # The native executor reads again in order immediately before sending.
         if next_poll is not None:
             sample = after_ack_reader.try_before(reader, policy.node_id, next_poll, **poll_options)
@@ -291,6 +313,8 @@ def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_a
             value = read_state(sample, policy)
         else:
             value = read_state(reader, policy)
+        if session is not None and sample is not None and value == before and session.stream is not None:
+            session.remember_unchanged(sample.nodes)
         timing = getattr(sample, "timing", None)
         if timing:
             detail["readback_ms"] = timing
@@ -391,19 +415,26 @@ def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_a
                 remaining = due - time.monotonic()
                 if remaining <= 0:
                     continue
-                # Only the enrolled single-lamp worker can fill the long
-                # 500-1000 ms gap. Never replace a scheduled observation.
-                if (absolute and offset == 1.0 and remaining > 0.25
-                        and getattr(reader, "_try_ordered_room_reads", True)
+                # Limit the optional reads to the time left before the next full pair.
+                session = poll_options.get("session")
+                lead = None
+                if (absolute and offset == 1.0 and getattr(reader, "_try_ordered_room_reads", True)
                         and hasattr(after_ack_reader, "try_before")):
-                    time.sleep(remaining - 0.25)
-                    extra = read(reader, policy, next_poll=due)
+                    lead = 0.25
+                elif offset == 2.0 and session is not None and session.can_probe:
+                    # Reinvest one saved request just before the two-second check.
+                    lead = 0.125
+                if lead is not None and remaining > lead:
+                    time.sleep(remaining - lead)
+                    extra = read(reader, policy, next_poll=due, probe=True)
                     if extra is not None and extra != before:
                         return extra
                     remaining = due - time.monotonic()
                 if remaining > 0:
                     time.sleep(remaining)
-                value = read(reader, policy, after_ack=True)
+                observed = read(reader, policy, after_ack=True, probe=offset % 0.5 == 0.25)
+                if observed is not None:
+                    value = observed
         return value
 
     def send(host, port, request, timeout):
