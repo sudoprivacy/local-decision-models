@@ -46,8 +46,12 @@ def _sample(raw):
             if row.get("event") != "read" or type(row.get("power")) is not bool:
                 return None
             duration = row.get("read_ms")
-        if i > 2 and isinstance(row.get("readback_ms"), dict) and "unchanged_ms" in row["readback_ms"]:
-            if (rows[0]["event"] != "signed_baseline" or i == 3 or row["power"] is not rows[0]["power"]
+        hint = isinstance(row.get("readback_ms"), dict) and "unchanged_ms" in row["readback_ms"]
+        if "prewrite_reference" in row and (i != 3 or not hint or row["prewrite_reference"] is not True):
+            return None
+        if i > 2 and hint:
+            if (rows[0]["event"] != "signed_baseline" or row["power"] is not rows[0]["power"]
+                    or (i == 3 and (row.get("prewrite_reference") is not True or rows[1].get("ordered_stream") is not True))
                     or set(row["readback_ms"]) != {"unchanged_ms"}):
                 return None
         # The start and duration are rounded separately to the nearest millisecond.

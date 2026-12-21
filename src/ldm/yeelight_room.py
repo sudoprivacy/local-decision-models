@@ -264,14 +264,16 @@ def final_lamp_state(reader, policy, read_state):
 class LampReadbackSession:
     """Keep a socket only for the explicit checks following one lamp ACK."""
 
-    def __init__(self, reader, node_id):
+    def __init__(self, reader, node_id, *, verified_nodes=None):
         if type(node_id) is not int or node_id <= 0:
             raise DomainError("gateway_invalid_node_id")
         self.reader = reader
         self.endpoint = reader.host, reader.port
         self.node_id = node_id
         self.stream = None
-        self._unchanged = None
+        # The first negative hint may compare only against this write's
+        # last live, fully validated node. Never seed from a web snapshot.
+        self._unchanged = None if verified_nodes is None else self._fingerprint(verified_nodes, node_id)
         self.next_id = 1000 + secrets.randbelow(100_000_000)
 
     @property
@@ -307,7 +309,7 @@ class LampReadbackSession:
 
     @property
     def can_probe(self):
-        return self.stream is not None and self._unchanged is not None
+        return self._unchanged is not None
 
     def unchanged(self, reader, node_id, timeout):
         """A negative hint can only defer work. Never return a new lamp state."""

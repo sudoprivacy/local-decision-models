@@ -293,3 +293,21 @@ def test_completed_queries_exclude_fallback_missing_and_impossible_timings():
     data = summarize([json.dumps(rows)])["post_ack_completed_queries"]
     assert data["counted_polls"] == data["logical_requests"] == 0
     assert data["unclassified_or_fallback_polls"] == 4
+
+
+def test_first_negative_hint_needs_the_verified_prewrite_observation():
+    rows = trace()
+    rows[0] = dict(event="signed_baseline", elapsed_ms=30, verify_ms=2, power=False)
+    rows[3]["readback_ms"] = {"unchanged_ms": 11}
+    assert summarize([json.dumps(rows)])["excluded"] == 1
+    rows[3]["prewrite_reference"] = True
+    assert summarize([json.dumps(rows)])["excluded"] == 1
+    rows[1]["ordered_stream"] = True
+    data = summarize([json.dumps(rows)])
+    assert data["excluded"] == 0
+    assert data["post_ack_completed_queries"]["target_only_polls"] == 1
+    rows[3]["power"] = True
+    assert summarize([json.dumps(rows)])["excluded"] == 1
+    rows[3]["power"] = False
+    rows[4]["prewrite_reference"] = True
+    assert summarize([json.dumps(rows)])["excluded"] == 1

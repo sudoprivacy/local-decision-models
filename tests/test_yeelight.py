@@ -447,11 +447,21 @@ def test_missed_optional_read_does_not_change_poll_mode_or_retry(monkeypatch):
 
 @pytest.mark.parametrize("case", ["same", "power", "kelvin", "brightness", "renamed", "stale_id",
                                   "rejected", "duplicate", "wrong", "push", "partial", "mismatch", "timeout"])
-def test_node_hint_only_allows_waiting_on_the_same_reply(monkeypatch, case):
-    wire, reader, session, connection = _lamp_series(monkeypatch)
+@pytest.mark.parametrize("first", [False, True])
+def test_node_hint_only_allows_waiting_on_the_same_reply(monkeypatch, case, first):
+    from ldm import yeelight_room as wire
+
     base = {"id": 5, "n": "test", "pt": 3, "o": True, "params": {"p": False, "l": 90, "ct": 4000}}
-    assert not session.can_probe
-    session.remember_unchanged([base])
+    if first:
+        connection = _LampSocket(None)
+        monkeypatch.setattr(wire.socket, "create_connection", lambda *a, **k: connection)
+        reader = YeelightReader("127.0.0.1", 12345)
+        session = wire.LampReadbackSession(reader, 5, verified_nodes=[base])
+        assert session.stream is None
+    else:
+        wire, reader, session, connection = _lamp_series(monkeypatch)
+        assert not session.can_probe
+        session.remember_unchanged([base])
     assert session.can_probe
 
     def respond(data):
@@ -489,4 +499,6 @@ def test_node_hint_only_allows_waiting_on_the_same_reply(monkeypatch, case):
     else:
         with pytest.raises(DomainError):
             session.unchanged(reader, 7 if case == "mismatch" else 5, .060)
-    assert not session.can_probe and connection.closed
+    assert not session.can_probe
+    # With no open socket, mismatched input is rejected before connecting.
+    assert connection.closed is not (first and case == "mismatch")

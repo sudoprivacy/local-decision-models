@@ -1539,6 +1539,29 @@ def post_power(server, body):
         return response.status, ack, json.loads(raw) if response.status == 200 else {}
 
 
+@pytest.mark.parametrize("fault", ["none", "reader", "host", "port", "target", "state"])
+def test_last_live_node_reference_is_single_use_and_bound_to_the_check(monkeypatch, fault):
+    from types import SimpleNamespace
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "packaging/office-windows"))
+    import field_cli
+
+    baseline = field_cli.SignedLampBaseline(None, {}, {}, [], lambda: True)
+    reader = SimpleNamespace(host="localhost", port=2345)
+    assert baseline.consume_checked_nodes(reader, "target", False) is None
+    nodes = [{"id": 101}]
+    baseline._checked = reader, (reader.host, reader.port), "target", False, nodes
+    if fault == "reader":
+        reader = copy.copy(reader)
+    if fault == "host":
+        reader.host = "127.0.0.1"
+    if fault == "port":
+        reader.port += 1
+    result = baseline.consume_checked_nodes(reader, "other" if fault == "target" else "target", fault == "state")
+    assert result is (nodes if fault == "none" else None)
+    assert baseline.consume_checked_nodes(reader, "target", False) is None
+
+
 def test_signed_readback_reuses_only_this_writes_socket_and_rechecks_actual_power(baseline_bridge, monkeypatch):
     from report_office_lamp_latency import report
 
@@ -1570,8 +1593,55 @@ def test_signed_readback_reuses_only_this_writes_socket_and_rechecks_actual_powe
     # addressed node response paired with a fresh topology on this socket.
     assert all(ids == [ids[0], ids[0] + 2, ids[0] + 4] for ids in per_write.values())
     stats = report(Path(cfg["ledger"]))["post_ack_by_path"]
-    assert stats["connect_poll"]["read_ms"]["n"] == stats["reuse"]["read_ms"]["n"] == 2
+    assert stats["connect_poll"]["read_ms"] is None
+    assert stats["unchanged"]["read_ms"]["n"] == stats["reuse"]["read_ms"]["n"] == 2
     assert not stats["unclassified"]
+
+
+@pytest.mark.parametrize("fault", ["room", "power", "stale_id", "refusal", "offline"])
+def test_first_hint_alone_cannot_confirm_a_change(baseline_bridge, monkeypatch, fault):
+    server, cfg, gw, events = baseline_bridge
+    answer = gw.respond
+    replies = []
+
+    def fault_after_write(req):
+        result = answer(req)
+        if req["method"] == "gateway_get.node" and req["params"]["id"] == 101:
+            replies.append(req["id"])
+            if len(replies) == 1:
+                if fault == "stale_id":
+                    result["id"] -= 1
+                if fault == "refusal":
+                    result["error"] = "refused"
+                if fault == "offline":
+                    result["nodes"][0]["o"] = False
+            elif fault == "power" and len(replies) == 2:
+                # A new state in the first hint is contradicted by the real check.
+                result["nodes"][0]["params"]["p"] = False
+        if replies and req["method"] == "gateway_get.topology" and fault == "room":
+            for node in result["nodes"]:
+                if node["id"] == 101:
+                    node["roomid"] += 1
+        return result
+
+    monkeypatch.setattr(gw, "respond", fault_after_write)
+    body, _ = baseline_request(cfg, gw, "early-change", True)
+    status, ack, result = post_power(server, body)
+    assert (status, ack) == (200, "1")
+    one = ("gateway_get.node", 101)
+    pair = [("gateway_get.topology", None), one]
+    if fault == "power":
+        assert result["executed"] is result["power_after"] is True
+        assert events[3:] == ([one] + pair) * 2
+        with contextlib.closing(sqlite3.connect(cfg["ledger"])) as con:
+            rows = json.loads(con.execute("select samples from field_readbacks").fetchone()[0])
+        assert [r["power"] for r in rows[3:]] == [False, True]
+        assert all("probe_ms" in r and "reuse_ms" in r["readback_ms"] for r in rows[3:])
+    else:
+        assert result["executed"] is not True
+        assert events[3:] == [one] + (pair if fault == "room" else [])
+    assert post_power(server, body)[2].get("executed") == result.get("executed")
+    assert gw.mock_commands_sent == 1
 
 
 def test_signed_probe_waits_for_new_full_check_even_after_positive_hint(baseline_bridge, monkeypatch):
@@ -1596,14 +1666,16 @@ def test_signed_probe_waits_for_new_full_check_even_after_positive_hint(baseline
     assert receipt["gateway_ack"] is receipt["executed"] is receipt["power_after"] is True
     assert gw.mock_commands_sent == 1 and len(samples) == len(set(samples)) == 8
     pair = [("gateway_get.topology", None), ("gateway_get.node", 101)]
-    assert events[3:] == pair + pair[1:] * 2 + pair + (pair[1:] + pair) * 2
+    assert events[3:] == pair[1:] * 3 + pair + (pair[1:] + pair) * 2
     with contextlib.closing(sqlite3.connect(cfg["ledger"])) as con:
         rows = json.loads(con.execute("select samples from field_readbacks").fetchone()[0])
     assert [row["power"] for row in rows[3:]] == [False] * 5 + [True]
     assert all("probe_ms" in row and "reuse_ms" in row["readback_ms"] for row in rows[-2:])
-    assert all("unchanged_ms" in row["readback_ms"] for row in rows[4:6])
+    assert rows[3]["prewrite_reference"] is True
+    assert all("unchanged_ms" in row["readback_ms"] for row in rows[3:6])
+    assert not any("prewrite_reference" in row for row in rows[4:])
     data = report(Path(cfg["ledger"]))["post_ack_by_path"]
-    assert data["unchanged"]["read_ms"]["n"] == 2 and data["unclassified"] == 0
+    assert data["unchanged"]["read_ms"]["n"] == 3 and data["unclassified"] == 0
     assert post_power(server, req) == (200, None, receipt)
     assert gw.mock_commands_sent == 1
 
@@ -1630,7 +1702,7 @@ def test_signed_probe_shortens_late_gap_and_never_writes_twice(baseline_bridge, 
         rows = json.loads(con.execute("select samples from field_readbacks").fetchone()[0])
     assert [row["power"] for row in rows[3:]] == [False] * 7 + [True]
     assert "probe_ms" in rows[-1] and "reuse_ms" in rows[-1]["readback_ms"]
-    assert sum("unchanged_ms" in row["readback_ms"] for row in rows[3:]) == 5
+    assert sum("unchanged_ms" in row["readback_ms"] for row in rows[3:]) == 6
     assert events[-3:] == [("gateway_get.node", 101), ("gateway_get.topology", None), ("gateway_get.node", 101)]
 
 
@@ -1707,8 +1779,8 @@ def test_slow_intermediate_poll_never_stacks_retries_before_the_next_full_pair(b
     assert gw.mock_commands_sent == 1
 
 
-@pytest.mark.parametrize("at", [2, 6])
-def test_half_second_node_timeout_forces_a_new_complete_read(baseline_bridge, monkeypatch, at):
+@pytest.mark.parametrize("at", [1, 2, 6])
+def test_early_node_timeout_forces_a_new_complete_read(baseline_bridge, monkeypatch, at):
     server, cfg, gw, events = baseline_bridge
     respond = gw.respond
     ids = []
@@ -1728,7 +1800,7 @@ def test_half_second_node_timeout_forces_a_new_complete_read(baseline_bridge, mo
     status, ack, result = post_power(server, body)
     assert (status, ack, result["executed"], result["power_after"]) == (200, "1", True, True)
     pair = [("gateway_get.topology", None), ("gateway_get.node", 101)]
-    assert events[3:] == (pair + pair[1:] if at == 2 else (pair + pair[1:] * 2) * 2) + pair
+    assert events[3:] == (pair[1:] * at if at <= 2 else pair[1:] * 3 + pair + pair[1:] * 2) + pair
     assert len(ids) == at + 1
     with contextlib.closing(sqlite3.connect(cfg["ledger"])) as con:
         rows = json.loads(con.execute("select samples from field_readbacks").fetchone()[0])
@@ -1753,8 +1825,8 @@ def test_signed_lamp_http_native_pipe_and_replay(baseline_bridge):
         assert (status, ack) == (200, "1"), receipt
         assert receipt["gateway_ack"] is receipt["executed"] is True
         assert receipt["power_after"] is gateway.nodes[0]["params"]["p"] is goal
-        assert len(events) == 5 and events[:2] == [topology, full]
-        assert events[2][0] == "gateway_set.prop" and set(events[3:]) == {topology, one}
+        assert len(events) == 6 and events[:2] == [topology, full]
+        assert events[2][0] == "gateway_set.prop" and events[3:] == [one, topology, one]
         events.clear()
         assert post_power(server, req) == (200, None, receipt)
         assert len(events) == 2 and set(events) == {topology, full}
@@ -1878,7 +1950,10 @@ for line in sys.stdin:
                 progress, event, content = json.loads(child.stdout.readline())
                 assert progress == [{"kind": "device_progress", "stage": "power_ack"}], content
                 assert event[0] == "power" and event[2:] == [not goal, goal]
-                assert len(events) == 5 and events[2][0] == "gateway_set.prop"
+                assert len(events) == 6 and events[2][0] == "gateway_set.prop"
+                assert events[:2] == [("gateway_get.topology", None), ("gateway_get.node", 0)]
+                assert events[3:] == [("gateway_get.node", 101), ("gateway_get.topology", None),
+                                      ("gateway_get.node", 101)]
                 assert gateway.nodes[0]["params"]["p"] is goal
                 assert '"status": "power_observed"' in content
         finally:

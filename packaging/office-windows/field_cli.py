@@ -72,6 +72,7 @@ class SignedLampBaseline:
     def __init__(self, field, enrollment, evidence, args, active):
         self.field = field
         self.enrollment, self.evidence, self.args, self.active = enrollment, evidence, args, active
+        self._checked = None
 
     def initial(self, reader, policy):
         from compare_lamp_baseline import read_baseline
@@ -87,9 +88,22 @@ class SignedLampBaseline:
             target, advice, context = _lamp_selection(reader, policy, self.enrollment, self.evidence, self.args, self.active)
         except (KeyError, TypeError, ValueError, OSError) as error:
             raise FinalObservationRejected("Lamp identity changed") from error
-        return final_read(reader, policy, native, target=target, advice=advice,
-                          key_file=self.enrollment["web_score_key_file"], context=context,
-                          active=self.active, signed=self.evidence["baseline"])
+        self._checked = None
+        state, nodes = final_read(reader, policy, native, target=target, advice=advice,
+                                  key_file=self.enrollment["web_score_key_file"], context=context,
+                                  active=self.active, signed=self.evidence["baseline"], with_nodes=True)
+        self._checked = reader, (reader.host, reader.port), policy, state, nodes
+        return state
+
+    def consume_checked_nodes(self, reader, policy, before):
+        checked, self._checked = self._checked, None
+        if checked is None:
+            return None
+        original, endpoint, target, state, nodes = checked
+        if (original is reader and endpoint == (reader.host, reader.port)
+                and target == policy and state == before):
+            return nodes
+        return None
 
 
 class NamedLampRead:
@@ -277,7 +291,7 @@ def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_a
 
             # No topology from a previous poll is ever served to the validator.
             # An identical target only means "keep waiting".
-            limit = min(0.060, next_poll - started - 0.075)
+            limit = 0.060 if next_poll is None else min(0.060, next_poll - started - 0.075)
             if limit < 0.010:
                 return None
             try:
@@ -291,7 +305,8 @@ def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_a
             cost = round((time.monotonic() - started) * 1000)
             if unchanged:
                 record(started, event="read", power=before.power, brightness_percent=before.brightness,
-                       color_temperature_kelvin=before.color_temperature, readback_ms={"unchanged_ms": cost})
+                       color_temperature_kelvin=before.color_temperature, readback_ms={"unchanged_ms": cost},
+                       **({"prewrite_reference": True} if next_poll is None else {}))
                 return None
             # A change, even in just a secondary field, requires a new pair.
             detail["probe_ms"] = cost
@@ -396,19 +411,26 @@ def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_a
         # 250 ms slot for the first live check. Never move later slots or the
         # deadline, including when emitting progress itself took time.
         delayed = acknowledged and absolute and check_name is not None
+        first_probe = False
         if delayed and baseline is not None and after_ack_reader is not None:
             from ldm.yeelight_room import LampReadbackSession
 
             # The native pre-write check and write have completed. The scope
             # closes the read-only socket before the next worker request.
-            session = LampReadbackSession(reader, policy.node_id)
+            nodes = baseline.consume_checked_nodes(reader, policy, before)
+            if not getattr(reader, "_try_ordered_room_reads", True):
+                nodes = None
+            session = LampReadbackSession(reader, policy.node_id, verified_nodes=nodes)
             resources.callback(session.close)
             poll_options["session"] = session
+            first_probe = session.can_probe
         if delayed:
             remaining = pending[1] + 0.25 - time.monotonic()
             if remaining > 0:
                 time.sleep(remaining)
-        value = read(reader, policy, after_ack=acknowledged)
+        # A changed first probe goes straight to the normal full read.
+        # A timeout drops the reference. A negative hint is never a result.
+        value = read(reader, policy, after_ack=acknowledged, probe=first_probe)
         if pending is None:
             before = value
             return value
@@ -421,7 +443,7 @@ def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_a
             for offset in READBACK_OFFSETS_SECONDS:
                 if delayed and offset <= 0.25:
                     continue
-                if value != before:
+                if value is not None and value != before:
                     break
                 # A slow read can cover several scheduled checks. Skip missed slots.
                 due = acknowledged_at + offset
@@ -445,9 +467,7 @@ def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_a
                     remaining = due - time.monotonic()
                 if remaining > 0:
                     time.sleep(remaining)
-                # Until two seconds, keep the first and whole-second
-                # checkpoints complete. A matching node can save a topology
-                # query at 500 and 1500 ms too. An interrupted probe closes
+                # Keep whole-second checks complete. An interrupted probe closes
                 # the stream, forcing the next read to take both replies.
                 intermediate = offset % 0.5 == 0.25 or offset in (0.5, 1.5)
                 probe = intermediate and session is not None and session.can_probe
@@ -455,6 +475,9 @@ def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_a
                                 next_poll=due + 0.25 if probe else None)
                 if observed is not None:
                     value = observed
+        # If scheduling skipped every complete check, do not return a hint.
+        if value is None:
+            return read(reader, policy, after_ack=True)
         return value
 
     def send(host, port, request, timeout):

@@ -40,29 +40,32 @@ def _final_read(reader, policy, native_state, *, target, advice, key_file, conte
             verify_named(key_file, advice, context, lamp["name"])
             if lamp["online"] is not True or lamp["bound"] is not True or not active():
                 raise ValueError("Unverified live lamp")
-            return [node for node in nodes if node.get("id") == node_id]
+            self.target_nodes = [node for node in nodes if node.get("id") == node_id]
+            return self.target_nodes
 
     end = time.monotonic() + reader.timeout
     with socket.create_connection((reader.host, reader.port), timeout=reader.timeout) as connection:
         stream = _FinalLampCheck(connection, end, 0)
-        result = native_state(NamedStream(), policy)
+        live = NamedStream()
+        result = native_state(live, policy)
         if stream.step != 2 or not active():
             raise ValueError("Incomplete lamp verification")
-        return result
+        return result, live.target_nodes
 
 
-def final_read(reader, policy, native_state, *, target, advice, key_file, context, active, signed=None):
+def final_read(reader, policy, native_state, *, target, advice, key_file, context, active, signed=None,
+               with_nodes=False):
     from absolute_lamp import FinalObservationRejected
 
     from ldm.contracts import DomainError
 
     try:
-        state = _final_read(reader, policy, native_state, target=target, advice=advice, key_file=key_file,
-                            context=context, active=active)
+        state, nodes = _final_read(reader, policy, native_state, target=target, advice=advice, key_file=key_file,
+                                   context=context, active=active)
         # A replay needs only live identity. A new write must still be within
         # the original observation window when the gateway finishes replying.
         if signed is not None:
             verify_lamp_baseline(key_file, context, advice, signed)
-        return state
+        return (state, nodes) if with_nodes else state
     except (ValueError, OSError, DomainError) as exc:
         raise FinalObservationRejected("Lamp observation failed before dispatch") from exc
