@@ -157,6 +157,8 @@ class GroupSchedule:
         self.repeat_check = self.allow_check and hint is _WITH_CHECK
         self.stage_first = (self.allow_check and not self.repeat
                             and getattr(scorer.args, "joint_staged_family", False) is True)
+        self.allow_whole = self.stage_first and getattr(scorer.args, "joint_whole_review", False) is True
+        self.whole_candidate = self.prepared_whole = None
         self.early_class = None
         self.staged = False
         self.used_check = False
@@ -185,7 +187,37 @@ class GroupSchedule:
             return power_group_check(self.text, self.snapshot, groups, candidate, True)
         return None
 
+    def _whole(self):
+        from home_room_selection import family_review_questions, power_group_check, room_power_groups
+
+        groups = room_power_groups(self.snapshot)
+        if len(groups.get("全部灯具", ())) != 4:
+            return None
+        selected, extra = family_review_questions(self.text, groups)
+        if extra is None and selected == "全部灯具":
+            return power_group_check(self.text, self.snapshot, groups, selected, True)
+        return None
+
+    def prepare_whole(self, scorer, specs):
+        if (not self.allow_whole or not self.staged or not self.used_members
+                or not self.whole_candidate or self.prepared_whole is not None or len(specs) != 2
+                or self._digest(self.text, self.snapshot) != self.digest):
+            return None
+        check, self.whole_candidate = self.whole_candidate, None
+        ballot = _WholeReview(check)
+        votes, cost = scorer.option_votes(specs, "member", ballot=ballot)
+        self.prepared_whole = _purpose_key(self.text, *check), ballot
+        return votes, cost
+
     def scope(self, scorer, spec):
+        if self.prepared_whole is not None:
+            key, ballot = self.prepared_whole
+            self.prepared_whole = None
+            if (key == _purpose_key(self.text, *spec)
+                    and self._digest(self.text, self.snapshot) == self.digest):
+                current = self._whole()
+                if current is not None and key == _purpose_key(self.text, *current):
+                    return ballot.verdict(scorer), 0
         if self.allow_check and self.used_members and self.used_family and not self.used_check:
             held, self.pending_check = self.pending_check, None
             expected = self._candidate_check()
@@ -205,7 +237,11 @@ class GroupSchedule:
             return None
         extra = self._family()
         if extra is None:
-            return None
+            if not self.allow_whole:
+                return None
+            self.whole_candidate = self._whole()
+            if self.whole_candidate is None:
+                return None
         if self.stage_first:
             from home_room_selection import group_device_class_question, lamp_direction_question
 
@@ -279,6 +315,32 @@ class GroupSchedule:
             if key == GroupBallot._key(specs):
                 return votes, 0
         return None
+
+
+class _WholeReview:
+    """The selector may never need the second member vote. Keep the final head independent."""
+
+    def __init__(self, check):
+        self.check = check
+        self.response = None
+
+    def run(self, scorer, rows, score):
+        if len(rows) != 2 or self.response is not None:
+            raise ValueError("expected a single two-row member vote")
+        state, question, options = self.check
+        full = [(state, {"question": question, "options": list(options.values())})]
+        pair, final, cost = _score_roles(scorer.engine, scorer.room_adapters, rows, full,
+                                         score, ("member", "default"))
+        self.response, = final
+        return pair, cost
+
+    def verdict(self, scorer):
+        from home_target_score import option_probabilities
+
+        response, self.response = self.response, None
+        if response is None:
+            raise ValueError("missing or spent whole-room check")
+        yield scorer.winning_action(option_probabilities(response), list(self.check[2]), 0)
 
 
 class GroupBallot:

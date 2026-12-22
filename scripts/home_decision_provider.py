@@ -869,6 +869,11 @@ class Scorer:
                 if key == tuple(map(ordered, questions)):
                     opening_scope = None
                     return saved, 0
+            if schedule is not None and schedule.allow_whole and not opening and ballot is None:
+                prepared = schedule.prepare_whole(self, questions)
+                if prepared is not None:
+                    elapsed += prepared[1]
+                    return prepared
             extra = {"ballot": ballot} if ballot is not None else {}
             votes, cost = self.option_votes(questions, "member", **extra)
             elapsed += cost
@@ -1457,6 +1462,8 @@ def main():
                         help="Experimentally share unadapted MLPs for named single-lamp votes.")
     parser.add_argument("--joint-group-power", action="store_true",
                         help="Pair previously co-used lamp group questions on repeated inputs, rescoring every vote.")
+    parser.add_argument("--joint-whole-review", action="store_true",
+                        help="Evaluate a possible all-lamp check alongside the initial member vote.")
     parser.add_argument("--joint-staged-family", action="store_true",
                         help="On first group requests, pair scope with class and delay family work until requested.")
     parser.add_argument("--joint-group-check", action="store_true",
@@ -1528,6 +1535,8 @@ def main():
         parser.error("--batch-named-open requires --batch-kelvin-roles and --named-lamp-review")
     if args.joint_named_power and not (args.batch_named_open and args.relation_members and not args.defer_lamp_reference):
         parser.error("--joint-named-power requires named opening and full relation ballots")
+    if args.joint_whole_review and not args.joint_staged_family:
+        parser.error("--joint-whole-review requires --joint-staged-family")
     if args.joint_staged_family and not args.joint_group_check:
         parser.error("--joint-staged-family requires --joint-group-check")
     if args.joint_group_check and not (args.joint_group_power and args.gb10_packed_columns):

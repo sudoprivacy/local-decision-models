@@ -80,6 +80,12 @@ def test_joint_groups_require_resident_paired_roles_and_direction():
     assert review_flags(fast) == [*review_flags(packed), "--joint-group-check"]
     staged = dict(fast, joint_staged_family=True)
     assert review_flags(staged) == [*review_flags(fast), "--joint-staged-family"]
+    whole = dict(staged, joint_whole_review=True)
+    assert review_flags(whole) == [*review_flags(staged), "--joint-whole-review"]
+    assert review_flags(dict(whole, joint_whole_review=False)) == review_flags(staged)
+    for bad in ({"joint_whole_review": 1}, {"joint_staged_family": False}):
+        with pytest.raises(ValueError):
+            review_flags({**whole, **bad})
     for bad in ({"joint_staged_family": 1}, {"joint_group_check": False}):
         with pytest.raises(ValueError):
             review_flags({**staged, **bad})
