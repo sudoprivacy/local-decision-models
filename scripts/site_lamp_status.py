@@ -38,7 +38,7 @@ def registered_gateway_reader(config):
     return YeelightReader(select_registered(discovery.gateways, config["gateway_identity"]).host)
 
 
-def verify_gateway_address(gateway, interface):
+def verify_gateway_address(gateway, interface, *, repeat_broadcast=False):
     """Confirm the discovery identity at its current address. Never send a device command."""
     matches = [lan for lan in lan_interfaces(interface) if ipaddress.IPv4Address(gateway.host) in lan.network]
     if len(matches) != 1:
@@ -47,16 +47,19 @@ def verify_gateway_address(gateway, interface):
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
         sock.bind((lan.address, 0))
         started = time.monotonic()
-        # Some gateways miss directed discovery while still answering the protocol's
-        # LAN broadcast. Send it after the first miss so a slower broadcast reply
-        # has 150 ms to arrive, and retain all three directed rounds.
-        for attempt, offset in enumerate((0.15, 0.225, 0.3), start=1):
+        # A busy gateway can miss the directed probes and the first broadcast.
+        # Broadcast replies on the office LAN can take more than 100 ms.
+        # If the first directed round is silent, allow two broadcasts at
+        # 85 and 150 ms. Keep the same socket and all three directed rounds.
+        offsets = (0.085, 0.150, 0.225, 0.3) if repeat_broadcast else (0.15, 0.225, 0.3)
+        for attempt, offset in enumerate(offsets, start=1):
             deadline = started + offset
             if time.monotonic() >= deadline:
                 continue
-            for probe in PROBES:
-                sock.sendto(probe, (gateway.host, DISCOVERY_PORT))
-            if attempt == 2:
+            if not repeat_broadcast or attempt != 2:
+                for probe in PROBES:
+                    sock.sendto(probe, (gateway.host, DISCOVERY_PORT))
+            if attempt == 2 or (attempt == 3 and repeat_broadcast):
                 try:
                     sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
                     for probe in PROBES:
@@ -85,8 +88,9 @@ def verify_gateway_address(gateway, interface):
 class RegisteredGatewayMonitor:
     """Keep running full discovery windows for one enrolled read service; never store device state."""
 
-    def __init__(self, config, *, track_interfaces=False, first_window=None):
+    def __init__(self, config, *, track_interfaces=False, first_window=None, repeat_broadcast=False):
         self.first_window = first_window
+        self.repeat_broadcast = repeat_broadcast
         self.config = config
         self.track_interfaces = track_interfaces
         self.stopping = threading.Event()
@@ -193,7 +197,10 @@ class RegisteredGatewayMonitor:
         if self.track_interfaces and sample[2] != self.monitored_interfaces():
             raise ValueError("network interfaces changed since discovery")
         started = time.perf_counter()
-        verified = verify_gateway_address(gateway, self.config.get("interface"))
+        if self.repeat_broadcast:
+            verified = verify_gateway_address(gateway, self.config.get("interface"), repeat_broadcast=True)
+        else:
+            verified = verify_gateway_address(gateway, self.config.get("interface"))
         if timings is not None:
             timings["probe"] = (time.perf_counter() - started) * 1000
         if not verified:
@@ -463,6 +470,8 @@ if __name__ == "__main__":
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--port", type=int, default=18774)
     parser.add_argument("--stop-directory", type=Path)
+    parser.add_argument("--repeat-broadcast", action="store_true",
+                        help="Retry LAN discovery on the final read-service probe after two silent rounds.")
     args = parser.parse_args()
     config = json.loads(args.config.read_bytes())
     if (
@@ -484,5 +493,5 @@ if __name__ == "__main__":
         server.auth = b"Bearer " + key
         from site_server import serve
 
-        with RegisteredGatewayMonitor(config) as server.gateway_monitor:
+        with RegisteredGatewayMonitor(config, repeat_broadcast=args.repeat_broadcast) as server.gateway_monitor:
             serve(server, args.stop_directory)

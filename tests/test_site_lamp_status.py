@@ -277,6 +277,60 @@ def test_directed_identity_check_retries_within_budget(monkeypatch, reply, expec
         assert clock[0] == pytest.approx(0.3)
 
 
+@pytest.mark.parametrize("reply", ["direct", "broadcast", "second_broadcast", "silent", "changed",
+                                   "duplicate", "revoked", "interface_blocked"])
+def test_read_monitor_bounded_second_broadcast(monkeypatch, reply):
+    from unittest.mock import MagicMock
+
+    from ldm.lan_interfaces import LanInterface
+
+    gateway = Gateway("10.0.0.2", "00:11:22:33:44:55", "demo", "1")
+    lan = LanInterface("10.0.0.1", site.ipaddress.IPv4Network("10.0.0.0/24"))
+    config = dict(gateway_identity=gateway.identity, expires_at=time.time() + 60)
+    monitor = site.RegisteredGatewayMonitor(config, repeat_broadcast=True)
+    monitor.first_scan.set()
+    monitor.latest = (0, gateway)
+    sock, now, packets = MagicMock(), [0.0], []
+    full = MagicMock(return_value=Discovery([gateway], 1))
+    if reply == "interface_blocked":
+        sock.setsockopt.side_effect = OSError("unavailable")
+
+    def receive(_):
+        if now[0] < {"direct": 0, "broadcast": .085}.get(reply, .15) or reply in ("silent", "interface_blocked"):
+            now[0] += sock.settimeout.call_args.args[0]
+            raise TimeoutError
+        if reply == "revoked":
+            config["expires_at"] = 0
+        host = "10.0.0.9" if reply == "duplicate" else gateway.host
+        did = "new" if reply == "changed" else gateway.did
+        return f"ip:{host}\r\nmac:{gateway.mac}\r\ndid:{did}\r\npid:1".encode(), (host, site.DISCOVERY_PORT)
+
+    sock.recvfrom.side_effect = receive
+    sock.sendto.side_effect = lambda data, dest: packets.append((now[0], data, dest))
+    monkeypatch.setattr(site.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(site, "lan_interfaces", lambda _: [lan])
+    monkeypatch.setattr(site.socket, "socket", lambda *_: MagicMock(__enter__=lambda _: sock))
+    monkeypatch.setattr(site, "discover_gateways", full)
+    if reply in ("changed", "duplicate", "revoked"):
+        with pytest.raises(ValueError, match="changed|another address"):
+            monitor.reader()
+    else:
+        assert monitor.reader().host == gateway.host
+    if reply in ("silent", "interface_blocked"):
+        full.assert_called_once_with(interface=None)
+        assert now[0] == pytest.approx(.3)
+    else:
+        full.assert_not_called()
+    rounds = {"direct": 1, "broadcast": 2, "silent": 4, "interface_blocked": 4}.get(reply, 3)
+    expected = []
+    for offset in (0, .085, .15, .225)[:rounds]:
+        hosts = [] if offset == .085 else [gateway.host]
+        if offset in (.085, .15) and reply != "interface_blocked":
+            hosts.append(str(lan.network.broadcast_address))
+        expected.extend((offset, probe, (host, site.DISCOVERY_PORT)) for host in hosts for probe in site.PROBES)
+    assert packets == expected
+
+
 def test_named_turn_checks_current_state_and_gateway_scope_on_each_read(monkeypatch):
     import pytest
 
