@@ -8,6 +8,7 @@ from contextlib import ExitStack, closing, nullcontext
 
 from absolute_lamp import PriorPowerPending, power_tables, previous_trial, reserve_power
 
+from ldm.contracts import DomainError
 from ldm.yeelight import YeelightReader
 from ldm.yeelight_room import (
     GroupFinalSession,
@@ -29,7 +30,8 @@ class GroupReservationBlocked(ValueError):
 class GroupPollCadence:
     """Short-lived timing history for the resident worker, never a device-state cache."""
 
-    def __init__(self):
+    def __init__(self, *, recycle=False):
+        self.recycle = recycle
         self.last = None
         self.slow = 0
 
@@ -53,8 +55,13 @@ class GroupPollCadence:
 class RoomSample:
     """Present one pair of gateway replies to the installed field validator."""
 
-    def __init__(self, reader, *, initial, after_write=False, session=None):
-        if not after_write and session is not None:
+    def __init__(self, reader, *, initial, after_write=False, session=None, window=None):
+        if window is not None:
+            # Never start retries or compatibility reads in an optional slot.
+            if initial or not after_write or session is None:
+                raise ValueError("Expected live group readback")
+            self.topology, self.nodes = session.poll(reader, 0, window)
+        elif not after_write and session is not None:
             self.topology, self.nodes = session.sample(reader, initial=initial)
         elif initial:
             from site_lamp_status import room_collections
@@ -104,8 +111,9 @@ def _members(request):
     return members
 
 
-def _observe(field, reader, policies, *, initial=False, after_write=False, check_group=None, session=None):
-    sample = RoomSample(reader, initial=initial, after_write=after_write, session=session)
+def _observe(field, reader, policies, *, initial=False, after_write=False, check_group=None, session=None,
+             window=None):
+    sample = RoomSample(reader, initial=initial, after_write=after_write, session=session, window=window)
     if check_group is not None:
         check_group(sample, policies)
     states = []
@@ -115,6 +123,21 @@ def _observe(field, reader, policies, *, initial=False, after_write=False, check
         except field.DomainError:
             states.append(None)
     return states
+
+
+def _recheck_window(session, reader, slots, next_due):
+    """Wait for a spare check only if it fits before the next fixed deadline."""
+    while slots and slots[0] < next_due:
+        slot = slots.pop(0)
+        now = time.monotonic()
+        if (slot <= now or next_due - slot < 0.100 or session.stream is None
+                or not getattr(reader, "_try_ordered_room_reads", True)):
+            continue
+        time.sleep(slot - now)
+        window = min(0.050, next_due - time.monotonic() - 0.075)
+        if window >= 0.025:
+            return window
+    return None
 
 
 def set_group_power(field, token, request, offsets, enrollment_active, *, late_scope=None, on_power_ack=None,
@@ -238,7 +261,30 @@ def set_group_power(field, token, request, offsets, enrollment_active, *, late_s
             # always gets an immediate, independent read and never a resend.
             context = closing(GroupReadbackSession(reader)) if checked and ack else nullcontext()
             with context as session:
+                # Reallocate only the two polls omitted by the warm cadence.
+                # Keep every normal deadline and never extend the original window.
+                recycle = (session is not None and getattr(cadence, "recycle", False) is True
+                           and len(offsets) + 1 - len(schedule) >= 2 and schedule[0] == 0.25)
+                slots = []
                 for delay in schedule:
+                    if slots:
+                        window = _recheck_window(session, reader, slots, started + delay)
+                        if window is not None:
+                            timing["observation_attempts"] += 1
+                            timing["rechecks"] = timing.get("rechecks", 0) + 1
+                            try:
+                                early = _observe(field, reader, policies, after_write=True,
+                                                 session=session, window=window)
+                            except (DomainError, field.DomainError, OSError):
+                                slots.clear()
+                            else:
+                                if early == expected:
+                                    final = early
+                                    timing["early_complete"] = True
+                                    timing["all_members_ms"] = round((time.monotonic() - returned) * 1000)
+                                    break
+                                if early != final:
+                                    slots.clear()
                     if delay:
                         remaining = started + delay - time.monotonic()
                         if remaining <= 0 and timing["observation_attempts"]:
@@ -258,9 +304,15 @@ def set_group_power(field, token, request, offsets, enrollment_active, *, late_s
                     # One coherent live sample, never a union of different polls.
                     # Only report changed lights and only while all rows match
                     # either their exact starting state or their requested state.
-                    if (ack and on_partial is not None and final != expected
-                            and all(now in (old, goal) for old, goal, now in zip(initial, expected, final, strict=True))
-                            and any(now != old for old, now in zip(initial, final, strict=True))):
+                    partial = (ack and final != expected and (on_partial is not None or recycle or slots)
+                               and all(now in (old, goal) for old, goal, now in zip(initial, expected, final, strict=True))
+                               and any(now != old for old, now in zip(initial, final, strict=True)))
+                    if not partial:
+                        slots.clear()
+                    elif recycle:
+                        recycle = False
+                        slots = [started + delay + gap for gap in (0.125, 0.625)]
+                    if partial and on_partial is not None:
                         timing["partial_observed_ms"] = observed_ms
                         try:
                             on_partial()

@@ -2704,3 +2704,101 @@ def test_expired_second_probe_keeps_replay_closed_but_allows_the_next_turn(basel
         status, ack, result = post_power(server, req)
         assert (status, ack, result["power_after"]) == (200, "1", goal)
     assert gw.mock_commands_sent == 2 and gw.nodes[0]["params"]["p"] is False
+
+
+@pytest.fixture
+def recheck_bridge(request, monkeypatch, lamp_group):
+    monkeypatch.setenv("LDM_LAMP_RECYCLE_GROUP_POLLS", "1" if request.param else "0")
+    return request.getfixturevalue("baseline_bridge")
+
+
+@pytest.mark.parametrize("recheck_bridge,scenario", [
+    (False, "original"), (True, "first"), (True, "second"), (True, "disjoint"),
+    (True, "drift"), (True, "timeout"), (True, "unchanged"), (True, "rollback"),
+], indirect=["recheck_bridge"])
+def test_recycle_only_saved_group_polls(lamp_group, recheck_bridge, monkeypatch, scenario):
+    """Exercise the actual child worker and a socket gateway, including two slow warm-ups."""
+    server, _, gateway, events = recheck_bridge
+    _, lamps, payload, _, _, directory = lamp_group
+    for lamp in lamps:
+        lamp["params"]["p"] = False
+    respond = gateway.respond
+    after = []
+    writing = False
+
+    def progress(frame):
+        nonlocal writing
+        answer = respond(frame)
+        if frame["method"] == "gateway_set.prop":
+            writing = True
+            after.append([])
+        elif writing and frame["method"] == "gateway_get.node":
+            reads = after[-1]
+            reads.append(frame["id"])
+            nodes = [n for n in answer["nodes"] if n["pt"] == 3]
+            n = len(reads)
+            if len(after) < 3:
+                if n <= 3:
+                    for node in nodes:
+                        node["params"]["p"] = not node["params"]["p"]
+            elif n == 1 or (scenario == "second" and n <= 3):
+                for node in nodes[int(scenario != "unchanged"):]:
+                    node["params"]["p"] = False
+                if scenario == "drift":
+                    nodes[-1]["params"]["l"] = 43
+            elif n == 2 and scenario == "disjoint":
+                nodes[0]["params"]["p"] = False
+            elif n == 2 and scenario == "timeout":
+                time.sleep(0.09)
+            elif n == 2 and scenario == "rollback":
+                for node in nodes:
+                    node["params"]["p"] = False
+        return answer
+
+    monkeypatch.setattr(gateway, "respond", progress)
+    for i in range(3):
+        status, ack, result = _post_resident_group(server, payload(f"recheck-{i}", not i % 2))
+        writing = False
+        assert (status, ack, result["status"]) == (200, "1", "verified")
+        assert all(r["executed"] for r in result["members"])
+    assert gateway.mock_commands_sent == 3
+    assert sum(k == "gateway_set.prop" for k, _ in events) == 3
+    with sqlite3.connect(directory / "state/trials.sqlite") as db:
+        spans = [json.loads(r[0])["timing"] for r in db.execute("SELECT receipt FROM lamp_power_groups ORDER BY rowid")]
+    assert [s["first_scheduled_poll_ms"] for s in spans] == [0, 0, 250]
+    assert all("rechecks" not in s for s in spans[:2])
+    last = spans[-1]
+    if scenario in ("original", "drift", "unchanged"):
+        assert "rechecks" not in last
+    else:
+        assert last["rechecks"] == (2 if scenario == "second" else 1)
+    assert last.get("early_complete", False) is (scenario in ("first", "second"))
+    if scenario in ("disjoint", "rollback", "timeout"):
+        assert last["observation_attempts"] == 3 and last["all_members_ms"] >= 500
+    if scenario == "second":
+        assert last["observation_attempts"] == 4
+    assert last["observation_attempts"] == len(after[-1])
+
+
+@pytest.mark.parametrize("late,connected,mode,remaining,expected", [
+    (0, True, True, .25, .05), (.14, True, True, .25, None),
+    (0, True, True, .20, None), (0, False, True, .25, None), (0, True, False, .25, None),
+    (0, True, True, .5, .05),
+])
+def test_optional_group_read_never_borrows_next_deadline(office, monkeypatch, late, connected, mode, remaining, expected):
+    from types import SimpleNamespace
+
+    import group_lamp_power as group
+
+    clock = [late]
+    def wait(delay):
+        assert delay > 0
+        clock[0] += delay
+    monkeypatch.setattr(group, "time", SimpleNamespace(monotonic=lambda: clock[0], sleep=wait))
+    slots = [.125, .625]
+    session = SimpleNamespace(stream=object() if connected else None)
+    reader = SimpleNamespace(_try_ordered_room_reads=mode)
+    result = group._recheck_window(session, reader, slots, remaining)
+    assert result == expected and slots == [.625]
+    if result is not None:
+        assert result + clock[0] <= remaining - .075
