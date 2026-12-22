@@ -205,11 +205,12 @@ class _ChunkGraphs:
 
     shapes = ((1, 192), (1, 128), (2, 256), (2, 128), (3, 128))
 
-    def __init__(self, rows, device, *, packer=None):
+    def __init__(self, rows, device, *, packer=None, direct=False):
         if not isinstance(rows, _FusedRowUpdate):
             raise ValueError("Paired prefill requires the checked GB10 kernel")
         # CUDA records raw pointers, so the table and kernel must outlive every replay.
         self.packer = packer
+        self.direct = direct
         self.stream = torch.cuda.current_stream(device)
         self.entries = {}
         with torch.cuda.device(device), torch.inference_mode():
@@ -219,13 +220,20 @@ class _ChunkGraphs:
     def _capture(self, rows, batch, length):
         shape = (batch, length, 32, 128)
         device = self.stream.device
-        static = tuple(torch.zeros(dims, dtype=dtype, device=device) for dims, dtype in (
-            (shape, torch.bfloat16), (shape, torch.bfloat16), (shape, torch.bfloat16),
-            (shape[:-1], torch.float32), (shape[:-1], torch.bfloat16)))
+        if self.direct:
+            layout = (batch, 32, length, 128)
+            static = tuple(torch.zeros(dims, dtype=torch.float32, device=device)
+                           for dims in (layout, layout, layout, layout, layout[:-1]))
+        else:
+            static = tuple(torch.zeros(dims, dtype=dtype, device=device) for dims, dtype in (
+                (shape, torch.bfloat16), (shape, torch.bfloat16), (shape, torch.bfloat16),
+                (shape[:-1], torch.float32), (shape[:-1], torch.bfloat16)))
         side = torch.cuda.Stream(device=device)
         side.wait_stream(self.stream)
 
         def compute():
+            if self.direct:
+                return _finish_chunks(rows, *static, length, torch.bfloat16, 64, packed=True)[0]
             return _graph_prefill(rows, *static, use_qk_l2norm_in_kernel=True, packer=self.packer)[0]
 
         with torch.cuda.stream(side):
@@ -235,8 +243,9 @@ class _ChunkGraphs:
             try:
                 output = compute()
                 # Clear the tail before a shorter subsequent input arrives.
-                for tensor in static:
-                    tensor.zero_()
+                if not self.direct:
+                    for tensor in static:
+                        tensor.zero_()
             finally:
                 graph.capture_end()
         self.stream.wait_stream(side)
@@ -254,8 +263,12 @@ class _ChunkGraphs:
                 or torch.cuda.current_stream(q.device) != self.stream or torch.cuda.is_current_stream_capturing()):
             return None
         static, graph, output = entry
-        for dest, source in zip(static, args, strict=True):
-            dest[:, :length].copy_(source)
+        if self.direct:
+            if not self.packer._fill(args, static):
+                return None
+        else:
+            for dest, source in zip(static, args, strict=True):
+                dest[:, :length].copy_(source)
         graph.replay()
         # No captured tensor may escape or be overwritten on a later layer.
         return output[:, :length].clone(memory_format=torch.contiguous_format), None
@@ -331,8 +344,7 @@ def _graph_prefill(
         if replay is not None:
             return replay
     initial_dtype = query.dtype
-    batch_size, sequence_length, num_heads, k_head_dim = key.shape
-    v_head_dim = value.shape[-1]
+    sequence_length = key.size(1)
     pad_size = (-sequence_length) % chunk_size
     total_sequence_length = sequence_length + pad_size
 
@@ -344,6 +356,15 @@ def _graph_prefill(
         query, key, k_beta, v_beta, g = _prepare_chunks(
             query, key, value, g, beta, total_sequence_length, use_qk_l2norm_in_kernel,
         )
+    return _finish_chunks(update_rows, query, key, k_beta, v_beta, g, sequence_length, initial_dtype, chunk_size,
+                          packed=packer is not None, initial_state=initial_state, output_final_state=output_final_state,
+                          prefix=prefix, prefix_layer=prefix_layer)
+
+
+def _finish_chunks(update_rows, query, key, k_beta, v_beta, g, sequence_length, initial_dtype, chunk_size, *,
+                   packed, initial_state=None, output_final_state=False, prefix=None, prefix_layer=None):
+    batch_size, num_heads, total_sequence_length, k_head_dim = key.shape
+    v_head_dim = v_beta.shape[-1]
     # reshape to chunks
     query, key, k_beta, v_beta = [
         x.reshape(x.shape[0], x.shape[1], -1, chunk_size, x.shape[-1]) for x in (query, key, k_beta, v_beta)
@@ -371,7 +392,7 @@ def _graph_prefill(
     # In a packed graph the first chunk has no incoming state. Avoid
     # producing a decay matrix for it. Later chunks reuse the same exp(g)
     # for both products, without changing the FP32 multiplication order.
-    if packer is not None:
+    if packed:
         row_weights = attn
     elif initial_state is not None or total_sequence_length > chunk_size:
         k_cumdecay = attn @ (k_beta * g.exp().unsqueeze(-1))
@@ -388,7 +409,7 @@ def _graph_prefill(
             output = attn @ v_new
         else:
             decay = g[:, :, i, :, None].exp()
-            if packer is not None:
+            if packed:
                 keys = row_weights[:, :, i] @ (k_beta[:, :, i] * decay)
             else:
                 keys = k_cumdecay[:, :, i]
@@ -415,18 +436,21 @@ def _graph_prefill(
     return core_attn_out, last_recurrent_state if output_final_state else None
 
 
-def _fixed_graphs(rows, device, *, packed_columns):
+def _fixed_graphs(rows, device, *, packed_columns, direct=False):
     if not packed_columns:
+        if direct:
+            raise ValueError("Direct inputs require packed columns")
         return _ChunkGraphs(rows, device)
-    from home_gb10_pack import PackedInputs
+    from home_gb10_pack import DirectInputs, PackedInputs
 
     accelerated = _row_update_for_device(device, columns=True)
     if not isinstance(rows, _FusedRowUpdate) or not isinstance(accelerated, _FusedRowUpdate):
         raise ValueError("Packed prefill requires verified GB10 row and column kernels")
-    return _ChunkGraphs(accelerated, device, packer=PackedInputs(accelerated.cupy, device))
+    factory = DirectInputs if direct else PackedInputs
+    return _ChunkGraphs(accelerated, device, packer=factory(accelerated.cupy, device), direct=direct)
 
 
-def enable_prefill_graph(model, *, paired=False, packed_columns=False):
+def enable_prefill_graph(model, *, paired=False, packed_columns=False, direct=False):
     """Install on the pinned fallback only. Leave other models and fast kernels alone."""
     digest = hashlib.sha256(inspect.getsource(torch_chunk_gated_delta_rule).encode()).hexdigest()
     layers = [m for m in model.modules() if isinstance(m, Qwen3_5GatedDeltaNet)]
@@ -436,9 +460,11 @@ def enable_prefill_graph(model, *, paired=False, packed_columns=False):
         raise ValueError("Prefill graph requires the stock PyTorch gated delta rule")
     if packed_columns and not paired:
         raise ValueError("Packed columns require paired prefill")
+    if direct and not packed_columns:
+        raise ValueError("Direct inputs require packed columns")
     device = next(layers[0].parameters()).device
     update_rows = _row_update_for_device(device)
-    chunks = _fixed_graphs(update_rows, device, packed_columns=packed_columns) if paired else None
+    chunks = _fixed_graphs(update_rows, device, packed_columns=packed_columns, direct=direct) if paired else None
     prefill = partial(_graph_prefill, update_rows, chunks=chunks)
     for layer in layers:
         layer.chunk_gated_delta_rule = prefill

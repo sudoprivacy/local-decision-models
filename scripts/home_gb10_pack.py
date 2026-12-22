@@ -1,6 +1,6 @@
 """Experimental preparation for the five fixed Qwen3.5 GB10 prefill graphs.
 
-Run only on the graph's own contiguous scratch copies. The half-warp reduction
+The original path runs on the graph's contiguous scratch copies. The half-warp reduction
 reproduces the pinned PyTorch BF16 squared norm, including the rounding before
 the sum. This is not valid for arbitrary input layouts or PyTorch versions.
 """
@@ -37,14 +37,37 @@ __device__ __forceinline__ float inv_norm(const float* x, const BF* table) {
 extern "C" __global__ void prepare(
     const uint4* query, const uint4* key, const uint4* value, const BF* beta,
     const BF* table, float4* q, float4* k, float4* kb, float4* vb, int length, float scale
+#ifdef DIRECT
+    , const float* g, float* decay, int valid, int v_step
+#endif
 ) {
     // [batch, time, head, 128] to [batch, head, time, 128].
     const int row = blockIdx.x*16 + threadIdx.x/16;
     const int lane = threadIdx.x%16;
     const int out = (row/(length*32)*32 + row%32)*length + row/32%length;
-    const int src = row*16 + lane;
-    const float factor = expand(beta[row]);
-    const uint4 q4 = query[src], k4 = key[src], v4 = value[src];
+#ifdef DIRECT
+    // Each warp covers two whole heads of one token. Never read padding
+    // from the source. Write the entire scratch region on every invocation.
+    const int t = row/32 % length;
+    if (t >= valid) {
+        const int i = out*32 + lane*2;
+        const float4 zero = {0, 0, 0, 0};
+        q[i] = q[i+1] = k[i] = k[i+1] = zero;
+        kb[i] = kb[i+1] = vb[i] = vb[i+1] = zero;
+        if (!lane) decay[out] = 0;
+        return;
+    }
+    const int token = (row/(length*32))*valid + t;
+    const int head = token*32 + row%32;
+    const int v_src = token*v_step + (row%32)*16 + lane;
+    if (!lane) decay[out] = g[head];
+#else
+    const int head = row;
+    const int v_src = row*16 + lane;
+#endif
+    const int src = head*16 + lane;
+    const float factor = expand(beta[head]);
+    const uint4 q4 = query[src], k4 = key[src], v4 = value[v_src];
     float x[8], y[8], z[8];
     #pragma unroll
     for (int i=0; i<8; ++i) {
@@ -76,18 +99,23 @@ extern "C" __global__ void prepare(
 """
 
 
-class PackedInputs:
+class _PackingKernel:
     """Own the compiled function and keep its lookup storage alive through graph replay."""
 
-    def __init__(self, cp, device):
+    def __init__(self, cp, device, *defines):
         if (device.type != "cuda" or device.index != 0 or torch.cuda.get_device_name(device) != "NVIDIA GB10"
                 or torch.__version__ != "2.11.0+cu130" or cp.__version__ != "14.0.1"):
             raise ValueError("Unknown packed prefill runtime")
         self.device = device
         self.cp = cp
-        self.kernel = cp.RawKernel(_KERNEL, "prepare", options=("--std=c++17", "--ftz=false"))
+        self.kernel = cp.RawKernel(_KERNEL, "prepare", options=("--std=c++17", "--ftz=false", *defines))
         grid = torch.arange(65536, dtype=torch.int32, device=device).short().view(torch.bfloat16)
         self.table = torch.rsqrt(grid + 1e-6)
+
+
+class PackedInputs(_PackingKernel):
+    def __init__(self, cp, device):
+        super().__init__(cp, device)
 
     def __call__(self, q, k, v, g, beta):
         batch, length, heads, width = q.shape
@@ -103,3 +131,31 @@ class PackedInputs:
         self.kernel((batch * length * heads // 16,), (256,),
                     (*ptrs, np.int32(length), np.float32(width ** -0.5)), stream=stream)
         return *outputs, g.transpose(1, 2).contiguous()
+
+
+class DirectInputs(_PackingKernel):
+    """Pack current inputs into graph-owned buffers before replay on the same stream."""
+
+    def __init__(self, cp, device):
+        super().__init__(cp, device, "-DDIRECT")
+        self.stream = cp.cuda.Stream.from_external(torch.cuda.current_stream(device))
+
+    def _fill(self, args, outputs):
+        # _ChunkGraphs.run has checked batch, dimensions, dtypes, device and stream.
+        q, k, v, g, beta = args
+        batch, valid = q.shape[:2]
+        length = outputs[0].size(2)
+        if (not 0 < valid <= length or any(not x.is_contiguous() for x in (q, k, g, beta))
+                or any(x.data_ptr() % 16 or x.is_neg() for x in args)):
+            return False
+        if v.is_contiguous():
+            step = 4096
+        elif (v.stride()[1:] == (8192, 128, 1) and (batch == 1 or v.stride(0) == valid * 8192)):
+            step = 8192
+        else:
+            return False
+        ptrs = tuple(np.uint64(x.data_ptr()) for x in (q, k, v, beta, self.table, *outputs[:4]))
+        self.kernel((batch * length * 2,), (256,),
+                    (*ptrs, np.int32(length), np.float32(128 ** -0.5), np.uint64(g.data_ptr()),
+                     np.uint64(outputs[4].data_ptr()), np.int32(valid), np.int32(step // 8)), stream=self.stream)
+        return True
