@@ -343,3 +343,60 @@ def test_joint_selection_never_falls_back_to_unchecked_cli(probe_worker, tmp_pat
     else:
         assert run().returncode == 1
     assert not (tmp_path / "check-name").exists()
+
+
+@pytest.mark.parametrize("case", ["ok", "write_failed", "too_early", "mismatch", "duplicate", "at_limit", "oversize"])
+def test_group_partial_pipe_limits(monkeypatch, case):
+    from io import BytesIO
+    from types import SimpleNamespace
+
+    import site_field_process as transport
+
+    marker = "a" * 32
+    monkeypatch.setattr(transport.secrets, "token_hex", lambda _: marker)
+    process = SimpleNamespace(stdin=BytesIO(), stdout=BytesIO(), poll=lambda: None)
+    worker = NativeFieldProcess(["fixture", transport.NAMED_LAMP_RELEASE], "config")
+    monkeypatch.setattr(worker, "start", lambda: setattr(worker, "process", process))
+    closed = []
+    monkeypatch.setattr(worker, "close_process", lambda *, abort: closed.append(abort))
+    args = ["set-group-power", "group", "expiry"]
+    template = dict(token="test", group_digest=hashlib.sha256(json.dumps(args).encode()).hexdigest(),
+                    checked_group={"fixture": ""}, observe_power=marker)
+    n = 8192 - len(json.dumps(template).encode()) - 1
+    body = {"fixture": "X" * (n + int(case == "oversize") if case in ("at_limit", "oversize") else 5)}
+    replies = [{"power_ack": marker}]
+    if case != "at_limit":
+        replies.append({"group_partial": "obsolete" if case == "mismatch" else marker})
+    if case == "duplicate":
+        replies.append(replies[-1])
+    if case == "too_early":
+        replies.reverse()
+    replies.append([0, "finished", ""])
+    process.stdout = BytesIO(b"".join(json.dumps(v).encode() + b"\n" for v in replies))
+    seen = []
+
+    def partial():
+        seen.append("partial")
+        if case == "write_failed":
+            raise BrokenPipeError
+
+    def run():
+        return worker.run_command([*worker.cli, *args], input=b"test\n", capture_output=True, timeout=3,
+                                  on_power_ack=lambda: seen.append("ack"), checked_group=body,
+                                  on_group_partial=partial)
+
+    with worker:
+        if case in ("too_early", "mismatch", "duplicate", "oversize"):
+            with pytest.raises(ValueError):
+                run()
+            assert closed == ([] if case == "oversize" else [True])
+        else:
+            assert run().stdout == b"finished"
+            assert seen == (["ack"] if case == "at_limit" else ["ack", "partial"])
+            assert process.stdout.read() == b""
+        sent = process.stdin.getvalue()
+        assert sent.count(b"\n") == (0 if case == "oversize" else 1)
+        if case == "at_limit":
+            assert len(sent) == 8192 and "observe_partial" not in json.loads(sent)
+        if case in ("too_early", "mismatch"):
+            assert "partial" not in seen

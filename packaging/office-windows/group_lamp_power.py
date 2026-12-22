@@ -118,7 +118,7 @@ def _observe(field, reader, policies, *, initial=False, after_write=False, check
 
 
 def set_group_power(field, token, request, offsets, enrollment_active, *, late_scope=None, on_power_ack=None,
-                    check_group=None, cadence=None, ordered_group=False, baseline=None):
+                    check_group=None, cadence=None, ordered_group=False, baseline=None, on_partial=None):
     entered = time.monotonic()
     members = _members(request)
     group = request["group"]
@@ -255,6 +255,19 @@ def set_group_power(field, token, request, offsets, enrollment_active, *, late_s
                         before != target and after == target for before, target, after in zip(initial, expected, final)
                     ):
                         timing["first_changed_member_ms"] = observed_ms
+                    # One coherent live sample, never a union of different polls.
+                    # Only report changed lights and only while all rows match
+                    # either their exact starting state or their requested state.
+                    if (ack and on_partial is not None and final != expected
+                            and all(now in (old, goal) for old, goal, now in zip(initial, expected, final, strict=True))
+                            and any(now != old for old, now in zip(initial, final, strict=True))):
+                        timing["partial_observed_ms"] = observed_ms
+                        try:
+                            on_partial()
+                        except Exception:
+                            # Progress delivery cannot change the final reconciliation.
+                            pass
+                        on_partial = None
                     if final == expected:
                         timing["all_members_ms"] = observed_ms
                         break

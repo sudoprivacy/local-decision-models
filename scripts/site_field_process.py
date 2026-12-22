@@ -16,6 +16,9 @@ NAMED_LAMP_RELEASE = "87e8b84f894aa2333f02ec5739a4c1976307afe4ac4ed27bb6d736036e
 SUPPORTED_FIELD_RELEASES = {SINGLE_LAMP_RELEASE, NAMED_LAMP_RELEASE}
 
 
+_PARTIAL = object()
+
+
 class NativeFieldProcess:
     def __init__(self, cli, config_path):
         self.cli = list(cli)
@@ -66,13 +69,15 @@ class NativeFieldProcess:
         self.io.shutdown(wait=True)
 
     @staticmethod
-    def reply(process, marker=None):
+    def reply(process, marker=None, *, partial_marker=None):
         line = process.stdout.readline(131073)
         if len(line) > 131072 or not line.endswith(b"\n"):
             raise ValueError("Missing native field receipt")
         data = json.loads(line)
         if marker is not None and data == {"power_ack": marker}:
             return None
+        if partial_marker is not None and data == {"group_partial": partial_marker}:
+            return _PARTIAL
         if not isinstance(data, list) or len(data) != 3:
             raise ValueError("Invalid native field receipt")
         code, out, trace = data
@@ -131,7 +136,7 @@ class NativeFieldProcess:
             self.lock.release()
 
     def run_command(self, command, *, input, capture_output, timeout, on_power_ack=None, gateway_probe=None,
-                    checked_lamp=None, checked_group=None):
+                    checked_lamp=None, checked_group=None, on_group_partial=None):
         # A concurrent turn may use its original process *before* dispatch.
         # A dispatched operation is never retried after a missing reply.
         if command[:len(self.cli)] != self.cli or not self.lock.acquire(blocking=False):
@@ -166,7 +171,16 @@ class NativeFieldProcess:
             observes_power = args[-5:-4] == ["set-power"] or (len(args) == 3 and args[0] == "set-group-power")
             if on_power_ack is not None and observes_power and self.cli[-1] == NAMED_LAMP_RELEASE:
                 marker = payload["observe_power"] = secrets.token_hex(16)
+            if on_group_partial is not None:
+                if marker is None or checked_group is None:
+                    raise ValueError("Member progress requires an observed signed group")
+                payload["observe_partial"] = True
             frame = json.dumps(payload, ensure_ascii=checked_group is None).encode() + b"\n"
+            if len(frame) > 8192 and "observe_partial" in payload:
+                # Optional progress must never displace a previously valid frame.
+                del payload["observe_partial"]
+                on_group_partial = None
+                frame = json.dumps(payload, ensure_ascii=False).encode() + b"\n"
             if checked_group is not None and len(frame) > 8192:
                 raise ValueError("Oversized signed group")
             deadline = time.monotonic() + timeout
@@ -174,15 +188,23 @@ class NativeFieldProcess:
             try:
                 result = pending.result(timeout)
                 if result is None:
-                    # Consume exactly one final receipt on the same pipe. Never
-                    # resubmit the command or restart the command's time budget.
-                    final = self.io.submit(self.reply, self.process)
+                    # Only this signed group may yield one intermediate observation.
+                    # Drain the original pipe, keeping the original deadline and send.
+                    partial_marker = marker if on_group_partial is not None else None
+                    final = self.io.submit(self.reply, self.process, partial_marker=partial_marker)
                     try:
                         on_power_ack()
                     except Exception:
                         # Even a disconnected web client must drain the native reply.
                         pass
                     result = final.result(max(0, deadline - time.monotonic()))
+                    if result is _PARTIAL:
+                        final = self.io.submit(self.reply, self.process)
+                        try:
+                            on_group_partial()
+                        except Exception:
+                            pass
+                        result = final.result(max(0, deadline - time.monotonic()))
                 code, out, trace = result
             except TimeoutError:
                 self.close_process(abort=True)

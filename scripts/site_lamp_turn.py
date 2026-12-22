@@ -1036,11 +1036,19 @@ class Handler(BaseHTTPRequestHandler):
         self._ack_started = True
         self.close_connection = True
         self.send_response(200)
-        self.send_header("Content-Type", "application/json")
+        if getattr(self, "_observe_partial", False):
+            self.send_header("Content-Type", "application/x-ndjson")
+        else:
+            self.send_header("Content-Type", "application/json")
         self.send_header("Connection", "close")
         self.send_header("X-Office-Power-Ack", "1")
         self.end_headers()
         self.wfile.flush()
+
+    def _group_partial(self):
+        if getattr(self, "_ack_started", False) and self._observe_partial:
+            self.wfile.write(b'{"stage":"group_partial"}\n')
+            self.wfile.flush()
 
     def send_error(self, code, message=None, explain=None):
         if getattr(self, "_ack_started", False):
@@ -1177,6 +1185,9 @@ class Handler(BaseHTTPRequestHandler):
                     if (worker is not None and self.server.environment == "office"
                             and self.headers.get("X-Office-Observe-Power") == "1"):
                         resident = partial(worker.run_command, on_power_ack=self._power_ack)
+                        self._observe_partial = self.headers.get("X-Office-Observe-Group") == "1"
+                        if self._observe_partial:
+                            resident = partial(resident, on_group_partial=self._group_partial)
                     result = absolute_lamp_group_turn(config, request, self.server.call_device, still_enrolled,
                                                       read=getattr(self.server, "read_named_lamps", None),
                                                       resident=resident)
@@ -1209,6 +1220,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_error(400)
         body = json.dumps(result).encode()
         if getattr(self, "_ack_started", False):
+            if getattr(self, "_observe_partial", False):
+                body += b"\n"
             self.wfile.write(body)
             return
         self.send_response(200)

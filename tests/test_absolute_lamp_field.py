@@ -1616,6 +1616,98 @@ def test_http_group_progress_precedes_verified_body(lamp_group, baseline_bridge,
     assert before.count("gateway_get.node") == before.count("gateway_get.topology") == (2 if observe else 3)
 
 
+@pytest.mark.parametrize("scenario", ["partial", "unchanged", "mixed", "drift", "old_client"])
+def test_group_progress_requires_fresh_partial_read_and_one_final_receipt(
+        lamp_group, baseline_bridge, monkeypatch, scenario):
+    import http.client
+    import threading
+
+    server, _, gateway, events = baseline_bridge
+    _, lamps, payload, _, _, _ = lamp_group
+    release = threading.Event()
+    respond = gateway.respond
+    reads = []
+
+    def delayed(frame):
+        answer = respond(frame)
+        if not gateway.mock_commands_sent or frame["method"] != "gateway_get.node":
+            return answer
+        reads.append(frame["id"])
+        if len(reads) <= 2:
+            nodes = [n for n in answer["nodes"] if n["pt"] == 3]
+            for node in nodes[0 if scenario == "unchanged" else 1:]:
+                node["params"]["p"] = False
+            if scenario == "drift":
+                nodes[-1]["params"]["l"] = 45
+        elif scenario == "partial":
+            assert release.wait(5), "No partial observation before final gateway response"
+        return answer
+
+    monkeypatch.setattr(gateway, "respond", delayed)
+    headers = {"Authorization": "Bearer test-service", "Content-Type": "application/json",
+               "X-Office-Observe-Power": "1"}
+    if scenario != "old_client":
+        headers["X-Office-Observe-Group"] = "1"
+    if scenario == "mixed":
+        lamps[0]["params"]["p"] = True
+    body = payload("first", True)
+    with contextlib.closing(http.client.HTTPConnection(*server.server_address, timeout=9)) as conn:
+        conn.request("POST", "/absolute-lamp-group", json.dumps(body).encode(), headers)
+        response = conn.getresponse()
+        assert response.status == 200 and response.getheader("X-Office-Power-Ack") == "1"
+        kind = "application/json" if scenario == "old_client" else "application/x-ndjson"
+        assert response.getheader("Content-Type") == kind
+        if scenario == "partial":
+            try:
+                assert response.readline(256) == b'{"stage":"group_partial"}\n'
+            finally:
+                release.set()
+        final = json.loads(response.read())
+        assert final["status"] == "verified" and all(
+            m["status"] in {"power_observed", "already_at_state"} for m in final["members"])
+    assert len(reads) == 3 and gateway.mock_commands_sent == 1
+    assert sum(k == "gateway_set.prop" for k, _ in events) == 1
+
+
+def test_partial_progress_does_not_promote_a_failed_group_or_replay(lamp_group, baseline_bridge, monkeypatch):
+    import http.client
+
+    server, _, gateway, events = baseline_bridge
+    _, lamps, payload, _, _, directory = lamp_group
+    original = gateway.respond
+
+    def fail_last_member(frame):
+        answer = original(frame)
+        if frame["method"] == "gateway_set.prop":
+            lamps[-1]["params"]["p"] = False
+        return answer
+
+    monkeypatch.setattr(gateway, "respond", fail_last_member)
+    body = json.dumps(payload("partial-failure", True)).encode()
+    headers = {"Authorization": "Bearer test-service", "Content-Type": "application/json",
+               "X-Office-Observe-Power": "1", "X-Office-Observe-Group": "1"}
+    for replay in (False, True):
+        with contextlib.closing(http.client.HTTPConnection(*server.server_address, timeout=10)) as conn:
+            conn.request("POST", "/absolute-lamp-group", body, headers)
+            response = conn.getresponse()
+            assert response.status == 200
+            if not replay:
+                assert response.getheader("X-Office-Power-Ack") == "1"
+                assert response.readline(256) == b'{"stage":"group_partial"}\n'
+            else:
+                assert response.getheader("X-Office-Power-Ack") is None
+            result = json.loads(response.read())
+            assert result["status"] == "requires_review" and result["packet_acknowledged"] is True
+            assert [row["executed"] for row in result["members"]] == [True, True, True, None]
+            assert result["members"][-1]["status"] == "pending_reconciliation"
+    with sqlite3.connect(directory / "state/trials.sqlite") as db:
+        receipt, = db.execute("SELECT receipt FROM lamp_power_groups").fetchone()
+        timing = json.loads(receipt)["timing"]
+        assert timing["first_changed_member_ms"] == timing["partial_observed_ms"]
+        assert "all_members_ms" not in timing
+    assert gateway.mock_commands_sent == 1 and sum(k == "gateway_set.prop" for k, _ in events) == 1
+
+
 def _post_resident_group(server, body):
     import http.client
     with contextlib.closing(http.client.HTTPConnection(*server.server_address, timeout=8)) as conn:
@@ -2446,7 +2538,9 @@ def test_signed_lamp_bridge_fails_before_send(baseline_bridge, fault, tmp_path, 
 
 
 @pytest.mark.parametrize("use_baseline", [False, True])
-def test_candidate_group_plugin_to_resident_field(lamp_group, baseline_bridge, tmp_path, use_baseline):
+@pytest.mark.parametrize("staggered", [False, True])
+def test_candidate_group_plugin_to_resident_field(lamp_group, baseline_bridge, tmp_path, use_baseline,
+                                                   monkeypatch, staggered):
     """Real web signing and response parsing over the resident service, with a synthetic gateway."""
     python = os.environ.get("LDM_MOSSWORK_PYTHON")
     folder = os.environ.get("LDM_OFFICE_LAMP_PLUGIN")
@@ -2456,6 +2550,22 @@ def test_candidate_group_plugin_to_resident_field(lamp_group, baseline_bridge, t
 
     server, cfg, gateway, wire = baseline_bridge
     _, lamps, payload, _, _, _ = lamp_group
+    if staggered:
+        respond = gateway.respond
+        pending = False
+
+        def one_late(frame):
+            nonlocal pending
+            reply = respond(frame)
+            if frame["method"] == "gateway_set.prop":
+                pending = True
+            elif pending and frame["method"] == "gateway_get.node":
+                last = [node for node in reply["nodes"] if node["pt"] == 3][-1]
+                last["params"]["p"] = not last["params"]["p"]
+                pending = False
+            return reply
+
+        monkeypatch.setattr(gateway, "respond", one_late)
     server.read_named_lamps = lambda c: named_lamps(c, reader=gateway.reader())
     policy = dict(actor=cfg["actor"], thread=cfg["thread"], service_key="test-service",
                   host="127.0.0.1", port=server.server_port, web_score_key_file=cfg["web_score_key_file"])
@@ -2477,7 +2587,8 @@ for operation, sample in json.load(sys.stdin):
     events = []
     if sample is not None:
         operation[-1]["observed_at"] = sample["observed_at"] = datetime.now(UTC).isoformat()
-    result = plugin.dispatch_lamp_group(*operation, on_ack=lambda: events.append("ack"), observation=sample)
+    result = plugin.dispatch_lamp_group(*operation, on_ack=lambda: events.append("ack"), observation=sample,
+                                        on_partial=lambda: events.append("partial"))
     print(json.dumps([events, [m["status"] for m in result]]))
 """
     operations = []
@@ -2492,13 +2603,14 @@ for operation, sample in json.load(sys.stdin):
     result = subprocess.run([python, "-B", "-c", code], env=env, input=json.dumps(operations),
                             stdout=subprocess.PIPE, encoding="utf-8", timeout=60, check=True,
                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    changed = [["ack"], ["power_observed"] * 4]
+    changed = [["ack", "partial"] if staggered else ["ack"], ["power_observed"] * 4]
     assert [json.loads(line) for line in result.stdout.splitlines()] == [
         changed, [[], ["already_at_state"] * 4], changed]
     assert gateway.mock_commands_sent == 2 and all(not n["params"]["p"] for n in lamps)
     # Three requests, two writes. Each write requires a further independent pair.
-    assert sum(k == "gateway_get.topology" for k, _ in wire) == (5 if use_baseline else 8)
-    assert sum(k == "gateway_get.node" for k, _ in wire) == (5 if use_baseline else 8)
+    polls = (5 if use_baseline else 8) + (2 if staggered else 0)
+    assert sum(k == "gateway_get.topology" for k, _ in wire) == polls
+    assert sum(k == "gateway_get.node" for k, _ in wire) == polls
 
 
 def test_candidate_plugin_http_to_resident_field(baseline_bridge, tmp_path):
