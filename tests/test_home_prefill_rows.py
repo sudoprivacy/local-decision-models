@@ -143,10 +143,14 @@ class PrefillRowsTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "verified GB10"):
                     self.prefill._fixed_graphs(self.rows, device, packed_columns=True)
             graphs = self.prefill._fixed_graphs(self.rows, device, packed_columns=True)
+        # A scene can fit in a single chunk; group checks can sit between
+        # the two existing paired buckets. Both must use the captured path.
+        self.assertIn((1, 64), graphs.entries)
+        self.assertIn((2, 192), graphs.entries)
         with torch.inference_mode():
             for batch, padded in graphs.shapes:
                 prior = None
-                for length in (padded, padded - 63, padded - 5, padded - 1, padded):
+                for length in (padded, padded - 63, padded - 43, padded - 5, padded - 1, padded):
                     args = dict(dtype=torch.bfloat16, device=device, generator=gen)
                     shape = batch, length, 32, 128
                     q, k = torch.randn(shape, **args), torch.randn(shape, **args)

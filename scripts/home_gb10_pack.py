@@ -1,4 +1,4 @@
-"""Experimental preparation for the five fixed Qwen3.5 GB10 prefill graphs.
+"""Experimental preparation for the fixed Qwen3.5 GB10 prefill graphs.
 
 Run only on the graph's own contiguous scratch copies. The half-warp reduction
 reproduces the pinned PyTorch BF16 squared norm, including the rounding before

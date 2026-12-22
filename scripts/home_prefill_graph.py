@@ -197,13 +197,13 @@ def _row_update_for_device(device, *, columns=False):
 
 
 class _ChunkGraphs:
-    """Five fixed, stream-local scratch buffers for the office GB10 inferencer.
+    """Fixed, stream-local scratch buffers for the office GB10 inferencer.
 
     Only capture on startup and only on the fused row implementation. Ordinary
     fallback, including every cache or prefix mode, never initiates capture.
     """
 
-    shapes = ((1, 192), (1, 128), (2, 256), (2, 128), (3, 128))
+    shapes = ((1, 192), (1, 128), (2, 256), (2, 128), (3, 128), (2, 192), (1, 64))
 
     def __init__(self, rows, device, *, packer=None):
         if not isinstance(rows, _FusedRowUpdate):
