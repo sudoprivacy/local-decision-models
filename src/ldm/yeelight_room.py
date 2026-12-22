@@ -344,6 +344,28 @@ class _ReadbackSession:
             raise
 
 
+class GroupPreflightSession(_ReadbackSession):
+    """Two independent room samples on one connection, closed before the write."""
+
+    def __init__(self, reader):
+        super().__init__(reader, 0)
+        self.initial = True
+
+    def sample(self, reader, *, initial):
+        if type(initial) is not bool or initial is not self.initial or (not initial and self.stream is None):
+            raise DomainError("gateway_unexpected_preflight")
+        # Choose the second pair only after reservations. The disjoint ranges
+        # also reject a previous pair or its predictable sequential successor.
+        if not initial:
+            self.next_id = 110_000_000 + secrets.randbelow(90_000_000)
+        self.initial = None
+        # Never use the after-write compatibility retry to authorize a write.
+        rows = self.poll(reader, 0, reader.timeout)
+        if initial:
+            self.initial = False
+        return rows
+
+
 class GroupReadbackSession(_ReadbackSession):
     """Requery topology and every node on each group check, even over a reused socket."""
 

@@ -1673,6 +1673,72 @@ def test_resident_group_reuses_only_after_ack_and_resets_cadence(lamp_group, bas
     assert gateway.mock_commands_sent == 4
 
 
+@pytest.mark.parametrize("ordered", [False, True])
+def test_group_preflight_is_scoped_to_the_registered_transport(lamp_group, baseline_bridge, monkeypatch,
+                                                             tmp_path, ordered):
+    server, _, gw, events = baseline_bridge
+    _, lamps, payload, _, _, directory = lamp_group
+    for lamp in lamps:
+        lamp["params"]["p"] = False
+    if not ordered:
+        (tmp_path / "lamp-transport.txt").write_bytes(b"ordered-v1 wrong-registration")
+    ids = []
+    respond = gw.respond
+
+    def record(frame):
+        if frame["method"] != "gateway_set.prop" and not gw.mock_commands_sent:
+            ids.append(frame["id"])
+        return respond(frame)
+
+    monkeypatch.setattr(gw, "respond", record)
+    status, ack, result = _post_resident_group(server, payload("registered", True))
+    assert (status, ack, result["status"]) == (200, "1", "verified")
+    assert len(ids) == 4 and gw.mock_commands_sent == 1
+    if ordered:
+        assert len(set(ids)) == 4 and ids[0] + 2 < ids[2]
+    with sqlite3.connect(directory / "state/trials.sqlite") as db:
+        receipt, = db.execute("SELECT receipt FROM lamp_power_groups").fetchone()
+    timing = json.loads(receipt)["timing"]
+    assert ("ordered_initial_ms" in timing) is ordered
+    assert ("ordered_final_ms" in timing) is ordered
+
+
+@pytest.mark.parametrize("fault", ["stale", "refusal", "invalid", "brightness", "kelvin", "offline"])
+def test_interrupted_or_changed_final_group_sample_aborts_reservations(lamp_group, baseline_bridge,
+                                                                      monkeypatch, fault):
+    server, _, gw, events = baseline_bridge
+    _, lamps, payload, _, _, directory = lamp_group
+    respond = gw.respond
+    ids = []
+
+    def change_final(frame):
+        answer = respond(frame)
+        ids.append(frame["id"])
+        if len(ids) == 4:
+            assert frame["method"] == "gateway_get.node"
+            if fault == "stale":
+                answer["id"] = ids[1]
+            elif fault == "refusal":
+                answer["error"] = "refused"
+            elif fault == "invalid":
+                answer["nodes"] = None
+            else:
+                node, = [n for n in answer["nodes"] if n["id"] == lamps[-1]["id"]]
+                if fault == "offline":
+                    node["o"] = False
+                else:
+                    node["params"]["l" if fault == "brightness" else "ct"] -= 1
+        return answer
+
+    monkeypatch.setattr(gw, "respond", change_final)
+    _, ack, result = _post_resident_group(server, payload("last-read", True))
+    assert ack is None and result.get("status") != "verified"
+    assert len(ids) == len(set(ids)) == 4 and gw.mock_commands_sent == 0
+    with sqlite3.connect(directory / "state/trials.sqlite") as db:
+        for table in ("trials", "lamp_power_groups", "absolute_power_messages"):
+            assert db.execute(f"SELECT count(*) FROM {table}").fetchone() == (0,)
+
+
 @pytest.mark.parametrize("fault", ["rename", "duplicate", "offline", "late_rename", "late_power", "signature",
                                     "mismatched_args", "busy"])
 def test_group_joint_observation_never_weakens_live_checks(lamp_group, baseline_bridge, monkeypatch, fault):

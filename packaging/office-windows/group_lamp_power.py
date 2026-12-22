@@ -4,10 +4,10 @@ import hashlib
 import json
 import re
 import time
-from contextlib import closing, nullcontext
+from contextlib import ExitStack, closing, nullcontext
 
 from ldm.yeelight import YeelightReader
-from ldm.yeelight_room import GroupReadbackSession, read_room_after_write
+from ldm.yeelight_room import GroupPreflightSession, GroupReadbackSession, read_room_after_write
 
 from absolute_lamp import PriorPowerPending, power_tables, previous_trial, reserve_power
 
@@ -49,7 +49,9 @@ class RoomSample:
     """Present one pair of gateway replies to the installed field validator."""
 
     def __init__(self, reader, *, initial, after_write=False, session=None):
-        if initial:
+        if not after_write and session is not None:
+            self.topology, self.nodes = session.sample(reader, initial=initial)
+        elif initial:
             from site_lamp_status import room_collections
 
             self.topology, self.nodes = room_collections(reader)
@@ -111,7 +113,7 @@ def _observe(field, reader, policies, *, initial=False, after_write=False, check
 
 
 def set_group_power(field, token, request, offsets, enrollment_active, *, late_scope=None, on_power_ack=None,
-                    check_group=None, cadence=None):
+                    check_group=None, cadence=None, ordered_group=False):
     entered = time.monotonic()
     members = _members(request)
     group = request["group"]
@@ -122,7 +124,7 @@ def set_group_power(field, token, request, offsets, enrollment_active, *, late_s
             raise ValueError("Group enrollment changed")
         return [field._selected_policy(directory, token, item["target"]) for item in members]
 
-    with field._trial_store(directory) as db:
+    with field._trial_store(directory) as db, ExitStack() as preflight:
         policies = authorize()
         if (len({(p.gateway_identity, p.room_id) for p in policies}) != 1
                 or len({p.physical_key() for p in policies}) != len(policies)):
@@ -145,7 +147,12 @@ def set_group_power(field, token, request, offsets, enrollment_active, *, late_s
             return {"status": "pending_reconciliation", "group": group, "members": []}
 
         reader = field._reader(policies[0])
-        initial = _observe(field, reader, policies, initial=True, check_group=check_group)
+        checked = check_group is not None and isinstance(reader, YeelightReader)
+        link = None
+        if checked and ordered_group:
+            link = preflight.enter_context(closing(GroupPreflightSession(reader)))
+        reading = time.monotonic()
+        initial = _observe(field, reader, policies, initial=True, check_group=check_group, session=link)
         sampled = time.monotonic()
         if any(state is None or state.power is not member["before"] for state, member in zip(initial, members)):
             raise ValueError("Member state changed after scoring")
@@ -167,7 +174,13 @@ def set_group_power(field, token, request, offsets, enrollment_active, *, late_s
                 if trial[0] is not None:
                     nodes.append({"id": policy.node_id, "nt": 2, "set": {"p": goal}})
                     db.execute("UPDATE trials SET phase='applying', attempts=1 WHERE id=?", (trial[0],))
-            if _observe(field, reader, policies, check_group=check_group) != initial or authorize() != policies:
+            checking = time.monotonic()
+            final_check = _observe(field, reader, policies, check_group=check_group, session=link)
+            # Close even on a no-op. An interrupted second sample or close
+            # rolls back the reservations before the write can be attempted.
+            preflight.close()
+            checked_at = time.monotonic()
+            if final_check != initial or authorize() != policies:
                 raise ValueError("Group changed before dispatch")
 
         ack = None
@@ -178,6 +191,9 @@ def set_group_power(field, token, request, offsets, enrollment_active, *, late_s
         if nodes:
             if check_group is not None:
                 timing["shared_names_and_initial_ms"] = round((sampled - entered) * 1000)
+            if link is not None:
+                timing["ordered_initial_ms"] = round((sampled - reading) * 1000)
+                timing["ordered_final_ms"] = round((checked_at - checking) * 1000)
             sending = time.monotonic()
             timing["before_send_ms"] = round((sending - entered) * 1000)
             try:
@@ -200,13 +216,12 @@ def set_group_power(field, token, request, offsets, enrollment_active, *, late_s
             # An ambiguous ACK may follow a successful write. Only observations may repeat.
             started = time.monotonic()
             schedule = (0, *offsets)
-            use_session = check_group is not None and isinstance(reader, YeelightReader)
-            if cadence is not None and use_session:
+            if cadence is not None and checked:
                 schedule = cadence.schedule(frozenset(p.physical_key() for p in policies), offsets, ack)
             timing["first_scheduled_poll_ms"] = round(schedule[0] * 1000)
             # Keep a stream only for this acknowledged packet. A missing ACK
             # always gets an immediate, independent read and never a resend.
-            context = closing(GroupReadbackSession(reader)) if use_session and ack else nullcontext()
+            context = closing(GroupReadbackSession(reader)) if checked and ack else nullcontext()
             with context as session:
                 for delay in schedule:
                     if delay:
@@ -228,7 +243,7 @@ def set_group_power(field, token, request, offsets, enrollment_active, *, late_s
                     if final == expected:
                         timing["all_members_ms"] = observed_ms
                         break
-            if cadence is not None and use_session and ack:
+            if cadence is not None and checked and ack:
                 cadence.observe(timing)
 
         results = []

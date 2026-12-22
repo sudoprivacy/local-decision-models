@@ -217,7 +217,7 @@ def probe_during_names(registration, scope):
 
 def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_ack_reader=None, late_scope=None,
         on_power_ack=None, final_check=None, final_monitor=None, reserve_stream=None, final_seed=None,
-        check_name=None, baseline=None, check_group=None, group_cadence=None):
+        check_name=None, baseline=None, check_group=None, group_cadence=None, ordered_group=False):
     if baseline is not None:
         if (check_name is None or final_monitor is None or final_check is None or group_enrolled is None
                 or args[-5:-4] != ["set-power"] or args[-4] == args[-3]):
@@ -233,7 +233,7 @@ def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_a
             receipt = set_group_power(field, sys.stdin.readline().rstrip("\r\n"), json.loads(args[1]),
                                       READBACK_OFFSETS_SECONDS, lambda: time.time() <= deadline and group_enrolled(),
                                       late_scope=late_scope, on_power_ack=on_power_ack, check_group=check_group,
-                                      cadence=group_cadence)
+                                      cadence=group_cadence, ordered_group=ordered_group)
         except LampNameMismatch:
             print(json.dumps({"error_code": "lamp_name_mismatch"}))
             return 1
@@ -788,6 +788,8 @@ def serve(field, archive, expected, registration):
                             code = run(field, request["args"], overlap_initial_read=named, baseline=baseline,
                                        check_name=check_name if checked else None,
                                        check_group=check_group, group_cadence=group_cadence,
+                                       ordered_group=(check_group is not None
+                                                      and ordered_check_enabled(registration, late_scope)),
                                        group_enrolled=(baseline.active if baseline else active) if named else None,
                                        final_check=check, final_monitor=probe, final_seed=final_seed,
                                        after_ack_reader=LampReadback if named else None,

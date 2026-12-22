@@ -417,6 +417,39 @@ def test_group_session_reads_two_fresh_replies_each_time(monkeypatch, fault):
     assert conn.closed and not sockets
 
 
+@pytest.mark.parametrize("fault", [None, "stale", "order", "inventory", "denied", "endpoint", "closed", "timeout"])
+def test_preflight_requires_two_distinct_samples_and_no_fallback(monkeypatch, fault):
+    from ldm import yeelight_room as wire
+
+    conn = _LampSocket(fault, selector=0)
+    sockets = [conn]
+    monkeypatch.setattr(wire.socket, "create_connection", lambda *a, **k: sockets.pop())
+    reader = YeelightReader("127.0.0.1", 12345, timeout=.25)
+    monkeypatch.setattr(reader, "query", lambda *a: pytest.fail("no pre-write fallback"))
+    with closing(wire.GroupPreflightSession(reader)) as session:
+        with pytest.raises(DomainError):
+            session.sample(reader, initial=False)
+        before = session.sample(reader, initial=True)
+        assert before[1][0]["params"]["p"] is False
+        with pytest.raises(DomainError):
+            session.sample(reader, initial=True)
+        if fault == "endpoint":
+            reader.port += 1
+        if fault is None:
+            after = session.sample(reader, initial=False)
+            assert after[1][0]["params"]["p"] is True
+            assert conn.packets[0] + 2 < conn.packets[1]
+        else:
+            with pytest.raises(DomainError):
+                session.sample(reader, initial=False)
+            assert conn.closed
+        for repeated in (True, False, None):
+            with pytest.raises(DomainError):
+                session.sample(reader, initial=repeated)
+    assert conn.closed and not sockets
+    assert len(conn.packets) == (1 if fault == "endpoint" else 2)
+
+
 def _lamp_series(monkeypatch, fault=None):
     from ldm import yeelight_room as wire
 
