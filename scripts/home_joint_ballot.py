@@ -136,7 +136,7 @@ _WITH_CHECK = object()
 class GroupSchedule:
     """Remember which forwards ran together, never their outputs or a device state.
 
-    A new text/inventory takes the ordinary serial route. The only persistent
+    By default new text or inventory takes the serial route. The only persistent
     state is a bounded in-process set of digests with family and final-review scheduling hints.
     A miss or an evicted hint merely changes how the next call is scheduled.
     """
@@ -155,6 +155,13 @@ class GroupSchedule:
         self.repeat_family = bool(hint)
         self.allow_check = getattr(getattr(scorer, "args", None), "joint_group_check", False) is True
         self.repeat_check = self.allow_check and hint is _WITH_CHECK
+        self.stage_first = (self.allow_check and not self.repeat
+                            and getattr(scorer.args, "joint_staged_family", False) is True)
+        self.allow_whole = self.stage_first and getattr(scorer.args, "joint_whole_review", False) is True
+        self.prepared_whole = None
+        self.scored_whole = False
+        self.early_class = None
+        self.staged = False
         self.used_check = False
         self.pending_check = None
         self.requested = self.used_members = self.used_family = False
@@ -181,7 +188,60 @@ class GroupSchedule:
             return power_group_check(self.text, self.snapshot, groups, candidate, True)
         return None
 
-    def scope(self, scorer, spec):
+    def _whole(self, projection):
+        from home_lamp_relation import subset_key
+        from home_named_lamp_power import interpret
+        from home_room_selection import power_group_check, room_power_groups
+
+        groups = room_power_groups(self.snapshot)
+        lamps = groups.get("全部灯具", ())
+        if len(lamps) != 4 or len({r["label"] for r in lamps}) != 4:
+            return None
+        if projection in ("room/on", "room/off"):
+            return power_group_check(self.text, self.snapshot, groups, "全部灯具", True)
+        if projection not in ("rest/on", "rest/off"):
+            return None
+        catalog = {r["label"]: r.get("display_name", r["label"]) for r in lamps}
+        try:
+            hint = interpret(self.text, list(catalog.values()), projection)
+        except ValueError:
+            return None
+        if hint is None:
+            return None
+        chosen = [lamps[i] for i in range(len(lamps)) if i in hint[1]]
+        labels = {r["label"] for r in chosen}
+        selected = next((name for name, rows in groups.items()
+                         if {row["label"] for row in rows} == labels), None)
+        if selected is None:
+            selected = subset_key(catalog, labels)
+            groups[selected] = chosen
+        return power_group_check(self.text, self.snapshot, groups, selected, True)
+
+    def prepare_whole(self, scorer, specs, projection):
+        # Wait for both the group and class votes. The ordinary selector
+        # reaches these member questions only when it actually chose lamps.
+        if (not self.allow_whole or not self.requested or not self.used_members or self.staged
+                or self.scored_whole or len(specs) != 2
+                or self._digest(self.text, self.snapshot) != self.digest):
+            return None
+        check = self._whole(projection)
+        if check is None:
+            return None
+        self.scored_whole = True
+        ballot = _WholeReview(check)
+        votes, cost = scorer.option_votes(specs, "member", ballot=ballot)
+        self.prepared_whole = _purpose_key(self.text, *check), ballot
+        return votes, cost
+
+    def scope(self, scorer, spec, projection=None):
+        if self.prepared_whole is not None:
+            key, ballot = self.prepared_whole
+            self.prepared_whole = None
+            if (key == _purpose_key(self.text, *spec)
+                    and self._digest(self.text, self.snapshot) == self.digest):
+                current = self._whole(projection)
+                if current is not None and key == _purpose_key(self.text, *current):
+                    return ballot.verdict(scorer), 0
         if self.allow_check and self.used_members and self.used_family and not self.used_check:
             held, self.pending_check = self.pending_check, None
             expected = self._candidate_check()
@@ -191,7 +251,8 @@ class GroupSchedule:
                 self.used_check = True
                 if held is not None and held[0] == key:
                     return held[1], 0
-        if not self.repeat_family or self.pending is not None or self.requested:
+        if (not (self.repeat_family or self.stage_first) or self.pending is not None
+                or self.early_class is not None or self.requested):
             return None
         from home_room_selection import group_scope_question
 
@@ -201,12 +262,34 @@ class GroupSchedule:
         extra = self._family()
         if extra is None:
             return None
+        if self.stage_first:
+            from home_room_selection import group_device_class_question, lamp_direction_question
+
+            # Keep class and direction in their original two-row lane. Do not
+            # speculate about members before the selector requests them.
+            pair = (group_device_class_question(self.text), lamp_direction_question(self.text))
+            votes, cost = scorer.option_votes((spec, *pair), "default", ballot=self)
+            votes = iter(votes)
+            self.early_class = GroupBallot._key(pair), votes
+            return votes, cost
         check = self._candidate_check() if self.repeat_check else None
         questions = (spec, *extra) if check is None else (spec, *extra, check)
         votes, cost = scorer.option_votes(questions, "default", ballot=self)
         votes = iter(votes)
-        # Consume the scope first. The normal selector must request the two
-        # family votes, in order, before it may request a matching full check.
+        self.pending = GroupBallot._key(extra), self._family_votes(votes, check)
+        return votes, cost
+
+    def take_class(self, specs):
+        held, self.early_class = self.early_class, None
+        if (held is not None and held[0] == GroupBallot._key(specs)
+                and self._digest(self.text, self.snapshot) == self.digest):
+            self.staged = True
+            return held[1], 0
+        return None
+
+    def _family_votes(self, votes, check):
+        # Neither an unused check nor an unused direction should break a tie
+        # in the selector. Only ask for the winning option at consumption.
         key = _purpose_key(self.text, *check) if check is not None else None
 
         def family_votes():
@@ -216,8 +299,7 @@ class GroupSchedule:
                 self.pending_check = key, votes
             yield second
 
-        self.pending = GroupBallot._key(extra), family_votes()
-        return votes, cost
+        return family_votes()
 
     def run(self, scorer, rows, score):
         # Preserve each lane's original padding, mask and readout dimensions.
@@ -226,22 +308,59 @@ class GroupSchedule:
             return _score_checked_scope(scorer, rows, score)
         if len(rows) != 3:
             raise ValueError("expected one scope and two family rows")
+        if self.staged and self.used_family:
+            # Compute the optional final check on the single-row lane but
+            # return it last, so its winner is not read unless requested.
+            last, pair, cost = _score_roles(scorer.engine, scorer.room_adapters, rows[2:], rows[:2],
+                                            score, ("default", "default"))
+            return [*pair, *last], cost
         first, other, cost = _score_roles(scorer.engine, scorer.room_adapters, rows[:1], rows[1:],
                                           score, ("default", "default"))
         return [*first, *other], cost
 
-    def family(self, specs):
-        if not self.used_members:
+    def family(self, specs, scorer=None):
+        if not self.used_members or self.used_family:
             return None
         questions = self._family()
         if questions is None or GroupBallot._key(specs) != GroupBallot._key(questions):
             return None
         self.used_family = True
+        if self.staged and scorer is not None and self._digest(self.text, self.snapshot) == self.digest:
+            check = self._candidate_check()
+            if check is not None:
+                votes, cost = scorer.option_votes((*specs, check), "default", ballot=self)
+                return self._family_votes(iter(votes), check), cost
         if self.pending is not None:
             (key, votes), self.pending = self.pending, None
             if key == GroupBallot._key(specs):
                 return votes, 0
         return None
+
+
+class _WholeReview:
+    """The selector may never need the second member vote. Keep the final head independent."""
+
+    def __init__(self, check):
+        self.check = check
+        self.response = None
+
+    def run(self, scorer, rows, score):
+        if len(rows) != 2 or self.response is not None:
+            raise ValueError("expected a single two-row member vote")
+        state, question, options = self.check
+        full = [(state, {"question": question, "options": list(options.values())})]
+        pair, final, cost = _score_roles(scorer.engine, scorer.room_adapters, rows, full,
+                                         score, ("member", "default"))
+        self.response, = final
+        return pair, cost
+
+    def verdict(self, scorer):
+        from home_target_score import option_probabilities
+
+        response, self.response = self.response, None
+        if response is None:
+            raise ValueError("missing or spent whole-room check")
+        yield scorer.winning_action(option_probabilities(response), list(self.check[2]), 0)
 
 
 class GroupBallot:

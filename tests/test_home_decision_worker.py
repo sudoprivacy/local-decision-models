@@ -96,6 +96,21 @@ def test_joint_groups_require_resident_paired_roles_and_direction():
         review_flags(dict(fast, reuse_early_layers=1))
     with pytest.raises(ValueError):
         review_flags(dict(packed, reuse_early_layers=True))
+    staged = dict(fast, joint_staged_family=True)
+    assert review_flags(staged) == [*review_flags(fast), "--joint-staged-family"]
+    whole = dict(staged, joint_whole_review=True)
+    assert review_flags(whole) == [*review_flags(staged), "--joint-whole-review"]
+    assert review_flags(dict(whole, joint_whole_review=False)) == review_flags(staged)
+    combined = dict(whole, reuse_early_layers=True, reuse_staged_layers=True,
+                    reuse_compact_layers=True, reuse_layers_for_hour=True)
+    assert review_flags(combined) == [*review_flags(active), "--reuse-compact-layers", "--reuse-layers-for-hour",
+                                      "--joint-staged-family", "--joint-whole-review"]
+    for bad in ({"joint_whole_review": 1}, {"joint_staged_family": False}):
+        with pytest.raises(ValueError):
+            review_flags({**whole, **bad})
+    for bad in ({"joint_staged_family": 1}, {"joint_group_check": False}):
+        with pytest.raises(ValueError):
+            review_flags({**staged, **bad})
     for bad in ({"joint_group_power": False}, {"gb10_packed_columns": False}, {"joint_group_check": 1}):
         with pytest.raises(ValueError):
             review_flags({**fast, **bad})

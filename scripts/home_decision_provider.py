@@ -810,7 +810,8 @@ class Scorer:
         def choose(inputs, question, options, **role):
             nonlocal elapsed
             if schedule is not None and active_pair is None and not role:
-                prepared = schedule.scope(self, (inputs, question, options))
+                hint = named_review.vote if named_review is not None and opening_scope is None else None
+                prepared = schedule.scope(self, (inputs, question, options), hint)
                 if prepared is not None:
                     votes, cost = prepared
                     elapsed += cost
@@ -843,8 +844,9 @@ class Scorer:
             nonlocal elapsed, group_scope
             if schedule is None or opening_scope is not None:
                 return paired(first, second)
-            prepared = schedule.family((first, second))
+            prepared = schedule.family((first, second), self)
             if prepared is not None:
+                elapsed += prepared[1]
                 return prepared
             if schedule.requested:
                 return paired(first, second)
@@ -854,6 +856,10 @@ class Scorer:
             if candidate is None:
                 return paired(first, second)
             schedule.requested = True
+            if schedule.early_class is not None:
+                prepared = schedule.take_class((first, second))
+                if prepared is not None:
+                    return prepared
             if not schedule.repeat:
                 return paired(first, second)
             group_scope = candidate
@@ -871,6 +877,12 @@ class Scorer:
                 if key == tuple(map(ordered, questions)):
                     opening_scope = None
                     return saved, 0
+            if schedule is not None and schedule.allow_whole and not opening and ballot is None:
+                hint = named_review.vote if named_review is not None else None
+                prepared = schedule.prepare_whole(self, questions, hint)
+                if prepared is not None:
+                    elapsed += prepared[1]
+                    return prepared
             extra = {"ballot": ballot} if ballot is not None else {}
             votes, cost = self.option_votes(questions, "member", **extra)
             elapsed += cost
@@ -1467,6 +1479,10 @@ def main():
                         help="Save only the final block input for paired reviews that need no attribution.")
     parser.add_argument("--reuse-layers-for-hour", action="store_true",
                         help="Allow exact activation reuse for one hour after insertion, in memory only.")
+    parser.add_argument("--joint-whole-review", action="store_true",
+                        help="Pair an expected full member-list review only after lamp group selection.")
+    parser.add_argument("--joint-staged-family", action="store_true",
+                        help="On first group requests, pair scope with class and delay family work until requested.")
     parser.add_argument("--joint-group-check", action="store_true",
                         help="Score a repeated family membership check with two earlier default-adapter questions.")
     parser.add_argument("--joint-scene-purpose", action="store_true",
@@ -1542,6 +1558,10 @@ def main():
         parser.error("--reuse-staged-layers requires --reuse-early-layers")
     if args.reuse_early_layers and not args.joint_group_check:
         parser.error("--reuse-early-layers requires the pinned joint group check profile")
+    if args.joint_whole_review and not args.joint_staged_family:
+        parser.error("--joint-whole-review requires --joint-staged-family")
+    if args.joint_staged_family and not args.joint_group_check:
+        parser.error("--joint-staged-family requires --joint-group-check")
     if args.joint_group_check and not (args.joint_group_power and args.gb10_packed_columns):
         parser.error("--joint-group-check requires joint group power and packed GB10 scoring")
     if args.joint_group_power and not (args.joint_named_power and args.batch_group_direction and args.paired_prefill):

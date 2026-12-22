@@ -144,7 +144,8 @@ def review_flags(config):
     keys = ("batch_group_direction", "defer_lamp_reference", "batch_kelvin_roles", "batch_named_open",
             "joint_named_power", "joint_scene_purpose", "joint_gdn_inputs", "paired_prefill", "gb10_pointwise",
             "gb10_causal_conv", "gb10_row_norms", "gb10_packed_columns", "joint_group_power", "joint_group_check",
-            "reuse_early_layers", "reuse_staged_layers", "reuse_compact_layers", "reuse_layers_for_hour")
+            "reuse_early_layers", "reuse_staged_layers", "reuse_compact_layers", "reuse_layers_for_hour",
+            "joint_staged_family", "joint_whole_review")
     if not any(key in config for key in keys):
         return ["--batch-group-direction", "--defer-lamp-reference"] if legacy else []
     if "defer_group_reference" in config:
@@ -168,6 +169,10 @@ def review_flags(config):
         raise ValueError("Staged checkpoints require early layer reuse")
     if config.get("reuse_early_layers") and not config.get("joint_group_check"):
         raise ValueError("Early layer reuse requires resident joint group checks")
+    if config.get("joint_whole_review") and not config.get("joint_staged_family"):
+        raise ValueError("Whole lamp review requires staged group checks")
+    if config.get("joint_staged_family") and not config.get("joint_group_check"):
+        raise ValueError("Staged family scoring requires joint group checks")
     if config.get("joint_group_check") and not (config.get("joint_group_power") and config.get("gb10_packed_columns")):
         raise ValueError("Joint group checks require joint group power and packed GB10 scoring")
     if config.get("joint_group_power") and not (
