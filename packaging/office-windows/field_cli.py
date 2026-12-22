@@ -235,7 +235,7 @@ def probe_during_names(registration, scope):
 def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_ack_reader=None, late_scope=None,
         on_power_ack=None, final_check=None, final_monitor=None, reserve_stream=None, final_seed=None,
         check_name=None, baseline=None, check_group=None, group_cadence=None, ordered_group=False,
-        group_baseline=None, on_group_partial=None):
+        group_baseline=None, on_group_partial=None, group_identity=None):
     if baseline is not None:
         if (check_name is None or final_monitor is None or final_check is None or group_enrolled is None
                 or args[-5:-4] != ["set-power"] or args[-4] == args[-3]):
@@ -252,7 +252,7 @@ def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_a
                                       READBACK_OFFSETS_SECONDS, lambda: time.time() <= deadline and group_enrolled(),
                                       late_scope=late_scope, on_power_ack=on_power_ack, check_group=check_group,
                                       cadence=group_cadence, ordered_group=ordered_group, baseline=group_baseline,
-                                      on_partial=on_group_partial)
+                                      on_partial=on_group_partial, identity=group_identity)
         except LampNameMismatch:
             print(json.dumps({"error_code": "lamp_name_mismatch"}))
             return 1
@@ -640,6 +640,7 @@ def serve(field, archive, expected, registration):
     # Server options only. Some gateways close after a single reply.
     final_check = None
     overlap_probe = named and os.environ.get("LDM_LAMP_OVERLAP_FINAL_PROBE") == "1"
+    overlap_group = named and os.environ.get("LDM_LAMP_OVERLAP_GROUP_IDENTITY") == "1"
     if named:
         from ldm.yeelight_room import LampReadback
 
@@ -817,10 +818,17 @@ def serve(field, archive, expected, registration):
                                     return active() and baseline_enabled(registration, late_scope)
 
                                 baseline = SignedLampBaseline(field, enrollment, evidence, request["args"], registered)
+                            # Use only this signed group's own probe. Never consume a speculative
+                            # single-lamp hint or queue behind an unfinished one.
+                            group_identity = None
+                            if (overlap_group and group_baseline is not None
+                                    and (outstanding is None or outstanding.done())):
+                                group_identity = (monitor, identity_pool)
                             code = run(field, request["args"], overlap_initial_read=named, baseline=baseline,
                                        check_name=check_name if checked else None,
                                        check_group=check_group, group_cadence=group_cadence,
-                                       group_baseline=group_baseline, on_group_partial=emit_partial if report_partial else None,
+                                       group_baseline=group_baseline, group_identity=group_identity,
+                                       on_group_partial=emit_partial if report_partial else None,
                                        ordered_group=(check_group is not None
                                                       and ordered_check_enabled(registration, late_scope)),
                                        group_enrolled=(baseline.active if baseline else active) if named else None,

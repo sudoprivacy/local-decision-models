@@ -1789,7 +1789,13 @@ def test_signed_group_is_built_from_the_exact_scorer_input(lamp_group, bad):
         bind_group_observation(legacy.config["web_score_key_file"], room, request["advice"], score)
 
 
-def test_signed_group_has_one_live_final_and_independent_readback(lamp_group, baseline_bridge):
+@pytest.fixture(params=[False, True])
+def group_identity_mode(request, monkeypatch):
+    monkeypatch.setenv("LDM_LAMP_OVERLAP_GROUP_IDENTITY", "1" if request.param else "0")
+    return request.param
+
+
+def test_signed_group_has_one_live_final_and_independent_readback(group_identity_mode, lamp_group, baseline_bridge):
     server, _, gateway, events = baseline_bridge
     _, lamps, _, _, _, directory = lamp_group
     for lamp in lamps:
@@ -1812,8 +1818,89 @@ def test_signed_group_has_one_live_final_and_independent_readback(lamp_group, ba
     assert len(receipts) == 2
     for r in receipts:
         timing = r["timing"]
+        assert ("group_identity_join_ms" in timing) is group_identity_mode
         assert "signed_initial_ms" in timing and "ordered_initial_ms" not in timing
         assert "ordered_final_ms" in timing and timing["observation_attempts"] == 1
+
+
+@pytest.mark.parametrize("fault", [None, "wrong_gateway", "timeout", "changed", "revoked",
+                                    "reservation", "drift", "invalid_reader"])
+def test_group_identity_overlaps_only_local_work(lamp_group, monkeypatch, fault):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace
+
+    import field_cli
+    import group_lamp_power as power
+    from site_lamp_turn import signed_group_plan
+
+    gw, lamps, _, _, legacy, directory = lamp_group
+    for lamp in lamps:
+        lamp["params"]["p"] = False
+    req = _signed_group_request(lamp_group, "concurrent-identity", True)
+    cfg, field = legacy.config, legacy.field
+    _, _, _, command, args = signed_group_plan(cfg, req, lambda: True)
+    signed = {"checked_group": req, "group_digest": hashlib.sha256(json.dumps(args).encode()).hexdigest()}
+    _, check, baseline = field_cli.checked_group_selection(cfg, signed, lambda: True)
+    original = power.reserve_power
+    at_reservation = threading.Barrier(2, timeout=5)
+    completed = threading.Event()
+    active = True
+    calls = []
+
+    def prepare():
+        calls.append("prepare")
+        at_reservation.wait()
+        completed.set()
+        if fault == "timeout":
+            raise TimeoutError
+        return gw.reader()
+
+    def consume(reader):
+        calls.append("consume")
+        if fault == "changed":
+            raise ValueError("Interface changed")
+        if fault == "drift":
+            lamps[-1]["params"]["l"] -= 1
+        return None if fault == "invalid_reader" else reader
+
+    def reserve(*params):
+        nonlocal active
+        if params[2].node_id == lamps[0]["id"]:
+            at_reservation.wait()
+            if fault == "reservation":
+                raise ValueError("Reservation failed")
+            if fault == "revoked":
+                active = False
+        return original(*params)
+
+    monitor = SimpleNamespace(config=dict(cfg["target"]), prepare_power_reader=prepare, consume_power_reader=consume)
+    if fault == "wrong_gateway":
+        monitor.config["gateway_identity"] = "different"
+    monkeypatch.setattr(power, "reserve_power", reserve)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        def send():
+            return power.set_group_power(
+                field, cfg["owner_token_file"].read_text(), command, (0.005,), lambda: active,
+                late_scope="fixture", on_power_ack=lambda: calls.append("ack"), check_group=check,
+                ordered_group=True, baseline=baseline, identity=(monitor, pool),
+            )
+
+        if fault:
+            with pytest.raises((ValueError, TimeoutError)):
+                send()
+            assert gw.mock_commands_sent == 0 and "ack" not in calls
+            assert completed.is_set() is (fault != "wrong_gateway")
+            if fault in ("wrong_gateway", "reservation", "revoked", "timeout"):
+                assert "consume" not in calls
+            with sqlite3.connect(directory / "state/trials.sqlite") as db:
+                assert not db.execute("SELECT * FROM trials").fetchall()
+                assert not db.execute("SELECT * FROM lamp_power_groups").fetchall()
+        else:
+            result = send()
+            assert result["status"] == "verified" and send() == result
+            assert calls == ["prepare", "consume", "ack"]
+            assert gw.mock_commands_sent == 1
 
 
 @pytest.mark.parametrize("fault", ["brightness", "kelvin", "power", "rename", "duplicate", "offline",

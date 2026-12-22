@@ -4,6 +4,7 @@ import hashlib
 import json
 import re
 import time
+from concurrent.futures import wait
 from contextlib import ExitStack, closing, nullcontext
 
 from absolute_lamp import PriorPowerPending, power_tables, previous_trial, reserve_power
@@ -117,8 +118,15 @@ def _observe(field, reader, policies, *, initial=False, after_write=False, check
     return states
 
 
+def _drain_identity(future):
+    # A failed reservation must not leave identity work running into another command.
+    if not future.cancel():
+        wait((future,))
+
+
 def set_group_power(field, token, request, offsets, enrollment_active, *, late_scope=None, on_power_ack=None,
-                    check_group=None, cadence=None, ordered_group=False, baseline=None, on_partial=None):
+                    check_group=None, cadence=None, ordered_group=False, baseline=None, on_partial=None,
+                    identity=None):
     entered = time.monotonic()
     members = _members(request)
     group = request["group"]
@@ -151,14 +159,26 @@ def set_group_power(field, token, request, offsets, enrollment_active, *, late_s
                 return json.loads(stored["receipt"])
             return {"status": "pending_reconciliation", "group": group, "members": []}
 
-        reader = field._reader(policies[0])
-        checked = check_group is not None and isinstance(reader, YeelightReader)
-        link = None
-        if baseline is not None and not (checked and ordered_group and on_power_ack is not None and late_scope):
+        if baseline is not None and not (check_group is not None and ordered_group and on_power_ack is not None
+                                         and late_scope):
             raise ValueError("Signed group requires checked resident transport")
-        if checked and ordered_group:
-            session = GroupFinalSession if baseline is not None else GroupPreflightSession
-            link = preflight.enter_context(closing(session(reader)))
+        pending = link = None
+        if identity is not None:
+            monitor, pool = identity
+            if baseline is None or policies[0].gateway_identity != monitor.config["gateway_identity"]:
+                raise ValueError("Unexpected group identity scope")
+            # Only the identity check may overlap the signed sample and local
+            # reservations. No socket for the live sample is opened here.
+            pending = pool.submit(monitor.prepare_power_reader)
+            preflight.callback(_drain_identity, pending)
+        else:
+            reader = field._reader(policies[0])
+            checked = check_group is not None and isinstance(reader, YeelightReader)
+            if baseline is not None and not checked:
+                raise ValueError("Signed group requires checked resident transport")
+            if checked and ordered_group:
+                session = GroupFinalSession if baseline is not None else GroupPreflightSession
+                link = preflight.enter_context(closing(session(reader)))
         reading = time.monotonic()
         if baseline is None:
             initial = _observe(field, reader, policies, initial=True, check_group=check_group, session=link)
@@ -188,6 +208,16 @@ def set_group_power(field, token, request, offsets, enrollment_active, *, late_s
                 if trial[0] is not None:
                     nodes.append({"id": policy.node_id, "nt": 2, "set": {"p": goal}})
                     db.execute("UPDATE trials SET phase='applying', attempts=1 WHERE id=?", (trial[0],))
+            if pending is not None:
+                joining = time.monotonic()
+                prepared = pending.result()
+                if not enrollment_active():
+                    raise ValueError("Group enrollment changed during identity check")
+                reader = monitor.consume_power_reader(prepared)
+                checked = isinstance(reader, YeelightReader)
+                if not checked:
+                    raise ValueError("Invalid verified group reader")
+                link = preflight.enter_context(closing(GroupFinalSession(reader)))
             checking = time.monotonic()
             final_check = _observe(field, reader, policies, check_group=check_group, session=link)
             # Close even on a no-op. An interrupted second sample or close
@@ -205,6 +235,8 @@ def set_group_power(field, token, request, offsets, enrollment_active, *, late_s
         if nodes:
             if check_group is not None:
                 timing["shared_names_and_initial_ms"] = round((sampled - entered) * 1000)
+            if pending is not None:
+                timing["group_identity_join_ms"] = round((checking - joining) * 1000)
             if link is not None:
                 first_key = "signed_initial_ms" if baseline is not None else "ordered_initial_ms"
                 timing[first_key] = round((sampled - reading) * 1000)
