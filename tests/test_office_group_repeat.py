@@ -104,10 +104,20 @@ class RepeatPowerTests(unittest.TestCase):
         self.final.assert_called_once()
         self.second.assert_not_called()
 
-    def http_turn(self, *, header="1", lost=False, broken_writer=False):
+    def http_turn(self, *, header="1", lost=False, broken_writer=False, baseline=None):
         key = self.binding.with_suffix(".key")
         key.write_bytes(b"synthetic-office-group-scoring-key")
         self.policy.update(web_score_key_file=str(key), service_key="synthetic")
+        if baseline:
+            scenes = [dict(id="test", name="办公室", description="测试", steps=[], revision="c" * 64)]
+            self.policy.update(registered_scenes=scenes, scene_booking=True, room_property_receipts=True,
+                               property_control=True, property_web_score_key_file=str(key), lamp_kelvin_choices=[3000])
+            digest = hashlib.sha256(json.dumps(self.policy, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+            self.binding.with_name("office-lamp-identity.txt").write_bytes(f"udp-v1 {digest}".encode())
+            suffix = digest if baseline == "enabled" else "other"
+            self.binding.with_name("office-lamp-group-baseline.txt").write_bytes(f"group-baseline-v1 {suffix}".encode())
+            for i, row in enumerate(self.rows):
+                row["state"].update(brightness_percent=60+i, color_temperature_kelvin=3000+100*i)
         self.binding.write_text(json.dumps(self.policy))
         self.file.write_text(json.dumps([self.batch.repeat_key(self.policy, self.plan, self.room)]))
         self.packet.side_effect = self.real_dispatch
@@ -141,9 +151,29 @@ class RepeatPowerTests(unittest.TestCase):
             response.read.side_effect = read
             meta = self.run_turn().response_metadata
             conn.request.assert_called_once()
+            self.sent = json.loads(conn.request.call_args.args[2])
             self.assertEqual(conn.request.call_args.args[3]["X-Office-Observe-Power"], "1")
             conn.close.assert_called_once()
         return events, meta
+
+    def test_repeat_uses_signed_input_only_for_this_registration(self):
+        from group_repeat_test.lamp_score_receipt import request_digest, verify_group_baseline
+
+        events, meta = self.http_turn(baseline="enabled")
+        self.assertEqual(events, ["ack", "body"])
+        self.assertEqual(meta["office_batch_readback"]["status"], "verified")
+        self.assertEqual(self.sent["group_baseline"][0]["observed_at"], self.room["observed_at"])
+        states = verify_group_baseline(self.policy["web_score_key_file"],
+                                       request_digest("employee", "room", self.sent["message"], self.raw),
+                                       self.sent["advice"], self.sent["group_baseline"])
+        self.assertEqual(states, [dict(brightness=60, kelvin=3000), dict(brightness=61, kelvin=3100)])
+        self.initial.assert_called_once()
+        self.final.assert_called_once()
+        self.card.assert_not_called()
+
+    def test_other_installation_keeps_the_original_double_read(self):
+        self.http_turn(baseline="other")
+        self.assertNotIn("group_baseline", self.sent)
 
     def test_packet_ack_progress_precedes_body_and_final_read(self):
         events, meta = self.http_turn()

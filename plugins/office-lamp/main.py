@@ -1369,7 +1369,7 @@ def describe_batch_readback(report):
     return text
 
 
-def dispatch_lamp_group(policy, code, text, members, score, *, on_ack=None):
+def dispatch_lamp_group(policy, code, text, members, score, *, on_ack=None, observation=None):
     from .lamp_score_receipt import ROOM_LAMP_GOALS, ROOM_LAMP_GROUP, request_digest, sign, verify_lamp_group
     from .room_batch import LampGroupBlocked, LampGroupPending
 
@@ -1382,6 +1382,12 @@ def dispatch_lamp_group(policy, code, text, members, score, *, on_ack=None):
     signed = sign(policy["web_score_key_file"], advice, context, domain)
     verify_lamp_group(policy["web_score_key_file"], signed, context)
     body = {"actor": policy["actor"], "thread": policy["thread"], "message": code, "text": text, "advice": signed}
+    if observation is not None:
+        from .lamp_score_receipt import bind_group_observation
+
+        if on_ack is None or not _baseline_enabled(policy, group=True):
+            raise ValueError("Group observations require a registered resident transport")
+        body["group_baseline"] = bind_group_observation(policy["web_score_key_file"], observation, signed, score)
     conn = http.client.HTTPConnection(policy["host"], policy["port"], timeout=45)
     try:
         headers = {"Authorization": "Bearer " + policy["service_key"], "Content-Type": "application/json"}
@@ -1654,6 +1660,8 @@ def _execute_room_batch(request, policy, reference, history, plan, timing, start
                         device_progress(request, "power_ack")
 
                     dispatch = partial(dispatch, on_ack=report_packet)
+                    if _baseline_enabled(policy, group=True):
+                        dispatch = partial(dispatch, observation=snapshot)
                 items = timed_call(timing, "group_dispatch_ms", dispatch, policy, code, employee_text,
                                    members, group_score)
             except batch.LampGroupBlocked as blocked:
@@ -2145,15 +2153,17 @@ def _load_binding():
     return json.loads(path.read_bytes()) if path.is_file() else None
 
 
-def _baseline_enabled(policy):
+def _baseline_enabled(policy, *, group=False):
     """Opt in only for the matching installation, after its field service was upgraded."""
     if not _identity_enabled(policy):
         return False
     path = Path(os.environ.get("MOSSWORK_LAMP_BINDING", str(Path.home() / ".mosswork/office-lamp-binding.json")))
     try:
         encoded = json.dumps(policy, sort_keys=True, separators=(",", ":")).encode()
-        expected = b"baseline-v1 " + hashlib.sha256(encoded).hexdigest().encode()
-        with path.with_name("office-lamp-baseline.txt").open("rb") as stream:
+        name = "office-lamp-group-baseline.txt" if group else "office-lamp-baseline.txt"
+        prefix = b"group-baseline-v1 " if group else b"baseline-v1 "
+        expected = prefix + hashlib.sha256(encoded).hexdigest().encode()
+        with path.with_name(name).open("rb") as stream:
             return stream.read(len(expected) + 1) == expected
     except (OSError, ValueError, TypeError):
         return False
