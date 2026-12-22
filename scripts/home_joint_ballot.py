@@ -583,7 +583,7 @@ def _combine(torch, block, original, adapted, left, right, roles, *, gdn_mask=No
 
 
 def _interleave(torch, blocks, roles, left, right, *, timeout, names=("member", "default"),
-                gdn_mask=None, paired_prefill=False):
+                gdn_mask=None, paired_prefill=False, reuse=None):
     """The calling thread owns the first head. Release it only after restoring that head."""
     submit, ready = Queue(), Queue()
     owner = threading.current_thread()
@@ -643,8 +643,13 @@ def _interleave(torch, blocks, roles, left, right, *, timeout, names=("member", 
             expected, hidden, params = wait(submit)
             if index != expected or index != completed:
                 raise RuntimeError("mismatched layer order")
-            a, b = _combine(torch, block, original, roles[index], (hidden, params), (x, kw), names,
-                            gdn_mask=gdn_mask, checks=checks, paired_prefill=paired_prefill)
+            both = reuse.previous(index, ((hidden, params), (x, kw))) if reuse is not None else None
+            if both is None:
+                both = _combine(torch, block, original, roles[index], (hidden, params), (x, kw), names,
+                                gdn_mask=gdn_mask, checks=checks, paired_prefill=paired_prefill)
+                if reuse is not None:
+                    reuse.capture(index, both)
+            a, b = both
             completed += 1
             ready.put(a)
             return b
@@ -728,6 +733,130 @@ def _paired_layers(model, blocks, first_role, second_role):
     return roles
 
 
+class LayerReuse:
+    """Per resident, immutable office checkpoint. No raw text, token IDs or scores in the table."""
+
+    lifetime = 60
+    capacity = 12
+    budget = 96 * 1024 * 1024
+    max_entry = 24 * 1024 * 1024
+
+    def __init__(self, model):
+        self.owner = weakref.ref(model)
+        self.entries = {}
+        self.signature = None
+
+    def begin(self, model, blocks, names, batches):
+        if self.owner() is not model or model.training or len(blocks) != 32:
+            raise RuntimeError("Intermediate reuse requires the original frozen decoder")
+        now = time.monotonic()
+        while self.entries and now - next(iter(self.entries.values()))[0] >= self.lifetime:
+            del self.entries[next(iter(self.entries))]
+        # The resident never trains or swaps checkpoint files in place. Also
+        # invalidate on a replaced block, adapter or tracked in-place update.
+        early = blocks[:15]
+        signature = (tuple(map(id, early)), tuple(
+            (id(x), None if x.is_inference() else x._version, x.device, x.dtype)
+            for block in early for source in (block.parameters(), block.buffers()) for x in source
+        ))
+        if signature != self.signature:
+            self.entries.clear()
+            self.signature = signature
+        return _LayerPass(self, model, names, batches)
+
+    def insert(self, key, outputs):
+        size = sum(x.numel() * x.element_size() for x in outputs)
+        if size > min(self.budget, self.max_entry):
+            return
+        self.entries.pop(key, None)
+        while self.entries and (len(self.entries) >= self.capacity or
+                                size + sum(entry[1] for entry in self.entries.values()) > self.budget):
+            del self.entries[next(iter(self.entries))]
+        self.entries[key] = (time.monotonic(), size, outputs)
+
+
+class _LayerPass:
+    """A joint call has to present all lanes, in order, before the first block."""
+
+    def __init__(self, store, model, names, batches):
+        self.store = store
+        self.target = model.get_base_model().model
+        self.digest = hashlib.sha256(json.dumps(
+            [names, batches], ensure_ascii=False, allow_nan=False, separators=(",", ":")
+        ).encode())
+        self.expected = len(names)
+        self.seen = 0
+        self.eligible = True
+        self.key = self.found = self.candidate = None
+
+    def observe(self, module, args, inputs):
+        import torch
+
+        # Match actual tokenized inputs as well as the ordered scoring rows.
+        # Non-text features, recurrence and unrecognized kwargs use all 32 layers.
+        allowed = {"input_ids", "position_ids", "attention_mask", "return_dict", "use_cache"}
+        self.seen += 1
+        if (args or self.seen > self.expected or torch.is_grad_enabled() or inputs.get("use_cache")
+                or not torch.is_tensor(inputs.get("input_ids"))
+                or any(k not in allowed and v is not None for k, v in inputs.items())):
+            self.eligible = False
+            return
+        for k in ("input_ids", "position_ids", "attention_mask"):
+            value = inputs.get(k)
+            if value is None:
+                self.digest.update(b"none")
+            elif (torch.is_tensor(value) and value.ndim in (2, 3)
+                  and value.dtype in (torch.long, torch.int, torch.bool) and value.numel() <= 65536):
+                self.digest.update(str((value.shape, value.dtype, value.device)).encode())
+                self.digest.update(value.detach().contiguous().cpu().numpy().tobytes())
+            else:
+                self.eligible = False
+                return
+
+    def previous(self, index, lanes):
+        if index == 0 and self.eligible and self.seen == self.expected:
+            self.key = self.digest.digest()
+            entry = self.store.entries.get(self.key)
+            if entry is not None:
+                self.found = entry[2]
+        if self.found is None or index >= 15:
+            return None
+        # All callers still advance in lockstep. Restore the residual just
+        # before block 16, where the first attribution hook observes its output.
+        if index < 14:
+            return tuple(x for x, _ in lanes)
+        for (x, _), h in zip(lanes, self.found, strict=True):
+            if (x.shape, x.dtype, x.device) != (h.shape, h.dtype, h.device):
+                raise RuntimeError("Unexpected activation layout")
+        return tuple(h.clone() for h in self.found)
+
+    def capture(self, index, outputs):
+        if index == 14 and self.key is not None and self.found is None:
+            if sum(x.numel() * x.element_size() for x in outputs) <= self.store.max_entry:
+                self.candidate = tuple(x.detach().clone() for x in outputs)
+
+    def commit(self):
+        if self.candidate is not None and self.eligible and self.seen == self.expected:
+            self.store.insert(self.key, self.candidate)
+
+
+@contextmanager
+def _layer_pass(adapters, blocks, roles, batches):
+    store = getattr(adapters, "layer_reuse", None)
+    if store is None:
+        yield None
+        return
+    slot = store.begin(adapters.model, blocks, roles, batches)
+    handle = slot.target.register_forward_pre_hook(slot.observe, with_kwargs=True)
+    try:
+        yield slot
+    finally:
+        handle.remove()
+    # The enclosing call validates both ordered readouts and every mask
+    # before committing anything. An exception discards this candidate.
+    slot.commit()
+
+
 def _score_roles(engine, adapters, first_rows, other_rows, score, names):
     import torch
 
@@ -747,12 +876,15 @@ def _score_roles(engine, adapters, first_rows, other_rows, score, names):
             with _second_readout(torch, adapters, first_role, second_role):
                 return score(engine, other_rows)[0]
 
-        first, second = _interleave(torch, blocks, roles, lambda: score(engine, first_rows)[0],
-                                    direction, timeout=6, names=names, gdn_mask=getattr(adapters, "gdn_mask", None),
-                                    paired_prefill=getattr(adapters, "paired_prefill", False))
-        if (adapters.active != first_role or model.active_adapters != [first_role]
-                or len(first) != len(first_rows) or len(second) != len(other_rows)):
-            raise RuntimeError("invalid joint readout")
+        with _layer_pass(adapters, blocks, names, (first_rows, other_rows)) as reuse:
+            first, second = _interleave(
+                torch, blocks, roles, lambda: score(engine, first_rows)[0], direction, timeout=6, names=names,
+                gdn_mask=getattr(adapters, "gdn_mask", None),
+                paired_prefill=getattr(adapters, "paired_prefill", False), reuse=reuse,
+            )
+            if (adapters.active != first_role or model.active_adapters != [first_role]
+                    or len(first) != len(first_rows) or len(second) != len(other_rows)):
+                raise RuntimeError("invalid joint readout")
         return first, second, (time.perf_counter() - start) * 1000
     finally:
         _exclusive.release()
@@ -782,7 +914,7 @@ def _check_block(torch, block, roles, lanes, mask, checks):
     return [x + out.view_as(x) for x, out in zip(residuals, pieces, strict=True)]
 
 
-def _interleave_check(torch, blocks, roles, mask, calls, *, timeout):
+def _interleave_check(torch, blocks, roles, mask, calls, *, timeout, reuse=None):
     """Park each Swift caller at its next block. Only one caller runs at a time."""
     stream = torch.cuda.current_stream()
     owner = threading.current_thread()
@@ -840,7 +972,11 @@ def _interleave_check(torch, blocks, roles, mask, calls, *, timeout):
                 if number != index:
                     raise RuntimeError("family check layer order changed")
                 lanes.append((hidden, params))
-            hidden = _check_block(torch, block, roles[index], lanes, mask, checks)
+            hidden = reuse.previous(index, lanes) if reuse is not None else None
+            if hidden is None:
+                hidden = _check_block(torch, block, roles[index], lanes, mask, checks)
+                if reuse is not None:
+                    reuse.capture(index, hidden)
             scoped, parked[0], parked[1] = hidden
             completed += 1
             if completed == len(blocks):
@@ -889,10 +1025,11 @@ def _score_checked_scope(scorer, rows, score):
             raise RuntimeError("incompatible family check model or template")
         roles = _paired_layers(model, blocks, "default", "default")
         calls = [lambda batch=batch: score(engine, batch)[0] for batch in (rows[:1], rows[1:3], rows[3:])]
-        scores = _interleave_check(torch, blocks, roles, adapters.gdn_mask, calls, timeout=6)
-        if (adapters.active != "default" or model.active_adapters != ["default"]
-                or [len(s) for s in scores] != [1, 2, 1]):
-            raise RuntimeError("invalid family check readout")
+        with _layer_pass(adapters, blocks, ("default",) * 3, (rows[:1], rows[1:3], rows[3:])) as reuse:
+            scores = _interleave_check(torch, blocks, roles, adapters.gdn_mask, calls, timeout=6, reuse=reuse)
+            if (adapters.active != "default" or model.active_adapters != ["default"]
+                    or [len(s) for s in scores] != [1, 2, 1]):
+                raise RuntimeError("invalid family check readout")
         return [item for batch in scores for item in batch], (time.perf_counter() - started) * 1000
     finally:
         _exclusive.release()

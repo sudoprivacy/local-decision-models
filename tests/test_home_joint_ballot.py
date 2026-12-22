@@ -782,3 +782,114 @@ def test_check_block_preserves_separate_padded_rows(torch_cpu, monkeypatch, line
             torch.testing.assert_close(a, b)
         with pytest.raises(RuntimeError):
             joint._check_block(torch, block, [SimpleNamespace(active_adapters=["member"])], lanes, mask, [])
+
+
+def reused_tiny(torch):
+    engine, adapters, left, right, score, layers = tiny_model(torch)
+    root = engine.model.get_base_model()
+
+    class Input(torch.nn.Module):
+        def forward(self, **kwargs):
+            pass
+
+    root.model = Input()
+    root.model.language_model = SimpleNamespace(layers=layers)
+    adapters.layer_reuse = store = joint.LayerReuse(engine.model)
+    calls = []
+    values = {"token": 1, "offset": 0, "mask": 1}
+    counts = [0] * len(layers)
+    cls = type(layers[0])
+    original_forward = cls.forward
+
+    def record(self, *args, **kwargs):
+        counts[self.i] += 1
+        return original_forward(self, *args, **kwargs)
+    cls.forward = record
+
+    def traced(current, rows):
+        with torch.inference_mode():
+            kwargs = dict(input_ids=torch.tensor([rows]) * values["token"],
+                          position_ids=torch.tensor([rows]) + values["offset"],
+                          attention_mask=torch.ones((1, len(rows)), dtype=torch.long) * values["mask"])
+            if values.get("extra"):
+                kwargs["foreign_state"] = True
+            root.model(**kwargs)
+        calls.append(len(rows))
+        output = score(current, rows)
+        if values.get("fail") and rows is left:
+            raise ValueError("incomplete test observation")
+        return output
+
+    def run():
+        counts[:] = [0] * len(counts)
+        calls.clear()
+        try:
+            return joint.score_pair(engine, adapters, left, right, traced)[:2]
+        finally:
+            assert not root.model._forward_pre_hooks
+            check_idle(layers, adapters)
+
+    return run, counts, values, calls, store, left, layers
+
+
+def test_reuse_runs_both_scoring_heads_and_all_attribution_layers(torch_cpu):
+    run, counts, flags, calls, store, left, layers = reused_tiny(torch_cpu)
+    first = run()
+    assert all(counts) and len(store.entries) == 1
+    assert first == run() and not any(counts[:15]) and all(counts[15:])
+    assert len(calls) == 2
+    left.reverse()
+    assert run() != first and all(counts)
+    left.reverse()
+    assert run() == first and not any(counts[:15])
+    layers[3].register_buffer("change", torch_cpu.ones(1))
+    assert run() == first and all(counts)
+    layers[3].change.add_(1)
+    assert run() == first and all(counts)
+
+
+@pytest.mark.parametrize("key", ["token", "offset", "mask", "extra"])
+def test_reuse_compares_real_model_inputs(torch_cpu, key):
+    run, counts, flags, _, store, *_ = reused_tiny(torch_cpu)
+    run()
+    flags[key] = 3
+    run()
+    assert all(counts)
+    run()
+    assert bool(counts[0]) is (key == "extra")
+    assert len(store.entries) == (1 if key == "extra" else 2)
+
+
+def test_failed_readout_cannot_publish_an_intermediate(torch_cpu):
+    run, counts, flags, _, store, *_ = reused_tiny(torch_cpu)
+    flags["fail"] = True
+    with pytest.raises(ValueError, match="incomplete test"):
+        run()
+    assert not store.entries
+    flags["fail"] = False
+    run()
+    assert all(counts) and len(store.entries) == 1
+
+
+def test_layer_reuse_expiry_and_capacity(torch_cpu, monkeypatch):
+    run, counts, flags, _, store, *_ = reused_tiny(torch_cpu)
+    clock = [0.]
+    monkeypatch.setattr(joint, "time", SimpleNamespace(monotonic=lambda: clock[0], perf_counter=joint.time.perf_counter))
+    store.capacity = 1
+    run()
+    clock[0] = 59
+    run()
+    assert not counts[0]
+    clock[0] = 60
+    run()
+    assert counts[0]
+    flags["token"] = 2
+    run()
+    assert len(store.entries) == 1
+    flags["token"] = 1
+    run()
+    assert counts[0]
+    clock[0] = 121
+    store.budget = 1
+    run()
+    assert not store.entries
