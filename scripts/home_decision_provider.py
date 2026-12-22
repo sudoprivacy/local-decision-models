@@ -871,7 +871,8 @@ class Scorer:
                     opening_scope = None
                     return saved, 0
             if schedule is not None and schedule.allow_whole and not opening and ballot is None:
-                prepared = schedule.prepare_whole(self, questions)
+                hint = named_review.vote if named_review is not None else None
+                prepared = schedule.prepare_whole(self, questions, hint)
                 if prepared is not None:
                     elapsed += prepared[1]
                     return prepared
@@ -1464,7 +1465,7 @@ def main():
     parser.add_argument("--joint-group-power", action="store_true",
                         help="Pair previously co-used lamp group questions on repeated inputs, rescoring every vote.")
     parser.add_argument("--joint-whole-review", action="store_true",
-                        help="Evaluate a possible all-lamp check alongside the initial member vote.")
+                        help="Pair an expected full member-list review only after lamp group selection.")
     parser.add_argument("--joint-staged-family", action="store_true",
                         help="On first group requests, pair scope with class and delay family work until requested.")
     parser.add_argument("--joint-group-check", action="store_true",

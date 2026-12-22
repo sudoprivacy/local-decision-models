@@ -979,19 +979,16 @@ def test_whole_group_keeps_the_check_independent_of_unneeded_references(monkeypa
         return out
 
     def score(engine, rows):
-        raise AssertionError("already scored both members and whole-room check")
+        assert calls == ["scope"] and len(rows) == 2
+        calls.append("class")
+        if category == "tie":
+            return [[0.5, 0.5, 0, 0, 0], None], 7
+        if category == "other":
+            return [[0, 0, 0, 0, 1], None], 7
+        return [[1, 0, 0, 0, 0], [0, 1, 0]], 7
 
     def together(engine, adapters, left, right, score, roles):
-        if not calls:
-            assert roles == ("default", "default") and len(left) == 1 and len(right) == 2
-            calls.append("scope")
-            assert left[0][0] == {"用户原话": text}
-            if category == "tie":
-                return [[0, 1]], [[0.5, 0.5, 0, 0, 0], None], 11
-            if category == "other":
-                return [[0, 1]], [[0, 0, 0, 0, 1], None], 11
-            return [[0, 1]], [[1, 0, 0, 0, 0], [0, 1, 0]], 11
-        assert calls == ["scope"] and roles == ("member", "default")
+        assert calls == ["scope", "class"] and roles == ("member", "default")
         assert len(left) == 2 and len(right) == 1
         targets = ["灯带1", "灯带2", "阅读灯"] if review == "remainder" else ["灯带1", "灯带2", "筒灯", "阅读灯"]
         assert right[0][0]["将被操作的全部设备"] == targets
@@ -1009,6 +1006,10 @@ def test_whole_group_keeps_the_check_independent_of_unneeded_references(monkeypa
         return [[1, 0, 0, 0], None], [result[review]], 13
 
     def actual_list(state, question, actions, **kwargs):
+        if not calls:
+            assert state == {"用户原话": text} and actions == [False, True]
+            calls.append("scope")
+            return True, 11
         assert review in ("disagree", "subset")
         assert state["将被操作的全部设备"] == ["灯带1", "灯带2", "阅读灯"]
         assert state["其余会保持原状的灯"] == ["筒灯"]
@@ -1024,8 +1025,8 @@ def test_whole_group_keeps_the_check_independent_of_unneeded_references(monkeypa
     assert advice["action"] == action and not advice["executed"]
     assert reviews == [action] * 3
     rescore = review in ("disagree", "subset")
-    assert calls == (["scope", "members"] if review else ["scope"]) + (["rescore"] if rescore else [])
-    assert advice["inference_ms"] == (24 if review else 11) + (17 if rescore else 0)
+    assert calls == (["scope", "class", "members"] if review else ["scope", "class"]) + (["rescore"] if rescore else [])
+    assert advice["inference_ms"] == (31 if review else 18) + (17 if rescore else 0)
     if remainder and action == "turn_off":
         assert advice["members"] == ["L0", "L1", "L3"]
     assert scorer.engine.template.truncation_strategy == "prior"
@@ -1070,21 +1071,21 @@ def test_lamp_review_cannot_supply_a_different_or_later_verdict(monkeypatch, mut
     pair = group_device_class_question(text), lamp_direction_question(text)
     full = deepcopy(power_group_check(text, room, room_power_groups(room), "全部灯具", True))
     ballot = joint.GroupBallot.prepare(text, room["devices"], *pair)
-    assert plan.prepare_whole(scorer, ballot.questions) is None
-    assert next(plan.scope(scorer, group_scope_question(text, True), 'room/on')[0]) is True
+    assert plan.prepare_whole(scorer, ballot.questions, "room/on") is None
+    assert plan.scope(scorer, group_scope_question(text, True), "room/on") is None
     plan.requested = True
-    assert list(plan.take_class(pair)[0]) == ["lamp", "turn_on"]
-    assert plan.prepare_whole(scorer, ballot.questions) is None
+    assert plan.take_class(pair) is None
+    assert plan.prepare_whole(scorer, ballot.questions, "room/on") is None
     plan.used_members = True
     scorer.option_votes = observe
-    assert plan.prepare_whole(scorer, ballot.questions[:1]) is None
+    assert plan.prepare_whole(scorer, ballot.questions[:1], "room/on") is None
     if mutation == "label":
         room["devices"][-1]["label"] = "changed"
-        assert plan.prepare_whole(scorer, ballot.questions) is None
+        assert plan.prepare_whole(scorer, ballot.questions, "room/on") is None
         return
-    votes, cost = plan.prepare_whole(scorer, ballot.questions)
+    votes, cost = plan.prepare_whole(scorer, ballot.questions, "room/on")
     assert cost == 13 and next(votes) == "all" and not observed
-    assert plan.prepare_whole(scorer, ballot.questions) is None
+    assert plan.prepare_whole(scorer, ballot.questions, "room/on") is None
     if mutation == "inventory":
         room["devices"].reverse()
     elif mutation == "options":
@@ -1108,7 +1109,8 @@ def test_lamp_review_cannot_supply_a_different_or_later_verdict(monkeypatch, mut
         assert observed == ["untouched"]
     else:
         assert answer is None
-    assert plan.prepared_whole is None and plan.scope(scorer, full, 'room/on') is None
+    assert plan.prepared_whole is None and plan.scope(scorer, full, "room/on") is None
+    assert plan.prepare_whole(scorer, ballot.questions, "room/on") is None
 
 
 @pytest.mark.parametrize("hint", ["named/on", "named/off", "hold/hold", None, "rest/off"])
@@ -1121,7 +1123,10 @@ def test_only_identifiable_model_scope_hints_can_start_a_list_review(hint):
     scorer = SimpleNamespace(args=args)
     plan = joint.GroupSchedule(scorer, text, room)
     assert plan.scope(scorer, group_scope_question(text, True), hint) is None
-    assert plan.whole_candidate is None and not plan.staged
+    assert not plan.staged
+    plan.requested = plan.used_members = True
+    assert plan.prepare_whole(scorer, (None, None), hint) is None
+    assert not plan.scored_whole
 
 
 @pytest.mark.parametrize("named", ["灯带1", "筒灯"])

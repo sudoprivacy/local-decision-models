@@ -158,7 +158,8 @@ class GroupSchedule:
         self.stage_first = (self.allow_check and not self.repeat
                             and getattr(scorer.args, "joint_staged_family", False) is True)
         self.allow_whole = self.stage_first and getattr(scorer.args, "joint_whole_review", False) is True
-        self.whole_candidate = self.prepared_whole = None
+        self.prepared_whole = None
+        self.scored_whole = False
         self.early_class = None
         self.staged = False
         self.used_check = False
@@ -216,12 +217,17 @@ class GroupSchedule:
             groups[selected] = chosen
         return power_group_check(self.text, self.snapshot, groups, selected, True)
 
-    def prepare_whole(self, scorer, specs):
-        if (not self.allow_whole or not self.staged or not self.used_members
-                or not self.whole_candidate or self.prepared_whole is not None or len(specs) != 2
+    def prepare_whole(self, scorer, specs, projection):
+        # Wait for both the group and class votes. The ordinary selector
+        # reaches these member questions only when it actually chose lamps.
+        if (not self.allow_whole or not self.requested or not self.used_members or self.staged
+                or self.scored_whole or len(specs) != 2
                 or self._digest(self.text, self.snapshot) != self.digest):
             return None
-        check, self.whole_candidate = self.whole_candidate, None
+        check = self._whole(projection)
+        if check is None:
+            return None
+        self.scored_whole = True
         ballot = _WholeReview(check)
         votes, cost = scorer.option_votes(specs, "member", ballot=ballot)
         self.prepared_whole = _purpose_key(self.text, *check), ballot
@@ -255,11 +261,7 @@ class GroupSchedule:
             return None
         extra = self._family()
         if extra is None:
-            if not self.allow_whole:
-                return None
-            self.whole_candidate = self._whole(projection)
-            if self.whole_candidate is None:
-                return None
+            return None
         if self.stage_first:
             from home_room_selection import group_device_class_question, lamp_direction_question
 
