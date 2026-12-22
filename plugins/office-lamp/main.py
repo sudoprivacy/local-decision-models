@@ -1476,8 +1476,15 @@ def _execute_room_batch(request, policy, reference, history, plan, timing, start
     from . import room_batch as batch
     from .lamp_score_receipt import named_command
 
+    # Only an already claimed, directly executable group has a repeat decision.
+    # Start an identity-only request before opening the batch journal. The
+    # ordinary insert still owns the operation and must win before any write.
+    prepared = _prepare_group_identity(request, policy, reference) if repeat is not None else None
     with closing(batch.database()) as db, ExitStack() as resources:
-        code = batch.start_confirmed(db, policy, reference, plan)
+        if prepared is None:
+            code = batch.start_confirmed(db, policy, reference, plan)
+        else:
+            code = batch.start_confirmed(db, policy, reference, plan, prepared_code=prepared[0])
         if code is None:
             row = db.execute("SELECT plan FROM batches WHERE actor=? AND thread=? AND source=?",
                              (policy["actor"], policy["thread"], reference)).fetchone()
@@ -1649,6 +1656,10 @@ def _execute_room_batch(request, policy, reference, history, plan, timing, start
                     (code, index, json.dumps({"message": m["message"], "status": "started"}))
                     for index, m in enumerate(members)])
             if repeat is not None:
+                if prepared:
+                    joining = time.perf_counter()
+                    prepared[1].join(timeout=.25)
+                    timing["identity_join_ms"] = round((time.perf_counter() - joining) * 1000)
                 control = getattr(getattr(request, "runtime", None), "control", None)
                 if (getattr(control, "drain_requested", False) or not registered_model(request, policy)
                         or batch.approved_repeat(policy, reference, plan, snapshot, group_score) != repeat):
@@ -2228,6 +2239,29 @@ def _identity_control(request, policy, message):
             or not _identity_enabled(policy)):
         return None
     return control
+
+
+def _prepare_group_identity(request, policy, message):
+    """Issue one optional hint bound to a new packet ID, never a cached state."""
+    import secrets
+
+    if not callable(getattr(getattr(request, "runtime", None), "stream_writer", None)):
+        return None
+    path = Path(os.environ.get("MOSSWORK_LAMP_BINDING", str(Path.home() / ".mosswork/office-lamp-binding.json")))
+    try:
+        with path.with_name("office-lamp-group-identity.txt").open("rb") as stream:
+            setting = stream.read(72)
+        encoded = json.dumps(policy, sort_keys=True, separators=(",", ":")).encode()
+        if setting != b"udp-v1 " + hashlib.sha256(encoded).hexdigest().encode() or not _baseline_enabled(policy, group=True):
+            return None
+    except (OSError, TypeError, ValueError):
+        return None
+    control = _identity_control(request, policy, message)
+    if control is None:
+        return None
+    code = secrets.token_hex(8)
+    pending = _start_identity(policy, code, control, 0)
+    return (code, pending) if pending is not None else None
 
 
 def _schedule_identity(request, policy, message, vote, *, score_started=None):

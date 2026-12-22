@@ -104,7 +104,7 @@ class RepeatPowerTests(unittest.TestCase):
         self.final.assert_called_once()
         self.second.assert_not_called()
 
-    def http_turn(self, *, header="1", lost=False, broken_writer=False, baseline=None, stream=None):
+    def http_turn(self, *, header="1", lost=False, broken_writer=False, baseline=None, stream=None, prepare=None):
         key = self.binding.with_suffix(".key")
         key.write_bytes(b"synthetic-office-group-scoring-key")
         self.policy.update(web_score_key_file=str(key), service_key="synthetic")
@@ -134,6 +134,10 @@ class RepeatPowerTests(unittest.TestCase):
                     raise BrokenPipeError
 
         self.request.runtime = SimpleNamespace(stream_writer=progress)
+        if prepare:
+            self.request.runtime.control = SimpleNamespace(drain_requested=False)
+            marker = digest if prepare == "enabled" else "other"
+            self.binding.with_name("office-lamp-group-identity.txt").write_bytes(f"udp-v1 {marker}".encode())
         with patch.object(self.app.http.client, "HTTPConnection") as connect:
             conn = connect.return_value
             response = conn.getresponse.return_value
@@ -172,6 +176,23 @@ class RepeatPowerTests(unittest.TestCase):
             self.assertEqual(conn.request.call_args.args[3]["X-Office-Observe-Power"], "1")
             conn.close.assert_called_once()
         return events, meta
+
+    def test_identity_prepared_for_current_group_code_only(self):
+        with patch.object(self.app, "_hint_gateway") as hint:
+            events, meta = self.http_turn(baseline="enabled", prepare="enabled")
+            self.assertEqual(events, ["ack", "body"])
+            self.assertIn("identity_join_ms", meta["office_batch_timing"])
+            hint.assert_called_once_with(self.policy, self.sent["message"], self.request.runtime.control)
+            self.assertRegex(self.sent["message"], r"^[0-9a-f]{16}$")
+            self.assertEqual(meta["office_batch_readback"]["status"], "verified")
+            self.assertNotIn("group_probe", self.sent)
+
+    def test_identity_preparation_disabled_when_binding_changed(self):
+        with patch.object(self.app, "_hint_gateway") as hint:
+            events, meta = self.http_turn(baseline="enabled", prepare="changed")
+            hint.assert_not_called()
+            self.assertEqual(events, ["ack", "body"])
+            self.assertNotIn("identity_join_ms", meta["office_batch_timing"])
 
     def test_repeat_uses_signed_input_only_for_this_registration(self):
         from group_repeat_test.lamp_score_receipt import request_digest, verify_group_baseline
@@ -369,6 +390,21 @@ class RepeatPowerTests(unittest.TestCase):
         self.assertIn("整批未发送", self.run_turn().content)
         self.packet.assert_not_called()
         self.second.assert_not_called()
+
+    def test_recheck_withdrawal_after_group_hint(self):
+        self.request.runtime = SimpleNamespace(control=SimpleNamespace(drain_requested=False), stream_writer=Mock())
+        started = []
+
+        def prepare(*_):
+            started.append(True)
+            self.file.write_text("[]")
+            return "b" * 16, Mock()
+
+        with patch.object(self.app, "_prepare_group_identity", side_effect=prepare):
+            self.assertIn("整批未发送", self.run_turn().content)
+        self.assertEqual(started, [True])
+        self.packet.assert_not_called()
+        self.card.assert_not_called()
 
     def test_recheck_withdrawal_between_claim_and_send(self):
         original = self.batch.start_confirmed

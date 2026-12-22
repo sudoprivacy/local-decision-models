@@ -363,9 +363,11 @@ def database():
     return db
 
 
-def start_confirmed(db, policy, source, plan):
+def start_confirmed(db, policy, source, plan, *, prepared_code=None):
     """Only called after the native review or an enrolled repeat is atomically claimed."""
-    code = secrets.token_hex(8)
+    code = secrets.token_hex(8) if prepared_code is None else prepared_code
+    if not isinstance(code, str) or not re.fullmatch("[0-9a-f]{16}", code):
+        raise ValueError("Invalid internal batch ID")
     with db:
         n = db.execute("INSERT INTO batches VALUES (?,?,?,?,?,?,?) ON CONFLICT(actor,thread,source) DO NOTHING",
                        (code, policy["actor"], policy["thread"], source, time.time(),
