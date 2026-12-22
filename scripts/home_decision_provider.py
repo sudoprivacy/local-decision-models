@@ -416,7 +416,8 @@ class Scorer:
             if getattr(self.args, "reuse_early_layers", False):
                 from home_joint_ballot import LayerReuse
 
-                self.room_adapters.layer_reuse = LayerReuse(engine.model)
+                self.room_adapters.layer_reuse = LayerReuse(
+                    engine.model, staged=getattr(self.args, "reuse_staged_layers", False))
             if member_path:
                 engine.max_batch_size = 4
         if getattr(self.args, "choice_readout", False):
@@ -1456,6 +1457,8 @@ def main():
                         help="Experimentally share unadapted MLPs for named single-lamp votes.")
     parser.add_argument("--joint-group-power", action="store_true",
                         help="Pair previously co-used lamp group questions on repeated inputs, rescoring every vote.")
+    parser.add_argument("--reuse-staged-layers", action="store_true",
+                        help="Also retain inputs to the 24th and final decoder blocks on exact repeats.")
     parser.add_argument("--reuse-early-layers", action="store_true",
                         help="Reuse early activations on the same resident office checkpoint for up to 60 seconds.")
     parser.add_argument("--joint-group-check", action="store_true",
@@ -1527,6 +1530,8 @@ def main():
         parser.error("--batch-named-open requires --batch-kelvin-roles and --named-lamp-review")
     if args.joint_named_power and not (args.batch_named_open and args.relation_members and not args.defer_lamp_reference):
         parser.error("--joint-named-power requires named opening and full relation ballots")
+    if args.reuse_staged_layers and not args.reuse_early_layers:
+        parser.error("--reuse-staged-layers requires --reuse-early-layers")
     if args.reuse_early_layers and not args.joint_group_check:
         parser.error("--reuse-early-layers requires the pinned joint group check profile")
     if args.joint_group_check and not (args.joint_group_power and args.gb10_packed_columns):

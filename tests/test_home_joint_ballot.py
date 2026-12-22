@@ -784,7 +784,7 @@ def test_check_block_preserves_separate_padded_rows(torch_cpu, monkeypatch, line
             joint._check_block(torch, block, [SimpleNamespace(active_adapters=["member"])], lanes, mask, [])
 
 
-def reused_tiny(torch):
+def reused_tiny(torch, *, staged=False):
     engine, adapters, left, right, score, layers = tiny_model(torch)
     root = engine.model.get_base_model()
 
@@ -794,7 +794,7 @@ def reused_tiny(torch):
 
     root.model = Input()
     root.model.language_model = SimpleNamespace(layers=layers)
-    adapters.layer_reuse = store = joint.LayerReuse(engine.model)
+    adapters.layer_reuse = store = joint.LayerReuse(engine.model, staged=staged)
     calls = []
     values = {"token": 1, "offset": 0, "mask": 1}
     counts = [0] * len(layers)
@@ -893,3 +893,76 @@ def test_layer_reuse_expiry_and_capacity(torch_cpu, monkeypatch):
     store.budget = 1
     run()
     assert not store.entries
+
+
+def test_staged_reuse_recomputes_both_attribution_layers_and_the_final_block(torch_cpu):
+    run, counts, _, calls, store, _, layers = reused_tiny(torch_cpu, staged=True)
+    hooks = []
+    outputs = []
+
+    def observe(index):
+        def record(block, args, result):
+            outputs.append((index, tuple(result.flatten().tolist())))
+        return record
+
+    try:
+        for index in (15, 23, 31):
+            hooks.append(layers[index].register_forward_hook(observe(index)))
+        first = run()
+        assert all(counts)
+        saved = list(outputs)
+        assert len(saved) == 6
+        outputs.clear()
+        assert first == run() and saved == outputs
+        assert [i for i, n in enumerate(counts) if n] == [15, 23, 31]
+        assert calls == [2, 3]
+        _, size, packed = next(iter(store.entries.values()))
+        assert len(packed) == 6 and size == sum(h.element_size() * h.numel() for h in packed)
+    finally:
+        for handle in hooks:
+            handle.remove()
+
+
+@pytest.mark.parametrize("index", [0, 14, 15, 22, 23, 29, 30])
+def test_staged_reuse_discards_all_lanes_after_change(torch_cpu, index):
+    run, counts, _, _, store, _, layers = reused_tiny(torch_cpu, staged=True)
+    layers[index].register_buffer("revision", torch_cpu.ones(1))
+    reference = run()
+    assert len(store.entries) == 1
+    assert run() == reference and not counts[0]
+    layers[index].revision.add_(1)
+    assert run() == reference and all(counts)
+
+
+def test_staged_entry_is_complete_or_omitted(torch_cpu):
+    run, counts, flags, _, store, _, _ = reused_tiny(torch_cpu, staged=True)
+    store.max_entry = 59  # Three pairs of (2 + 3) float32 values take 60 bytes.
+    first = run()
+    assert not store.entries and run() == first and all(counts)
+    store.max_entry = 60
+    flags["fail"] = True
+    with pytest.raises(ValueError, match="incomplete test"):
+        run()
+    assert not store.entries
+    flags["fail"] = False
+    assert run() == first and all(counts)
+    assert run() == first and not counts[0]
+    key, (when, size, saved) = next(iter(store.entries.items()))
+    store.entries[key] = when, size, saved[:-1]
+    assert run() == first and all(counts)
+    assert len(store.entries[key][2]) == 6
+    assert run() == first and not counts[0]
+    store.entries[key] = when, size, (*saved[:-1], saved[-1][:1])
+    assert run() == first and all(counts)
+    assert run() == first and not counts[0]
+
+
+@pytest.mark.parametrize("key", ["token", "offset", "mask", "extra"])
+def test_staged_reuse_requires_fresh_matching_inputs(torch_cpu, key):
+    run, counts, flags, _, _, _, _ = reused_tiny(torch_cpu, staged=True)
+    run()
+    flags[key] = 5
+    run()
+    assert all(counts)
+    run()
+    assert bool(counts[0]) is (key == "extra")

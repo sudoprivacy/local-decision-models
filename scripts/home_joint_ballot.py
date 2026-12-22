@@ -741,7 +741,10 @@ class LayerReuse:
     budget = 96 * 1024 * 1024
     max_entry = 24 * 1024 * 1024
 
-    def __init__(self, model):
+    def __init__(self, model, *, staged=False):
+        # Checkpoints immediately precede the two attribution blocks and
+        # final decoder block. Those three blocks always run on every hit.
+        self.checkpoints = (14, 22, 30) if staged else (14,)
         self.owner = weakref.ref(model)
         self.entries = {}
         self.signature = None
@@ -754,7 +757,7 @@ class LayerReuse:
             del self.entries[next(iter(self.entries))]
         # The resident never trains or swaps checkpoint files in place. Also
         # invalidate on a replaced block, adapter or tracked in-place update.
-        early = blocks[:15]
+        early = blocks[:self.checkpoints[-1] + 1]
         signature = (tuple(map(id, early)), tuple(
             (id(x), None if x.is_inference() else x._version, x.device, x.dtype)
             for block in early for source in (block.parameters(), block.buffers()) for x in source
@@ -788,6 +791,8 @@ class _LayerPass:
         self.seen = 0
         self.eligible = True
         self.key = self.found = self.candidate = None
+        self.checkpoints = store.checkpoints
+        self.fragments = []
 
     def observe(self, module, args, inputs):
         import torch
@@ -818,22 +823,40 @@ class _LayerPass:
             self.key = self.digest.digest()
             entry = self.store.entries.get(self.key)
             if entry is not None:
-                self.found = entry[2]
-        if self.found is None or index >= 15:
+                # Validate every lane before skipping even the first block.
+                saved = entry[2]
+                if (len(lanes) != self.expected or len(saved) != self.expected * len(self.checkpoints)
+                        or any((h.shape, h.dtype, h.device) != (x.shape, x.dtype, x.device)
+                               for h, (x, _) in zip(saved, tuple(lanes) * len(self.checkpoints), strict=True))):
+                    del self.store.entries[self.key]
+                else:
+                    self.found = entry[2]
+        if self.found is None or index > self.checkpoints[-1] or index - 1 in self.checkpoints:
             return None
-        # All callers still advance in lockstep. Restore the residual just
-        # before block 16, where the first attribution hook observes its output.
-        if index < 14:
+        if index not in self.checkpoints:
             return tuple(x for x, _ in lanes)
-        for (x, _), h in zip(lanes, self.found, strict=True):
+        if len(self.found) != self.expected * len(self.checkpoints) or len(lanes) != self.expected:
+            raise RuntimeError("Incomplete activation checkpoint")
+        offset = self.checkpoints.index(index) * self.expected
+        restored = self.found[offset:offset + self.expected]
+        for (x, _), h in zip(lanes, restored, strict=True):
             if (x.shape, x.dtype, x.device) != (h.shape, h.dtype, h.device):
                 raise RuntimeError("Unexpected activation layout")
-        return tuple(h.clone() for h in self.found)
+        return tuple(h.clone() for h in restored)
 
     def capture(self, index, outputs):
-        if index == 14 and self.key is not None and self.found is None:
-            if sum(x.numel() * x.element_size() for x in outputs) <= self.store.max_entry:
-                self.candidate = tuple(x.detach().clone() for x in outputs)
+        if index not in self.checkpoints or self.key is None or self.found is not None or not self.eligible:
+            return
+        size = sum(x.numel() * x.element_size() for x in outputs)
+        if (len(outputs) != self.expected
+                or len(self.fragments) != self.checkpoints.index(index) * self.expected
+                or size * len(self.checkpoints) > min(self.store.max_entry, self.store.budget)):
+            self.eligible = False
+            self.fragments.clear()
+            return
+        self.fragments.extend(x.detach().clone() for x in outputs)
+        if index == self.checkpoints[-1]:
+            self.candidate = tuple(self.fragments)
 
     def commit(self):
         if self.candidate is not None and self.eligible and self.seen == self.expected:
