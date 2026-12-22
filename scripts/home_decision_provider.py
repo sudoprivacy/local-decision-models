@@ -1452,6 +1452,8 @@ def main():
                         help="Experimentally share unadapted MLPs for named single-lamp votes.")
     parser.add_argument("--joint-group-power", action="store_true",
                         help="Pair previously co-used lamp group questions on repeated inputs, rescoring every vote.")
+    parser.add_argument("--joint-group-check", action="store_true",
+                        help="Score a repeated family membership check with two earlier default-adapter questions.")
     parser.add_argument("--joint-scene-purpose", action="store_true",
                         help="Pair scene intent and request purpose on correlated office model calls.")
     parser.add_argument("--gb10-pointwise", action="store_true",
@@ -1519,6 +1521,8 @@ def main():
         parser.error("--batch-named-open requires --batch-kelvin-roles and --named-lamp-review")
     if args.joint_named_power and not (args.batch_named_open and args.relation_members and not args.defer_lamp_reference):
         parser.error("--joint-named-power requires named opening and full relation ballots")
+    if args.joint_group_check and not (args.joint_group_power and args.gb10_packed_columns):
+        parser.error("--joint-group-check requires joint group power and packed GB10 scoring")
     if args.joint_group_power and not (args.joint_named_power and args.batch_group_direction and args.paired_prefill):
         parser.error("--joint-group-power requires paired prefill, joint named power and batched group direction")
     if args.joint_scene_purpose and not (args.joint_named_power and args.named_lamp_review and args.power_veto

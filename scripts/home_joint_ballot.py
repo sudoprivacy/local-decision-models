@@ -1,9 +1,9 @@
-"""Share unadapted feed-forward work and optional dense input projections of two 9B votes.
+"""Share feed-forward work among independently masked 9B votes.
 
-The UnixStreamServer runs one request at a time. Swift builds the two attention
-masks and scores the two heads independently. Only one lane executes decoder
-code at a time and both use the same CUDA stream. Never use a partially scored
-pair or let a worker survive the lifetime of the model modifications.
+The UnixStreamServer runs one request at a time. Swift builds each attention
+mask and scores each head independently. Only one lane executes decoder
+code at a time, and all lanes use the same CUDA stream. Never use a partial
+result or let a worker survive the lifetime of the model modifications.
 """
 
 import hashlib
@@ -128,21 +128,35 @@ class NamedBallot:
         return (option_probabilities(r) for r in responses), 0
 
 
+# Only the shape of the last series of forwards survives the call. Never
+# remember whether the check passed or which devices or actions were selected.
+_WITH_CHECK = object()
+
+
 class GroupSchedule:
     """Remember which forwards ran together, never their outputs or a device state.
 
     A new text/inventory takes the ordinary serial route. The only persistent
-    state is a bounded in-process set of digests with a family-review bit.
+    state is a bounded in-process set of digests with family and final-review scheduling hints.
     A miss or an evicted hint merely changes how the next call is scheduled.
     """
 
-    def __init__(self, scorer, text, snapshot):
+    @staticmethod
+    def _digest(text, snapshot):
         devices = [(d["product_type"], d["label"], d.get("display_name"), d.get("demo_lamp"))
                    for d in snapshot["devices"]]
-        self.digest = hashlib.sha256(json.dumps([text, devices], ensure_ascii=False).encode()).digest()
+        return hashlib.sha256(json.dumps([text, devices], ensure_ascii=False).encode()).digest()
+
+    def __init__(self, scorer, text, snapshot):
+        self.digest = self._digest(text, snapshot)
         self.history = vars(scorer).setdefault("_group_schedules", {})
         self.repeat = self.digest in self.history
-        self.repeat_family = self.history.pop(self.digest, False)
+        hint = self.history.pop(self.digest, False)
+        self.repeat_family = bool(hint)
+        self.allow_check = getattr(getattr(scorer, "args", None), "joint_group_check", False) is True
+        self.repeat_check = self.allow_check and hint is _WITH_CHECK
+        self.used_check = False
+        self.pending_check = None
         self.requested = self.used_members = self.used_family = False
         self.text, self.snapshot = text, snapshot
         self.pending = None
@@ -151,15 +165,33 @@ class GroupSchedule:
         if self.requested and self.used_members:
             if len(self.history) >= 32:
                 del self.history[next(iter(self.history))]
-            self.history[self.digest] = self.used_family
+            self.history[self.digest] = _WITH_CHECK if self.used_check else self.used_family
 
     def _family(self):
         from home_room_selection import family_review_questions, room_power_groups
 
         return family_review_questions(self.text, room_power_groups(self.snapshot))[1]
 
+    def _candidate_check(self):
+        from home_room_selection import family_review_questions, power_group_check, room_power_groups
+
+        groups = room_power_groups(self.snapshot)
+        candidate, questions = family_review_questions(self.text, groups)
+        if questions is not None:
+            return power_group_check(self.text, self.snapshot, groups, candidate, True)
+        return None
+
     def scope(self, scorer, spec):
-        if not self.repeat_family or self.pending is not None:
+        if self.allow_check and self.used_members and self.used_family and not self.used_check:
+            held, self.pending_check = self.pending_check, None
+            expected = self._candidate_check()
+            key = _purpose_key(self.text, *spec)
+            if (expected is not None and key == _purpose_key(self.text, *expected)
+                    and self._digest(self.text, self.snapshot) == self.digest):
+                self.used_check = True
+                if held is not None and held[0] == key:
+                    return held[1], 0
+        if not self.repeat_family or self.pending is not None or self.requested:
             return None
         from home_room_selection import group_scope_question
 
@@ -169,14 +201,29 @@ class GroupSchedule:
         extra = self._family()
         if extra is None:
             return None
-        votes, cost = scorer.option_votes((spec, *extra), "default", ballot=self)
+        check = self._candidate_check() if self.repeat_check else None
+        questions = (spec, *extra) if check is None else (spec, *extra, check)
+        votes, cost = scorer.option_votes(questions, "default", ballot=self)
         votes = iter(votes)
-        self.pending = GroupBallot._key(extra), votes
+        # Consume the scope first. The normal selector must request the two
+        # family votes, in order, before it may request a matching full check.
+        key = _purpose_key(self.text, *check) if check is not None else None
+
+        def family_votes():
+            yield next(votes)
+            second = next(votes)
+            if key is not None:
+                self.pending_check = key, votes
+            yield second
+
+        self.pending = GroupBallot._key(extra), family_votes()
         return votes, cost
 
     def run(self, scorer, rows, score):
         # Preserve each lane's original padding, mask and readout dimensions.
         # Joining all three rows into one batch changes the option scores.
+        if len(rows) == 4 and self.repeat_check:
+            return _score_checked_scope(scorer, rows, score)
         if len(rows) != 3:
             raise ValueError("expected one scope and two family rows")
         first, other, cost = _score_roles(scorer.engine, scorer.room_adapters, rows[:1], rows[1:],
@@ -707,5 +754,145 @@ def _score_roles(engine, adapters, first_rows, other_rows, score, names):
                 or len(first) != len(first_rows) or len(second) != len(other_rows)):
             raise RuntimeError("invalid joint readout")
         return first, second, (time.perf_counter() - start) * 1000
+    finally:
+        _exclusive.release()
+
+
+def _check_block(torch, block, roles, lanes, mask, checks):
+    """Share the unadapted MLP across three independently padded default forwards."""
+    if (not _direct_prefill(block, True) or mask is None
+            or any(module.active_adapters != ["default"] for module in roles)):
+        raise RuntimeError("unexpected family-check decoder")
+    # The original scope/family pair keeps its exact input-projection shapes.
+    # The independent last check must still apply its own padding mask.
+    linear = hasattr(block, "linear_attn")
+    with _gdn_inputs(torch, block, lanes[0], lanes[1], mask, checks, reuse_mask=linear):
+        residuals = [x + _attention_only(block, (x, kw)) for x, kw in lanes[:2]]
+    third, kw = lanes[2]
+    if linear:
+        attention = block.linear_attn(hidden_states=block.input_layernorm(third),
+                                      cache_params=kw.get("past_key_values"),
+                                      attention_mask=kw.get("attention_mask"))
+    else:
+        attention = _attention_only(block, lanes[2])
+    residuals.append(third + attention)
+    features = [block.post_attention_layernorm(x).flatten(0, 1) for x in residuals]
+    sizes = [x.size(0) for x in features]
+    pieces = block.mlp(torch.cat(features).unsqueeze(0)).split(sizes, 1)
+    return [x + out.view_as(x) for x, out in zip(residuals, pieces, strict=True)]
+
+
+def _interleave_check(torch, blocks, roles, mask, calls, *, timeout):
+    """Park each Swift caller at its next block. Only one caller runs at a time."""
+    stream = torch.cuda.current_stream()
+    owner = threading.current_thread()
+    requests = [Queue(), Queue()]
+    replies = [Queue(), Queue()]
+    parked = [None, None]
+    results = [None, None]
+    errors = []
+    checks = []
+    completed = 0
+
+    def wait(channel):
+        try:
+            item = channel.get(timeout=timeout)
+        except Empty:
+            raise TimeoutError("family check rendezvous expired") from None
+        if item is None:
+            if errors:
+                raise RuntimeError("family check scoring failed") from errors[0]
+            raise RuntimeError("family check interrupted")
+        return item
+
+    def work(slot):
+        try:
+            with torch.cuda.stream(stream):
+                results[slot] = calls[slot + 1]()
+        except BaseException as exc:
+            errors.append(exc)
+        finally:
+            requests[slot].put(None)
+
+    workers = [threading.Thread(target=work, args=(i,), name=name)
+               for i, name in enumerate(("lamp-family", "lamp-check"))]
+
+    def layer(index, block):
+        @wraps(block.forward)
+        def run(x, **kw):
+            nonlocal completed
+            thread = threading.current_thread()
+            if torch.is_grad_enabled() or torch.cuda.current_stream() != stream:
+                raise RuntimeError("expected inference on the request stream")
+            if thread in workers:
+                slot = workers.index(thread)
+                requests[slot].put((index, x, kw))
+                return wait(replies[slot])
+            if thread is not owner or completed != index:
+                raise RuntimeError("unexpected family check layer")
+            lanes = [(x, kw)]
+            for slot, worker in enumerate(workers):
+                if index == 0:
+                    worker.start()
+                else:
+                    replies[slot].put(parked[slot])
+                number, hidden, params = wait(requests[slot])
+                if number != index:
+                    raise RuntimeError("family check layer order changed")
+                lanes.append((hidden, params))
+            hidden = _check_block(torch, block, roles[index], lanes, mask, checks)
+            scoped, parked[0], parked[1] = hidden
+            completed += 1
+            if completed == len(blocks):
+                # Each readout runs while the other two callers are parked.
+                for slot in (1, 0):
+                    replies[slot].put(parked[slot])
+                    workers[slot].join(timeout)
+                    if workers[slot].is_alive():
+                        raise TimeoutError("family check readout expired")
+                    if errors:
+                        raise RuntimeError("family check readout failed") from errors[0]
+            return scoped
+
+        return run
+
+    with ExitStack() as stack:
+        for index, block in enumerate(blocks):
+            stack.enter_context(_forward(block, layer(index, block)))
+        try:
+            first = calls[0]()
+        finally:
+            for reply in replies:
+                reply.put(None)
+            for worker in workers:
+                if worker.ident is not None:
+                    worker.join()
+        if errors or completed != len(blocks) or any(r is None for r in results):
+            raise RuntimeError("incomplete family check")
+        _verify_inputs(torch, checks)
+        return first, *results
+
+
+def _score_checked_scope(scorer, rows, score):
+    import torch
+
+    if not _exclusive.acquire(blocking=False):
+        raise RuntimeError("concurrent joint scoring")
+    try:
+        started = time.perf_counter()
+        engine, adapters = scorer.engine, scorer.room_adapters
+        model = engine.model
+        blocks = tuple(model.get_base_model().model.language_model.layers)
+        if (len(rows) != 4 or model.training or len(blocks) != 32 or adapters.model is not model
+                or adapters.active != "default" or model.active_adapters != ["default"]
+                or not adapters.paired_prefill or engine.template.truncation_strategy != "raise"):
+            raise RuntimeError("incompatible family check model or template")
+        roles = _paired_layers(model, blocks, "default", "default")
+        calls = [lambda batch=batch: score(engine, batch)[0] for batch in (rows[:1], rows[1:3], rows[3:])]
+        scores = _interleave_check(torch, blocks, roles, adapters.gdn_mask, calls, timeout=6)
+        if (adapters.active != "default" or model.active_adapters != ["default"]
+                or [len(s) for s in scores] != [1, 2, 1]):
+            raise RuntimeError("invalid family check readout")
+        return [item for batch in scores for item in batch], (time.perf_counter() - started) * 1000
     finally:
         _exclusive.release()

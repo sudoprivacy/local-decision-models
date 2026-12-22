@@ -598,3 +598,187 @@ def test_only_three_direction_rows_batch_self_attention_inputs(torch_cpu, monkey
     with torch.inference_mode():
         joint._combine(torch, layer, lambda x: x + layer.mlp(x), [], left, right, roles, paired_prefill=True)
     assert calls == [full_inputs]
+
+
+@pytest.mark.parametrize("change", ["none", "members", "remaining", "choice_order", "identity", "label", "prompt", "disabled"])
+def test_repeated_scope_checks_exact_current_partition_once(change):
+    from copy import deepcopy
+
+    from home_room_selection import (
+        family_review_questions,
+        group_scope_question,
+        power_group_check,
+        room_power_groups,
+    )
+
+    raw = "  请关掉所有灯带 "
+    room = {"devices": group_devices()}
+    groups = room_power_groups(room)
+    selected, pair = family_review_questions(raw, groups)
+    full = power_group_check(raw, room, groups, selected, True)
+    spec = group_scope_question(raw, True)
+    seen = []
+
+    def score(specs, role, ballot):
+        assert specs[:3] == (spec, *pair) and role == "default"
+        seen.append(len(specs))
+        # The last vote must never be inferred from the prior call.
+        return iter([True, "narrow", "narrow", "different"][:len(specs)]), 37
+
+    scorer = SimpleNamespace(args=SimpleNamespace(joint_group_check=True), option_votes=score)
+    initial = joint.GroupSchedule(scorer, raw, room)
+    assert initial.scope(scorer, spec) is None
+    initial.requested = initial.used_members = True
+    assert initial.family(pair) is None
+    assert initial.scope(scorer, full) is None
+    initial.finish()
+    scorer.args.joint_group_check = change != "disabled"
+    plan = joint.GroupSchedule(scorer, raw, room)
+    scope, ms = plan.scope(scorer, spec)
+    assert next(scope) is True and ms == 37 and plan.pending_check is None
+    plan.requested = plan.used_members = True
+    votes, ms = plan.family(pair)
+    assert next(votes) == "narrow" and ms == 0 and plan.pending_check is None
+    assert list(votes) == ["narrow"]
+    assert seen == [3 if change == "disabled" else 4]
+    state, q, opts = deepcopy(full)
+    if change == "members":
+        state["将被操作的全部设备"].reverse()
+    elif change == "remaining":
+        state["其余会保持原状的灯"].pop()
+    elif change == "choice_order":
+        opts = dict(reversed(opts.items()))
+    elif change == "identity":
+        room["devices"][3]["display_name"] = "壁灯"
+    elif change == "label":
+        room["devices"][1]["label"] = "a-different-id"
+    elif change == "prompt":
+        state["员工原话"] = raw.strip()
+    answer = plan.scope(scorer, (state, q, opts))
+    if change == "none":
+        result, elapsed = answer
+        assert list(result) == ["different"] and elapsed == 0
+    else:
+        assert answer is None
+    assert plan.pending_check is None and plan.scope(scorer, full) is None
+
+
+def test_unused_check_not_prepared_again():
+    from home_room_selection import family_review_questions, group_scope_question, room_power_groups
+
+    raw = "打开所有灯带"
+    room = {"devices": group_devices()}
+    _, pair = family_review_questions(raw, room_power_groups(room))
+    scope = group_scope_question(raw, False)
+    seen = []
+
+    def score(specs, *a, **kw):
+        seen.append(len(specs))
+        return iter([True, "wide", "narrow"]), 5
+
+    scorer = SimpleNamespace(args=SimpleNamespace(joint_group_check=True), option_votes=score)
+    plan = joint.GroupSchedule(scorer, raw, room)
+    plan.requested = plan.used_members = plan.used_family = True
+    assert plan.scope(scorer, plan._candidate_check()) is None
+    plan.finish()
+    for _ in range(2):
+        plan = joint.GroupSchedule(scorer, raw, room)
+        assert next(plan.scope(scorer, scope)[0])
+        plan.requested = plan.used_members = True
+        assert list(plan.family(pair)[0]) == ["wide", "narrow"]
+        plan.finish()
+    assert seen == [4, 3]
+
+
+@pytest.mark.parametrize("fault", [None, "owner", "family", "check", "early", "short", "wrong_order", "foreign"])
+def test_three_separate_batches_use_one_stream_and_restore_every_override(torch_cpu, monkeypatch, fault):
+    torch = torch_cpu
+    engine, adapters, _, _, score, layers = tiny_model(torch)
+    adapters.select("default")
+    adapters.gdn_mask = object()
+    adapters.paired_prefill = True
+    scorer = SimpleNamespace(engine=engine, room_adapters=adapters)
+    rows = [3, 5, 11, 7]
+    expected = score(engine, rows)[0]
+    calls = []
+
+    def combine(runtime, block, roles, lanes, mask, checks):
+        assert runtime is torch and mask is adapters.gdn_mask
+        assert [len(x) for x, _ in lanes] == [1, 2, 1]
+        assert all(m.active_adapters == ["default"] for m in roles)
+        calls.append(block.i)
+        return [type(block).forward(block, x, **params) for x, params in lanes]
+
+    def run(engine, batch):
+        if fault == "short" and batch == [7]:
+            score(engine, batch)
+            return [], 0
+        if fault == "early" and batch == [5, 11]:
+            return [], 0
+        if fault == "wrong_order" and batch == [7]:
+            with torch.inference_mode():
+                layers[1](torch.ones(1), offset=2)
+        out = score(engine, batch)
+        if (fault == "family" and batch == [5, 11] or fault == "owner" and batch == [3]
+                or fault == "check" and batch == [7]):
+            raise ValueError("interrupted")
+        return out
+
+    monkeypatch.setattr(joint, "_check_block", combine)
+    if fault == "foreign":
+        adapters.select("member")
+    if fault:
+        with pytest.raises((ValueError, RuntimeError)):
+            joint._score_checked_scope(scorer, rows, run)
+    else:
+        actual, ms = joint._score_checked_scope(scorer, rows, run)
+        assert actual == expected and ms > 0 and calls == list(range(32))
+    assert not joint._exclusive.locked()
+    assert not any(t.name in ("lamp-family", "lamp-check") for t in threading.enumerate())
+    assert all("forward" not in vars(layer) for layer in layers)
+    adapters.select("default")
+    assert joint._score_checked_scope(scorer, rows, score)[0] == expected
+
+@pytest.mark.parametrize("linear", [True, False])
+def test_check_block_preserves_separate_padded_rows(torch_cpu, monkeypatch, linear):
+    torch = torch_cpu
+
+    def mask(x, m):
+        return x if m is None else x * m.unsqueeze(-1)
+
+    block = gdn_block(torch)
+    block.mlp = torch.nn.Linear(4, 4).eval()
+    block.post_attention_layernorm = torch.nn.LayerNorm(4).eval()
+    if linear:
+        projections = block.linear_attn
+
+        class Attention:
+            in_proj_qkv = projections.in_proj_qkv
+            in_proj_z = projections.in_proj_z
+
+            def __call__(self, hidden_states, cache_params, attention_mask):
+                assert cache_params is None
+                x = mask(hidden_states, attention_mask)
+                return self.in_proj_qkv(x)[..., :4] + self.in_proj_z(x)
+
+        block.linear_attn = Attention()
+    else:
+        del block.linear_attn
+        block.self_attn = lambda hidden_states, attention_mask: (mask(hidden_states, attention_mask), None)
+    monkeypatch.setattr(joint, "_direct_prefill", lambda b, paired: paired and b is block)
+    lanes = [(torch.randn(n, length, 4), {"attention_mask": torch.arange(length).repeat(n, 1) > i})
+             for i, (n, length) in enumerate(((1, 5), (2, 3), (1, 7)))]
+    with torch.inference_mode():
+        expected = []
+        for x, kw in lanes:
+            states = block.input_layernorm(x)
+            z = block.linear_attn(states, None, kw["attention_mask"]) if linear else mask(states, kw["attention_mask"])
+            y = x + z
+            expected.append(y + block.mlp(block.post_attention_layernorm(y)))
+        checks = []
+        actual = joint._check_block(torch, block, [], lanes, mask, checks)
+        joint._verify_inputs(torch, checks)
+        for a, b in zip(actual, expected, strict=True):
+            torch.testing.assert_close(a, b)
+        with pytest.raises(RuntimeError):
+            joint._check_block(torch, block, [SimpleNamespace(active_adapters=["member"])], lanes, mask, [])
