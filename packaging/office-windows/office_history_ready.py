@@ -315,6 +315,7 @@ class PackedHistory(IdleHistory):
     Each hit gets new message objects. A hit does not extend the deadline.
     """
 
+    _foreground = None
     _start_after = PREPARE_DELAY
     _after_ack = 0.0
 
@@ -351,13 +352,14 @@ class PackedHistory(IdleHistory):
             yield
             return
         stop = Event()
+        foreground = self._foreground
         deadline = self._clock() + timeout
 
         def finish(_):
             stop.set()
 
         def available():
-            return not stop.is_set() and self._clock() < deadline
+            return not stop.is_set() and self._foreground is foreground and self._clock() < deadline
 
         def submit():
             nonlocal timer
@@ -408,6 +410,7 @@ class ReceiptPairHistory(PackedHistory):
     # minimum quiet interval after the session lock. Only preparation waits.
     _start_after = PAIR_DELAY
     _after_ack = PAIR_AFTER_ACK
+    use_when = None
 
     def _prepare(self, base, raw, available):
         first = _idle_decode(base, raw, available)
@@ -418,6 +421,10 @@ class ReceiptPairHistory(PackedHistory):
         return first, second
 
     def _take(self, slot):
+        # An interactive query may use a matching copy before the receipt
+        # wait ends. Check the local opt-in on the reading worker as well.
+        if self.use_when is not None and not self.use_when():
+            raise ValueError("office history setting changed")
         policy, raw, deadline, copies = slot
         return copies[0], (policy, raw, deadline, copies[1:] or None)
 
@@ -635,6 +642,24 @@ class RegisteredHistory(_MarkedHistory):
         self._digest = hashlib.sha256(binding_bytes).digest()
         self._enabled()
 
+    def arm(self, receipt):
+        super().arm(receipt)
+        if self._history is not None and self.matches(receipt):
+            # A new authenticated request advances this token before it reads
+            # history. An unfinished decode yields even if the graph is busy.
+            # Completed copies still require identical bytes and live opt-in.
+            self._history.use_when = self._still_registered
+            self._history._foreground = receipt._history_turn = object()
+
+    def waiting(self, receipt, result, timeout):
+        if self._history is None or self._history._foreground is not getattr(receipt, "_history_turn", None):
+            return nullcontext()
+        return super().waiting(receipt, result, timeout)
+
+    def _still_registered(self):
+        # This runs off the event loop. Never close or detach the owner here.
+        return self._current() and _matches_file(self._path, self._marker)
+
     def _current(self):
         p = self._binding
         return (p.is_absolute() and p.resolve(strict=True) == p and p.is_file()
@@ -723,12 +748,34 @@ class DashboardPowerReceipt(_OriginalPowerReceipt):
     offer.supports_power_query = True
     offer.supports_scene_query = True
 
+    async def _open_wait(self, result):
+        # Give the ACK turn time to save its history. This wait never reserves
+        # the session. A fast field result wins immediately in either phase.
+        owner = self._history_owner
+        if owner is not None:
+            await asyncio.wait((result,), timeout=0.250)
+            if result.done():
+                return
+            # Capture the current generation only now. A concurrent query may
+            # consume a matching copy or invalidate it. No lock, database read,
+            # device decision or permissions are carried across this wait.
+            remaining = _RECEIPT_QUEUE_SECONDS - (time.perf_counter_ns() - self._origin) / 1e9
+            if remaining > 0:
+                try:
+                    with owner.waiting(self, result, remaining):
+                        await asyncio.wait((result,))
+                except Exception:
+                    # History preparation is optional. A failed context must
+                    # neither drop the actual receipt nor repeat a command.
+                    pass
+        if not result.done():
+            await asyncio.wait((result,))
+
     async def _complete(self, name, goal, result, key):
         if self._allow_queries and not result.done():
-            # No session reservation or speculative history preparation
-            # during device I/O. The original method reacquires both locks
-            # and revalidates the owner and ACK before appending the result.
-            await asyncio.wait((result,))
+            # Both locks, authorization and adjacent ACK checks remain in
+            # the original final delivery, after the field result.
+            await self._open_wait(result)
         if self._scene:
             self._scene_verified = (not result.cancelled() and result.exception() is None
                                     and result.result() is True)
@@ -917,7 +964,13 @@ ACTIVE_QUERY_LAUNCHER_SHA = "3983d025b260be996a9106436dfd9b3f987705b4ffadd8992a3
 ACTIVE_QUERY_HELPER_SHA = "57e73c7171055bf7c62ddd6f764a4f5d352341d46b2604621d37e785f2b7e5a0"
 
 
+ACTIVE_SCENE_LAUNCHER_SHA = "47c95d6e532d0caa9f78b0f5ac59b2c0f7d2fcc00879ce0ee118ed119cb6d473"
+ACTIVE_SCENE_HELPER_SHA = "cc4926f592ef87b405fb88e866924121605beb50088b076863976956ac0c0352"
+
+
 def _active_helper(origin):
+    if origin == ACTIVE_SCENE_LAUNCHER_SHA:
+        return ACTIVE_SCENE_HELPER_SHA
     if origin == ACTIVE_QUERY_LAUNCHER_SHA:
         return ACTIVE_QUERY_HELPER_SHA
     if origin == ACTIVE_GROUP_LAUNCHER_SHA:
@@ -932,7 +985,8 @@ def build_group_launcher(source, digest):
     origin = hashlib.sha256(source).hexdigest()
     previous = _active_helper(origin)
     if (not isinstance(digest, str) or len(digest) != 64
-            or digest in (REGISTERED_HELPER_SHA, ACTIVE_GROUP_HELPER_SHA, ACTIVE_QUERY_HELPER_SHA)
+            or digest in (REGISTERED_HELPER_SHA, ACTIVE_GROUP_HELPER_SHA, ACTIVE_QUERY_HELPER_SHA,
+                          ACTIVE_SCENE_HELPER_SHA)
             or any(ch not in "0123456789abcdef" for ch in digest)):
         raise ValueError("invalid group helper digest")
     replacements = [

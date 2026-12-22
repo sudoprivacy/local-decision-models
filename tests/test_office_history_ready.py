@@ -995,7 +995,7 @@ def test_registered_stage_pins_files_and_keeps_launcher_untouched(tmp_path, monk
         history.build_history_launcher(updated, digest)
 
 
-@pytest.mark.parametrize("active", [False, True, "query"])
+@pytest.mark.parametrize("active", [False, True, "query", "scene"])
 @pytest.mark.parametrize("case", ["valid", "stale_marker", "prior_changed", "reader_changed",
                                   "extra_anchor", "old_launcher", "bad_digest"])
 def test_group_upgrade_keeps_previous_host_and_setting(tmp_path, monkeypatch, case, active):
@@ -1006,7 +1006,8 @@ def test_group_upgrade_keeps_previous_host_and_setting(tmp_path, monkeypatch, ca
 
     old, helper, reader = b"original", b"candidate", b"reader"
     old_id, new_id = sha(old), sha(helper)
-    helper_pin = ("ACTIVE_QUERY_HELPER_SHA" if active == "query" else "ACTIVE_GROUP_HELPER_SHA") if active else "REGISTERED_HELPER_SHA"
+    pins = {False: "REGISTERED", True: "ACTIVE_GROUP", "query": "ACTIVE_QUERY", "scene": "ACTIVE_SCENE"}
+    helper_pin = pins[active] + "_HELPER_SHA"
     monkeypatch.setattr(history, helper_pin, old_id)
     monkeypatch.setattr(history, "GROUP_READ_SHA", sha(reader))
     root = tmp_path.resolve()
@@ -1037,7 +1038,7 @@ def test_group_upgrade_keeps_previous_host_and_setting(tmp_path, monkeypatch, ca
     if case == "extra_anchor":
         source += b"# " + (old_id.encode() if active else b"office-projected-read-r2282") + b"\n"
     if case != "old_launcher":
-        launcher_pin = ("ACTIVE_QUERY_LAUNCHER_SHA" if active == "query" else "ACTIVE_GROUP_LAUNCHER_SHA") if active else "REGISTERED_LAUNCHER_SHA"
+        launcher_pin = pins[active] + "_LAUNCHER_SHA"
         monkeypatch.setattr(history, launcher_pin, sha(source))
     monkeypatch.setattr(history, "_dashboard", lambda _: (_PILOT_SCOPE, None, raw))
 
@@ -1081,7 +1082,8 @@ def test_power_query_only_releases_session_by_mutual_opt_in(support, verified, s
     import asyncio
     import os
     from contextlib import asynccontextmanager
-    from types import ModuleType, SimpleNamespace as Obj
+    from types import ModuleType
+    from types import SimpleNamespace as Obj
     from unittest.mock import Mock
 
     path = os.environ.get("LDM_OFFICE_GROUP_RECEIPT_SOURCE")
@@ -1136,5 +1138,119 @@ def test_power_query_only_releases_session_by_mutual_opt_in(support, verified, s
         result.set_result(verified)
         await asyncio.wait_for(asyncio.gather(*rc._deliveries), 2)
         assert seen == [("session", support), ("graph", True), ("delivered", verified)]
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("case", [
+    "ready", "fast", "changed", "revoked", "invalidated", "released", "broken", "cancelled", "late",
+    "marker_late", "binding_late", "next_before", "next_during",
+])
+def test_interactive_receipt_preparation_never_reserves_a_session(case, tmp_path, sample):
+    import asyncio
+    import os
+    import time
+    from types import ModuleType
+    from types import SimpleNamespace as Obj
+
+    path = os.environ.get("LDM_OFFICE_GROUP_RECEIPT_SOURCE")
+    if not path:
+        pytest.skip("requires pinned group-capable office source")
+    rc = ModuleType("interactive_history")
+    exec(history.build_query_overlay(Path(path).read_bytes()), rc.__dict__)
+    binding = tmp_path / "binding"
+    marker = tmp_path / "opt-in"
+    binding.write_bytes(b"current")
+    marker.write_bytes(history.receipt_marker(_PILOT_SCOPE, binding.read_bytes()))
+
+    async def exercise():
+        loop = asyncio.get_running_loop()
+        result = loop.create_future()
+        saver = Obj(codec=Obj(), _office_history_sha=history.CHECKPOINT_SHA)
+        harness = Obj(_checkpointer_instance=Obj(_checkpointer=saver))
+        owner = history.RegisteredHistory(_PILOT_SCOPE, marker, binding, binding.read_bytes())
+        manager = Obj(get_agent=lambda _: harness, office_receipt_history=owner)
+        auth = Obj(user_id=1, agent_id="desk", thread_id="office", session_key="session", channel_type="dashboard")
+        gateway = Obj(require_session=lambda *_: auth)
+        receipt = rc.DashboardPowerReceipt(manager, gateway, *_PILOT_SCOPE, "request")
+        receipt._origin = time.perf_counter_ns() - (5_000_000_000 if case == "late" else 0)
+        h = saver.codec.office_history
+        if case == "broken":
+            def failed(*_):
+                raise RuntimeError("preparation failed")
+            owner.waiting = failed
+        task = asyncio.create_task(receipt._open_wait(result))
+        try:
+            # The ACK read may commit after the wait has already started.
+            await asyncio.sleep(0)
+            fetch(h, *sample)
+            if case in ("next_before", "next_during"):
+                started = Event()
+                dropped = Event()
+
+                def hold(base, raw, available):
+                    import time
+                    started.set()
+                    end = time.monotonic() + 2
+                    while time.monotonic() < end:
+                        if not available():
+                            dropped.set()
+                            raise InterruptedError
+                        time.sleep(.002)
+                    raise AssertionError("background decode did not yield")
+
+                h._prepare = hold
+                if case == "next_during":
+                    assert await asyncio.to_thread(started.wait, 2)
+                rc.DashboardPowerReceipt(manager, gateway, *_PILOT_SCOPE, "followup")
+                if case == "next_during":
+                    assert await asyncio.to_thread(dropped.wait, 2)
+                    assert not task.done()
+            if case == "fast":
+                result.set_result(True)
+            elif case == "revoked":
+                marker.unlink()
+            elif case == "released":
+                auth = None
+            if case == "cancelled":
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+                assert not result.done() and not h.submissions
+                return
+            prepared = case in ("ready", "changed", "invalidated", "marker_late", "binding_late")
+            if prepared:
+                # Observe the actual completion of the background work.
+                async def ready():
+                    while h._slot is None or h._slot[3] is None:
+                        await asyncio.sleep(.005)
+                await asyncio.wait_for(ready(), timeout=2)
+                if case == "invalidated":
+                    binding.write_bytes(b"changed")
+                elif case in ("marker_late", "binding_late"):
+                    (marker if case == "marker_late" else binding).write_bytes(b"changed")
+                    assert await asyncio.to_thread(fetch, h, *sample) == sample[0].loads_typed(sample[1])
+                    assert not h.hits
+                elif case == "changed":
+                    serializer, data = sample
+                    new = serializer.loads_typed(data)
+                    new["channel_values"]["messages"].value[-1].content = "new query"
+                    current = serializer.dumps_typed(new)
+                    assert fetch(h, serializer, current) == new
+                else:
+                    # A real query can consume the first copy during the wait.
+                    assert fetch(h, *sample) == sample[0].loads_typed(sample[1])
+            elif case != "fast":
+                await asyncio.sleep(.45)
+            if not result.done():
+                assert not task.done()
+                result.set_result(False)
+            await asyncio.wait_for(task, timeout=1)
+            assert result.result() is (case == "fast")
+            assert fetch(h, *sample) == sample[0].loads_typed(sample[1])
+            assert h.submissions == int(prepared or case == "next_during")
+            assert h.hits == (2 if case == "ready" else 0)
+        finally:
+            owner.close()
 
     asyncio.run(exercise())
