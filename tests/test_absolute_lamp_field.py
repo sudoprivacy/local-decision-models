@@ -791,6 +791,80 @@ def test_group_poll_cadence_only_skips_early_reads_after_two_slow_successes(lamp
     assert cadence.schedule(key, offsets, True) == full
 
 
+@pytest.mark.parametrize("sequence,first_start,last_old,all_start,last_incomplete", [
+    (("old", "partial", "partial", "new"), 250, (0, 20), 750, (500, 520)),
+    (("new",), 0, None, 0, None),
+    (("old", "new"), 250, (0, 20), 250, (0, 20)),
+    (("old", "timeout", "new"), 500, None, 500, None),
+    (("old", "drift", "new"), 250, None, 500, None),
+    (("old", "timeout", "old", "new"), 750, (500, 520), 750, (500, 520)),
+    (("slow", "new"), 500, (0, 320), 500, (0, 320)),
+    (("partial", "old", "partial"), 0, None, None, None),
+])
+def test_group_observation_intervals_use_adjacent_complete_samples(
+        lamp_group, monkeypatch, sequence, first_start, last_old, all_start, last_incomplete):
+    import field_cli
+    import group_lamp_power as group
+
+    gw, lamps, payload, send, _, directory = lamp_group
+    lamps[-1]["params"]["p"] = True  # Already correct. Never count this as the first change.
+    offsets = [0.25 * i for i in range(1, len(sequence) + int(sequence[0] == "slow"))]
+    monkeypatch.setattr(field_cli, "READBACK_OFFSETS_SECONDS", tuple(offsets))
+
+    class Clock:
+        now = 0
+
+        def monotonic(self):
+            return self.now
+
+        def sleep(self, delay):
+            self.now += delay
+
+    clock = Clock()
+    monkeypatch.setattr(group, "time", clock)
+    observe = group._observe
+    reads = []
+
+    def sample(*args, **kwargs):
+        current = observe(*args, **kwargs)
+        if not kwargs.get("after_write"):
+            return current
+        kind = sequence[len(reads)]
+        reads.append(kind)
+        clock.sleep(0.32 if kind == "slow" else 0.02)
+        if kind == "timeout":
+            raise TimeoutError
+        if kind in {"old", "partial", "slow"}:
+            for i in range(int(kind == "partial"), len(current) - 1):
+                current[i] = current[i].model_copy(update={"power": False})
+        if kind == "drift":
+            current[-1] = current[-1].model_copy(update={"color_temperature": 3901})
+        return current
+
+    monkeypatch.setattr(group, "_observe", sample)
+    request = payload("window", True)
+    result = send(request)
+    assert result["status"] == ("verified" if sequence[-1] == "new" else "requires_review")
+    assert send(request) == result and gw.mock_commands_sent == 1 and tuple(reads) == sequence
+    with sqlite3.connect(directory / "state/trials.sqlite") as db:
+        receipt, = db.execute("SELECT receipt FROM lamp_power_groups").fetchone()
+    t = json.loads(receipt)["timing"]
+    assert t["observation_attempts"] == len(sequence)
+    assert t.get("inconclusive_reads", 0) == sum(k in {"timeout", "drift"} for k in sequence)
+    assert t.get("skipped_poll_slots", 0) == int(sequence[0] == "slow")
+    assert t["first_changed_member_start_ms"] == first_start
+    assert t["first_changed_member_ms"] == first_start + 20
+    if all_start is None:
+        assert "all_members_start_ms" not in t and "all_members_ms" not in t
+    else:
+        assert t["all_members_start_ms"] == all_start and t["all_members_ms"] == all_start + 20
+    for key, expected in (("last_unchanged", last_old), ("last_incomplete", last_incomplete)):
+        if expected is None:
+            assert key + "_start_ms" not in t and key + "_end_ms" not in t
+        else:
+            assert (t[key + "_start_ms"], t[key + "_end_ms"]) == expected
+
+
 def test_ordered_room_reads_run_only_after_the_single_group_packet(lamp_group, monkeypatch):
     import group_lamp_power
 
