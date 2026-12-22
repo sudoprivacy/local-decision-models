@@ -687,6 +687,40 @@ def build_receipt_overlay(source: bytes, *, group=False) -> bytes:
     return text.encode()
 
 
+def build_query_overlay(source: bytes) -> bytes:
+    """Extend the pinned group-capable host, with legacy delivery by default."""
+    body = build_receipt_overlay(source, group=True)
+    # The public name is resolved by the dashboard at construction time.
+    # Preserve the whole authenticated offer and final delivery path. The
+    # opt-in only changes when the delivery joins the ordinary session queue.
+    body += b"""
+
+_OriginalPowerReceipt = DashboardPowerReceipt
+
+
+class DashboardPowerReceipt(_OriginalPowerReceipt):
+    _allow_queries = False
+
+    def offer(self, message, name, goal, result, *, allow_queries=False):
+        if self.used:
+            return False
+        self._allow_queries = allow_queries is True
+        return super().offer(message, name, goal, result)
+
+    offer.supports_power_query = True
+
+    async def _complete(self, name, goal, result, key):
+        if self._allow_queries and not result.done():
+            # No session reservation or speculative history preparation
+            # during device I/O. The original method reacquires both locks
+            # and revalidates the owner and ACK before appending the result.
+            await asyncio.wait((result,))
+        await super()._complete(name, goal, result, key)
+"""
+    compile(body, "<office-power-query>", "exec")
+    return body
+
+
 def pilot_sources(releases, *, group=False):
     """Rebuild both copies from the versions used by the pinned office launcher."""
     root = Path(releases)
@@ -696,7 +730,7 @@ def pilot_sources(releases, *, group=False):
          build_checkpoint_overlay),
         ("octop.infra.agents.dashboard_receipt",
          root / (GROUP_HOST if group else "office-projected-read-r2282") / "infra/agents/dashboard_receipt.py",
-         lambda source: build_receipt_overlay(source, group=group)),
+         build_query_overlay if group else build_receipt_overlay),
     )
     result = {}
     for name, origin, build in inputs:
@@ -843,11 +877,17 @@ REGISTERED_HELPER_SHA = "2e20780e1b9031fd1178316673da581643e0e3d10491001762d3e7d
 REGISTERED_READ_SHA = "5439380e12ae15c8550b20e89082aaf8c31b2887ff1b8418dd9762cc68379ed2"
 
 
+ACTIVE_GROUP_LAUNCHER_SHA = "58cfcddd79cbb284dac6960e3cffc60e574690a0575d6608f2f5a1f2db904642"
+ACTIVE_GROUP_HELPER_SHA = "93bcf4168c32ae60fa4c172c616bf2d9f12cd339a49cde73dbf8190ab23a2789"
+
+
 def build_group_launcher(source, digest):
     """Advance exactly one pinned launcher without removing its other startup hooks."""
-    if hashlib.sha256(source).hexdigest() != REGISTERED_LAUNCHER_SHA:
+    origin = hashlib.sha256(source).hexdigest()
+    if origin not in (REGISTERED_LAUNCHER_SHA, ACTIVE_GROUP_LAUNCHER_SHA):
         raise ValueError("unverified registered launcher")
-    if (not isinstance(digest, str) or len(digest) != 64 or digest == REGISTERED_HELPER_SHA
+    if (not isinstance(digest, str) or len(digest) != 64
+            or digest in (REGISTERED_HELPER_SHA, ACTIVE_GROUP_HELPER_SHA)
             or any(ch not in "0123456789abcdef" for ch in digest)):
         raise ValueError("invalid group helper digest")
     replacements = [
@@ -858,6 +898,12 @@ def build_group_launcher(source, digest):
         (REGISTERED_HELPER_SHA, digest),
         ('_pair_dir / "modules", _pair_flag)', '_pair_dir / "modules", _pair_flag, group=True)'),
     ]
+    if origin == ACTIVE_GROUP_LAUNCHER_SHA:
+        # Only the pinned history helper changes for an existing group host.
+        replacements = [
+            ("office-history-" + ACTIVE_GROUP_HELPER_SHA[:16], "office-history-" + digest[:16]),
+            (ACTIVE_GROUP_HELPER_SHA, digest),
+        ]
     for old, new in replacements:
         if source.count(old.encode()) != 1:
             raise ValueError("unexpected registered launcher layout")
@@ -879,12 +925,14 @@ def stage_registered_history(releases, source, helper, digest, *, group=False):
     scope, _, raw = selected
     if group:
         # Never turn a missing or stale performance setting back on during upgrade.
-        prior = releases / ("office-history-" + REGISTERED_HELPER_SHA[:16])
+        previous = (ACTIVE_GROUP_HELPER_SHA if hashlib.sha256(source).hexdigest() == ACTIVE_GROUP_LAUNCHER_SHA
+                    else REGISTERED_HELPER_SHA)
+        prior = releases / ("office-history-" + previous[:16])
         marker = prior / "receipt-marker.txt"
         entry = prior / "office_history_ready.py"
         if (marker.resolve(strict=True) != marker or marker.read_bytes() != receipt_marker(scope, raw)
                 or entry.resolve(strict=True) != entry
-                or hashlib.sha256(entry.read_bytes()).hexdigest() != REGISTERED_HELPER_SHA):
+                or hashlib.sha256(entry.read_bytes()).hexdigest() != previous):
             raise ValueError("unverified prior registration")
         read = releases / GROUP_HOST / "infra/agents/dashboard_read.py"
         if read.resolve(strict=True) != read or hashlib.sha256(read.read_bytes()).hexdigest() != GROUP_READ_SHA:

@@ -995,9 +995,10 @@ def test_registered_stage_pins_files_and_keeps_launcher_untouched(tmp_path, monk
         history.build_history_launcher(updated, digest)
 
 
+@pytest.mark.parametrize("active", [False, True])
 @pytest.mark.parametrize("case", ["valid", "stale_marker", "prior_changed", "reader_changed",
                                   "extra_anchor", "old_launcher", "bad_digest"])
-def test_group_upgrade_keeps_previous_host_and_setting(tmp_path, monkeypatch, case):
+def test_group_upgrade_keeps_previous_host_and_setting(tmp_path, monkeypatch, case, active):
     import hashlib
 
     def sha(v):
@@ -1005,7 +1006,8 @@ def test_group_upgrade_keeps_previous_host_and_setting(tmp_path, monkeypatch, ca
 
     old, helper, reader = b"original", b"candidate", b"reader"
     old_id, new_id = sha(old), sha(helper)
-    monkeypatch.setattr(history, "REGISTERED_HELPER_SHA", old_id)
+    helper_pin = "ACTIVE_GROUP_HELPER_SHA" if active else "REGISTERED_HELPER_SHA"
+    monkeypatch.setattr(history, helper_pin, old_id)
     monkeypatch.setattr(history, "GROUP_READ_SHA", sha(reader))
     root = tmp_path.resolve()
     prior = root / ("office-history-" + old_id[:16])
@@ -1014,8 +1016,8 @@ def test_group_upgrade_keeps_previous_host_and_setting(tmp_path, monkeypatch, ca
     entry.write_bytes(b"changed" if case == "prior_changed" else old)
     flag = prior / "receipt-marker.txt"
     raw = b"private-registration"
-    active = history.receipt_marker(_PILOT_SCOPE, raw)
-    flag.write_bytes(b"stale" if case == "stale_marker" else active)
+    registered = history.receipt_marker(_PILOT_SCOPE, raw)
+    flag.write_bytes(b"stale" if case == "stale_marker" else registered)
     before = (entry.read_bytes(), flag.read_bytes())
     read = root / history.GROUP_HOST / "infra/agents/dashboard_read.py"
     read.parent.mkdir(parents=True)
@@ -1027,10 +1029,16 @@ def test_group_upgrade_keeps_previous_host_and_setting(tmp_path, monkeypatch, ca
         f'helper = "{old_id}"\n'
         'start(releases, _pair_dir / "modules", _pair_flag)\n'
     ).encode()
+    if active:
+        source = (source.replace(b"office-projected-read-r2282", history.GROUP_HOST.encode())
+                  .replace(history.RECEIPT_SHA.encode(), history.GROUP_RECEIPT_SHA.encode())
+                  .replace(history.REGISTERED_READ_SHA.encode(), history.GROUP_READ_SHA.encode())
+                  .replace(b"_pair_flag)", b"_pair_flag, group=True)"))
     if case == "extra_anchor":
-        source += b"# office-projected-read-r2282\n"
+        source += b"# " + (old_id.encode() if active else b"office-projected-read-r2282") + b"\n"
     if case != "old_launcher":
-        monkeypatch.setattr(history, "REGISTERED_LAUNCHER_SHA", sha(source))
+        launcher_pin = "ACTIVE_GROUP_LAUNCHER_SHA" if active else "REGISTERED_LAUNCHER_SHA"
+        monkeypatch.setattr(history, launcher_pin, sha(source))
     monkeypatch.setattr(history, "_dashboard", lambda _: (_PILOT_SCOPE, None, raw))
 
     def sources(releases, *, group):
@@ -1041,7 +1049,7 @@ def test_group_upgrade_keeps_previous_host_and_setting(tmp_path, monkeypatch, ca
     new_root = root / ("office-history-" + new_id[:16])
     if case == "valid":
         changed, marker = history.stage_registered_history(root, source, helper, new_id, group=True)
-        assert marker == new_root / "receipt-marker.txt" and marker.read_bytes() == active
+        assert marker == new_root / "receipt-marker.txt" and marker.read_bytes() == registered
         assert (new_root / "modules/receipt.py").read_bytes() == b"fixture"
         for term in [history.GROUP_HOST, history.GROUP_READ_SHA, history.GROUP_RECEIPT_SHA, new_id, "group=True"]:
             assert term.encode() in changed
@@ -1066,3 +1074,55 @@ def test_group_pin_does_not_enable_the_previous_module(monkeypatch):
     assert b"self._history_owner.waiting" in history.build_receipt_overlay(body, group=True)
     with pytest.raises(ValueError, match="unverified"):
         history.build_receipt_overlay(body + b"\n", group=True)
+
+@pytest.mark.parametrize("support,verified", [(True, True), (True, False), (False, True)])
+def test_power_query_only_releases_session_by_mutual_opt_in(support, verified):
+    import asyncio
+    import os
+    from contextlib import asynccontextmanager
+    from types import ModuleType, SimpleNamespace as Obj
+    from unittest.mock import Mock
+
+    path = os.environ.get("LDM_OFFICE_GROUP_RECEIPT_SOURCE")
+    if not path:
+        pytest.skip("requires pinned group-capable office source")
+    rc = ModuleType("concurrent_receipt")
+    source = Path(path).read_bytes()
+    with pytest.raises(ValueError, match="unverified"):
+        history.build_query_overlay(source + b"# changed")
+    exec(history.build_query_overlay(source), rc.__dict__)
+
+    async def exercise():
+        seen = []
+        channel = Obj(channel_type="dashboard", get_debounce_key=lambda _: "key")
+        result = asyncio.get_running_loop().create_future()
+
+        async def session(_, key, action):
+            seen.append(("session", result.done()))
+            return await action()
+
+        @asynccontextmanager
+        async def locked(*_):
+            seen.append(("graph", result.done()))
+            yield
+
+        async def deliver(text):
+            seen.append(("delivered", "已核实" in text))
+
+        owner = Obj(user_id=1, agent_id="agent", thread_id="room", session_key="key", channel_type="dashboard")
+        gateway = Obj(channel_manager=Obj(get_channel=lambda _: channel, run_in_session=session),
+                      dashboard_channel_id="dash", require_session=lambda *_: owner, notify_dashboard_push=Mock())
+        manager = Obj(_thread_execution_lock=locked)
+        item = rc.DashboardPowerReceipt(manager, gateway, 1, "agent", "room", "key", "home", "request")
+        item._deliver = deliver
+        assert item.offer.supports_power_query is True
+        assert not item.offer("other", "筒灯", True, result, allow_queries=True)
+        assert item.offer("request", "筒灯", True, result, **({"allow_queries": True} if support else {}))
+        assert not item.offer("request", "筒灯", True, result, allow_queries=not support)
+        await asyncio.sleep(0)
+        assert seen == ([] if support else [("session", False)])
+        result.set_result(verified)
+        await asyncio.wait_for(asyncio.gather(*rc._deliveries), 2)
+        assert seen == [("session", support), ("graph", True), ("delivered", verified)]
+
+    asyncio.run(exercise())
