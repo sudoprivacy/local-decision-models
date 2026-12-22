@@ -409,7 +409,7 @@ class GroupBallot:
             raise ValueError("expected one full lamp group ballot")
         other = [(state, {"question": q, "options": list(opts.values())}) for state, q, opts in self.specs]
         first, self.responses, cost = _score_roles(
-            scorer.engine, scorer.room_adapters, rows, other, score, ("member", "default"))
+            scorer.engine, scorer.room_adapters, rows, other, score, ("member", "default"), scheduled_repeat=True)
         return first, cost
 
     def score(self, scorer):
@@ -880,9 +880,13 @@ class LayerReuse:
         self.signature = None
         self.recent = {} if on_repeat else None
 
-    def collect(self, names, batches):
+    def collect(self, names, batches, *, scheduled_repeat=False):
         """A hint can only enable the full capture checks, never supply a result."""
-        if self.recent is None:
+        # The group scheduler already observed this request and roster. Its
+        # second pass uses different lanes, so a digest of those batches
+        # alone would delay capture until the third request. This hint
+        # cannot bypass begin(), observation or the full activation key.
+        if self.recent is None or scheduled_repeat:
             return True
         now = time.monotonic()
         self.expire(now)
@@ -1049,7 +1053,7 @@ def _layer_pass(adapters, blocks, roles, batches, observed):
     slot.commit()
 
 
-def _score_roles(engine, adapters, first_rows, other_rows, score, names):
+def _score_roles(engine, adapters, first_rows, other_rows, score, names, *, scheduled_repeat=False):
     import torch
 
     first_role, second_role = names
@@ -1064,7 +1068,8 @@ def _score_roles(engine, adapters, first_rows, other_rows, score, names):
             raise RuntimeError("incompatible model or template")
         store = getattr(adapters, "layer_reuse", None)
         batches = (first_rows, other_rows)
-        observed = [] if store is not None and store.collect(names, batches) else None
+        capture = store is not None and store.collect(names, batches, scheduled_repeat=scheduled_repeat)
+        observed = [] if capture else None
         roles = _paired_layers(model, blocks, first_role, second_role, observed=observed)
 
         def direction():
@@ -1221,7 +1226,9 @@ def _score_checked_scope(scorer, rows, score):
         store = getattr(adapters, "layer_reuse", None)
         names = ("default",) * 3
         batches = (rows[:1], rows[1:3], rows[3:])
-        observed = [] if store is not None and store.collect(names, batches) else None
+        # This three-lane pass is only selected on a repeated full-group review.
+        capture = store is not None and store.collect(names, batches, scheduled_repeat=True)
+        observed = [] if capture else None
         roles = _paired_layers(model, blocks, "default", "default", observed=observed)
         calls = [lambda batch=batch: score(engine, batch)[0] for batch in (rows[:1], rows[1:3], rows[3:])]
         with _layer_pass(adapters, blocks, names, batches, observed) as reuse:

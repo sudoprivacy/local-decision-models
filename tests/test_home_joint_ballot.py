@@ -166,7 +166,8 @@ def test_group_ballot_keeps_class_family_and_exact_review(monkeypatch, enabled, 
             return [[0, 0, 0, 0, 1], None], 7
         return [[1, 0, 0, 0, 0], [0, 1, 0]], 7
 
-    def both(engine, adapters, left, right, score, roles):
+    def both(engine, adapters, left, right, score, roles, *, scheduled_repeat=False):
+        assert scheduled_repeat is (roles == ("member", "default"))
         if roles == ("default", "default"):
             assert len(left) == 1 and len(right) == 2
             return score(engine, left)[0], score(engine, right)[0], 6
@@ -879,6 +880,28 @@ def test_repeat_admission_defers_capture_but_checks_tokens_and_adapters(torch_cp
     assert all(counts)
     left.reverse()
     assert run() != first and all(counts) and len(store.recent) == 2
+
+
+def test_repeated_group_hint_still_requires_matching_inputs(torch_cpu):
+    run, counts, flags, calls, store, _, _ = reused_tiny(torch_cpu, staged=True, compact=True, on_repeat=True)
+    collect = store.collect
+
+    def scheduled(names, batches, *, scheduled_repeat):
+        assert not scheduled_repeat
+        return collect(names, batches, scheduled_repeat=True)
+
+    store.collect = scheduled
+    first = run()
+    assert all(counts) and len(store.entries) == 1 and not store.recent
+    assert first == run() and not counts[0] and counts[-1] and len(calls) == 2
+    flags["mask"] = 2
+    run()
+    assert all(counts)
+    run()
+    assert not counts[0]
+    flags["offset"] = 1
+    run()
+    assert all(counts)
 
 
 def test_repeat_admission_expires_without_refresh_and_is_bounded(torch_cpu, monkeypatch):

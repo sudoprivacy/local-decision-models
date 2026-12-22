@@ -1482,7 +1482,7 @@ def main():
     parser.add_argument("--reuse-layers-for-hour", action="store_true",
                         help="Allow exact activation reuse for one hour after insertion, in memory only.")
     parser.add_argument("--capture-repeated-layers", action="store_true",
-                        help="Start collecting decoder checkpoints only after seeing the same ordered batch twice.")
+                        help="Collect checkpoints for repeated ordered batches or requests already identified by the group scheduler.")
     parser.add_argument("--reuse-layers-for-eight-hours", action="store_true",
                         help="Allow exact compact activation reuse for eight hours from insertion, in memory only.")
     parser.add_argument("--joint-whole-review", action="store_true",
