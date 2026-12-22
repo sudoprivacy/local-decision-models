@@ -10,6 +10,7 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -217,6 +218,41 @@ class RegisteredGatewayMonitor:
                 or target.get("interface") != self.config.get("interface")):
             return registered_gateway_reader(target)
         return self.reader()
+
+    def verified_group_room(self, identity, pool):
+        """Only the read-only room pair can overlap the directed identity probe."""
+        from ldm.yeelight_room import GroupFinalSession
+
+        def current():
+            if (not self.track_interfaces or identity != self.config["gateway_identity"]
+                    or not approval_active(self.config)):
+                raise ValueError("Group gateway not registered")
+            interfaces = self.monitored_interfaces()
+            with self.lock:
+                latest = self.latest
+                if (latest is None or not 0 <= time.monotonic() - latest[0] <= 4
+                        or latest[1].identity != identity or latest[2] != interfaces):
+                    raise ValueError("Group discovery changed")
+                return latest[1:]
+
+        self.first_scan.wait(4)
+        target = current()
+        candidate = YeelightReader(target[0].host)
+        # No credentials or writes on this socket. Do not expose either row
+        # collection, even to the field validator, until both paths agree.
+        probe = pool.submit(self.reader)
+        try:
+            with closing(GroupFinalSession(candidate)) as link:
+                rows = link.sample(candidate, initial=False)
+                observed = time.monotonic()
+        finally:
+            # Never leave an in-flight probe for the next command to inherit.
+            verified = probe.result()
+        if current() != target or (verified.host, verified.port) != (candidate.host, candidate.port):
+            raise ValueError("Group identity or observation changed")
+        # The caller still validates the original sample on a slow probe. It
+        # must also refresh it inside the transaction before committing.
+        return verified, rows, observed
 
     def read_named_lamps(self, target):
         return named_lamps(target, reader=self.gateway_for(target))

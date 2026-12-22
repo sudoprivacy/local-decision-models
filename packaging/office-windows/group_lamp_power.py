@@ -50,9 +50,21 @@ class GroupPollCadence:
             self.slow = 0
 
 
-class RoomSample:
+class RoomRows:
     """Present one pair of gateway replies to the installed field validator."""
 
+    def __init__(self, topology, nodes):
+        self.topology, self.nodes = topology, nodes
+
+    def query(self, method, node_id=None):
+        if method == "gateway_get.topology" and node_id is None:
+            return self.topology
+        if method == "gateway_get.node" and type(node_id) is int:
+            return [row for row in self.nodes if row.get("id") == node_id]
+        raise ValueError("Unexpected observation")
+
+
+class RoomSample(RoomRows):
     def __init__(self, reader, *, initial, after_write=False, session=None):
         if not after_write and session is not None:
             self.topology, self.nodes = session.sample(reader, initial=initial)
@@ -65,13 +77,6 @@ class RoomSample:
         else:
             self.topology = reader.query("gateway_get.topology")
             self.nodes = reader.query("gateway_get.node")
-
-    def query(self, method, node_id=None):
-        if method == "gateway_get.topology" and node_id is None:
-            return self.topology
-        if method == "gateway_get.node" and type(node_id) is int:
-            return [row for row in self.nodes if row.get("id") == node_id]
-        raise ValueError("Unexpected observation")
 
 
 def _members(request):
@@ -106,6 +111,10 @@ def _members(request):
 
 def _observe(field, reader, policies, *, initial=False, after_write=False, check_group=None, session=None):
     sample = RoomSample(reader, initial=initial, after_write=after_write, session=session)
+    return _validate(field, sample, policies, check_group)
+
+
+def _validate(field, sample, policies, check_group):
     if check_group is not None:
         check_group(sample, policies)
     states = []
@@ -118,7 +127,8 @@ def _observe(field, reader, policies, *, initial=False, after_write=False, check
 
 
 def set_group_power(field, token, request, offsets, enrollment_active, *, late_scope=None, on_power_ack=None,
-                    check_group=None, cadence=None, ordered_group=False, baseline=None, on_partial=None):
+                    check_group=None, cadence=None, ordered_group=False, baseline=None, on_partial=None,
+                    joint_room=None):
     entered = time.monotonic()
     members = _members(request)
     group = request["group"]
@@ -151,12 +161,14 @@ def set_group_power(field, token, request, offsets, enrollment_active, *, late_s
                 return json.loads(stored["receipt"])
             return {"status": "pending_reconciliation", "group": group, "members": []}
 
-        reader = field._reader(policies[0])
-        checked = check_group is not None and isinstance(reader, YeelightReader)
+        if joint_room is not None and baseline is None:
+            raise ValueError("Parallel verification requires a signed group")
+        reader = None if joint_room is not None else field._reader(policies[0])
+        checked = check_group is not None and (joint_room is not None or isinstance(reader, YeelightReader))
         link = None
         if baseline is not None and not (checked and ordered_group and on_power_ack is not None and late_scope):
             raise ValueError("Signed group requires checked resident transport")
-        if checked and ordered_group:
+        if checked and ordered_group and joint_room is None:
             session = GroupFinalSession if baseline is not None else GroupPreflightSession
             link = preflight.enter_context(closing(session(reader)))
         reading = time.monotonic()
@@ -189,7 +201,21 @@ def set_group_power(field, token, request, offsets, enrollment_active, *, late_s
                     nodes.append({"id": policy.node_id, "nt": 2, "set": {"p": goal}})
                     db.execute("UPDATE trials SET phase='applying', attempts=1 WHERE id=?", (trial[0],))
             checking = time.monotonic()
-            final_check = _observe(field, reader, policies, check_group=check_group, session=link)
+            if joint_room is None:
+                final_check = _observe(field, reader, policies, check_group=check_group, session=link)
+            else:
+                reader, rows, observed_at = joint_room(policies[0].gateway_identity)
+                if not isinstance(reader, YeelightReader):
+                    raise ValueError("Missing verified group reader")
+                final_check = _validate(field, RoomRows(*rows), policies, check_group)
+                age = time.monotonic() - observed_at
+                if age < 0 or final_check != initial:
+                    raise ValueError("Group changed during identity verification")
+                if age > 0.25:
+                    # Never authorize from a delayed sample. Both readings must
+                    # agree with the signed baseline, which is itself time-limited.
+                    with closing(GroupFinalSession(reader)) as fresh:
+                        final_check = _observe(field, reader, policies, check_group=check_group, session=fresh)
             # Close even on a no-op. An interrupted second sample or close
             # rolls back the reservations before the write can be attempted.
             preflight.close()
@@ -205,10 +231,14 @@ def set_group_power(field, token, request, offsets, enrollment_active, *, late_s
         if nodes:
             if check_group is not None:
                 timing["shared_names_and_initial_ms"] = round((sampled - entered) * 1000)
-            if link is not None:
+            if link is not None or joint_room is not None:
                 first_key = "signed_initial_ms" if baseline is not None else "ordered_initial_ms"
                 timing[first_key] = round((sampled - reading) * 1000)
                 timing["ordered_final_ms"] = round((checked_at - checking) * 1000)
+                if joint_room is not None:
+                    timing["joint_final_ms"] = timing["ordered_final_ms"]
+                    timing["joint_observation_age_ms"] = round(age * 1000)
+                    timing["joint_refresh"] = int(age > 0.25)
             sending = time.monotonic()
             timing["before_send_ms"] = round((sending - entered) * 1000)
             try:

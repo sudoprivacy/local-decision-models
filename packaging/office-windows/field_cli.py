@@ -221,6 +221,18 @@ def baseline_enabled(registration, scope):
         return False
 
 
+def group_overlap_enabled(registration, scope):
+    """Local scheduling preference only. current_group checks all baseline requirements."""
+    if not scope:
+        return False
+    expected = ("group-overlap-v1 " + scope).encode("ascii")
+    try:
+        with registration.with_name("lamp-group-overlap.txt").open("rb") as stream:
+            return stream.read(len(expected) + 1) == expected
+    except OSError:
+        return False
+
+
 def probe_during_names(registration, scope):
     if not ordered_check_enabled(registration, scope):
         return False
@@ -235,7 +247,7 @@ def probe_during_names(registration, scope):
 def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_ack_reader=None, late_scope=None,
         on_power_ack=None, final_check=None, final_monitor=None, reserve_stream=None, final_seed=None,
         check_name=None, baseline=None, check_group=None, group_cadence=None, ordered_group=False,
-        group_baseline=None, on_group_partial=None):
+        group_baseline=None, on_group_partial=None, joint_room=None):
     if baseline is not None:
         if (check_name is None or final_monitor is None or final_check is None or group_enrolled is None
                 or args[-5:-4] != ["set-power"] or args[-4] == args[-3]):
@@ -252,7 +264,7 @@ def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_a
                                       READBACK_OFFSETS_SECONDS, lambda: time.time() <= deadline and group_enrolled(),
                                       late_scope=late_scope, on_power_ack=on_power_ack, check_group=check_group,
                                       cadence=group_cadence, ordered_group=ordered_group, baseline=group_baseline,
-                                      on_partial=on_group_partial)
+                                      on_partial=on_group_partial, joint_room=joint_room)
         except LampNameMismatch:
             print(json.dumps({"error_code": "lamp_name_mismatch"}))
             return 1
@@ -742,7 +754,8 @@ def serve(field, archive, expected, registration):
                 def active():
                     return approval_active(enrollment) and json.loads(registration.read_bytes()) == enrollment
 
-                check_group = group_baseline = None
+                check_group = group_baseline = joint_room = None
+                enrolled = active
                 report_partial = "observe_partial" in request
                 if report_partial and ("checked_group" not in request or "observe_power" not in request
                                        or request.pop("observe_partial") is not True):
@@ -759,6 +772,15 @@ def serve(field, archive, expected, registration):
 
                         request["args"], check_group, group_baseline = checked_group_selection(
                             enrollment, request, current_group)
+                        if group_baseline is not None and group_overlap_enabled(registration, late_scope):
+                            # authorize() checks this before reserving and again
+                            # before commit. Live names still use current_group.
+                            def enrolled():
+                                return active() and group_overlap_enabled(registration, late_scope)
+
+                            def joint_room(identity):
+                                return monitor.verified_group_room(identity, identity_pool)
+
                         if group_cadence is None:
                             from group_lamp_power import GroupPollCadence
 
@@ -828,11 +850,11 @@ def serve(field, archive, expected, registration):
                                 baseline = SignedLampBaseline(field, enrollment, evidence, request["args"], registered)
                             code = run(field, request["args"], overlap_initial_read=named, baseline=baseline,
                                        check_name=check_name if checked else None,
-                                       check_group=check_group, group_cadence=group_cadence,
+                                       check_group=check_group, group_cadence=group_cadence, joint_room=joint_room,
                                        group_baseline=group_baseline, on_group_partial=emit_partial if report_partial else None,
                                        ordered_group=(check_group is not None
                                                       and ordered_check_enabled(registration, late_scope)),
-                                       group_enrolled=(baseline.active if baseline else active) if named else None,
+                                       group_enrolled=(baseline.active if baseline else enrolled) if named else None,
                                        final_check=check, final_monitor=probe, final_seed=final_seed,
                                        after_ack_reader=LampReadback if named else None,
                                        late_scope=late_scope,

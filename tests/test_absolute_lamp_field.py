@@ -1625,12 +1625,24 @@ field = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(field)
 field._policy_directory = lambda: root / "policy"
 
-class Monitor:
+class Monitor(site_lamp_status.RegisteredGatewayMonitor):
     def __init__(self, config, **kwargs):
-        self.config = config
+        import time
+        from types import SimpleNamespace
+        super().__init__(config, **kwargs)
+        gateway = SimpleNamespace(host="127.0.0.1", identity=config["gateway_identity"])
+        self.latest = (time.monotonic(), gateway, ())
+        self.first_scan.set()
+    def monitored_interfaces(self): return ()
     def __enter__(self): return self
     def __exit__(self, *args): pass
-    def reader(self): return YeelightReader("127.0.0.1", PORT)
+    def reader(self):
+        if (root / "reject-group-identity").exists():
+            raise ValueError("gateway mismatch")
+        if (root / "slow-group-identity").exists():
+            import time
+            time.sleep(float((root / "slow-group-identity").read_text()))
+        return YeelightReader("127.0.0.1", PORT)
     def prepare_power_reader(self): return (None, None, self.reader())
     def consume_power_reader(self, prepared):
         if (root / "fail-second-check").exists():
@@ -1639,6 +1651,7 @@ class Monitor:
                 raise ValueError("expired second identity probe")
         return prepared[2]
 
+site_lamp_status.YeelightReader = lambda host: YeelightReader(host, PORT)
 site_lamp_status.RegisteredGatewayMonitor = Monitor
 sys.exit(field_cli.serve(field, Path(sys.argv[1]), sys.argv[2], Path(sys.argv[-1])))
 """.replace("PROJECT", repr(str(root))).replace("PORT", str(gateway.address[1])), encoding="utf-8")
@@ -1960,10 +1973,74 @@ def test_signed_group_has_one_live_final_and_independent_readback(lamp_group, ba
         assert "ordered_final_ms" in timing and timing["observation_attempts"] == 1
 
 
+@pytest.mark.parametrize("mode", ["enabled", "other_registration", "identity", "revoked", "changed", "missing_ack",
+                                  "slow", "slow_drift", "expired"])
+def test_parallel_group_uses_the_signed_actor_and_live_room(lamp_group, baseline_bridge, tmp_path, monkeypatch, mode):
+    import field_cli
+
+    server, cfg, gateway, events = baseline_bridge
+    _, lamps, _, _, _, directory = lamp_group
+    for lamp in lamps:
+        lamp["params"]["p"] = False
+    marker = tmp_path / "lamp-group-overlap.txt"
+    scope = field_cli.registration_scope(cfg)
+    marker.write_text("group-overlap-v1 " + (scope if mode != "other_registration" else "wrong"))
+    if mode == "identity":
+        (tmp_path / "reject-group-identity").touch()
+    if mode in ("slow", "slow_drift", "expired"):
+        (tmp_path / "slow-group-identity").write_text("2.1" if mode == "expired" else "0.45")
+    respond = gateway.respond
+
+    def change(frame):
+        if frame["method"] == "gateway_get.node":
+            if mode == "revoked":
+                marker.unlink(missing_ok=True)
+            if mode == "changed" or (mode == "slow_drift" and len(events) == 3):
+                lamps[0]["params"]["ct"] -= 100
+        result = respond(frame)
+        if frame["method"] == "gateway_set.prop" and mode == "missing_ack":
+            result["result"] = "not-confirmed"
+        return result
+
+    monkeypatch.setattr(gateway, "respond", change)
+    body = _signed_group_request(lamp_group, "signed-overlap", True)
+    _, ack, result = _post_resident_group(server, body)
+    sent = mode in ("enabled", "other_registration", "missing_ack", "slow")
+    assert gateway.mock_commands_sent == int(sent)
+    assert events[:2] == [("gateway_get.topology", None), ("gateway_get.node", 0)]
+    if mode in ("slow", "slow_drift"):
+        assert events[2:4] == events[:2]
+    if mode == "expired":
+        assert len(events) == 2
+    with sqlite3.connect(directory / "state/trials.sqlite") as db:
+        if not sent:
+            assert ack is None and result.get("status") != "verified"
+            for table in ("trials", "lamp_power_groups", "absolute_power_messages"):
+                assert db.execute(f"SELECT count(*) FROM {table}").fetchone() == (0,)
+            return
+        timing = json.loads(db.execute("SELECT receipt FROM lamp_power_groups").fetchone()[0])["timing"]
+        assert ("joint_final_ms" in timing) == (mode != "other_registration")
+        if mode == "slow":
+            assert timing["joint_refresh"] == 1 and timing["joint_observation_age_ms"] > 250
+    if mode == "missing_ack":
+        assert ack is None and result.get("status") != "verified"
+    else:
+        assert ack == "1" and result["status"] == "verified"
+        assert all(m["executed"] for m in result["members"])
+    assert _post_resident_group(server, body)[1] is None
+    assert gateway.mock_commands_sent == 1
+
+
+@pytest.mark.parametrize("overlap", [False, True])
 @pytest.mark.parametrize("fault", ["brightness", "kelvin", "power", "rename", "duplicate", "offline",
                                     "rejected", "wrong_id", "changed_grant", "lost_baseline"])
-def test_signed_group_rechecks_every_member_before_commit(lamp_group, baseline_bridge, monkeypatch, tmp_path, fault):
-    server, _, gateway, events = baseline_bridge
+def test_signed_group_rechecks_every_member_before_commit(lamp_group, baseline_bridge, monkeypatch, tmp_path,
+                                                         fault, overlap):
+    import field_cli
+
+    server, cfg, gateway, events = baseline_bridge
+    if overlap:
+        (tmp_path / "lamp-group-overlap.txt").write_text("group-overlap-v1 " + field_cli.registration_scope(cfg))
     _, lamps, _, _, _, directory = lamp_group
     body = _signed_group_request(lamp_group, "drift", True)
     respond = gateway.respond

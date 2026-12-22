@@ -382,6 +382,60 @@ def test_power_probe_is_short_lived_and_must_match_discovery(monkeypatch, change
     assert checks == [gateway]
 
 
+@pytest.mark.parametrize("change", ["same", "wrong_identity", "old", "different_network", "offline", "wrong_port",
+                                    "other_host", "expired", "wrong_rows", "lost_probe", "untracked"])
+def test_group_observation_joins_both_checks_before_use(monkeypatch, change):
+    from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace
+
+    from ldm.yeelight_room import GroupFinalSession
+
+    gateway = Gateway("10.0.0.2", "a", "b", "1")
+    monitor = site.RegisteredGatewayMonitor(dict(gateway_identity=gateway.identity, expires_at=time.time() + 60),
+                                            track_interfaces=change != "untracked")
+    clock = [10.]
+    monkeypatch.setattr(site, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monitor.first_scan.set()
+    monitor.latest = (5. if change == "old" else 10., gateway, ("eth",))
+    monkeypatch.setattr(monitor, "monitored_interfaces", lambda: ("eth",))
+    join = threading.Barrier(2, timeout=3)
+    seen = []
+    pair = (["room"], ["devices"])
+
+    def inspect(session, reader, *, initial):
+        assert reader.host == gateway.host and initial is False
+        seen.append("read")
+        join.wait()
+        if change == "wrong_rows":
+            raise OSError("read failed")
+        return pair
+
+    def probe():
+        seen.append("probe")
+        join.wait()
+        if change == "different_network":
+            monitor.latest = (10., gateway, ("new",))
+        if change == "offline":
+            monitor.latest = None
+        if change == "expired":
+            monitor.config["expires_at"] = 0
+        if change == "lost_probe":
+            raise ValueError("probe failed")
+        host = "10.0.0.3" if change == "other_host" else gateway.host
+        return site.YeelightReader(host, 123 if change == "wrong_port" else 65443)
+
+    monkeypatch.setattr(GroupFinalSession, "sample", inspect)
+    monkeypatch.setattr(monitor, "reader", probe)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        if change == "same":
+            reader, got, observed = monitor.verified_group_room(gateway.identity, pool)
+            assert got == pair and reader.host == gateway.host and observed == clock[0]
+        else:
+            with pytest.raises((ValueError, OSError)):
+                monitor.verified_group_room("other" if change == "wrong_identity" else gateway.identity, pool)
+        assert sorted(seen) == ([] if change in {"wrong_identity", "old", "untracked"} else ["probe", "read"])
+
+
 def test_field_monitor_rejects_interface_changes_even_when_target_stays_reachable(monkeypatch):
     import pytest
 
