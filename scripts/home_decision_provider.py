@@ -847,7 +847,7 @@ class Scorer:
             if candidate is None:
                 return paired(first, second)
             schedule.requested = True
-            if not schedule.repeat:
+            if not (schedule.repeat or schedule.first_prepared):
                 return paired(first, second)
             group_scope = candidate
             votes, cost = group_scope.score(self)
@@ -1454,6 +1454,8 @@ def main():
                         help="Pair previously co-used lamp group questions on repeated inputs, rescoring every vote.")
     parser.add_argument("--joint-group-check", action="store_true",
                         help="Score a repeated family membership check with two earlier default-adapter questions.")
+    parser.add_argument("--joint-first-family", action="store_true",
+                        help="Also score inventory family checks at the first group scope request.")
     parser.add_argument("--joint-scene-purpose", action="store_true",
                         help="Pair scene intent and request purpose on correlated office model calls.")
     parser.add_argument("--gb10-pointwise", action="store_true",
@@ -1521,6 +1523,8 @@ def main():
         parser.error("--batch-named-open requires --batch-kelvin-roles and --named-lamp-review")
     if args.joint_named_power and not (args.batch_named_open and args.relation_members and not args.defer_lamp_reference):
         parser.error("--joint-named-power requires named opening and full relation ballots")
+    if args.joint_first_family and not args.joint_group_check:
+        parser.error("--joint-first-family requires --joint-group-check")
     if args.joint_group_check and not (args.joint_group_power and args.gb10_packed_columns):
         parser.error("--joint-group-check requires joint group power and packed GB10 scoring")
     if args.joint_group_power and not (args.joint_named_power and args.batch_group_direction and args.paired_prefill):

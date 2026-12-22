@@ -663,6 +663,69 @@ def test_repeated_scope_checks_exact_current_partition_once(change):
     assert plan.pending_check is None and plan.scope(scorer, full) is None
 
 
+@pytest.mark.parametrize("raw", ["请关掉所有灯带", "除了灯带，别的灯请关掉"])
+@pytest.mark.parametrize("path", ["full", "unneeded", "different_list", "different_family", "changed_inventory"])
+def test_first_family_only_consumes_requested_votes(raw, path):
+    from copy import deepcopy
+
+    from home_room_selection import family_review_questions, group_scope_question, room_power_groups
+
+    room = {"devices": group_devices()}
+    _, pair = family_review_questions(raw, room_power_groups(room))
+    scope = group_scope_question(raw, False)
+    seen = []
+
+    def evaluate(specs, role, ballot):
+        assert role == "default" and specs == (scope, *pair, ballot._candidate_check())
+        seen.append(len(specs))
+        return iter((False, "wide", "narrow", "different")), 43
+
+    args = SimpleNamespace(joint_group_check=True, joint_first_family=True)
+    scorer = SimpleNamespace(args=args, option_votes=evaluate)
+    plan = joint.GroupSchedule(scorer, raw, room)
+    assert not plan.repeat and not plan.first_prepared
+    full = deepcopy(plan._candidate_check())
+    assert plan.scope(scorer, full) is None and not seen
+    vote, ms = plan.scope(scorer, scope)
+    assert next(vote) is False and ms == 43
+    assert not plan.repeat and plan.first_prepared and plan.pending_check is None
+    assert plan.family(pair) is None
+    if path == "unneeded":
+        plan.finish()
+        assert not scorer._group_schedules
+        return
+    plan.requested = plan.used_members = True
+    if path == "different_family":
+        assert plan.family(tuple(reversed(pair))) is None
+        assert plan.pending_check is None and not plan.used_family
+        return
+    votes, ms = plan.family(pair)
+    assert next(votes) == "wide" and not ms and plan.pending_check is None
+    assert next(votes) == "narrow"
+    if path == "different_list":
+        full[0]["将被操作的全部设备"].reverse()
+    if path == "changed_inventory":
+        room["devices"][0]["label"] = "replaced"
+    result = plan.scope(scorer, full)
+    if path == "full":
+        votes, ms = result
+        assert list(votes) == ["different"] and not ms
+    else:
+        assert result is None
+    assert plan.pending_check is None and seen == [4]
+
+
+@pytest.mark.parametrize("raw", ["请打开筒灯", "请打开灯带2", "请打开所有灯"])
+def test_first_family_avoids_unrelated_requests(raw):
+    from home_room_selection import group_scope_question
+
+    args = SimpleNamespace(joint_group_check=True, joint_first_family=True)
+    scorer = SimpleNamespace(args=args)
+    plan = joint.GroupSchedule(scorer, raw, {"devices": group_devices()})
+    assert plan.scope(scorer, group_scope_question(raw, True)) is None
+    assert not plan.first_prepared and not plan.repeat and not plan.pending
+
+
 def test_unused_check_not_prepared_again():
     from home_room_selection import family_review_questions, group_scope_question, room_power_groups
 

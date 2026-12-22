@@ -136,7 +136,7 @@ _WITH_CHECK = object()
 class GroupSchedule:
     """Remember which forwards ran together, never their outputs or a device state.
 
-    A new text/inventory takes the ordinary serial route. The only persistent
+    By default a new text/inventory takes the serial route. The only persistent
     state is a bounded in-process set of digests with family and final-review scheduling hints.
     A miss or an evicted hint merely changes how the next call is scheduled.
     """
@@ -155,6 +155,9 @@ class GroupSchedule:
         self.repeat_family = bool(hint)
         self.allow_check = getattr(getattr(scorer, "args", None), "joint_group_check", False) is True
         self.repeat_check = self.allow_check and hint is _WITH_CHECK
+        self.try_first = (self.allow_check and not self.repeat
+                          and getattr(scorer.args, "joint_first_family", False) is True)
+        self.first_prepared = False
         self.used_check = False
         self.pending_check = None
         self.requested = self.used_members = self.used_family = False
@@ -191,7 +194,7 @@ class GroupSchedule:
                 self.used_check = True
                 if held is not None and held[0] == key:
                     return held[1], 0
-        if not self.repeat_family or self.pending is not None or self.requested:
+        if not (self.repeat_family or self.try_first) or self.pending is not None or self.requested:
             return None
         from home_room_selection import group_scope_question
 
@@ -201,7 +204,9 @@ class GroupSchedule:
         extra = self._family()
         if extra is None:
             return None
-        check = self._candidate_check() if self.repeat_check else None
+        # The selector has actually requested scope. The inventory can supply
+        # a family ballot, but only the normal selector may consume its votes.
+        check = self._candidate_check() if self.repeat_check or self.try_first else None
         questions = (spec, *extra) if check is None else (spec, *extra, check)
         votes, cost = scorer.option_votes(questions, "default", ballot=self)
         votes = iter(votes)
@@ -216,13 +221,14 @@ class GroupSchedule:
                 self.pending_check = key, votes
             yield second
 
+        self.first_prepared = self.try_first
         self.pending = GroupBallot._key(extra), family_votes()
         return votes, cost
 
     def run(self, scorer, rows, score):
         # Preserve each lane's original padding, mask and readout dimensions.
         # Joining all three rows into one batch changes the option scores.
-        if len(rows) == 4 and self.repeat_check:
+        if len(rows) == 4 and (self.repeat_check or self.try_first):
             return _score_checked_scope(scorer, rows, score)
         if len(rows) != 3:
             raise ValueError("expected one scope and two family rows")
