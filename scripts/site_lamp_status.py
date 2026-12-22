@@ -257,13 +257,27 @@ def observe(config, *, reader=None):
     }
 
 
-def room_collections(reader):
+def room_collections(reader, *, timing=None, retry=False):
     # Each query opens its own socket to the same verified gateway. Both
     # collections must succeed before a device or its binding can be returned.
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        topology = pool.submit(reader.query, "gateway_get.topology")
+    def query(name):
+        if timing is None:
+            return reader.query("gateway_get." + name)
+        key = ("retry_" if retry else "") + name
+        started = time.perf_counter()
         try:
-            nodes = reader.query("gateway_get.node")
+            return reader.query("gateway_get." + name)
+        except GatewayReadInterrupted as exc:
+            key += "_timeout" if exc.code == "gateway_timeout" else "_interrupted"
+            raise
+        finally:
+            # Disjoint keys per worker. The caller reads these only after the pool joins.
+            timing[key] = (time.perf_counter() - started) * 1000
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        topology = pool.submit(query, "topology")
+        try:
+            nodes = query("node")
         except GatewayReadInterrupted:
             # A simultaneous refusal or malformed topology must win over a
             # disconnected node socket. Never retry a denied observation.
@@ -272,10 +286,11 @@ def room_collections(reader):
         return topology.result(), nodes
 
 
-def model_room_observation(config, monitor, *, include_backlight, reader=None):
+def model_room_observation(config, monitor, *, include_backlight, reader=None, timing=None):
     """Discard an interrupted room read. Renew identity and read both halves once more."""
-    def observe(source):
-        return observe_devices(config, for_model=True, include_backlight=include_backlight, reader=source)
+    def observe(source, *, retry=False):
+        return observe_devices(config, for_model=True, include_backlight=include_backlight, reader=source,
+                               timing=timing, retry=retry)
 
     if monitor is None:
         return observe(reader)
@@ -289,22 +304,25 @@ def model_room_observation(config, monitor, *, include_backlight, reader=None):
     except GatewayReadInterrupted:
         if time.monotonic() >= deadline or not approval_active(config):
             raise
+        started = time.perf_counter()
         fresh = monitor.reader()
+        if timing is not None:
+            timing["renew"] = (time.perf_counter() - started) * 1000
         remaining = deadline - time.monotonic()
         if ((fresh.host, fresh.port) != (reader.host, reader.port)
                 or remaining <= 0 or not approval_active(config)):
             raise
-        result = observe(YeelightReader(fresh.host, fresh.port, timeout=min(fresh.timeout, remaining)))
+        result = observe(YeelightReader(fresh.host, fresh.port, timeout=min(fresh.timeout, remaining)), retry=True)
     if not approval_active(config):
         raise ValueError("Registration changed during room observation")
     return result
 
 
-def observe_devices(config, *, for_model=False, include_backlight=False, reader=None):
+def observe_devices(config, *, for_model=False, include_backlight=False, reader=None, timing=None, retry=False):
     allowed = config["read_nodes"]
     if reader is None:
         reader = registered_gateway_reader(config)
-    topology, nodes = room_collections(reader)
+    topology, nodes = room_collections(reader, timing=timing, retry=retry)
     when = datetime.now(UTC).isoformat(timespec="milliseconds")
     # All references are discarded before returning the observation.
     normalized = build_home_profile({"nodes": nodes}, "0" * 32, when)["collections"]["nodes"]
@@ -432,6 +450,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             monitor = getattr(self.server, "gateway_monitor", None)
             timings = {}
+            collections = {}
             source = {}
             if monitor is not None:
                 started = time.perf_counter()
@@ -440,6 +459,8 @@ class Handler(BaseHTTPRequestHandler):
             reader = {"/lamp-status": observe, "/site-observations": observe_devices, "/named-lamps": named_lamps}
             started = time.perf_counter()
             if self.path in ("/room-observation", "/room-property-observation"):
+                if self.headers.get_all("X-Office-Room-Timing") == ["1"]:
+                    source["timing"] = collections
                 observation = model_room_observation(
                     config, monitor, include_backlight=self.path == "/room-property-observation", **source
                 )
@@ -453,6 +474,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.send_header("Cache-Control", "no-store")
         self.send_header("Server-Timing", ", ".join(f"{name};dur={ms:.2f}" for name, ms in timings.items()))
+        if collections:
+            details = ", ".join(f"{name};dur={ms:.2f}" for name, ms in sorted(collections.items()))
+            self.send_header("X-Office-Room-Timing", details)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)

@@ -77,13 +77,23 @@ def room_server(faults, *, refresh="same"):
         for thread in workers:
             thread.start()
 
-        def query(path="/room-property-observation", actor="u"):
+        def query(path="/room-property-observation", actor="u", *, timings=None, opt_in="1"):
             conn = http.client.HTTPConnection(*server.server_address, timeout=5)
             try:
+                headers = {"Authorization": "Bearer test", "Content-Type": "application/json"}
+                if timings is not None and opt_in is not None:
+                    headers["X-Office-Room-Timing"] = opt_in
                 conn.request("POST", path, json.dumps(dict(actor=actor, thread="t", request_id="b" * 32)),
-                             {"Authorization": "Bearer test", "Content-Type": "application/json"})
+                             headers)
                 response = conn.getresponse()
                 body = response.read()
+                extra = response.getheader("X-Office-Room-Timing")
+                if extra is not None:
+                    assert timings is not None and response.status == 200
+                    for entry in extra.split(", "):
+                        key, duration = entry.split(";dur=")
+                        assert key not in timings and float(duration) >= 0
+                        timings[key] = float(duration)
                 return response.status, json.loads(body) if response.status == 200 else None
             finally:
                 conn.close()
@@ -103,7 +113,12 @@ def room_server(faults, *, refresh="same"):
 @pytest.mark.parametrize("path", ["/room-property-observation", "/room-observation"])
 def test_both_halves_are_fresh_after_interruption(fault, leg, path):
     with room_server({(leg, 1): fault}) as (query, calls, monitor, readers):
-        code, reply = query(path)
+        timings = {}
+        code, reply = query(path, timings=timings)
+        other = "node" if leg == "topology" else "topology"
+        failed = leg + ("_timeout" if fault == "silent" else "_interrupted")
+        assert set(timings) == {other, failed, "renew", "retry_topology", "retry_node"}
+        assert all(key not in reply for key in timings)
         assert code == 200 and reply["request_id"] == "b" * 32
         device, = reply["devices"]
         assert device["state"]["power"] is True and device["display_name"] == "Room2"
@@ -111,12 +126,26 @@ def test_both_halves_are_fresh_after_interruption(fault, leg, path):
         assert all(reader.timeout == 3.0 for reader in readers)
 
 
+def test_parallel_timings_only_for_requested_successful_room_reads():
+    with room_server({}) as (query, calls, monitor, _):
+        for opt_in in ("1", None, "0"):
+            timings = {}
+            code, reply = query(timings=timings, opt_in=opt_in)
+            assert code == 200 and "timing" not in reply
+            assert set(timings) == ({"node", "topology"} if opt_in == "1" else set())
+        assert query(actor="wrong", timings={}) == (403, None)
+        assert monitor.reader.call_count == 3 and calls == {"node": 3, "topology": 3}
+        timings = {}
+        assert query("/site-observations", timings=timings)[0] == 200
+        assert not timings
+
+
 @pytest.mark.parametrize("leg", ["node", "topology"])
 @pytest.mark.parametrize("fault", ["denied", "invalid"])
 def test_non_transport_error_wins_even_if_other_leg_closes(leg, fault):
     other = "node" if leg == "topology" else "topology"
     with room_server({(leg, 1): fault, (other, 1): "closed"}) as (query, calls, monitor, _):
-        assert query() == (503, None)
+        assert query(timings={}) == (503, None)
         assert calls == {"node": 1, "topology": 1} and monitor.reader.call_count == 1
 
 
