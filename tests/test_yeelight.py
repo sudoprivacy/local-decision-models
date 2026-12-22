@@ -327,7 +327,8 @@ def test_paired_read_timing_keeps_compatibility_fallback_distinct(monkeypatch):
 class _LampSocket:
     """Wire fixtures can leave a fragmented notification for the next poll."""
 
-    def __init__(self, fault=None):
+    def __init__(self, fault=None, *, selector=5):
+        self.selector = selector
         self.closed = False
         self.packets = []
         self.chunks = []
@@ -339,7 +340,7 @@ class _LampSocket:
     def sendall(self, packet):
         first, second = (json.loads(row) for row in packet.splitlines())
         assert first["method"] == "gateway_get.topology"
-        assert second["method"] == "gateway_get.node" and second["params"] == {"id": 5}
+        assert second["method"] == "gateway_get.node" and second["params"] == {"id": self.selector}
         assert second["id"] == first["id"] + 1 and not self.closed
         self.packets.append(first["id"])
         topology = {"id": first["id"], "method": "gateway_post.topology", "nodes": [{"id": 5}]}
@@ -375,6 +376,45 @@ class _LampSocket:
 
     def close(self):
         self.closed = True
+
+
+@pytest.mark.parametrize("fault", [None, "stale", "order", "inventory", "denied", "endpoint", "node", "reader",
+                                    "timeout", "closed"])
+def test_group_session_reads_two_fresh_replies_each_time(monkeypatch, fault):
+    from ldm import yeelight_room as wire
+
+    conn = _LampSocket(fault, selector=0)
+    sockets = [conn]
+    monkeypatch.setattr(wire.socket, "create_connection", lambda *a, **k: sockets.pop())
+    reader = YeelightReader("127.0.0.1", 12345)
+    with closing(wire.GroupReadbackSession(reader)) as session:
+        before = wire.read_room_after_write(reader, session=session)
+        assert before[1][0]["params"]["p"] is False
+        seen = []
+
+        def fallback(method, *args):
+            assert conn.closed
+            seen.append((method, args))
+            return [{"id": 5}]
+
+        if fault == "endpoint":
+            reader.port += 1
+        if fault == "reader":
+            reader = YeelightReader("127.0.0.1", 12345)
+        monkeypatch.setattr(reader, "query", fallback)
+        if fault is None:
+            after = wire.read_room_after_write(reader, session=session)
+            assert after[1][0]["params"]["p"] is True
+            assert conn.packets == [conn.packets[0], conn.packets[0] + 2]
+        elif fault in ("timeout", "closed"):
+            wire.read_room_after_write(reader, session=session)
+            assert seen == [("gateway_get.topology", ()), ("gateway_get.node", (0,))]
+            assert not reader._try_ordered_room_reads
+        else:
+            with pytest.raises(DomainError):
+                wire.read_room_after_write(reader, node_id=5 if fault == "node" else 0, session=session)
+            assert conn.closed and seen == []
+    assert conn.closed and not sockets
 
 
 def _lamp_series(monkeypatch, fault=None):

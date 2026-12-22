@@ -767,6 +767,30 @@ def test_group_one_packet_mixed_states_repeat_and_restore(lamp_group, monkeypatc
         assert timing["observation_attempts"] >= 1
 
 
+@pytest.mark.parametrize("reset", ["fast", "incomplete", "new_set", "lost_ack"])
+def test_group_poll_cadence_only_skips_early_reads_after_two_slow_successes(lamp_group, reset):
+    from group_lamp_power import GroupPollCadence
+
+    cadence = GroupPollCadence()
+    key = frozenset(("a", "b"))
+    offsets = (0.1, 0.25, 0.5, 1, 4, 5, 6)
+    full = (0, *offsets)
+    for _ in range(2):
+        assert cadence.schedule(key, offsets, True) == full
+        cadence.observe({"first_changed_member_ms": 500, "all_members_ms": 1500})
+    assert cadence.schedule(key, offsets, True) == (0.25, 0.5, 1, 4, 5, 6)
+    assert cadence.schedule(key, (0.01,), True) == (0, 0.01)
+    if reset == "lost_ack":
+        assert cadence.schedule(key, offsets, False) == full
+    elif reset == "new_set":
+        assert cadence.schedule(frozenset(("a", "c")), offsets, True) == full
+    elif reset == "incomplete":
+        cadence.observe({"first_changed_member_ms": 1500})
+    else:
+        cadence.observe({"first_changed_member_ms": 499, "all_members_ms": 2100})
+    assert cadence.schedule(key, offsets, True) == full
+
+
 def test_ordered_room_reads_run_only_after_the_single_group_packet(lamp_group, monkeypatch):
     import group_lamp_power
 
@@ -774,9 +798,9 @@ def test_ordered_room_reads_run_only_after_the_single_group_packet(lamp_group, m
     writes_seen = []
     read_room = group_lamp_power.read_room_after_write
 
-    def observe(reader):
+    def observe(reader, **kwargs):
         writes_seen.append(gw.mock_commands_sent)
-        return read_room(reader)
+        return read_room(reader, **kwargs)
 
     monkeypatch.setattr(group_lamp_power, "read_room_after_write", observe)
     request = payload("ordered-read", True)
@@ -1599,6 +1623,54 @@ def _post_resident_group(server, body):
         response = conn.getresponse()
         raw = response.read()
         return response.status, response.getheader("X-Office-Power-Ack"), json.loads(raw) if response.status == 200 else {}
+
+
+def test_resident_group_reuses_only_after_ack_and_resets_cadence(lamp_group, baseline_bridge, monkeypatch):
+    server, _, gateway, events = baseline_bridge
+    _, lamps, payload, _, _, directory = lamp_group
+    for lamp in lamps:
+        lamp["params"]["p"] = False
+    respond = gateway.respond
+    post = []
+    writing = False
+
+    def delayed_read(frame):
+        nonlocal writing
+        answer = respond(frame)
+        if frame["method"] == "gateway_set.prop":
+            writing = True
+            post.append([])
+        elif writing and frame["method"] == "gateway_get.node":
+            assert frame["params"] == {"id": 0}
+            post[-1].append(frame["id"])
+            if len(post) <= 2 and len(post[-1]) <= 3:
+                for node in answer["nodes"]:
+                    if node["pt"] == 3:
+                        node["params"]["p"] = not node["params"]["p"]
+        return answer
+
+    monkeypatch.setattr(gateway, "respond", delayed_read)
+    for i in range(4):
+        previous = len(events)
+        status, ack, result = _post_resident_group(server, payload(f"cycle-{i}", not i % 2))
+        writing = False
+        assert (status, ack, result["status"]) == (200, "1", "verified")
+        assert all(row["executed"] for row in result["members"])
+        methods = [m for m, _ in events[previous:]]
+        assert methods.count("gateway_set.prop") == 1
+        assert methods[:methods.index("gateway_set.prop")].count("gateway_get.topology") == 2
+        assert methods[methods.index("gateway_set.prop") + 1:] == [
+            "gateway_get.topology", "gateway_get.node"] * len(post[-1])
+        assert post[-1] == list(range(post[-1][0], post[-1][0] + 2 * len(post[-1]), 2))
+    assert list(map(len, post)) == [4, 4, 1, 1]
+    with sqlite3.connect(directory / "state/trials.sqlite") as db:
+        spans = [json.loads(r[0])["timing"] for r in
+                 db.execute("SELECT receipt FROM lamp_power_groups ORDER BY rowid")]
+    assert [s["observation_attempts"] for s in spans] == [4, 4, 1, 1]
+    assert [s["first_scheduled_poll_ms"] for s in spans] == [0, 0, 250, 0]
+    assert spans[2]["first_changed_member_ms"] >= 250
+    assert spans[3]["first_changed_member_ms"] < 250
+    assert gateway.mock_commands_sent == 4
 
 
 @pytest.mark.parametrize("fault", ["rename", "duplicate", "offline", "late_rename", "late_power", "signature",

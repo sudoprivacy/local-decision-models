@@ -279,19 +279,14 @@ def final_lamp_state(reader, policy, read_state):
         raise DomainError("gateway_invalid_response") from None
 
 
-class LampReadbackSession:
-    """Keep a socket only for the explicit checks following one lamp ACK."""
+class _ReadbackSession:
+    """Pin a single reader and request sequence for one post-write observation window."""
 
-    def __init__(self, reader, node_id, *, verified_nodes=None):
-        if type(node_id) is not int or node_id <= 0:
-            raise DomainError("gateway_invalid_node_id")
+    def __init__(self, reader, node_id):
         self.reader = reader
         self.endpoint = reader.host, reader.port
         self.node_id = node_id
         self.stream = None
-        # The first negative hint may compare only against this write's
-        # last live, fully validated node. Never seed from a web snapshot.
-        self._unchanged = None if verified_nodes is None else self._fingerprint(verified_nodes, node_id)
         self.next_id = 1000 + secrets.randbelow(100_000_000)
 
     @property
@@ -299,10 +294,77 @@ class LampReadbackSession:
         return "reuse_ms" if self.stream is not None else "connect_poll_ms"
 
     def close(self):
-        self._unchanged = None
         stream, self.stream = self.stream, None
         if stream is not None:
             stream.connection.close()
+
+    def poll(self, reader, node_id, timeout):
+        return self._exchange(reader, node_id, timeout)
+
+    def _exchange(self, reader, node_id, timeout, *, probe=None):
+        if (reader is not self.reader or self.endpoint != (reader.host, reader.port)
+                or type(node_id) is not int or node_id != self.node_id):
+            self.close()
+            raise DomainError("gateway_unexpected_lamp_endpoint")
+        timeout = min(timeout, reader.timeout)
+        deadline = time.monotonic() + timeout
+        try:
+            if self.stream is None:
+                self.stream = _ReplyStream(socket.create_connection(self.endpoint, timeout=timeout), deadline)
+            wire = self.stream
+            wire.deadline = deadline
+            wire.remaining = MAX_RESPONSE_BYTES - len(wire.buffered)
+            # Even on the same socket, every explicit reply has its own ID.
+            first = self.next_id
+            packet = _room_requests(node_id, first)
+            if probe is not None:
+                packet = packet[1:]
+            self.next_id += 2
+            wire._timeout()
+            wire.connection.sendall(b"".join((json.dumps(q) + "\r\n").encode() for q in packet))
+            if probe is not None:
+                reply = wire._reply(first + 1)
+                if reply.get("method") is not None:
+                    raise DomainError("gateway_unexpected_room_reply")
+                return probe(inventory_rows(reply, "nodes"))
+            topology = wire._reply(first)
+            nodes = wire._reply(first + 1, batched=True)
+            return _room_rows(topology, nodes)
+        except TimeoutError:
+            self.close()
+            raise GatewayReadInterrupted("gateway_timeout") from None
+        except OSError:
+            self.close()
+            raise GatewayReadInterrupted("gateway_protocol_or_connection_error") from None
+        except (ValueError, UnicodeError):
+            self.close()
+            raise DomainError("gateway_invalid_response") from None
+        except DomainError:
+            self.close()
+            raise
+
+
+class GroupReadbackSession(_ReadbackSession):
+    """Requery topology and every node on each group check, even over a reused socket."""
+
+    def __init__(self, reader):
+        super().__init__(reader, 0)
+
+
+class LampReadbackSession(_ReadbackSession):
+    """Keep a socket only for the explicit checks following one lamp ACK."""
+
+    def __init__(self, reader, node_id, *, verified_nodes=None):
+        if type(node_id) is not int or node_id <= 0:
+            raise DomainError("gateway_invalid_node_id")
+        super().__init__(reader, node_id)
+        # The first negative hint may compare only against this write's
+        # last live, fully validated node. Never seed from a web snapshot.
+        self._unchanged = None if verified_nodes is None else self._fingerprint(verified_nodes, node_id)
+
+    def close(self):
+        self._unchanged = None
+        super().close()
 
     @staticmethod
     def _fingerprint(nodes, node_id):
@@ -333,53 +395,12 @@ class LampReadbackSession:
         """A negative hint can only defer work. Never return a new lamp state."""
         if not self.can_probe:
             raise DomainError("gateway_no_lamp_reference")
-        return self._exchange(reader, node_id, timeout, probe=True)
+        return self._exchange(reader, node_id, timeout,
+                              probe=lambda nodes: self._fingerprint(nodes, node_id) == self._unchanged)
 
     def poll(self, reader, node_id, timeout):
         self._unchanged = None
-        return self._exchange(reader, node_id, timeout, probe=False)
-
-    def _exchange(self, reader, node_id, timeout, *, probe):
-        if (reader is not self.reader or self.endpoint != (reader.host, reader.port)
-                or type(node_id) is not int or node_id != self.node_id):
-            self.close()
-            raise DomainError("gateway_unexpected_lamp_endpoint")
-        timeout = min(timeout, reader.timeout)
-        deadline = time.monotonic() + timeout
-        try:
-            if self.stream is None:
-                self.stream = _ReplyStream(socket.create_connection(self.endpoint, timeout=timeout), deadline)
-            wire = self.stream
-            wire.deadline = deadline
-            wire.remaining = MAX_RESPONSE_BYTES - len(wire.buffered)
-            # Even on the same socket, every explicit reply has its own ID.
-            first = self.next_id
-            packet = _room_requests(node_id, first)
-            if probe:
-                packet = packet[1:]
-            self.next_id += 2
-            wire._timeout()
-            wire.connection.sendall(b"".join((json.dumps(q) + "\r\n").encode() for q in packet))
-            if probe:
-                reply = wire._reply(first + 1)
-                if reply.get("method") is not None:
-                    raise DomainError("gateway_unexpected_room_reply")
-                return self._fingerprint(inventory_rows(reply, "nodes"), node_id) == self._unchanged
-            topology = wire._reply(first)
-            nodes = wire._reply(first + 1, batched=True)
-            return _room_rows(topology, nodes)
-        except TimeoutError:
-            self.close()
-            raise GatewayReadInterrupted("gateway_timeout") from None
-        except OSError:
-            self.close()
-            raise GatewayReadInterrupted("gateway_protocol_or_connection_error") from None
-        except (ValueError, UnicodeError):
-            self.close()
-            raise DomainError("gateway_invalid_response") from None
-        except DomainError:
-            self.close()
-            raise
+        return super().poll(reader, node_id, timeout)
 
 
 class LampReadback:

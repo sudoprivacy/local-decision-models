@@ -4,9 +4,10 @@ import hashlib
 import json
 import re
 import time
+from contextlib import closing, nullcontext
 
 from ldm.yeelight import YeelightReader
-from ldm.yeelight_room import read_room_after_write
+from ldm.yeelight_room import GroupReadbackSession, read_room_after_write
 
 from absolute_lamp import PriorPowerPending, power_tables, previous_trial, reserve_power
 
@@ -20,16 +21,40 @@ class GroupReservationBlocked(ValueError):
         self.member = member
 
 
+class GroupPollCadence:
+    """Short-lived timing history for the resident worker, never a device-state cache."""
+
+    def __init__(self):
+        self.last = None
+        self.slow = 0
+
+    def schedule(self, key, offsets, acknowledged):
+        if not acknowledged or key != self.last:
+            self.slow = 0
+        self.last = key
+        # Keep the original absolute deadlines. Learn only from completed
+        # observations on the same gateway and exact set of physical lamps.
+        if self.slow >= 2 and 0.25 in offsets:
+            return tuple(t for t in offsets if t >= 0.25)
+        return (0, *offsets)
+
+    def observe(self, timing):
+        if "all_members_ms" in timing and timing.get("first_changed_member_ms", 0) >= 500:
+            self.slow = min(2, self.slow + 1)
+        else:
+            self.slow = 0
+
+
 class RoomSample:
     """Present one pair of gateway replies to the installed field validator."""
 
-    def __init__(self, reader, *, initial, after_write=False):
+    def __init__(self, reader, *, initial, after_write=False, session=None):
         if initial:
             from site_lamp_status import room_collections
 
             self.topology, self.nodes = room_collections(reader)
         elif after_write and isinstance(reader, YeelightReader):
-            self.topology, self.nodes = read_room_after_write(reader)
+            self.topology, self.nodes = read_room_after_write(reader, session=session)
         else:
             self.topology = reader.query("gateway_get.topology")
             self.nodes = reader.query("gateway_get.node")
@@ -72,8 +97,8 @@ def _members(request):
     return members
 
 
-def _observe(field, reader, policies, *, initial=False, after_write=False, check_group=None):
-    sample = RoomSample(reader, initial=initial, after_write=after_write)
+def _observe(field, reader, policies, *, initial=False, after_write=False, check_group=None, session=None):
+    sample = RoomSample(reader, initial=initial, after_write=after_write, session=session)
     if check_group is not None:
         check_group(sample, policies)
     states = []
@@ -86,7 +111,7 @@ def _observe(field, reader, policies, *, initial=False, after_write=False, check
 
 
 def set_group_power(field, token, request, offsets, enrollment_active, *, late_scope=None, on_power_ack=None,
-                    check_group=None):
+                    check_group=None, cadence=None):
     entered = time.monotonic()
     members = _members(request)
     group = request["group"]
@@ -174,25 +199,37 @@ def set_group_power(field, token, request, offsets, enrollment_active, *, late_s
             expected = [state.model_copy(update={"power": m["goal"]}) for state, m in zip(initial, members)]
             # An ambiguous ACK may follow a successful write. Only observations may repeat.
             started = time.monotonic()
-            for delay in (0, *offsets):
-                if delay:
-                    remaining = started + delay - time.monotonic()
-                    if remaining <= 0:
-                        continue
-                    time.sleep(remaining)
-                try:
-                    timing["observation_attempts"] += 1
-                    final = _observe(field, reader, policies, after_write=True)
-                except (field.DomainError, OSError):
-                    final = [None] * len(members)
-                observed_ms = round((time.monotonic() - returned) * 1000)
-                if "first_changed_member_ms" not in timing and any(
-                    before != target and after == target for before, target, after in zip(initial, expected, final)
-                ):
-                    timing["first_changed_member_ms"] = observed_ms
-                if final == expected:
-                    timing["all_members_ms"] = observed_ms
-                    break
+            schedule = (0, *offsets)
+            use_session = check_group is not None and isinstance(reader, YeelightReader)
+            if cadence is not None and use_session:
+                schedule = cadence.schedule(frozenset(p.physical_key() for p in policies), offsets, ack)
+            timing["first_scheduled_poll_ms"] = round(schedule[0] * 1000)
+            # Keep a stream only for this acknowledged packet. A missing ACK
+            # always gets an immediate, independent read and never a resend.
+            context = closing(GroupReadbackSession(reader)) if use_session and ack else nullcontext()
+            with context as session:
+                for delay in schedule:
+                    if delay:
+                        remaining = started + delay - time.monotonic()
+                        if remaining <= 0 and timing["observation_attempts"]:
+                            continue
+                        if remaining > 0:
+                            time.sleep(remaining)
+                    try:
+                        timing["observation_attempts"] += 1
+                        final = _observe(field, reader, policies, after_write=True, session=session)
+                    except (field.DomainError, OSError):
+                        final = [None] * len(members)
+                    observed_ms = round((time.monotonic() - returned) * 1000)
+                    if "first_changed_member_ms" not in timing and any(
+                        before != target and after == target for before, target, after in zip(initial, expected, final)
+                    ):
+                        timing["first_changed_member_ms"] = observed_ms
+                    if final == expected:
+                        timing["all_members_ms"] = observed_ms
+                        break
+            if cadence is not None and use_session and ack:
+                cadence.observe(timing)
 
         results = []
         complete = True
