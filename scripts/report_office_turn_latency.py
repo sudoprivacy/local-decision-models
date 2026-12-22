@@ -405,6 +405,30 @@ def _prewrite_budget(rows):
     }
 
 
+def _last_poll_interval(rows, groups):
+    """Only compare consecutive observations from the same verified turn.
+
+    The gap can include missed probes and scheduling. The enclosing interval
+    also includes the two reads. Neither measures physical switching time.
+    """
+    intervals = []
+    for row, polls in zip(rows, groups, strict=True):
+        if len(polls) < 2:
+            continue
+        (old_end, old_cost), (new_end, new_cost) = polls[-2:]
+        old_start = old_end - old_cost
+        intervals.append({
+            "key_to_last_old_start": old_start,
+            "ack_to_last_old_start": old_start - row["key_to_ack"],
+            "last_old_end_to_confirming_start": new_end - new_cost - old_end,
+            "last_old_start_to_changed_read": new_end - old_start,
+        })
+    return {
+        "turns": len(intervals),
+        "ms": {key: _distribution(item[key] for item in intervals) for key in intervals[0]} if intervals else None,
+    }
+
+
 def _readback_budget(rows, groups, first_stale_paths):
     """Cost of polling versus when an explicit change was actually seen.
 
@@ -421,6 +445,7 @@ def _readback_budget(rows, groups, first_stale_paths):
             next_starts.append(polls[1][0] - polls[1][1] - row["key_to_ack"])
             late_stale += polls[-2][0] - polls[-2][1] >= 1000
     return {
+        "last_poll_interval": _last_poll_interval(rows, groups),
         "first_read_already_changed": len(rows) - len(next_starts),
         "first_stale_queries": {
             **completed_queries(first_stale_paths),

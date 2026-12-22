@@ -330,11 +330,34 @@ def test_fixed_poll_times_credit_only_the_confirming_read():
     assert result["first_stale_queries"]["logical_requests"] == 0
 
 
+def test_last_poll_interval_uses_last_stale_and_first_change_from_the_same_turn():
+    data = signed_capture()
+    last = signed_pairs([data])["readback_budget"]["last_poll_interval"]
+    assert last == {
+        "turns": 1,
+        "ms": {
+            "key_to_last_old_start": {"median": 1050, "p90": 1050},
+            "ack_to_last_old_start": {"median": 250, "p90": 250},
+            "last_old_end_to_confirming_start": {"median": 220, "p90": 220},
+            "last_old_start_to_changed_read": {"median": 290, "p90": 290},
+        },
+    }
+    first, second = data["records"]
+    first["trace"][3:3] = [[930, 10], [1299, 99]]
+    second["trace"].insert(4, [1300, 150])
+    last = signed_pairs([data])["readback_budget"]["last_poll_interval"]
+    assert last["turns"] == 2
+    assert last["ms"]["last_old_end_to_confirming_start"] == {"median": 0.5, "p90": 1}
+    assert last["ms"]["last_old_start_to_changed_read"] == {"median": 165, "p90": 190}
+    assert last["ms"]["ack_to_last_old_start"] == {"median": 375.5, "p90": 401}
+
+
 def test_immediate_changes_do_not_imply_a_second_poll():
     data = signed_capture()
     data["records"][1]["trace"].pop(3)
     result = signed_pairs([data])["readback_budget"]
     assert result["first_read_already_changed"] == 2
+    assert result["last_poll_interval"] == {"turns": 0, "ms": None}
     assert result["first_stale_queries"]["polls_without_paths"] == 0
     assert result["ack_to_second_poll_start_ms"] is None
     assert result["old_poll_started_at_or_after_1s_from_enter"] == 0
