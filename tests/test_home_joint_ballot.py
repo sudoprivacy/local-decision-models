@@ -934,24 +934,42 @@ def test_staged_group_uses_model_class_and_preserves_final_veto(monkeypatch, cat
 @pytest.mark.parametrize("category,review,action", [
     ("other", None, "clarify"), ("tie", None, "clarify"), ("lamp", "different", "clarify"),
     ("lamp", "exact", "turn_off"), ("lamp", "tie", "clarify"),
+    ("lamp", "remainder", "turn_off"), ("lamp", "disagree", "clarify"),
+    ("lamp", "subset", "turn_off"),
 ])
 def test_whole_group_keeps_the_check_independent_of_unneeded_references(monkeypatch, category, review, action):
     from home_decision_provider import Scorer
     from home_room_selection import group_scope_question, select_power_group
 
-    text = "  把灯全关上吧  "
+    remainder = review in ("remainder", "disagree", "subset")
+    text = "除了筒灯，别的灯关了吧" if remainder else "  把灯全关上吧  "
     snapshot = dict(devices=group_devices(), observed_at="fixture", completed_power_changes=[], latest_change=None)
     scorer = Scorer.__new__(Scorer)
-    scorer.args = SimpleNamespace(joint_group_power=True, batch_group_direction=True, joint_staged_family=True, joint_whole_review=True,
-                                  joint_group_check=True, relation_members=True, member_adapter="test",
-                                  score_request_purpose=True)
-    scorer.power_veto = None
+    scorer.args = SimpleNamespace(joint_group_power=True, batch_group_direction=True, joint_staged_family=True,
+                                  joint_whole_review=True, ground_room_panel=True, joint_group_check=True,
+                                  relation_members=True, member_adapter="test", score_request_purpose=True)
+    scorer.power_veto = object()
+    scorer.lamp_task_readouts = object()
+    scorer.channel_readouts = scorer.utterance_readouts = None
+    scorer.named_lamp_models = (object(), object())
+    reviews = []
+
+    def retain(advice, *args):
+        reviews.append(advice["action"])
+        return advice
+
+    monkeypatch.setattr("home_power_veto.review_power", retain)
+    monkeypatch.setattr("home_power_veto.review_single_pause", retain)
+    monkeypatch.setattr("home_action_completeness.review_lamp_advice", retain)
     scorer.ensure_loaded = lambda: None
     scorer.room_adapters = SimpleNamespace(select=lambda _: None)
     scorer.engine = SimpleNamespace(template=SimpleNamespace(truncation_strategy="prior"))
     calls = []
 
     def route(raw, room, *args, direction_pair, member_batch, use_member_direction, **kwargs):
+        # Exercise the actual route from the projection to the schedule.
+        # An opposite power prediction must never determine the final direction.
+        kwargs["named_review"].vote = "rest/on" if review == "remainder" else "room/on"
         choose = args[-1]
         grouped, cost = choose(*group_scope_question(raw, True))
         assert grouped and cost == 11
@@ -975,21 +993,41 @@ def test_whole_group_keeps_the_check_independent_of_unneeded_references(monkeypa
             return [[0, 1]], [[1, 0, 0, 0, 0], [0, 1, 0]], 11
         assert calls == ["scope"] and roles == ("member", "default")
         assert len(left) == 2 and len(right) == 1
-        assert right[0][0]["将被操作的全部设备"] == ["灯带1", "灯带2", "筒灯", "阅读灯"]
+        targets = ["灯带1", "灯带2", "阅读灯"] if review == "remainder" else ["灯带1", "灯带2", "筒灯", "阅读灯"]
+        assert right[0][0]["将被操作的全部设备"] == targets
+        if remainder:
+            reference = [int(name == "筒灯（办公室演示灯）") for name in left[1][1]["options"]]
+            assert sum(reference) == 1
+            calls.append("members")
+            # Discard a speculative tie for the wrong list without reading its winner.
+            verdict = [1, 0] if review == "remainder" else [0.5, 0.5, 0, 0]
+            return [[0, 0, 1, 0], reference], [verdict], 13
         assert len(right[0][1]["options"]) == 4
         calls.append("members")
         result = {"different": [0, 1, 0, 0], "exact": [1, 0, 0, 0], "tie": [0.5, 0.5, 0, 0]}
         # "All" must not access the unused reference head.
         return [[1, 0, 0, 0], None], [result[review]], 13
 
+    def actual_list(state, question, actions, **kwargs):
+        assert review in ("disagree", "subset")
+        assert state["将被操作的全部设备"] == ["灯带1", "灯带2", "阅读灯"]
+        assert state["其余会保持原状的灯"] == ["筒灯"]
+        calls.append("rescore")
+        return ("exact" if review == "subset" else "different"), 17
+
+    scorer.choose = actual_list
     monkeypatch.setattr("home_room_request_purpose.select_purpose_action", route)
     monkeypatch.setattr("home_target_score.score_option_rows", score)
     monkeypatch.setattr("home_target_score.option_probabilities", lambda x: x)
     monkeypatch.setattr(joint, "_score_roles", together)
     advice = scorer.observed_room(text, snapshot)
     assert advice["action"] == action and not advice["executed"]
-    assert calls == (["scope", "members"] if review else ["scope"])
-    assert advice["inference_ms"] == (24 if review else 11)
+    assert reviews == [action] * 3
+    rescore = review in ("disagree", "subset")
+    assert calls == (["scope", "members"] if review else ["scope"]) + (["rescore"] if rescore else [])
+    assert advice["inference_ms"] == (24 if review else 11) + (17 if rescore else 0)
+    if remainder and action == "turn_off":
+        assert advice["members"] == ["L0", "L1", "L3"]
     assert scorer.engine.template.truncation_strategy == "prior"
 
 
@@ -1033,7 +1071,7 @@ def test_lamp_review_cannot_supply_a_different_or_later_verdict(monkeypatch, mut
     full = deepcopy(power_group_check(text, room, room_power_groups(room), "全部灯具", True))
     ballot = joint.GroupBallot.prepare(text, room["devices"], *pair)
     assert plan.prepare_whole(scorer, ballot.questions) is None
-    assert next(plan.scope(scorer, group_scope_question(text, True))[0]) is True
+    assert next(plan.scope(scorer, group_scope_question(text, True), 'room/on')[0]) is True
     plan.requested = True
     assert list(plan.take_class(pair)[0]) == ["lamp", "turn_on"]
     assert plan.prepare_whole(scorer, ballot.questions) is None
@@ -1063,11 +1101,49 @@ def test_lamp_review_cannot_supply_a_different_or_later_verdict(monkeypatch, mut
         # The next request starts clean and can score every vote again.
         assert joint.GroupSchedule(scorer, text, room).prepared_whole is None
         return
-    answer = plan.scope(scorer, full)
+    answer = plan.scope(scorer, full, 'room/on')
     assert not observed
     if mutation == "same":
         assert answer[1] == 0 and list(answer[0]) == ["exact"]
         assert observed == ["untouched"]
     else:
         assert answer is None
-    assert plan.prepared_whole is None and plan.scope(scorer, full) is None
+    assert plan.prepared_whole is None and plan.scope(scorer, full, 'room/on') is None
+
+
+@pytest.mark.parametrize("hint", ["named/on", "named/off", "hold/hold", None, "rest/off"])
+def test_only_identifiable_model_scope_hints_can_start_a_list_review(hint):
+    from home_room_selection import group_scope_question
+
+    room = {"devices": group_devices()}
+    args = SimpleNamespace(joint_group_check=True, joint_staged_family=True, joint_whole_review=True)
+    text = "请关上办公室所有灯"
+    scorer = SimpleNamespace(args=args)
+    plan = joint.GroupSchedule(scorer, text, room)
+    assert plan.scope(scorer, group_scope_question(text, True), hint) is None
+    assert plan.whole_candidate is None and not plan.staged
+
+
+@pytest.mark.parametrize("named", ["灯带1", "筒灯"])
+def test_predicted_remainder_uses_the_canonical_inventory_partition(named):
+    from home_lamp_relation import subset_key
+    from home_room_selection import power_group_check, room_power_groups
+
+    room = {"devices": group_devices()}
+    args = SimpleNamespace(joint_group_check=True, joint_staged_family=True, joint_whole_review=True)
+    text = "保留" + named + "，余下的灯现在都开"
+    plan = joint.GroupSchedule(SimpleNamespace(args=args), text, room)
+    groups = room_power_groups(room)
+    keep = [r for r in room["devices"] if r["display_name"] != named]
+    key = next((k for k, rows in groups.items() if rows == keep), None)
+    if key is None:
+        lamps = {r["label"]: r["display_name"] for r in room["devices"]}
+        key = subset_key(lamps, {r["label"] for r in keep})
+        groups[key] = keep
+    expected = power_group_check(text, room, groups, key, True)
+    assert plan._whole("rest/on") == expected
+    assert plan._whole("room/on") != expected
+    assert plan._whole(None) is None
+    assert expected[0]["其余会保持原状的灯"] == [named]
+    room["devices"][0]["display_name"] = room["devices"][1]["display_name"]
+    assert plan._whole("rest/on") is None

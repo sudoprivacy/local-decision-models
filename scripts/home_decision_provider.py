@@ -803,7 +803,8 @@ class Scorer:
         def choose(inputs, question, options, **role):
             nonlocal elapsed
             if schedule is not None and active_pair is None and not role:
-                prepared = schedule.scope(self, (inputs, question, options))
+                hint = named_review.vote if named_review is not None and opening_scope is None else None
+                prepared = schedule.scope(self, (inputs, question, options), hint)
                 if prepared is not None:
                     votes, cost = prepared
                     elapsed += cost

@@ -187,16 +187,34 @@ class GroupSchedule:
             return power_group_check(self.text, self.snapshot, groups, candidate, True)
         return None
 
-    def _whole(self):
-        from home_room_selection import family_review_questions, power_group_check, room_power_groups
+    def _whole(self, projection):
+        from home_lamp_relation import subset_key
+        from home_named_lamp_power import interpret
+        from home_room_selection import power_group_check, room_power_groups
 
         groups = room_power_groups(self.snapshot)
-        if len(groups.get("全部灯具", ())) != 4:
+        lamps = groups.get("全部灯具", ())
+        if len(lamps) != 4 or len({r["label"] for r in lamps}) != 4:
             return None
-        selected, extra = family_review_questions(self.text, groups)
-        if extra is None and selected == "全部灯具":
-            return power_group_check(self.text, self.snapshot, groups, selected, True)
-        return None
+        if projection in ("room/on", "room/off"):
+            return power_group_check(self.text, self.snapshot, groups, "全部灯具", True)
+        if projection not in ("rest/on", "rest/off"):
+            return None
+        catalog = {r["label"]: r.get("display_name", r["label"]) for r in lamps}
+        try:
+            hint = interpret(self.text, list(catalog.values()), projection)
+        except ValueError:
+            return None
+        if hint is None:
+            return None
+        chosen = [lamps[i] for i in range(len(lamps)) if i in hint[1]]
+        labels = {r["label"] for r in chosen}
+        selected = next((name for name, rows in groups.items()
+                         if {row["label"] for row in rows} == labels), None)
+        if selected is None:
+            selected = subset_key(catalog, labels)
+            groups[selected] = chosen
+        return power_group_check(self.text, self.snapshot, groups, selected, True)
 
     def prepare_whole(self, scorer, specs):
         if (not self.allow_whole or not self.staged or not self.used_members
@@ -209,13 +227,13 @@ class GroupSchedule:
         self.prepared_whole = _purpose_key(self.text, *check), ballot
         return votes, cost
 
-    def scope(self, scorer, spec):
+    def scope(self, scorer, spec, projection=None):
         if self.prepared_whole is not None:
             key, ballot = self.prepared_whole
             self.prepared_whole = None
             if (key == _purpose_key(self.text, *spec)
                     and self._digest(self.text, self.snapshot) == self.digest):
-                current = self._whole()
+                current = self._whole(projection)
                 if current is not None and key == _purpose_key(self.text, *current):
                     return ballot.verdict(scorer), 0
         if self.allow_check and self.used_members and self.used_family and not self.used_check:
@@ -239,7 +257,7 @@ class GroupSchedule:
         if extra is None:
             if not self.allow_whole:
                 return None
-            self.whole_candidate = self._whole()
+            self.whole_candidate = self._whole(projection)
             if self.whole_candidate is None:
                 return None
         if self.stage_first:
