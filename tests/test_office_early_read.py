@@ -869,6 +869,121 @@ class EarlyReadTests(unittest.IsolatedAsyncioTestCase):
             timer.return_value.start.assert_called_once()
         return send, lambda: callback(*args), cancel, close, marker, timer.return_value
 
+    def ready_lamp(self):
+        room = self.read.side_effect()
+        room.update(absolute_lamp_power=True, lamp_bindings={"台灯": {"bound": True}})
+        room["devices"][0]["display_name"] = "台灯"
+        result = dict(mode="advice", model="home-decision-9b", executed=False, inference_ms=7,
+                      observed_at=room["observed_at"], target="desk", action="turn_on")
+        self.read.side_effect = None
+        self.read.return_value = room
+        self.score.return_value = result
+        return room, result
+
+    def test_identity_advancement_needs_one_actual_power_change(self):
+        ready = self.mod._single_power_ready
+        room, vote = self.ready_lamp()
+        self.assertTrue(ready(room, vote))
+        for delta in (dict(target="group"), dict(target="room"), dict(action="read"), dict(action="turn_off"),
+                      dict(action="hold"), dict(target="missing"), dict(executed=True), dict(observed_at="old"),
+                      dict(room_brightness={}), dict(room_kelvin={}), dict(model="other"), dict(mode="other")):
+            with self.subTest(fields=delta):
+                self.assertFalse(ready(room, {**vote, **delta}))
+        row, = room["devices"]
+        for delta in (dict(lamp_bindings={}), dict(absolute_lamp_power=False), dict(devices=[row, row]),
+                      dict(devices=[dict(row, product_type=6)]), dict(devices=[dict(row, online=False)]),
+                      dict(devices=[dict(row, state={"power": 0})])):
+            with self.subTest(fields=delta):
+                self.assertFalse(ready({**room, **delta}, vote))
+        row["state"]["power"] = True
+        self.assertFalse(ready(room, vote))
+        self.assertTrue(ready(room, dict(vote, action="turn_off")))
+
+    async def test_completed_single_vote_arms_only_on_graph_admission(self):
+        self.ready_lamp()
+        self.enable_identity()
+        p = self.mod
+        ticket, close = await self.early_hint()
+        with patch.object(p, "_hint_gateway") as send:
+            await asyncio.wrap_future(ticket.prefetch)
+            send.assert_not_called()
+            with patch.object(p.threading, "Timer") as timer:
+                await self.mw.abefore_agent(self.state, self.runtime)
+                delay, callback, args = timer.call_args.args
+                self.assertEqual(delay, 0)
+                callback(*args)
+                callback(*args)
+            meta = {}
+            p._early_read.take(self.req, self.policy, "message", self.state["messages"][-1].content, meta, {})
+            self.assertEqual(meta["identity_after_score"], 1)
+            self.assertGreaterEqual(meta["graph_identity_lead_ms"], 0)
+            send.assert_called_once_with(self.policy, "message", self.runtime.control)
+        close()
+        self.send.assert_not_called()
+
+    async def advance_inflight(self, case):
+        room, result = self.ready_lamp()
+        self.enable_identity()
+        p = self.mod
+        scoring, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+
+        def score(*args, **kwargs):
+            scoring.set()
+            if not release.wait(5):
+                raise TimeoutError()
+            return result
+
+        self.score.side_effect = score
+        cancel = asyncio.Event()
+        with patch.object(p, "_hint_gateway") as send:
+            ticket, close = await self.early_hint(cancel=cancel)
+            self.assertTrue(await asyncio.to_thread(scoring.wait, 3))
+            with patch.object(p.threading, "Timer") as timer:
+                await self.mw.abefore_agent(self.state, self.runtime)
+                _, fallback, args = timer.call_args.args
+            send.assert_not_called()
+            if case == "cancel":
+                cancel.set()
+            if case == "discard":
+                p._early_read.discard(self.runtime.control)
+            if case == "timer_first":
+                fallback(*args)
+            if case == "read":
+                result.update(action="read")
+            if case == "group":
+                result.update(target="group")
+            release.set()
+            await asyncio.wait_for(asyncio.wrap_future(ticket.prefetch), 3)
+            if case in ("cancel", "discard", "read", "group"):
+                send.assert_not_called()
+            else:
+                send.assert_called_once_with(self.policy, "message", self.runtime.control)
+                self.assertEqual(p._early_read.identity_from_score, case != "timer_first")
+                fallback(*args)
+                send.assert_called_once()
+            close()
+        self.score.assert_called_once()
+        self.send.assert_not_called()
+
+    async def test_advance_while_graph_is_preparing(self):
+        await self.advance_inflight("advance")
+
+    async def test_advance_loses_to_original_timer(self):
+        await self.advance_inflight("timer_first")
+
+    async def test_advance_never_uses_cancelled_graph(self):
+        await self.advance_inflight("cancel")
+
+    async def test_advance_loses_to_discard(self):
+        await self.advance_inflight("discard")
+
+    async def test_query_does_not_bring_identity_forward(self):
+        await self.advance_inflight("read")
+
+    async def test_group_does_not_bring_identity_forward(self):
+        await self.advance_inflight("group")
+
     async def test_completed_group_skips_graph_and_late_identity_without_rescoring(self):
         self.score.return_value = dict(action="turn_off", target="group", inference_ms=1)
         send, invoke, _, _, _, timer = await self.graph_identity()

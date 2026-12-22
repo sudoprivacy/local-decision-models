@@ -131,7 +131,7 @@ def acknowledge(policy, message, name, binding, goal, *, timings=None):
                 "advice_overlap_ms", "early_join_ms", "prepared_wait_ms",
                 "after_scene_ms", "early_history_score", "score_before_graph",
                 "score_context_ms", "score_context_hidden_ms", "control_to_ack", "graph_identity_lead_ms",
-                "score_start_lag_ms", "score_ids_tail_ms", "score_history_tail_ms", "score_resume_ms",
+                "identity_after_score", "score_start_lag_ms", "score_ids_tail_ms", "score_history_tail_ms", "score_resume_ms",
                 "score_binding_ms", "score_conflict_check_ms", "score_handoff_ms",
                 "scene_inference_ms", "device_inference_ms", "control_connect", "lamp_to_submit",
             ) if type(timings.get(k)) is int and 0 <= timings[k] <= 120000

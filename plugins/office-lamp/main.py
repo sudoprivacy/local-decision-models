@@ -2459,6 +2459,25 @@ def _score_join_costs(finished, context_start, ids_end, context_end, resumed, bi
     }
 
 
+def _single_power_ready(snapshot, result):
+    """Only advance an existing identity check for a scored change to one bound lamp."""
+    if (result.get("mode") != "advice" or result.get("model") != "home-decision-9b"
+            or result.get("executed") is not False or result.get("observed_at") != snapshot.get("observed_at")
+            or result.get("action") not in ("turn_on", "turn_off") or not result.get("target")
+            or result["target"] in ("group", "scene", "room") or snapshot.get("absolute_lamp_power") is not True
+            or any(k in result for k in ("room_brightness", "room_kelvin", "same_lamp_open",
+                                         "room_backlight", "room_contact", "curtain_position"))):
+        return False
+    lamps = [row for row in snapshot["devices"] if row["label"] == result["target"]]
+    if len(lamps) != 1:
+        return False
+    lamp = lamps[0]
+    name = lamp.get("display_name")
+    return (lamp.get("product_type") == 3 and lamp.get("online") is True and bool(name)
+            and lamp["state"].get("power") is (result["action"] == "turn_off")
+            and snapshot.get("lamp_bindings", {}).get(name, {}).get("bound") is True)
+
+
 class _EarlyRead:
     """One short-lived, single-consumer slot for the bound office conversation."""
 
@@ -2475,13 +2494,16 @@ class _EarlyRead:
         self.advice = None
         self.identity_timer = None
         self.identity_started = None
+        self.identity_probe = None
+        self.identity_from_score = False
 
     def _clear_identity(self):
         # Caller owns the slot lock. A fired timer must still win that lock
         # against take/discard before it can send an identity-only request.
         if self.identity_timer is not None:
             self.identity_timer.cancel()
-        self.identity_timer = self.identity_started = None
+        self.identity_timer = self.identity_started = self.identity_probe = None
+        self.identity_from_score = False
 
     def _arm_identity(self, cancel, future):
         """Only the admitted graph may overlap a gateway check with its own work."""
@@ -2500,17 +2522,41 @@ class _EarlyRead:
                 slot = self.slot
                 if slot is None or slot[2] is not future or cancel.is_set():
                     return
-                timer = threading.Timer(delay, self._probe_identity, (slot, cancel, policy, snapshot))
+                # A short resident-model call can already be finished when
+                # the graph admits this message. Never start from history alone.
+                outcome = self.advice[3] if self.advice else None
+                self.identity_probe = (slot, cancel, policy, snapshot)
+                if (outcome is not None and outcome.done() and not outcome.cancelled()
+                        and outcome.exception() is None and _single_power_ready(snapshot, outcome.result()[0])):
+                    delay = 0
+                    self.identity_from_score = True
+                timer = threading.Timer(delay, self._probe_identity, self.identity_probe)
                 timer.daemon = True
                 self.identity_timer = timer
                 timer.start()
         except Exception:
             return  # A missing hint leaves the regular turn unchanged.
 
-    def _probe_identity(self, slot, cancel, policy, snapshot):
+    def _scored_identity(self, outcome, snapshot, result):
+        # Only the admitted graph can have installed this probe. The score
+        # worker has already handed off its result. Neither timer nor callback
+        # can reserve a second probe or delay the thread consuming the score.
+        try:
+            with self.lock:
+                probe = self.identity_probe
+                if (not probe or self.identity_started is not None or probe[3] is not snapshot
+                        or not self.advice or self.advice[3] is not outcome
+                        or not _single_power_ready(snapshot, result)):
+                    return
+            self._probe_identity(*probe, scored=True)
+        except Exception:
+            return  # Optional hint only. The normal turn owns every device check.
+
+    def _probe_identity(self, slot, cancel, policy, snapshot, *, scored=False):
         control, message, _, _ = slot
         with self.lock:
-            if self.slot is not slot or self.advice is None or cancel.is_set():
+            if (self.slot is not slot or self.advice is None or cancel.is_set()
+                    or self.identity_started is not None):
                 return
         try:
             if (not _history_read_mode(policy, notice_only=True) or not _identity_enabled(policy)
@@ -2525,6 +2571,7 @@ class _EarlyRead:
                     or getattr(control, "drain_requested", False)):
                 return
             self.identity_started = time.perf_counter()
+            self.identity_from_score |= scored
         # No utterance, device or action. The field validates both identities
         # on use or repeats the checks itself if the hint missed its window.
         _hint_gateway(policy, message, control)
@@ -2844,6 +2891,7 @@ class _EarlyRead:
         except BaseException as exc:
             outcome.set_exception(exc)
             raise
+        self._scored_identity(outcome, snapshot, result)
 
     @staticmethod
     def _matches_notice(observed, request, policy, text, control, now):
@@ -2972,6 +3020,7 @@ class _EarlyRead:
             _, expected, future, observed = self.slot
             advice, self.advice = self.advice, None
             identity_started = self.identity_started
+            from_score = self.identity_from_score
             self._clear_identity()
             self.slot = None
             self.power_slot = None
@@ -3002,6 +3051,8 @@ class _EarlyRead:
             return None
         if identity_started is not None:
             timings["graph_identity_lead_ms"] = round(1000 * (joined - identity_started))
+            if from_score:
+                timings["identity_after_score"] = 1
         timings.update(costs)
         server_ms.update(server)
         timings["early_overlap_ms"] = round(1000 * max(0, min(joined, finished) - started))
