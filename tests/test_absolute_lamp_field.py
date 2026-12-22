@@ -696,6 +696,85 @@ def lamp_group(office, monkeypatch):
     return gw, lamps, payload, send, legacy, directory
 
 
+def test_verified_group_closures_commit_together_and_replay_without_resend(lamp_group, monkeypatch):
+    import site_lamp_turn as site
+
+    gw, lamps, payload, send, legacy, _ = lamp_group
+    assert send(payload("open", True))["status"] == "verified"
+    request = payload("close", False)
+    commits = []
+    connect = sqlite3.connect
+
+    def instrument(path, *args, **kwargs):
+        db = connect(path, *args, **kwargs)
+        if str(path) == str(legacy.config["ledger"]):
+            db.set_trace_callback(commits.append)
+        return db
+
+    monkeypatch.setattr(site.sqlite3, "connect", instrument)
+    result = send(request)
+    assert result["status"] == "verified" and len(result["members"]) == len(lamps) == 4
+    assert commits.count("COMMIT") == 1
+    assert sum("INSERT OR IGNORE INTO absolute_closures" in s for s in commits) == 4
+    assert send(request) == result and gw.mock_commands_sent == 2
+    with contextlib.closing(connect(legacy.config["ledger"])) as db:
+        closed = db.execute("SELECT trial, message FROM absolute_closures").fetchall()
+    assert len(closed) == len(set(k for k, _ in closed)) == 4
+    assert {m for _, m in closed} == {m["message"] for m in request["advice"]["members"]}
+
+
+@pytest.mark.parametrize("fault", ["bad_member", "unmatched", "no_ack"])
+def test_group_never_closes_unconfirmed_trials(lamp_group, monkeypatch, fault):
+    import site_lamp_turn as site
+
+    gw, _, payload, send, legacy, _ = lamp_group
+    assert send(payload("open", True))["status"] == "verified"
+    call = legacy.call
+
+    def changed(*args):
+        response = call(*args)
+        if fault == "bad_member":
+            response["members"][-1]["message"] = "wrong"
+        if fault == "unmatched":
+            response["members"][-1]["readback_matched"] = False
+        if fault == "no_ack":
+            response["packet_acknowledged"] = False
+        return response
+
+    monkeypatch.setattr(legacy, "call", changed)
+    request = payload("close", False)
+    result = send(request)
+    assert result["status"] in {"pending_reconciliation", "requires_review"}
+    with contextlib.closing(sqlite3.connect(legacy.config["ledger"])) as db:
+        site.create_supersession_table(db)
+        closed = db.execute("SELECT message FROM absolute_closures").fetchall()
+    assert {m for m, in closed} == (
+        {m["message"] for m in request["advice"]["members"][:-1]} if fault == "unmatched" else set()
+    )
+    assert gw.mock_commands_sent == 2
+
+
+def test_group_closure_failure_is_atomic_and_recovers_from_native_receipt(lamp_group):
+    import site_lamp_turn as site
+
+    gw, _, payload, send, legacy, _ = lamp_group
+    assert send(payload("open", True))["status"] == "verified"
+    request = payload("close", False)
+    with contextlib.closing(sqlite3.connect(legacy.config["ledger"])) as db:
+        site.create_supersession_table(db)
+        db.execute("CREATE TRIGGER fail BEFORE INSERT ON absolute_closures "
+                   "WHEN (SELECT count(*) FROM absolute_closures) = 3 "
+                   "BEGIN SELECT RAISE(ABORT, 'fourth member'); END")
+        with pytest.raises(sqlite3.IntegrityError, match="fourth member"):
+            send(request)
+        assert db.execute("SELECT count(*) FROM absolute_closures").fetchone() == (0,)
+        assert gw.mock_commands_sent == 2
+        db.execute("DROP TRIGGER fail")
+        assert send(request)["status"] == "verified"
+        assert db.execute("SELECT count(*) FROM absolute_closures").fetchone() == (4,)
+        assert gw.mock_commands_sent == 2
+
+
 def test_group_progress_is_once_per_packet_even_if_consumer_disconnects(office, lamp_group, monkeypatch):
     gw, lamps, payload, send, _, _ = lamp_group
     sequence = []
@@ -2322,7 +2401,56 @@ def baseline_request(cfg, gw, msg, goal):
                 baseline=list(bind_observation(key, room, advice))), room
 
 
+@pytest.mark.parametrize("fault", ["none", "trace_rollback", "closure_failure"])
+def test_single_power_trace_and_closure_durable_before_reply(baseline_bridge, monkeypatch, fault):
+    import site_lamp_turn as site
+
+    server, cfg, gw, _ = baseline_bridge
+    first, _ = baseline_request(cfg, gw, "open", True)
+    assert post_power(server, first)[2]["executed"] is True
+    second, _ = baseline_request(cfg, gw, "close", False)
+    connect = sqlite3.connect
+    with contextlib.closing(connect(cfg["ledger"])) as db, db:
+        site.create_supersession_table(db)
+        if fault != "none":
+            table = "field_readbacks" if fault == "trace_rollback" else "absolute_closures"
+            db.execute(f"CREATE TRIGGER fail BEFORE INSERT ON {table} BEGIN SELECT RAISE(ROLLBACK, 'fault'); END")
+    commits = []
+
+    def instrument(path, *args, **kwargs):
+        db = connect(path, *args, **kwargs)
+        if str(path) == str(cfg["ledger"]):
+            db.set_trace_callback(commits.append)
+        return db
+
+    monkeypatch.setattr(site.sqlite3, "connect", instrument)
+    status, ack, raw = _post_power_raw(server, second)
+    assert status == 200 and ack == "1"
+    assert gw.mock_commands_sent == 2 and not gw.nodes[0]["params"]["p"]
+    if fault == "closure_failure":
+        assert raw == b""
+    else:
+        result = json.loads(raw)
+        assert result["executed"] is True and "samples" not in result
+    assert commits.count("COMMIT") == 1
+    with contextlib.closing(connect(cfg["ledger"])) as db:
+        closures = db.execute("SELECT message FROM absolute_closures").fetchall()
+        samples = db.execute("SELECT samples FROM field_readbacks").fetchall()
+    assert closures == ([] if fault == "closure_failure" else [("close",)])
+    assert len(samples) == (1 if fault == "trace_rollback" else 2)
+    if fault != "none":
+        with contextlib.closing(connect(cfg["ledger"])) as db:
+            db.execute("DROP TRIGGER fail")
+    assert post_power(server, second)[2]["executed"] is True
+    assert gw.mock_commands_sent == 2
+
+
 def post_power(server, body):
+    status, ack, raw = _post_power_raw(server, body)
+    return status, ack, json.loads(raw) if status == 200 else {}
+
+
+def _post_power_raw(server, body):
     import http.client
     with contextlib.closing(http.client.HTTPConnection(*server.server_address, timeout=8)) as conn:
         conn.request("POST", "/absolute-lamp-turn", json.dumps(body).encode(),
@@ -2331,7 +2459,7 @@ def post_power(server, body):
         response = conn.getresponse()
         ack = response.getheader("X-Office-Power-Ack")
         raw = response.read()
-        return response.status, ack, json.loads(raw) if response.status == 200 else {}
+        return response.status, ack, raw
 
 
 @pytest.mark.parametrize("fault", ["none", "reader", "host", "port", "target", "state"])

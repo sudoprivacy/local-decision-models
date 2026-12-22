@@ -100,7 +100,21 @@ class FieldProcessError(ValueError):
                 self.field_code = code
 
 
-def device(config, *args, run_command=None, preflight_ms=None):
+def _insert_readback(db, row):
+    db.execute("CREATE TABLE IF NOT EXISTS field_readbacks (trial TEXT, action TEXT, "
+               "samples TEXT NOT NULL, PRIMARY KEY(trial,action))")
+    db.execute("INSERT OR IGNORE INTO field_readbacks VALUES (?,?,?)", row)
+
+
+def _save_readback(config, row):
+    try:
+        with closing(sqlite3.connect(config["ledger"], timeout=1)) as db, db:
+            _insert_readback(db, row)
+    except sqlite3.Error:
+        pass  # Diagnostic storage never changes a field result or causes a resend.
+
+
+def device(config, *args, run_command=None, preflight_ms=None, records=None):
     if run_command is None:
         run_command = subprocess.run
     secret = Path(config["owner_token_file"]).read_bytes().strip()
@@ -139,13 +153,13 @@ def device(config, *args, run_command=None, preflight_ms=None):
                           and all(type(preflight_ms[k]) is int and 0 <= preflight_ms[k] <= 60_000
                                   for k in ("both", "to_worker"))):
                         samples[0]["prepared_identity_ms"] = {k: preflight_ms[k] for k in ("both", "to_worker")}
-                    with closing(sqlite3.connect(config["ledger"], timeout=1)) as trace_db, trace_db:
-                        trace_db.execute("CREATE TABLE IF NOT EXISTS field_readbacks (trial TEXT, action TEXT, "
-                                         "samples TEXT NOT NULL, PRIMARY KEY(trial,action))")
-                        trace_db.execute("INSERT OR IGNORE INTO field_readbacks VALUES (?,?,?)",
-                                         (trial, args[0], json.dumps(samples)))
-            except (ValueError, sqlite3.Error):
-                pass  # A diagnostic storage failure cannot change the field result or cause a resend.
+                    row = trial, args[0], json.dumps(samples)
+                    if absolute and records is not None:
+                        records.readback = row
+                    else:
+                        _save_readback(config, row)
+            except ValueError:
+                pass
     if proc.returncode == 2 and not (args[0] in ("apply", "restore") and receipt.get("status") == "manual_recovery"):
         raise ValueError("site tool did not finish the requested operation")
     return receipt
@@ -248,6 +262,41 @@ def reconcile_closed_open(config, call_device=device, *, close_expired=False):
 
 def create_supersession_table(db):
     db.execute("CREATE TABLE IF NOT EXISTS absolute_closures (trial TEXT PRIMARY KEY, message TEXT NOT NULL)")
+
+
+class PowerRecords:
+    """One synchronous site commit after native persistence, before the HTTP result."""
+
+    def __init__(self, config):
+        self.config = config
+        self.closures = []
+        self.readback = None
+
+    def _insert_closures(self, db):
+        create_supersession_table(db)
+        db.executemany("INSERT OR IGNORE INTO absolute_closures VALUES (?,?)", self.closures)
+
+    def save(self):
+        if not self.closures:
+            if self.readback is not None:
+                _save_readback(self.config, self.readback)
+            return
+        adding_trace = False
+        try:
+            with closing(sqlite3.connect(self.config["ledger"], timeout=5)) as db, db:
+                self._insert_closures(db)
+                if self.readback is not None:
+                    adding_trace = True
+                    _insert_readback(db, self.readback)
+        except sqlite3.Error:
+            if not adding_trace:
+                if self.readback is not None:
+                    _save_readback(self.config, self.readback)
+                raise
+            # An optional trace can fail or roll back the transaction. Persist
+            # required closures alone. Never invoke or retry the device here.
+            with closing(sqlite3.connect(self.config["ledger"], timeout=5)) as db, db:
+                self._insert_closures(db)
 
 
 def reserve_repeatable(db, config, message, opening, restore_for):
@@ -662,7 +711,7 @@ class LampObservation:
         return self.read(target)
 
 
-def power_handlers(worker, read, on_ack, *, identity=None, message=None, active=None):
+def power_handlers(worker, read, on_ack, *, identity=None, message=None, active=None, records=None):
     """Bind the private probe to this invocation, never to the HTTP request body."""
     probe = finished = checked = None
     elapsed = {}
@@ -718,12 +767,12 @@ def power_handlers(worker, read, on_ack, *, identity=None, message=None, active=
                 kwargs["checked_lamp"] = checked
             return worker.run_command(*cmd, **kwargs, on_power_ack=on_ack, gateway_probe=probe)
 
-        return device(local, *args, run_command=run, preflight_ms=elapsed)
+        return device(local, *args, run_command=run, preflight_ms=elapsed, records=records)
 
     return dispatch, LampObservation(observe, combine)
 
 
-def absolute_lamp_turn(config, request, call_device, still_enrolled, read=None):
+def absolute_lamp_turn(config, request, call_device, still_enrolled, read=None, *, records=None):
     """Apply the scored power goal to the bound lamp without using an earlier open message."""
     from lamp_score_receipt import lamp_context, request_digest, verify_named
     from site_field_process import NAMED_LAMP_RELEASE
@@ -797,10 +846,10 @@ def absolute_lamp_turn(config, request, call_device, still_enrolled, read=None):
         return {**receipt, "status": "pending_reconciliation", "executed": None}
     except (ValueError, OSError, subprocess.TimeoutExpired):
         return {**receipt, "status": "pending_reconciliation", "executed": None}
-    return absolute_field_receipt(local, receipt, before, goal, field)
+    return absolute_field_receipt(local, receipt, before, goal, field, records=records)
 
 
-def absolute_field_receipt(local, receipt, before, goal, field):
+def absolute_field_receipt(local, receipt, before, goal, field, *, records=None):
     message = receipt["message"]
     if field.get("requested_power") != ("on" if goal else "off") or field.get("restore_power") != ("on" if before else "off"):
         return {**receipt, "status": "pending_reconciliation", "executed": None}
@@ -812,9 +861,12 @@ def absolute_field_receipt(local, receipt, before, goal, field):
         if not goal and previous is not None:
             if not isinstance(previous, str) or not re.fullmatch("[0-9a-f]{32}", previous):
                 return {**receipt, "status": "pending_reconciliation", "executed": None}
-            with closing(sqlite3.connect(local["ledger"], timeout=5)) as db, db:
-                create_supersession_table(db)
-                db.execute("INSERT OR IGNORE INTO absolute_closures VALUES (?,?)", (previous, message))
+            if records is None:
+                single = PowerRecords(local)
+                single.closures.append((previous, message))
+                single.save()
+            else:
+                records.closures.append((previous, message))
         return {**receipt, "status": "power_observed", "power_after": goal, "gateway_ack": True, "executed": True}
     return {**receipt, "status": "pending_reconciliation", "executed": None}
 
@@ -918,6 +970,7 @@ def absolute_lamp_group_turn(config, request, call_device, still_enrolled, read=
             or not isinstance(result.get("members"), list) or len(result["members"]) != len(members)):
         return pending
     items = []
+    records = PowerRecords(config)
     for row, m, local, target in zip(result["members"], members, locals_, command["members"]):
         if (not isinstance(row, dict) or row.get("message") != target["message"]
                 or type(row.get("readback_matched")) is not bool or not isinstance(row.get("field"), dict)):
@@ -929,10 +982,12 @@ def absolute_lamp_group_turn(config, request, call_device, still_enrolled, read=
                    "model_action": "keep" if goal is m["before"] else action}
         if m["handle"] is not None:
             receipt["target_handle"] = m["handle"]
-        item = absolute_field_receipt(local, receipt, m["before"], goal, row["field"])
         if not row["readback_matched"] or (goal is not m["before"] and result.get("packet_acknowledged") is not True):
             item = {**receipt, "status": "pending_reconciliation", "executed": None}
+        else:
+            item = absolute_field_receipt(local, receipt, m["before"], goal, row["field"], records=records)
         items.append(item)
+    records.save()
     status = "verified" if all(i["status"] in ("power_observed", "already_at_state") for i in items) else "requires_review"
     return {"message": message, "status": status, "packet_acknowledged": result.get("packet_acknowledged"), "members": items}
 
@@ -1192,17 +1247,23 @@ class Handler(BaseHTTPRequestHandler):
                                                       read=getattr(self.server, "read_named_lamps", None),
                                                       resident=resident)
                 elif self.path == "/absolute-lamp-turn":
+                    records = PowerRecords(config)
                     call_device = self.server.call_device
                     worker = getattr(self.server, "field_worker", None)
                     read = getattr(self.server, "read_named_lamps", None)
                     ack = self._power_ack if self.headers.get("X-Office-Observe-Power") == "1" else None
                     if worker is not None and read is not None and self.server.environment == "office":
                         call_device, read = power_handlers(
-                            worker, read, ack, identity=getattr(self.server, "power_identity", None),
+                            worker, read, ack, identity=getattr(self.server, "power_identity", None), records=records,
                             message=request.get("message") if isinstance(request, dict) else None, active=still_enrolled)
                     elif worker is not None and ack is not None:
-                        call_device = partial(device, run_command=partial(worker.run_command, on_power_ack=ack))
-                    result = absolute_lamp_turn(config, request, call_device, still_enrolled, read=read)
+                        call_device = partial(device, run_command=partial(worker.run_command, on_power_ack=ack),
+                                              records=records)
+                    try:
+                        result = absolute_lamp_turn(config, request, call_device, still_enrolled,
+                                                    read=read, records=records)
+                    finally:
+                        records.save()
                 elif self.path == "/named-lamp-turn":
                     result = named_lamp_turn(config, request, self.server.call_device, still_enrolled,
                                              read=getattr(self.server, "read_named_lamps", None))
