@@ -591,6 +591,13 @@ def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_a
                 pass
 
 
+def _preload_group_modules():
+    """Prepare code only. Never prepare a score, a credential or a device observation."""
+    # The turn module also registers the source checkout's plugin directory.
+    for module in ("site_lamp_turn", "lamp_score_receipt", "group_lamp_power"):
+        importlib.import_module(module)
+
+
 def load_resident(expected, registration):
     """Run the full initial observation alongside imports, only for the pinned named CLI."""
     from site_field_process import NAMED_LAMP_RELEASE
@@ -613,6 +620,8 @@ def load_resident(expected, registration):
         # Import the monitor during discovery too. Only serve() may start it.
         import site_lamp_status  # noqa: F401
 
+        if registration_scope(enrollment) is not None and enrollment.get("web_score_key_file"):
+            _preload_group_modules()
         try:
             window = pending.result()
         except (ValueError, OSError, field.DomainError):

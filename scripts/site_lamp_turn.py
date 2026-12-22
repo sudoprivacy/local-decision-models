@@ -1286,10 +1286,15 @@ if __name__ == "__main__":
 
             call_device = LampFixture(resources.enter_context(MockGateway()))
         elif config.get("target") and config.get("lamp_cli"):
-            from site_field_process import NativeFieldProcess
+            from site_field_process import NAMED_LAMP_RELEASE, NativeFieldProcess
 
             if NativeFieldProcess.supports(config["lamp_cli"]):
                 worker = resources.enter_context(NativeFieldProcess(config["lamp_cli"], args.config))
+                if config["lamp_cli"][-1] == NAMED_LAMP_RELEASE and config.get("web_score_key_file"):
+                    # Import while the child starts discovery. Every actual request
+                    # still reloads its key and verifies both the score and snapshot.
+                    from lamp_score_receipt import verify_lamp_group  # noqa: F401
+
                 call_device = partial(device, run_command=worker.run_command)
         server = resources.enter_context(ThreadingHTTPServer(("127.0.0.1", args.port), Handler))
         server.call_device = call_device

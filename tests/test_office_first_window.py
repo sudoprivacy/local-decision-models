@@ -69,6 +69,58 @@ def test_warmup_runs_concurrently_and_only_on_reviewed_native_worker(monkeypatch
     assert worker.load_resident(SINGLE_LAMP_RELEASE, registered) == ("old", None)
 
 
+def test_group_preload_only_imports_code(monkeypatch):
+    modules = []
+    monkeypatch.setattr(worker, "importlib", SimpleNamespace(import_module=modules.append))
+    worker._preload_group_modules()
+    assert modules == ["site_lamp_turn", "lamp_score_receipt", "group_lamp_power"]
+
+
+def test_preload_inside_discovery_only_for_repeatable_named_worker(monkeypatch, registered):
+    started = threading.Event()
+    warmed = threading.Event()
+    calls = []
+
+    def window():
+        started.set()
+        assert warmed.wait(timeout=5)
+        return "unaltered"
+
+    def preload():
+        assert started.wait(timeout=5)
+        calls.append("preload")
+        warmed.set()
+
+    enrollment = json.loads(registered.read_bytes())
+    enrollment.update(grant_mode="repeatable", grant="fixed", actor="employee", thread="thread",
+                      web_score_key_file="never-read-during-import")
+    registered.write_text(json.dumps(enrollment))
+    monkeypatch.setattr(worker, "_preload_group_modules", preload)
+    monkeypatch.setattr(lan_probe, "first_window", window)
+    monkeypatch.setattr(worker, "importlib", SimpleNamespace(import_module=lambda _: "native"))
+    assert worker.load_resident(NAMED_LAMP_RELEASE, registered) == ("native", (enrollment, "unaltered"))
+    assert worker.load_resident(SINGLE_LAMP_RELEASE, registered) == ("native", None)
+    for missing in ("actor", "thread", "grant_mode", "grant", "web_score_key_file"):
+        partial = dict(enrollment)
+        del partial[missing]
+        registered.write_text(json.dumps(partial))
+        assert worker.load_resident(NAMED_LAMP_RELEASE, registered)[1] == (partial, "unaltered")
+    assert calls == ["preload"]
+
+
+def test_preload_must_not_mask_a_grant_change(monkeypatch, registered):
+    enrollment = json.loads(registered.read_bytes())
+    enrollment.update(grant_mode="repeatable", grant="fixed", actor="employee", thread="thread",
+                      web_score_key_file="never-read-during-import")
+    registered.write_text(json.dumps(enrollment))
+    monkeypatch.setattr(lan_probe, "first_window", lambda: "old")
+    monkeypatch.setattr(worker, "importlib", SimpleNamespace(import_module=lambda _: "native"))
+    monkeypatch.setattr(worker, "_preload_group_modules",
+                        lambda: registered.write_text(json.dumps(dict(enrollment, thread="other"))))
+    with pytest.raises(ValueError, match="Registration changed"):
+        worker.load_resident(NAMED_LAMP_RELEASE, registered)
+
+
 @pytest.mark.parametrize("changed", ["expired", "revoked", "new", "failed"])
 def test_no_unverified_startup_observation(monkeypatch, registered, changed):
     field = SimpleNamespace(DomainError=DomainError)
