@@ -33,6 +33,8 @@ class PowerTurn:
         self.offer_group = offer_group
         self.group = None
         self.group_result = None
+        self.room_read = {}
+        self.scene_child = self.scene = None
         self.detached = False
         self.cancel = cancel
         self.loop = asyncio.get_running_loop()
@@ -52,6 +54,65 @@ class PowerTurn:
     def signal(self, name, goal):
         if not self.ack.done():
             self.ack.set_result((name, goal))
+
+
+def remember_read(policy, message, durations):
+    """Preserve the current request's initial read costs across early delivery."""
+    turn = _current.get()
+    if turn is None or turn.identity != (policy["actor"], policy["thread"], message):
+        return
+    turn.room_read = {k: durations[k] for k in (
+        "probe", "discovery", "resolve", "observe", "node", "topology", "renew", "first_node",
+        "first_topology", "first_node_interrupted", "first_topology_interrupted",
+    ) if type(durations.get(k)) in (float, int) and 0 <= durations[k] <= 120000}
+
+
+def arm_scene(policy, message, child, proposal, name, goal):
+    """Only the single remaining power step of an approved interactive scene."""
+    turn = _current.get()
+    if (turn is None or turn.identity != (policy["actor"], policy["thread"], message)
+            or turn.expected is not None or turn.scene_child is not None
+            or not callable(turn.offer_group) or getattr(turn.offer, "supports_scene_query", False) is not True
+            or getattr(turn.offer, "supports_power_query", False) is not True
+            or not child or child == message or not name or type(goal) is not bool
+            or type(proposal.get("name")) is not str or type(proposal.get("targets")) is not int
+            or not 1 <= proposal["targets"] <= 128):
+        return
+    turn.scene_child = (child, name, goal, proposal["name"], proposal["targets"])
+
+
+def scene_ack(policy, child, name, goal, timings):
+    turn = _current.get()
+    if (turn is None or not turn.scene_child or turn.expected is not None or type(goal) is not bool
+            or turn.identity[:2] != (policy["actor"], policy["thread"])
+            or turn.scene_child[:3] != (child, name, goal)):
+        return
+    turn.expected = ("scene", child)
+    turn.scene = turn.scene_child[3:]
+    turn.costs = {k: timings[k] for k in ("control_connect", "lamp_to_submit", "control_to_ack")
+                  if type(timings.get(k)) is int and 0 <= timings[k] <= 120000}
+    try:
+        turn.loop.call_soon_threadsafe(turn.signal, name, goal)
+    except RuntimeError:
+        pass  # Still consume and verify the original response.
+
+
+def current_scene(policy, message):
+    turn = _current.get()
+    if turn and turn.scene and turn.identity == (policy["actor"], policy["thread"], message):
+        return turn
+    return None
+
+
+def scene_recorded(turn, meta):
+    # The journal, whole-room observation and parent history must all agree.
+    report = meta.get("office_scene")
+    targets = turn.scene[1]
+    counts = {"targets": targets, "at_goal": targets, "initially_at_goal": targets - 1, "verified_writes": 1}
+    if (type(report) is dict and report.get("status") == "verified" and report.get("complete") is True
+            and report.get("other_properties_unchanged") is True
+            and all(type(report.get(k)) is int and report[k] == n for k, n in counts.items())):
+        turn.confirmed = True
 
 
 def acknowledge(policy, message, name, binding, goal, *, timings=None):
@@ -203,10 +264,17 @@ class DashboardPower:
                 return await asyncio.shield(task)
             # The dashboard can display this event and the later readback in
             # one bubble. Keep the first statement true after settlement too.
+            costs = dict(ticket.costs)
+            if ticket.room_read:
+                costs["room_read_server_ms"] = dict(ticket.room_read)
+            action = "打开" if goal else "关闭"
+            content = f"网关已收到{action}「{name}」的指令。灯态以读回结果为准。"
+            if ticket.scene:
+                content = f"「{ticket.scene[0]}」网关已收到{action}「{name}」的指令。正在核对整房状态。"
             provisional = AIMessage(
-                content=f"网关已收到{'打开' if goal else '关闭'}「{name}」的指令。灯态以读回结果为准。",
+                content=content,
                 additional_kwargs={"office_power_ack_for": message},
-                response_metadata={"office_room_timing": ticket.costs},
+                response_metadata={"office_room_timing": costs},
             )
             try:
                 # Only opt in if the dashboard also understands the new
@@ -214,6 +282,8 @@ class DashboardPower:
                 queries = (callable(ticket.offer_group)
                            and getattr(ticket.offer, "supports_power_query", False) is True)
                 options = {"allow_queries": True} if queries else {}
+                if ticket.scene:
+                    options["scene"] = ticket.scene
                 if ticket.offer(message, name, goal, ticket.result, **options) is True:
                     if queries:
                         self.single = ticket.identity

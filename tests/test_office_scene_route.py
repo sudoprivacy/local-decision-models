@@ -1716,3 +1716,82 @@ def test_old_scene_offer_rechecks_separate_device_before_dispatch(employee_room,
     assert not room.writes
     assert room.submit().response_metadata["office_scene"] == reply.response_metadata["office_scene"]
     assert not room.writes
+
+@pytest.mark.parametrize("case", ["success", "drift", "wrong_parent", "no_ack", "legacy", "declined", "multi", "ledger"])
+def test_scene_releases_dashboard_after_its_only_power_ack(employee_room, monkeypatch, case):
+    import asyncio
+
+    import employee_scene_plugin as app
+    from employee_scene_plugin import power_delivery as delivery, room_power_history
+    from employee_scene_plugin.office_scene_plan import direct_approval_key
+
+    room = employee_room
+    policy = json.loads(room.binding.read_bytes())
+    entry, = policy["registered_scenes"]
+    policy["direct_scene_approvals"] = {
+        entry["id"]: direct_approval_key(policy, entry["id"], entry["revision"], entry["description"])
+    }
+    room.binding.write_text(json.dumps(policy))
+    for row in room.rows.values():
+        state = row["state"]
+        if "power" in state:
+            state["power"] = row["label"] == "device-3"
+        if "channel_power" in state:
+            state["channel_power"] = dict.fromkeys(state["channel_power"], False)
+    if case != "multi":
+        room.rows["device-5"]["state"].update(position_percent=50, target_position_percent=50)
+    room.no_ack = case == "no_ack"
+    room.drift = case == "drift"
+    room.timing_header = lambda _: "probe;dur=6.3, resolve;dur=9, observe;dur=50"
+    runtime = SimpleNamespace(control=SimpleNamespace(drain_requested=False), stream_writer=lambda _: None)
+    offers = []
+    release = Event()
+    original = delivery.scene_ack
+
+    def hold(*args):
+        original(*args)
+        if case in ("success", "drift", "ledger", "declined"):
+            assert release.wait(5)
+
+    monkeypatch.setattr(delivery, "scene_ack", hold)
+    if case == "ledger":
+        monkeypatch.setattr(room_power_history, "finish", lambda *a, **kw: False)
+
+    def offer(message, name, goal, future, **options):
+        offers.append((message, name, goal, future, options))
+        if case == "declined":
+            release.set()
+            return False
+        return True
+
+    offer.supports_power_query = True
+    offer.supports_scene_query = case != "legacy"
+
+    async def exercise():
+        identity = (policy["actor"], policy["thread"], "wrong" if case == "wrong_parent" else "fixture-turn")
+        ticket = delivery.PowerTurn(identity, offer, asyncio.Event(), offer_group=lambda *_: False)
+        dash = delivery.DashboardPower()
+        try:
+            out = await dash.route(ticket, lambda *_: room.submit(runtime=runtime), None, None)
+            if case in ("success", "drift", "ledger"):
+                assert dash.busy() and dash.single == identity and len(offers) == 1
+                message, name, goal, future, options = offers[0]
+                assert message == "fixture-turn" and goal is False and future is ticket.result
+                assert options == {"allow_queries": True, "scene": (entry["name"], 15)}
+                msg, = out.result
+                assert name in msg.content and entry["name"] in msg.content and "已完成" not in msg.content
+                assert msg.additional_kwargs["office_power_ack_for"] == message
+                assert msg.response_metadata["office_room_timing"]["room_read_server_ms"]["probe"] == 6.3
+            else:
+                assert len(offers) == int(case == "declined")
+                assert "office_scene" in out.response_metadata
+                if case == "declined":
+                    assert out.response_metadata["office_scene"]["status"] == "verified"
+                    assert "已完成" in out.content and not dash.busy()
+        finally:
+            release.set()
+            await dash.wait()
+        assert ticket.result.result() is (case in ("success", "declined"))
+        assert len(room.writes) == (2 if case == "multi" else 1)
+
+    asyncio.run(exercise())

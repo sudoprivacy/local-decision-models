@@ -134,9 +134,15 @@ class PowerDeliveryTests(unittest.IsolatedAsyncioTestCase):
         timing = {**gap, "score_before_graph": 1, "room_model": 420, "early_history_score": True,
                   "graph_identity_lead_ms": 113, "control_to_ack": -2, "content": "private", "room_read": 300000}
         def signal(*args):
+            ms = {"probe": 6.01, "observe": 35, "renew": 0, "node": True, "discovery": float("nan"),
+                  "topology": -2, "resolve": 120001, "device": 123}
+            p.power_delivery.remember_read(self.policy, "m", ms)
+            ms["observe"] = 17
+            p.power_delivery.remember_read(self.policy, "other", ms)
             p.power_delivery.acknowledge(self.policy, "m", "吊灯", "bound", True, timings=timing)
         turn.run(signal, None, None)
         timing.update(room_model=12345)
+        self.assertEqual(turn.room_read, {"probe": 6.01, "observe": 35, "renew": 0})
         self.assertEqual(turn.costs, {**gap, "score_before_graph": 1, "room_model": 420, "graph_identity_lead_ms": 113})
         task = await self.start()
         msg = (await task).result[0]

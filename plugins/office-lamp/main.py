@@ -1940,6 +1940,8 @@ def execute_scene(request, policy, message, text, history, proposal, *, selectio
         row, = (r for r in snapshot["devices"] if r["label"] == member["label"])
         receipt = {}
         if member["property"] == "power":
+            if single_power:
+                power_delivery.arm_scene(policy, message, child, proposal, row.get("display_name"), member["goal"])
             room_power_turn(request, policy, child, text, history, snapshot, row, decision, member["goal"], {},
                             receipt_out=receipt, single_scene_power=single_power)
         elif member["property"] == "position_percent":
@@ -3468,6 +3470,9 @@ def _registered_room(request, policy, text, message, history, power_control, tim
         if event is None and (group := power_delivery.current_group(policy, message)):
             if room_power_history.finish(policy, message, event, connection=connection, expected_status="boundary"):
                 power_delivery.group_recorded(group, msg.response_metadata)
+        elif event is None and (scene := power_delivery.current_scene(policy, message)):
+            if room_power_history.finish(policy, message, event, connection=connection, expected_status="boundary"):
+                power_delivery.scene_recorded(scene, msg.response_metadata)
         elif room_power_history.finish(policy, message, event, connection=connection):
             power_delivery.recorded(policy, message, event)
     except (OSError, ValueError, sqlite3.Error):
@@ -3504,6 +3509,7 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
         return chat_reply("未取得与本次整房间读数匹配的模型回执。")
     if server_ms:
         phases["room_read_server_ms"] = server_ms
+        power_delivery.remember_read(policy, message, server_ms)
     if not isinstance(snapshot, dict):
         if not isinstance(snapshot, str):
             snapshot = "现场尚未返回有效设备观测。"
@@ -4434,6 +4440,8 @@ def request_lamp(request, policy, message, history, text, *, recheck_open=False,
             if (dashboard_power and absolute and not restoring and receipt_out is None
                     and not single_scene_power and not message.startswith("cron:")):
                 power_delivery.acknowledge(policy, message, name, history_binding, absolute_goal, timings=timings)
+            elif single_scene_power and absolute and not restoring and receipt_out is not None:
+                power_delivery.scene_ack(policy, message, name, absolute_goal, timings)
         raw = response.read(4097)
         timings["control_request"] = round((time.perf_counter() - control_started) * 1000)
         if response.status == 403:
