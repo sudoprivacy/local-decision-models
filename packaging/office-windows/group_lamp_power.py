@@ -10,6 +10,7 @@ from absolute_lamp import PriorPowerPending, power_tables, previous_trial, reser
 
 from ldm.yeelight import YeelightReader
 from ldm.yeelight_room import (
+    GatewayReadInterrupted,
     GroupFinalSession,
     GroupPreflightSession,
     GroupReadbackSession,
@@ -29,9 +30,10 @@ class GroupReservationBlocked(ValueError):
 class GroupPollCadence:
     """Short-lived timing history for the resident worker, never a device-state cache."""
 
-    def __init__(self):
+    def __init__(self, *, recover_stream=False):
         self.last = None
         self.slow = 0
+        self.recover_stream = recover_stream
 
     def schedule(self, key, offsets, acknowledged):
         if not acknowledged or key != self.last:
@@ -50,6 +52,41 @@ class GroupPollCadence:
             self.slow = 0
 
 
+class _ScheduledGroupReadback(GroupReadbackSession):
+    """Recover an established post-ACK stream inside one observation slot."""
+
+    def __init__(self, reader, timing):
+        super().__init__(reader)
+        self.timing = timing
+        self.future_slots = ()
+        self.established = False
+
+    def read(self, reader):
+        # Keep ordinary compatibility handling on the first observation, at the
+        # last slot, and on readers that did not support ordered requests.
+        if not self.established or not self.future_slots or not getattr(reader, "_try_ordered_room_reads", True):
+            rows = read_room_after_write(reader, session=self)
+            self.established = self.stream is not None
+            return rows
+        reused = self.stream is not None
+        try:
+            # Preserve the normal first attempt, including late but valid replies.
+            return self.poll(reader, 0, 0.25)
+        except GatewayReadInterrupted:
+            # poll closed the old stream. Discard both halves, even if the
+            # topology arrived. No command or state from another turn is reused.
+            self.timing["stream_interruptions"] = self.timing.get("stream_interruptions", 0) + 1
+            now = time.monotonic()
+            following = next((slot for slot in self.future_slots if slot > now), now)
+            left = min(0.25, following - now - 0.025)
+            if not reused or left < 0.025:
+                raise
+            self.timing["stream_reconnects"] = self.timing.get("stream_reconnects", 0) + 1
+            rows = self.poll(reader, 0, left)
+            self.timing["stream_recovered"] = self.timing.get("stream_recovered", 0) + 1
+            return rows
+
+
 class RoomSample:
     """Present one pair of gateway replies to the installed field validator."""
 
@@ -60,6 +97,8 @@ class RoomSample:
             from site_lamp_status import room_collections
 
             self.topology, self.nodes = room_collections(reader)
+        elif after_write and isinstance(session, _ScheduledGroupReadback):
+            self.topology, self.nodes = session.read(reader)
         elif after_write and isinstance(reader, YeelightReader):
             self.topology, self.nodes = read_room_after_write(reader, session=session)
         else:
@@ -239,9 +278,12 @@ def set_group_power(field, token, request, offsets, enrollment_active, *, late_s
             previous_read = None
             # Keep a stream only for this acknowledged packet. A missing ACK
             # always gets an immediate, independent read and never a resend.
-            context = closing(GroupReadbackSession(reader)) if checked and ack else nullcontext()
+            if checked and ack and getattr(cadence, "recover_stream", False) is True:
+                context = closing(_ScheduledGroupReadback(reader, timing))
+            else:
+                context = closing(GroupReadbackSession(reader)) if checked and ack else nullcontext()
             with context as session:
-                for delay in schedule:
+                for index, delay in enumerate(schedule):
                     if delay:
                         remaining = started + delay - time.monotonic()
                         if remaining <= 0 and timing["observation_attempts"]:
@@ -249,11 +291,13 @@ def set_group_power(field, token, request, offsets, enrollment_active, *, late_s
                             continue
                         if remaining > 0:
                             time.sleep(remaining)
+                    if isinstance(session, _ScheduledGroupReadback):
+                        session.future_slots = tuple(started + t for t in schedule[index + 1:])
                     try:
                         timing["observation_attempts"] += 1
                         poll_start_ms = round((time.monotonic() - returned) * 1000)
                         final = _observe(field, reader, policies, after_write=True, session=session)
-                    except (field.DomainError, OSError):
+                    except (GatewayReadInterrupted, field.DomainError, OSError):
                         final = [None] * len(members)
                     observed_ms = round((time.monotonic() - returned) * 1000)
                     coherent = all(now in (old, goal) for old, goal, now in zip(initial, expected, final, strict=True))

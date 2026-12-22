@@ -378,6 +378,87 @@ class _LampSocket:
         self.closed = True
 
 
+@pytest.mark.parametrize("fault", ["closed", "timeout", "stale", "order", "inventory", "denied", "endpoint",
+                                    "last_slot", "slow", "both_closed", "rejected_retry", "before_first",
+                                    "missed_slot", "disconnected", "no_time"])
+def test_recover_only_transport_interruptions_between_group_observations(monkeypatch, fault):
+    from types import SimpleNamespace
+
+    from ldm import yeelight_room as wire
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "packaging/office-windows"))
+    import group_lamp_power as group
+
+    clock = [1.0]
+    monkeypatch.setattr(group, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    first = _LampSocket(fault if fault in {"stale", "order", "inventory", "denied", "timeout"} else "closed",
+                        selector=0)
+    second = _LampSocket(selector=0)
+    connections = []
+    fallback = []
+    timing = {}
+    reader = YeelightReader("127.0.0.1", 12345)
+    monkeypatch.setattr(reader, "query", lambda method, *args: fallback.append(method) or [])
+
+    def connect(endpoint, timeout):
+        assert endpoint == (reader.host, reader.port)
+        connections.append(timeout)
+        if len(connections) == 1:
+            if fault == "before_first":
+                raise ConnectionResetError
+            return first
+        assert first.closed and len(connections) == 2
+        if fault in {"both_closed", "disconnected"}:
+            raise ConnectionResetError
+        if fault == "rejected_retry":
+            second.chunks.append(json.dumps({"id": first.packets[-1] + 2, "error": "no"}).encode() + b"\r\n")
+        return second
+
+    monkeypatch.setattr(wire.socket, "create_connection", connect)
+    with closing(group._ScheduledGroupReadback(reader, timing)) as session:
+        session.future_slots = (1.25, 1.50)
+        session.read(reader)
+        if fault == "before_first":
+            assert not timing and len(connections) == 1
+            assert fallback == ["gateway_get.topology", "gateway_get.node"]
+            return
+        if fault == "last_slot":
+            session.future_slots = ()
+            session.read(reader)
+            assert not timing and len(connections) == 1
+            assert fallback == ["gateway_get.topology", "gateway_get.node"]
+            return
+        if fault == "endpoint":
+            reader.port += 1
+        if fault == "disconnected":
+            session.close()
+            with pytest.raises(wire.GatewayReadInterrupted):
+                session.read(reader)
+            assert timing == {"stream_interruptions": 1} and len(connections) == 2 and not fallback
+            return
+        receive = first.recv
+
+        def delayed(count):
+            clock[0] = {"slow": 1.22, "missed_slot": 1.30, "no_time": 1.52}.get(fault, 1.05)
+            return receive(count)
+
+        monkeypatch.setattr(first, "recv", delayed)
+        if fault in {"closed", "timeout", "missed_slot"}:
+            assert session.read(reader)[0] == [{"id": 5}]
+            assert second.packets == [first.packets[-1] + 2]
+            assert connections[1] == pytest.approx(.175)
+            assert timing == {"stream_interruptions": 1, "stream_reconnects": 1, "stream_recovered": 1}
+        else:
+            with pytest.raises(DomainError) as error:
+                session.read(reader)
+            if fault == "rejected_retry":
+                assert error.value.code == "gateway_request_rejected"
+            retries = int(fault in {"both_closed", "rejected_retry"})
+            assert len(connections) == 1 + retries
+            assert timing.get("stream_reconnects", 0) == retries and "stream_recovered" not in timing
+            assert timing.get("stream_interruptions", 0) == int(bool(retries) or fault in ("slow", "no_time"))
+        assert first.closed and not fallback and getattr(reader, "_try_ordered_room_reads", True)
+
+
 @pytest.mark.parametrize("fault", [None, "stale", "order", "inventory", "denied", "endpoint", "node", "reader",
                                     "timeout", "closed"])
 def test_group_session_reads_two_fresh_replies_each_time(monkeypatch, fault):

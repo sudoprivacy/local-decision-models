@@ -753,7 +753,9 @@ def serve(field, archive, expected, registration):
                         if group_cadence is None:
                             from group_lamp_power import GroupPollCadence
 
-                            group_cadence = GroupPollCadence()
+                            group_cadence = GroupPollCadence(
+                                recover_stream=os.environ.get("LDM_LAMP_GROUP_RECOVER_STREAM") == "1"
+                            )
                     except (ValueError, KeyError, OSError, TypeError):
                         print(json.dumps([1, '{"error_code":"lamp_name_mismatch"}', ""]), flush=True)
                         continue

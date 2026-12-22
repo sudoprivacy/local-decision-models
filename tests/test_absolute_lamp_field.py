@@ -1974,6 +1974,46 @@ def test_invalid_group_observation_never_falls_back(lamp_group, baseline_bridge,
     assert not events and gateway.mock_commands_sent == 0
 
 
+@pytest.mark.parametrize("enabled, failure_at", [(False, 2), (True, 2), (True, 3)])
+def test_group_socket_loss_preserves_one_write_and_discards_partial_replies(
+        lamp_group, request, monkeypatch, enabled, failure_at):
+    if enabled:
+        monkeypatch.setenv("LDM_LAMP_GROUP_RECOVER_STREAM", "1")
+    else:
+        monkeypatch.delenv("LDM_LAMP_GROUP_RECOVER_STREAM", raising=False)
+    server, _, gateway, _ = request.getfixturevalue("baseline_bridge")
+    _, lamps, _, _, _, directory = lamp_group
+    for lamp in lamps:
+        lamp["params"]["p"] = False
+    respond = gateway.respond
+    polls = []
+
+    def lose_connection(frame):
+        answer = respond(frame)
+        if gateway.mock_commands_sent and frame["method"] != "gateway_set.prop":
+            polls.append((frame["method"], frame["id"]))
+            if len(polls) == 2:
+                for node in answer["nodes"]:
+                    if node["pt"] == 3:
+                        node["params"]["p"] = False
+            if len(polls) == failure_at + 1:
+                raise ConnectionResetError
+        return answer
+
+    monkeypatch.setattr(gateway, "respond", lose_connection)
+    body = _signed_group_request(lamp_group, "recover", True)
+    status, ack, result = _post_resident_group(server, body)
+    assert (status, ack, result["status"]) == (200, "1", "verified")
+    assert all(r["gateway_ack"] and r["executed"] for r in result["members"])
+    assert [m for m, _ in polls[-2:]] == ["gateway_get.topology", "gateway_get.node"]
+    assert [i for _, i in polls[-2:]] == ([polls[0][1] + 4, polls[0][1] + 5] if enabled else [1, 1])
+    with sqlite3.connect(directory / "state/trials.sqlite") as db:
+        receipt, = db.execute("SELECT receipt FROM lamp_power_groups").fetchone()
+    t = json.loads(receipt)["timing"]
+    assert t.get("stream_recovered", 0) == t.get("stream_reconnects", 0) == int(enabled)
+    assert gateway.mock_commands_sent == 1 and t["observation_attempts"] == 2
+
+
 def test_resident_group_reuses_only_after_ack_and_resets_cadence(lamp_group, baseline_bridge, monkeypatch):
     server, _, gateway, events = baseline_bridge
     _, lamps, payload, _, _, directory = lamp_group
