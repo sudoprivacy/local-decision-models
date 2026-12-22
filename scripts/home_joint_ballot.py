@@ -864,7 +864,7 @@ class LayerReuse:
     budget = 96 * 1024 * 1024
     max_entry = 24 * 1024 * 1024
 
-    def __init__(self, model, *, staged=False, compact=False, one_hour=False, eight_hours=False):
+    def __init__(self, model, *, staged=False, compact=False, one_hour=False, eight_hours=False, on_repeat=False):
         if type(eight_hours) is not bool or (eight_hours and (not compact or one_hour)):
             raise ValueError("Eight-hour reuse requires compact checkpoints and a single retention period")
         if (compact or one_hour) and not staged:
@@ -878,13 +878,34 @@ class LayerReuse:
         self.owner = weakref.ref(model)
         self.entries = {}
         self.signature = None
+        self.recent = {} if on_repeat else None
+
+    def collect(self, names, batches):
+        """A hint can only enable the full capture checks, never supply a result."""
+        if self.recent is None:
+            return True
+        now = time.monotonic()
+        self.expire(now)
+        while self.recent and now - next(iter(self.recent.values())) >= self.lifetime:
+            del self.recent[next(iter(self.recent))]
+        key = hashlib.sha256(json.dumps(
+            [names, batches], ensure_ascii=False, allow_nan=False, separators=(",", ":")
+        ).encode()).digest()
+        if key in self.recent:
+            return True
+        if len(self.recent) >= 8 * self.capacity:
+            del self.recent[next(iter(self.recent))]
+        self.recent[key] = now
+        return False
+
+    def expire(self, now):
+        while self.entries and now - next(iter(self.entries.values()))[0] >= self.lifetime:
+            del self.entries[next(iter(self.entries))]
 
     def begin(self, model, blocks, names, batches, observed):
         if self.owner() is not model or model.training or len(blocks) != 32:
             raise RuntimeError("Intermediate reuse requires the original frozen decoder")
-        now = time.monotonic()
-        while self.entries and now - next(iter(self.entries.values()))[0] >= self.lifetime:
-            del self.entries[next(iter(self.entries))]
+        self.expire(time.monotonic())
         # The resident never trains or swaps checkpoint files in place. Also
         # invalidate on a replaced block, adapter or tracked in-place update.
         early = blocks[:self.checkpoints[-1] + 1]
@@ -1014,7 +1035,7 @@ class _LayerPass:
 @contextmanager
 def _layer_pass(adapters, blocks, roles, batches, observed):
     store = getattr(adapters, "layer_reuse", None)
-    if store is None:
+    if store is None or observed is None:
         yield None
         return
     slot = store.begin(adapters.model, blocks, roles, batches, observed)
@@ -1041,14 +1062,16 @@ def _score_roles(engine, adapters, first_rows, other_rows, score, names):
         if (model.training or len(blocks) != 32 or adapters.model is not model or adapters.active != first_role
                 or model.active_adapters != [first_role] or engine.template.truncation_strategy != "raise"):
             raise RuntimeError("incompatible model or template")
-        observed = [] if getattr(adapters, "layer_reuse", None) is not None else None
+        store = getattr(adapters, "layer_reuse", None)
+        batches = (first_rows, other_rows)
+        observed = [] if store is not None and store.collect(names, batches) else None
         roles = _paired_layers(model, blocks, first_role, second_role, observed=observed)
 
         def direction():
             with _second_readout(torch, adapters, first_role, second_role):
                 return score(engine, other_rows)[0]
 
-        with _layer_pass(adapters, blocks, names, (first_rows, other_rows), observed) as reuse:
+        with _layer_pass(adapters, blocks, names, batches, observed) as reuse:
             first, second = _interleave(
                 torch, blocks, roles, lambda: score(engine, first_rows)[0], direction, timeout=6, names=names,
                 gdn_mask=getattr(adapters, "gdn_mask", None),
@@ -1195,10 +1218,13 @@ def _score_checked_scope(scorer, rows, score):
                 or adapters.active != "default" or model.active_adapters != ["default"]
                 or not adapters.paired_prefill or engine.template.truncation_strategy != "raise"):
             raise RuntimeError("incompatible family check model or template")
-        observed = [] if getattr(adapters, "layer_reuse", None) is not None else None
+        store = getattr(adapters, "layer_reuse", None)
+        names = ("default",) * 3
+        batches = (rows[:1], rows[1:3], rows[3:])
+        observed = [] if store is not None and store.collect(names, batches) else None
         roles = _paired_layers(model, blocks, "default", "default", observed=observed)
         calls = [lambda batch=batch: score(engine, batch)[0] for batch in (rows[:1], rows[1:3], rows[3:])]
-        with _layer_pass(adapters, blocks, ("default",) * 3, (rows[:1], rows[1:3], rows[3:]), observed) as reuse:
+        with _layer_pass(adapters, blocks, names, batches, observed) as reuse:
             scores = _interleave_check(torch, blocks, roles, adapters.gdn_mask, calls, timeout=6, reuse=reuse)
             if (adapters.active != "default" or model.active_adapters != ["default"]
                     or [len(s) for s in scores] != [1, 2, 1]):

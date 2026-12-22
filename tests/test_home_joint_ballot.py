@@ -784,7 +784,7 @@ def test_check_block_preserves_separate_padded_rows(torch_cpu, monkeypatch, line
             joint._check_block(torch, block, [SimpleNamespace(active_adapters=["member"])], lanes, mask, [])
 
 
-def reused_tiny(torch, *, staged=False, compact=False, one_hour=False, eight_hours=False):
+def reused_tiny(torch, *, staged=False, compact=False, one_hour=False, eight_hours=False, on_repeat=False):
     engine, adapters, left, right, score, layers = tiny_model(torch)
     root = engine.model.get_base_model()
 
@@ -795,7 +795,7 @@ def reused_tiny(torch, *, staged=False, compact=False, one_hour=False, eight_hou
     root.model = Input()
     root.model.language_model = SimpleNamespace(layers=layers)
     adapters.layer_reuse = store = joint.LayerReuse(
-        engine.model, staged=staged, compact=compact, one_hour=one_hour, eight_hours=eight_hours)
+        engine.model, staged=staged, compact=compact, one_hour=one_hour, eight_hours=eight_hours, on_repeat=on_repeat)
     calls = []
     values = {"token": 1, "offset": 0, "mask": 1}
     counts = [0] * len(layers)
@@ -859,6 +859,49 @@ def test_reuse_compares_real_model_inputs(torch_cpu, key):
     run()
     assert bool(counts[0]) is (key == "extra")
     assert len(store.entries) == (1 if key == "extra" else 2)
+
+
+def test_repeat_admission_defers_capture_but_checks_tokens_and_adapters(torch_cpu):
+    run, counts, flags, calls, store, left, layers = reused_tiny(
+        torch_cpu, staged=True, compact=True, on_repeat=True)
+    first = run()
+    assert all(counts) and not store.entries and store.signature is None
+    assert len(store.recent) == 1 and all(type(k) is bytes and len(k) == 32 for k in store.recent)
+    assert run() == first and all(counts) and len(store.entries) == 1
+    assert run() == first and not counts[0] and counts[-1] and len(calls) == 2
+    flags["token"] = 2
+    run()
+    assert all(counts)
+    run()
+    assert not counts[0]
+    layers[4].register_buffer("changed", torch_cpu.ones(1))
+    run()
+    assert all(counts)
+    left.reverse()
+    assert run() != first and all(counts) and len(store.recent) == 2
+
+
+def test_repeat_admission_expires_without_refresh_and_is_bounded(torch_cpu, monkeypatch):
+    run, counts, _, _, store, *_ = reused_tiny(torch_cpu, on_repeat=True)
+    clock = [0.]
+    monkeypatch.setattr(joint, "time", SimpleNamespace(monotonic=lambda: clock[0], perf_counter=joint.time.perf_counter))
+    run()
+    run()
+    assert len(store.entries) == 1
+    clock[0] = 59
+    run()
+    assert not counts[0]
+    clock[0] = 60
+    run()
+    assert all(counts) and not store.entries
+    store.capacity = 1
+    for i in range(9):
+        assert not store.collect(("default",) * 3, ([i], [1, 2], [3]))
+    assert len(store.recent) == 8
+    assert store.collect(("default",) * 3, ([8], [1, 2], [3]))
+    assert not store.collect(("default",) * 3, ([0], [1, 2], [3]))
+    assert not store.collect(("default",) * 3, ([8], [2, 1], [3]))
+    assert not store.collect(("member",) * 3, ([8], [1, 2], [3]))
 
 
 def test_failed_readout_cannot_publish_an_intermediate(torch_cpu):
