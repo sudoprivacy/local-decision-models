@@ -933,7 +933,7 @@ class LayerReuse:
         # Never jump past an observed layer. The attribution hook needs the
         # actual output of that layer, not just a matching final prediction.
         watched = {i for i, b in enumerate(early) if b._forward_hooks or b._forward_pre_hooks}
-        if self.compact and not watched and names in (("member", "default"), ("default",) * 3):
+        if self.compact and not watched and (len(names) == 1 or names in (("member", "default"), ("default",) * 3)):
             checkpoints = (30,)
         slot = _LayerPass(self, model, names, batches, checkpoints)
         if any(i - 1 not in checkpoints for i in watched):
@@ -1051,6 +1051,60 @@ def _layer_pass(adapters, blocks, roles, batches, observed):
     # The enclosing call validates both ordered readouts and every mask
     # before committing anything. An exception discards this candidate.
     slot.commit()
+
+
+def score_title_rows(engine, adapters, rows, score, name):
+    """One frozen decoder pass for an exact registered title. Always run the final block and head."""
+    import torch
+
+    if name not in ("scene_intent", "default", "purpose") or len(rows) not in (1, 2):
+        raise ValueError("unexpected scene title inputs")
+    if not _exclusive.acquire(blocking=False):
+        raise RuntimeError("concurrent scene scoring")
+    try:
+        started = time.perf_counter()
+        model = engine.model
+        blocks = tuple(model.get_base_model().model.language_model.layers)
+        if (model.training or len(blocks) != 32 or adapters.model is not model or adapters.active != name
+                or model.active_adapters != [name] or engine.template.truncation_strategy != "raise"
+                or not adapters.layer_reuse.compact):
+            raise RuntimeError("incompatible scene model or template")
+        observed = []
+        roles = _paired_layers(model, blocks, name, name, observed=observed)
+        if any(module.active_adapters != [name] for layer in roles for module in layer):
+            raise RuntimeError("inconsistent scene adapters")
+        # A listener can depend on any intermediate value. Let it see the original pass.
+        if any(m._forward_hooks or m._forward_pre_hooks for m in observed):
+            return score(engine, rows)
+        owner = threading.current_thread()
+        step = 0
+
+        def wrap(i, original):
+            @wraps(original)
+            def run(x, **kw):
+                nonlocal step
+                if threading.current_thread() is not owner or torch.is_grad_enabled() or i != step:
+                    raise RuntimeError("unexpected scene decoder order")
+                step += 1
+                previous = reuse.previous(i, ((x, kw),))
+                if previous is not None:
+                    return previous[0]
+                output = original(x, **kw)
+                reuse.capture(i, (output,))
+                return output
+            return run
+
+        with _layer_pass(adapters, blocks, (name,), (rows,), observed) as reuse:
+            with ExitStack() as stack:
+                for i, block in enumerate(blocks):
+                    stack.enter_context(_forward(block, wrap(i, block.forward)))
+                answers, _ = score(engine, rows)
+            if (step != len(blocks) or len(answers) != len(rows) or adapters.active != name
+                    or model.active_adapters != [name]):
+                raise RuntimeError("incomplete scene decoder readout")
+        return answers, (time.perf_counter() - started) * 1000
+    finally:
+        _exclusive.release()
 
 
 def _score_roles(engine, adapters, first_rows, other_rows, score, names, *, scheduled_repeat=False):

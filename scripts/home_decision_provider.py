@@ -501,6 +501,9 @@ class Scorer:
             extra = {}
             if role == "scene_intent" and purpose_ballot is not None and not contextual:
                 extra["ballot"] = purpose_ballot
+            elif (getattr(self.args, "reuse_scene_titles", False)
+                  and len(scenes) == 1 and text == scenes[0]["name"]):
+                extra["scene_title"] = True
             votes, elapsed = self.option_votes(((state, question, options),), role, **extra)
             try:
                 return next(votes), elapsed
@@ -631,7 +634,8 @@ class Scorer:
             (context, "按照登记场景的使用约定和完整原话，是否要求现在实际运行这套场景？",
              {"operate": "现在就执行已登记的整套场景", "passive": "暂不执行，包括以后执行、否定、文字处理、询问以及其他意图"}),
         )
-        votes, elapsed = self.option_votes(specs, "purpose")
+        extra = {"scene_title": True} if getattr(self.args, "reuse_scene_titles", False) else {}
+        votes, elapsed = self.option_votes(specs, "purpose", **extra)
         try:
             answers = list(votes)
         except TiedDecision:
@@ -663,7 +667,7 @@ class Scorer:
                 "scene_id": frame["scene"]["id"], "observed_at": frame["observed_at"],
                 "inference_ms": elapsed, "steps": steps}
 
-    def option_scores(self, specs, role, *, ballot=None):
+    def option_scores(self, specs, role, *, ballot=None, scene_title=False):
         from home_target_score import option_probabilities, score_option_rows
 
         self.ensure_loaded()
@@ -677,7 +681,13 @@ class Scorer:
         previous = template.truncation_strategy
         try:
             template.truncation_strategy = "raise"
-            if ballot is None:
+            if scene_title:
+                from home_joint_ballot import score_title_rows
+
+                if ballot is not None or not getattr(self.args, "reuse_scene_titles", False):
+                    raise ValueError("unexpected scene title scoring")
+                responses, elapsed = score_title_rows(self.engine, self.room_adapters, rows, score_option_rows, role)
+            elif ballot is None:
                 responses, elapsed = score_option_rows(self.engine, rows)
             elif role == "default":
                 from home_joint_ballot import GroupSchedule
@@ -1482,6 +1492,8 @@ def main():
                         help="Save only the final block input for paired reviews that need no attribution.")
     parser.add_argument("--reuse-layers-for-hour", action="store_true",
                         help="Allow exact activation reuse for one hour after insertion, in memory only.")
+    parser.add_argument("--reuse-scene-titles", action="store_true",
+                        help="Reuse decoder activations on identical registered title questions.")
     parser.add_argument("--capture-repeated-layers", action="store_true",
                         help="Collect checkpoints for repeated ordered batches or requests already identified by the group scheduler.")
     parser.add_argument("--reuse-layers-for-eight-hours", action="store_true",
@@ -1561,6 +1573,8 @@ def main():
         parser.error("--batch-named-open requires --batch-kelvin-roles and --named-lamp-review")
     if args.joint_named_power and not (args.batch_named_open and args.relation_members and not args.defer_lamp_reference):
         parser.error("--joint-named-power requires named opening and full relation ballots")
+    if args.reuse_scene_titles and not args.reuse_compact_layers:
+        parser.error("--reuse-scene-titles requires --reuse-compact-layers")
     if args.capture_repeated_layers and not args.reuse_early_layers:
         parser.error("Repeat admission requires early layer reuse")
     if args.reuse_layers_for_eight_hours and (not args.reuse_compact_layers or args.reuse_layers_for_hour):

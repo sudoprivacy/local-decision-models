@@ -1551,3 +1551,90 @@ def test_reuse_checks_nested_parameters_and_buffers_in_one_traversal(torch_cpu, 
     assert run() == expected and all(counts)
     assert len(visits) == 5
     assert skipped == [index] * 5
+
+
+@pytest.mark.parametrize("name", ["purpose", "default", "scene_intent"])
+def test_title_decoder_matches_input_and_runs_last_block_and_head(torch_cpu, name):
+    torch = torch_cpu
+    engine, adapters, _, rows, _, blocks = tiny_model(torch)
+    rows[:] = [2, 4] if name == "purpose" else [4]
+    for block in blocks:
+        block.role.lora_A[name] = None
+        block.role._active_adapter = [name]
+    adapters.active = name
+    engine.model.active_adapters = [name]
+    root = engine.model.get_base_model()
+
+    class Input(torch.nn.Module):
+        def forward(self, **kwargs):
+            pass
+
+    root.model = Input()
+    root.model.language_model = SimpleNamespace(layers=blocks)
+    adapters.layer_reuse = store = joint.LayerReuse(engine.model, staged=True, compact=True)
+    counts = [0] * 32
+    cls = type(blocks[0])
+    original = cls.forward
+
+    def count(self, *args, **kw):
+        counts[self.i] += 1
+        return original(self, *args, **kw)
+    cls.forward = count
+    args = {"input_ids": torch.tensor([[1, 2]])}
+    head = [0]
+
+    def score(current, ordered):
+        with torch.inference_mode():
+            root.model(**args)
+            x = torch.tensor([ordered])
+            for block in blocks:
+                x = block(x, offset=1)
+            return (x + head[0]).flatten().tolist(), 0
+
+    def run(hit):
+        counts[:] = [0] * 32
+        got, _ = joint.score_title_rows(engine, adapters, rows, score, name)
+        assert counts == ([0] * 31 + [1] if hit else [1] * 32)
+        assert not root.model._forward_pre_hooks and not joint._exclusive.locked()
+        assert all("forward" not in vars(block) for block in blocks)
+        assert got == score(engine, rows)[0]
+        return got
+
+    initial = run(False)
+    assert len(store.entries) == 1
+    head[0] += 1
+    assert run(True) == [x + 1 for x in initial]
+    rows[0] += 1
+    run(False)
+    run(True)
+    args["input_ids"][0, 0] += 1
+    run(False)
+    args["position_ids"] = torch.tensor([[1, 2]])
+    run(False)
+    args["attention_mask"] = torch.tensor([[True, True]])
+    run(False)
+    run(True)
+    args["extra"] = 1
+    run(False)
+    del args["extra"]
+    with blocks[7].mlp.register_forward_hook(lambda *a: None):
+        run(False)
+    blocks[6].role.register_buffer("change", torch.zeros(1))
+    run(False)
+    run(True)
+    blocks[6].role.change.add_(1)
+    run(False)
+    store.entries.clear()
+
+    def fail(current, ordered):
+        score(current, ordered)
+        raise ValueError("lost head")
+    with pytest.raises(ValueError, match="lost head"):
+        joint.score_title_rows(engine, adapters, rows, fail, name)
+    assert not store.entries and not joint._exclusive.locked()
+    assert not root.model._forward_pre_hooks and all("forward" not in vars(block) for block in blocks)
+    run(False)
+    blocks[0].role._active_adapter = ["other"]
+    with pytest.raises(RuntimeError, match="inconsistent"):
+        joint.score_title_rows(engine, adapters, rows, score, name)
+    assert not joint._exclusive.locked()
