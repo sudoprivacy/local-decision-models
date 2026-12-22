@@ -3,7 +3,7 @@ import sys
 
 import pytest
 
-from scripts.report_office_turn_latency import main, segments, signed_pairs, summarize
+from scripts.report_office_turn_latency import interactive_pairs, main, segments, signed_pairs, summarize
 
 
 def query():
@@ -534,3 +534,88 @@ def test_early_poll_cost_counts_busy_time_per_turn_and_keeps_zero_gap():
     assert result["stale_read_ms"] == {"median": 95, "p90": 110}
     assert result["gap_to_next_read_ms"] == {"median": 110, "p90": 220}
     assert result["shortest_gap_ms"] == 0
+
+
+def interactive(end=20, scene=False):
+    def turn(opening):
+        return dict(
+            opening=opening, submitted=True, approved=True, complete=True, confirmed=True, writes=1,
+            card=False, signed_baseline=True, confirmed_pair=True, owns_final=True, owns_ack=True,
+            trace=[[460, 0], [500, 35], [540, 0], [780, 14]], send=520, ack=540, observed=780,
+            asked=False, fresh_ms=35, frame_ack_ms=[550], progress_ms=561, push_ms=[910], paint_ms=950, message_count=3,
+            office_room_timing=dict(room_read=240, early_join_ms=0),
+        )
+
+    first, second = turn(True), turn(False)
+    if scene:
+        second.update(child=True, targets=15, initially_at_goal=14, at_goal=15,
+                      verified_writes=1, other_properties_unchanged=True, message_count=2,
+                      owns_final=False, owns_ack=False, office_room_timing={})
+    return dict(capture(first, second, writes=2), same_owner=True, seq=end)
+
+
+def test_interactive_includes_missing_breakdown_and_verified_open_with_scene_restore():
+    new = interactive(scene=True)
+    old = interactive(end=15)
+    first = new["records"][0]
+    first.update(office_room_timing=dict(room_read=450, early_join_ms=330), paint_ms=None)
+    old["records"][1]["paint_ms"] = None
+    result = interactive_pairs([new, old])
+    assert result["pairs"] == 2 and result["direct_turns"] == 3
+    assert result["scene_restores_excluded"] == 1
+    assert result["no_initial_read_wait"] == 2
+    assert result["unmeasured_final_paint"] == 2
+    assert result["ms"]["key_to_final_paint"]["samples"] == 1
+    assert result["ms"]["room_read_wait"] == dict(samples=3, median=0, max=330, p90=330)
+    assert result["ms"]["pre_write_recheck"]["median"] == 35
+    assert result["ms"]["ack_to_changed_read"]["median"] == 240
+    # Only remove the observed wait. Keep the live check and overlapped work.
+    one = interactive_pairs([new])["ms"]
+    assert one["estimated_visible_ack_if_join_free"]["median"] == 561 - 330
+    assert "key_to_final_paint" not in one
+
+
+@pytest.mark.parametrize("field,value", [
+    ("confirmed_pair", False), ("signed_baseline", 1), ("owns_ack", False), ("owns_final", False),
+    ("asked", True), ("frame_ack_ms", [562]), ("targets", 15), ("push_ms", [779]),
+    ("progress_ms", 535), ("fresh_ms", 36), ("message_count", True), ("child", 1),
+    ("paint_ms", 890), ("push_ms", [950, 950]), ("observed", 810), ("card", True),
+    ("office_room_timing", dict(room_read=900, early_join_ms=480)),
+])
+def test_interactive_requires_verified_and_ordered_direct_turn(field, value):
+    x = interactive()
+    x["records"][0][field] = value
+    with pytest.raises(ValueError):
+        interactive_pairs([x])
+
+
+@pytest.mark.parametrize("field,value", [
+    ("at_goal", 14), ("other_properties_unchanged", False), ("verified_writes", 2),
+    ("initially_at_goal", 15), ("confirmed", False), ("writes", True),
+])
+def test_interactive_requires_scene_restoration(field, value):
+    x = interactive(scene=True)
+    x["records"][1][field] = value
+    with pytest.raises(ValueError):
+        interactive_pairs([x])
+
+
+def test_interactive_reject_repeated_and_overlapping_sequences():
+    for captures in ([], [interactive(), interactive()], [interactive(end=17), interactive(end=20)]):
+        with pytest.raises(ValueError):
+            interactive_pairs(captures)
+
+
+def test_interactive_cli_redacts_private_fields_and_paths(tmp_path, monkeypatch, capsys):
+    x = interactive()
+    x["records"][1]["text"] = "private-message"
+    path = tmp_path / "private-path.json"
+    path.write_text(json.dumps(x), encoding="utf8")
+    monkeypatch.setattr(sys, "argv", ["report", "--interactive-pairs", str(path)])
+    main()
+    printed = capsys.readouterr().out
+    assert "private" not in printed and "seq" not in printed
+    assert json.loads(printed)["direct_turns"] == 2
+    monkeypatch.setattr(sys, "argv", ["report", "--signed-pairs", "--interactive-pairs", str(path)])
+    with pytest.raises(SystemExit):
+        main()

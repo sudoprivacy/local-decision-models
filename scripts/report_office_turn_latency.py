@@ -541,14 +541,115 @@ def signed_pairs(captures):
     }
 
 
+def _interactive_lamp(row, trace):
+    """Keep a slow initial read even when its optional sub-timings are absent."""
+    if row.get("owns_ack") is not True or row.get("owns_final") is not True:
+        raise ValueError("missing same-turn receipts")
+    start = trace[1][0] - trace[1][1]
+    sent, ack, seen = (_ms(row, k) for k in ("send", "ack", "observed"))
+    progress = _ms(row, "progress_ms")
+    frame, = row["frame_ack_ms"]
+    push, = row["push_ms"]
+    if (type(frame) is not int or type(push) is not int or not sent <= ack <= frame <= progress
+            or not ack < seen <= push):
+        raise ValueError("invalid acknowledgement sequence")
+    timing = row["office_room_timing"]
+    wait = _ms(timing, "early_join_ms")
+    if wait > start:
+        raise ValueError("initial read wait exceeds pre-command interval")
+    # early_join_ms measures time blocked on the read. room_read overlaps
+    # other work and is deliberately never subtracted from the visible delay.
+    metrics = {
+        "room_read": _ms(timing, "room_read"),
+        "room_read_wait": wait,
+        "key_to_recheck_start": start,
+        "pre_write_recheck": trace[1][1],
+        "key_to_visible_ack": progress,
+        "write_round_trip": ack - sent,
+        "ack_to_changed_read": seen - ack,
+        "estimated_visible_ack_if_join_free": progress - wait,
+    }
+    if row.get("paint_ms") is not None:
+        paint = _ms(row, "paint_ms")
+        if paint < max(progress, push):
+            raise ValueError("invalid final delivery")
+        metrics.update(key_to_final_paint=paint, changed_read_to_paint=paint - seen)
+    return metrics
+
+
+def interactive_pairs(captures):
+    """Summarize one employee thread, including direct opens restored by a scene.
+
+    Validate both physical writes. Only direct lamp requests have comparable
+    first-read timings. A scene's member has a separate room-wide preflight.
+    Sequence numbers are used locally to exclude duplicate/overlapping runs.
+    """
+    lamps, ranges = [], []
+    scenes = 0
+    for capture in captures:
+        rows = capture["records"]
+        if (capture["phase"] != "done" or not isinstance(rows, list) or len(rows) != 2
+                or _ms(capture, "hardware_writes") != 2
+                or not all(capture.get(k) is True for k in ("closed", "restored", "same_owner"))):
+            raise ValueError("expected restored employee pair")
+        end = _ms(capture, "seq")
+        count = 0
+        for index, row in enumerate(rows):
+            if (row["opening"] is not (index == 0) or row.get("card") is not False
+                    or _ms(row, "writes") != 1 or row.get("measurement_issue")
+                    or not all(row.get(k) is True for k in (
+                        "submitted", "approved", "confirmed", "complete", "signed_baseline", "confirmed_pair",
+                    ))):
+                raise ValueError("unverified power change")
+            trace = _field_trace(row, earliest=0)
+            if (trace[0][1] or trace[1][1] != _ms(row, "fresh_ms")
+                    or not _ms(row, "send") <= _ms(row, "ack") < _ms(row, "observed")):
+                raise ValueError("inconsistent live recheck")
+            messages = _ms(row, "message_count")
+            count += messages
+            if row.get("child") is True:
+                if (index != 1 or messages not in (2, 3, 5)
+                        or row.get("other_properties_unchanged") is not True
+                        or _ms(row, "verified_writes") != 1
+                        or not _ms(row, "initially_at_goal") + 1 == _ms(row, "at_goal") == _ms(row, "targets")):
+                    raise ValueError("unverified scene restoration")
+                scenes += 1
+            else:
+                if (("child" in row and row["child"] is not False) or "targets" in row
+                        or messages not in (3, 5) or row.get("asked") is not (messages == 5)):
+                    raise ValueError("unknown direct turn")
+                lamps.append(_interactive_lamp(row, trace))
+        ranges.append((end - count, end))
+    ranges.sort()
+    if not ranges or ranges[0][0] < 0 or any(a[1] > b[0] for a, b in zip(ranges, ranges[1:])):
+        raise ValueError("missing or overlapping employee turns")
+
+    def describe(values):
+        return {"samples": len(values), **_distribution(values), "max": max(values)}
+
+    return {
+        "pairs": len(ranges),
+        "direct_turns": len(lamps),
+        "scene_restores_excluded": scenes,
+        "no_initial_read_wait": sum(m["room_read_wait"] == 0 for m in lamps),
+        "unmeasured_final_paint": sum("key_to_final_paint" not in m for m in lamps),
+        "ms": {k: describe([m[k] for m in lamps if k in m]) for k in sorted(set().union(*lamps))},
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("captures", type=Path, nargs="+")
-    parser.add_argument("--signed-pairs", action="store_true",
-                        help="compare verified on/restore turns using signed baselines and owner pushes")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--interactive-pairs", action="store_true",
+                       help="compare local employee lamp read waits across direct and scene restores")
+    modes.add_argument("--signed-pairs", action="store_true",
+                       help="compare verified on/restore turns using signed baselines and owner pushes")
     args = parser.parse_args()
     try:
         report = signed_pairs if args.signed_pairs else summarize
+        if args.interactive_pairs:
+            report = interactive_pairs
         result = report(json.loads(p.read_bytes()) for p in args.captures)
     except (AttributeError, OSError, ValueError, KeyError, TypeError):
         parser.error("expected complete same-host office timing captures")
