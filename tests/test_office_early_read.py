@@ -85,6 +85,71 @@ class EarlyReadTests(unittest.IsolatedAsyncioTestCase):
                                                                      inference_ms=1)))
         self.send = self.enterContext(patch.object(p, "request_lamp", side_effect=AssertionError("unexpected write")))
 
+    def test_history_indexes_migrate_only_during_claim_and_keep_replay_evidence(self):
+        p, log = self.policy, self.history
+        with log.open_turn() as db, db:
+            db.execute("DROP INDEX room_recent_changes")
+            db.execute("DROP INDEX room_pending_turn")
+            before = db.execute("SELECT rowid,* FROM room_power_history").fetchall()
+        self.assertTrue(self.mod._can_prepare(p, "next"))
+        self.assertFalse(self.mod._can_prepare(p, "earlier"))
+        with log.open_turn() as db:
+            def indexes():
+                return {r[1] for r in db.execute("PRAGMA index_list(room_power_history)") if r[4]}
+
+            self.assertFalse(indexes())
+            with self.assertRaises(ValueError):
+                log.begin(p, "earlier", "different", connection=db)
+            self.assertFalse(indexes())
+            self.assertEqual(log.begin(p, "earlier", "hello", connection=db), "read")
+            self.assertEqual(indexes(), {"room_pending_turn", "room_recent_changes"})
+            self.assertEqual(db.execute("SELECT rowid,* FROM room_power_history").fetchall(), before)
+            self.assertFalse(db.in_transaction)
+        self.assertFalse(self.mod._can_prepare(p, "earlier"))
+        self.send.assert_not_called()
+
+    def test_indexed_preparation_checks_all_conflicts_in_the_right_scope(self):
+        p, log = self.policy, self.history
+        for other in (dict(p, actor="other"), dict(p, thread="other")):
+            log.begin(other, "next", "busy")
+        self.assertTrue(self.mod._can_prepare(p, "next"))
+        with log.open_turn() as db, db:
+            db.execute("INSERT INTO reviews VALUES(?,?,?,'{}',0,'claimed')", (p["actor"], p["thread"], "review"))
+        self.assertFalse(self.mod._can_prepare(p, "review"))
+        log.begin(p, "busy", "waiting")
+        self.assertFalse(self.mod._can_prepare(p, "next"))
+        log.finish(p, "busy", "booking")
+        self.assertFalse(self.mod._can_prepare(p, "busy"))
+        self.assertTrue(self.mod._can_prepare(p, "next"))
+        self.send.assert_not_called()
+
+    def test_indexed_history_preserves_insertion_order_and_boundaries(self):
+        p, log = self.policy, self.history
+        labels = {"one": "A", "two": "B"}
+        for key, event in (("z", ("power", "one", True, False)), ("y", "read"),
+                           ("a", ("power", "two", False, True)), ("x", "booking")):
+            log.begin(p, key, key)
+            log.finish(p, key, event)
+        events, latest = log.observed(p, "next", ("z", "y", "a", "x"), labels)
+        self.assertEqual(latest, "B")
+        self.assertEqual([v[0] for v in events.values()], ["a", "z"])
+        log.begin(p, "pending", "pending")
+        self.assertEqual(log.observed(p, "next", ("z", "a"), labels), ({}, None))
+        log.finish(p, "pending", None)
+        self.assertEqual(log.observed(p, "next", ("z", "a"), labels), ({}, None))
+        self.send.assert_not_called()
+
+    def test_indexed_finish_distinguishes_newer_queries_from_overlapping_changes(self):
+        p, log = self.policy, self.history
+        for i, later in enumerate(("read", "booking", None)):
+            first, second = f"start{i}", f"later{i}"
+            log.begin(p, first, "on")
+            log.begin(p, second, "later")
+            log.finish(p, second, later)
+            self.assertEqual(log.finish(p, first, ("power", "one", False, True)), later is not None)
+            self.assertEqual(log.begin(p, first, "on"), "boundary" if later is None else "power")
+        self.send.assert_not_called()
+
     def test_collection_timing_is_opt_in_and_time_limited(self):
         import gc
 

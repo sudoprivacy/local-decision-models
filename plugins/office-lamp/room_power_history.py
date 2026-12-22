@@ -1,9 +1,9 @@
 """Project confirmed employee-room power transitions into the residential scorer's context."""
 
-from contextlib import closing, nullcontext
 import json
 import os
 import sqlite3
+from contextlib import closing, nullcontext
 from pathlib import Path
 
 from .lamp_review import _database, raw_digest
@@ -18,10 +18,21 @@ def open_turn():
 
 def begin(policy, message, text, *, connection=None):
     with (nullcontext(connection) if connection is not None else open_turn()) as db, db:
+        # Install the indexes in the same transaction as the ordinary claim.
+        # A speculative reader never migrates a ledger or holds a snapshot
+        # across model calls. Older ledgers are still readable before upgrade.
+        if not db.in_transaction:
+            db.execute("BEGIN IMMEDIATE")
         db.execute("""CREATE TABLE IF NOT EXISTS room_power_history (
             actor TEXT NOT NULL, thread TEXT NOT NULL, message TEXT NOT NULL, digest TEXT NOT NULL,
             status TEXT NOT NULL, binding TEXT, power_before INTEGER, power_after INTEGER,
             UNIQUE(actor,thread,message))""")
+        db.execute("CREATE INDEX IF NOT EXISTS room_pending_turn ON room_power_history(actor,thread) "
+                   "WHERE status='pending'")
+        # Within a thread the implicit rowid suffix supports a reverse scan,
+        # including boundaries, restores and any still-unfinished operations.
+        db.execute("CREATE INDEX IF NOT EXISTS room_recent_changes ON room_power_history(actor,thread) "
+                   "WHERE status NOT IN ('read','booking')")
         key = policy["actor"], policy["thread"], message
         digest = raw_digest(text)
         inserted = db.execute("INSERT INTO room_power_history VALUES (?,?,?,?,'pending',NULL,NULL,NULL) "
@@ -47,10 +58,12 @@ def finish(policy, message, event, *, connection=None):
         db.execute("BEGIN IMMEDIATE")
         if status in ("power", "restored"):
             # Submission order cannot establish physical order for overlapping writes.
-            overlap = db.execute("""SELECT 1 FROM room_power_history WHERE actor=? AND thread=? AND message<>?
-                AND (status='pending' OR (status NOT IN ('read','booking') AND rowid >
-                (SELECT rowid FROM room_power_history WHERE actor=? AND thread=? AND message=?))) LIMIT 1""",
-                                 (*key, *key)).fetchone()
+            overlap = db.execute("""SELECT 1 FROM room_power_history
+                WHERE actor=? AND thread=? AND message<>? AND status='pending'
+                UNION ALL SELECT 1 FROM room_power_history
+                WHERE actor=? AND thread=? AND status NOT IN ('read','booking') AND rowid >
+                (SELECT rowid FROM room_power_history WHERE actor=? AND thread=? AND message=?) LIMIT 1""",
+                                 (*key, *key[:2], *key)).fetchone()
             if overlap:
                 status, binding, before, after = "boundary", None, None, None
         changed = db.execute("""UPDATE room_power_history SET status=?,binding=?,power_before=?,power_after=?

@@ -2262,9 +2262,12 @@ def _can_prepare(policy, message):
     path = lamp_review._database().resolve(strict=True)
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0)) as db:
         conflict = db.execute(
-            "SELECT 1 FROM room_power_history WHERE actor=? AND thread=? AND (message=? OR status='pending') "
+            # One snapshot for all three checks. Splitting the disjunction lets
+            # SQLite seek to the message and to the small set of pending turns.
+            "SELECT 1 FROM room_power_history WHERE actor=? AND thread=? AND message=? "
+            "UNION ALL SELECT 1 FROM room_power_history WHERE actor=? AND thread=? AND status='pending' "
             "UNION ALL SELECT 1 FROM reviews WHERE actor=? AND thread=? AND message=? LIMIT 1",
-            (*key, *key),
+            (*key, *key[:2], *key),
         ).fetchone()
     return conflict is None
 
