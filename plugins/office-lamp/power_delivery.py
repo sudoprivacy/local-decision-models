@@ -152,7 +152,7 @@ class DashboardPower:
     """One registered conversation. Never wait for a push under the same session lock."""
 
     def __init__(self):
-        self.pending = self.worker = self.group = None
+        self.pending = self.worker = self.group = self.single = None
 
     def busy(self):
         return self.pending is not None and not self.pending.done()
@@ -177,7 +177,7 @@ class DashboardPower:
             if not ticket.result.done():
                 ticket.result.set_result(succeeded)
             if self.pending is ticket.result:
-                self.pending = self.worker = self.group = None
+                self.pending = self.worker = self.group = self.single = None
 
         task.add_done_callback(finish)
         # asyncio.wait does not cancel the field reader if the dashboard disconnects.
@@ -209,7 +209,14 @@ class DashboardPower:
                 response_metadata={"office_room_timing": ticket.costs},
             )
             try:
-                if ticket.offer(message, name, goal, ticket.result) is True:
+                # Only opt in if the dashboard also understands the new
+                # contract. A legacy host retains its original session lock.
+                queries = (callable(ticket.offer_group)
+                           and getattr(ticket.offer, "supports_power_query", False) is True)
+                options = {"allow_queries": True} if queries else {}
+                if ticket.offer(message, name, goal, ticket.result, **options) is True:
+                    if queries:
+                        self.single = ticket.identity
                     return ModelResponse(result=[provisional])
             except Exception:
                 pass  # A missing delivery path falls back to the same final response.

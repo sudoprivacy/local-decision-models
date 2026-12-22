@@ -4628,7 +4628,7 @@ def curtain_reply(response, frame):
     return ModelResponse(result=[AIMessage(content=json.dumps(result, ensure_ascii=False, indent=2))])
 
 
-def read_during_group(request, identity):
+def read_during_power(request, identity, *, group):
     """A fresh model-selected observation only. Nothing here can dispatch a command.
 
     A non-query returns to the normal route AFTER settlement, with its original
@@ -4647,7 +4647,10 @@ def read_during_group(request, identity):
                 or "mosswork_cron_occurrence" in cfg or "mosswork_cron_occurrence" in last.additional_kwargs
                 or cfg.get("user") is None or str(cfg["user"]) != actor or cfg.get("thread_id") != thread
                 or not policy or (policy["actor"], policy["thread"]) != (actor, thread)
-                or policy.get("room_advice") is not True or policy.get("room_batch_control") is not True
+                or policy.get("room_advice") is not True
+                or (group and policy.get("room_batch_control") is not True)
+                or (not group and not (policy.get("room_lamp_control") is True
+                                       or policy.get("room_named_lamp_control") is True))
                 or not _parallel_read(policy, True) or not registered_model(request, policy)
                 or getattr(control, "drain_requested", False)
                 or not _can_prepare(policy, last.id, reading_during=prior)):
@@ -4656,7 +4659,7 @@ def read_during_group(request, identity):
         if text is None:
             return None
         history = messages[:-1]
-        timings = {"during_group": True}
+        timings = {"during_group" if group else "during_power": True}
         snapshot, vote = first_room_read(request, policy, text, timings, {}, with_history=True)
         if (not isinstance(snapshot, dict) or not vote or vote.get("action") != "delegate"
                 or not room_sample_current(snapshot)):
@@ -4687,16 +4690,14 @@ def read_during_group(request, identity):
         return None
     # Claim only an actual read. A failed claim cannot be converted into a new write.
     try:
-        with room_power_history.open_turn() as db:
-            if room_power_history.begin(policy, last.id, text, connection=db) is not None:
-                return chat_reply("这条消息已受理，请核对原回执。")
-            if not room_power_history.finish(policy, last.id, "read", connection=db, expected_status="read"):
-                return chat_reply("未能登记这次查询，本次没有发出设备指令。")
+        if room_power_history.record_read(policy, last.id, text) is not None:
+            return chat_reply("这条消息已受理，请核对原回执。")
     except (OSError, ValueError, sqlite3.Error):
         return chat_reply("未能登记这次查询，本次没有发出设备指令。")
     msg = reply.result[0]
     msg.additional_kwargs.pop("room_power_event", None)
-    msg.content = "以下为查询时的读数，上一条灯组指令请以单独回执为准。\n" + msg.content
+    noun = "灯组" if group else "开关灯"
+    msg.content = f"以下为查询时的读数，上一条{noun}指令请以单独回执为准。\n" + msg.content
     msg.response_metadata["office_room_timing"] = timings
     return reply
 
@@ -4741,7 +4742,7 @@ class LampTurn(AgentMiddleware):
     async def abefore_agent(self, state, runtime):
         wall = time.time_ns() // 1_000_000
         started = time.perf_counter()
-        if self.power.group:
+        if self.power.group or self.power.single:
             return
         await self.power.wait()
         waited = time.perf_counter()
@@ -4763,7 +4764,7 @@ class LampTurn(AgentMiddleware):
 
     async def abefore_model(self, state, runtime):
         self._hook_mark(self._turn_key(getattr(runtime, "control", None), state.get("messages")), time.perf_counter())
-        if self.power.group:
+        if self.power.group or self.power.single:
             return
         await self.power.wait()
         # Hosts without the recall hook still get the original preparation.
@@ -4791,16 +4792,21 @@ class LampTurn(AgentMiddleware):
         key = self._turn_key(control, getattr(request, "messages", None))
         spans = self._hook_mark(key, time.perf_counter(), consume=True)
         try:
-            if self.power.group:
+            identity = self.power.group or self.power.single
+            if identity:
+                group = self.power.group is not None
                 pending = self.power.pending
-                query = await asyncio.to_thread(read_during_group, request, self.power.group)
+                query = await asyncio.to_thread(read_during_power, request, identity, group=group)
                 if query is not None:
                     return query
                 # A conflicting request may use only a fresh post-settlement
                 # observation. Unknown prior effects must be reconciled first.
                 outcome = await asyncio.shield(pending)
-                if not outcome or outcome[0] is not True:
-                    return chat_reply("上一条灯组指令仍待核对，本次未发送设备指令。请先查询状态。")
+                if group:
+                    if not outcome or outcome[0] is not True:
+                        return chat_reply("上一条灯组指令仍待核对，本次未发送设备指令。请先查询状态。")
+                elif outcome is not True:
+                    return chat_reply("上一条开关灯指令仍待核对，本次未发送设备指令。请先查询状态。")
                 if getattr(control, "drain_requested", False):
                     return chat_reply("本次请求已停止，没有发送设备指令。")
             await self.power.wait()

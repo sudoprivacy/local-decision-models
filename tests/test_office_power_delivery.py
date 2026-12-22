@@ -183,6 +183,117 @@ class PowerDeliveryTests(unittest.IsolatedAsyncioTestCase):
         events, label = self.history.observed(self.policy, "next", ["m"], {"c" * 64: "吊灯"})
         self.assertEqual((label, events[label][1]["after"]), ("吊灯", True))
 
+    async def pending_single(self):
+        app = self.mod
+        from delivery_plugin import lamp_review
+
+        with self.history.open_turn() as db:
+            lamp_review.lookup(self.policy, "earlier", connection=db)
+        self.offer.supports_power_query = True
+        self.req.runtime.control = object()
+        self.enterContext(patch.object(app, "registered_model", return_value=True))
+        self.enterContext(patch.object(app, "_parallel_read", return_value=True))
+        self.enterContext(patch.object(app, "_load_binding", return_value=self.policy))
+        ticket = app.power_delivery.PowerTurn(self.identity, self.offer, self.cancel, offer_group=Mock())
+        app._early_read.slot = (self.req.runtime.control, "m", Future(), Future())
+        app._early_read.power_slot = ticket
+        ack = await asyncio.wait_for(await self.start(armed=False), 2)
+        self.assertEqual(ack.result[0].additional_kwargs, {"office_power_ack_for": "m"})
+        self.assertEqual(self.offer.call_args.kwargs, {"allow_queries": True})
+        self.assertEqual(self.mw.power.single, self.identity)
+        self.assertFalse(ticket.result.done())
+        reading = dict(observed_at=datetime.now(timezone.utc).isoformat(), devices=[
+            dict(label="传感器", product_type=138, online=True, state={"illuminance_lux": 57})])
+        self.read = self.enterContext(patch.object(app, "first_room_read", return_value=(reading, {"action": "delegate"})))
+        self.action = dict(target="传感器", action="read_lux", executed=False, observed_at=reading["observed_at"])
+        self.decide = self.enterContext(patch.object(app, "score_initial_room", return_value=self.action))
+        self.fallback = self.enterContext(patch.object(app, "route", return_value=app.chat_reply("fresh")))
+        self.question = SimpleNamespace(runtime=SimpleNamespace(control=object()),
+                                        state={"messages": [*self.req.state["messages"], ack.result[0],
+                                                            app.HumanMessage(content="现在怎样", id="next")]})
+        return ticket.result
+
+    async def follow(self):
+        req = self.question
+        await self.mw.abefore_agent(req.state, req.runtime)
+        await self.mw.abefore_model(req.state, req.runtime)
+        answer = await self.mw.awrap_model_call(req, None)
+        return answer.result[0]
+
+    async def test_single_read_can_finish_before_readback_and_preserves_undo(self):
+        pending = await self.pending_single()
+        answer = await asyncio.wait_for(self.follow(), 2)
+        self.assertIn("57 勒克斯", answer.content)
+        self.assertIn("单独回执", answer.content)
+        self.assertTrue(answer.response_metadata["office_room_timing"]["during_power"])
+        self.assertFalse(pending.done())
+        self.fallback.assert_not_called()
+        self.assertEqual(self.history.begin(self.policy, "next", "现在怎样"), "read")
+        self.release.set()
+        self.assertTrue(await pending)
+        self.assertIsNone(self.mw.power.single)
+        events, last = self.history.observed(self.policy, "later", ["m", "next"], {"c" * 64: "吊灯"})
+        self.assertEqual((last, events[last][1]["after"]), ("吊灯", True))
+        self.assertEqual(len(self.posts), 1)
+
+    async def conflict(self, failed=False):
+        self.disconnect = failed
+        pending = await self.pending_single()
+        seen = threading.Event()
+        def score(*args, **kwargs):
+            seen.set()
+            return dict(self.action, action="turn_off", target="吊灯")
+        self.decide.side_effect = score
+        task = asyncio.create_task(self.follow())
+        self.assertTrue(await asyncio.to_thread(seen.wait, 2))
+        self.assertFalse(task.done())
+        self.fallback.assert_not_called()
+        self.release.set()
+        self.assertIs(await pending, not failed)
+        reply = await asyncio.wait_for(task, 2)
+        if failed:
+            self.assertIn("未发送", reply.content)
+            self.fallback.assert_not_called()
+        else:
+            self.assertEqual(reply.content, "fresh")
+            self.fallback.assert_called_once()
+        self.assertEqual(len(self.posts), 1)
+
+    async def test_single_conflict_rescores_after_success(self):
+        await self.conflict()
+
+    async def test_single_conflict_does_not_write_after_lost_readback(self):
+        await self.conflict(failed=True)
+
+    async def test_concurrent_observation_rejects_another_identity_replay_and_stale_result(self):
+        pending = await self.pending_single()
+        app = self.mod
+        observe = app.read_during_power
+        req = self.question
+        self.assertIsNone(observe(req, ("other", "room", "m"), group=False))
+        self.assertIsNone(observe(req, ("1", "room", "next"), group=False))
+        self.read.assert_not_called()
+        self.action["observed_at"] = "unrelated"
+        self.assertIsNone(observe(req, self.identity, group=False))
+        self.assertIsNone(self.history.record_read(self.policy, "next", "现在怎样"))
+        self.assertEqual(self.history.record_read(self.policy, "next", "现在怎样"), "read")
+        with self.assertRaises(ValueError):
+            self.history.record_read(self.policy, "next", "换一句")
+        self.assertIsNone(observe(req, self.identity, group=False))
+        self.read.assert_called_once()
+        self.release.set()
+        self.assertTrue(await pending)
+
+    async def test_pure_observation_never_inserts_pending(self):
+        pending = await self.pending_single()
+        with self.history.open_turn() as db, db:
+            db.execute("""CREATE TRIGGER guard_pending BEFORE INSERT ON room_power_history
+                       WHEN NEW.message='next' AND NEW.status!='read'
+                       BEGIN SELECT RAISE(ABORT,'transient overlap'); END""")
+        self.assertIsNone(self.history.record_read(self.policy, "next", "现在怎样"))
+        self.release.set()
+        self.assertTrue(await pending)
+
     async def test_off(self):
         self.goal = False
         future = await self.provisional()

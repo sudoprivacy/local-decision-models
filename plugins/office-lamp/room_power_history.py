@@ -17,6 +17,19 @@ def open_turn():
 
 
 def begin(policy, message, text, *, connection=None):
+    return _insert(policy, message, text, "pending", connection)
+
+
+def record_read(policy, message, text):
+    """Publish a pure observation atomically, never as an overlapping write.
+
+    The preceding lamp can settle on another worker at any time. Even a
+    temporary pending row would invalidate its confirmed undo history.
+    """
+    return _insert(policy, message, text, "read", None)
+
+
+def _insert(policy, message, text, status, connection):
     with (nullcontext(connection) if connection is not None else open_turn()) as db, db:
         db.execute("""CREATE TABLE IF NOT EXISTS room_power_history (
             actor TEXT NOT NULL, thread TEXT NOT NULL, message TEXT NOT NULL, digest TEXT NOT NULL,
@@ -24,8 +37,8 @@ def begin(policy, message, text, *, connection=None):
             UNIQUE(actor,thread,message))""")
         key = policy["actor"], policy["thread"], message
         digest = raw_digest(text)
-        inserted = db.execute("INSERT INTO room_power_history VALUES (?,?,?,?,'pending',NULL,NULL,NULL) "
-                              "ON CONFLICT(actor,thread,message) DO NOTHING", (*key, digest)).rowcount
+        inserted = db.execute("INSERT INTO room_power_history VALUES (?,?,?,?,?,NULL,NULL,NULL) "
+                              "ON CONFLICT(actor,thread,message) DO NOTHING", (*key, digest, status)).rowcount
         saved, status = db.execute("SELECT digest,status FROM room_power_history "
                                    "WHERE actor=? AND thread=? AND message=?", key).fetchone()
         if saved != digest:
