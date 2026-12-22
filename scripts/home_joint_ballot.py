@@ -157,6 +157,7 @@ class GroupSchedule:
         self.repeat_check = self.allow_check and hint is _WITH_CHECK
         self.used_check = False
         self.pending_check = None
+        self.prepared_group = None
         self.requested = self.used_members = self.used_family = False
         self.text, self.snapshot = text, snapshot
         self.pending = None
@@ -223,12 +224,36 @@ class GroupSchedule:
         # Preserve each lane's original padding, mask and readout dimensions.
         # Joining all three rows into one batch changes the option scores.
         if len(rows) == 4 and self.repeat_check:
+            if getattr(scorer.args, "joint_group_full", False) is True:
+                from home_room_selection import group_device_class_question, lamp_direction_question
+
+                ballot = GroupBallot.prepare(self.text, self.snapshot["devices"],
+                                             group_device_class_question(self.text),
+                                             lamp_direction_question(self.text))
+                if ballot is not None:
+                    batch = _rows(ballot.specs), _rows(ballot.questions)
+                    answers, cost = _score_checked_scope(scorer, rows, score, batch)
+                    self.prepared_group = (ballot.key, GroupBallot._key(ballot.specs), answers[4:])
+                    return answers[:4], cost
             return _score_checked_scope(scorer, rows, score)
         if len(rows) != 3:
             raise ValueError("expected one scope and two family rows")
         first, other, cost = _score_roles(scorer.engine, scorer.room_adapters, rows[:1], rows[1:],
                                           score, ("default", "default"))
         return [*first, *other], cost
+
+    def take_group(self, ballot, scorer):
+        saved, self.prepared_group = self.prepared_group, None
+        if saved is None or self._digest(self.text, self.snapshot) != self.digest:
+            return None
+        members, pair, answers = saved
+        if ballot.key != members or GroupBallot._key(ballot.specs) != pair:
+            return None
+        if len(answers) != 4 or ballot.pending is not None or ballot.responses is not None:
+            raise ValueError("invalid extended group readout")
+        ballot.responses = answers[:2]
+        ballot.pending = _votes(scorer, answers[2:], ballot.questions)
+        return _votes(scorer, ballot.responses, ballot.specs), 0
 
     def family(self, specs):
         if not self.used_members:
@@ -242,6 +267,18 @@ class GroupSchedule:
             if key == GroupBallot._key(specs):
                 return votes, 0
         return None
+
+
+def _rows(specs):
+    return [(state, {"question": question, "options": list(options.values())})
+            for state, question, options in specs]
+
+
+def _votes(scorer, responses, specs):
+    from home_target_score import option_probabilities
+
+    return (scorer.winning_action(option_probabilities(r), list(spec[2]), 0)
+            for r, spec in zip(responses, specs, strict=True))
 
 
 class GroupBallot:
@@ -759,7 +796,7 @@ def _score_roles(engine, adapters, first_rows, other_rows, score, names):
 
 
 def _check_block(torch, block, roles, lanes, mask, checks):
-    """Share the unadapted MLP across three independently padded default forwards."""
+    """Only the plain MLP spans the default review and optional membership pair."""
     if (not _direct_prefill(block, True) or mask is None
             or any(module.active_adapters != ["default"] for module in roles)):
         raise RuntimeError("unexpected family-check decoder")
@@ -776,6 +813,22 @@ def _check_block(torch, block, roles, lanes, mask, checks):
     else:
         attention = _attention_only(block, lanes[2])
     residuals.append(third + attention)
+    if len(lanes) == 5:
+        # Preserve the 2+2 projection layout (member first) of _combine.
+        # Only the worker parked last owns the member readout.
+        direction, member = lanes[3:]
+        with _gdn_inputs(torch, block, member, direction, mask, checks, reuse_mask=linear):
+            saved = [module._active_adapter for module in roles]
+            try:
+                for module in roles:
+                    module._active_adapter = ["member"]
+                voted = member[0] + _attention_only(block, member)
+            finally:
+                for module, active in zip(roles, saved, strict=True):
+                    module._active_adapter = active
+            residuals.extend([direction[0] + _attention_only(block, direction), voted])
+    elif len(lanes) != 3:
+        raise RuntimeError("unexpected group lane count")
     features = [block.post_attention_layernorm(x).flatten(0, 1) for x in residuals]
     sizes = [x.size(0) for x in features]
     pieces = block.mlp(torch.cat(features).unsqueeze(0)).split(sizes, 1)
@@ -786,10 +839,13 @@ def _interleave_check(torch, blocks, roles, mask, calls, *, timeout):
     """Park each Swift caller at its next block. Only one caller runs at a time."""
     stream = torch.cuda.current_stream()
     owner = threading.current_thread()
-    requests = [Queue(), Queue()]
-    replies = [Queue(), Queue()]
-    parked = [None, None]
-    results = [None, None]
+    if len(calls) not in (3, 5):
+        raise ValueError("unexpected group width")
+    names = ("lamp-family", "lamp-check", "lamp-class", "lamp-member")[:len(calls) - 1]
+    requests = [Queue() for _ in names]
+    replies = [Queue() for _ in names]
+    parked = [None] * len(names)
+    results = [None] * len(names)
     errors = []
     checks = []
     completed = 0
@@ -815,7 +871,7 @@ def _interleave_check(torch, blocks, roles, mask, calls, *, timeout):
             requests[slot].put(None)
 
     workers = [threading.Thread(target=work, args=(i,), name=name)
-               for i, name in enumerate(("lamp-family", "lamp-check"))]
+               for i, name in enumerate(names)]
 
     def layer(index, block):
         @wraps(block.forward)
@@ -841,11 +897,13 @@ def _interleave_check(torch, blocks, roles, mask, calls, *, timeout):
                     raise RuntimeError("family check layer order changed")
                 lanes.append((hidden, params))
             hidden = _check_block(torch, block, roles[index], lanes, mask, checks)
-            scoped, parked[0], parked[1] = hidden
+            if len(hidden) != len(calls):
+                raise RuntimeError("incomplete group layer")
+            scoped, parked[:] = hidden[0], hidden[1:]
             completed += 1
             if completed == len(blocks):
-                # Each readout runs while the other two callers are parked.
-                for slot in (1, 0):
+                # Finish the optional member head before any default readout.
+                for slot in reversed(range(len(workers))):
                     replies[slot].put(parked[slot])
                     workers[slot].join(timeout)
                     if workers[slot].is_alive():
@@ -873,7 +931,7 @@ def _interleave_check(torch, blocks, roles, mask, calls, *, timeout):
         return first, *results
 
 
-def _score_checked_scope(scorer, rows, score):
+def _score_checked_scope(scorer, rows, score, extra=None):
     import torch
 
     if not _exclusive.acquire(blocking=False):
@@ -887,11 +945,23 @@ def _score_checked_scope(scorer, rows, score):
                 or adapters.active != "default" or model.active_adapters != ["default"]
                 or not adapters.paired_prefill or engine.template.truncation_strategy != "raise"):
             raise RuntimeError("incompatible family check model or template")
-        roles = _paired_layers(model, blocks, "default", "default")
+        roles = _paired_layers(model, blocks, "default", "default" if extra is None else "member")
         calls = [lambda batch=batch: score(engine, batch)[0] for batch in (rows[:1], rows[1:3], rows[3:])]
+        sizes = [1, 2, 1]
+        if extra is not None:
+            direction, members = extra
+            if len(direction) != 2 or len(members) != 2:
+                raise ValueError("expected two class and two membership rows")
+
+            def member():
+                with _second_readout(torch, adapters, "default", "member"):
+                    return score(engine, members)[0]
+
+            calls.extend((lambda: score(engine, direction)[0], member))
+            sizes.extend((2, 2))
         scores = _interleave_check(torch, blocks, roles, adapters.gdn_mask, calls, timeout=6)
         if (adapters.active != "default" or model.active_adapters != ["default"]
-                or [len(s) for s in scores] != [1, 2, 1]):
+                or [len(s) for s in scores] != sizes):
             raise RuntimeError("invalid family check readout")
         return [item for batch in scores for item in batch], (time.perf_counter() - started) * 1000
     finally:

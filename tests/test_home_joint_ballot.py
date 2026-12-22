@@ -740,7 +740,8 @@ def test_three_separate_batches_use_one_stream_and_restore_every_override(torch_
     assert joint._score_checked_scope(scorer, rows, score)[0] == expected
 
 @pytest.mark.parametrize("linear", [True, False])
-def test_check_block_preserves_separate_padded_rows(torch_cpu, monkeypatch, linear):
+@pytest.mark.parametrize("extended", [False, True])
+def test_check_block_preserves_separate_padded_rows(torch_cpu, monkeypatch, linear, extended):
     torch = torch_cpu
 
     def mask(x, m):
@@ -768,6 +769,9 @@ def test_check_block_preserves_separate_padded_rows(torch_cpu, monkeypatch, line
     monkeypatch.setattr(joint, "_direct_prefill", lambda b, paired: paired and b is block)
     lanes = [(torch.randn(n, length, 4), {"attention_mask": torch.arange(length).repeat(n, 1) > i})
              for i, (n, length) in enumerate(((1, 5), (2, 3), (1, 7)))]
+    if extended:
+        lanes += [(torch.randn(2, n, 4), {"attention_mask": torch.arange(n).repeat(2, 1) > 1})
+                  for n in (8, 6)]
     with torch.inference_mode():
         expected = []
         for x, kw in lanes:
@@ -782,3 +786,92 @@ def test_check_block_preserves_separate_padded_rows(torch_cpu, monkeypatch, line
             torch.testing.assert_close(a, b)
         with pytest.raises(RuntimeError):
             joint._check_block(torch, block, [SimpleNamespace(active_adapters=["member"])], lanes, mask, [])
+
+
+@pytest.mark.parametrize("fault", [None, "start", "member", "direction", "short", "block"])
+def test_group_five_lanes_restore_default_head_and_layers(torch_cpu, monkeypatch, fault):
+    torch = torch_cpu
+    engine, adapters, members, _, scoring, layers = tiny_model(torch)
+    expected_members = scoring(engine, members)[0]
+    adapters.select("default")
+    adapters.gdn_mask = object()
+    adapters.paired_prefill = True
+    scorer = SimpleNamespace(engine=engine, room_adapters=adapters)
+    rows, pair = [3, 5, 11, 7], [8, 9]
+    expected = scoring(engine, rows + pair)[0] + expected_members
+
+    def combine(runtime, block, roles, lanes, mask, checks):
+        assert runtime is torch and mask is adapters.gdn_mask
+        assert [len(x) for x, _ in lanes] == [1, 2, 1, 2, 2]
+        assert all(m.active_adapters == ["default"] for m in roles)
+        results = [type(block).forward(block, x, **params) for x, params in lanes[:-1]]
+        if block.i == 5 and fault == "block":
+            raise ValueError("layer")
+        try:
+            for m in roles:
+                m._active_adapter = ["member"]
+            results.append(type(block).forward(block, lanes[-1][0], **lanes[-1][1]))
+        finally:
+            for m in roles:
+                m._active_adapter = ["default"]
+        return results
+
+    def run(engine, batch):
+        if batch is members and fault == "start":
+            raise ValueError("start")
+        out = scoring(engine, batch)
+        if (fault == "member" and batch is members) or (fault == "direction" and batch is pair):
+            raise ValueError("readout")
+        return ([], 0) if fault == "short" and batch is members else out
+
+    monkeypatch.setattr(joint, "_check_block", combine)
+    if fault:
+        with pytest.raises((RuntimeError, ValueError)):
+            joint._score_checked_scope(scorer, rows, run, (pair, members))
+    else:
+        actual, ms = joint._score_checked_scope(scorer, rows, run, (pair, members))
+        assert ms > 0 and actual == expected
+    assert not joint._exclusive.locked()
+    assert not any(t.name in ("lamp-family", "lamp-check", "lamp-member", "lamp-class")
+                   for t in threading.enumerate())
+    assert all("forward" not in vars(layer) for layer in layers)
+    assert all(layer.role.active_adapters == ["default"] for layer in layers)
+    assert scoring(engine, rows + pair)[0] == expected[:-2]
+
+
+@pytest.mark.parametrize("change", [None, "labels", "pair", "options"])
+def test_full_ballot_binds_current_questions_and_consumes_once(monkeypatch, change):
+    import home_target_score
+    from home_room_selection import group_device_class_question, lamp_direction_question
+
+    raw = "请关闭所有灯带"
+    room = {"devices": group_devices()}
+    scorer = SimpleNamespace(args=SimpleNamespace(joint_group_check=True, joint_group_full=True),
+                             winning_action=lambda probabilities, keys, cost: probabilities)
+    scorer._group_schedules = {joint.GroupSchedule._digest(raw, room): joint._WITH_CHECK}
+    plan = joint.GroupSchedule(scorer, raw, room)
+    pair = group_device_class_question(raw), lamp_direction_question(raw)
+    ballot = joint.GroupBallot.prepare(raw, room["devices"], *pair)
+    monkeypatch.setattr(home_target_score, "option_probabilities", lambda r: r)
+
+    def score(owner, rows, func, batches):
+        assert batches == (joint._rows(pair), joint._rows(ballot.questions))
+        return list(range(8)), 428
+
+    monkeypatch.setattr(joint, "_score_checked_scope", score)
+    assert plan.run(scorer, list(range(4)), None) == (list(range(4)), 428)
+    if change == "labels":
+        room["devices"].reverse()
+    if change == "pair":
+        ballot.specs = pair[::-1]
+    if change == "options":
+        ballot.key = ballot.key[::-1]
+    result = plan.take_group(ballot, scorer)
+    if change:
+        assert result is None and ballot.pending is None
+    else:
+        votes, ms = result
+        assert list(votes) == [4, 5] and ms == 0
+        votes, ms = ballot.consume(ballot.questions)
+        assert list(votes) == [6, 7] and ms == 0
+    assert plan.take_group(ballot, scorer) is None
