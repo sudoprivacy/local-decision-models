@@ -363,14 +363,28 @@ def database():
     return db
 
 
-def start_confirmed(db, policy, source, plan):
-    """Only called after the native review or an enrolled repeat is atomically claimed."""
+def start_confirmed(db, policy, source, plan, packet_size=None):
+    """Durably claim a reviewed plan and, for a ready packet, all its child IDs."""
+    if packet_size is not None and (type(packet_size) is not int or packet_size < 2
+                                    or packet_size != len(plan["members"])):
+        raise ValueError("Incomplete lamp packet")
     code = secrets.token_hex(8)
     with db:
         n = db.execute("INSERT INTO batches VALUES (?,?,?,?,?,?,?) ON CONFLICT(actor,thread,source) DO NOTHING",
                        (code, policy["actor"], policy["thread"], source, time.time(),
                         json.dumps(plan, ensure_ascii=False), "running")).rowcount
+        if n == 1 and packet_size is not None:
+            reserve_packet(db, code, packet_size)
     return code if n == 1 else None
+
+
+def reserve_packet(db, code, count):
+    """Join the caller's transaction. Do not commit a partial packet."""
+    inserted = db.executemany("INSERT INTO batch_items VALUES (?,?,?)", [
+        (code, i, json.dumps({"message": child_id(code, i), "status": "started"}))
+        for i in range(count)]).rowcount
+    if inserted != count:
+        raise sqlite3.IntegrityError("Incomplete packet reservation")
 
 
 def describe(plan):

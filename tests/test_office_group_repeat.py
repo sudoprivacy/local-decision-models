@@ -104,6 +104,65 @@ class RepeatPowerTests(unittest.TestCase):
         self.final.assert_called_once()
         self.second.assert_not_called()
 
+    def test_packet_is_durable_before_dispatch_with_only_one_commit(self):
+        make_connection = self.batch.database
+        sql = []
+        active = []
+
+        def traced():
+            db = make_connection()
+            db.set_trace_callback(sql.append)
+            active.append(db)
+            return db
+
+        def probe(policy, code, raw, members, score):
+            self.assertFalse(active[0].in_transaction)
+            begin = next(i for i, s in enumerate(sql) if s.startswith("INSERT INTO batches"))
+            self.assertEqual(sql[begin:].count("COMMIT"), 1)
+            with closing(make_connection()) as db:
+                rows = db.execute("SELECT data FROM batch_items WHERE code=? ORDER BY seq", (code,))
+                self.assertEqual([json.loads(row[0]) for row in rows],
+                                 [{"message": m["message"], "status": "started"} for m in members])
+                self.assertEqual(db.execute("SELECT state FROM batches WHERE code=?", (code,)).fetchone()[0],
+                                 "running")
+            return self.dispatch(policy, code, raw, members, score)
+
+        self.packet.side_effect = probe
+        with patch.object(self.batch, "database", side_effect=traced):
+            msg = self.run_turn()
+        self.packet.assert_called_once()
+        self.assertIn("repeat_claim_ms", msg.response_metadata["office_room_timing"])
+        self.assertIn("group_claim_ms", msg.response_metadata["office_batch_timing"])
+        self.assertEqual(msg.response_metadata["office_batch_readback"]["status"], "verified")
+
+    def test_packet_item_error_rolls_back_and_claimed_message_cannot_be_sent_again(self):
+        with closing(self.batch.database()) as db:
+            db.execute("CREATE TRIGGER missing BEFORE INSERT ON batch_items WHEN NEW.seq=1 "
+                       "BEGIN SELECT RAISE(ABORT,'simulated'); END")
+        self.assertIn("无法完整登记灯组和成员，整批未发送", self.run_turn().content)
+        with closing(self.batch.database()) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM batches").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT count(*) FROM batch_items").fetchone()[0], 0)
+            db.execute("DROP TRIGGER missing")
+        self.run_turn()
+        self.packet.assert_not_called()
+        self.final.assert_not_called()
+        self.score.assert_called_once()
+
+    def test_validation_failure_does_not_reserve_items_or_hold_another_claim(self):
+        repeat = self.batch.approved_repeat(self.policy, "held", self.plan, self.room, self.advice)
+        with closing(self.batch.database()) as db:
+            existing = self.batch.start_confirmed(db, self.policy, "prior", self.plan, 2)
+        with patch.object(self.app, "absolute_binding", return_value=None):
+            for message in ("held", "prior"):
+                resp = self.app.execute_room_batch(self.request, self.policy, message, [],
+                                                   reviewed_plan=self.plan, repeat=repeat._replace(message=message))
+                self.assertIn("整批未发送", resp.result[0].content)
+        with closing(self.batch.database()) as db:
+            self.assertEqual(dict(db.execute("SELECT source,state FROM batches")), {"held": "held", "prior": "running"})
+            self.assertEqual([r[0] for r in db.execute("SELECT code FROM batch_items")], [existing, existing])
+        self.packet.assert_not_called()
+
     def http_turn(self, *, header="1", lost=False, broken_writer=False, baseline=None, stream=None):
         key = self.binding.with_suffix(".key")
         key.write_bytes(b"synthetic-office-group-scoring-key")

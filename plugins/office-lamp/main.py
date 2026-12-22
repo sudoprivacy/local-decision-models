@@ -1495,8 +1495,7 @@ def _execute_room_batch(request, policy, reference, history, plan, timing, start
     from .lamp_score_receipt import named_command
 
     with closing(batch.database()) as db, ExitStack() as resources:
-        code = batch.start_confirmed(db, policy, reference, plan)
-        if code is None:
+        def already_handled():
             row = db.execute("SELECT plan FROM batches WHERE actor=? AND thread=? AND source=?",
                              (policy["actor"], policy["thread"], reference)).fetchone()
             saved = json.loads(row["plan"]) if row else {}
@@ -1506,13 +1505,28 @@ def _execute_room_batch(request, policy, reference, history, plan, timing, start
                 reply.result[0].response_metadata["office_batch_readback"] = report
                 return reply
             return chat_reply("这份批量指令已处理、已过期或属于另一会话。请核对原回执。")
+
+        # A repeat already has an exclusive employee review and this turn's
+        # score. Validate it before opening the packet transaction. Interactive
+        # resumes still claim their batch before any new read or model call.
+        code = None
+        if repeat is None:
+            code = batch.start_confirmed(db, policy, reference, plan)
+            if code is None:
+                return already_handled()
+
+        def hold():
+            held = code if code is not None else batch.start_confirmed(db, policy, reference, plan)
+            if held is not None:
+                batch.finish(db, held, "held")
+
         use_room_score = plan.get("decision_source") == "room" and plan["action"] in ("turn_on", "turn_off")
         read_options = {"room_properties": True} if use_room_score else {}
         # Use the original request from the employee's reviewed plan for every member score.
         # The field service separately validates the member command and its signed child ID.
         employee_text = plan.get("text")
         if not isinstance(employee_text, str) or not 1 <= len(employee_text.strip()) <= 512:
-            batch.finish(db, code, "held")
+            hold()
             return chat_reply("未能核对这份清单的员工原话，整批未发送。")
         targets = plan["members"]
         labels = list(dict.fromkeys(m["label"] for m in targets))
@@ -1528,7 +1542,7 @@ def _execute_room_batch(request, policy, reference, history, plan, timing, start
                 timing["same_turn_group"] = True
             received_ns = time.perf_counter_ns()
             if not isinstance(snapshot, dict):
-                batch.finish(db, code, "held")
+                hold()
                 return chat_reply("确认时未取得新的房间读数，整批未发送。")
             try:
                 decision = {**plan, "members": labels}
@@ -1537,7 +1551,7 @@ def _execute_room_batch(request, policy, reference, history, plan, timing, start
                 issue = (office_scene_plan.device_scope_issue(office_scene_plan.catalog(policy), employee_text, decision)
                          or batch.scope_issue(decision, snapshot, employee_text))
                 if issue:
-                    batch.finish(db, code, "held")
+                    hold()
                     return chat_reply(issue)
                 if refreshed != targets:
                     raise ValueError("Group membership changed")
@@ -1580,7 +1594,7 @@ def _execute_room_batch(request, policy, reference, history, plan, timing, start
                         contact = (item["label"], device, int(address[1]), channel)
                         steps.append((name, contact, None, row["state"]["channel_power"][item["channel"]]))
             except (OSError, KeyError, TypeError, ValueError):
-                batch.finish(db, code, "held")
+                hold()
                 return chat_reply("有成员的绑定、当前读数或恢复回执不匹配，整批未发送。")
             group_score = None
             if use_room_score:
@@ -1606,14 +1620,14 @@ def _execute_room_batch(request, policy, reference, history, plan, timing, start
                     if {m["label"]: m["name"] for m in selected} != {m["label"]: m["name"] for m in targets}:
                         raise ValueError("Current room targets differ from employee review")
                 except (APIError, OSError, KeyError, TypeError, ValueError):
-                    batch.finish(db, code, "held")
+                    hold()
                     return chat_reply("复核整组时未取得与已确认清单一致的房间评分，整批未发送。")
             if not use_room_score or room_sample_current(snapshot):
                 break
             # Only a slow, successful rescore can reach here. No field item has started.
             # Re-read all bindings and re-evaluate the original request once.
             if attempt == 1:
-                batch.finish(db, code, "held")
+                hold()
                 return chat_reply("两次整房评分结束后读数均已过期，整批未发送。")
 
         summaries = []
@@ -1655,17 +1669,24 @@ def _execute_room_batch(request, policy, reference, history, plan, timing, start
         group_packet = (absolute and group_score is not None and snapshot.get("group_lamp_power") is True
                         and len(steps) >= 2 and sum(step[3]["power"] is not goal for step in steps) >= 2)
         if repeat is not None and not group_packet:
-            batch.finish(db, code, "held")
+            hold()
             return chat_reply("无法核对同一笔灯组操作，整批未发送。")
         earliest = None
         if group_packet:
+            if repeat is not None:
+                try:
+                    code = timed_call(timing, "group_claim_ms", batch.start_confirmed,
+                                      db, policy, reference, plan, len(steps))
+                except sqlite3.Error:
+                    return chat_reply("无法完整登记灯组和成员，整批未发送。")
+                if code is None:
+                    return already_handled()
+            else:
+                with db:
+                    batch.reserve_packet(db, code, len(steps))
             members = [{"name": name, "before": observed["power"], "handle": observed.get("target_handle"),
                         "message": batch.child_id(code, index)}
                        for index, (name, _, _, observed) in enumerate(steps)]
-            with db:
-                db.executemany("INSERT INTO batch_items VALUES (?,?,?)", [
-                    (code, index, json.dumps({"message": m["message"], "status": "started"}))
-                    for index, m in enumerate(members)])
             if repeat is not None:
                 control = getattr(getattr(request, "runtime", None), "control", None)
                 if (getattr(control, "drain_requested", False) or not registered_model(request, policy)
@@ -3696,7 +3717,8 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
                     and registered_model(request, policy)):
                 repeat = batch.approved_repeat(policy, message, plan, snapshot, result)
                 if repeat is not None:
-                    if lamp_review.lookup(policy, message, offer=offer, repeat=repeat) is None:
+                    if timed_call(timings, "repeat_claim_ms", lamp_review.lookup, policy, message,
+                                  offer=offer, repeat=repeat, connection=connection) is None:
                         return chat_reply("未能独占本条灯组请求，请核对原回执。")
                     return execute_room_batch(request, policy, message, history, reviewed_plan=plan, repeat=repeat)
             saved = lamp_review.lookup(policy, message, offer=offer)

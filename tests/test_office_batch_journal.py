@@ -98,3 +98,42 @@ def test_concurrent_first_use_claims_each_review_only_once(tmp_path, monkeypatch
     with ThreadPoolExecutor(max_workers=4) as pool:
         results = [pool.submit(claim) for _ in range(4)]
         assert sum(future.result(timeout=15) is not None for future in results) == 1
+
+
+def test_atomic_packet_commit_can_be_recovered_after_abrupt_exit(tmp_path):
+    plugin = Path(__file__).resolve().parents[1] / "plugins" / "office-lamp"
+    worker = """
+import json,os,sys,sqlite3
+sys.path.insert(0, sys.argv[1])
+import room_batch as b
+db = b.database()
+db.execute("CREATE TRIGGER omit_second BEFORE INSERT ON batch_items WHEN NEW.seq=1 "
+           "BEGIN SELECT RAISE(IGNORE); END")
+assert db.execute("PRAGMA synchronous").fetchone()[0] == 2
+policy = dict(actor='emp',thread='room')
+plan = dict(members=['a', 'b'])
+try:
+    b.start_confirmed(db,policy,'first',plan,2)
+except sqlite3.IntegrityError:
+    assert not db.in_transaction
+else:
+    raise AssertionError('missing member accepted')
+assert db.execute("SELECT count(*) FROM batches").fetchone()[0] == 0
+assert db.execute("SELECT count(*) FROM batch_items").fetchone()[0] == 0
+db.execute("DROP TRIGGER omit_second")
+trace = []
+db.set_trace_callback(trace.append)
+code = b.start_confirmed(db,policy,'second',plan,2)
+assert code and not db.in_transaction and trace.count('COMMIT') == 1
+assert b.start_confirmed(db,policy,'second',plan,2) is None
+os._exit(0)
+"""
+    subprocess.run([sys.executable, "-c", worker, str(plugin)], check=True,
+                   env={**os.environ, "LOCALAPPDATA": str(tmp_path)}, timeout=20)
+    with closing(sqlite3.connect(tmp_path / "LocalDecisionModels" / "office-room-batches.sqlite3")) as db:
+        assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+        assert db.execute("SELECT source,state FROM batches").fetchall() == [("second", "running")]
+        rows = db.execute("SELECT seq,data FROM batch_items JOIN batches USING(code) ORDER BY seq").fetchall()
+        assert [i for i, _ in rows] == [0, 1]
+        assert [json.loads(raw)["status"] for _, raw in rows] == ["started"] * 2
+        assert len({json.loads(raw)["message"] for _, raw in rows}) == 2
