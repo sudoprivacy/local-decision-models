@@ -574,6 +574,16 @@ class PowerIdentity:
         except OSError:
             return False
 
+    def group_enabled(self):
+        """The optional scheduling hint is scoped to the same enrollment."""
+        if not self.enabled(joint=True):
+            return False
+        try:
+            with self.setting.with_name("lamp-group-identity.txt").open("rb") as stream:
+                return stream.read(len(self.joint) + 1) == self.joint
+        except OSError:
+            return False
+
     def prepare(self, message, active):
         # HTTP threads share one native pipe. Drop overlapping hints instead
         # of queueing work or occupying a second gateway connection.
@@ -881,7 +891,8 @@ def signed_group_plan(config, request, still_enrolled):
     return selection, check_names, locals_, command, args
 
 
-def absolute_lamp_group_turn(config, request, call_device, still_enrolled, read=None, *, resident=None):
+def absolute_lamp_group_turn(config, request, call_device, still_enrolled, read=None, *, resident=None,
+                             identity=None):
     from site_lamp_status import named_lamps
 
     selection, check_names, locals_, command, args = signed_group_plan(config, request, still_enrolled)
@@ -894,6 +905,13 @@ def absolute_lamp_group_turn(config, request, call_device, still_enrolled, read=
     else:
         # Only the pinned resident worker can verify the signed selection on
         # its own in-lock read. Never hand the employee envelope to a CLI.
+        if "group_baseline" in request and identity is not None and identity.group_enabled():
+            # Validate the signed plan before touching the one-use identity slot.
+            # No lamp values or write permission can be obtained from a hint.
+            pair = identity.claim(message, selection, still_enrolled)
+            if pair is not None and identity.group_enabled():
+                reader, marker = pair
+                resident = partial(resident, group_probe={"marker": marker, "host": reader.host})
         call_device = partial(device, run_command=partial(resident, checked_group=request))
     pending = {"message": message, "status": "pending_reconciliation", "executed": None}
     try:
@@ -1190,7 +1208,8 @@ class Handler(BaseHTTPRequestHandler):
                             resident = partial(resident, on_group_partial=self._group_partial)
                     result = absolute_lamp_group_turn(config, request, self.server.call_device, still_enrolled,
                                                       read=getattr(self.server, "read_named_lamps", None),
-                                                      resident=resident)
+                                                      resident=resident,
+                                                      identity=getattr(self.server, "power_identity", None))
                 elif self.path == "/absolute-lamp-turn":
                     call_device = self.server.call_device
                     worker = getattr(self.server, "field_worker", None)

@@ -665,7 +665,7 @@ def serve(field, archive, expected, registration):
     with (RegisteredGatewayMonitor(config, track_interfaces=True, **options) as monitor,
           ThreadPoolExecutor(max_workers=1) as identity_pool):
         options.clear()
-        pending_probe = prepared = None
+        pending_probe = prepared = group_host = None
         outstanding = None
 
         def verify_identity():
@@ -680,7 +680,10 @@ def serve(field, archive, expected, registration):
                 return original_reader(policy)
             try:
                 if initial is not None:
-                    return monitor.consume_power_reader(initial)
+                    probed = monitor.consume_power_reader(initial)
+                    if group_host is not None and probed.host != group_host:
+                        raise ValueError("Group gateway changed")
+                    return probed
                 return monitor.reader()
             except (ValueError, OSError) as error:
                 raise field.DomainError("lamp_gateway_identity_unverified") from error
@@ -695,6 +698,7 @@ def serve(field, archive, expected, registration):
                 if hashlib.sha256(archive.read_bytes()).hexdigest() != expected:
                     return 1
                 previous, pending_probe, prepared = pending_probe, None, None
+                group_host = None
                 final_seed = None
                 if named and set(request) in ({"prepare_gateway"}, {"prepare_gateway", "alongside_names"}):
                     marker = request["prepare_gateway"]
@@ -738,7 +742,9 @@ def serve(field, archive, expected, registration):
                 if report_partial and ("checked_group" not in request or "observe_power" not in request
                                        or request.pop("observe_partial") is not True):
                     return 1
-                if "checked_group" in request or "group_digest" in request:
+                if "checked_group" in request or "group_digest" in request or "group_probe" in request:
+                    probe_supplied = "group_probe" in request
+                    group_hint = request.pop("group_probe", None)
                     if (not named or late_scope is None
                             or set(request) - {"observe_power"} != {"checked_group", "group_digest", "token"}):
                         return 1
@@ -750,6 +756,15 @@ def serve(field, archive, expected, registration):
 
                         request["args"], check_group, group_baseline = checked_group_selection(
                             enrollment, request, current_group)
+                        if probe_supplied:
+                            if (group_baseline is None or "observe_power" not in request
+                                    or not isinstance(group_hint, dict) or set(group_hint) != {"marker", "host"}
+                                    or not previous or group_hint["marker"] != previous[0]
+                                    or group_hint["host"] != previous[1][2].host
+                                    or not joint_enabled(registration, late_scope)):
+                                raise ValueError("Invalid prepared group identity")
+                            prepared = previous[1]
+                            group_host = group_hint["host"]
                         if group_cadence is None:
                             from group_lamp_power import GroupPollCadence
 

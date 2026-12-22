@@ -136,7 +136,7 @@ class NativeFieldProcess:
             self.lock.release()
 
     def run_command(self, command, *, input, capture_output, timeout, on_power_ack=None, gateway_probe=None,
-                    checked_lamp=None, checked_group=None, on_group_partial=None):
+                    checked_lamp=None, checked_group=None, on_group_partial=None, group_probe=None):
         # A concurrent turn may use its original process *before* dispatch.
         # A dispatched operation is never retried after a missing reply.
         if command[:len(self.cli)] != self.cli or not self.lock.acquire(blocking=False):
@@ -159,6 +159,10 @@ class NativeFieldProcess:
                 # must fail before seeing any executable arguments.
                 payload["checked_args"] = payload.pop("args")
                 payload["checked_lamp"] = checked_lamp
+            if group_probe is not None:
+                if checked_group is None or "group_baseline" not in checked_group or on_power_ack is None:
+                    raise ValueError("Group probe requires an observed signed baseline")
+                payload["group_probe"] = group_probe
             if checked_group is not None:
                 if (self.cli[-1] != NAMED_LAMP_RELEASE or checked_lamp is not None or gateway_probe is not None
                         or len(args) != 3 or args[0] != "set-group-power"):
@@ -176,6 +180,10 @@ class NativeFieldProcess:
                     raise ValueError("Member progress requires an observed signed group")
                 payload["observe_partial"] = True
             frame = json.dumps(payload, ensure_ascii=checked_group is None).encode() + b"\n"
+            if len(frame) > 8192 and "group_probe" in payload:
+                # Preserve progress and the original fresh identity path for large frames.
+                del payload["group_probe"]
+                frame = json.dumps(payload, ensure_ascii=False).encode() + b"\n"
             if len(frame) > 8192 and "observe_partial" in payload:
                 # Optional progress must never displace a previously valid frame.
                 del payload["observe_partial"]

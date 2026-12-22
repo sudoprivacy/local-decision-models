@@ -1789,6 +1789,54 @@ def test_signed_group_is_built_from_the_exact_scorer_input(lamp_group, bad):
         bind_group_observation(legacy.config["web_score_key_file"], room, request["advice"], score)
 
 
+@pytest.mark.parametrize("fault", ["none", "expired", "other", "disabled", "wrong_pipe", "wrong_host", "power"])
+def test_identity_hint_is_optional_and_never_substitutes_for_locked_group_read(
+        lamp_group, baseline_bridge, tmp_path, monkeypatch, fault):
+    server, _, gateway, events = baseline_bridge
+    _, lamps, _, _, _, directory = lamp_group
+    for lamp in lamps:
+        lamp["params"]["p"] = False
+    pair = [("gateway_get.topology", None), ("gateway_get.node", 0)]
+    identity = server.power_identity
+    marker = tmp_path / "lamp-group-identity.txt"
+    if fault != "disabled":
+        marker.write_bytes(identity.joint)
+    body = _signed_group_request(lamp_group, "test-hint", True)
+    captured = []
+    run = server.field_worker.run_command
+
+    def record(*args, **kw):
+        probe = kw.get("group_probe")
+        captured.append(bool(probe))
+        if probe and fault == "wrong_pipe":
+            probe["marker"] = "x" * 32
+        if probe and fault == "wrong_host":
+            probe["host"] = "other"
+        return run(*args, **kw)
+
+    monkeypatch.setattr(server.field_worker, "run_command", record)
+    assert identity.prepare("other" if fault == "other" else body["message"], lambda: True)
+    if fault == "expired":
+        message, started, pending = identity.slot
+        identity.slot = message, started - 1, pending
+    if fault == "power":
+        lamps[0]["params"]["p"] = True
+    assert not events and not gateway.mock_commands_sent
+    status, ack, result = _post_resident_group(server, body)
+    assert captured == [fault not in ("expired", "other", "disabled")]
+    if fault in ("wrong_host", "wrong_pipe", "power"):
+        assert ack is None and not gateway.mock_commands_sent
+        assert events == (pair if fault == "power" else [])
+        return
+    assert (status, ack, result["status"]) == (200, "1", "verified")
+    assert events == [*pair, ("gateway_set.prop", None), *pair]
+    assert gateway.mock_commands_sent == 1
+    assert _post_resident_group(server, body) == (200, None, result)
+    assert not captured[-1] and gateway.mock_commands_sent == 1
+    with sqlite3.connect(directory / "state/trials.sqlite") as db:
+        assert db.execute("SELECT count(*) FROM lamp_power_groups").fetchone()[0] == 1
+
+
 def test_signed_group_has_one_live_final_and_independent_readback(lamp_group, baseline_bridge):
     server, _, gateway, events = baseline_bridge
     _, lamps, _, _, _, directory = lamp_group
