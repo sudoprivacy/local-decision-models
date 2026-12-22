@@ -121,16 +121,32 @@ def named_lamp_snapshot(rows, observed_at):
     return snapshot
 
 
-def room_server_timings(header):
-    """Read the optional duration fields emitted by the office status service."""
+def _duration_fields(header, keys):
     if not header or len(header) > 256:
         return {}
     metrics = {}
     for item in header.split(","):
-        match = re.fullmatch(r"(probe|discovery|resolve|observe);dur=([0-9]{1,8}(?:\.[0-9]{1,3})?)", item.strip())
-        if not match or match[1] in metrics:
+        match = re.fullmatch(r"([a-z_]+);dur=([0-9]{1,8}(?:\.[0-9]{1,3})?)", item.strip())
+        if not match or match[1] not in keys or match[1] in metrics:
             return {}
         metrics[match[1]] = float(match[2])
+    return metrics
+
+
+def room_server_timings(header, detail=None):
+    """Keep the original totals even if the optional parallel read breakdown is invalid."""
+    metrics = _duration_fields(header, {"probe", "discovery", "resolve", "observe"})
+    if not detail or "observe" not in metrics:
+        return metrics
+    legs = {"node", "topology"}
+    first = {"first_node", "first_topology"}
+    interrupted = {"first_node_interrupted", "first_topology_interrupted"}
+    parts = _duration_fields(detail, legs | first | interrupted | {"renew"})
+    if parts.keys() == legs:
+        return {**metrics, **parts}
+    if (len(parts) == 5 and parts.keys() >= legs | {"renew"} and parts.keys() & interrupted
+            and all((name in parts) != (name + "_interrupted" in parts) for name in first)):
+        return {**metrics, **parts}
     return metrics
 
 
@@ -261,7 +277,9 @@ def read_status(
                         if receipt.get("group_lamp_member_goals") is True:
                             result["group_lamp_member_goals"] = True
             if timing_out is not None:
-                timing_out.update(room_server_timings(response.getheader("Server-Timing")))
+                timing_out.update(room_server_timings(
+                    response.getheader("Server-Timing"), response.getheader("X-Office-Read-Timing")
+                ))
             return result
         if named_lamp is not None or named_inventory:
             rows = receipt["lamps"]

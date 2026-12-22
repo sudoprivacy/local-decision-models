@@ -80,6 +80,7 @@ def employee_room(site, tmp_path, monkeypatch, request):
     control.group_sizes = []
     control.read_count = 0
     control.timing_header = lambda _: None
+    control.read_detail = None
     control.sample_time = lambda: datetime.now(UTC).isoformat()
     control.on_write = None
     control.observe_power = []
@@ -217,6 +218,8 @@ def employee_room(site, tmp_path, monkeypatch, request):
                 header = control.timing_header(control.read_count)
                 if header is not None:
                     self.send_header("Server-Timing", header)
+                if control.read_detail is not None:
+                    self.send_header("X-Office-Read-Timing", control.read_detail)
             self.end_headers()
             self.wfile.write(encoded)
 
@@ -364,6 +367,34 @@ def test_native_employee_scene_and_same_message_replay(employee_room, case, expe
     assert len(room.questions) == 1
     assert room.submit().response_metadata["office_scene"] == report
     assert len(room.writes) == expected and len(room.questions) == 1
+
+
+@pytest.mark.parametrize("detail,expected", [
+    ("node;dur=10, topology;dur=5.12", {"node": 10, "topology": 5.12}),
+    ("first_node_interrupted;dur=350, first_topology;dur=23.15, renew;dur=32.6, node;dur=4, topology;dur=3",
+     {"first_node_interrupted": 350, "first_topology": 23.15, "renew": 32.6, "node": 4, "topology": 3}),
+    ("first_node_interrupted;dur=12, first_topology_interrupted;dur=35, renew;dur=32, node;dur=4, topology;dur=3",
+     {"first_node_interrupted": 12, "first_topology_interrupted": 35, "renew": 32, "node": 4, "topology": 3}),
+    ("node;dur=1, node;dur=2, topology;dur=5", {}),
+    ("node;dur=NaN, topology;dur=4", {}),
+    ("node;dur=1, topology;dur=2, extra;dur=3", {}),
+    ("node;dur=1, topology;dur=2, first_node;dur=1, first_topology;dur=2, renew;dur=4", {}),
+    ("node;dur=1, topology;dur=2, first_node;dur=1, first_node_interrupted;dur=2, renew;dur=4", {}),
+    ("first_node_interrupted;dur=6", {}),
+    ("node;dur=1," + " " * 256 + "topology;dur=5", {}),
+])
+def test_optional_read_breakdown_is_not_model_input(employee_room, detail, expected):
+    room = employee_room
+    room.timing_header = lambda _: "resolve;dur=40, observe;dur=615.26"
+    room.read_detail = detail
+    room.bad_vote = True
+    response = room.submit()
+    server = response.response_metadata["office_room_timing"]["room_read_server_ms"]
+    assert server == {"resolve": 40, "observe": 615.26, **expected}
+    assert room.frames and not room.writes
+    assert all("615.26" not in json.dumps(frame) and "interrupted" not in json.dumps(frame)
+               for _, frame in room.frames)
+    assert "615.26" not in response.content and "interrupted" not in response.content
 
 
 def test_scene_packet_boundaries_respect_order_and_the_field_limit(employee_room):
