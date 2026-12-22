@@ -8,7 +8,9 @@ import re
 import secrets
 import sqlite3
 import time
+from datetime import datetime, timezone
 from pathlib import Path
+from typing import NamedTuple
 
 
 class LampGroupPending(ValueError):
@@ -62,6 +64,76 @@ def lamp_reference(row, binding, policy):
     identity = [site["gateway_identity"], site["room_id"], site["node_id"]]
     data = json.dumps(identity, ensure_ascii=False, separators=(",", ":")).encode()
     return "primary:" + hmac.digest(key, data, "sha256").hex()
+
+
+class RepeatDecision(NamedTuple):
+    """In-memory only. Never reconstruct a decision from a saved review."""
+    message: str
+    snapshot: dict
+    score: dict
+    approval: str
+
+
+def repeat_key(policy, plan, snapshot):
+    """An operator can pin a reviewed request to this installation and complete lamp inventory."""
+    if (policy.get("room_batch_control") is not True or policy.get("room_named_lamp_control") is not True
+            or not policy.get("web_score_key_file") or policy.get("legacy_field_transport")
+            or snapshot.get("absolute_lamp_power") is not True or snapshot.get("group_lamp_power") is not True
+            or plan.get("decision_source") != "room" or plan.get("room_history") is not True
+            or plan.get("room_model_format") != "scenes/lamp_goals"
+            or plan["action"] not in ("turn_on", "turn_off") or not plan["group"].startswith("全部")
+            or len(plan["members"]) < 2 or not 1 <= len(plan["text"].strip()) <= 512):
+        raise ValueError("Not an enrolled absolute lamp family")
+    inventory = []
+    for row in snapshot["devices"]:
+        if row["product_type"] == 3:
+            name = row["display_name"]
+            handle = lamp_reference(row, snapshot["lamp_bindings"][name], policy)
+            inventory.append((row["label"], name, handle))
+    if not inventory or any(len(set(column)) != len(inventory) for column in zip(*inventory)):
+        raise ValueError("Ambiguous lamp inventory")
+    labels = [item["label"] for item in plan["members"]]
+    handles = {name: handle for label, name, handle in inventory if label in labels}
+    if (members({**plan, "members": labels}, snapshot, policy) != plan["members"]
+            or handles != plan["lamp_handles"]):
+        raise ValueError("Reviewed membership changed")
+    # This digest cannot select devices or actions. Only compare it AFTER a new model decision.
+    data = json.dumps(["lamp-repeat-v1", policy, plan, sorted(inventory)], sort_keys=True,
+                      separators=(",", ":"), allow_nan=False).encode()
+    return hashlib.sha256(data).hexdigest()
+
+
+def approved_repeat(policy, message, plan, snapshot, score):
+    """Fail closed on a missing grant, stale input, a changed result or a non-packet operation."""
+    try:
+        if (not isinstance(message, str) or not 1 <= len(message) <= 200 or message.startswith("cron:")
+                or score.get("target") != "group" or score.get("mode") != "advice"
+                or score.get("executed") is not False or score.get("model") != "home-decision-9b"
+                or score.get("observed_at") != snapshot["observed_at"]
+                or score.get("action") != plan["action"] or score.get("group") != plan["group"]
+                or score.get("members") != [item["label"] for item in plan["members"]]):
+            return None
+        path = Path(os.environ.get("MOSSWORK_LAMP_BINDING", str(Path.home() / ".mosswork/office-lamp-binding.json")))
+        grants = path.with_name("office-lamp-repeats.json")
+        if not grants.is_file() or grants.is_symlink() or json.loads(path.read_bytes()) != policy:
+            return None
+        with grants.open("rb") as stream:
+            data = stream.read(4097)
+        if len(data) > 4096:
+            return None
+        keys = json.loads(data)
+        if (not isinstance(keys, list) or not 1 <= len(keys) <= 32
+                or not all(isinstance(k, str) and re.fullmatch("[0-9a-f]{64}", k) for k in keys)):
+            return None
+        key = repeat_key(policy, plan, snapshot)
+        rows = {row["label"]: row for row in snapshot["devices"]}
+        age = datetime.now(timezone.utc) - datetime.fromisoformat(snapshot["observed_at"])
+        if (key in keys and 0 <= age.total_seconds() <= 2
+                and len(plan["members"]) - at_goal_count(plan, rows) >= 2):
+            return RepeatDecision(message, snapshot, score, key)
+    except (KeyError, TypeError, ValueError, OSError, AttributeError, RecursionError):
+        pass
+    return None
 
 
 def selected_lamps(group, rows):
@@ -292,7 +364,7 @@ def database():
 
 
 def start_confirmed(db, policy, source, plan):
-    """Only called after the employee's native confirmation is atomically claimed."""
+    """Only called after the native review or an enrolled repeat is atomically claimed."""
     code = secrets.token_hex(8)
     with db:
         n = db.execute("INSERT INTO batches VALUES (?,?,?,?,?,?,?) ON CONFLICT(actor,thread,source) DO NOTHING",

@@ -1,11 +1,11 @@
 """Bind a native MossWork confirmation to one employee, message and frozen proposal."""
 
-from contextlib import closing, nullcontext
 import hashlib
 import json
 import os
 import sqlite3
 import time
+from contextlib import closing, nullcontext
 from pathlib import Path
 
 from langgraph.config import get_config
@@ -17,7 +17,7 @@ def _database():
     return base / "LocalDecisionModels" / "office-lamp-reviews.sqlite3"
 
 
-def lookup(policy, message, *, offer=None, connection=None):
+def lookup(policy, message, *, offer=None, connection=None, repeat=None):
     path = _database()
     if connection is None:
         if offer is None and not path.exists():
@@ -28,7 +28,17 @@ def lookup(policy, message, *, offer=None, connection=None):
     with lease as db, db:
         db.execute("CREATE TABLE IF NOT EXISTS reviews (actor TEXT, thread TEXT, message TEXT, "
                    "offer TEXT NOT NULL, created REAL NOT NULL, status TEXT NOT NULL, PRIMARY KEY(actor,thread,message))")
-        if offer is not None:
+        if repeat is not None:
+            # Only a new turn can spend a standing approval. Never upgrade an old
+            # pending card, or let a replay race the original claimant.
+            if (message != repeat.message or not interactive() or set(offer) != {"batch", "raw_digest"}
+                    or offer["raw_digest"] != raw_digest(offer["batch"]["text"])):
+                return None
+            stored = json.dumps({**offer, "repeat_approval": repeat.approval}, ensure_ascii=False)
+            if db.execute("INSERT INTO reviews VALUES (?,?,?,?,?,'claimed') ON CONFLICT DO NOTHING",
+                          (*key, stored, time.time())).rowcount != 1:
+                return None
+        elif offer is not None:
             db.execute("INSERT INTO reviews VALUES (?,?,?,?,?,'pending') ON CONFLICT DO NOTHING",
                        (*key, json.dumps(offer, ensure_ascii=False), time.time()))
         cursor = db.execute("SELECT offer,created,status FROM reviews WHERE actor=? AND thread=? AND message=?", key)

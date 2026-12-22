@@ -1431,16 +1431,16 @@ def dispatch_lamp_group(policy, code, text, members, score):
     return result["members"]
 
 
-def execute_room_batch(request, policy, reference, history, *, reviewed_plan):
+def execute_room_batch(request, policy, reference, history, *, reviewed_plan, repeat=None):
     started = time.perf_counter()
     timing = {"entered_at_ms": time.time_ns() // 1_000_000, "verified_writes": 0}
-    reply = _execute_room_batch(request, policy, reference, history, reviewed_plan, timing, started)
+    reply = _execute_room_batch(request, policy, reference, history, reviewed_plan, timing, started, repeat=repeat)
     timing["total_ms"] = round((time.perf_counter() - started) * 1000)
     reply.result[0].response_metadata["office_batch_timing"] = timing
     return reply
 
 
-def _execute_room_batch(request, policy, reference, history, plan, timing, started):
+def _execute_room_batch(request, policy, reference, history, plan, timing, started, *, repeat=None):
     from contextlib import ExitStack, closing
 
     from . import room_batch as batch
@@ -1471,7 +1471,13 @@ def _execute_room_batch(request, policy, reference, history, plan, timing, start
         for attempt in range(2):
             read_stage = "room_read_ms" if attempt == 0 else "retry_room_read_ms"
             score_stage = "room_score_ms" if attempt == 0 else "retry_room_score_ms"
-            snapshot = timed_call(timing, read_stage, read_status, policy, room=True, **read_options)
+            if repeat is None:
+                snapshot = timed_call(timing, read_stage, read_status, policy, room=True, **read_options)
+            else:
+                # No employee interaction or graph resume occurred. The field still
+                # checks the signed preconditions and the final read stays independent.
+                snapshot = repeat.snapshot
+                timing["same_turn_group"] = True
             received_ns = time.perf_counter_ns()
             if not isinstance(snapshot, dict):
                 batch.finish(db, code, "held")
@@ -1533,15 +1539,18 @@ def _execute_room_batch(request, policy, reference, history, plan, timing, start
                 try:
                     if not registered_model(request, policy) or not room_sample_current(snapshot):
                         raise ValueError("Group score needs the registered model and a fresh snapshot")
-                    score_options = {}
-                    if plan.get("room_history") is True:
-                        events, latest = current_room_history(policy, snapshot, reference, history)
-                        score_options = {"events": events, "latest": latest}
-                    if "room_model_format" in plan:
-                        score_options.update(room_capability_context(policy, employee_text))
-                        score_options["reviewed_format"] = plan["room_model_format"]
-                    group_score = timed_call(timing, score_stage, score_room, request, snapshot, employee_text,
-                                             require_groups=True, **score_options)
+                    if repeat is None:
+                        score_options = {}
+                        if plan.get("room_history") is True:
+                            events, latest = current_room_history(policy, snapshot, reference, history)
+                            score_options = {"events": events, "latest": latest}
+                        if "room_model_format" in plan:
+                            score_options.update(room_capability_context(policy, employee_text))
+                            score_options["reviewed_format"] = plan["room_model_format"]
+                        group_score = timed_call(timing, score_stage, score_room, request, snapshot, employee_text,
+                                                 require_groups=True, **score_options)
+                    else:
+                        group_score = repeat.score
                     if (group_score.get("target") != "group" or group_score.get("action") != plan["action"]
                             or group_score.get("group") != plan["group"]):
                         raise ValueError("Current room decision differs from employee review")
@@ -1597,6 +1606,9 @@ def _execute_room_batch(request, policy, reference, history, plan, timing, start
         next_started = False
         group_packet = (absolute and group_score is not None and snapshot.get("group_lamp_power") is True
                         and len(steps) >= 2 and sum(step[3]["power"] is not goal for step in steps) >= 2)
+        if repeat is not None and not group_packet:
+            batch.finish(db, code, "held")
+            return chat_reply("无法核对同一笔灯组操作，整批未发送。")
         earliest = None
         if group_packet:
             members = [{"name": name, "before": observed["power"], "handle": observed.get("target_handle"),
@@ -1606,11 +1618,23 @@ def _execute_room_batch(request, policy, reference, history, plan, timing, start
                 db.executemany("INSERT INTO batch_items VALUES (?,?,?)", [
                     (code, index, json.dumps({"message": m["message"], "status": "started"}))
                     for index, m in enumerate(members)])
+            if repeat is not None:
+                control = getattr(getattr(request, "runtime", None), "control", None)
+                if (getattr(control, "drain_requested", False) or not registered_model(request, policy)
+                        or batch.approved_repeat(policy, reference, plan, snapshot, group_score) != repeat):
+                    with db:
+                        db.execute("UPDATE batches SET state='held' WHERE code=? AND state='running'", (code,))
+                        db.executemany("UPDATE batch_items SET data=? WHERE code=? AND seq=?", [
+                            (json.dumps({"message": m["message"], "status": "not_dispatched", "executed": False}),
+                             code, i) for i, m in enumerate(members)])
+                    return chat_reply("灯组登记或本次读数已变化，整批未发送。")
             try:
                 if not room_sample_current(snapshot):
                     raise ValueError("Group observation expired")
                 elapsed_ms = (time.perf_counter_ns() - received_ns) // 1_000_000
                 earliest = datetime.fromisoformat(snapshot["observed_at"]) + timedelta(milliseconds=elapsed_ms)
+                if repeat is not None:
+                    earliest = max(earliest, datetime.now(timezone.utc))
                 items = timed_call(timing, "group_dispatch_ms", dispatch_lamp_group, policy, code, employee_text,
                                    members, group_score)
             except batch.LampGroupBlocked as blocked:
@@ -1769,7 +1793,7 @@ def _execute_room_batch(request, policy, reference, history, plan, timing, start
             reply.result[0].response_metadata["office_batch_readback"] = report
         if group_score is not None:
             reply.result[0].response_metadata["office_batch_score"] = {
-                "source": "reviewed_room", "model": group_score["model"],
+                "source": "approved_repeat" if repeat is not None else "reviewed_room", "model": group_score["model"],
                 "inference_ms": group_score["inference_ms"], "observed_at": group_score["observed_at"],
                 "selected_members": len(targets),
             }
@@ -3274,6 +3298,11 @@ def route_room(request, policy, text, message, history, booking_context=None):
         phases.update(timings)
         phases["total_ms"] = round((time.perf_counter() - started) * 1000)
         reply.result[0].response_metadata["office_room_timing"] = phases
+        meta = reply.result[0].response_metadata
+        if meta.get("office_batch_timing", {}).get("same_turn_group") and "office_batch_readback" in meta:
+            reply.result[0].content += (
+                f"\n办公室插件处理 {phases['total_ms']} 毫秒，含模型推理 {phases['room_model_inference_ms']} 毫秒。"
+            )
         if "early_overlap_ms" in phases:
             _idle_collection.schedule()
     return reply
@@ -3578,6 +3607,14 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
                     return chat_reply("未能复核整组设备的绑定和当前状态，本次没有写入。", history_read=True)
                 # A member changed during scoring. Keep the usual review and fresh pre-write checks.
             offer = {"batch": plan, "raw_digest": lamp_review.raw_digest(text)}
+            if (with_history and not independent_request and catalog_vote is not None
+                    and catalog_vote.get("action") == "delegate" and action in ("turn_on", "turn_off")
+                    and registered_model(request, policy)):
+                repeat = batch.approved_repeat(policy, message, plan, snapshot, result)
+                if repeat is not None:
+                    if lamp_review.lookup(policy, message, offer=offer, repeat=repeat) is None:
+                        return chat_reply("未能独占本条灯组请求，请核对原回执。")
+                    return execute_room_batch(request, policy, message, history, reviewed_plan=plan, repeat=repeat)
             saved = lamp_review.lookup(policy, message, offer=offer)
             return finish_review(request, policy, message, text, history, saved)
         if (with_history and groups_enabled and catalog_vote is not None
