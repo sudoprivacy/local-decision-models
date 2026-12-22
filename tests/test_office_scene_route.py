@@ -80,6 +80,7 @@ def employee_room(site, tmp_path, monkeypatch, request):
     control.group_sizes = []
     control.read_count = 0
     control.timing_header = lambda _: None
+    control.collection_header = None
     control.sample_time = lambda: datetime.now(UTC).isoformat()
     control.on_write = None
     control.observe_power = []
@@ -217,6 +218,8 @@ def employee_room(site, tmp_path, monkeypatch, request):
                 header = control.timing_header(control.read_count)
                 if header is not None:
                     self.send_header("Server-Timing", header)
+                if control.collection_header is not None and self.headers.get("X-Office-Room-Timing") == "1":
+                    self.send_header("X-Office-Room-Timing", control.collection_header)
             self.end_headers()
             self.wfile.write(encoded)
 
@@ -364,6 +367,32 @@ def test_native_employee_scene_and_same_message_replay(employee_room, case, expe
     assert len(room.questions) == 1
     assert room.submit().response_metadata["office_scene"] == report
     assert len(room.writes) == expected and len(room.questions) == 1
+
+
+@pytest.mark.parametrize("header,expected", [
+    ("topology;dur=7.4, node;dur=20.11", {"topology": 7.4, "node": 20.11}),
+    ("node_timeout;dur=350, topology;dur=23, renew;dur=34, retry_node;dur=10, retry_topology;dur=11",
+     {"node_timeout": 350, "topology": 23, "renew": 34, "retry_node": 10, "retry_topology": 11}),
+    ("node_interrupted;dur=4, topology_timeout;dur=351, renew;dur=32, retry_node;dur=22, retry_topology;dur=16",
+     {"node_interrupted": 4, "topology_timeout": 351, "renew": 32, "retry_node": 22, "retry_topology": 16}),
+    ("node;dur=5, topology;dur=7, node;dur=6", {}),
+    ("node;dur=5, topology;dur=NaN", {}),
+    ("node_timeout;dur=1, topology;dur=7", {}),
+    ("node;dur=1, topology;dur=2, renew;dur=3, retry_node;dur=4, retry_topology;dur=5", {}),
+    ("node;dur=1, node_timeout;dur=2, renew;dur=3, retry_node;dur=4, retry_topology;dur=5", {}),
+    ("node;dur=5, observe;dur=100", {}),
+    ("node;dur=5, topology;dur=7" + " " * 256, {}),
+])
+def test_opt_in_read_durations_are_metadata_only(employee_room, header, expected):
+    room = employee_room
+    room.timing_header = lambda _: "observe;dur=67.00"
+    room.collection_header = header
+    reply = room.submit()
+    timing = reply.response_metadata["office_room_timing"]["room_read_server_ms"]
+    assert timing == {"observe": 67, **expected}
+    assert reply.response_metadata["office_scene"]["complete"]
+    assert "retry_node" not in reply.content and "topology" not in reply.content
+    assert all("topology" not in json.dumps(frame) for _, frame in room.frames)
 
 
 def test_scene_packet_boundaries_respect_order_and_the_field_limit(employee_room):

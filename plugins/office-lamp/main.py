@@ -134,6 +134,30 @@ def room_server_timings(header):
     return metrics
 
 
+def room_collection_timings(header):
+    """Accept only a complete parallel read or an interrupted pair followed by one complete retry."""
+    if not isinstance(header, str) or not header or len(header) > 256:
+        return {}
+    metrics = {}
+    for item in header.split(","):
+        match = re.fullmatch(
+            r"((?:node|topology)(?:_timeout|_interrupted)?|renew|retry_node|retry_topology)"
+            r";dur=([0-9]{1,8}(?:\.[0-9]{1,3})?)", item.strip())
+        if not match or match[1] in metrics:
+            return {}
+        metrics[match[1]] = float(match[2])
+    if metrics.keys() == {"node", "topology"}:
+        return metrics
+    if len(metrics) != 5 or not {"renew", "retry_node", "retry_topology"} <= metrics.keys():
+        return {}
+    if {"node", "topology"} <= metrics.keys():
+        return {}
+    for name in ("node", "topology"):
+        if not {name, name + "_timeout", name + "_interrupted"} & metrics.keys():
+            return {}
+    return metrics
+
+
 def read_status(
     policy, *, all_devices=False, curtain_observation=False, lamp_observation=False, query=None, channel=None,
     named_lamp=None, named_inventory=False, room=False, room_properties=False, primary_snapshot=False, scoped_read=False,
@@ -153,11 +177,14 @@ def read_status(
         conn.connect()
         connected = True
         room_path = "/room-property-observation" if room_properties else "/room-observation"
+        headers = {"Authorization": "Bearer " + binding["service_key"], "Content-Type": "application/json"}
+        if room and timing_out is not None:
+            headers["X-Office-Room-Timing"] = "1"
         conn.request(
             "POST",
             room_path if room else ("/named-lamps" if named_lamp is not None or named_inventory else ("/site-observations" if all_devices else "/lamp-status")),
             json.dumps(body).encode(),
-            {"Authorization": "Bearer " + binding["service_key"], "Content-Type": "application/json"},
+            headers,
         )
         response = conn.getresponse()
         limit = 65536 if room or all_devices or named_lamp is not None or named_inventory else 4096
@@ -262,6 +289,8 @@ def read_status(
                             result["group_lamp_member_goals"] = True
             if timing_out is not None:
                 timing_out.update(room_server_timings(response.getheader("Server-Timing")))
+                if room:
+                    timing_out.update(room_collection_timings(response.getheader("X-Office-Room-Timing")))
             return result
         if named_lamp is not None or named_inventory:
             rows = receipt["lamps"]
