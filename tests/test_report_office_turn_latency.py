@@ -677,6 +677,34 @@ def test_scene_counts_full_overlap_separately_from_unmeasured_overlap():
         assert times[key]["samples"] == 1 and times[key]["median"] == value
 
 
+def test_scene_keeps_name_review_overlap_separate_from_resolution():
+    old, fast, partial = [scene_with_question(n) for n in (20, 30, 40)]
+    old["records"][1]["office_room_timing"].update(scene_name_model=82, scene_name_resolution=83)
+    for item, hidden, resolution in ((fast, 84, 2), (partial, 69, 14)):
+        item["records"][1]["office_room_timing"].update(
+            scene_name_prepared_ms=84, scene_name_overlap_ms=hidden, scene_name_resolution=resolution)
+    ms = interactive_scenes([old, fast, partial])["ms"]
+    assert ms["scene_name_resolution"]["samples"] == 3
+    assert ms["scene_name_wait_ms"]["samples"] == 2
+    assert ms["scene_name_wait_ms"]["median"] == 7.5
+    assert ms["scene_name_model"]["samples"] == 1
+
+
+@pytest.mark.parametrize("values", [
+    dict(scene_name_prepared_ms=55),
+    dict(scene_name_overlap_ms=0),
+    dict(scene_name_prepared_ms=12, scene_name_overlap_ms=16),
+    dict(scene_name_prepared_ms=13, scene_name_overlap_ms=0),
+    dict(scene_name_prepared_ms=800, scene_name_overlap_ms=800),
+    dict(scene_name_prepared_ms=8, scene_name_overlap_ms=7, scene_name_model=1),
+])
+def test_scene_rejects_inconsistent_early_name_timers(values):
+    pair = scene_with_question()
+    pair["records"][1]["office_room_timing"].update(scene_name_resolution=11, **values)
+    with pytest.raises(ValueError, match="invalid prepared scene name timing"):
+        interactive_scenes([pair])
+
+
 @pytest.mark.parametrize("changes", [
     {"owns_final": False}, {"other_properties_unchanged": False}, {"frame_ack_ms": [590]},
     {"push_ms": [720]}, {"query_answered": False}, {"answer_visible_ms": None},

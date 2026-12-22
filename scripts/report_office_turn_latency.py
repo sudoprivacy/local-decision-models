@@ -678,7 +678,8 @@ def interactive_scenes(captures):
         # latencies were zero, or sum durations that can already overlap.
         timing = row["office_room_timing"]
         for k in ("room_read", "early_join_ms", "scene_catalog", "scene_request_purpose",
-                  "scene_purpose_overlap_ms", "scene_name_resolution", "scene_name_model"):
+                  "scene_purpose_overlap_ms", "scene_name_resolution", "scene_name_model",
+                  "scene_name_prepared_ms", "scene_name_overlap_ms"):
             if k in timing:
                 sample[k] = _ms(timing, k)
         if "query_count" in row and _ms(row, "query_count") != 1:
@@ -697,6 +698,15 @@ def interactive_scenes(captures):
         if ("scene_name_model" in sample and "scene_name_resolution" in sample
                 and sample["scene_name_model"] > sample["scene_name_resolution"]):
             raise ValueError("invalid scene resolution timing")
+        if "scene_name_prepared_ms" in sample or "scene_name_overlap_ms" in sample:
+            prepared = sample.get("scene_name_prepared_ms")
+            hidden = sample.get("scene_name_overlap_ms")
+            if ("scene_name_model" in sample or "scene_name_resolution" not in sample
+                    or prepared is None or hidden is None or not hidden <= prepared <= progress
+                    # Durations are rounded separately to the nearest millisecond.
+                    or prepared - hidden > sample["scene_name_resolution"] + 1):
+                raise ValueError("invalid prepared scene name timing")
+            sample["scene_name_wait_ms"] = prepared - hidden
         turns.append((sample, submitted + latency < paint, progress < 1000 and latency < 1000))
 
     result = {}
