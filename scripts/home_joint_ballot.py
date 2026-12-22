@@ -136,7 +136,7 @@ _WITH_CHECK = object()
 class GroupSchedule:
     """Remember which forwards ran together, never their outputs or a device state.
 
-    A new text/inventory takes the ordinary serial route. The only persistent
+    By default new text or inventory takes the serial route. The only persistent
     state is a bounded in-process set of digests with family and final-review scheduling hints.
     A miss or an evicted hint merely changes how the next call is scheduled.
     """
@@ -155,6 +155,10 @@ class GroupSchedule:
         self.repeat_family = bool(hint)
         self.allow_check = getattr(getattr(scorer, "args", None), "joint_group_check", False) is True
         self.repeat_check = self.allow_check and hint is _WITH_CHECK
+        self.stage_first = (self.allow_check and not self.repeat
+                            and getattr(scorer.args, "joint_staged_family", False) is True)
+        self.early_class = None
+        self.staged = False
         self.used_check = False
         self.pending_check = None
         self.requested = self.used_members = self.used_family = False
@@ -191,7 +195,8 @@ class GroupSchedule:
                 self.used_check = True
                 if held is not None and held[0] == key:
                     return held[1], 0
-        if not self.repeat_family or self.pending is not None or self.requested:
+        if (not (self.repeat_family or self.stage_first) or self.pending is not None
+                or self.early_class is not None or self.requested):
             return None
         from home_room_selection import group_scope_question
 
@@ -201,12 +206,34 @@ class GroupSchedule:
         extra = self._family()
         if extra is None:
             return None
+        if self.stage_first:
+            from home_room_selection import group_device_class_question, lamp_direction_question
+
+            # Keep class and direction in their original two-row lane. Do not
+            # speculate about members before the selector requests them.
+            pair = (group_device_class_question(self.text), lamp_direction_question(self.text))
+            votes, cost = scorer.option_votes((spec, *pair), "default", ballot=self)
+            votes = iter(votes)
+            self.early_class = GroupBallot._key(pair), votes
+            return votes, cost
         check = self._candidate_check() if self.repeat_check else None
         questions = (spec, *extra) if check is None else (spec, *extra, check)
         votes, cost = scorer.option_votes(questions, "default", ballot=self)
         votes = iter(votes)
-        # Consume the scope first. The normal selector must request the two
-        # family votes, in order, before it may request a matching full check.
+        self.pending = GroupBallot._key(extra), self._family_votes(votes, check)
+        return votes, cost
+
+    def take_class(self, specs):
+        held, self.early_class = self.early_class, None
+        if (held is not None and held[0] == GroupBallot._key(specs)
+                and self._digest(self.text, self.snapshot) == self.digest):
+            self.staged = True
+            return held[1], 0
+        return None
+
+    def _family_votes(self, votes, check):
+        # Neither an unused check nor an unused direction should break a tie
+        # in the selector. Only ask for the winning option at consumption.
         key = _purpose_key(self.text, *check) if check is not None else None
 
         def family_votes():
@@ -216,8 +243,7 @@ class GroupSchedule:
                 self.pending_check = key, votes
             yield second
 
-        self.pending = GroupBallot._key(extra), family_votes()
-        return votes, cost
+        return family_votes()
 
     def run(self, scorer, rows, score):
         # Preserve each lane's original padding, mask and readout dimensions.
@@ -226,17 +252,28 @@ class GroupSchedule:
             return _score_checked_scope(scorer, rows, score)
         if len(rows) != 3:
             raise ValueError("expected one scope and two family rows")
+        if self.staged and self.used_family:
+            # Compute the optional final check on the single-row lane but
+            # return it last, so its winner is not read unless requested.
+            last, pair, cost = _score_roles(scorer.engine, scorer.room_adapters, rows[2:], rows[:2],
+                                            score, ("default", "default"))
+            return [*pair, *last], cost
         first, other, cost = _score_roles(scorer.engine, scorer.room_adapters, rows[:1], rows[1:],
                                           score, ("default", "default"))
         return [*first, *other], cost
 
-    def family(self, specs):
-        if not self.used_members:
+    def family(self, specs, scorer=None):
+        if not self.used_members or self.used_family:
             return None
         questions = self._family()
         if questions is None or GroupBallot._key(specs) != GroupBallot._key(questions):
             return None
         self.used_family = True
+        if self.staged and scorer is not None and self._digest(self.text, self.snapshot) == self.digest:
+            check = self._candidate_check()
+            if check is not None:
+                votes, cost = scorer.option_votes((*specs, check), "default", ballot=self)
+                return self._family_votes(iter(votes), check), cost
         if self.pending is not None:
             (key, votes), self.pending = self.pending, None
             if key == GroupBallot._key(specs):
