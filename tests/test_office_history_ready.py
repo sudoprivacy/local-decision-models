@@ -995,7 +995,7 @@ def test_registered_stage_pins_files_and_keeps_launcher_untouched(tmp_path, monk
         history.build_history_launcher(updated, digest)
 
 
-@pytest.mark.parametrize("active", [False, True])
+@pytest.mark.parametrize("active", [False, True, "query"])
 @pytest.mark.parametrize("case", ["valid", "stale_marker", "prior_changed", "reader_changed",
                                   "extra_anchor", "old_launcher", "bad_digest"])
 def test_group_upgrade_keeps_previous_host_and_setting(tmp_path, monkeypatch, case, active):
@@ -1006,7 +1006,7 @@ def test_group_upgrade_keeps_previous_host_and_setting(tmp_path, monkeypatch, ca
 
     old, helper, reader = b"original", b"candidate", b"reader"
     old_id, new_id = sha(old), sha(helper)
-    helper_pin = "ACTIVE_GROUP_HELPER_SHA" if active else "REGISTERED_HELPER_SHA"
+    helper_pin = ("ACTIVE_QUERY_HELPER_SHA" if active == "query" else "ACTIVE_GROUP_HELPER_SHA") if active else "REGISTERED_HELPER_SHA"
     monkeypatch.setattr(history, helper_pin, old_id)
     monkeypatch.setattr(history, "GROUP_READ_SHA", sha(reader))
     root = tmp_path.resolve()
@@ -1037,7 +1037,7 @@ def test_group_upgrade_keeps_previous_host_and_setting(tmp_path, monkeypatch, ca
     if case == "extra_anchor":
         source += b"# " + (old_id.encode() if active else b"office-projected-read-r2282") + b"\n"
     if case != "old_launcher":
-        launcher_pin = "ACTIVE_GROUP_LAUNCHER_SHA" if active else "REGISTERED_LAUNCHER_SHA"
+        launcher_pin = ("ACTIVE_QUERY_LAUNCHER_SHA" if active == "query" else "ACTIVE_GROUP_LAUNCHER_SHA") if active else "REGISTERED_LAUNCHER_SHA"
         monkeypatch.setattr(history, launcher_pin, sha(source))
     monkeypatch.setattr(history, "_dashboard", lambda _: (_PILOT_SCOPE, None, raw))
 
@@ -1076,7 +1076,8 @@ def test_group_pin_does_not_enable_the_previous_module(monkeypatch):
         history.build_receipt_overlay(body + b"\n", group=True)
 
 @pytest.mark.parametrize("support,verified", [(True, True), (True, False), (False, True)])
-def test_power_query_only_releases_session_by_mutual_opt_in(support, verified):
+@pytest.mark.parametrize("scene", [None, ("下班离场", 15)])
+def test_power_query_only_releases_session_by_mutual_opt_in(support, verified, scene):
     import asyncio
     import os
     from contextlib import asynccontextmanager
@@ -1106,18 +1107,29 @@ def test_power_query_only_releases_session_by_mutual_opt_in(support, verified):
             seen.append(("graph", result.done()))
             yield
 
-        async def deliver(text):
-            seen.append(("delivered", "已核实" in text))
+        async def deliver(self, text):
+            if scene and support:
+                assert "下班离场" in text
+                assert ("15/15" in text) is verified
+                assert ("仍待核对" in text) is not verified
+                assert ("office_scene" in self._group_metadata) is verified
+                seen.append(("delivered", "已完成" in text))
+            else:
+                seen.append(("delivered", "已核实" in text))
 
         owner = Obj(user_id=1, agent_id="agent", thread_id="room", session_key="key", channel_type="dashboard")
         gateway = Obj(channel_manager=Obj(get_channel=lambda _: channel, run_in_session=session),
                       dashboard_channel_id="dash", require_session=lambda *_: owner, notify_dashboard_push=Mock())
         manager = Obj(_thread_execution_lock=locked)
         item = rc.DashboardPowerReceipt(manager, gateway, 1, "agent", "room", "key", "home", "request")
-        item._deliver = deliver
+        rc._OriginalPowerReceipt._deliver = deliver
+        assert item.offer.supports_scene_query is True
+        for invalid in (("bad\\nname", 1), ("name", True), (1,), ("name", 0), ("name", 129)):
+            assert not item.offer("request", "筒灯", True, result, allow_queries=True, scene=invalid)
+        assert not item.offer("request", "筒灯", True, result, scene=("离场", 1))
         assert item.offer.supports_power_query is True
         assert not item.offer("other", "筒灯", True, result, allow_queries=True)
-        assert item.offer("request", "筒灯", True, result, **({"allow_queries": True} if support else {}))
+        assert item.offer("request", "筒灯", True, result, **({"allow_queries": True, "scene": scene} if support else {}))
         assert not item.offer("request", "筒灯", True, result, allow_queries=not support)
         await asyncio.sleep(0)
         assert seen == ([] if support else [("session", False)])

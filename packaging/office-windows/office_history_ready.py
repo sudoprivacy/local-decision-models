@@ -693,7 +693,7 @@ def build_query_overlay(source: bytes) -> bytes:
     # The public name is resolved by the dashboard at construction time.
     # Preserve the whole authenticated offer and final delivery path. The
     # opt-in only changes when the delivery joins the ordinary session queue.
-    body += b"""
+    body += r"""
 
 _OriginalPowerReceipt = DashboardPowerReceipt
 
@@ -701,13 +701,27 @@ _OriginalPowerReceipt = DashboardPowerReceipt
 class DashboardPowerReceipt(_OriginalPowerReceipt):
     _allow_queries = False
 
-    def offer(self, message, name, goal, result, *, allow_queries=False):
+    _scene = None
+
+    def offer(self, message, name, goal, result, *, allow_queries=False, scene=None):
         if self.used:
             return False
+        if scene is not None and (
+            allow_queries is not True or type(scene) is not tuple or len(scene) != 2
+            or type(scene[0]) is not str or not re.fullmatch(r"[\w -]{1,48}", scene[0])
+            or type(scene[1]) is not int or not 1 <= scene[1] <= 128
+        ):
+            return False
         self._allow_queries = allow_queries is True
-        return super().offer(message, name, goal, result)
+        self._scene = scene
+        if super().offer(message, name, goal, result):
+            return True
+        self._scene = None
+        self._allow_queries = False
+        return False
 
     offer.supports_power_query = True
+    offer.supports_scene_query = True
 
     async def _complete(self, name, goal, result, key):
         if self._allow_queries and not result.done():
@@ -715,8 +729,26 @@ class DashboardPowerReceipt(_OriginalPowerReceipt):
             # during device I/O. The original method reacquires both locks
             # and revalidates the owner and ACK before appending the result.
             await asyncio.wait((result,))
+        if self._scene:
+            self._scene_verified = (not result.cancelled() and result.exception() is None
+                                    and result.result() is True)
         await super()._complete(name, goal, result, key)
-"""
+
+    async def _deliver(self, text):
+        if self._scene:
+            label, count = self._scene
+            if self._scene_verified:
+                text = (f"「{label}」已完成。房间复读 {count}/{count} 项到位，"
+                        "其中 1 项有本次写入的网关确认。")
+                self._group_metadata["office_scene"] = {
+                    "status": "verified", "complete": True, "other_properties_unchanged": True,
+                    "targets": count, "initially_at_goal": count - 1, "at_goal": count, "verified_writes": 1,
+                }
+            else:
+                text = f"「{label}」网关已收令，整房结果仍待核对。请先查询状态，勿重复发送。"
+        # Retain the original owner check, adjacent user/ACK check and deduplication.
+        await super()._deliver(text)
+""".encode("utf-8")
     compile(body, "<office-power-query>", "exec")
     return body
 
@@ -881,13 +913,26 @@ ACTIVE_GROUP_LAUNCHER_SHA = "58cfcddd79cbb284dac6960e3cffc60e574690a0575d6608f2f
 ACTIVE_GROUP_HELPER_SHA = "93bcf4168c32ae60fa4c172c616bf2d9f12cd339a49cde73dbf8190ab23a2789"
 
 
+ACTIVE_QUERY_LAUNCHER_SHA = "3983d025b260be996a9106436dfd9b3f987705b4ffadd8992a32cd98bc285d28"
+ACTIVE_QUERY_HELPER_SHA = "57e73c7171055bf7c62ddd6f764a4f5d352341d46b2604621d37e785f2b7e5a0"
+
+
+def _active_helper(origin):
+    if origin == ACTIVE_QUERY_LAUNCHER_SHA:
+        return ACTIVE_QUERY_HELPER_SHA
+    if origin == ACTIVE_GROUP_LAUNCHER_SHA:
+        return ACTIVE_GROUP_HELPER_SHA
+    if origin == REGISTERED_LAUNCHER_SHA:
+        return REGISTERED_HELPER_SHA
+    raise ValueError("unverified registered launcher")
+
+
 def build_group_launcher(source, digest):
     """Advance exactly one pinned launcher without removing its other startup hooks."""
     origin = hashlib.sha256(source).hexdigest()
-    if origin not in (REGISTERED_LAUNCHER_SHA, ACTIVE_GROUP_LAUNCHER_SHA):
-        raise ValueError("unverified registered launcher")
+    previous = _active_helper(origin)
     if (not isinstance(digest, str) or len(digest) != 64
-            or digest in (REGISTERED_HELPER_SHA, ACTIVE_GROUP_HELPER_SHA)
+            or digest in (REGISTERED_HELPER_SHA, ACTIVE_GROUP_HELPER_SHA, ACTIVE_QUERY_HELPER_SHA)
             or any(ch not in "0123456789abcdef" for ch in digest)):
         raise ValueError("invalid group helper digest")
     replacements = [
@@ -898,11 +943,11 @@ def build_group_launcher(source, digest):
         (REGISTERED_HELPER_SHA, digest),
         ('_pair_dir / "modules", _pair_flag)', '_pair_dir / "modules", _pair_flag, group=True)'),
     ]
-    if origin == ACTIVE_GROUP_LAUNCHER_SHA:
+    if origin != REGISTERED_LAUNCHER_SHA:
         # Only the pinned history helper changes for an existing group host.
         replacements = [
-            ("office-history-" + ACTIVE_GROUP_HELPER_SHA[:16], "office-history-" + digest[:16]),
-            (ACTIVE_GROUP_HELPER_SHA, digest),
+            ("office-history-" + previous[:16], "office-history-" + digest[:16]),
+            (previous, digest),
         ]
     for old, new in replacements:
         if source.count(old.encode()) != 1:
@@ -925,8 +970,7 @@ def stage_registered_history(releases, source, helper, digest, *, group=False):
     scope, _, raw = selected
     if group:
         # Never turn a missing or stale performance setting back on during upgrade.
-        previous = (ACTIVE_GROUP_HELPER_SHA if hashlib.sha256(source).hexdigest() == ACTIVE_GROUP_LAUNCHER_SHA
-                    else REGISTERED_HELPER_SHA)
+        previous = _active_helper(hashlib.sha256(source).hexdigest())
         prior = releases / ("office-history-" + previous[:16])
         marker = prior / "receipt-marker.txt"
         entry = prior / "office_history_ready.py"
