@@ -345,6 +345,71 @@ def test_joint_selection_never_falls_back_to_unchecked_cli(probe_worker, tmp_pat
     assert not (tmp_path / "check-name").exists()
 
 
+@pytest.mark.parametrize("case", ["hint", "timeout", "name_read", "write"])
+def test_checked_group_meeting_identity_probe(monkeypatch, case):
+    """Private pipe, real locks, no device. The group cannot borrow a hint or queue behind a write."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace
+
+    import site_field_process as transport
+
+    worker = NativeFieldProcess(["fixture", transport.NAMED_LAMP_RELEASE], "config")
+    worker.process = SimpleNamespace(poll=lambda: None)
+    frames = []
+    entered, release, contended = (threading.Event() for _ in range(3))
+    original = worker.lock
+
+    def acquire(*args, **kwargs):
+        ok = original.acquire(*args, **kwargs)
+        if not ok:
+            contended.set()
+        return ok
+
+    def exchange(process, frame, marker=None):
+        data = json.loads(frame)
+        frames.append(data)
+        if "prepare_gateway" in data:
+            entered.set()
+            assert release.wait(3)
+            return 0, data["prepare_gateway"].encode(), b""
+        return 0, b"verified", b""
+
+    def submit():
+        return worker.run_command([*worker.cli, "set-group-power", "group", "expiry"],
+                                  input=b"test\n", capture_output=True, timeout=.01 if case == "timeout" else 2,
+                                  checked_group={"fixture": True})
+
+    monkeypatch.setattr(worker, "lock", SimpleNamespace(acquire=acquire, release=original.release))
+    monkeypatch.setattr(worker, "exchange", exchange)
+    monkeypatch.setattr(transport.subprocess, "run", lambda *a, **kw: pytest.fail("unexpected fallback"))
+    with worker.io, ThreadPoolExecutor(max_workers=2) as pool:
+        if case == "write":
+            with original, pytest.raises(ValueError, match="private worker"):
+                submit()
+            assert not frames
+            return
+        probe = pool.submit(worker.probe_while_reading, str, 1, require_marker=case != "name_read")
+        try:
+            assert entered.wait(2)
+            command = pool.submit(submit)
+            assert contended.wait(2)
+            if case == "hint":
+                release.set()
+                assert command.result(timeout=2).stdout == b"verified"
+            else:
+                with pytest.raises(ValueError, match="private worker"):
+                    command.result(timeout=1)
+        finally:
+            release.set()
+        assert probe.result(timeout=2)[0] == "1"
+        assert not original.locked()
+        assert len(frames) == (2 if case == "hint" else 1)
+        if case == "hint":
+            assert frames[1]["checked_group"] == {"fixture": True}
+            assert "gateway_probe" not in frames[1] and "args" not in frames[1]
+
+
 @pytest.mark.parametrize("case", ["ok", "write_failed", "too_early", "mismatch", "duplicate", "at_limit", "oversize"])
 def test_group_partial_pipe_limits(monkeypatch, case):
     from io import BytesIO

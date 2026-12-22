@@ -1749,6 +1749,46 @@ def _signed_group_request(lamp_group, message, goal):
     return req
 
 
+@pytest.mark.parametrize("renamed", [False, True])
+def test_group_arriving_during_hint_still_checks_live_names(lamp_group, baseline_bridge, monkeypatch, renamed):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from types import SimpleNamespace
+
+    server, _, gateway, events = baseline_bridge
+    worker = server.field_worker
+    lock = worker.lock
+    entered, requested = Event(), Event()
+    _, lamps, *_ = lamp_group
+    body = _signed_group_request(lamp_group, "during-hint", True)
+
+    def acquire(*args, **kwargs):
+        acquired = lock.acquire(*args, **kwargs)
+        if not acquired:
+            requested.set()
+        return acquired
+
+    def hold_hint(_):
+        entered.set()
+        assert requested.wait(3)
+        if renamed:
+            lamps[-1]["n"] = "changed"
+
+    with monkeypatch.context() as patch, ThreadPoolExecutor(1) as pool:
+        patch.setattr(worker, "lock", SimpleNamespace(acquire=acquire, release=lock.release))
+        hint = pool.submit(worker.probe_while_reading, hold_hint, None, require_marker=True)
+        assert entered.wait(2)
+        status, ack, result = _post_resident_group(server, body)
+        assert hint.result(timeout=2)[1]
+    assert requested.is_set()
+    assert gateway.mock_commands_sent == sum(k == "gateway_set.prop" for k, _ in events) == int(not renamed)
+    if renamed:
+        assert status == 403 and ack is None
+    else:
+        assert status == 200 and ack and result["status"] == "verified"
+        assert result["packet_acknowledged"] and all(m["executed"] for m in result["members"])
+
+
 @pytest.mark.parametrize("bad", ["order", "timestamp", "name", "duplicate", "handle", "bound", "online",
                                   "power", "brightness", "kelvin", "wrong_goal", "not_group", "missing_row"])
 def test_signed_group_is_built_from_the_exact_scorer_input(lamp_group, bad):

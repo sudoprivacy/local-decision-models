@@ -24,6 +24,8 @@ class NativeFieldProcess:
         self.cli = list(cli)
         self.config_path = str(config_path)
         self.lock = threading.Lock()
+        self._hint_guard = threading.Lock()
+        self._hint_done = None
         self.io = ThreadPoolExecutor(max_workers=1, thread_name_prefix="office-field-pipe")
         self.process = None
 
@@ -91,11 +93,28 @@ class NativeFieldProcess:
         process.stdin.flush()
         return cls.reply(process, marker)
 
+    def _claim_pipe(self, *, hint=False, group=False, deadline=None):
+        # Only a speculative identity hint is safe to wait for. A real turn
+        # (including its name read) must still reject concurrent checked writes.
+        with self._hint_guard:
+            if self.lock.acquire(blocking=False):
+                if hint:
+                    self._hint_done = threading.Event()
+                return True
+            done = self._hint_done if group else None
+        if done is None:
+            return False
+        # Wait for this hint only, within its existing freshness window. Never
+        # reuse its marker or retry an exchange. The group verifies its own state.
+        remaining = min(.250, deadline - time.monotonic())
+        return (remaining > 0 and done.wait(remaining) and time.monotonic() < deadline
+                and self.lock.acquire(blocking=False))
+
     def probe_while_reading(self, read, target, *, elapsed=None, previous=None, require_marker=False):
         """Overlap independent identity checks on the enrolled private pipe."""
         # An identity hint is unusable without the matching private marker.
         # Ordinary callers still need the name rows when the pipe is busy.
-        if self.cli[-1] != NAMED_LAMP_RELEASE or not self.lock.acquire(blocking=False):
+        if self.cli[-1] != NAMED_LAMP_RELEASE or not self._claim_pipe(hint=require_marker):
             return (None, None) if require_marker else (read(target), None)
         try:
             if self.process is None or self.process.poll() is not None:
@@ -133,13 +152,19 @@ class NativeFieldProcess:
                 elapsed["both"] = round(1000 * (time.perf_counter() - started))
             return rows, marker
         finally:
-            self.lock.release()
+            with self._hint_guard:
+                self.lock.release()
+                if require_marker:
+                    self._hint_done.set()
+                    self._hint_done = None
 
     def run_command(self, command, *, input, capture_output, timeout, on_power_ack=None, gateway_probe=None,
                     checked_lamp=None, checked_group=None, on_group_partial=None):
         # A concurrent turn may use its original process *before* dispatch.
         # A dispatched operation is never retried after a missing reply.
-        if command[:len(self.cli)] != self.cli or not self.lock.acquire(blocking=False):
+        deadline = time.monotonic() + timeout if checked_group is not None else None
+        if command[:len(self.cli)] != self.cli or not self._claim_pipe(
+                group=checked_group is not None, deadline=deadline):
             if checked_lamp is not None or checked_group is not None:
                 # A one-shot command lacks the resident name verifier.
                 raise ValueError("Checked lamp requires its private worker")
@@ -183,10 +208,14 @@ class NativeFieldProcess:
                 frame = json.dumps(payload, ensure_ascii=False).encode() + b"\n"
             if checked_group is not None and len(frame) > 8192:
                 raise ValueError("Oversized signed group")
-            deadline = time.monotonic() + timeout
+            if deadline is None:
+                deadline = time.monotonic() + timeout
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(command, timeout)
             pending = self.io.submit(self.exchange, self.process, frame, marker)
             try:
-                result = pending.result(timeout)
+                result = pending.result(remaining)
                 if result is None:
                     # Only this signed group may yield one intermediate observation.
                     # Drain the original pipe, keeping the original deadline and send.
