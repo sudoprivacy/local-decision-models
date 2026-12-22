@@ -3,6 +3,7 @@
 import argparse
 import copy
 import gc
+import hashlib
 import hmac
 import json
 import logging
@@ -755,15 +756,22 @@ class Scorer:
             list(CHOICES),
         )
 
-    def request_purpose(self, text):
-        from home_room_request_purpose import scoped_request
+    def request_purpose(self, text, *, scene_title=False):
+        from home_room_request_purpose import purpose_question, scoped_request
 
         elapsed = 0
 
         def choose(state, question, options):
             nonlocal elapsed
-            selection, cost = self.choose(state, {"question": question, "options": list(options.values())},
-                                          list(options), require_full_input=True, purpose=True)
+            if scene_title and (state, question, options) == purpose_question(text):
+                # Score the original standalone question with the purpose adapter.
+                # A follow-up operation question must still take its normal path.
+                scores, cost = self.option_scores(((state, question, options),), "purpose", scene_title=True)
+                probabilities, = scores
+                selection = self.winning_action(probabilities, list(options), cost)
+            else:
+                selection, cost = self.choose(state, {"question": question, "options": list(options.values())},
+                                              list(options), require_full_input=True, purpose=True)
             elapsed += cost
             return selection, cost
 
@@ -1290,6 +1298,8 @@ class Handler(BaseHTTPRequestHandler):
         # (including a malformed one) discards the previous speculative score.
         pending = getattr(self.server, "pending_purpose", None)
         self.server.pending_purpose = None
+        title_hint = getattr(self.server, "title_hint", None)
+        self.server.title_hint = None
         try:
             length = int(self.headers.get("Content-Length", "0"))
             if not 0 < length <= MAX_ENVELOPE or self.headers.get_content_type() != "application/json":
@@ -1349,8 +1359,20 @@ class Handler(BaseHTTPRequestHandler):
                 ballot = options.get("purpose_ballot")
                 if result["action"] == "delegate" and ballot is not None and ballot.prepared is not None:
                     self.server.pending_purpose = ballot
+                # The next standalone purpose frame has no catalog or turn ID.
+                # This one-use hint can only select a decoder implementation.
+                # Never transfer a score, model decision or device context.
+                if (getattr(getattr(self.server.score, "args", None), "reuse_title_purpose", False)
+                        and result["action"] == "run_scene" and len(observation["scenes"]) == 1
+                        and result["scene_id"] == observation["scenes"][0]["id"]
+                        and text == observation["scenes"][0]["name"]):
+                    self.server.title_hint = time.monotonic() + 1, hashlib.sha256(text.encode()).digest()
             elif observation.get("request_purpose_only") is True:
-                result = self.server.score.request_purpose(text)
+                if (title_hint is not None and time.monotonic() < title_hint[0]
+                        and hashlib.sha256(text.encode()).digest() == title_hint[1]):
+                    result = self.server.score.request_purpose(text, scene_title=True)
+                else:
+                    result = self.server.score.request_purpose(text)
             elif "devices" in observation:
                 options = {}
                 if pending is not None and turn == pending.turn and "lamp_kelvin_choices" in observation:
@@ -1499,6 +1521,8 @@ def main():
                         help="Keep a first paired purpose checkpoint only after a matched lamp group result.")
     parser.add_argument("--reuse-scene-titles", action="store_true",
                         help="Reuse decoder activations on identical registered title questions.")
+    parser.add_argument("--reuse-title-purpose", action="store_true",
+                        help="Include the immediate standalone purpose question for a selected exact title.")
     parser.add_argument("--capture-repeated-layers", action="store_true",
                         help="Collect checkpoints for repeated ordered batches or requests already identified by the group scheduler.")
     parser.add_argument("--reuse-layers-for-eight-hours", action="store_true",
@@ -1583,6 +1607,8 @@ def main():
         parser.error("Group purpose staging requires joint group power, scene purpose and repeated capture")
     if args.reuse_scene_titles and not args.reuse_compact_layers:
         parser.error("--reuse-scene-titles requires --reuse-compact-layers")
+    if args.reuse_title_purpose and not (args.reuse_scene_titles and args.purpose_adapter):
+        parser.error("--reuse-title-purpose requires title reuse and a purpose adapter")
     if args.capture_repeated_layers and not args.reuse_early_layers:
         parser.error("Repeat admission requires early layer reuse")
     if args.reuse_layers_for_eight_hours and (not args.reuse_compact_layers or args.reuse_layers_for_hour):
@@ -1646,6 +1672,9 @@ def main():
         while True:
             server.handle_request()
             score.release_if_idle()
+            if getattr(server, "title_hint", None) is not None and (
+                    score.engine is None or time.monotonic() >= server.title_hint[0]):
+                server.title_hint = None
             if server.pending_purpose is not None and (
                     score.engine is None or time.monotonic() >= server.pending_purpose.deadline):
                 server.pending_purpose = None

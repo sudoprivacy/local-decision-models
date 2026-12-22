@@ -68,3 +68,101 @@ def test_name_review_still_requires_both_votes_on_repeat(monkeypatch, second):
     with pytest.raises(ValueError):
         scorer.review_scene_name("不要收工", frame)
     assert len(calls) == 2
+
+
+@pytest.mark.parametrize("choice", ["operate", "read", "rule", "hold", "tie"])
+def test_title_hint_scores_the_unchanged_standalone_question(monkeypatch, choice):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    from home_room_request_purpose import purpose_question
+
+    scorer = object.__new__(preview.Scorer)
+    calls = []
+    raw = "收工"
+    state, question, choices = purpose_question(raw)
+
+    def scores(specs, role, **options):
+        assert specs == ((state, question, choices),)
+        assert role == "purpose" and options == {"scene_title": True}
+        calls.append("score")
+        probs = ([1 / len(choices)] * len(choices) if choice == "tie"
+                 else [float(answer == choice) for answer in choices])
+        return iter([probs]), 7
+
+    def original(received, frame, actions, *, require_full_input, purpose):
+        assert received == state and require_full_input and purpose
+        operation = {"operate": "primary_on", "read": "primary_state"}[choice]
+        assert frame["question"] != question and operation in actions
+        calls.append("followup")
+        return operation, 9
+
+    scorer.option_scores, scorer.choose = scores, original
+    result = scorer.request_purpose(raw, scene_title=True)
+    followup = choice in ("operate", "read")
+    assert calls == (["score", "followup"] if followup else ["score"])
+    assert result["purpose"] == ("clarify" if choice == "tie" else choice)
+    assert result["operation"] == {"tie": "unsupported", "read": "primary_state",
+                                   "operate": "primary_on"}.get(choice, choice)
+    assert result["inference_ms"] == (16 if followup else 7)
+    assert result["executed"] is False
+
+
+@pytest.mark.parametrize("case", [
+    "match", "off", "expired", "typo", "space", "interposed", "unselected", "multiple", "wrong_id",
+])
+def test_title_hint_is_only_for_the_immediate_matching_purpose_post(monkeypatch, case):
+    import http.client
+    import json
+    from http.server import HTTPServer
+    from threading import Thread
+    from types import SimpleNamespace
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    seen = []
+    text = "收工"
+    catalog = {"revision": "7" * 64, "scenes": [{"id": "r1", "name": text, "description": "关灯"}]}
+    if case == "multiple":
+        catalog["scenes"].append({"id": "r2", "name": "上班", "description": "开灯"})
+
+    def purpose(raw, *, scene_title=False):
+        seen.append((raw, scene_title))
+        return {"purpose": "hold", "executed": False}
+
+    def registered(raw, frame):
+        assert frame == catalog
+        return {"action": "run_scene" if case != "unselected" else "delegate",
+                "scene_id": "r2" if case == "wrong_id" else "r1", "executed": False}
+
+    with HTTPServer(("127.0.0.1", 0), preview.Handler) as server:
+        server.authorization = b"Bearer test"
+        server.score = SimpleNamespace(args=SimpleNamespace(reuse_title_purpose=case != "off"),
+                                       registered_scene=registered, request_purpose=purpose)
+
+        def post(prefix, data, raw, status=200):
+            msg = [{"role": "system", "content": prefix + json.dumps(data)}, {"role": "user", "content": raw}]
+            conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+            server.timeout = 5
+            worker = Thread(target=server.handle_request)
+            worker.start()
+            try:
+                conn.request("POST", "/v1/chat/completions", json.dumps(dict(messages=msg, model=preview.MODEL)),
+                             {"Authorization": "Bearer test", "Content-Type": "application/json"})
+                response = conn.getresponse()
+                assert response.status == status
+                response.read()
+            finally:
+                conn.close()
+                worker.join(6)
+                assert not worker.is_alive()
+
+        requested = text + (" " if case == "space" else "")
+        post(preview.SCENE_CATALOG_PREFIX, catalog, requested)
+        if case == "expired":
+            server.title_hint = 0, server.title_hint[1]
+        if case == "interposed":
+            post(preview.REQUEST_PURPOSE_PREFIX, {"unexpected": True}, text, 400)
+        if case == "typo":
+            requested += "吗"
+        post(preview.REQUEST_PURPOSE_PREFIX, {}, requested)
+        post(preview.REQUEST_PURPOSE_PREFIX, {}, text)
+        assert seen == [(requested, case == "match"), (text, False)]
+        assert server.title_hint is None
