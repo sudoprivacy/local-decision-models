@@ -1,5 +1,6 @@
 """Synthetic room, real plugin and journal. No production approvals or hardware."""
 
+import asyncio
 import hashlib
 import importlib.util
 import json
@@ -59,6 +60,7 @@ class RepeatPowerTests(unittest.TestCase):
         self.initial = Mock(return_value=(self.room, dict(action="delegate", inference_ms=117)))
         self.score = Mock(return_value=self.advice)
         self.packet = Mock(side_effect=self.dispatch)
+        self.real_dispatch = self.app.dispatch_lamp_group
         self.final = Mock(side_effect=self.readback)
         self.second = Mock(side_effect=AssertionError("unexpected second score"))
         self.enterContext(patch.multiple(self.app, first_room_read=self.initial, score_initial_room=self.score,
@@ -101,6 +103,108 @@ class RepeatPowerTests(unittest.TestCase):
         self.packet.assert_called_once()
         self.final.assert_called_once()
         self.second.assert_not_called()
+
+    def http_turn(self, *, header="1", lost=False, broken_writer=False):
+        key = self.binding.with_suffix(".key")
+        key.write_bytes(b"synthetic-office-group-scoring-key")
+        self.policy.update(web_score_key_file=str(key), service_key="synthetic")
+        self.binding.write_text(json.dumps(self.policy))
+        self.file.write_text(json.dumps([self.batch.repeat_key(self.policy, self.plan, self.room)]))
+        self.packet.side_effect = self.real_dispatch
+        events = []
+
+        def progress(event):
+            if event == {"kind": "device_progress", "stage": "power_ack"}:
+                events.append("ack")
+                if broken_writer:
+                    raise BrokenPipeError
+
+        self.request.runtime = SimpleNamespace(stream_writer=progress)
+        with patch.object(self.app.http.client, "HTTPConnection") as connect:
+            conn = connect.return_value
+            response = conn.getresponse.return_value
+            response.status = 200
+            response.getheader.side_effect = lambda name: header if name == "X-Office-Power-Ack" else None
+
+            def read(size):
+                events.append("body")
+                if lost:
+                    raise ConnectionResetError
+                body = json.loads(conn.request.call_args.args[2])
+                rows = [dict(message=m["message"], lamp_name=m["name"], target_handle=m["handle"],
+                             environment="fixture", requested_power=True, model_action="turn_on",
+                             gateway_ack=True, power_after=True, executed=True, status="power_observed")
+                        for m in body["advice"]["members"]]
+                return json.dumps(dict(message=body["message"], status="verified", members=rows,
+                                       packet_acknowledged=True)).encode()
+
+            response.read.side_effect = read
+            meta = self.run_turn().response_metadata
+            conn.request.assert_called_once()
+            self.assertEqual(conn.request.call_args.args[3]["X-Office-Observe-Power"], "1")
+            conn.close.assert_called_once()
+        return events, meta
+
+    def test_packet_ack_progress_precedes_body_and_final_read(self):
+        events, meta = self.http_turn()
+        self.assertEqual(events, ["ack", "body"])
+        timing = meta["office_batch_timing"]
+        self.assertLessEqual(timing["group_dispatch_to_ack_ms"], timing["group_dispatch_ms"])
+        self.assertLessEqual(timing["group_ack_ms"], timing["total_ms"])
+        self.assertEqual(timing["verified_writes"], 2)
+        self.final.assert_called_once()
+
+    def test_old_service_without_header_does_not_generate_progress(self):
+        events, meta = self.http_turn(header=None)
+        self.assertEqual(events, ["body"])
+        self.assertNotIn("group_ack_ms", meta["office_batch_timing"])
+        self.assertEqual(meta["office_batch_timing"]["verified_writes"], 2)
+
+    def test_packet_ack_without_final_receipts_does_not_claim_execution(self):
+        events, meta = self.http_turn(lost=True)
+        self.assertEqual(events, ["ack", "body"])
+        self.assertEqual(meta["office_batch_timing"]["verified_writes"], 0)
+        self.assertEqual(meta["office_batch_readback"]["status"], "pending_reconciliation")
+        self.run_turn()
+        self.packet.assert_called_once()
+
+    def test_broken_progress_consumer_does_not_interrupt_final_read(self):
+        events, meta = self.http_turn(broken_writer=True)
+        self.assertEqual(events, ["ack", "body"])
+        self.assertEqual(meta["office_batch_timing"]["verified_writes"], 2)
+        self.final.assert_called_once()
+
+    def test_agent_wait_and_graph_gap_belong_to_one_message_and_control(self):
+        app = self.app
+        plugin = app.LampTurn()
+        control = object()
+        runtime = SimpleNamespace(control=control)
+        state = {"messages": [app.HumanMessage(content=self.raw, id="a")]}
+        request = SimpleNamespace(runtime=runtime, messages=state["messages"])
+
+        def response(*_):
+            reply = app.chat_reply("ok")
+            reply.result[0].response_metadata["office_room_timing"] = {"total_ms": 9}
+            return reply
+
+        async def check():
+            with patch.object(app, "route", response), patch.object(app, "_early_read") as early:
+                early.power_ticket.return_value = None
+                await plugin.abefore_agent(state, runtime)
+                self.assertIsNone(plugin._hook_mark((id(control), "b"), 0, consume=True))
+                self.assertIsNone(plugin._hook_mark((id(object()), "a"), 0, consume=True))
+                await plugin.abefore_model(state, runtime)
+                reply = await plugin.awrap_model_call(request, None)
+                metrics = reply.result[0].response_metadata["office_room_timing"]
+                self.assertEqual(metrics["total_ms"], 9)
+                for name in ("agent_hook_total_ms", "agent_read_start_ms", "agent_power_wait_ms",
+                             "agent_idle_cancel_ms", "agent_to_before_model_ms", "agent_to_wrapper_ms"):
+                    self.assertGreaterEqual(metrics[name], 0)
+                self.assertGreaterEqual(metrics["agent_to_wrapper_ms"], metrics["agent_to_before_model_ms"])
+                replay = await plugin.awrap_model_call(request, None)
+                self.assertEqual(replay.result[0].response_metadata["office_room_timing"], {"total_ms": 9})
+
+        asyncio.run(check())
 
     def test_different_words_approval_or_membership_do_not_override_review(self):
         self.run_turn(raw=self.raw + "再加吊灯")

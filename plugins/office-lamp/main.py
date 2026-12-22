@@ -1369,7 +1369,7 @@ def describe_batch_readback(report):
     return text
 
 
-def dispatch_lamp_group(policy, code, text, members, score):
+def dispatch_lamp_group(policy, code, text, members, score, *, on_ack=None):
     from .lamp_score_receipt import ROOM_LAMP_GOALS, ROOM_LAMP_GROUP, request_digest, sign, verify_lamp_group
     from .room_batch import LampGroupBlocked, LampGroupPending
 
@@ -1384,9 +1384,17 @@ def dispatch_lamp_group(policy, code, text, members, score):
     body = {"actor": policy["actor"], "thread": policy["thread"], "message": code, "text": text, "advice": signed}
     conn = http.client.HTTPConnection(policy["host"], policy["port"], timeout=45)
     try:
-        conn.request("POST", "/absolute-lamp-group", json.dumps(body, ensure_ascii=False).encode(),
-                     {"Authorization": "Bearer " + policy["service_key"], "Content-Type": "application/json"})
+        headers = {"Authorization": "Bearer " + policy["service_key"], "Content-Type": "application/json"}
+        if on_ack is not None:
+            headers["X-Office-Observe-Power"] = "1"
+        conn.request("POST", "/absolute-lamp-group", json.dumps(body, ensure_ascii=False).encode(), headers)
         response = conn.getresponse()
+        if on_ack is not None and response.status == 200 and response.getheader("X-Office-Power-Ack") == "1":
+            # Progress is advisory. Always validate the individual receipts below.
+            try:
+                on_ack()
+            except Exception:
+                pass
         raw = response.read(16385)
         if response.status != 200 or len(raw) > 16384:
             raise ValueError("Missing field group receipt")
@@ -1635,7 +1643,18 @@ def _execute_room_batch(request, policy, reference, history, plan, timing, start
                 earliest = datetime.fromisoformat(snapshot["observed_at"]) + timedelta(milliseconds=elapsed_ms)
                 if repeat is not None:
                     earliest = max(earliest, datetime.now(timezone.utc))
-                items = timed_call(timing, "group_dispatch_ms", dispatch_lamp_group, policy, code, employee_text,
+                dispatch = dispatch_lamp_group
+                if repeat is not None and callable(getattr(getattr(request, "runtime", None), "stream_writer", None)):
+                    dispatch_started = time.perf_counter()
+
+                    def report_packet():
+                        now = time.perf_counter()
+                        timing["group_ack_ms"] = round((now - started) * 1000)
+                        timing["group_dispatch_to_ack_ms"] = round((now - dispatch_started) * 1000)
+                        device_progress(request, "power_ack")
+
+                    dispatch = partial(dispatch, on_ack=report_packet)
+                items = timed_call(timing, "group_dispatch_ms", dispatch, policy, code, employee_text,
                                    members, group_score)
             except batch.LampGroupBlocked as blocked:
                 timing["field_group_status"] = "previous_power_unresolved"
@@ -4531,6 +4550,27 @@ class LampTurn(AgentMiddleware):
     def __init__(self, context=None):
         self.context = context
         self.power = power_delivery.DashboardPower()
+        self._hook_lock = threading.Lock()
+        self._hook_sample = None
+
+    @staticmethod
+    def _turn_key(control, messages):
+        last = messages[-1] if messages else None
+        if control is not None and isinstance(last, HumanMessage) and last.id:
+            return id(control), last.id
+
+    def _hook_mark(self, key, now, *, consume=False):
+        # At most one sample, no graph, message content or callback retained.
+        # Interleaved turns can lose a sample but cannot inherit each other's spans.
+        with self._hook_lock:
+            if key is None or not self._hook_sample or key != self._hook_sample[0]:
+                return None
+            _, ended, metrics = self._hook_sample
+            if consume:
+                self._hook_sample = None
+                metrics["agent_to_wrapper_ms"] = round((now - ended) * 1000)
+                return metrics
+            metrics.setdefault("agent_to_before_model_ms", round((now - ended) * 1000))
 
     def prepare_read_before_history(self, actor, thread, message, text, ref):
         if self.power.busy():
@@ -4544,11 +4584,28 @@ class LampTurn(AgentMiddleware):
         _early_read.start(self.context, state, runtime)
 
     async def abefore_agent(self, state, runtime):
+        wall = time.time_ns() // 1_000_000
+        started = time.perf_counter()
         await self.power.wait()
+        waited = time.perf_counter()
         _idle_collection.cancel_pending()
+        cancelled = time.perf_counter()
         _early_read.start(self.context, state, runtime)
+        ended = time.perf_counter()
+        key = self._turn_key(getattr(runtime, "control", None), state.get("messages"))
+        if key is not None:
+            metrics = {
+                "agent_hook_started_at_ms": wall,
+                "agent_hook_total_ms": round((ended - started) * 1000),
+                "agent_power_wait_ms": round((waited - started) * 1000),
+                "agent_idle_cancel_ms": round((cancelled - waited) * 1000),
+                "agent_read_start_ms": round((ended - cancelled) * 1000),
+            }
+            with self._hook_lock:
+                self._hook_sample = key, ended, metrics
 
     async def abefore_model(self, state, runtime):
+        self._hook_mark(self._turn_key(getattr(runtime, "control", None), state.get("messages")), time.perf_counter())
         await self.power.wait()
         # Hosts without the recall hook still get the original preparation.
         # If recall already started it, the occupied slot prevents a second read.
@@ -4572,11 +4629,17 @@ class LampTurn(AgentMiddleware):
 
     async def awrap_model_call(self, request, handler):
         control = getattr(getattr(request, "runtime", None), "control", None)
+        key = self._turn_key(control, getattr(request, "messages", None))
+        spans = self._hook_mark(key, time.perf_counter(), consume=True)
         try:
             await self.power.wait()
             result = await self.power.route(_early_read.power_ticket(control), route, request, self.context)
         finally:
             _early_read.discard(control)
+        if spans and isinstance(result, ModelResponse) and result.result:
+            timing = result.result[0].response_metadata.get("office_room_timing")
+            if isinstance(timing, dict):
+                timing.update(spans)
         if isinstance(result, office_booking.BookingTurn):
             return await office_booking.handle(result, request, self.context, runtime_config(request))
         if isinstance(result, ModelRequest):
