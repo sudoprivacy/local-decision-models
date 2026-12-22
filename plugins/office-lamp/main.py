@@ -1369,7 +1369,7 @@ def describe_batch_readback(report):
     return text
 
 
-def dispatch_lamp_group(policy, code, text, members, score, *, on_ack=None, observation=None):
+def dispatch_lamp_group(policy, code, text, members, score, *, on_ack=None, observation=None, on_partial=None):
     from .lamp_score_receipt import ROOM_LAMP_GOALS, ROOM_LAMP_GROUP, request_digest, sign, verify_lamp_group
     from .room_batch import LampGroupBlocked, LampGroupPending
 
@@ -1393,15 +1393,31 @@ def dispatch_lamp_group(policy, code, text, members, score, *, on_ack=None, obse
         headers = {"Authorization": "Bearer " + policy["service_key"], "Content-Type": "application/json"}
         if on_ack is not None:
             headers["X-Office-Observe-Power"] = "1"
+            if on_partial is not None:
+                headers["X-Office-Observe-Group"] = "1"
         conn.request("POST", "/absolute-lamp-group", json.dumps(body, ensure_ascii=False).encode(), headers)
         response = conn.getresponse()
-        if on_ack is not None and response.status == 200 and response.getheader("X-Office-Power-Ack") == "1":
+        acknowledged = on_ack is not None and response.status == 200 and response.getheader("X-Office-Power-Ack") == "1"
+        if acknowledged:
             # Progress is advisory. Always validate the individual receipts below.
             try:
                 on_ack()
             except Exception:
                 pass
-        raw = response.read(16385)
+        if (acknowledged and on_partial is not None
+                and response.getheader("Content-Type") == "application/x-ndjson"):
+            raw = response.readline(16385)
+            if raw == b'{"stage":"group_partial"}\n':
+                try:
+                    on_partial()
+                except Exception:
+                    pass
+                raw = response.readline(16385)
+            if not raw.endswith(b"\n") or response.read(1):
+                raise ValueError("Missing or ambiguous field group receipt")
+            raw = raw[:-1]
+        else:
+            raw = response.read(16385)
         if response.status != 200 or len(raw) > 16384:
             raise ValueError("Missing field group receipt")
         result = json.loads(raw)
@@ -1659,7 +1675,11 @@ def _execute_room_batch(request, policy, reference, history, plan, timing, start
                         timing["group_dispatch_to_ack_ms"] = round((now - dispatch_started) * 1000)
                         device_progress(request, "power_ack")
 
-                    dispatch = partial(dispatch, on_ack=report_packet)
+                    def report_partial():
+                        timing["group_partial_ms"] = round((time.perf_counter() - started) * 1000)
+                        device_progress(request, "group_partial")
+
+                    dispatch = partial(dispatch, on_ack=report_packet, on_partial=report_partial)
                     if _baseline_enabled(policy, group=True):
                         dispatch = partial(dispatch, observation=snapshot)
                 items = timed_call(timing, "group_dispatch_ms", dispatch, policy, code, employee_text,

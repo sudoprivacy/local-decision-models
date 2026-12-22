@@ -104,7 +104,7 @@ class RepeatPowerTests(unittest.TestCase):
         self.final.assert_called_once()
         self.second.assert_not_called()
 
-    def http_turn(self, *, header="1", lost=False, broken_writer=False, baseline=None):
+    def http_turn(self, *, header="1", lost=False, broken_writer=False, baseline=None, stream=None):
         key = self.binding.with_suffix(".key")
         key.write_bytes(b"synthetic-office-group-scoring-key")
         self.policy.update(web_score_key_file=str(key), service_key="synthetic")
@@ -124,6 +124,10 @@ class RepeatPowerTests(unittest.TestCase):
         events = []
 
         def progress(event):
+            if event == {"kind": "device_progress", "stage": "group_partial"}:
+                events.append("partial")
+                if broken_writer:
+                    raise BrokenPipeError
             if event == {"kind": "device_progress", "stage": "power_ack"}:
                 events.append("ack")
                 if broken_writer:
@@ -149,6 +153,19 @@ class RepeatPowerTests(unittest.TestCase):
                                        packet_acknowledged=True)).encode()
 
             response.read.side_effect = read
+            if stream is not None:
+                headers = {"X-Office-Power-Ack": header, "Content-Type": "application/x-ndjson"}
+                response.getheader.side_effect = headers.get
+                pending = list(stream)
+
+                def line(size):
+                    self.assertEqual(size, 16385)
+                    if pending:
+                        return pending.pop(0)
+                    return read(size) + b"\n"
+
+                response.readline.side_effect = line
+                response.read.side_effect = lambda size: b""
             meta = self.run_turn().response_metadata
             conn.request.assert_called_once()
             self.sent = json.loads(conn.request.call_args.args[2])
@@ -170,6 +187,43 @@ class RepeatPowerTests(unittest.TestCase):
         self.initial.assert_called_once()
         self.final.assert_called_once()
         self.card.assert_not_called()
+
+    def test_live_observation_does_not_replace_final_receipts(self):
+        events, meta = self.http_turn(stream=[b'{"stage":"group_partial"}\n'], baseline="enabled")
+        self.assertEqual(events, ["ack", "partial", "body"])
+        timing = meta["office_batch_timing"]
+        self.assertLessEqual(timing["group_ack_ms"], timing["group_partial_ms"])
+        self.assertLessEqual(timing["group_partial_ms"], timing["total_ms"])
+        self.assertEqual(timing["verified_writes"], 2)
+        self.assertEqual(meta["office_batch_readback"]["status"], "verified")
+        self.final.assert_called_once()
+
+    def test_no_partial_frame_for_simultaneous_completion(self):
+        events, meta = self.http_turn(stream=[])
+        self.assertEqual(events, ["ack", "body"])
+        self.assertNotIn("group_partial_ms", meta["office_batch_timing"])
+        self.assertEqual(meta["office_batch_readback"]["status"], "verified")
+
+    def test_partial_then_missing_final_never_retries(self):
+        events, meta = self.http_turn(stream=[b'{"stage":"group_partial"}\n'], lost=True)
+        self.assertEqual(events, ["ack", "partial", "body"])
+        self.assertEqual(meta["office_batch_timing"]["verified_writes"], 0)
+        self.assertEqual(meta["office_batch_readback"]["status"], "pending_reconciliation")
+        self.run_turn()
+        self.packet.assert_called_once()
+
+    def test_duplicate_partial_frame_is_not_a_receipt(self):
+        events, meta = self.http_turn(stream=[b'{"stage":"group_partial"}\n'] * 2)
+        self.assertEqual(events, ["ack", "partial"])
+        self.assertEqual(meta["office_batch_timing"]["verified_writes"], 0)
+        self.assertEqual(meta["office_batch_readback"]["status"], "pending_reconciliation")
+        self.packet.assert_called_once()
+
+    def test_disconnected_progress_keeps_final_read(self):
+        events, meta = self.http_turn(stream=[b'{"stage":"group_partial"}\n'], broken_writer=True)
+        self.assertEqual(events, ["ack", "partial", "body"])
+        self.assertEqual(meta["office_batch_readback"]["status"], "verified")
+        self.final.assert_called_once()
 
     def test_other_installation_keeps_the_original_double_read(self):
         self.http_turn(baseline="other")
