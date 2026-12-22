@@ -641,10 +641,15 @@ class RegisteredHistory(_MarkedHistory):
                 and p.stat().st_size == self._size and hashlib.sha256(p.read_bytes()).digest() == self._digest)
 
 
-def build_receipt_overlay(source: bytes) -> bytes:
+GROUP_HOST = "office-group-receipt-r2959"
+GROUP_RECEIPT_SHA = "df311e32cc6e3e8e7fe39d496af2c2b3dc3bbd5dec5c873a31b59216fb03b1e4"
+GROUP_READ_SHA = "013fc84f99086d5a03a457efd21625c7deef03c72b4a20104552b572371345c3"
+
+
+def build_receipt_overlay(source: bytes, *, group=False) -> bytes:
     """Only replace the pinned receipt's existing wait, preserving its timeout."""
     text = source.decode("utf-8").replace("\r\n", "\n")
-    if hashlib.sha256(text.encode()).hexdigest() != RECEIPT_SHA:
+    if hashlib.sha256(text.encode()).hexdigest() != (GROUP_RECEIPT_SHA if group else RECEIPT_SHA):
         raise ValueError("unverified office receipt module")
     arm = "        self.used = False"
     wait = "                    await asyncio.wait((result,), timeout=_RECEIPT_QUEUE_SECONDS)"
@@ -682,7 +687,7 @@ def build_receipt_overlay(source: bytes) -> bytes:
     return text.encode()
 
 
-def pilot_sources(releases):
+def pilot_sources(releases, *, group=False):
     """Rebuild both copies from the versions used by the pinned office launcher."""
     root = Path(releases)
     inputs = (
@@ -690,8 +695,8 @@ def pilot_sources(releases):
          root / "office-recall-r1366/packages/moss_memory/storage/backends/sqlite_checkpoint.py",
          build_checkpoint_overlay),
         ("octop.infra.agents.dashboard_receipt",
-         root / "office-projected-read-r2282/infra/agents/dashboard_receipt.py",
-         build_receipt_overlay),
+         root / (GROUP_HOST if group else "office-projected-read-r2282") / "infra/agents/dashboard_receipt.py",
+         lambda source: build_receipt_overlay(source, group=group)),
     )
     result = {}
     for name, origin, build in inputs:
@@ -707,7 +712,7 @@ def install_pilot(releases, staged, owner):
     return _install(releases, staged, owner)
 
 
-def _install(releases, staged, owner):
+def _install(releases, staged, owner, *, group=False):
     """Fresh single-worker startup only, before importing the app or accepting traffic.
 
     No search path survives startup. A verification failure aborts this candidate
@@ -723,7 +728,7 @@ def _install(releases, staged, owner):
     staged = Path(staged)
     if not sys.dont_write_bytecode or staged.resolve(strict=True) != staged:
         raise ValueError("unexpected office pilot runtime")
-    sources = pilot_sources(releases)
+    sources = pilot_sources(releases, group=group)
     if set(staged.iterdir()) != {staged / p.name for p, _ in sources.values()}:
         raise ValueError("unexpected office pilot files")
     for name, (origin, data) in sources.items():
@@ -785,7 +790,7 @@ def start_registered_pilot(releases, staged, marker, expires):
     return install_pilot(releases, staged, owner)
 
 
-def start_registered_history(releases, staged, marker):
+def start_registered_history(releases, staged, marker, *, group=False):
     """Activate an existing local setting without creating or modifying it."""
     selected = _dashboard(releases)
     if selected is None:
@@ -794,6 +799,8 @@ def start_registered_history(releases, staged, marker):
     owner = RegisteredHistory(scope, marker, binding_path, raw)
     if not owner._enabled():
         return False
+    if group:
+        return _install(releases, staged, owner, group=True)
     return _install(releases, staged, owner)
 
 
@@ -829,9 +836,39 @@ def build_history_launcher(source, helper_digest):
     return updated
 
 
-def stage_registered_history(releases, source, helper, digest):
+# Migrate the registered dashboard and its two history modules together. The
+# previous host, loader and registration stay intact for rollback.
+REGISTERED_LAUNCHER_SHA = "65d59e9bf113ce49989d5f68268db509ea7ffc279b12a8da13c1f064dc1fd3c2"
+REGISTERED_HELPER_SHA = "2e20780e1b9031fd1178316673da581643e0e3d10491001762d3e7d51976ef12"
+REGISTERED_READ_SHA = "5439380e12ae15c8550b20e89082aaf8c31b2887ff1b8418dd9762cc68379ed2"
+
+
+def build_group_launcher(source, digest):
+    """Advance exactly one pinned launcher without removing its other startup hooks."""
+    if hashlib.sha256(source).hexdigest() != REGISTERED_LAUNCHER_SHA:
+        raise ValueError("unverified registered launcher")
+    if (not isinstance(digest, str) or len(digest) != 64 or digest == REGISTERED_HELPER_SHA
+            or any(ch not in "0123456789abcdef" for ch in digest)):
+        raise ValueError("invalid group helper digest")
+    replacements = [
+        ("office-projected-read-r2282", GROUP_HOST),
+        (REGISTERED_READ_SHA, GROUP_READ_SHA),
+        (RECEIPT_SHA, GROUP_RECEIPT_SHA),
+        ("office-history-" + REGISTERED_HELPER_SHA[:16], "office-history-" + digest[:16]),
+        (REGISTERED_HELPER_SHA, digest),
+        ('_pair_dir / "modules", _pair_flag)', '_pair_dir / "modules", _pair_flag, group=True)'),
+    ]
+    for old, new in replacements:
+        if source.count(old.encode()) != 1:
+            raise ValueError("unexpected registered launcher layout")
+        source = source.replace(old.encode(), new.encode())
+    compile(source, "office-web.py", "exec")
+    return source
+
+
+def stage_registered_history(releases, source, helper, digest, *, group=False):
     """Stage immutable, versioned copies. The deployment owner switches the idle web service."""
-    updated = build_history_launcher(source, digest)
+    updated = (build_group_launcher if group else build_history_launcher)(source, digest)
     if hashlib.sha256(helper).hexdigest() != digest:
         raise ValueError("office history module changed")
     if releases.resolve(strict=True) != releases:
@@ -840,7 +877,19 @@ def stage_registered_history(releases, source, helper, digest):
     if selected is None:
         raise ValueError("no unique registered dashboard")
     scope, _, raw = selected
-    files = pilot_sources(releases)
+    if group:
+        # Never turn a missing or stale performance setting back on during upgrade.
+        prior = releases / ("office-history-" + REGISTERED_HELPER_SHA[:16])
+        marker = prior / "receipt-marker.txt"
+        entry = prior / "office_history_ready.py"
+        if (marker.resolve(strict=True) != marker or marker.read_bytes() != receipt_marker(scope, raw)
+                or entry.resolve(strict=True) != entry
+                or hashlib.sha256(entry.read_bytes()).hexdigest() != REGISTERED_HELPER_SHA):
+            raise ValueError("unverified prior registration")
+        read = releases / GROUP_HOST / "infra/agents/dashboard_read.py"
+        if read.resolve(strict=True) != read or hashlib.sha256(read.read_bytes()).hexdigest() != GROUP_READ_SHA:
+            raise ValueError("unverified group reader")
+    files = pilot_sources(releases, group=True) if group else pilot_sources(releases)
     root = releases / ("office-history-" + digest[:16])
     root.mkdir()
     modules = root / "modules"

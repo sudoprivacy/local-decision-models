@@ -702,8 +702,9 @@ def test_receipt_detachment_and_rebinding(sample, monkeypatch, prepare_pair):
 @pytest.mark.parametrize(("prepare_pair", "saved_ms", "expected_hits"), [
     (False, 0, 1), (True, 0, 0), (True, 225, 1),
 ])
+@pytest.mark.parametrize("group", [False, True])
 def test_receipt_wait_preserves_access_and_delivery_if_pinned_host_available(
-    sample, prepare_pair, saved_ms, expected_hits
+    sample, prepare_pair, saved_ms, expected_hits, group
 ):
     import asyncio
     import os
@@ -712,11 +713,11 @@ def test_receipt_wait_preserves_access_and_delivery_if_pinned_host_available(
     from types import ModuleType
     from types import SimpleNamespace as Obj
 
-    path = os.environ.get("LDM_OFFICE_RECEIPT_SOURCE")
+    path = os.environ.get("LDM_OFFICE_GROUP_RECEIPT_SOURCE" if group else "LDM_OFFICE_RECEIPT_SOURCE")
     if not path:
         pytest.skip("requires the matching office receipt source")
     rc = ModuleType("candidate_receipt")
-    exec(history.build_receipt_overlay(Path(path).read_bytes()), rc.__dict__)
+    exec(history.build_receipt_overlay(Path(path).read_bytes(), group=group), rc.__dict__)
 
     @asynccontextmanager
     async def lock(*_):
@@ -992,3 +993,76 @@ def test_registered_stage_pins_files_and_keeps_launcher_untouched(tmp_path, monk
         history.stage_registered_history(tmp_path, source, helper, digest)
     with pytest.raises(ValueError, match="unverified office launcher"):
         history.build_history_launcher(updated, digest)
+
+
+@pytest.mark.parametrize("case", ["valid", "stale_marker", "prior_changed", "reader_changed",
+                                  "extra_anchor", "old_launcher", "bad_digest"])
+def test_group_upgrade_keeps_previous_host_and_setting(tmp_path, monkeypatch, case):
+    import hashlib
+
+    def sha(v):
+        return hashlib.sha256(v).hexdigest()
+
+    old, helper, reader = b"original", b"candidate", b"reader"
+    old_id, new_id = sha(old), sha(helper)
+    monkeypatch.setattr(history, "REGISTERED_HELPER_SHA", old_id)
+    monkeypatch.setattr(history, "GROUP_READ_SHA", sha(reader))
+    root = tmp_path.resolve()
+    prior = root / ("office-history-" + old_id[:16])
+    prior.mkdir()
+    entry = prior / "office_history_ready.py"
+    entry.write_bytes(b"changed" if case == "prior_changed" else old)
+    flag = prior / "receipt-marker.txt"
+    raw = b"private-registration"
+    active = history.receipt_marker(_PILOT_SCOPE, raw)
+    flag.write_bytes(b"stale" if case == "stale_marker" else active)
+    before = (entry.read_bytes(), flag.read_bytes())
+    read = root / history.GROUP_HOST / "infra/agents/dashboard_read.py"
+    read.parent.mkdir(parents=True)
+    read.write_bytes(b"changed" if case == "reader_changed" else reader)
+    source = (
+        'host = "office-projected-read-r2282"\n'
+        f'pins = "{history.RECEIPT_SHA} {history.REGISTERED_READ_SHA}"\n'
+        f'path = "office-history-{old_id[:16]}"\n'
+        f'helper = "{old_id}"\n'
+        'start(releases, _pair_dir / "modules", _pair_flag)\n'
+    ).encode()
+    if case == "extra_anchor":
+        source += b"# office-projected-read-r2282\n"
+    if case != "old_launcher":
+        monkeypatch.setattr(history, "REGISTERED_LAUNCHER_SHA", sha(source))
+    monkeypatch.setattr(history, "_dashboard", lambda _: (_PILOT_SCOPE, None, raw))
+
+    def sources(releases, *, group):
+        assert releases == root and group is True
+        return {"handler": (Path("receipt.py"), b"fixture")}
+
+    monkeypatch.setattr(history, "pilot_sources", sources)
+    new_root = root / ("office-history-" + new_id[:16])
+    if case == "valid":
+        changed, marker = history.stage_registered_history(root, source, helper, new_id, group=True)
+        assert marker == new_root / "receipt-marker.txt" and marker.read_bytes() == active
+        assert (new_root / "modules/receipt.py").read_bytes() == b"fixture"
+        for term in [history.GROUP_HOST, history.GROUP_READ_SHA, history.GROUP_RECEIPT_SHA, new_id, "group=True"]:
+            assert term.encode() in changed
+        assert old_id.encode() not in changed and raw not in changed
+    else:
+        with pytest.raises(ValueError):
+            history.stage_registered_history(root, source, helper,
+                                             old_id if case == "bad_digest" else new_id, group=True)
+        assert not new_root.exists()
+    assert (entry.read_bytes(), flag.read_bytes()) == before
+
+
+def test_group_pin_does_not_enable_the_previous_module(monkeypatch):
+    import hashlib
+
+    body = (b"async def fake():\n        self.used = False\n        if True:\n"
+            b"                    await asyncio.wait((result,), timeout=_RECEIPT_QUEUE_SECONDS)\n"
+            b'        self._mark("history")\n')
+    monkeypatch.setattr(history, "GROUP_RECEIPT_SHA", hashlib.sha256(body).hexdigest())
+    with pytest.raises(ValueError, match="unverified"):
+        history.build_receipt_overlay(body)
+    assert b"self._history_owner.waiting" in history.build_receipt_overlay(body, group=True)
+    with pytest.raises(ValueError, match="unverified"):
+        history.build_receipt_overlay(body + b"\n", group=True)
