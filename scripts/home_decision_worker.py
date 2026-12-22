@@ -146,7 +146,7 @@ def review_flags(config):
             "gb10_causal_conv", "gb10_row_norms", "gb10_packed_columns", "joint_group_power", "joint_group_check",
             "reuse_early_layers", "reuse_staged_layers", "reuse_compact_layers", "reuse_layers_for_hour",
             "reuse_layers_for_eight_hours", "capture_repeated_layers", "joint_staged_family", "joint_whole_review",
-            "gb10_direct_inputs", "reuse_scene_titles")
+            "gb10_direct_inputs", "reuse_scene_titles", "stage_group_purpose")
     if not any(key in config for key in keys):
         return ["--batch-group-direction", "--defer-lamp-reference"] if legacy else []
     if "defer_group_reference" in config:
@@ -191,6 +191,10 @@ def review_flags(config):
     if config.get("gb10_packed_columns") and not (
             config.get("gb10_causal_conv") and config.get("gb10_row_norms")):
         raise ValueError("GB10 packed columns require causal convolution and row norms")
+    if config.get("stage_group_purpose") and not (
+            config.get("joint_group_power") and config.get("joint_scene_purpose")
+            and config.get("capture_repeated_layers")):
+        raise ValueError("Group purpose staging requires joint group power, scene purpose and repeated capture")
     if config.get("reuse_scene_titles") and not config.get("reuse_compact_layers"):
         raise ValueError("Scene title reuse requires compact layers")
     if config.get("gb10_direct_inputs") and not config.get("gb10_packed_columns"):

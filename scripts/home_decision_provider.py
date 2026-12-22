@@ -1356,6 +1356,9 @@ class Handler(BaseHTTPRequestHandler):
                 if pending is not None and turn == pending.turn and "lamp_kelvin_choices" in observation:
                     options["purpose_ballot"] = pending
                 result = self.server.score.observed_room(text, observation, **options)
+                if ("purpose_ballot" in options
+                        and getattr(getattr(self.server.score, "args", None), "stage_group_purpose", False)):
+                    pending.finish(result)
             elif "contact_closed" in observation:
                 result = self.server.score.observed_channel(text, observation)
             elif "device_kind" in observation:
@@ -1492,6 +1495,8 @@ def main():
                         help="Save only the final block input for paired reviews that need no attribution.")
     parser.add_argument("--reuse-layers-for-hour", action="store_true",
                         help="Allow exact activation reuse for one hour after insertion, in memory only.")
+    parser.add_argument("--stage-group-purpose", action="store_true",
+                        help="Keep a first paired purpose checkpoint only after a matched lamp group result.")
     parser.add_argument("--reuse-scene-titles", action="store_true",
                         help="Reuse decoder activations on identical registered title questions.")
     parser.add_argument("--capture-repeated-layers", action="store_true",
@@ -1573,6 +1578,9 @@ def main():
         parser.error("--batch-named-open requires --batch-kelvin-roles and --named-lamp-review")
     if args.joint_named_power and not (args.batch_named_open and args.relation_members and not args.defer_lamp_reference):
         parser.error("--joint-named-power requires named opening and full relation ballots")
+    if args.stage_group_purpose and not (
+            args.joint_group_power and args.joint_scene_purpose and args.capture_repeated_layers):
+        parser.error("Group purpose staging requires joint group power, scene purpose and repeated capture")
     if args.reuse_scene_titles and not args.reuse_compact_layers:
         parser.error("--reuse-scene-titles requires --reuse-compact-layers")
     if args.capture_repeated_layers and not args.reuse_early_layers:

@@ -36,6 +36,25 @@ class PurposeBallot:
         self.turn = turn
         self.deadline = 0
         self.prepared = None
+        self.staged = None
+        self.matched = False
+
+    def stage(self, slot):
+        # Only a completed first pass can follow this one-shot ballot. Keep
+        # neither the module nor the original prompts alive through the slot.
+        if slot.candidate is not None and slot.eligible and slot.seen == slot.expected:
+            self.staged = (weakref.ref(slot.store), slot.store.signature, slot.key, slot.candidate)
+
+    def finish(self, advice):
+        staged, self.staged = self.staged, None
+        if (not staged or not self.matched or time.monotonic() >= self.deadline
+                or advice.get("target") != "group" or advice.get("action") not in ("turn_on", "turn_off")
+                or advice.get("executed") is not False or len(advice.get("members") or ()) < 2):
+            return
+        ref, signature, key, candidate = staged
+        store = ref()
+        if store is not None and store.signature == signature:
+            store.insert(key, candidate)
 
     def run(self, scorer, rows, score):
         from home_lamp_layer_review import capture_review
@@ -59,8 +78,11 @@ class PurposeBallot:
                 stack.enter_context(capture_one(features, text, tokenizer))
                 stack.enter_context(capture_review(model, layers, features, text, tokenizer, paired=True))
                 stack.enter_context(capture_lamp_object(text, tokenizer, mentions))
+                extra = {}
+                if getattr(getattr(scorer, "args", None), "stage_group_purpose", False):
+                    extra["stage"] = self.stage
                 choice, scenes, _ = _score_roles(scorer.engine, scorer.room_adapters, specs, rows, score,
-                                                  ("purpose", "scene_intent"))
+                                                  ("purpose", "scene_intent"), **extra)
         finally:
             if not paired:
                 scorer.room_adapters.select("scene_intent")
@@ -86,7 +108,9 @@ class PurposeBallot:
         review.layers.extend(layers)
         mentions.append((text, *mention))
         # Keep ties and validation at the original decision point. The scene paid for the forward.
-        return scorer.winning_action(option_probabilities(response), list(spec[2]), 0), 0
+        action = scorer.winning_action(option_probabilities(response), list(spec[2]), 0)
+        self.matched = True
+        return action, 0
 
 
 class NamedBallot:
@@ -1037,7 +1061,7 @@ class _LayerPass:
 
 
 @contextmanager
-def _layer_pass(adapters, blocks, roles, batches, observed):
+def _layer_pass(adapters, blocks, roles, batches, observed, *, stage=None):
     store = getattr(adapters, "layer_reuse", None)
     if store is None or observed is None:
         yield None
@@ -1050,7 +1074,10 @@ def _layer_pass(adapters, blocks, roles, batches, observed):
         handle.remove()
     # The enclosing call validates both ordered readouts and every mask
     # before committing anything. An exception discards this candidate.
-    slot.commit()
+    if stage is None:
+        slot.commit()
+    else:
+        stage(slot)
 
 
 def score_title_rows(engine, adapters, rows, score, name):
@@ -1107,7 +1134,8 @@ def score_title_rows(engine, adapters, rows, score, name):
         _exclusive.release()
 
 
-def _score_roles(engine, adapters, first_rows, other_rows, score, names, *, scheduled_repeat=False):
+def _score_roles(engine, adapters, first_rows, other_rows, score, names, *, scheduled_repeat=False,
+                 stage=None):
     import torch
 
     first_role, second_role = names
@@ -1123,14 +1151,20 @@ def _score_roles(engine, adapters, first_rows, other_rows, score, names, *, sche
         store = getattr(adapters, "layer_reuse", None)
         batches = (first_rows, other_rows)
         capture = store is not None and store.collect(names, batches, scheduled_repeat=scheduled_repeat)
-        observed = [] if capture else None
+        # A later, matched room request decides whether this first encounter
+        # was a group operation. Existing repeats keep normal cache admission.
+        if stage is not None and names != ("purpose", "scene_intent"):
+            raise ValueError("only a paired purpose ballot can defer capture")
+        if capture or store is None:
+            stage = None
+        observed = [] if capture or stage is not None else None
         roles = _paired_layers(model, blocks, first_role, second_role, observed=observed)
 
         def direction():
             with _second_readout(torch, adapters, first_role, second_role):
                 return score(engine, other_rows)[0]
 
-        with _layer_pass(adapters, blocks, names, batches, observed) as reuse:
+        with _layer_pass(adapters, blocks, names, batches, observed, stage=stage) as reuse:
             first, second = _interleave(
                 torch, blocks, roles, lambda: score(engine, first_rows)[0], direction, timeout=6, names=names,
                 gdn_mask=getattr(adapters, "gdn_mask", None),

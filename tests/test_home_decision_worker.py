@@ -107,6 +107,13 @@ def test_joint_groups_require_resident_paired_roles_and_direction():
                                       "--joint-staged-family", "--joint-whole-review"]
     assert review_flags(dict(combined, reuse_scene_titles=True)) == [*review_flags(combined), "--reuse-scene-titles"]
     assert review_flags(dict(combined, reuse_scene_titles=False)) == review_flags(combined)
+    repeated = dict(combined, capture_repeated_layers=True, reuse_scene_titles=True)
+    assert review_flags(dict(repeated, stage_group_purpose=True)) == [
+        *review_flags(repeated), "--stage-group-purpose"]
+    with pytest.raises(ValueError, match="Group purpose"):
+        review_flags(dict(combined, stage_group_purpose=True))
+    with pytest.raises(ValueError, match="booleans"):
+        review_flags(dict(repeated, stage_group_purpose=1))
     with pytest.raises(ValueError, match="compact layers"):
         review_flags(dict(whole, reuse_scene_titles=True))
     with pytest.raises(ValueError, match="booleans"):

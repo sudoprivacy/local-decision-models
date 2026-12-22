@@ -51,6 +51,7 @@ def test_purpose_consumption_is_exact_and_single_use(change, monkeypatch):
             item.consume(*args)
     elif change == "none":
         assert item.consume(*args) == (next(iter(options)), 0)
+        assert item.matched
         assert features == ["f"] and review.layers == [16, 24, "f"]
         assert mentions == [(text, "offsets", "units")]
         scorer.room_adapters.select.assert_called_once_with("purpose")
@@ -84,7 +85,8 @@ def post(server, prefix, payload, turn, text="帮我开灯", *, authenticated=Tr
 
 @pytest.mark.parametrize("case", ["same", "new", "missing", "bad", "interrupted", "off",
                                   "named", "other_schema", "clarify", "run_scene"])
-def test_authenticated_split_turn_only_for_delegated_device_frame(case):
+@pytest.mark.parametrize("stage", [False, True])
+def test_authenticated_split_turn_only_for_delegated_device_frame(case, stage):
     offered = []
     received = []
 
@@ -93,6 +95,7 @@ def test_authenticated_split_turn_only_for_delegated_device_frame(case):
         offered.append(purpose_ballot)
         if purpose_ballot is not None:
             purpose_ballot.prepared = object()
+            purpose_ballot.finish = Mock()
         return {"action": case if case in ("clarify", "run_scene") else "delegate"}
 
     def room(raw, data, *, purpose_ballot=None):
@@ -101,7 +104,8 @@ def test_authenticated_split_turn_only_for_delegated_device_frame(case):
         return {"action": "read"}
 
     server = SimpleNamespace(authorization=b"Bearer test", joint_scene_purpose=case != "off",
-                             score=SimpleNamespace(registered_scene=scene, observed_room=room))
+                             score=SimpleNamespace(registered_scene=scene, observed_room=room,
+                                                   args=SimpleNamespace(stage_group_purpose=stage)))
     catalog = dict(revision="e" * 64, scenes=[dict(name="午休", id="rest", description="遮光")])
     raw = "运行午休" if case == "named" else "帮我开灯"
     turn = {"missing": None, "bad": "not-a-nonce"}.get(case, "a" * 32)
@@ -124,3 +128,50 @@ def test_authenticated_split_turn_only_for_delegated_device_frame(case):
     assert post(server, prefix, snapshot, "b" * 32 if case == "new" else turn, raw) == 200
     assert post(server, prefix, snapshot, turn, raw) == 200
     assert received == [offered[0] if case == "same" else None, None]
+    if offered[0] is not None:
+        if stage and case == "same":
+            offered[0].finish.assert_called_once_with({"action": "read"})
+        else:
+            offered[0].finish.assert_not_called()
+
+
+@pytest.mark.parametrize("change", [
+    "none", "late", "missing", "wrong_owner", "executed", "single", "one_member", "tie", "same_key_new_model",
+    "incomplete", "veto", "partial", "store_gone",
+])
+def test_only_complete_matched_group_can_publish_a_first_purpose(change):
+    ballot = joint.PurposeBallot("1" * 32)
+    store = Mock()
+    store.signature = ("weights", 4)
+    slot = SimpleNamespace(store=store, eligible=change != "veto", expected=2,
+                           seen=1 if change == "partial" else 2, key=b"key",
+                           candidate=None if change == "incomplete" else (17, 18))
+    ballot.stage(slot)
+    if change == "same_key_new_model":
+        store.signature = ("weights", 5)
+    if change == "store_gone":
+        import gc
+
+        del store, slot
+        gc.collect()
+        assert ballot.staged[0]() is None
+    ballot.deadline = time.monotonic() + (-1 if change == "late" else 2)
+    ballot.matched = change != "wrong_owner"
+    result = dict(action="turn_off", target="group", members=["a", "b"], executed=False)
+    if change == "executed":
+        result["executed"] = True
+    if change == "single":
+        result["target"] = "a"
+    if change == "one_member":
+        result["members"] = ["a"]
+    if change == "tie":
+        result["action"] = "clarify"
+    if change == "missing":
+        del result["executed"]
+    ballot.finish(result)
+    assert ballot.staged is None
+    ballot.finish(dict(action="turn_on", target="group", members=["a", "b"], executed=False))
+    if change == "none":
+        store.insert.assert_called_once_with(b"key", (17, 18))
+    elif change != "store_gone":
+        store.insert.assert_not_called()
