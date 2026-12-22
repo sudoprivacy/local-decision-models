@@ -485,12 +485,65 @@ class EarlyReadTests(unittest.IsolatedAsyncioTestCase):
         self.send.assert_not_called()
         self.score.assert_called_once()
 
+    def test_uncovered_read_excludes_parallel_vote_and_late_consumer(self):
+        for room, scene, joined, expected in (
+            (67, 195, 180, 0), (658, 195, 233, 425), (658, 195, 120, 463),
+            (611, 150, 712, 0), (192, 192, 0, 0), (310, 190, 310, 0),
+        ):
+            result = {}
+            self.mod._record_room_wait(result, {"room_ready_ms": room, "scene_ready_ms": scene},
+                                       joined_after=joined / 1000)
+            self.assertEqual(result, {"room_wait_ms": expected})
+        for incomplete in ({"room_ready_ms": 100}, {"scene_ready_ms": 211}, {}):
+            result = {}
+            self.mod._record_room_wait(result, incomplete, joined_after=0)
+            self.assertFalse(result)
+
+    def test_inline_timing_ends_at_read_not_notice_and_omits_missing_observations(self):
+        p = self.mod
+        local = threading.local()
+        def now():
+            return getattr(local, "t", 0.0)
+
+        def observation(*args, **kwargs):
+            local.t = .480
+            return {"devices": [{"label": "test"}]}
+
+        def vote(*args, **kwargs):
+            local.t = .190
+            return {"action": "delegate"}
+
+        def notice(snapshot):
+            local.t = .840
+
+        with (patch.object(p, "time", SimpleNamespace(perf_counter=now)),
+              patch.object(p, "_parallel_read", return_value=True)):
+            self.read.side_effect = observation
+            self.vote.side_effect = vote
+            metrics = {}
+            p.first_room_read(self.req, self.policy, "查看", metrics, {}, with_history=True, on_read=notice)
+            self.assertEqual(metrics["room_ready_ms"], 480)
+            self.assertEqual(metrics["scene_ready_ms"], 190)
+            self.assertEqual(metrics["room_wait_ms"], 290)
+            self.read.side_effect = lambda *a, **kw: "unavailable"
+            metrics = {}
+            p.first_room_read(self.req, self.policy, "查看", metrics, {}, with_history=True)
+            self.assertNotIn("room_ready_ms", metrics)
+            self.assertNotIn("room_wait_ms", metrics)
+            self.assertEqual(self.read.call_count, 2)
+            self.assertEqual(self.vote.call_count, 2)
+            self.send.assert_not_called()
+
     async def test_real_graph_consumes_exactly_one_read_and_vote(self):
         graph = create_agent(self.model, middleware=[self.mw])
         result = await graph.ainvoke(self.state, {"configurable": self.cfg})
         reply = result["messages"][-1]
         self.assertIn("desk", reply.content)
-        self.assertIn("early_overlap_ms", reply.response_metadata["office_room_timing"])
+        metrics = reply.response_metadata["office_room_timing"]
+        self.assertIn("early_overlap_ms", metrics)
+        self.assertGreaterEqual(metrics["room_wait_ms"], 0)
+        self.assertLessEqual(metrics["room_wait_ms"], max(0, metrics["room_ready_ms"] - metrics["scene_ready_ms"]))
+        self.assertNotIn("room_wait_ms", reply.content)
         self.read.assert_called_once()
         self.vote.assert_called_once()
         self.score.assert_called_once()

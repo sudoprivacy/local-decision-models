@@ -2319,7 +2319,8 @@ def _prepare_read(context, actor, thread, message, text, ref, observed, history_
         # The authenticated consumer, never this worker, owns the live stream.
         observed.set_result((policy, request.model, text, snapshot, time.perf_counter()))
 
-    pair = first_room_read(request, policy, text, timings, server, with_history=True, on_read=notice)
+    pair = first_room_read(request, policy, text, timings, server, with_history=True,
+                           on_read=notice, prepared_at=started)
     return policy, request.model, text, pair, timings, server, started, time.perf_counter()
 
 
@@ -2986,6 +2987,7 @@ class _EarlyRead:
         if identity_started is not None:
             timings["graph_identity_lead_ms"] = round(1000 * (joined - identity_started))
         timings.update(costs)
+        _record_room_wait(timings, costs, joined_after=joined - started)
         server_ms.update(server)
         timings["early_overlap_ms"] = round(1000 * max(0, min(joined, finished) - started))
         timings["early_join_ms"] = round(1000 * (time.perf_counter() - joined))
@@ -2997,17 +2999,31 @@ class _EarlyRead:
 _early_read = _EarlyRead()
 
 
-def first_room_read(request, policy, text, timings, server_ms, *, with_history, on_read=None):
+def _record_room_wait(timings, costs, *, joined_after):
+    """Elapsed read tail after both the scene vote and this consumer were ready.
+
+    The offsets share one process clock. Do not count a callback, thread-pool
+    cleanup, or time the consumer spent preparing the employee turn.
+    """
+    ready, scene = costs.get("room_ready_ms"), costs.get("scene_ready_ms")
+    if type(ready) is int and type(scene) is int:
+        timings["room_wait_ms"] = max(0, ready - max(scene, round(1000 * joined_after)))
+
+
+def first_room_read(request, policy, text, timings, server_ms, *, with_history, on_read=None, prepared_at=None):
     # LangGraph looks up the current graph namespace when publishing an event.
     # A pool worker has no such context. Carry it only for the notification.
     progress_context = copy_context()
+    ready = None
 
     def read():
+        nonlocal ready
         snapshot = timed_call(timings, "room_read", read_status, policy, room=True,
                               room_properties=True, timing_out=server_ms)
         # The room observation is independent of the scene vote. Report only
         # that observation, even if the model is still deciding what to do.
         if isinstance(snapshot, dict) and snapshot.get("devices"):
+            ready = time.perf_counter()
             if on_read is None:
                 progress_context.run(device_progress, request, "state_read")
             else:
@@ -3022,12 +3038,20 @@ def first_room_read(request, policy, text, timings, server_ms, *, with_history, 
     # The worker may publish a read notification but cannot issue a command.
     # Keep LangGraph's model call and cancellation context on its original thread.
     with ThreadPoolExecutor(max_workers=1) as pool:
+        origin = time.perf_counter() if prepared_at is None else prepared_at
         pending = pool.submit(read)
         # Older servers require exactly the original observation fields. Enable
         # paired scoring only on a qualified installation or in a bounded trial.
         extra = {"paired": True} if _history_read_mode(policy, paired_only=True) else {}
         vote = timed_call(timings, "scene_catalog", initial_scene_vote, request, text, catalog, **extra)
-        return pending.result(), vote
+        scene_ready = time.perf_counter()
+        snapshot = pending.result()
+        if ready is not None and timings is not None:
+            timings["room_ready_ms"] = round(1000 * (ready - origin))
+            timings["scene_ready_ms"] = round(1000 * (scene_ready - origin))
+            if prepared_at is None:
+                _record_room_wait(timings, timings, joined_after=0)
+        return snapshot, vote
 
 
 def score_initial_room(request, snapshot, text, vote, *, require_groups, events, latest, legacy_writer, **context):

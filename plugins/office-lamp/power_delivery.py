@@ -63,6 +63,7 @@ def acknowledge(policy, message, name, binding, goal, *, timings=None):
         turn.costs = {
             k: timings[k] for k in (
                 "room_read", "scene_catalog", "room_model", "graph_read_lead_ms",
+                "room_ready_ms", "scene_ready_ms", "room_wait_ms",
                 "advice_overlap_ms", "early_join_ms", "prepared_wait_ms",
                 "after_scene_ms", "early_history_score", "score_before_graph",
                 "score_context_ms", "score_context_hidden_ms", "control_to_ack", "graph_identity_lead_ms",
