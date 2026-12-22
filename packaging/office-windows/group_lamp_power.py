@@ -72,8 +72,10 @@ def _members(request):
     return members
 
 
-def _observe(field, reader, policies, *, initial=False, after_write=False):
+def _observe(field, reader, policies, *, initial=False, after_write=False, check_group=None):
     sample = RoomSample(reader, initial=initial, after_write=after_write)
+    if check_group is not None:
+        check_group(sample, policies)
     states = []
     for policy in policies:
         try:
@@ -83,7 +85,8 @@ def _observe(field, reader, policies, *, initial=False, after_write=False):
     return states
 
 
-def set_group_power(field, token, request, offsets, enrollment_active, *, late_scope=None, on_power_ack=None):
+def set_group_power(field, token, request, offsets, enrollment_active, *, late_scope=None, on_power_ack=None,
+                    check_group=None):
     entered = time.monotonic()
     members = _members(request)
     group = request["group"]
@@ -109,12 +112,16 @@ def set_group_power(field, token, request, offsets, enrollment_active, *, late_s
         if stored:
             if fingerprint != stored["fingerprint"]:
                 raise ValueError("Group belongs to another decision")
+            if check_group is not None:
+                # Replay still requires current identity, not the old pre-write power.
+                check_group(RoomSample(field._reader(policies[0]), initial=True), policies)
             if stored["receipt"]:
                 return json.loads(stored["receipt"])
             return {"status": "pending_reconciliation", "group": group, "members": []}
 
         reader = field._reader(policies[0])
-        initial = _observe(field, reader, policies, initial=True)
+        initial = _observe(field, reader, policies, initial=True, check_group=check_group)
+        sampled = time.monotonic()
         if any(state is None or state.power is not member["before"] for state, member in zip(initial, members)):
             raise ValueError("Member state changed after scoring")
         with db:
@@ -135,7 +142,7 @@ def set_group_power(field, token, request, offsets, enrollment_active, *, late_s
                 if trial[0] is not None:
                     nodes.append({"id": policy.node_id, "nt": 2, "set": {"p": goal}})
                     db.execute("UPDATE trials SET phase='applying', attempts=1 WHERE id=?", (trial[0],))
-            if _observe(field, reader, policies) != initial or authorize() != policies:
+            if _observe(field, reader, policies, check_group=check_group) != initial or authorize() != policies:
                 raise ValueError("Group changed before dispatch")
 
         ack = None
@@ -144,6 +151,8 @@ def set_group_power(field, token, request, offsets, enrollment_active, *, late_s
         # reply and the observation of a matching member have separate clocks.
         timing = {}
         if nodes:
+            if check_group is not None:
+                timing["shared_names_and_initial_ms"] = round((sampled - entered) * 1000)
             sending = time.monotonic()
             timing["before_send_ms"] = round((sending - entered) * 1000)
             try:

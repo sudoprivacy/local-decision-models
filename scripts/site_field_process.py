@@ -1,5 +1,6 @@
 """Single native field executor behind the enrolled turn service's private pipes."""
 
+import hashlib
 import json
 import secrets
 import subprocess
@@ -130,11 +131,11 @@ class NativeFieldProcess:
             self.lock.release()
 
     def run_command(self, command, *, input, capture_output, timeout, on_power_ack=None, gateway_probe=None,
-                    checked_lamp=None):
+                    checked_lamp=None, checked_group=None):
         # A concurrent turn may use its original process *before* dispatch.
         # A dispatched operation is never retried after a missing reply.
         if command[:len(self.cli)] != self.cli or not self.lock.acquire(blocking=False):
-            if checked_lamp is not None:
+            if checked_lamp is not None or checked_group is not None:
                 # A one-shot command lacks the resident name verifier.
                 raise ValueError("Checked lamp requires its private worker")
             return subprocess.run(command, input=input, capture_output=capture_output, timeout=timeout)
@@ -153,11 +154,21 @@ class NativeFieldProcess:
                 # must fail before seeing any executable arguments.
                 payload["checked_args"] = payload.pop("args")
                 payload["checked_lamp"] = checked_lamp
+            if checked_group is not None:
+                if (self.cli[-1] != NAMED_LAMP_RELEASE or checked_lamp is not None or gateway_probe is not None
+                        or len(args) != 3 or args[0] != "set-group-power"):
+                    raise ValueError("Invalid signed group transport")
+                # An old executor cannot dispatch this frame. The new one must
+                # independently reconstruct and match all arguments first.
+                payload["group_digest"] = hashlib.sha256(json.dumps(payload.pop("args")).encode()).hexdigest()
+                payload["checked_group"] = checked_group
             marker = None
             observes_power = args[-5:-4] == ["set-power"] or (len(args) == 3 and args[0] == "set-group-power")
             if on_power_ack is not None and observes_power and self.cli[-1] == NAMED_LAMP_RELEASE:
                 marker = payload["observe_power"] = secrets.token_hex(16)
-            frame = json.dumps(payload).encode() + b"\n"
+            frame = json.dumps(payload, ensure_ascii=checked_group is None).encode() + b"\n"
+            if checked_group is not None and len(frame) > 8192:
+                raise ValueError("Oversized signed group")
             deadline = time.monotonic() + timeout
             pending = self.io.submit(self.exchange, self.process, frame, marker)
             try:

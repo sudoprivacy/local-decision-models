@@ -1556,10 +1556,11 @@ def test_http_group_progress_precedes_verified_body(lamp_group, baseline_bridge,
     from site_lamp_status import named_lamps
     from site_lamp_turn import device
 
-    server, _, gw, _ = baseline_bridge
+    server, _, gw, events = baseline_bridge
     _, lamps, payload, _, _, _ = lamp_group
     server.call_device = partial(device, run_command=server.field_worker.run_command)
-    server.read_named_lamps = lambda c: named_lamps(c, reader=gw.reader())
+    if not observe:
+        server.read_named_lamps = lambda c: named_lamps(c, reader=gw.reader())
     release = threading.Event()
     respond = gw.respond
 
@@ -1585,6 +1586,84 @@ def test_http_group_progress_precedes_verified_body(lamp_group, baseline_bridge,
         assert len(result["members"]) == len(lamps) == 4
         assert all(m["executed"] for m in result["members"])
         assert gw.mock_commands_sent == 1
+    before = [method for method, _ in events]
+    before = before[:before.index("gateway_set.prop")]
+    assert before.count("gateway_get.node") == before.count("gateway_get.topology") == (2 if observe else 3)
+
+
+def _post_resident_group(server, body):
+    import http.client
+    with contextlib.closing(http.client.HTTPConnection(*server.server_address, timeout=8)) as conn:
+        conn.request("POST", "/absolute-lamp-group", json.dumps(body).encode(), {
+            "Authorization": "Bearer test-service", "Content-Type": "application/json", "X-Office-Observe-Power": "1"})
+        response = conn.getresponse()
+        raw = response.read()
+        return response.status, response.getheader("X-Office-Power-Ack"), json.loads(raw) if response.status == 200 else {}
+
+
+@pytest.mark.parametrize("fault", ["rename", "duplicate", "offline", "late_rename", "late_power", "signature",
+                                    "mismatched_args", "busy"])
+def test_group_joint_observation_never_weakens_live_checks(lamp_group, baseline_bridge, monkeypatch, fault):
+    server, _, gateway, events = baseline_bridge
+    _, lamps, payload, _, _, directory = lamp_group
+    body = payload("verify", True)
+    if fault == "rename":
+        lamps[-1]["n"] = "另一盏"
+    elif fault == "duplicate":
+        lamps[-1]["n"] = lamps[0]["n"]
+    elif fault == "offline":
+        lamps[-1]["o"] = False
+    elif fault in ("late_power", "late_rename"):
+        answer = gateway.respond
+        def changed(frame):
+            if len(events) == 2:
+                if fault == "late_power":
+                    lamps[-1]["params"]["p"] = True
+                else:
+                    lamps[-1]["n"] = "换了名字"
+            return answer(frame)
+        monkeypatch.setattr(gateway, "respond", changed)
+    else:
+        run = server.field_worker.run_command
+        def changed(command, **kwargs):
+            if fault == "busy":
+                with server.field_worker.lock:
+                    return run(command, **kwargs)
+            if fault == "signature":
+                kwargs["checked_group"]["advice"]["members"][1]["name"] = "篡改"
+            else:
+                command[-1] = str(int(command[-1]) + 1)
+            return run(command, **kwargs)
+        monkeypatch.setattr(server.field_worker, "run_command", changed)
+    status, ack, result = _post_resident_group(server, body)
+    assert ack is None and gateway.mock_commands_sent == 0
+    if fault in ("late_power", "busy"):
+        assert status == 200 and result["status"] == "pending_reconciliation"
+    else:
+        assert status == 403
+    if fault.startswith("late_"):
+        assert len(events) == 4
+    if fault in ("signature", "mismatched_args", "busy"):
+        assert not events
+    db_file = directory / "state/trials.sqlite"
+    if db_file.is_file():
+        with sqlite3.connect(db_file) as db:
+            assert db.execute("SELECT count(*) FROM lamp_power_groups").fetchone()[0] == 0
+            assert db.execute("SELECT count(*) FROM trials").fetchone()[0] == 0
+
+
+def test_joint_group_replay_still_requires_live_names(lamp_group, baseline_bridge):
+    server, _, gw, events = baseline_bridge
+    _, lamps, payload, _, _, _ = lamp_group
+    body = payload("replay", [True, False, True, False])
+    status, ack, result = _post_resident_group(server, body)
+    assert (status, ack, result["status"]) == (200, "1", "verified")
+    events.clear()
+    assert _post_resident_group(server, body) == (200, None, result)
+    assert sorted(method for method, _ in events) == ["gateway_get.node", "gateway_get.topology"]
+    lamps[0]["n"] = "另一盏"
+    assert _post_resident_group(server, body) == (403, None, {})
+    assert gw.mock_commands_sent == 1
 
 
 def baseline_request(cfg, gw, msg, goal):

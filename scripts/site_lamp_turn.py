@@ -819,10 +819,10 @@ def absolute_field_receipt(local, receipt, before, goal, field):
     return {**receipt, "status": "pending_reconciliation", "executed": None}
 
 
-def absolute_lamp_group_turn(config, request, call_device, still_enrolled, read=None):
+def signed_group_plan(config, request, still_enrolled):
+    """Derive the same private command on both sides of the resident pipe."""
     from lamp_score_receipt import lamp_context, request_digest, verify_lamp_group
     from site_field_process import NAMED_LAMP_RELEASE
-    from site_lamp_status import named_lamps
 
     if (not isinstance(request, dict) or set(request) != {"actor", "thread", "message", "text", "advice"}
             or not all(request[k] == config[k] for k in ("actor", "thread"))
@@ -848,15 +848,17 @@ def absolute_lamp_group_turn(config, request, call_device, still_enrolled, read=
     if any(t["product_type"] != 3 or (t["room_id"], t["gateway_identity"]) !=
            (primary["room_id"], primary["gateway_identity"]) for t in targets):
         raise PermissionError("Mixed room or gateway")
-    observed = (read or named_lamps)({**primary, "interface": config.get("interface"), "read_nodes": targets,
-                                      "additional_lamps": {str(t["node_id"]): m["handle"]
-                                                           for t, m in zip(targets, members) if m["handle"]}})["lamps"]
-    if (len(observed) != len(members) or any(row.get("name") != m["name"] or row.get("target_handle") != m["handle"]
-            or row.get("online") is not True or row.get("bound") is not True for row, m in zip(observed, members))):
-        raise PermissionError("Group differs from named field bindings")
-    if not still_enrolled() or not approval_active(config):
-        raise PermissionError("Group grant changed")
-    verify()
+    selection = {**primary, "interface": config.get("interface"), "read_nodes": targets,
+                 "additional_lamps": {str(t["node_id"]): m["handle"]
+                                      for t, m in zip(targets, members) if m["handle"]}}
+
+    def check_names(observed):
+        if (len(observed) != len(members) or any(row.get("name") != m["name"] or row.get("target_handle") != m["handle"]
+                or row.get("online") is not True or row.get("bound") is not True for row, m in zip(observed, members))):
+            raise PermissionError("Group differs from named field bindings")
+        if not still_enrolled() or not approval_active(config):
+            raise PermissionError("Group grant changed")
+        verify()
     group = request_digest(actor, thread, message, "")
     command = {"group": group, "members": []}
     if advice["model_action"] != "set_member_power":
@@ -870,10 +872,29 @@ def absolute_lamp_group_turn(config, request, call_device, still_enrolled, read=
         if "goal" in member:
             entry["goal"] = member["goal"]
         command["members"].append(entry)
+    args = ["set-group-power", json.dumps(command, separators=(",", ":")), str(advice["issued_at"] + 120)]
+    return selection, check_names, locals_, command, args
+
+
+def absolute_lamp_group_turn(config, request, call_device, still_enrolled, read=None, *, resident=None):
+    from site_lamp_status import named_lamps
+
+    selection, check_names, locals_, command, args = signed_group_plan(config, request, still_enrolled)
+    message, advice, group = request["message"], request["advice"], command["group"]
+    members = advice["members"]
+    if resident is None:
+        check_names((read or named_lamps)(selection)["lamps"])
+    else:
+        # Only the pinned resident worker can verify the signed selection on
+        # its own in-lock read. Never hand the employee envelope to a CLI.
+        call_device = partial(device, run_command=partial(resident, checked_group=request))
     pending = {"message": message, "status": "pending_reconciliation", "executed": None}
     try:
-        result = call_device(config, "set-group-power", json.dumps(command, separators=(",", ":")),
-                             str(advice["issued_at"] + 120))
+        result = call_device(config, *args)
+    except FieldProcessError as error:
+        if error.field_code == "lamp_name_mismatch":
+            raise PermissionError("Group differs from signed selection") from error
+        return pending
     except (OSError, ValueError, subprocess.TimeoutExpired):
         return pending
     if not isinstance(result, dict):
@@ -1144,13 +1165,14 @@ class Handler(BaseHTTPRequestHandler):
                 if self.server.environment == "office" and not config.get("lamp_cli"):
                     return self.send_error(403)
                 if self.path == "/absolute-lamp-group":
-                    call_device = self.server.call_device
                     worker = getattr(self.server, "field_worker", None)
+                    resident = None
                     if (worker is not None and self.server.environment == "office"
                             and self.headers.get("X-Office-Observe-Power") == "1"):
-                        call_device = partial(device, run_command=partial(worker.run_command, on_power_ack=self._power_ack))
-                    result = absolute_lamp_group_turn(config, request, call_device, still_enrolled,
-                                                      read=getattr(self.server, "read_named_lamps", None))
+                        resident = partial(worker.run_command, on_power_ack=self._power_ack)
+                    result = absolute_lamp_group_turn(config, request, self.server.call_device, still_enrolled,
+                                                      read=getattr(self.server, "read_named_lamps", None),
+                                                      resident=resident)
                 elif self.path == "/absolute-lamp-turn":
                     call_device = self.server.call_device
                     worker = getattr(self.server, "field_worker", None)
