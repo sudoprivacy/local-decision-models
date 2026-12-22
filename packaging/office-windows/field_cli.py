@@ -208,7 +208,7 @@ def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_a
             deadline = int(args[2])
             receipt = set_group_power(field, sys.stdin.readline().rstrip("\r\n"), json.loads(args[1]),
                                       READBACK_OFFSETS_SECONDS, lambda: time.time() <= deadline and group_enrolled(),
-                                      late_scope=late_scope)
+                                      late_scope=late_scope, on_power_ack=on_power_ack)
         except GroupReservationBlocked as blocked:
             print(json.dumps({"group": blocked.group, "blocked_member": blocked.member,
                               "status": "previous_power_unresolved", "executed": False}))

@@ -83,7 +83,7 @@ def _observe(field, reader, policies, *, initial=False, after_write=False):
     return states
 
 
-def set_group_power(field, token, request, offsets, enrollment_active, *, late_scope=None):
+def set_group_power(field, token, request, offsets, enrollment_active, *, late_scope=None, on_power_ack=None):
     entered = time.monotonic()
     members = _members(request)
     group = request["group"]
@@ -154,6 +154,13 @@ def set_group_power(field, token, request, offsets, enrollment_active, *, late_s
                 ack = False
             returned = time.monotonic()
             timing["packet_roundtrip_ms"] = round((returned - sending) * 1000)
+            # This is one packet-level progress event. Even a disconnected
+            # observer must not interrupt reconciliation of individual members.
+            if ack and on_power_ack is not None:
+                try:
+                    on_power_ack()
+                except Exception:
+                    pass
             timing["observation_attempts"] = 0
             expected = [state.model_copy(update={"power": m["goal"]}) for state, m in zip(initial, members)]
             # An ambiguous ACK may follow a successful write. Only observations may repeat.

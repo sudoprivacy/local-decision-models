@@ -696,6 +696,31 @@ def lamp_group(office, monkeypatch):
     return gw, lamps, payload, send, legacy, directory
 
 
+def test_group_progress_is_once_per_packet_even_if_consumer_disconnects(office, lamp_group, monkeypatch):
+    gw, lamps, payload, send, _, _ = lamp_group
+    sequence = []
+    respond = gw.respond
+
+    def trace(frame):
+        sequence.append(frame["method"])
+        return respond(frame)
+
+    def disconnect():
+        sequence.append("progress")
+        raise BrokenPipeError
+
+    monkeypatch.setattr(gw, "respond", trace)
+    office[1].on_ack = disconnect
+    first = payload("open", True)
+    assert send(first)["status"] == "verified"
+    assert sequence.index("progress") == sequence.index("gateway_set.prop") + 1
+    assert len(sequence) > sequence.index("progress") + 1
+    assert all(n["params"]["p"] for n in lamps)
+    send(first)
+    assert send(payload("unchanged", True))["packet_acknowledged"] is None
+    assert sequence.count("progress") == gw.mock_commands_sent == 1
+
+
 def test_group_one_packet_mixed_states_repeat_and_restore(lamp_group, monkeypatch):
     gw, lamps, payload, send, legacy, directory = lamp_group
     lamps[0]["params"]["p"] = True
@@ -870,6 +895,24 @@ def test_group_timing_counts_only_members_that_changed(lamp_group, monkeypatch):
     timing = json.loads(stored)["timing"]
     assert timing["observation_attempts"] >= 1
     assert "first_changed_member_ms" not in timing and "all_members_ms" not in timing
+
+
+def test_lost_group_ack_never_emits_progress(office, lamp_group, monkeypatch):
+    gw, _, payload, send, legacy, _ = lamp_group
+    notifications = []
+    office[1].on_ack = lambda: notifications.append(True)
+    exchange = legacy.field.exchange
+
+    def lose_ack(host, port, frame, timeout):
+        exchange(host, port, frame, timeout)
+        raise legacy.field.DomainError("gateway_timeout")
+
+    monkeypatch.setattr(legacy.field, "exchange", lose_ack)
+    request = payload("lost", True)
+    result = send(request)
+    assert result["status"] == "requires_review"
+    assert send(request) == result and gw.mock_commands_sent == 1
+    assert not notifications
 
 
 @pytest.mark.parametrize("problem", ["mixed_room", "tampered", "revoked", "stale", "partial", "lost_ack", "changed_kelvin"])
@@ -1505,6 +1548,45 @@ sys.exit(field_cli.serve(field, Path(sys.argv[1]), sys.argv[2], Path(sys.argv[-1
             thread.join(timeout=2)
 
 
+@pytest.mark.parametrize("observe", [True, False])
+def test_http_group_progress_precedes_verified_body(lamp_group, baseline_bridge, monkeypatch, observe):
+    import http.client
+    import threading
+    from functools import partial
+    from site_lamp_status import named_lamps
+    from site_lamp_turn import device
+
+    server, _, gw, _ = baseline_bridge
+    _, lamps, payload, _, _, _ = lamp_group
+    server.call_device = partial(device, run_command=server.field_worker.run_command)
+    server.read_named_lamps = lambda c: named_lamps(c, reader=gw.reader())
+    release = threading.Event()
+    respond = gw.respond
+
+    def wait_for_progress(frame):
+        if observe and gw.mock_commands_sent and frame["method"] != "gateway_set.prop":
+            assert release.wait(5), "Readback started without an observable HTTP header"
+        return respond(frame)
+
+    monkeypatch.setattr(gw, "respond", wait_for_progress)
+    headers = {"Authorization": "Bearer test-service", "Content-Type": "application/json"}
+    if observe:
+        headers["X-Office-Observe-Power"] = "1"
+    with contextlib.closing(http.client.HTTPConnection(*server.server_address, timeout=8)) as conn:
+        conn.request("POST", "/absolute-lamp-group", json.dumps(payload("test", True)).encode(), headers)
+        try:
+            response = conn.getresponse()
+            assert response.status == 200
+            assert response.getheader("X-Office-Power-Ack") == ("1" if observe else None)
+        finally:
+            release.set()
+        result = json.loads(response.read())
+        assert result["status"] == "verified" and result["packet_acknowledged"] is True
+        assert len(result["members"]) == len(lamps) == 4
+        assert all(m["executed"] for m in result["members"])
+        assert gw.mock_commands_sent == 1
+
+
 def baseline_request(cfg, gw, msg, goal):
     from datetime import UTC, datetime
 
@@ -1961,6 +2043,51 @@ def test_signed_lamp_bridge_fails_before_send(baseline_bridge, fault, tmp_path, 
     assert all(method.startswith("gateway_get.") for method, _ in events)
     if fault == "queued_topology":
         assert events == [("gateway_get.topology", None)]
+
+
+def test_candidate_group_plugin_to_resident_field(lamp_group, baseline_bridge, tmp_path):
+    """Real web signing and response parsing over the resident service, with a synthetic gateway."""
+    python = os.environ.get("LDM_MOSSWORK_PYTHON")
+    folder = os.environ.get("LDM_OFFICE_LAMP_PLUGIN")
+    if not (python and folder):
+        pytest.skip("Set LDM_MOSSWORK_PYTHON and LDM_OFFICE_LAMP_PLUGIN for paired web/field acceptance")
+    from site_lamp_status import named_lamps
+
+    server, cfg, gateway, _ = baseline_bridge
+    _, lamps, payload, _, _, _ = lamp_group
+    server.read_named_lamps = lambda c: named_lamps(c, reader=gateway.reader())
+    policy = dict(actor=cfg["actor"], thread=cfg["thread"], service_key="test-service",
+                  host="127.0.0.1", port=server.server_port, web_score_key_file=cfg["web_score_key_file"])
+    env = dict(os.environ, LOCALAPPDATA=str(tmp_path), PYTHONUTF8="1")
+    if packages := os.environ.get("LDM_MOSSWORK_PACKAGES"):
+        env["PYTHONPATH"] = packages
+    code = """
+import importlib.util, json, sys, os
+from pathlib import Path
+folder = Path(os.environ["LDM_OFFICE_LAMP_PLUGIN"])
+spec = importlib.util.spec_from_file_location("group_web", folder / "main.py", submodule_search_locations=[str(folder)])
+plugin = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = plugin
+spec.loader.exec_module(plugin)
+for operation in json.load(sys.stdin):
+    events = []
+    result = plugin.dispatch_lamp_group(*operation, on_ack=lambda: events.append("ack"))
+    print(json.dumps([events, [m["status"] for m in result]]))
+"""
+    operations = []
+    for message, goal in (("open", True), ("unchanged", True), ("restore", False)):
+        req = payload(message, goal)
+        advice = req["advice"]
+        for member in advice["members"]:
+            member["before"] = message != "open"
+        operations.append([policy, message, req["text"], advice["members"], dict(advice, action=advice["model_action"])])
+    result = subprocess.run([python, "-B", "-c", code], env=env, input=json.dumps(operations),
+                            stdout=subprocess.PIPE, encoding="utf-8", timeout=60, check=True,
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    changed = [["ack"], ["power_observed"] * 4]
+    assert [json.loads(line) for line in result.stdout.splitlines()] == [
+        changed, [[], ["already_at_state"] * 4], changed]
+    assert gateway.mock_commands_sent == 2 and all(not n["params"]["p"] for n in lamps)
 
 
 def test_candidate_plugin_http_to_resident_field(baseline_bridge, tmp_path):

@@ -1144,7 +1144,12 @@ class Handler(BaseHTTPRequestHandler):
                 if self.server.environment == "office" and not config.get("lamp_cli"):
                     return self.send_error(403)
                 if self.path == "/absolute-lamp-group":
-                    result = absolute_lamp_group_turn(config, request, self.server.call_device, still_enrolled,
+                    call_device = self.server.call_device
+                    worker = getattr(self.server, "field_worker", None)
+                    if (worker is not None and self.server.environment == "office"
+                            and self.headers.get("X-Office-Observe-Power") == "1"):
+                        call_device = partial(device, run_command=partial(worker.run_command, on_power_ack=self._power_ack))
+                    result = absolute_lamp_group_turn(config, request, call_device, still_enrolled,
                                                       read=getattr(self.server, "read_named_lamps", None))
                 elif self.path == "/absolute-lamp-turn":
                     call_device = self.server.call_device

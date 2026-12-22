@@ -154,7 +154,8 @@ class NativeFieldProcess:
                 payload["checked_args"] = payload.pop("args")
                 payload["checked_lamp"] = checked_lamp
             marker = None
-            if on_power_ack is not None and args[-5:-4] == ["set-power"] and self.cli[-1] == NAMED_LAMP_RELEASE:
+            observes_power = args[-5:-4] == ["set-power"] or (len(args) == 3 and args[0] == "set-group-power")
+            if on_power_ack is not None and observes_power and self.cli[-1] == NAMED_LAMP_RELEASE:
                 marker = payload["observe_power"] = secrets.token_hex(16)
             frame = json.dumps(payload).encode() + b"\n"
             deadline = time.monotonic() + timeout
