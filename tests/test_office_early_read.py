@@ -1132,6 +1132,87 @@ class EarlyReadTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(costs["score_start_lag_ms"], 15)
         self.assertEqual(costs["after_scene_ms"], 18)
 
+    async def scene_hint(self, purpose="read", *, executed=False):
+        self.state["messages"][-1].content = "夜晚"
+
+        def vote(req, text, directory):
+            return dict(mode="advice", model="home-decision-9b", revision=directory["revision"],
+                        action="run_scene", scene_id=directory["scenes"][0]["id"], inference_ms=17,
+                        executed=False)
+
+        self.vote.side_effect = vote
+        raw = dict(mode="advice", model="home-decision-9b", purpose=purpose,
+                   operation="other", inference_ms=9, executed=executed)
+        query = self.enterContext(patch.object(self.mod, "score_advice",
+                                               return_value=SimpleNamespace(text=json.dumps(raw))))
+        ticket, _ = await self.early_hint()
+        if executed:
+            with self.assertRaises(ValueError):
+                await asyncio.wrap_future(ticket.prefetch)
+        else:
+            await asyncio.wrap_future(ticket.prefetch)
+        self.assertTrue(self.mod._can_prepare(self.policy, "message"))
+        self.score.assert_not_called()
+        self.send.assert_not_called()
+        return query
+
+    async def test_scene_purpose_overlaps_without_claim_or_device_decision(self):
+        query = await self.scene_hint()
+        query.assert_called_once()
+        self.assertEqual(query.call_args.args[1:], ("residential.request.purpose.v1\n{}", "夜晚"))
+        with patch.object(self.mod, "execute_scene") as execute:
+            costs = await self.hint_reply()
+        execute.assert_not_called()
+        query.assert_called_once()
+        self.assertLessEqual(0, costs["scene_purpose_overlap_ms"])
+        self.assertLessEqual(costs["scene_purpose_overlap_ms"], costs["scene_request_purpose"])
+
+    async def test_scene_purpose_still_respects_hold(self):
+        query = await self.scene_hint("hold")
+        with (patch.object(self.mod.office_booking, "confirm_scene_now", return_value=False) as confirm,
+              patch.object(self.mod, "execute_scene") as execute):
+            await self.hint_reply()
+        confirm.assert_called_once()
+        execute.assert_not_called()
+        query.assert_called_once()
+
+    async def test_scene_purpose_still_passes_through_booking_resolution(self):
+        query = await self.scene_hint()
+        booking = self.mod.office_booking
+        with (patch.object(booking, "after_room_score", return_value=self.mod.chat_reply("pending")) as resolve,
+              patch.object(self.mod, "execute_scene") as execute):
+            result = await self.hint_reply()
+        self.assertNotIn("scene_purpose_overlap_ms", result)
+        resolve.assert_called_once()
+        execute.assert_not_called()
+        query.assert_called_once()
+
+    async def test_scene_purpose_invalid_receipt_not_retried(self):
+        query = await self.scene_hint(executed=True)
+        with patch.object(self.mod, "execute_scene") as execute:
+            await self.hint_reply()
+        query.assert_called_once()
+        execute.assert_not_called()
+
+    async def test_scene_purpose_must_match_canonical_history(self):
+        query = await self.scene_hint()
+        with patch.object(self.mod, "current_room_history", return_value=({}, "other")):
+            costs = await self.hint_reply()
+        self.assertNotIn("scene_purpose_overlap_ms", costs)
+        self.assertEqual(query.call_count, 2)
+
+    async def test_scene_purpose_blocked_when_drained(self):
+        self.runtime.control = SimpleNamespace(drain_requested=False)
+        query = await self.scene_hint()
+        await self.mw.abefore_agent(self.state, self.runtime)
+        await self.mw.abefore_model(self.state, self.runtime)
+        self.runtime.control.drain_requested = True
+        with patch.object(self.mod, "execute_scene") as execute:
+            await self.mw.awrap_model_call(self.req, None)
+        execute.assert_not_called()
+        self.send.assert_not_called()
+        query.assert_called_once()
+
     async def test_ready_projection_prepares_only_advice_before_graph(self):
         ticket, _ = await self.early_hint()
         await asyncio.wrap_future(ticket.prefetch)

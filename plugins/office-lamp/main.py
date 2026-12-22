@@ -2258,6 +2258,8 @@ def _identity_control(request, policy, message):
 
 
 def _skip_identity(outcome):
+    if isinstance(outcome, _ScenePurpose):
+        return True
     # Group writes cannot use single-lamp markers. Even a zero-delay timer
     # can occupy the private worker while a completed group is dispatched.
     # Never wait for advice here. The normal route still validates its result.
@@ -2476,6 +2478,25 @@ def _single_power_ready(snapshot, result):
     return (lamp.get("product_type") == 3 and lamp.get("online") is True and bool(name)
             and lamp["state"].get("power") is (result["action"] == "turn_off")
             and snapshot.get("lamp_bindings", {}).get(name, {}).get("bound") is True)
+
+
+class _ScenePurposeStopped(Exception):
+    """A dashboard turn stopped after beginning its purpose check."""
+
+
+class _ScenePurpose(Future):
+    """Read-only intent for one authenticated turn, never a device or scene plan."""
+
+
+def _purpose_candidate(policy, vote, options, overlap):
+    if (not overlap or not policy.get("scene_booking") or not _history_read_mode(policy, notice_only=True)
+            or options["legacy_writer"] or vote.get("action") != "run_scene"
+            or vote.get("mode") != "advice" or vote.get("executed") is not False
+            or vote.get("model") != "home-decision-9b"):
+        return False
+    catalog = options.get("catalog")
+    return bool(catalog and catalog["revision"] == vote["revision"]
+                and sum(item["id"] == vote["scene_id"] for item in catalog["scenes"]) == 1)
 
 
 class _EarlyRead:
@@ -2855,8 +2876,12 @@ class _EarlyRead:
         if not prepared:
             return
         binding, owner, original, (sample, vote), _, _, _, finished = prepared
-        if (not vote or vote.get("action") != "delegate" or sample is not snapshot
-                or owner is not model or original != text or binding != policy):
+        if (not vote or sample is not snapshot or owner is not model or original != text or binding != policy):
+            return
+        # Keep scene choice in score_initial_room. Only the separate purpose
+        # question can overlap the remaining graph work, on enrolled dashboards.
+        scene = vote.get("action") == "run_scene"
+        if vote.get("action") != "delegate" and not _purpose_candidate(policy, vote, options, overlap):
             return
         key = _score_key(snapshot, text, vote, options)
         request = SimpleNamespace(model=model)
@@ -2868,7 +2893,7 @@ class _EarlyRead:
         claim_end = time.perf_counter()
         if not room_sample_current(snapshot) or not _offer_enabled(policy, overlap):
             return
-        outcome = Future()
+        outcome = _ScenePurpose() if scene else Future()
         with self.lock:
             started = time.perf_counter()
             if not self._owns_offer(slot, pending) or not 0 <= started - finished <= 1:
@@ -2881,6 +2906,10 @@ class _EarlyRead:
             else:
                 self.advice = key, started, overlap, outcome
         try:
+            if scene:
+                decision = scoped_operation(_model_purpose(request, text))
+                outcome.set_result((decision, time.perf_counter()))
+                return
             result = score_initial_room(request, snapshot, text, vote, **options)
             scored_at = time.perf_counter()
             costs = _score_join_costs(finished, context_start, ids_end, context_end, resumed,
@@ -3026,7 +3055,11 @@ class _EarlyRead:
             self.power_slot = None
             self.live_slot = None
             self.graph_notice = None
-        if message != expected or getattr(control, "drain_requested", False):
+        if message != expected:
+            return None
+        if getattr(control, "drain_requested", False):
+            if advice is not None and isinstance(advice[3], _ScenePurpose):
+                raise _ScenePurposeStopped
             return None
         joined = time.perf_counter()
         # A refused preparation, an error or an empty read can finish without
@@ -3556,6 +3589,8 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
             early = _early_read.take(request, policy, message, text, timings, server_ms, offers=offers)
         snapshot, catalog_vote = early or first_room_read(
             request, policy, text, timings, server_ms, with_history=with_history)
+    except _ScenePurposeStopped:
+        return chat_reply("本次请求已停止，没有发送设备指令。")
     except (APIError, OSError, KeyError, TypeError, ValueError, RuntimeError, http.client.HTTPException):
         return chat_reply("未取得与本次整房间读数匹配的模型回执。")
     if server_ms:
@@ -3588,13 +3623,18 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
                           if with_history else (None, None))
         context = room_capability_context(policy, text)
         options = _score_options(policy, events, latest, context)
+        purpose_offer = None
         prepared = None
         if offers:
             key, began, overlap, outcome = offers[0]
             if (_offer_enabled(policy, overlap) and key == _score_key(snapshot, text, catalog_vote, options)
                     and _load_binding() == policy
                     and registered_model(request, policy) and room_sample_current(snapshot)):
-                prepared = outcome
+                if isinstance(outcome, _ScenePurpose):
+                    if _purpose_candidate(policy, catalog_vote, options, overlap):
+                        purpose_offer = (began, outcome)
+                else:
+                    prepared = outcome
         hint = None
         if with_history and not independent_request and "graph_identity_lead_ms" not in timings:
             hint = _schedule_identity(request, policy, message, catalog_vote,
@@ -3620,6 +3660,9 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
             phases["scene_catalog_inference_ms"] = catalog_vote["inference_ms"]
         phases["room_model_inference_ms"] = result["inference_ms"]
         target, action = result["target"], result["action"]
+        control = getattr(getattr(request, "runtime", None), "control", None)
+        if purpose_offer is not None and getattr(control, "drain_requested", False):
+            return chat_reply("本次请求已停止，没有发送设备指令。")
         if policy.get("scene_booking") and not independent_request:
             booking = office_booking.after_room_score(policy, text, message, history, result, booking_context)
             if booking is office_booking.INDEPENDENT_REQUEST:
@@ -3658,8 +3701,19 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
             entry, = (s for s in context["catalog"]["scenes"] if s["id"] == result["scene_id"])
             purpose = None
             if policy.get("scene_booking"):
-                purpose, _ = scoped_operation(timed_call(timings, "scene_request_purpose", scoped_advice,
-                                                         request, policy, text, message))
+                if purpose_offer is None:
+                    purpose, _ = scoped_operation(timed_call(timings, "scene_request_purpose", scoped_advice,
+                                                             request, policy, text, message))
+                else:
+                    began, outcome = purpose_offer
+                    joined = time.perf_counter()
+                    (purpose, _), finished = outcome.result()
+                    if (getattr(request.runtime.control, "drain_requested", False)
+                            or not registered_model(request, policy) or _load_binding() != policy
+                            or not _history_read_mode(policy, notice_only=True) or not room_sample_current(snapshot)):
+                        raise ValueError("Scene purpose context changed")
+                    timings["scene_request_purpose"] = round(1000 * (finished - began))
+                    timings["scene_purpose_overlap_ms"] = round(1000 * (min(joined, finished) - began))
                 if purpose == "rule":
                     return office_booking.BookingTurn(policy, text, message, history, room=snapshot)
                 if purpose in ("help", "read"):
@@ -3678,9 +3732,12 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
                 return chat_reply("已保持设备现状。", history_read=True)
             if not with_history or not groups_enabled or not room_sample_current(snapshot):
                 return chat_reply("当前会话无法核对这套场景的设备和批量控制登记。", history_read=True)
+            if purpose_offer is not None and getattr(control, "drain_requested", False):
+                return chat_reply("本次请求已停止，没有发送设备指令。")
             proposal, selection_frame = room_scene.offer_and_frame(policy, snapshot, result)
             if not lamp_review.interactive():
                 return chat_reply(f"请在员工对话中核对「{proposal['name']}」的{proposal['display']}。", history_read=True)
+            power_delivery.remember_scene_timing(policy, message, timings)
             offer = {"scene": proposal, "raw_digest": lamp_review.raw_digest(text)}
             if approved_directly(policy, proposal):
                 offer["direct_scene"] = True
@@ -4136,11 +4193,14 @@ def route(request, booking_context=None):
     return route_individual(request, policy, text, message, messages[:-1])
 
 
+def _model_purpose(request, text):
+    return json.loads(score_advice(request, "residential.request.purpose.v1\n{}", text).text)
+
+
 def scoped_advice(request, policy, text, message):
     """Ask for the purpose without disclosing any room observations."""
-    schema = "residential.request.purpose.v1"
     if registered_model(request, policy):
-        return json.loads(score_advice(request, schema + "\n{}", text).text)
+        return _model_purpose(request, text)
     # Early deployments registered the model on the field service only.
     if "model_endpoint_sha256" in policy or policy.get("host") not in LOCAL_HOSTS:
         raise ValueError("No registered model for this binding")

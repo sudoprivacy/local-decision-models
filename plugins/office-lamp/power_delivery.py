@@ -35,6 +35,7 @@ class PowerTurn:
         self.group_result = None
         self.room_read = {}
         self.scene_child = self.scene = None
+        self.scene_costs = {}
         self.detached = False
         self.cancel = cancel
         self.loop = asyncio.get_running_loop()
@@ -67,6 +68,16 @@ def remember_read(policy, message, durations):
     ) if type(durations.get(k)) in (float, int) and 0 <= durations[k] <= 120000}
 
 
+def remember_scene_timing(policy, message, timings):
+    turn = _current.get()
+    if turn is None or turn.identity != (policy["actor"], policy["thread"], message):
+        return
+    turn.scene_costs = {k: timings[k] for k in (
+        "room_read", "scene_catalog", "early_join_ms", "scene_request_purpose",
+        "scene_purpose_overlap_ms", "scene_name_model", "scene_name_resolution",
+    ) if type(timings.get(k)) is int and 0 <= timings[k] <= 120000}
+
+
 def arm_scene(policy, message, child, proposal, name, goal):
     """Only the single remaining power step of an approved interactive scene."""
     turn = _current.get()
@@ -89,8 +100,10 @@ def scene_ack(policy, child, name, goal, timings):
         return
     turn.expected = ("scene", child)
     turn.scene = turn.scene_child[3:]
-    turn.costs = {k: timings[k] for k in ("control_connect", "lamp_to_submit", "control_to_ack")
-                  if type(timings.get(k)) is int and 0 <= timings[k] <= 120000}
+    turn.costs = turn.scene_costs | {
+        k: timings[k] for k in ("control_connect", "lamp_to_submit", "control_to_ack")
+        if type(timings.get(k)) is int and 0 <= timings[k] <= 120000
+    }
     try:
         turn.loop.call_soon_threadsafe(turn.signal, name, goal)
     except RuntimeError:
