@@ -48,13 +48,14 @@ class PrefillRowsTest(unittest.TestCase):
                 self.assertIsNone(chunks.run(args))
 
     def test_packed_inputs_match_norm_and_scaling_at_rounding_boundaries(self):
-        from scripts.home_gb10_pack import PackedInputs
+        from scripts.home_gb10_pack import DirectInputs, PackedInputs
 
         torch = self.torch
         device = torch.device("cuda", 0)
         gen = torch.Generator(device=device).manual_seed(2576)
         with torch.inference_mode():
             pack = PackedInputs(self.rows.cupy, device)
+            direct = DirectInputs(self.rows.cupy, device)
             for batch, length in self.prefill._ChunkGraphs.shapes:
                 shape = (batch, length, 32, 128)
                 q, k, v = (torch.randn(shape, device=device, dtype=torch.bfloat16, generator=gen)
@@ -88,6 +89,50 @@ class PrefillRowsTest(unittest.TestCase):
                 self.assertTrue(misaligned.is_contiguous())
                 with self.assertRaises(ValueError):
                     pack(misaligned, *args[1:])
+                staged = tuple(torch.empty_like(x) for x in expected)
+                self.assertFalse(direct._fill((misaligned, *args[1:]), staged))
+                self.assertTrue(direct._fill(args, staged))
+                for left, right in zip(staged, expected, strict=True):
+                    self.assertTrue(torch.equal(left.view(torch.int32), right.view(torch.int32)))
+
+    def test_direct_graph_overwrites_padding_and_preserves_prior_output(self):
+        import sys
+        from pathlib import Path
+        from unittest.mock import patch
+
+        torch = self.torch
+        device = torch.device("cuda", 0)
+        gen = torch.Generator(device=device).manual_seed(2920)
+        with torch.inference_mode():
+            with self.assertRaisesRegex(ValueError, "require packed columns"):
+                self.prefill._fixed_graphs(self.rows, device, packed_columns=False, direct=True)
+            with patch.object(sys, "path", [str(Path(self.prefill.__file__).parent), *sys.path]):
+                graphs = self.prefill._fixed_graphs(self.rows, device, packed_columns=True, direct=True)
+            self.assertFalse(callable(graphs.packer))
+            for batch, padded in graphs.shapes:
+                prior = None
+                for i, length in enumerate((padded, padded - 63, padded - 5, padded - 61, padded)):
+                    opts = dict(dtype=torch.bfloat16, device=device, generator=gen)
+                    shape = batch, length, 32, 128
+                    q, k = (torch.randn(shape, **opts) for _ in range(2))
+                    v = torch.randn((batch, length, 64, 128), **opts)[:, :, 32:, :]
+                    g = -torch.rand(shape[:-1], device=device, generator=gen)
+                    args = q, k, v.contiguous() if i % 2 else v, g, g.sigmoid().bfloat16()
+                    expected, _ = self.prefill._graph_prefill(self.rows, *args, use_qk_l2norm_in_kernel=True)
+                    actual, carry = graphs.run(args)
+                    self.assertIsNone(carry)
+                    self.assertTrue(torch.equal(expected.view(torch.int16), actual.view(torch.int16)))
+                    if prior:
+                        self.assertTrue(torch.equal(*prior))
+                    prior = actual, expected
+                    scratch = graphs.entries[batch, padded][0]
+                    for x in scratch:
+                        self.assertFalse(torch.count_nonzero(x[:, :, length:]).item())
+                self.assertIsNone(graphs.run((v, *args[1:])))
+                wrong_stride = torch.randn((batch, length, 33, 128), **opts)[:, :, :32, :]
+                self.assertIsNone(graphs.run((q, k, wrong_stride, *args[3:])))
+                with torch.cuda.stream(torch.cuda.Stream()):
+                    self.assertIsNone(graphs.run(args))
 
     def test_packed_graph_retains_table_and_clears_shorter_inputs(self):
         import gc

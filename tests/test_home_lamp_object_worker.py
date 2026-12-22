@@ -200,6 +200,14 @@ def test_joint_ballot_requires_named_review_and_keeps_the_base_profile_unchanged
         launch(**packed, gb10_packed_columns=True)
     (tmp_path / "home_gb10_pack.py").write_text("# preparation helper", encoding="utf-8")
     accelerated = launch(**packed, gb10_packed_columns=True)
+    assert launch(**packed, gb10_packed_columns=True, gb10_direct_inputs=False) == accelerated
+    with pytest.raises(ValueError, match="booleans"):
+        launch(**packed, gb10_packed_columns=True, gb10_direct_inputs=1)
+    with pytest.raises(ValueError, match="require packed columns"):
+        launch(**packed, gb10_direct_inputs=True)
+    direct = launch(**packed, gb10_packed_columns=True, gb10_direct_inputs=True)
+    direct.remove("--gb10-direct-inputs")
+    assert direct == accelerated
     helper, = [x for x in accelerated if "home_gb10_pack.py" in x]
     pos = accelerated.index(helper)
     assert accelerated[pos - 1] == "--mount" and helper.endswith("dst=/app/home_gb10_pack.py,readonly")
