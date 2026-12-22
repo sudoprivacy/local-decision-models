@@ -234,6 +234,10 @@ def set_group_power(field, token, request, offsets, enrollment_active, *, late_s
             if cadence is not None and checked:
                 schedule = cadence.schedule(frozenset(p.physical_key() for p in policies), offsets, ack)
             timing["first_scheduled_poll_ms"] = round(schedule[0] * 1000)
+            # Only adjacent, coherent reads can delimit a polling gap. Times
+            # start at the packet reply, including any wait to show progress.
+            previous_read = None
+            reading_seconds = 0.0
             # Keep a stream only for this acknowledged packet. A missing ACK
             # always gets an immediate, independent read and never a resend.
             context = closing(GroupReadbackSession(reader)) if checked and ack else nullcontext()
@@ -242,24 +246,44 @@ def set_group_power(field, token, request, offsets, enrollment_active, *, late_s
                     if delay:
                         remaining = started + delay - time.monotonic()
                         if remaining <= 0 and timing["observation_attempts"]:
+                            timing["skipped_poll_slots"] = timing.get("skipped_poll_slots", 0) + 1
                             continue
                         if remaining > 0:
                             time.sleep(remaining)
+                    timing["observation_attempts"] += 1
+                    ordered = getattr(reader, "_try_ordered_room_reads", True)
+                    poll_start = time.monotonic()
+                    poll_start_ms = round((poll_start - returned) * 1000)
                     try:
-                        timing["observation_attempts"] += 1
                         final = _observe(field, reader, policies, after_write=True, session=session)
                     except (field.DomainError, OSError):
                         final = [None] * len(members)
-                    observed_ms = round((time.monotonic() - returned) * 1000)
+                    poll_end = time.monotonic()
+                    observed_ms = round((poll_end - returned) * 1000)
+                    reading_seconds += poll_end - poll_start
+                    duration_ms = round((poll_end - poll_start) * 1000)
+                    timing["read_total_ms"] = round(reading_seconds * 1000)
+                    timing["longest_read_ms"] = max(timing.get("longest_read_ms", 0), duration_ms)
+                    # The reader switches to separate requests on an interrupted
+                    # exchange. Include the failed attempt even if the fallback fails.
+                    if not getattr(reader, "_try_ordered_room_reads", True):
+                        timing["split_reads"] = timing.get("split_reads", 0) + 1
+                        if ordered:
+                            timing["switch_to_split_ms"] = duration_ms
+                    coherent = all(now in (old, goal) for old, goal, now in zip(initial, expected, final, strict=True))
+                    if not coherent:
+                        timing["inconclusive_reads"] = timing.get("inconclusive_reads", 0) + 1
                     if "first_changed_member_ms" not in timing and any(
                         before != target and after == target for before, target, after in zip(initial, expected, final)
                     ):
                         timing["first_changed_member_ms"] = observed_ms
+                        timing["first_changed_member_start_ms"] = poll_start_ms
+                        if coherent and previous_read is not None:
+                            timing["last_unchanged_start_ms"], timing["last_unchanged_end_ms"] = previous_read
                     # One coherent live sample, never a union of different polls.
                     # Only report changed lights and only while all rows match
                     # either their exact starting state or their requested state.
-                    if (ack and on_partial is not None and final != expected
-                            and all(now in (old, goal) for old, goal, now in zip(initial, expected, final, strict=True))
+                    if (ack and on_partial is not None and final != expected and coherent
                             and any(now != old for old, now in zip(initial, final, strict=True))):
                         timing["partial_observed_ms"] = observed_ms
                         try:
@@ -270,7 +294,11 @@ def set_group_power(field, token, request, offsets, enrollment_active, *, late_s
                         on_partial = None
                     if final == expected:
                         timing["all_members_ms"] = observed_ms
+                        timing["all_members_start_ms"] = poll_start_ms
+                        if previous_read is not None:
+                            timing["last_incomplete_start_ms"], timing["last_incomplete_end_ms"] = previous_read
                         break
+                    previous_read = (poll_start_ms, observed_ms) if coherent else None
             if cadence is not None and checked and ack:
                 cadence.observe(timing)
 
