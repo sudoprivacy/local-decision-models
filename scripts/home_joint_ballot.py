@@ -864,14 +864,17 @@ class LayerReuse:
     budget = 96 * 1024 * 1024
     max_entry = 24 * 1024 * 1024
 
-    def __init__(self, model, *, staged=False, compact=False, one_hour=False):
+    def __init__(self, model, *, staged=False, compact=False, one_hour=False, eight_hours=False):
+        if type(eight_hours) is not bool or (eight_hours and (not compact or one_hour)):
+            raise ValueError("Eight-hour reuse requires compact checkpoints and a single retention period")
         if (compact or one_hour) and not staged:
             raise ValueError("Compact or extended reuse requires staged layers")
         # Only the purpose branch collects attribution at blocks 16 and 24.
         # All readout heads, attribution and the final block always run.
         self.checkpoints = (14, 22, 30) if staged else (14,)
         self.compact = compact
-        self.lifetime = 3600 if one_hour else 60
+        # Expiry is measured from insertion. Exact hits never renew the window.
+        self.lifetime = 8 * 3600 if eight_hours else (3600 if one_hour else 60)
         self.owner = weakref.ref(model)
         self.entries = {}
         self.signature = None

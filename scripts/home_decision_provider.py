@@ -419,7 +419,8 @@ class Scorer:
                 self.room_adapters.layer_reuse = LayerReuse(
                     engine.model, staged=getattr(self.args, "reuse_staged_layers", False),
                     compact=getattr(self.args, "reuse_compact_layers", False),
-                    one_hour=getattr(self.args, "reuse_layers_for_hour", False))
+                    one_hour=getattr(self.args, "reuse_layers_for_hour", False),
+                    eight_hours=getattr(self.args, "reuse_layers_for_eight_hours", False))
             if member_path:
                 engine.max_batch_size = 4
         if getattr(self.args, "choice_readout", False):
@@ -1479,6 +1480,8 @@ def main():
                         help="Save only the final block input for paired reviews that need no attribution.")
     parser.add_argument("--reuse-layers-for-hour", action="store_true",
                         help="Allow exact activation reuse for one hour after insertion, in memory only.")
+    parser.add_argument("--reuse-layers-for-eight-hours", action="store_true",
+                        help="Allow exact compact activation reuse for eight hours from insertion, in memory only.")
     parser.add_argument("--joint-whole-review", action="store_true",
                         help="Pair an expected full member-list review only after lamp group selection.")
     parser.add_argument("--joint-staged-family", action="store_true",
@@ -1552,6 +1555,8 @@ def main():
         parser.error("--batch-named-open requires --batch-kelvin-roles and --named-lamp-review")
     if args.joint_named_power and not (args.batch_named_open and args.relation_members and not args.defer_lamp_reference):
         parser.error("--joint-named-power requires named opening and full relation ballots")
+    if args.reuse_layers_for_eight_hours and (not args.reuse_compact_layers or args.reuse_layers_for_hour):
+        parser.error("Eight-hour reuse requires --reuse-compact-layers and excludes --reuse-layers-for-hour")
     if (args.reuse_compact_layers or args.reuse_layers_for_hour) and not args.reuse_staged_layers:
         parser.error("Compact or extended activation reuse requires --reuse-staged-layers")
     if args.reuse_staged_layers and not args.reuse_early_layers:

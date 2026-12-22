@@ -784,7 +784,7 @@ def test_check_block_preserves_separate_padded_rows(torch_cpu, monkeypatch, line
             joint._check_block(torch, block, [SimpleNamespace(active_adapters=["member"])], lanes, mask, [])
 
 
-def reused_tiny(torch, *, staged=False, compact=False, one_hour=False):
+def reused_tiny(torch, *, staged=False, compact=False, one_hour=False, eight_hours=False):
     engine, adapters, left, right, score, layers = tiny_model(torch)
     root = engine.model.get_base_model()
 
@@ -794,7 +794,8 @@ def reused_tiny(torch, *, staged=False, compact=False, one_hour=False):
 
     root.model = Input()
     root.model.language_model = SimpleNamespace(layers=layers)
-    adapters.layer_reuse = store = joint.LayerReuse(engine.model, staged=staged, compact=compact, one_hour=one_hour)
+    adapters.layer_reuse = store = joint.LayerReuse(
+        engine.model, staged=staged, compact=compact, one_hour=one_hour, eight_hours=eight_hours)
     calls = []
     values = {"token": 1, "offset": 0, "mask": 1}
     counts = [0] * len(layers)
@@ -1029,6 +1030,28 @@ def test_compact_reuse_never_skips_observed_blocks(torch_cpu):
     finally:
         hook.remove()
     assert run() == expected and [i for i, n in enumerate(counts) if n] == [31]
+
+
+@pytest.mark.parametrize("options", [
+    {"compact": False}, {"one_hour": True}, {"eight_hours": 1}, {"staged": False},
+])
+def test_eight_hour_window_is_explicit_and_exclusive(options):
+    with pytest.raises(ValueError):
+        joint.LayerReuse(None, **{"staged": True, "compact": True, "eight_hours": True, **options})
+
+
+def test_compact_eight_hour_window_expires_from_insertion(torch_cpu, monkeypatch):
+    run, counts, _, _, store, *_ = reused_tiny(torch_cpu, staged=True, compact=True, eight_hours=True)
+    clock = [0.]
+    monkeypatch.setattr(joint, "time", SimpleNamespace(monotonic=lambda: clock[0], perf_counter=joint.time.perf_counter))
+    assert store.capacity == 12 and store.budget == 96 * 1024 * 1024
+    expected = run()
+    for now in (3600, 18000, 28799.99):
+        clock[0] = now
+        assert run() == expected and not counts[0] and counts[31]
+    clock[0] = 28800
+    assert run() == expected and all(counts)
+    assert len(store.entries) == 1
 
 
 def test_compact_opt_in_hour_is_not_renewed_by_hits(torch_cpu, monkeypatch):
