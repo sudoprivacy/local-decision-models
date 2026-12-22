@@ -575,3 +575,73 @@ def test_node_hint_only_allows_waiting_on_the_same_reply(monkeypatch, case, firs
     assert not session.can_probe
     # With no open socket, mismatched input is rejected before connecting.
     assert connection.closed is not (first and case == "mismatch")
+
+
+@pytest.mark.parametrize("fault", [
+    "same", "power", "brightness", "kelvin", "rename", "foreign", "duplicate",
+    "offline", "malformed", "mismatch", "push", "reject", "stale", "timeout",
+])
+def test_group_hint_only_recognizes_identical_live_members(monkeypatch, fault):
+    from ldm import yeelight_room as wire
+
+    reader = YeelightReader("127.0.0.1", 12345)
+    connection = _LampSocket(selector=0)
+    monkeypatch.setattr(wire.socket, "create_connection", lambda *a, **k: connection)
+    base = [{"id": i, "n": str(i), "pt": 3, "o": True, "params": {"p": False, "l": 30, "ct": 4000}}
+            for i in (5, 6, 7)]
+    with closing(wire.GroupHintSession(reader, (5, 6))) as session:
+        with pytest.raises(DomainError):
+            session.unchanged(reader, .060)
+        session.poll(reader, 0, .25)
+        assert not session.can_probe
+        session.remember(base)
+        assert session.can_probe
+
+        def reply(data):
+            query, = map(json.loads, data.splitlines())
+            assert query["method"] == "gateway_get.node" and query["params"] == {"id": 0}
+            assert query["id"] == connection.packets[0] + 3
+            nodes = json.loads(json.dumps(base))
+            packet = {"id": query["id"], "nodes": nodes}
+            if fault in ("power", "brightness", "kelvin"):
+                nodes[1]["params"].update({"power": {"p": True}, "brightness": {"l": 41},
+                                           "kelvin": {"ct": 4100}}[fault])
+            if fault == "rename":
+                nodes[0]["n"] = "new"
+            if fault == "foreign":
+                nodes[-1]["params"]["p"] = True
+            if fault == "duplicate":
+                nodes.append(nodes[0])
+            if fault == "offline":
+                nodes[0]["o"] = False
+            if fault == "malformed":
+                nodes[1]["params"]["p"] = 0
+            if fault == "mismatch":
+                nodes.pop(1)
+            if fault == "push":
+                packet["method"] = "gateway_post.prop"
+            if fault == "reject":
+                packet["error"] = "rejected"
+            if fault == "stale":
+                packet["id"] -= 2
+            if fault != "timeout":
+                connection.chunks.append(json.dumps(packet).encode() + b"\r\n")
+
+        monkeypatch.setattr(connection, "sendall", reply)
+        if fault in ("same", "foreign", "power", "brightness", "kelvin", "rename"):
+            unchanged = fault in ("same", "foreign")
+            assert session.unchanged(reader, .060) is unchanged
+            assert session.can_probe is unchanged
+        else:
+            with pytest.raises(DomainError):
+                session.unchanged(reader, .060)
+            assert connection.closed and not session.can_probe
+    assert not session.can_probe and connection.closed
+
+
+@pytest.mark.parametrize("targets", [(1,), (1, 1), (1, 0), (True, 2)])
+def test_group_hint_requires_distinct_positive_nodes(targets):
+    from ldm import yeelight_room as wire
+
+    with pytest.raises(ValueError):
+        wire.GroupHintSession(YeelightReader("127.0.0.1", 12345), targets)

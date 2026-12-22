@@ -8,9 +8,12 @@ from contextlib import ExitStack, closing, nullcontext
 
 from absolute_lamp import PriorPowerPending, power_tables, previous_trial, reserve_power
 
+from ldm.contracts import DomainError
 from ldm.yeelight import YeelightReader
 from ldm.yeelight_room import (
+    GatewayReadInterrupted,
     GroupFinalSession,
+    GroupHintSession,
     GroupPreflightSession,
     GroupReadbackSession,
     read_room_after_write,
@@ -29,7 +32,8 @@ class GroupReservationBlocked(ValueError):
 class GroupPollCadence:
     """Short-lived timing history for the resident worker, never a device-state cache."""
 
-    def __init__(self):
+    def __init__(self, *, group_hints=False):
+        self.group_hints = group_hints
         self.last = None
         self.slow = 0
 
@@ -53,8 +57,12 @@ class GroupPollCadence:
 class RoomSample:
     """Present one pair of gateway replies to the installed field validator."""
 
-    def __init__(self, reader, *, initial, after_write=False, session=None):
-        if not after_write and session is not None:
+    def __init__(self, reader, *, initial, after_write=False, session=None, window=None):
+        if window is not None:
+            if initial or not after_write or not isinstance(session, GroupHintSession):
+                raise ValueError("Expected a bounded group readback")
+            self.topology, self.nodes = session.poll(reader, 0, window)
+        elif not after_write and session is not None:
             self.topology, self.nodes = session.sample(reader, initial=initial)
         elif initial:
             from site_lamp_status import room_collections
@@ -104,8 +112,9 @@ def _members(request):
     return members
 
 
-def _observe(field, reader, policies, *, initial=False, after_write=False, check_group=None, session=None):
-    sample = RoomSample(reader, initial=initial, after_write=after_write, session=session)
+def _observe(field, reader, policies, *, initial=False, after_write=False, check_group=None, session=None,
+             window=None):
+    sample = RoomSample(reader, initial=initial, after_write=after_write, session=session, window=window)
     if check_group is not None:
         check_group(sample, policies)
     states = []
@@ -114,7 +123,20 @@ def _observe(field, reader, policies, *, initial=False, after_write=False, check
             states.append(field._state(sample, policy))
         except field.DomainError:
             states.append(None)
+    if isinstance(session, GroupHintSession) and session.stream is not None and None not in states:
+        session.remember(sample.nodes)
     return states
+
+
+def _poll_slots(schedule, enabled):
+    """Keep every normal deadline. Only split interior slots between full checks."""
+    for i, delay in enumerate(schedule):
+        end = schedule[i + 1] if enabled and i + 1 < len(schedule) else None
+        split = (delay == 0.5 and end == 1.0 or
+                 delay >= 1.25 and delay % 1.0 != 0 and end == delay + 0.25)
+        yield delay, False, end if split else None
+        if split:
+            yield (delay + end) / 2, True, end
 
 
 def set_group_power(field, token, request, offsets, enrollment_active, *, late_scope=None, on_power_ack=None,
@@ -236,9 +258,27 @@ def set_group_power(field, token, request, offsets, enrollment_active, *, late_s
             timing["first_scheduled_poll_ms"] = round(schedule[0] * 1000)
             # Keep a stream only for this acknowledged packet. A missing ACK
             # always gets an immediate, independent read and never a resend.
-            context = closing(GroupReadbackSession(reader)) if checked and ack else nullcontext()
+            hints = (checked and ack and getattr(cadence, "group_hints", False) is True
+                     and schedule[0] == 0.25 and len(offsets) + 1 - len(schedule) >= 2)
+            if hints:
+                context = closing(GroupHintSession(reader, [p.node_id for p in policies]))
+            else:
+                context = closing(GroupReadbackSession(reader)) if checked and ack else nullcontext()
+            # Two omitted pairs pay for surprises. A normal probe costs one
+            # less query if unchanged, one more if changed. An extra costs up
+            # to three. Never borrow from a future mandatory full check.
+            credit = 4
+            partial = False
+            extra_used = 0
             with context as session:
-                for delay in schedule:
+                for delay, extra, end in _poll_slots(schedule, hints):
+                    probe = (end is not None and credit >= (3 if extra else 1)
+                             and session.can_probe and getattr(reader, "_try_ordered_room_reads", True))
+                    # Recheck in the longest initial gap, then only while
+                    # waiting on remaining members. Each extra hint must be
+                    # funded by a previously omitted topology request.
+                    if extra and (not probe or credit <= 4 or extra_used >= 2 or (delay != .75 and not partial)):
+                        continue
                     if delay:
                         remaining = started + delay - time.monotonic()
                         if remaining <= 0 and timing["observation_attempts"]:
@@ -246,9 +286,41 @@ def set_group_power(field, token, request, offsets, enrollment_active, *, late_s
                         if remaining > 0:
                             time.sleep(remaining)
                     try:
+                        window = None
+                        if probe:
+                            limit = min(0.060, started + end - time.monotonic() - 0.075)
+                            if limit < 0.010 and extra:
+                                continue
+                            if limit >= 0.010:
+                                timing["node_probes"] = timing.get("node_probes", 0) + 1
+                                credit -= 1
+                                if extra:
+                                    extra_used += 1
+                                try:
+                                    same = session.unchanged(reader, limit)
+                                except GatewayReadInterrupted:
+                                    timing["probe_interruptions"] = timing.get("probe_interruptions", 0) + 1
+                                    if extra:
+                                        continue
+                                    # The transport closed. Keep this scheduled full check.
+                                    same = False
+                                if same:
+                                    if not extra:
+                                        credit += 2
+                                        # A hint can never be the final per-member receipt.
+                                        final = [None] * len(members)
+                                    continue
+                            if extra:
+                                window = min(0.050, started + end - time.monotonic() - 0.075)
+                                if window < 0.010:
+                                    continue
+                                credit -= 2
+                                timing["midpoint_pairs"] = timing.get("midpoint_pairs", 0) + 1
                         timing["observation_attempts"] += 1
-                        final = _observe(field, reader, policies, after_write=True, session=session)
-                    except (field.DomainError, OSError):
+                        final = _observe(field, reader, policies, after_write=True, session=session, window=window)
+                    except (DomainError, field.DomainError, OSError):
+                        if extra:
+                            continue
                         final = [None] * len(members)
                     observed_ms = round((time.monotonic() - returned) * 1000)
                     if "first_changed_member_ms" not in timing and any(
@@ -258,9 +330,10 @@ def set_group_power(field, token, request, offsets, enrollment_active, *, late_s
                     # One coherent live sample, never a union of different polls.
                     # Only report changed lights and only while all rows match
                     # either their exact starting state or their requested state.
-                    if (ack and on_partial is not None and final != expected
-                            and all(now in (old, goal) for old, goal, now in zip(initial, expected, final, strict=True))
-                            and any(now != old for old, now in zip(initial, final, strict=True))):
+                    partial = (ack and (hints or on_partial is not None) and final != expected
+                               and all(now in (old, goal) for old, goal, now in zip(initial, expected, final, strict=True))
+                               and any(now != old for old, now in zip(initial, final, strict=True)))
+                    if partial and on_partial is not None:
                         timing["partial_observed_ms"] = observed_ms
                         try:
                             on_partial()

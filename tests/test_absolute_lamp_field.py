@@ -2704,3 +2704,101 @@ def test_expired_second_probe_keeps_replay_closed_but_allows_the_next_turn(basel
         status, ack, result = post_power(server, req)
         assert (status, ack, result["power_after"]) == (200, "1", goal)
     assert gw.mock_commands_sent == 2 and gw.nodes[0]["params"]["p"] is False
+
+
+@pytest.fixture
+def group_hint_bridge(request, monkeypatch, lamp_group):
+    monkeypatch.setenv("LDM_LAMP_GROUP_HINTS", "1" if request.param else "0")
+    return request.getfixturevalue("baseline_bridge")
+
+
+@pytest.mark.parametrize("group_hint_bridge,scenario", [
+    (False, "baseline"), (True, "early"), (True, "normal"), (True, "disjoint"),
+    (True, "drift"), (True, "bounce"), (True, "interrupted"), (True, "incomplete"),
+], indirect=["group_hint_bridge"])
+def test_group_hint_is_never_a_receipt(lamp_group, group_hint_bridge, monkeypatch, scenario):
+    server, _, gateway, events = group_hint_bridge
+    _, lamps, payload, _, _, directory = lamp_group
+    for lamp in lamps:
+        lamp["params"]["p"] = False
+    respond = gateway.respond
+    turns = []
+    active = False
+
+    def progress(frame):
+        nonlocal active
+        reply = respond(frame)
+        if frame["method"] == "gateway_set.prop":
+            active = True
+            turns.append([])
+        elif active and frame["method"] == "gateway_get.node":
+            turns[-1].append(frame["id"])
+            nodes = [n for n in reply["nodes"] if n["pt"] == 3]
+            n = len(turns[-1])
+            if len(turns) < 3:
+                if n <= 3:
+                    for node in nodes:
+                        node["params"]["p"] = not node["params"]["p"]
+            elif n == 1 or n == 2 and scenario != "normal":
+                for node in nodes[int(scenario == "disjoint"):]:
+                    node["params"]["p"] = False
+                if n == 2 and scenario == "interrupted":
+                    time.sleep(0.095)
+                if n == 2 and scenario == "incomplete":
+                    reply["nodes"].remove(nodes[-1])
+            elif n in (3, 4) and scenario == "disjoint":
+                nodes[0]["params"]["p"] = False
+            elif n == 4 and scenario == "drift":
+                nodes[-1]["params"]["l"] = 43
+            elif n == 4 and scenario == "bounce":
+                for node in nodes:
+                    node["params"]["p"] = False
+        return reply
+
+    monkeypatch.setattr(gateway, "respond", progress)
+    for i in range(3):
+        before = len(events)
+        status, ack, result = _post_resident_group(server, payload(f"hint-{i}", not i % 2))
+        active = False
+        assert (status, ack, result["status"]) == (200, "1", "verified")
+        assert all(member["executed"] for member in result["members"])
+        methods = [k for k, _ in events[before:]]
+        assert methods.count("gateway_set.prop") == 1
+        tail = methods[methods.index("gateway_set.prop") + 1:]
+        assert tail[-2:] == ["gateway_get.topology", "gateway_get.node"]
+        assert len(set(turns[-1])) == len(turns[-1])
+    assert gateway.mock_commands_sent == 3
+    with sqlite3.connect(directory / "state/trials.sqlite") as db:
+        spans = [json.loads(row[0])["timing"] for row in db.execute(
+            "SELECT receipt FROM lamp_power_groups ORDER BY rowid")]
+    assert [row["first_scheduled_poll_ms"] for row in spans] == [0, 0, 250]
+    assert all("node_probes" not in row for row in spans[:2])
+    last = spans[-1]
+    if scenario == "baseline":
+        assert "node_probes" not in last
+        assert tail == ["gateway_get.topology", "gateway_get.node"] * 3
+    elif scenario == "early":
+        assert last["midpoint_pairs"] == 1 and last["observation_attempts"] == 2
+        assert len(tail) == 6 and last["node_probes"] == 2
+    elif scenario in ("normal", "interrupted"):
+        assert last.get("probe_interruptions", 0) == int(scenario == "interrupted")
+        assert last["node_probes"] == 1 and last["observation_attempts"] == 2 and len(tail) == 5
+    elif scenario == "incomplete":
+        assert last["node_probes"] == 1 and len(tail) == 5
+        assert last["all_members_ms"] >= 1000
+    else:
+        assert last["all_members_ms"] >= 1000
+        assert last["midpoint_pairs"] == 1 and last["observation_attempts"] == 3
+
+
+def test_group_hint_deadlines_and_required_checks(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "packaging/office-windows"))
+    from group_lamp_power import _poll_slots
+
+    offsets = (0.25, 0.5, 1., 1.25, 1.5, 1.75, 2., 2.25, 2.5, 4., 5., 6.)
+    assert list(_poll_slots(offsets, False)) == [(t, False, None) for t in offsets]
+    slots = list(_poll_slots(offsets, True))
+    assert [t for t, extra, end in slots if not extra] == list(offsets)
+    assert [t for t, extra, end in slots if extra] == [.75, 1.375, 1.625, 1.875, 2.375]
+    assert all(end is None or end - t >= .125 for t, extra, end in slots)
+    assert [t for t, extra, end in slots if end is None] == [.25, 1., 2., 2.5, 4., 5., 6.]

@@ -387,6 +387,50 @@ class GroupReadbackSession(_ReadbackSession):
         super().__init__(reader, 0)
 
 
+class GroupHintSession(GroupReadbackSession):
+    """Only an unchanged node set can suppress an intermediate group poll.
+
+    Bind the reference to this packet's last complete, validated readback.
+    No previous topology or lamp readings are returned by a probe.
+    """
+
+    def __init__(self, reader, targets):
+        super().__init__(reader)
+        self.targets = tuple(targets)
+        if (len(self.targets) < 2 or any(type(i) is not int or i <= 0 for i in self.targets)
+                or len(set(self.targets)) != len(self.targets)):
+            raise ValueError("Expected distinct group nodes")
+        self._reference = None
+
+    def close(self):
+        self._reference = None
+        super().close()
+
+    def poll(self, reader, node_id, timeout):
+        self._reference = None
+        return super().poll(reader, node_id, timeout)
+
+    def _members(self, nodes):
+        return tuple(LampReadbackSession._fingerprint([n for n in nodes if n.get("id") == i], i)
+                     for i in self.targets)
+
+    def remember(self, nodes):
+        if self.stream is not None:
+            self._reference = self._members(nodes)
+
+    @property
+    def can_probe(self):
+        return self.stream is not None and self._reference is not None
+
+    def unchanged(self, reader, timeout):
+        if not self.can_probe:
+            raise DomainError("gateway_no_lamp_reference")
+        same = self._exchange(reader, 0, timeout, probe=lambda nodes: self._members(nodes) == self._reference)
+        if not same:
+            self._reference = None
+        return same
+
+
 class LampReadbackSession(_ReadbackSession):
     """Keep a socket only for the explicit checks following one lamp ACK."""
 
