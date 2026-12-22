@@ -828,6 +828,29 @@ def _second_readout(torch, adapters, first, second):
 
 def _paired_layers(model, blocks, first_role, second_role, *, observed=None):
     """Validate all adapters on each call without scanning every layer twice."""
+    import torch
+
+    # A negative nn.Module lookup raises AttributeError for every ordinary
+    # module. Check the same namespaces directly, but never assume the
+    # standard lookup rules for proxies or class descriptors. Only remember
+    # the lookup convention for this pass, never whether an adapter exists.
+    plain = {}
+
+    def has_adapter(module):
+        cls = type(module)
+        direct = plain.get(cls)
+        if direct is None:
+            direct = (cls.__getattribute__ is object.__getattribute__
+                      and getattr(cls, "__getattr__", None) is torch.nn.Module.__getattr__
+                      and not any("lora_A" in vars(parent) for parent in cls.__mro__))
+            plain[cls] = direct
+        if direct:
+            fields = vars(module)
+            if ("lora_A" not in fields and "lora_A" not in fields["_modules"]
+                    and "lora_A" not in fields["_parameters"] and "lora_A" not in fields["_buffers"]):
+                return False
+        return hasattr(module, "lora_A")
+
     roles = []
     inspected = set()
     for block in blocks:
@@ -836,10 +859,10 @@ def _paired_layers(model, blocks, first_role, second_role, *, observed=None):
         for _, module in block.named_modules(memo=members):
             if observed is not None:
                 observed.append(module)
-            if hasattr(module, "lora_A"):
+            if has_adapter(module):
                 adapted.append(module)
         if (not adapted or any(first_role not in m.lora_A or second_role not in m.lora_A for m in adapted)
-                or any(hasattr(m, "lora_A") for m in block.mlp.modules())):
+                or any(has_adapter(m) for m in block.mlp.modules())):
             raise RuntimeError("incompatible layer adapters")
         roles.append(adapted)
         inspected.update(members)
@@ -850,7 +873,7 @@ def _paired_layers(model, blocks, first_role, second_role, *, observed=None):
     for _, module in model.named_modules(memo=inspected):
         if module in missing:
             missing.remove(module)
-        elif hasattr(module, "lora_A"):
+        elif has_adapter(module):
             raise RuntimeError("adapter outside paired decoder blocks")
     if missing:
         raise RuntimeError("detached paired decoder blocks")

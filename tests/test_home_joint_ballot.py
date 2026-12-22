@@ -352,6 +352,45 @@ def test_paired_traversal_checks_attachment_and_adapters_again_after_a_good_call
     check_idle(layers, adapters)
 
 
+@pytest.mark.parametrize("kind", ["attribute", "child", "buffer", "parameter", "descriptor", "dynamic", "proxy"])
+def test_adapter_search_honors_torch_namespaces_and_custom_lookups(torch_cpu, kind):
+    nn = torch_cpu.nn
+    engine, _, _, _, _, layers = tiny_model(torch_cpu)
+
+    class Descriptor(nn.Module):
+        @property
+        def lora_A(self):
+            return {}
+
+    class Dynamic(nn.Module):
+        def __getattr__(self, name):
+            if name == "lora_A":
+                return {}
+            return super().__getattr__(name)
+
+    class Proxy(nn.Module):
+        def __getattribute__(self, name):
+            if name == "lora_A":
+                return {}
+            return super().__getattribute__(name)
+
+    external = nn.Module()
+    engine.model.add_module("outside", external)
+    assert joint._paired_layers(engine.model, layers, "member", "default") == [[b.role] for b in layers]
+    if kind == "attribute":
+        external.lora_A = None
+    elif kind == "child":
+        external.lora_A = nn.ModuleDict()
+    elif kind == "parameter":
+        external.register_parameter("lora_A", None)
+    elif kind == "buffer":
+        external.register_buffer("lora_A", None)
+    else:
+        external.nested = {"descriptor": Descriptor, "dynamic": Dynamic, "proxy": Proxy}[kind]()
+    with pytest.raises(RuntimeError, match="outside"):
+        joint._paired_layers(engine.model, layers, "member", "default")
+
+
 def test_paired_validation_revisits_roots_without_rewalking_children(torch_cpu, monkeypatch):
     engine, _, _, _, _, layers = tiny_model(torch_cpu)
     visited = []
