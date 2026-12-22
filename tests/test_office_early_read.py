@@ -869,6 +869,50 @@ class EarlyReadTests(unittest.IsolatedAsyncioTestCase):
             timer.return_value.start.assert_called_once()
         return send, lambda: callback(*args), cancel, close, marker, timer.return_value
 
+    async def test_completed_group_skips_graph_and_late_identity_without_rescoring(self):
+        self.score.return_value = dict(action="turn_off", target="group", inference_ms=1)
+        send, invoke, _, _, _, timer = await self.graph_identity()
+        invoke()
+        with patch.object(self.mod, "_start_identity") as late:
+            timings = await self.hint_reply()
+        send.assert_not_called()
+        late.assert_not_called()
+        timer.cancel.assert_called_once()
+        self.assertNotIn("graph_identity_lead_ms", timings)
+        self.assertEqual(timings["early_history_score"], 1)
+        self.score.assert_called_once()
+
+    def test_completed_group_does_not_compete_with_resident_group_worker(self):
+        self.enable_identity()
+        p = self.mod
+        vote = p._SceneVote({"action": "delegate"}, "a" * 32)
+        with patch.object(p.threading, "Timer") as timer, patch.object(p, "_hint_gateway") as send:
+            for target in ("group", "desk"):
+                for ready in (False, True):
+                    with self.subTest(target=target, ready=ready):
+                        timer.reset_mock()
+                        send.reset_mock()
+                        answer = p.Future()
+                        result = ({"target": target, "action": "turn_off"}, 1., {})
+                        if ready:
+                            answer.set_result(result)
+                        handle = p._schedule_identity(self.req, self.policy, "msg", vote,
+                                                      score_started=p.time.perf_counter() - .2, outcome=answer)
+                        if ready and target == "group":
+                            self.assertIsNone(handle)
+                            timer.assert_not_called()
+                            continue
+                        if not ready:
+                            answer.set_result(result)
+                        delay, callback, args = timer.call_args.args
+                        self.assertEqual(delay, 0)
+                        callback(*args)
+                        if target == "group":
+                            send.assert_not_called()
+                        else:
+                            send.assert_called_once_with(self.policy, "msg", self.runtime.control)
+        self.send.assert_not_called()
+
     async def test_graph_probe_replaces_only_the_hint_never_the_read_or_score(self):
         send, invoke, _, _, _, timer = await self.graph_identity()
         invoke()

@@ -2248,8 +2248,20 @@ def _identity_control(request, policy, message):
     return control
 
 
-def _schedule_identity(request, policy, message, vote, *, score_started=None):
-    if not vote or vote.get("action") != "delegate":
+def _skip_identity(outcome):
+    # Group writes cannot use single-lamp markers. Even a zero-delay timer
+    # can occupy the private worker while a completed group is dispatched.
+    # Never wait for advice here. The normal route still validates its result.
+    if outcome is None or not outcome.done():
+        return False
+    if outcome.cancelled() or outcome.exception() is not None:
+        return True
+    result, _, _ = outcome.result()
+    return result.get("target") == "group"
+
+
+def _schedule_identity(request, policy, message, vote, *, score_started=None, outcome=None):
+    if not vote or vote.get("action") != "delegate" or _skip_identity(outcome):
         return None
     control = _identity_control(request, policy, message)
     if control is None:
@@ -2259,11 +2271,15 @@ def _schedule_identity(request, policy, message, vote, *, score_started=None):
     # Leave time for the probe within the same 250 ms field freshness limit.
     delay = .180 if isinstance(vote, _SceneVote) else .350
     lead = max(0, time.perf_counter() - score_started) if score_started is not None else 0
-    return _start_identity(policy, message, control, max(0, delay - lead))
+    return _start_identity(policy, message, control, max(0, delay - lead), outcome=outcome)
 
 
-def _start_identity(policy, message, control, delay):
-    timer = threading.Timer(delay, _hint_gateway, (policy, message, control))
+def _start_identity(policy, message, control, delay, *, outcome=None):
+    def while_useful(*args):
+        if not _skip_identity(outcome):
+            _hint_gateway(*args)
+
+    timer = threading.Timer(delay, _hint_gateway if outcome is None else while_useful, (policy, message, control))
     timer.daemon = True
     try:
         timer.start()
@@ -2495,6 +2511,7 @@ class _EarlyRead:
             return
         with self.lock:
             if (self.slot is not slot or self.identity_started is not None or cancel.is_set()
+                    or self.advice is None or _skip_identity(self.advice[3])
                     or getattr(control, "drain_requested", False)):
                 return
             self.identity_started = time.perf_counter()
@@ -3496,7 +3513,7 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
         hint = None
         if with_history and not independent_request and "graph_identity_lead_ms" not in timings:
             hint = _schedule_identity(request, policy, message, catalog_vote,
-                                      score_started=began if prepared is not None else None)
+                                      score_started=began if prepared is not None else None, outcome=prepared)
         try:
             if prepared is None:
                 result = timed_call(timings, "room_model", score_initial_room, request, snapshot, text,
