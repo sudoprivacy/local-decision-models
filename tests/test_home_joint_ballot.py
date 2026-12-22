@@ -521,7 +521,8 @@ def test_temporary_readout_never_leaves_a_mislabeled_head(torch_cpu, fault):
 @pytest.mark.parametrize("adapt_output,fault", [
     (False, None), (True, None), (False, "other"), (True, "other"), (True, "output")
 ])
-def test_paired_output_uses_original_adapters_and_cleans_up(torch_cpu, adapt_output, fault):
+@pytest.mark.parametrize("full", [False, True])
+def test_paired_output_uses_original_adapters_and_cleans_up(torch_cpu, monkeypatch, adapt_output, fault, full):
     torch = torch_cpu
 
     class Projection(torch.nn.Module):
@@ -565,11 +566,32 @@ def test_paired_output_uses_original_adapters_and_cleans_up(torch_cpu, adapt_out
             adapted._active_adapter = ["purpose"]
         active = True
         args = torch, block, original, [adapted], *lanes, ("purpose", "scene_intent")
+        if full:
+            del block.linear_attn
+
+            class Full:
+                o_proj = out
+
+                def __call__(self, hidden_states):
+                    if fault == "other" and adapted.active_adapters == ["scene_intent"]:
+                        raise ValueError("other")
+                    value = 1 if adapted.active_adapters == ["purpose"] else -1
+                    return self.o_proj(hidden_states + value), None
+
+            block.self_attn = Full()
+            block.input_layernorm = torch.nn.Identity()
+            monkeypatch.setattr(joint, "_direct_prefill", lambda current, paired: current is block and paired)
+
+        def invoke():
+            if full:
+                return joint._combine(*args, paired_prefill=True, joint_outputs=True)
+            return joint._output_pair(*args)
+
         if fault:
             with pytest.raises(ValueError, match=fault):
-                joint._gdn_pair(*args)
+                invoke()
         else:
-            a, b = joint._gdn_pair(*args)
+            a, b = invoke()
             torch.testing.assert_close(a, first)
             torch.testing.assert_close(b, second)
         assert adapted.active_adapters == ["purpose"]
@@ -702,7 +724,8 @@ def test_three_separate_batches_use_one_stream_and_restore_every_override(torch_
     expected = score(engine, rows)[0]
     calls = []
 
-    def combine(runtime, block, roles, lanes, mask, checks):
+    def combine(runtime, block, roles, lanes, mask, checks, *, joint_outputs):
+        assert not joint_outputs
         assert runtime is torch and mask is adapters.gdn_mask
         assert [len(x) for x, _ in lanes] == [1, 2, 1]
         assert all(m.active_adapters == ["default"] for m in roles)
@@ -740,7 +763,8 @@ def test_three_separate_batches_use_one_stream_and_restore_every_override(torch_
     assert joint._score_checked_scope(scorer, rows, score)[0] == expected
 
 @pytest.mark.parametrize("linear", [True, False])
-def test_check_block_preserves_separate_padded_rows(torch_cpu, monkeypatch, linear):
+@pytest.mark.parametrize("joined", [False, True])
+def test_check_block_preserves_separate_padded_rows(torch_cpu, monkeypatch, linear, joined):
     torch = torch_cpu
 
     def mask(x, m):
@@ -751,15 +775,17 @@ def test_check_block_preserves_separate_padded_rows(torch_cpu, monkeypatch, line
     block.post_attention_layernorm = torch.nn.LayerNorm(4).eval()
     if linear:
         projections = block.linear_attn
+        output = torch.nn.Linear(4, 4, bias=False).eval()
 
         class Attention:
+            out_proj = output
             in_proj_qkv = projections.in_proj_qkv
             in_proj_z = projections.in_proj_z
 
             def __call__(self, hidden_states, cache_params, attention_mask):
                 assert cache_params is None
                 x = mask(hidden_states, attention_mask)
-                return self.in_proj_qkv(x)[..., :4] + self.in_proj_z(x)
+                return self.out_proj(self.in_proj_qkv(x)[..., :4] + self.in_proj_z(x))
 
         block.linear_attn = Attention()
     else:
@@ -776,7 +802,9 @@ def test_check_block_preserves_separate_padded_rows(torch_cpu, monkeypatch, line
             y = x + z
             expected.append(y + block.mlp(block.post_attention_layernorm(y)))
         checks = []
-        actual = joint._check_block(torch, block, [], lanes, mask, checks)
+        actual = joint._check_block(torch, block, [], lanes, mask, checks, joint_outputs=joined)
+        if linear:
+            assert "forward" not in vars(output)
         joint._verify_inputs(torch, checks)
         for a, b in zip(actual, expected, strict=True):
             torch.testing.assert_close(a, b)

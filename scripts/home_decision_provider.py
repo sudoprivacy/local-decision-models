@@ -408,6 +408,7 @@ class Scorer:
                 from home_joint_ballot import enable_gdn_inputs
 
                 enable_gdn_inputs(self.room_adapters, paired=getattr(self.args, "paired_prefill", False))
+                self.room_adapters.joint_attention_outputs = getattr(self.args, "joint_attention_outputs", False)
                 if getattr(self.args, "gb10_pointwise", False):
                     from home_gb10_pointwise import enable_pointwise
 
@@ -1452,6 +1453,8 @@ def main():
                         help="Experimentally share unadapted MLPs for named single-lamp votes.")
     parser.add_argument("--joint-group-power", action="store_true",
                         help="Pair previously co-used lamp group questions on repeated inputs, rescoring every vote.")
+    parser.add_argument("--joint-attention-outputs", action="store_true",
+                        help="Batch attention output projections while keeping each ballot mask and adapter.")
     parser.add_argument("--joint-group-check", action="store_true",
                         help="Score a repeated family membership check with two earlier default-adapter questions.")
     parser.add_argument("--joint-scene-purpose", action="store_true",
@@ -1521,6 +1524,8 @@ def main():
         parser.error("--batch-named-open requires --batch-kelvin-roles and --named-lamp-review")
     if args.joint_named_power and not (args.batch_named_open and args.relation_members and not args.defer_lamp_reference):
         parser.error("--joint-named-power requires named opening and full relation ballots")
+    if args.joint_attention_outputs and not args.joint_group_check:
+        parser.error("--joint-attention-outputs requires --joint-group-check")
     if args.joint_group_check and not (args.joint_group_power and args.gb10_packed_columns):
         parser.error("--joint-group-check requires joint group power and packed GB10 scoring")
     if args.joint_group_power and not (args.joint_named_power and args.batch_group_direction and args.paired_prefill):

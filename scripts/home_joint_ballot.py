@@ -468,14 +468,43 @@ def _attention_only(block, lane):
     return result
 
 
-def _gdn_pair(torch, block, original, adapted, left, right, roles, *, direct=False):
+def _project_lanes(torch, projection, base, captured, lanes, apply):
+    # Preserve each lane's adapter and padded token layout. Only the output
+    # projection sees the combined batch. Attention never crosses questions.
+    if len(captured) != len(lanes) or any(
+        x.ndim != 3 or x.shape[:2] != lane[0].shape[:2] for x, lane in zip(captured, lanes, strict=True)
+    ):
+        raise RuntimeError("Invalid attention output layout")
+    flat = [x.flatten(0, 1) for x in captured]
+    sizes = [x.size(0) for x in flat]
+    parts = base(torch.cat(flat)).split(sizes, 0)
+    outputs = [y.view(*x.shape[:2], -1) for x, y in zip(captured, parts, strict=True)]
+    if projection is not base:
+        # Re-enter each PEFT wrapper once with its own original features.
+        calls = list(zip(captured, outputs, strict=True))
+
+        def consume(x):
+            if not calls or calls[0][0] is not x:
+                raise RuntimeError("Unexpected adapted attention output input")
+            return calls.pop(0)[1]
+
+        with _forward(base, consume):
+            outputs = [apply(i, x) for i, x in enumerate(captured)]
+        if calls:
+            raise RuntimeError("Missing attention output projection")
+    if any(out.shape != lane[0].shape for lane, out in zip(lanes, outputs, strict=True)):
+        raise RuntimeError("Invalid attention residual layout")
+    return outputs
+
+
+def _output_pair(torch, block, original, adapted, left, right, roles, *, direct=False):
     """Keep the native attention paths and share only the dense output product.
 
     The pinned decoder adds attention to its input, then adds the MLP of
-    the normalized residual. Hold each attention result at out_proj, then
+    the normalized residual. Hold each attention result before projection, then
     reconstruct those two additions after applying the original adapters.
     """
-    projection = block.linear_attn.out_proj
+    projection = block.linear_attn.out_proj if hasattr(block, "linear_attn") else block.self_attn.o_proj
     base = _dense_base(torch, projection)
     captured = []
 
@@ -496,7 +525,7 @@ def _gdn_pair(torch, block, original, adapted, left, right, roles, *, direct=Fal
                 module._active_adapter = active
 
     if direct:
-        # out_proj is the last operation. Return its input for the real
+        # The output projection is last. Return its input for the real
         # paired projection below without constructing a zero output.
         with _forward(projection, lambda x: x):
             captured = [_attention_only(block, left), other(lambda: _attention_only(block, right))]
@@ -505,41 +534,30 @@ def _gdn_pair(torch, block, original, adapted, left, right, roles, *, direct=Fal
               _forward(block.post_attention_layernorm, lambda x: x)):
             original(left[0], **left[1])
             other(lambda: original(right[0], **right[1]))
-    if len(captured) != 2 or any(x.ndim != 3 or x.shape[:2] != lane[0].shape[:2]
-                                for x, lane in zip(captured, (left, right), strict=True)):
-        raise RuntimeError("Invalid GDN output layout")
-    flat = [x.flatten(0, 1) for x in captured]
-    sizes = [x.size(0) for x in flat]
-    pair = base(torch.cat(flat)).split(sizes, 0)
-    outputs = [y.view(*x.shape[:2], -1) for x, y in zip(captured, pair, strict=True)]
-    if projection is not base:
-        # Re-enter each PEFT wrapper once with its own original features.
-        calls = list(zip(captured, outputs, strict=True))
 
-        def consume(x):
-            if not calls or calls[0][0] is not x:
-                raise RuntimeError("Unexpected adapted GDN output input")
-            return calls.pop(0)[1]
+    def apply(index, x):
+        return projection(x) if index == 0 else other(lambda: projection(x))
 
-        with _forward(base, consume):
-            outputs = [projection(captured[0]), other(lambda: projection(captured[1]))]
-        if calls:
-            raise RuntimeError("Missing GDN output projection")
-    if any(out.shape != lane[0].shape for lane, out in zip((left, right), outputs, strict=True)):
-        raise RuntimeError("Invalid GDN residual layout")
+    outputs = _project_lanes(torch, projection, base, captured, (left, right), apply)
     a, b = left[0] + outputs[0], right[0] + outputs[1]
     features = [block.post_attention_layernorm(x).flatten(0, 1) for x in (a, b)]
+    sizes = [feature.size(0) for feature in features]
     x, y = block.mlp(torch.cat(features).unsqueeze(0)).split(sizes, 1)
     return a + x.view_as(a), b + y.view_as(b)
 
 
 def _combine(torch, block, original, adapted, left, right, roles, *, gdn_mask=None, checks=None,
-             paired_prefill=False):
+             paired_prefill=False, joint_outputs=False):
     direct = _direct_prefill(block, paired_prefill)
+    if (joint_outputs and direct and not hasattr(block, "linear_attn")
+            and roles in (("purpose", "scene_intent"), ("member", "default"))):
+        members = roles == ("member", "default") and left[0].size(0) == 2 and right[0].size(0) == 3
+        with _gdn_inputs(torch, block, left, right, gdn_mask, checks, member_inputs=members):
+            return _output_pair(torch, block, original, adapted, left, right, roles, direct=True)
     if (paired_prefill and hasattr(block, "linear_attn")
-            and (roles == ("purpose", "scene_intent") or right[0].size(0) == 3)):
+            and (roles == ("purpose", "scene_intent") or right[0].size(0) == 3 or (joint_outputs and direct))):
         with _gdn_inputs(torch, block, left, right, gdn_mask, checks, reuse_mask=direct):
-            return _gdn_pair(torch, block, original, adapted, left, right, roles, direct=direct)
+            return _output_pair(torch, block, original, adapted, left, right, roles, direct=direct)
     # The pinned Qwen block adds its MLP output exactly once to the residual.
     # Keep the original two attention paths, including their separate adapters.
     features = []
@@ -548,7 +566,7 @@ def _combine(torch, block, original, adapted, left, right, roles, *, gdn_mask=No
         features.append(hidden)
         return torch.zeros_like(hidden)
 
-    # The single-row scene/purpose pair must retain its original matmul shapes.
+    # Preserve the original input-projection shapes for the scene/purpose pair.
     members = (paired_prefill and roles == ("member", "default")
                and left[0].size(0) == 2 and right[0].size(0) == 3)
 
@@ -583,7 +601,7 @@ def _combine(torch, block, original, adapted, left, right, roles, *, gdn_mask=No
 
 
 def _interleave(torch, blocks, roles, left, right, *, timeout, names=("member", "default"),
-                gdn_mask=None, paired_prefill=False):
+                gdn_mask=None, paired_prefill=False, joint_outputs=False):
     """The calling thread owns the first head. Release it only after restoring that head."""
     submit, ready = Queue(), Queue()
     owner = threading.current_thread()
@@ -644,7 +662,8 @@ def _interleave(torch, blocks, roles, left, right, *, timeout, names=("member", 
             if index != expected or index != completed:
                 raise RuntimeError("mismatched layer order")
             a, b = _combine(torch, block, original, roles[index], (hidden, params), (x, kw), names,
-                            gdn_mask=gdn_mask, checks=checks, paired_prefill=paired_prefill)
+                            gdn_mask=gdn_mask, checks=checks, paired_prefill=paired_prefill,
+                            joint_outputs=joint_outputs)
             completed += 1
             ready.put(a)
             return b
@@ -749,7 +768,8 @@ def _score_roles(engine, adapters, first_rows, other_rows, score, names):
 
         first, second = _interleave(torch, blocks, roles, lambda: score(engine, first_rows)[0],
                                     direction, timeout=6, names=names, gdn_mask=getattr(adapters, "gdn_mask", None),
-                                    paired_prefill=getattr(adapters, "paired_prefill", False))
+                                    paired_prefill=getattr(adapters, "paired_prefill", False),
+                                    joint_outputs=getattr(adapters, "joint_attention_outputs", False) is True)
         if (adapters.active != first_role or model.active_adapters != [first_role]
                 or len(first) != len(first_rows) or len(second) != len(other_rows)):
             raise RuntimeError("invalid joint readout")
@@ -758,16 +778,10 @@ def _score_roles(engine, adapters, first_rows, other_rows, score, names):
         _exclusive.release()
 
 
-def _check_block(torch, block, roles, lanes, mask, checks):
-    """Share the unadapted MLP across three independently padded default forwards."""
-    if (not _direct_prefill(block, True) or mask is None
-            or any(module.active_adapters != ["default"] for module in roles)):
-        raise RuntimeError("unexpected family-check decoder")
-    # The original scope/family pair keeps its exact input-projection shapes.
-    # The independent last check must still apply its own padding mask.
+def _check_attentions(torch, block, lanes, mask, checks):
     linear = hasattr(block, "linear_attn")
     with _gdn_inputs(torch, block, lanes[0], lanes[1], mask, checks, reuse_mask=linear):
-        residuals = [x + _attention_only(block, (x, kw)) for x, kw in lanes[:2]]
+        captured = [_attention_only(block, lane) for lane in lanes[:2]]
     third, kw = lanes[2]
     if linear:
         attention = block.linear_attn(hidden_states=block.input_layernorm(third),
@@ -775,14 +789,32 @@ def _check_block(torch, block, roles, lanes, mask, checks):
                                       attention_mask=kw.get("attention_mask"))
     else:
         attention = _attention_only(block, lanes[2])
-    residuals.append(third + attention)
+    return [*captured, attention]
+
+
+def _check_block(torch, block, roles, lanes, mask, checks, *, joint_outputs=False):
+    """Share the unadapted MLP across three independently padded default forwards."""
+    if (not _direct_prefill(block, True) or mask is None
+            or any(module.active_adapters != ["default"] for module in roles)):
+        raise RuntimeError("unexpected family-check decoder")
+    # The original scope/family pair keeps its exact input-projection shapes.
+    # The independent last check must still apply its own padding mask.
+    if joint_outputs and hasattr(block, "linear_attn"):
+        projection = block.linear_attn.out_proj
+        base = _dense_base(torch, projection)
+        with _forward(projection, lambda x: x):
+            captured = _check_attentions(torch, block, lanes, mask, checks)
+        outputs = _project_lanes(torch, projection, base, captured, lanes, lambda _, x: projection(x))
+    else:
+        outputs = _check_attentions(torch, block, lanes, mask, checks)
+    residuals = [lane[0] + y for lane, y in zip(lanes, outputs, strict=True)]
     features = [block.post_attention_layernorm(x).flatten(0, 1) for x in residuals]
     sizes = [x.size(0) for x in features]
     pieces = block.mlp(torch.cat(features).unsqueeze(0)).split(sizes, 1)
     return [x + out.view_as(x) for x, out in zip(residuals, pieces, strict=True)]
 
 
-def _interleave_check(torch, blocks, roles, mask, calls, *, timeout):
+def _interleave_check(torch, blocks, roles, mask, calls, *, timeout, joint_outputs=False):
     """Park each Swift caller at its next block. Only one caller runs at a time."""
     stream = torch.cuda.current_stream()
     owner = threading.current_thread()
@@ -840,7 +872,7 @@ def _interleave_check(torch, blocks, roles, mask, calls, *, timeout):
                 if number != index:
                     raise RuntimeError("family check layer order changed")
                 lanes.append((hidden, params))
-            hidden = _check_block(torch, block, roles[index], lanes, mask, checks)
+            hidden = _check_block(torch, block, roles[index], lanes, mask, checks, joint_outputs=joint_outputs)
             scoped, parked[0], parked[1] = hidden
             completed += 1
             if completed == len(blocks):
@@ -889,7 +921,8 @@ def _score_checked_scope(scorer, rows, score):
             raise RuntimeError("incompatible family check model or template")
         roles = _paired_layers(model, blocks, "default", "default")
         calls = [lambda batch=batch: score(engine, batch)[0] for batch in (rows[:1], rows[1:3], rows[3:])]
-        scores = _interleave_check(torch, blocks, roles, adapters.gdn_mask, calls, timeout=6)
+        scores = _interleave_check(torch, blocks, roles, adapters.gdn_mask, calls, timeout=6,
+                                   joint_outputs=getattr(adapters, "joint_attention_outputs", False) is True)
         if (adapters.active != "default" or model.active_adapters != ["default"]
                 or [len(s) for s in scores] != [1, 2, 1]):
             raise RuntimeError("invalid family check readout")

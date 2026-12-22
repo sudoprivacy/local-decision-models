@@ -78,6 +78,11 @@ def test_joint_groups_require_resident_paired_roles_and_direction():
     assert "--joint-group-check" not in review_flags(packed)
     fast = dict(packed, joint_group_check=True)
     assert review_flags(fast) == [*review_flags(packed), "--joint-group-check"]
+    paired = dict(fast, joint_attention_outputs=True)
+    assert review_flags(paired) == [*review_flags(fast), "--joint-attention-outputs"]
+    for bad in ({"joint_group_check": False}, {"joint_attention_outputs": 1}):
+        with pytest.raises(ValueError):
+            review_flags({**paired, **bad})
     for bad in ({"joint_group_power": False}, {"gb10_packed_columns": False}, {"joint_group_check": 1}):
         with pytest.raises(ValueError):
             review_flags({**fast, **bad})
