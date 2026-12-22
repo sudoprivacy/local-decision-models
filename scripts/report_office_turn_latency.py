@@ -692,10 +692,75 @@ def interactive_scenes(captures):
     }
 
 
+def polling_comparison(captures, study):
+    """Cross each direct turn with every independently timed polling opportunity.
+
+    This is an optimistic sensitivity calculation at submission, not a test of
+    cached writes. Even an eligible sample can change before the model finishes.
+    Do not infer a hit from future agreement with the reference measurement.
+    """
+    pairs = list(captures)
+    verified = interactive_pairs(pairs)
+    turns = [(r["progress_ms"], r["office_room_timing"]["early_join_ms"])
+             for p in pairs for r in p["records"] if not r.get("child")]
+    rows = study["records"]
+    if (study.get("complete") is not True or _ms(study, "hardware_writes") or study.get("error")
+            or not isinstance(rows, list) or not rows or len(turns) != verified["direct_turns"]):
+        raise ValueError("expected completed read-only polling comparison")
+    samples = {}
+    for row in rows:
+        period, slot = _ms(row, "period"), _ms(row, "slot")
+        reverse, available = row["iteration"], row["available"]
+        phase = _ms(row, "phase")
+        group = samples.setdefault(period, {True: {}, False: {}})
+        if (period == 0 or phase >= 100 or type(reverse) is not bool or type(available) is not bool
+                or slot in group[reverse]):
+            raise ValueError("invalid polling slot")
+        age = row.get("age")
+        if available:
+            if (type(age) not in (float, int) or not 0 <= age < float("inf")
+                    or any(row.get(k) is not True for k in ("devices", "actuators", "labels"))):
+                raise ValueError("missing or inconsistent reference state")
+        elif age is not None:
+            raise ValueError("missing sample has an age")
+        group[reverse][slot] = (phase, age)
+
+    def schedule(group, reverse):
+        block = group[reverse]
+        if not block or sorted(block) != list(range(len(block))):
+            raise ValueError("missing polling offsets")
+        return [block[i][0] for i in range(len(block))]
+
+    reference = schedule(next(iter(samples.values())), False)
+    if len(reference) != len(set(reference)):
+        raise ValueError("duplicate sampling phases")
+    by_period = []
+    for period, group in sorted(samples.items()):
+        if schedule(group, False) != reference or schedule(group, True) != reference[::-1]:
+            raise ValueError("mismatched polling schedules")
+        ages = [age for block in group.values() for _, age in block.values()]
+        scenarios = []
+        for limit in (100, 200, 500):
+            # Age runs from having *started* the previous read. Never use a
+            # missing or stale sample, and charge no benefit for a zero wait.
+            hits = sum(age is not None and age <= limit for age in ages)
+            helped = hits * sum(wait > 0 for _, wait in turns)
+            new_fast = hits * sum(total >= 1000 > total - wait for total, wait in turns)
+            scenarios.append(dict(max_age_ms=limit, eligible_samples=hits, faster_pairs=helped,
+                                  newly_under_1s_pairs=new_fast))
+        by_period.append(dict(period_ms=period, nominal_reads_per_hour=3600000 / period,
+                              opportunities=len(ages), missing=ages.count(None), pairs=len(ages) * len(turns),
+                              if_full_join_wait_removed=scenarios))
+    return dict(direct_turns=len(turns), no_wait=verified["no_initial_read_wait"],
+                measured_under_1s=sum(total < 1000 for total, _ in turns), sensitivity_only=by_period)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("captures", type=Path, nargs="+")
     modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--poll-study", type=Path,
+                       help="compare direct waits to a separate read-only forward/reverse polling study")
     modes.add_argument("--scene-pairs", action="store_true",
                        help="compare visible acknowledgements, follow-up answers and verified scene results")
     modes.add_argument("--interactive-pairs", action="store_true",
@@ -709,7 +774,11 @@ def main():
             report = interactive_pairs
         elif args.scene_pairs:
             report = interactive_scenes
-        result = report(json.loads(p.read_bytes()) for p in args.captures)
+        captures = (json.loads(p.read_bytes()) for p in args.captures)
+        if args.poll_study is not None:
+            result = polling_comparison(captures, json.loads(args.poll_study.read_bytes()))
+        else:
+            result = report(captures)
     except (AttributeError, OSError, ValueError, KeyError, TypeError):
         parser.error("expected complete same-host office timing captures")
     print(json.dumps(result, indent=2))

@@ -7,6 +7,7 @@ from scripts.report_office_turn_latency import (
     interactive_pairs,
     interactive_scenes,
     main,
+    polling_comparison,
     segments,
     signed_pairs,
     summarize,
@@ -669,3 +670,74 @@ def test_scene_report_rejects_unverified_or_out_of_order_timing(changes):
         interactive_scenes([x])
     with pytest.raises(ValueError):
         interactive_scenes([interactive()])
+
+
+
+def polling_study():
+    rows = []
+    for period in (250, 500):
+        for reverse in (False, True):
+            for i, phase in enumerate([80, 20] if reverse else [20, 80]):
+                row = dict(period=period, phase=phase, available=True, slot=i, iteration=reverse,
+                           devices=True, actuators=True, labels=True, age=200 if i == 0 else 201, arrival_age=1)
+                if reverse and i == 1:
+                    row["available"] = False
+                    del row["age"]
+                rows.append(row)
+    return dict(records=rows, complete=True, hardware_writes=0)
+
+
+def test_only_measured_concurrent_wait_is_a_possible_saving(tmp_path, monkeypatch, capsys):
+    x = interactive()
+    turn = x["records"][0]
+    turn.update(progress_ms=1090, paint_ms=1290)
+    turn["office_room_timing"].update(early_join_ms=91)
+    for i, payload in enumerate([polling_study(), x]):
+        (tmp_path / f"hidden{i}").write_text(json.dumps(payload), encoding="utf8")
+    monkeypatch.setattr(sys, "argv", ["report", "--poll-study", str(tmp_path / "hidden0"), str(tmp_path / "hidden1")])
+    main()
+    output = capsys.readouterr().out
+    assert "hidden" not in output and "seq" not in output and "age_ms" in output
+    data = json.loads(output)
+    assert data["direct_turns"] == 2 and data["measured_under_1s"] == data["no_wait"] == 1
+    for result in data["sensitivity_only"]:
+        assert result["missing"] == 1 and result["pairs"] == 8 and result["opportunities"] == 4
+        assert [p["eligible_samples"] for p in result["if_full_join_wait_removed"]] == [0, 2, 3]
+        assert [p["newly_under_1s_pairs"] for p in result["if_full_join_wait_removed"]] == [0, 2, 3]
+    turn["office_room_timing"]["early_join_ms"] = 90
+    result = polling_comparison([x], polling_study())["sensitivity_only"][0]
+    assert all(s["newly_under_1s_pairs"] == 0 for s in result["if_full_join_wait_removed"])
+    assert polling_comparison([interactive(scene=True)], polling_study())["direct_turns"] == 1
+
+
+@pytest.mark.parametrize("fault", ["missing", "duplicate", "reverse", "write", "age", "bool", "nan", "late",
+                                   "labels", "actuators", "empty", "sequence", "phase"])
+def test_poll_study_rejects_bad_measurements(fault):
+    data = polling_study()
+    rows = data["records"]
+    if fault == "missing":
+        rows.pop()
+    elif fault == "duplicate":
+        rows.append(rows[0])
+    elif fault == "reverse":
+        rows[2]["phase"] = 20
+    elif fault == "write":
+        data["hardware_writes"] = 1
+    elif fault == "age":
+        rows[0]["age"] = -1
+    elif fault == "bool":
+        rows[0]["age"] = True
+    elif fault == "nan":
+        rows[0]["age"] = float("nan")
+    elif fault == "late":
+        rows[3]["age"] = 1
+    elif fault == "empty":
+        rows.clear()
+    elif fault == "sequence":
+        rows[0]["iteration"] = 0
+    elif fault == "phase":
+        rows[1]["phase"] = rows[0]["phase"]
+    else:
+        rows[1][fault] = False
+    with pytest.raises(ValueError):
+        polling_comparison([interactive()], data)
