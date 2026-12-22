@@ -344,6 +344,20 @@ class _ReadbackSession:
             raise
 
 
+class GroupFinalSession(_ReadbackSession):
+    """One live, ordered check after reserving a group with a signed initial sample."""
+
+    def __init__(self, reader):
+        super().__init__(reader, 0)
+        self.unused = True
+
+    def sample(self, reader, *, initial):
+        if initial is not False or not self.unused:
+            raise DomainError("gateway_unexpected_preflight")
+        self.unused = False
+        return self.poll(reader, 0, reader.timeout)
+
+
 class GroupPreflightSession(_ReadbackSession):
     """Two independent room samples on one connection, closed before the write."""
 

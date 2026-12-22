@@ -824,7 +824,7 @@ def signed_group_plan(config, request, still_enrolled):
     from lamp_score_receipt import lamp_context, request_digest, verify_lamp_group
     from site_field_process import NAMED_LAMP_RELEASE
 
-    if (not isinstance(request, dict) or set(request) != {"actor", "thread", "message", "text", "advice"}
+    if (not isinstance(request, dict) or request.keys() - {"group_baseline"} != {"actor", "thread", "message", "text", "advice"}
             or not all(request[k] == config[k] for k in ("actor", "thread"))
             or not isinstance(request["message"], str) or not 1 <= len(request["message"]) <= 200
             or not isinstance(request["text"], str) or not 1 <= len(request["text"].strip()) <= 512
@@ -836,6 +836,11 @@ def signed_group_plan(config, request, still_enrolled):
     context = request_digest(actor, thread, message, text)
     def verify():
         try:
+            if "group_baseline" in request:
+                from lamp_score_receipt import verify_group_baseline
+
+                verify_group_baseline(config["web_score_key_file"], context, request["advice"], request["group_baseline"])
+                return request["advice"]
             return verify_lamp_group(config["web_score_key_file"], request["advice"], context)
         except (TypeError, ValueError) as exc:
             raise PermissionError("Invalid group decision") from exc
@@ -883,6 +888,8 @@ def absolute_lamp_group_turn(config, request, call_device, still_enrolled, read=
     message, advice, group = request["message"], request["advice"], command["group"]
     members = advice["members"]
     if resident is None:
+        if "group_baseline" in request:
+            raise PermissionError("Group observation requires the resident worker")
         check_names((read or named_lamps)(selection)["lamps"])
     else:
         # Only the pinned resident worker can verify the signed selection on

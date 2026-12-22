@@ -1577,6 +1577,7 @@ def test_http_group_progress_precedes_verified_body(lamp_group, baseline_bridge,
     import http.client
     import threading
     from functools import partial
+
     from site_lamp_status import named_lamps
     from site_lamp_turn import device
 
@@ -1623,6 +1624,188 @@ def _post_resident_group(server, body):
         response = conn.getresponse()
         raw = response.read()
         return response.status, response.getheader("X-Office-Power-Ack"), json.loads(raw) if response.status == 200 else {}
+
+
+def _group_observation(lamps, req):
+    from datetime import UTC, datetime
+
+    advice = req["advice"]
+    members = advice["members"]
+    when = datetime.now(UTC).isoformat()
+    devices = []
+    bindings = {}
+    for i, (m, lamp) in enumerate(zip(members, lamps, strict=True)):
+        params = lamp["params"]
+        devices.append(dict(label=f"light-{i}", product_type=3, display_name=m["name"], online=True,
+                            demo_lamp=m["handle"] is None,
+                            state=dict(power=m["before"], brightness_percent=params["l"],
+                                       color_temperature_kelvin=params["ct"])))
+        bindings[m["name"]] = dict(bound=True, target_handle=m["handle"])
+    snapshot = dict(devices=devices, lamp_bindings=bindings, observed_at=when, group_lamp_power=True)
+    score = dict(action=advice["model_action"], target="group", observed_at=when,
+                 members=[row["label"] for row in devices])
+    return snapshot, score
+
+
+def _signed_group_request(lamp_group, message, goal):
+    from lamp_score_receipt import bind_group_observation
+
+    _, lamps, payload, _, legacy, _ = lamp_group
+    req = payload(message, goal)
+    room, score = _group_observation(lamps, req)
+    req["group_baseline"] = bind_group_observation(legacy.config["web_score_key_file"], room, req["advice"], score)
+    return req
+
+
+@pytest.mark.parametrize("bad", ["order", "timestamp", "name", "duplicate", "handle", "bound", "online",
+                                  "power", "brightness", "kelvin", "wrong_goal", "not_group", "missing_row"])
+def test_signed_group_is_built_from_the_exact_scorer_input(lamp_group, bad):
+    from lamp_score_receipt import bind_group_observation
+
+    _, lamps, payload, _, legacy, _ = lamp_group
+    request = payload("binding", True)
+    room, score = _group_observation(lamps, request)
+    last = room["devices"][-1]
+    binding = room["lamp_bindings"][last["display_name"]]
+    if bad == "order":
+        score["members"].reverse()
+    elif bad == "timestamp":
+        score["observed_at"] = "other"
+    elif bad == "name":
+        last["display_name"] = "unbound"
+    elif bad == "duplicate":
+        room["devices"].append(dict(last))
+    elif bad == "handle":
+        binding["target_handle"] = "0" * 64
+    elif bad == "bound":
+        binding["bound"] = False
+    elif bad == "online":
+        last["online"] = False
+    elif bad == "power":
+        last["state"]["power"] = not last["state"]["power"]
+    elif bad == "brightness":
+        last["state"]["brightness_percent"] = True
+    elif bad == "kelvin":
+        last["state"]["color_temperature_kelvin"] = 8000
+    elif bad == "wrong_goal":
+        score["action"] = "turn_off"
+    elif bad == "not_group":
+        score["target"] = "single"
+    else:
+        score["members"].pop()
+    with pytest.raises(ValueError):
+        bind_group_observation(legacy.config["web_score_key_file"], room, request["advice"], score)
+
+
+def test_signed_group_has_one_live_final_and_independent_readback(lamp_group, baseline_bridge):
+    server, _, gateway, events = baseline_bridge
+    _, lamps, _, _, _, directory = lamp_group
+    for lamp in lamps:
+        lamp["params"]["p"] = False
+    pair = [("gateway_get.topology", None), ("gateway_get.node", 0)]
+    for n, goal in enumerate((True, False), 1):
+        body = _signed_group_request(lamp_group, f"repeat-{n}", goal)
+        events.clear()
+        status, ack, result = _post_resident_group(server, body)
+        assert (status, ack, result["status"]) == (200, "1", "verified")
+        assert all(x["params"]["p"] is goal for x in lamps)
+        assert events == [*pair, ("gateway_set.prop", None), *pair]
+        assert gateway.mock_commands_sent == n
+        events.clear()
+        assert _post_resident_group(server, body) == (200, None, result)
+        assert sorted(events) == sorted(pair) and gateway.mock_commands_sent == n
+
+    with sqlite3.connect(directory / "state/trials.sqlite") as db:
+        receipts = [json.loads(x[0]) for x in db.execute("SELECT receipt FROM lamp_power_groups")]
+    assert len(receipts) == 2
+    for r in receipts:
+        timing = r["timing"]
+        assert "signed_initial_ms" in timing and "ordered_initial_ms" not in timing
+        assert "ordered_final_ms" in timing and timing["observation_attempts"] == 1
+
+
+@pytest.mark.parametrize("fault", ["brightness", "kelvin", "power", "rename", "duplicate", "offline",
+                                    "rejected", "wrong_id", "changed_grant", "lost_baseline"])
+def test_signed_group_rechecks_every_member_before_commit(lamp_group, baseline_bridge, monkeypatch, tmp_path, fault):
+    server, _, gateway, events = baseline_bridge
+    _, lamps, _, _, _, directory = lamp_group
+    body = _signed_group_request(lamp_group, "drift", True)
+    respond = gateway.respond
+
+    def change(frame):
+        if frame["method"] == "gateway_get.node":
+            if fault == "brightness":
+                lamps[-1]["params"]["l"] -= 1
+            elif fault == "kelvin":
+                lamps[-1]["params"]["ct"] -= 1
+            elif fault == "power":
+                lamps[-1]["params"]["p"] = not lamps[-1]["params"]["p"]
+            elif fault == "rename":
+                lamps[-1]["n"] = "Changed"
+            elif fault == "duplicate":
+                lamps[-1]["n"] = lamps[0]["n"]
+            elif fault == "offline":
+                lamps[-1]["o"] = False
+            elif fault == "changed_grant":
+                (tmp_path / "test-site.json").write_text("{}")
+            elif fault == "lost_baseline":
+                (tmp_path / "lamp-baseline.txt").write_text("different")
+            answer = respond(frame)
+            if fault == "rejected":
+                answer["error"] = "denied"
+            if fault == "wrong_id":
+                answer["id"] += 1
+            return answer
+        return respond(frame)
+
+    monkeypatch.setattr(gateway, "respond", change)
+    _, ack, result = _post_resident_group(server, body)
+    assert ack is None and result.get("status") != "verified"
+    assert len(events) == 2 and gateway.mock_commands_sent == 0
+    with sqlite3.connect(directory / "state/trials.sqlite") as db:
+        for table in ("trials", "lamp_power_groups", "absolute_power_messages"):
+            assert db.execute(f"SELECT count(*) FROM {table}").fetchone() == (0,)
+
+
+@pytest.mark.parametrize("fault", ["tampered", "other_request", "stale", "future", "missing", "bad_tag",
+                                    "unknown_field", "bad_mode", "wrong_scope", "disabled", "no_worker"])
+def test_invalid_group_observation_never_falls_back(lamp_group, baseline_bridge, tmp_path, fault):
+    from datetime import UTC, datetime, timedelta
+
+    from lamp_score_receipt import _GROUP_BASELINE_DOMAIN, signature
+
+    server, cfg, gateway, events = baseline_bridge
+    _, _, payload, send, _, _ = lamp_group
+    req = _signed_group_request(lamp_group, "one", True)
+    body, tag = req["group_baseline"]
+    if fault == "tampered":
+        body["states"][0]["brightness"] = 49
+    elif fault == "other_request":
+        req["advice"] = payload("other", True)["advice"]
+        req["message"] = "other"
+    elif fault in ("stale", "future"):
+        body["observed_at"] = (datetime.now(UTC) + timedelta(seconds=-3 if fault == "stale" else 1)).isoformat()
+        req["group_baseline"] = [body, signature(cfg["web_score_key_file"], body, _GROUP_BASELINE_DOMAIN)]
+    elif fault == "missing":
+        body["states"].pop()
+    elif fault == "bad_tag":
+        req["group_baseline"] = [body, "x" * 64]
+    elif fault == "unknown_field":
+        body["states"][0]["power"] = False
+    elif fault == "bad_mode":
+        req["group_baseline"] = None
+    elif fault == "wrong_scope":
+        (tmp_path / "lamp-baseline.txt").write_text("wrong registration")
+    elif fault == "disabled":
+        (tmp_path / "lamp-transport.txt").write_text("wrong registration")
+    else:
+        with pytest.raises(PermissionError):
+            send(req)
+        assert not events and gateway.mock_commands_sent == 0
+        return
+    status, ack, _ = _post_resident_group(server, req)
+    assert status == 403 and ack is None
+    assert not events and gateway.mock_commands_sent == 0
 
 
 def test_resident_group_reuses_only_after_ack_and_resets_cadence(lamp_group, baseline_bridge, monkeypatch):
@@ -2262,7 +2445,8 @@ def test_signed_lamp_bridge_fails_before_send(baseline_bridge, fault, tmp_path, 
         assert events == [("gateway_get.topology", None)]
 
 
-def test_candidate_group_plugin_to_resident_field(lamp_group, baseline_bridge, tmp_path):
+@pytest.mark.parametrize("use_baseline", [False, True])
+def test_candidate_group_plugin_to_resident_field(lamp_group, baseline_bridge, tmp_path, use_baseline):
     """Real web signing and response parsing over the resident service, with a synthetic gateway."""
     python = os.environ.get("LDM_MOSSWORK_PYTHON")
     folder = os.environ.get("LDM_OFFICE_LAMP_PLUGIN")
@@ -2270,7 +2454,7 @@ def test_candidate_group_plugin_to_resident_field(lamp_group, baseline_bridge, t
         pytest.skip("Set LDM_MOSSWORK_PYTHON and LDM_OFFICE_LAMP_PLUGIN for paired web/field acceptance")
     from site_lamp_status import named_lamps
 
-    server, cfg, gateway, _ = baseline_bridge
+    server, cfg, gateway, wire = baseline_bridge
     _, lamps, payload, _, _, _ = lamp_group
     server.read_named_lamps = lambda c: named_lamps(c, reader=gateway.reader())
     policy = dict(actor=cfg["actor"], thread=cfg["thread"], service_key="test-service",
@@ -2286,9 +2470,14 @@ spec = importlib.util.spec_from_file_location("group_web", folder / "main.py", s
 plugin = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = plugin
 spec.loader.exec_module(plugin)
-for operation in json.load(sys.stdin):
+# The test HTTP listener uses an ephemeral port. The web suite tests real opt-in markers.
+from datetime import UTC, datetime
+plugin._baseline_enabled = lambda p, *, group: group and p["host"] == "127.0.0.1"
+for operation, sample in json.load(sys.stdin):
     events = []
-    result = plugin.dispatch_lamp_group(*operation, on_ack=lambda: events.append("ack"))
+    if sample is not None:
+        operation[-1]["observed_at"] = sample["observed_at"] = datetime.now(UTC).isoformat()
+    result = plugin.dispatch_lamp_group(*operation, on_ack=lambda: events.append("ack"), observation=sample)
     print(json.dumps([events, [m["status"] for m in result]]))
 """
     operations = []
@@ -2297,7 +2486,9 @@ for operation in json.load(sys.stdin):
         advice = req["advice"]
         for member in advice["members"]:
             member["before"] = message != "open"
-        operations.append([policy, message, req["text"], advice["members"], dict(advice, action=advice["model_action"])])
+        sample, scored = _group_observation(lamps, req)
+        operations.append([[policy, message, req["text"], advice["members"], dict(advice, **scored)],
+                           sample if use_baseline else None])
     result = subprocess.run([python, "-B", "-c", code], env=env, input=json.dumps(operations),
                             stdout=subprocess.PIPE, encoding="utf-8", timeout=60, check=True,
                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
@@ -2305,6 +2496,9 @@ for operation in json.load(sys.stdin):
     assert [json.loads(line) for line in result.stdout.splitlines()] == [
         changed, [[], ["already_at_state"] * 4], changed]
     assert gateway.mock_commands_sent == 2 and all(not n["params"]["p"] for n in lamps)
+    # Three requests, two writes. Each write requires a further independent pair.
+    assert sum(k == "gateway_get.topology" for k, _ in wire) == (5 if use_baseline else 8)
+    assert sum(k == "gateway_get.node" for k, _ in wire) == (5 if use_baseline else 8)
 
 
 def test_candidate_plugin_http_to_resident_field(baseline_bridge, tmp_path):

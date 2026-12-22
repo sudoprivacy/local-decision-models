@@ -146,19 +146,36 @@ def checked_group_selection(enrollment, frame, active):
     if hashlib.sha256(json.dumps(args).encode()).hexdigest() != frame["group_digest"]:
         raise LampNameMismatch("Command differs from the signed group")
 
-    def check(sample, policies):
+    def check_policies(policies):
         targets = selection["read_nodes"]
         if len(targets) != len(policies) or any(
             p.gateway_identity != t["gateway_identity"] or p.node_id != t["node_id"] or p.room_id != t["room_id"]
             for p, t in zip(policies, targets)
         ):
             raise LampNameMismatch("Group policies differ from enrollment")
+
+    def check(sample, policies):
+        check_policies(policies)
         try:
             check_names(named_lamp_rows(selection, sample.topology, sample.nodes)["lamps"])
         except (PermissionError, ValueError) as error:
             raise LampNameMismatch("Live group differs from signed selection") from error
 
-    return args, check
+    if "group_baseline" not in frame["checked_group"]:
+        return args, check, None
+
+    def baseline(field, policies):
+        from lamp_score_receipt import request_digest, verify_group_baseline
+
+        check_policies(policies)
+        request = frame["checked_group"]
+        context = request_digest(*(request[k] for k in ("actor", "thread", "message", "text")))
+        advice = request["advice"]
+        states = verify_group_baseline(enrollment["web_score_key_file"], context, advice, request["group_baseline"])
+        return [field.LampState(p=m["before"], l=s["brightness"], ct=s["kelvin"])
+                for m, s in zip(advice["members"], states, strict=True)]
+
+    return args, check, baseline
 
 
 def registration_scope(enrollment):
@@ -217,7 +234,8 @@ def probe_during_names(registration, scope):
 
 def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_ack_reader=None, late_scope=None,
         on_power_ack=None, final_check=None, final_monitor=None, reserve_stream=None, final_seed=None,
-        check_name=None, baseline=None, check_group=None, group_cadence=None, ordered_group=False):
+        check_name=None, baseline=None, check_group=None, group_cadence=None, ordered_group=False,
+        group_baseline=None):
     if baseline is not None:
         if (check_name is None or final_monitor is None or final_check is None or group_enrolled is None
                 or args[-5:-4] != ["set-power"] or args[-4] == args[-3]):
@@ -233,7 +251,7 @@ def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_a
             receipt = set_group_power(field, sys.stdin.readline().rstrip("\r\n"), json.loads(args[1]),
                                       READBACK_OFFSETS_SECONDS, lambda: time.time() <= deadline and group_enrolled(),
                                       late_scope=late_scope, on_power_ack=on_power_ack, check_group=check_group,
-                                      cadence=group_cadence, ordered_group=ordered_group)
+                                      cadence=group_cadence, ordered_group=ordered_group, baseline=group_baseline)
         except LampNameMismatch:
             print(json.dumps({"error_code": "lamp_name_mismatch"}))
             return 1
@@ -714,13 +732,19 @@ def serve(field, archive, expected, registration):
                 def active():
                     return approval_active(enrollment) and json.loads(registration.read_bytes()) == enrollment
 
-                check_group = None
+                check_group = group_baseline = None
                 if "checked_group" in request or "group_digest" in request:
                     if (not named or late_scope is None
                             or set(request) - {"observe_power"} != {"checked_group", "group_digest", "token"}):
                         return 1
                     try:
-                        request["args"], check_group = checked_group_selection(enrollment, request, active)
+                        def current_group():
+                            return active() and ("group_baseline" not in request["checked_group"] or (
+                                "observe_power" in request and ordered_check_enabled(registration, late_scope)
+                                and baseline_enabled(registration, late_scope)))
+
+                        request["args"], check_group, group_baseline = checked_group_selection(
+                            enrollment, request, current_group)
                         if group_cadence is None:
                             from group_lamp_power import GroupPollCadence
 
@@ -788,6 +812,7 @@ def serve(field, archive, expected, registration):
                             code = run(field, request["args"], overlap_initial_read=named, baseline=baseline,
                                        check_name=check_name if checked else None,
                                        check_group=check_group, group_cadence=group_cadence,
+                                       group_baseline=group_baseline,
                                        ordered_group=(check_group is not None
                                                       and ordered_check_enabled(registration, late_scope)),
                                        group_enrolled=(baseline.active if baseline else active) if named else None,

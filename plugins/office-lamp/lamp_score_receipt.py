@@ -378,3 +378,53 @@ def verify_lamp_baseline(key_file, context, advice, signed):
             or not hmac.compare_digest(signature(key_file, body, _BASELINE_DOMAIN), tag)):
         raise ValueError("Invalid lamp baseline signature")
     return body
+
+
+_GROUP_BASELINE_DOMAIN = b"residential.lamp-group.baseline.v1\0"
+
+
+def _group_fields(body, advice):
+    """Check the same-turn observation independently of the model's target list."""
+    if (not isinstance(body, dict) or set(body) != {"score", "observed_at", "states"}
+            or not isinstance(body["states"], list) or len(body["states"]) != len(advice["members"])
+            or advice["model_action"] not in ("turn_on", "turn_off")):
+        raise ValueError("Incomplete group observation")
+    for state in body["states"]:
+        if not isinstance(state, dict) or set(state) != {"brightness", "kelvin"}:
+            raise ValueError("Invalid group state")
+        validate_lamp_sample(dict(state, score=body["score"], observed_at=body["observed_at"]), advice)
+
+
+def bind_group_observation(key_file, room, advice, score):
+    """Bind the real scorer input to the ordered, signed names, handles and power values."""
+    verify_lamp_group(key_file, advice, advice["receipt_context"])
+    if (room["observed_at"] != score["observed_at"] or score["action"] != advice["model_action"]
+            or score["target"] != "group" or room.get("group_lamp_power") is not True):
+        raise ValueError("Group score differs from the room observation")
+    states = []
+    for label, member in zip(score["members"], advice["members"], strict=True):
+        name = member["name"]
+        row, = [r for r in room["devices"] if r.get("display_name") == name]
+        binding = room["lamp_bindings"][name]
+        if (row["label"] != label or row["product_type"] != 3 or row["online"] is not True
+                or binding["bound"] is not True or binding.get("target_handle") != member["handle"]
+                or (member["handle"] is None and row.get("demo_lamp") is not True)
+                or row["state"]["power"] is not member["before"]):
+            raise ValueError("Group member differs from the room observation")
+        states.append(dict(brightness=row["state"]["brightness_percent"],
+                           kelvin=row["state"]["color_temperature_kelvin"]))
+    body = dict(score=advice["signature"], observed_at=room["observed_at"], states=states)
+    _group_fields(body, advice)
+    return body, signature(key_file, body, _GROUP_BASELINE_DOMAIN)
+
+
+def verify_group_baseline(key_file, context, advice, signed):
+    verify_lamp_group(key_file, advice, context)
+    if not isinstance(signed, (list, tuple)) or len(signed) != 2:
+        raise ValueError("Malformed group observation")
+    body, tag = signed
+    _group_fields(body, advice)
+    if (not isinstance(tag, str) or not tag.isascii()
+            or not hmac.compare_digest(signature(key_file, body, _GROUP_BASELINE_DOMAIN), tag)):
+        raise ValueError("Invalid group observation signature")
+    return body["states"]

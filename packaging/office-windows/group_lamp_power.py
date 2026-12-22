@@ -6,10 +6,15 @@ import re
 import time
 from contextlib import ExitStack, closing, nullcontext
 
-from ldm.yeelight import YeelightReader
-from ldm.yeelight_room import GroupPreflightSession, GroupReadbackSession, read_room_after_write
-
 from absolute_lamp import PriorPowerPending, power_tables, previous_trial, reserve_power
+
+from ldm.yeelight import YeelightReader
+from ldm.yeelight_room import (
+    GroupFinalSession,
+    GroupPreflightSession,
+    GroupReadbackSession,
+    read_room_after_write,
+)
 
 
 class GroupReservationBlocked(ValueError):
@@ -113,7 +118,7 @@ def _observe(field, reader, policies, *, initial=False, after_write=False, check
 
 
 def set_group_power(field, token, request, offsets, enrollment_active, *, late_scope=None, on_power_ack=None,
-                    check_group=None, cadence=None, ordered_group=False):
+                    check_group=None, cadence=None, ordered_group=False, baseline=None):
     entered = time.monotonic()
     members = _members(request)
     group = request["group"]
@@ -149,10 +154,19 @@ def set_group_power(field, token, request, offsets, enrollment_active, *, late_s
         reader = field._reader(policies[0])
         checked = check_group is not None and isinstance(reader, YeelightReader)
         link = None
+        if baseline is not None and not (checked and ordered_group and on_power_ack is not None and late_scope):
+            raise ValueError("Signed group requires checked resident transport")
         if checked and ordered_group:
-            link = preflight.enter_context(closing(GroupPreflightSession(reader)))
+            session = GroupFinalSession if baseline is not None else GroupPreflightSession
+            link = preflight.enter_context(closing(session(reader)))
         reading = time.monotonic()
-        initial = _observe(field, reader, policies, initial=True, check_group=check_group, session=link)
+        if baseline is None:
+            initial = _observe(field, reader, policies, initial=True, check_group=check_group, session=link)
+        else:
+            initial = baseline(field, policies)
+            if len(initial) != len(policies):
+                raise ValueError("Incomplete signed group")
+
         sampled = time.monotonic()
         if any(state is None or state.power is not member["before"] for state, member in zip(initial, members)):
             raise ValueError("Member state changed after scoring")
@@ -192,7 +206,8 @@ def set_group_power(field, token, request, offsets, enrollment_active, *, late_s
             if check_group is not None:
                 timing["shared_names_and_initial_ms"] = round((sampled - entered) * 1000)
             if link is not None:
-                timing["ordered_initial_ms"] = round((sampled - reading) * 1000)
+                first_key = "signed_initial_ms" if baseline is not None else "ordered_initial_ms"
+                timing[first_key] = round((sampled - reading) * 1000)
                 timing["ordered_final_ms"] = round((checked_at - checking) * 1000)
             sending = time.monotonic()
             timing["before_send_ms"] = round((sending - entered) * 1000)
