@@ -1718,12 +1718,15 @@ def _post_resident_group(server, body):
         return response.status, response.getheader("X-Office-Power-Ack"), json.loads(raw) if response.status == 200 else {}
 
 
-def _group_observation(lamps, req):
+def _group_sample_time():
     from datetime import UTC, datetime
 
+    return datetime.now(UTC).isoformat()
+
+
+def _group_observation(lamps, req, when):
     advice = req["advice"]
     members = advice["members"]
-    when = datetime.now(UTC).isoformat()
     devices = []
     bindings = {}
     for i, (m, lamp) in enumerate(zip(members, lamps, strict=True)):
@@ -1743,10 +1746,33 @@ def _signed_group_request(lamp_group, message, goal):
     from lamp_score_receipt import bind_group_observation
 
     _, lamps, payload, _, legacy, _ = lamp_group
+    # Match the live ordering. Signing before taking the sample can cross
+    # a whole-second boundary and correctly fail the production time check.
+    when = _group_sample_time()
     req = payload(message, goal)
-    room, score = _group_observation(lamps, req)
+    room, score = _group_observation(lamps, req, when)
     req["group_baseline"] = bind_group_observation(legacy.config["web_score_key_file"], room, req["advice"], score)
     return req
+
+
+def test_fixture_observes_group_before_scoring(lamp_group, monkeypatch):
+    order = []
+    sample = _group_sample_time
+    payload = lamp_group[2]
+
+    def observe():
+        order.append("observe")
+        return sample()
+
+    def score(*args):
+        order.append("score")
+        return payload(*args)
+
+    monkeypatch.setitem(globals(), "_group_sample_time", observe)
+    group = (*lamp_group[:2], score, *lamp_group[3:])
+    _signed_group_request(group, "time-order", True)
+    assert order == ["observe", "score"]
+    assert lamp_group[0].mock_commands_sent == 0
 
 
 @pytest.mark.parametrize("bad", ["order", "timestamp", "name", "duplicate", "handle", "bound", "online",
@@ -1755,8 +1781,9 @@ def test_signed_group_is_built_from_the_exact_scorer_input(lamp_group, bad):
     from lamp_score_receipt import bind_group_observation
 
     _, lamps, payload, _, legacy, _ = lamp_group
+    when = _group_sample_time()
     request = payload("binding", True)
-    room, score = _group_observation(lamps, request)
+    room, score = _group_observation(lamps, request, when)
     last = room["devices"][-1]
     binding = room["lamp_bindings"][last["display_name"]]
     if bad == "order":
@@ -2593,11 +2620,12 @@ for operation, sample in json.load(sys.stdin):
 """
     operations = []
     for message, goal in (("open", True), ("unchanged", True), ("restore", False)):
+        when = _group_sample_time()
         req = payload(message, goal)
         advice = req["advice"]
         for member in advice["members"]:
             member["before"] = message != "open"
-        sample, scored = _group_observation(lamps, req)
+        sample, scored = _group_observation(lamps, req, when)
         operations.append([[policy, message, req["text"], advice["members"], dict(advice, **scored)],
                            sample if use_baseline else None])
     result = subprocess.run([python, "-B", "-c", code], env=env, input=json.dumps(operations),
