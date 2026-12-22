@@ -826,13 +826,18 @@ def _second_readout(torch, adapters, first, second):
             raise
 
 
-def _paired_layers(model, blocks, first_role, second_role):
+def _paired_layers(model, blocks, first_role, second_role, *, observed=None):
     """Validate all adapters on each call without scanning every layer twice."""
     roles = []
     inspected = set()
     for block in blocks:
         members = set()
-        adapted = [m for _, m in block.named_modules(memo=members) if hasattr(m, "lora_A")]
+        adapted = []
+        for _, module in block.named_modules(memo=members):
+            if observed is not None:
+                observed.append(module)
+            if hasattr(module, "lora_A"):
+                adapted.append(module)
         if (not adapted or any(first_role not in m.lora_A or second_role not in m.lora_A for m in adapted)
                 or any(hasattr(m, "lora_A") for m in block.mlp.modules())):
             raise RuntimeError("incompatible layer adapters")
@@ -871,7 +876,7 @@ class LayerReuse:
         self.entries = {}
         self.signature = None
 
-    def begin(self, model, blocks, names, batches):
+    def begin(self, model, blocks, names, batches, observed):
         if self.owner() is not model or model.training or len(blocks) != 32:
             raise RuntimeError("Intermediate reuse requires the original frozen decoder")
         now = time.monotonic()
@@ -880,9 +885,18 @@ class LayerReuse:
         # The resident never trains or swaps checkpoint files in place. Also
         # invalidate on a replaced block, adapter or tracked in-place update.
         early = blocks[:self.checkpoints[-1] + 1]
-        signature = (tuple(map(id, early)), tuple(
-            (id(x), None if x.is_inference() else x._version, x.device, x.dtype)
-            for block in early for source in (block.parameters(), block.buffers()) for x in source
+        # Use the already inspected, ordered modules. Recursive parameter and
+        # buffer lookups here would walk the same large PEFT tree twice more.
+        # Also track embeddings/rotary inputs upstream of the first block.
+        language = model.get_base_model().model.language_model
+        for name in ("embed_tokens", "rotary_emb"):
+            upstream = getattr(language, name, None)
+            if upstream is not None:
+                observed.extend(upstream.modules())
+        signature = (tuple(map(id, observed)), tuple(
+            (id(module), key, id(x), None if x.is_inference() else x._version, x.device, x.dtype)
+            for module in observed for source in (module._parameters, module._buffers) if source
+            for key, x in source.items() if x is not None
         ))
         if signature != self.signature:
             self.entries.clear()
@@ -995,12 +1009,12 @@ class _LayerPass:
 
 
 @contextmanager
-def _layer_pass(adapters, blocks, roles, batches):
+def _layer_pass(adapters, blocks, roles, batches, observed):
     store = getattr(adapters, "layer_reuse", None)
     if store is None:
         yield None
         return
-    slot = store.begin(adapters.model, blocks, roles, batches)
+    slot = store.begin(adapters.model, blocks, roles, batches, observed)
     handle = slot.target.register_forward_pre_hook(slot.observe, with_kwargs=True)
     try:
         yield slot
@@ -1024,13 +1038,14 @@ def _score_roles(engine, adapters, first_rows, other_rows, score, names):
         if (model.training or len(blocks) != 32 or adapters.model is not model or adapters.active != first_role
                 or model.active_adapters != [first_role] or engine.template.truncation_strategy != "raise"):
             raise RuntimeError("incompatible model or template")
-        roles = _paired_layers(model, blocks, first_role, second_role)
+        observed = [] if getattr(adapters, "layer_reuse", None) is not None else None
+        roles = _paired_layers(model, blocks, first_role, second_role, observed=observed)
 
         def direction():
             with _second_readout(torch, adapters, first_role, second_role):
                 return score(engine, other_rows)[0]
 
-        with _layer_pass(adapters, blocks, names, (first_rows, other_rows)) as reuse:
+        with _layer_pass(adapters, blocks, names, (first_rows, other_rows), observed) as reuse:
             first, second = _interleave(
                 torch, blocks, roles, lambda: score(engine, first_rows)[0], direction, timeout=6, names=names,
                 gdn_mask=getattr(adapters, "gdn_mask", None),
@@ -1177,9 +1192,10 @@ def _score_checked_scope(scorer, rows, score):
                 or adapters.active != "default" or model.active_adapters != ["default"]
                 or not adapters.paired_prefill or engine.template.truncation_strategy != "raise"):
             raise RuntimeError("incompatible family check model or template")
-        roles = _paired_layers(model, blocks, "default", "default")
+        observed = [] if getattr(adapters, "layer_reuse", None) is not None else None
+        roles = _paired_layers(model, blocks, "default", "default", observed=observed)
         calls = [lambda batch=batch: score(engine, batch)[0] for batch in (rows[:1], rows[1:3], rows[3:])]
-        with _layer_pass(adapters, blocks, ("default",) * 3, (rows[:1], rows[1:3], rows[3:])) as reuse:
+        with _layer_pass(adapters, blocks, ("default",) * 3, (rows[:1], rows[1:3], rows[3:]), observed) as reuse:
             scores = _interleave_check(torch, blocks, roles, adapters.gdn_mask, calls, timeout=6, reuse=reuse)
             if (adapters.active != "default" or model.active_adapters != ["default"]
                     or [len(s) for s in scores] != [1, 2, 1]):

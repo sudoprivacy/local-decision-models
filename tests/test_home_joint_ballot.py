@@ -1413,3 +1413,52 @@ def test_predicted_remainder_uses_the_canonical_inventory_partition(named):
     assert expected[0]["其余会保持原状的灯"] == [named]
     room["devices"][0]["display_name"] = room["devices"][1]["display_name"]
     assert plan._whole("rest/on") is None
+
+
+@pytest.mark.parametrize("key", ["embed_tokens", "rotary_emb"])
+def test_checkpoint_signature_tracks_upstream_changes(torch_cpu, key):
+    run, counts, _, _, store, *_ = reused_tiny(torch_cpu, staged=True, compact=True)
+    model = store.owner().get_base_model().model.language_model
+    module = torch_cpu.nn.Module()
+    module.register_buffer("state", torch_cpu.zeros(1), persistent=False)
+    setattr(model, key, module)
+    expected = run()
+    assert run() == expected and not counts[0]
+    module.state.add_(1)
+    assert run() == expected and all(counts)
+    assert run() == expected and not counts[0]
+    delattr(model, key)
+    assert run() == expected and all(counts)
+
+
+@pytest.mark.parametrize("index", [0, 15, 26, 30, 31])
+def test_reuse_checks_nested_parameters_and_buffers_in_one_traversal(torch_cpu, index, monkeypatch):
+    run, counts, _, _, _, _, layers = reused_tiny(torch_cpu, staged=True, compact=True)
+    role = layers[index].role
+    role.register_buffer("sample", torch_cpu.ones(1))
+    role.register_parameter("scale", torch_cpu.nn.Parameter(torch_cpu.ones(1), requires_grad=False))
+    original = role.named_modules
+    visits, skipped = [], []
+
+    def trace(*args, **kwargs):
+        # The outer attachment check enters named_modules again with this
+        # role already in its memo. Count yielded modules separately.
+        memo = args[0] if args else kwargs.get("memo")
+        if role in (memo or ()):
+            skipped.append(index)
+        for name, module in original(*args, **kwargs):
+            assert module is role
+            visits.append(index)
+            yield name, module
+
+    monkeypatch.setattr(role, "named_modules", trace)
+    expected = run()
+    assert visits == [index]
+    assert run() == expected and not counts[0] and visits == [index, index]
+    role.scale.add_(3)
+    assert run() == expected and all(counts)
+    assert run() == expected and not counts[0]
+    role.sample = role.sample.clone()
+    assert run() == expected and all(counts)
+    assert len(visits) == 5
+    assert skipped == [index] * 5
