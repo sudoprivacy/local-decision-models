@@ -82,6 +82,13 @@ def test_joint_groups_require_resident_paired_roles_and_direction():
     assert review_flags(dict(fast, reuse_early_layers=False)) == review_flags(fast)
     active = dict(fast, reuse_early_layers=True, reuse_staged_layers=True)
     assert review_flags(active) == [*review_flags(fast), "--reuse-early-layers", "--reuse-staged-layers"]
+    for field in ("reuse_compact_layers", "reuse_layers_for_hour"):
+        assert review_flags({**active, field: True}) == [*review_flags(active), "--" + field.replace("_", "-")]
+        assert review_flags({**active, field: False}) == review_flags(active)
+        with pytest.raises(ValueError):
+            review_flags({**fast, field: True})
+        with pytest.raises(ValueError):
+            review_flags({**active, field: 1})
     for invalid in ({"reuse_early_layers": False}, {"reuse_staged_layers": 1}):
         with pytest.raises(ValueError):
             review_flags({**active, **invalid})

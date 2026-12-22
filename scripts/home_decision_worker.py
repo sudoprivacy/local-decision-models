@@ -144,7 +144,7 @@ def review_flags(config):
     keys = ("batch_group_direction", "defer_lamp_reference", "batch_kelvin_roles", "batch_named_open",
             "joint_named_power", "joint_scene_purpose", "joint_gdn_inputs", "paired_prefill", "gb10_pointwise",
             "gb10_causal_conv", "gb10_row_norms", "gb10_packed_columns", "joint_group_power", "joint_group_check",
-            "reuse_early_layers", "reuse_staged_layers")
+            "reuse_early_layers", "reuse_staged_layers", "reuse_compact_layers", "reuse_layers_for_hour")
     if not any(key in config for key in keys):
         return ["--batch-group-direction", "--defer-lamp-reference"] if legacy else []
     if "defer_group_reference" in config:
@@ -162,6 +162,8 @@ def review_flags(config):
         raise ValueError("Joint scene scoring requires both adapters and complete named lamp review")
     if config.get("gb10_pointwise") and not config.get("paired_prefill"):
         raise ValueError("GB10 pointwise scoring requires paired prefill")
+    if (config.get("reuse_compact_layers") or config.get("reuse_layers_for_hour")) and not config.get("reuse_staged_layers"):
+        raise ValueError("Compact or extended reuse requires staged layers")
     if config.get("reuse_staged_layers") and not config.get("reuse_early_layers"):
         raise ValueError("Staged checkpoints require early layer reuse")
     if config.get("reuse_early_layers") and not config.get("joint_group_check"):

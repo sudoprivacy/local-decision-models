@@ -417,7 +417,9 @@ class Scorer:
                 from home_joint_ballot import LayerReuse
 
                 self.room_adapters.layer_reuse = LayerReuse(
-                    engine.model, staged=getattr(self.args, "reuse_staged_layers", False))
+                    engine.model, staged=getattr(self.args, "reuse_staged_layers", False),
+                    compact=getattr(self.args, "reuse_compact_layers", False),
+                    one_hour=getattr(self.args, "reuse_layers_for_hour", False))
             if member_path:
                 engine.max_batch_size = 4
         if getattr(self.args, "choice_readout", False):
@@ -1460,7 +1462,11 @@ def main():
     parser.add_argument("--reuse-staged-layers", action="store_true",
                         help="Also retain inputs to the 24th and final decoder blocks on exact repeats.")
     parser.add_argument("--reuse-early-layers", action="store_true",
-                        help="Reuse early activations on the same resident office checkpoint for up to 60 seconds.")
+                        help="Reuse intermediate activations on a frozen resident checkpoint (default 60 seconds).")
+    parser.add_argument("--reuse-compact-layers", action="store_true",
+                        help="Save only the final block input for paired reviews that need no attribution.")
+    parser.add_argument("--reuse-layers-for-hour", action="store_true",
+                        help="Allow exact activation reuse for one hour after insertion, in memory only.")
     parser.add_argument("--joint-group-check", action="store_true",
                         help="Score a repeated family membership check with two earlier default-adapter questions.")
     parser.add_argument("--joint-scene-purpose", action="store_true",
@@ -1530,6 +1536,8 @@ def main():
         parser.error("--batch-named-open requires --batch-kelvin-roles and --named-lamp-review")
     if args.joint_named_power and not (args.batch_named_open and args.relation_members and not args.defer_lamp_reference):
         parser.error("--joint-named-power requires named opening and full relation ballots")
+    if (args.reuse_compact_layers or args.reuse_layers_for_hour) and not args.reuse_staged_layers:
+        parser.error("Compact or extended activation reuse requires --reuse-staged-layers")
     if args.reuse_staged_layers and not args.reuse_early_layers:
         parser.error("--reuse-staged-layers requires --reuse-early-layers")
     if args.reuse_early_layers and not args.joint_group_check:

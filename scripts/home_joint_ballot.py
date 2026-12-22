@@ -736,15 +736,18 @@ def _paired_layers(model, blocks, first_role, second_role):
 class LayerReuse:
     """Per resident, immutable office checkpoint. No raw text, token IDs or scores in the table."""
 
-    lifetime = 60
     capacity = 12
     budget = 96 * 1024 * 1024
     max_entry = 24 * 1024 * 1024
 
-    def __init__(self, model, *, staged=False):
-        # Checkpoints immediately precede the two attribution blocks and
-        # final decoder block. Those three blocks always run on every hit.
+    def __init__(self, model, *, staged=False, compact=False, one_hour=False):
+        if (compact or one_hour) and not staged:
+            raise ValueError("Compact or extended reuse requires staged layers")
+        # Only the purpose branch collects attribution at blocks 16 and 24.
+        # All readout heads, attribution and the final block always run.
         self.checkpoints = (14, 22, 30) if staged else (14,)
+        self.compact = compact
+        self.lifetime = 3600 if one_hour else 60
         self.owner = weakref.ref(model)
         self.entries = {}
         self.signature = None
@@ -765,7 +768,16 @@ class LayerReuse:
         if signature != self.signature:
             self.entries.clear()
             self.signature = signature
-        return _LayerPass(self, model, names, batches)
+        checkpoints = self.checkpoints
+        # Never jump past an observed layer. The attribution hook needs the
+        # actual output of that layer, not just a matching final prediction.
+        watched = {i for i, b in enumerate(early) if b._forward_hooks or b._forward_pre_hooks}
+        if self.compact and not watched and names in (("member", "default"), ("default",) * 3):
+            checkpoints = (30,)
+        slot = _LayerPass(self, model, names, batches, checkpoints)
+        if any(i - 1 not in checkpoints for i in watched):
+            slot.eligible = False
+        return slot
 
     def insert(self, key, outputs):
         size = sum(x.numel() * x.element_size() for x in outputs)
@@ -781,17 +793,17 @@ class LayerReuse:
 class _LayerPass:
     """A joint call has to present all lanes, in order, before the first block."""
 
-    def __init__(self, store, model, names, batches):
+    def __init__(self, store, model, names, batches, checkpoints):
         self.store = store
         self.target = model.get_base_model().model
         self.digest = hashlib.sha256(json.dumps(
-            [names, batches], ensure_ascii=False, allow_nan=False, separators=(",", ":")
+            [names, batches, checkpoints], ensure_ascii=False, allow_nan=False, separators=(",", ":")
         ).encode())
         self.expected = len(names)
         self.seen = 0
         self.eligible = True
         self.key = self.found = self.candidate = None
-        self.checkpoints = store.checkpoints
+        self.checkpoints = checkpoints
         self.fragments = []
 
     def observe(self, module, args, inputs):

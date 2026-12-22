@@ -784,7 +784,7 @@ def test_check_block_preserves_separate_padded_rows(torch_cpu, monkeypatch, line
             joint._check_block(torch, block, [SimpleNamespace(active_adapters=["member"])], lanes, mask, [])
 
 
-def reused_tiny(torch, *, staged=False):
+def reused_tiny(torch, *, staged=False, compact=False, one_hour=False):
     engine, adapters, left, right, score, layers = tiny_model(torch)
     root = engine.model.get_base_model()
 
@@ -794,7 +794,7 @@ def reused_tiny(torch, *, staged=False):
 
     root.model = Input()
     root.model.language_model = SimpleNamespace(layers=layers)
-    adapters.layer_reuse = store = joint.LayerReuse(engine.model, staged=staged)
+    adapters.layer_reuse = store = joint.LayerReuse(engine.model, staged=staged, compact=compact, one_hour=one_hour)
     calls = []
     values = {"token": 1, "offset": 0, "mask": 1}
     counts = [0] * len(layers)
@@ -898,11 +898,15 @@ def test_layer_reuse_expiry_and_capacity(torch_cpu, monkeypatch):
 def test_staged_reuse_recomputes_both_attribution_layers_and_the_final_block(torch_cpu):
     run, counts, _, calls, store, _, layers = reused_tiny(torch_cpu, staged=True)
     hooks = []
-    outputs = []
+    # The queued owner and the sibling may report a block in either
+    # order. Require exact features and layer order separately on both.
+    owner = threading.current_thread()
+    outputs = {True: [], False: []}
 
     def observe(index):
         def record(block, args, result):
-            outputs.append((index, tuple(result.flatten().tolist())))
+            lane = threading.current_thread() is owner
+            outputs[lane].append((index, tuple(result.flatten().tolist())))
         return record
 
     try:
@@ -910,9 +914,10 @@ def test_staged_reuse_recomputes_both_attribution_layers_and_the_final_block(tor
             hooks.append(layers[index].register_forward_hook(observe(index)))
         first = run()
         assert all(counts)
-        saved = list(outputs)
-        assert len(saved) == 6
-        outputs.clear()
+        saved = outputs
+        for lane, size in ((True, 2), (False, 3)):
+            assert [(index, len(row)) for index, row in saved[lane]] == [(i, size) for i in (15, 23, 31)]
+        outputs = {True: [], False: []}
         assert first == run() and saved == outputs
         assert [i for i, n in enumerate(counts) if n] == [15, 23, 31]
         assert calls == [2, 3]
@@ -966,3 +971,75 @@ def test_staged_reuse_requires_fresh_matching_inputs(torch_cpu, key):
     assert all(counts)
     run()
     assert bool(counts[0]) is (key == "extra")
+
+
+@pytest.mark.parametrize("key", ["compact", "one_hour"])
+def test_extended_activation_modes_require_staging(torch_cpu, key):
+    with pytest.raises(ValueError, match="requires staged"):
+        reused_tiny(torch_cpu, **{key: True})
+
+
+def test_compact_member_reuse_keeps_final_block_and_both_heads(torch_cpu):
+    run, counts, fields, calls, store, left, layers = reused_tiny(torch_cpu, staged=True, compact=True)
+    expected = run()
+    assert store.lifetime == 60
+    assert all(counts)
+    _, nbytes, saved = next(iter(store.entries.values()))
+    assert nbytes == 20 and len(saved) == 2
+    assert run() == expected and calls == [2, 3]
+    assert [i for i, n in enumerate(counts) if n] == [31]
+    fields["mask"] = 0
+    assert run() == expected and all(counts)
+    fields["mask"] = 1
+    left.reverse()
+    assert run() != expected and all(counts)
+    left.reverse()
+    layers[30].register_buffer("revision", torch_cpu.ones(1))
+    assert run() == expected and all(counts)
+
+
+def test_compact_reuse_never_skips_observed_blocks(torch_cpu):
+    run, counts, _, _, store, _, layers = reused_tiny(torch_cpu, staged=True, compact=True)
+    expected = run()
+    assert run() == expected and not counts[0]
+    owner = threading.current_thread()
+    seen = {}
+
+    def record(block, args, output):
+        lane = threading.current_thread() is owner
+        assert lane not in seen
+        seen[lane] = output.tolist()
+
+    hook = layers[15].register_forward_hook(record)
+    try:
+        assert run() == expected and all(counts)
+        assert len(store.entries) == 2
+        baseline = seen.copy()
+        seen.clear()
+        assert run() == expected and baseline == seen and len(seen) == 2
+        assert [i for i, n in enumerate(counts) if n] == [15, 23, 31]
+    finally:
+        hook.remove()
+    seen = []
+    hook = layers[7].register_forward_pre_hook(lambda b, a: seen.append(a[0].tolist()))
+    try:
+        for _ in range(2):
+            assert run() == expected and all(counts)
+        assert len(seen) == 4 and len(store.entries) == 2
+    finally:
+        hook.remove()
+    assert run() == expected and [i for i, n in enumerate(counts) if n] == [31]
+
+
+def test_compact_opt_in_hour_is_not_renewed_by_hits(torch_cpu, monkeypatch):
+    run, counts, _, _, store, *_ = reused_tiny(torch_cpu, staged=True, compact=True, one_hour=True)
+    clock = [0.]
+    monkeypatch.setattr(joint, "time", SimpleNamespace(monotonic=lambda: clock[0], perf_counter=joint.time.perf_counter))
+    assert store.capacity == 12 and store.budget == 96 * 1024 * 1024
+    expected = run()
+    for now in (61, 900, 3599.9):
+        clock[0] = now
+        assert run() == expected and not counts[0]
+    clock[0] = 3600
+    assert run() == expected and all(counts)
+    assert len(store.entries) == 1
