@@ -22,6 +22,27 @@ def test_ballot_is_bound_to_one_ordered_direction_and_consumed_once(monkeypatch)
     assert joint.NamedBallot("关闭阅读灯", False).consume(dummy, ballot.specs) is None
 
 
+def test_scene_ballot_is_single_use_and_binds_original_option_order(monkeypatch):
+    monkeypatch.setattr("home_target_score.option_probabilities", lambda response: response)
+    scorer = SimpleNamespace(room_adapters=SimpleNamespace(select=lambda role: None),
+                             winning_action=lambda probabilities, actions, elapsed: actions[0])
+    options = {"meal": "用餐", None: "其他"}
+    spec = ({"utterance": "用餐"}, "which?", options)
+    ballot = joint.SceneBallot("scene_intent", (spec,))
+    ballot.responses = [[1.0, 0.0]]
+    votes, cost = ballot.consume(scorer, [spec])
+    assert list(votes) == ["meal"] and cost == 0
+    with pytest.raises(ValueError):
+        ballot.consume(scorer, [spec])
+    for changed in [({"utterance": "不运行"}, "which?", options),
+                    (*spec[:2], dict(reversed(options.items()))), (spec[0], "now?", options)]:
+        pending = joint.SceneBallot("scene_intent", (spec,))
+        pending.responses = [[1.0, 0.0]]
+        with pytest.raises(ValueError):
+            pending.consume(scorer, [changed])
+        assert pending.responses is None
+
+
 def group_devices():
     return [{"product_type": 3, "label": f"L{i}", "display_name": name, "demo_lamp": i == 2}
             for i, name in enumerate(("灯带1", "灯带2", "筒灯", "阅读灯"))]
@@ -782,3 +803,38 @@ def test_check_block_preserves_separate_padded_rows(torch_cpu, monkeypatch, line
             torch.testing.assert_close(a, b)
         with pytest.raises(RuntimeError):
             joint._check_block(torch, block, [SimpleNamespace(active_adapters=["member"])], lanes, mask, [])
+
+
+@pytest.mark.parametrize("rows", [1, 3, 4])
+def test_scene_pair_shares_only_feed_forward_and_keeps_masks(torch_cpu, monkeypatch, rows):
+    torch = torch_cpu
+    seen = []
+    mlp_rows = []
+
+    def attention(hidden_states, cache_params, attention_mask):
+        seen.append((hidden_states.shape, attention_mask))
+        assert cache_params is None
+        return hidden_states * attention_mask.unsqueeze(-1)
+
+    def mlp(states):
+        mlp_rows.append(states.shape)
+        return states * 2
+
+    def forbid(*args, **kwargs):
+        raise AssertionError("the short scene name must keep its own attention projections")
+
+    block = SimpleNamespace(linear_attn=attention, mlp=mlp, input_layernorm=torch.nn.Identity(),
+                            post_attention_layernorm=torch.nn.Identity())
+    monkeypatch.setattr(joint, "_direct_prefill", lambda layer, enabled: enabled)
+    monkeypatch.setattr(joint, "_gdn_inputs", forbid)
+    monkeypatch.setattr(joint, "_gdn_pair", forbid)
+    lanes = [(torch.randn(n, length, 4), {"attention_mask": torch.arange(length).repeat(n, 1) > i})
+             for i, (n, length) in enumerate(((1, 54), (rows, 91)))]
+    with torch.inference_mode():
+        roles = ("scene_intent" if rows == 1 else "default", "default")
+        actual = joint._combine(torch, block, forbid, [], *lanes, roles, paired_prefill=True, separate_attention=True)
+        for (x, kw), (shape, mask), output in zip(lanes, seen, actual, strict=True):
+            assert shape == x.shape and mask is kw["attention_mask"]
+            y = x + x * mask.unsqueeze(-1)
+            torch.testing.assert_close(output, y + 2 * y)
+        assert mlp_rows == [(1, 54 + rows * 91, 4)]

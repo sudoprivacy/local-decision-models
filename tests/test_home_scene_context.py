@@ -357,3 +357,99 @@ def test_missing_name_review_skips_discussion_weak_intent_and_ties(monkeypatch, 
     obj.review_scene_referent = Mock(side_effect=AssertionError("unexpected review"))
     assert obj.registered_scene(RAW, CATALOG)["action"] == "delegate"
     obj.review_scene_referent.assert_not_called()
+
+
+@pytest.mark.parametrize("raw,intent,name,review,expected", [
+    (TITLE, 0, 0, 0, "run_scene"),
+    (TITLE, 1, None, 0, "delegate"),
+    (TITLE, None, 0, 0, "clarify_scene"),
+    (TITLE, 0, None, 0, "clarify_scene"),
+    (RAW, 0, 0, 0, "run_scene"),
+    (RAW, 0, 0, None, "clarify_scene"),
+    (RAW, 1, 0, 0, "delegate"),
+    (RAW, 0, 1, 0, "clarify_scene"),
+])
+def test_joint_scene_voting_keeps_serial_gates_and_accounts_once(monkeypatch, raw, intent, name, review, expected):
+    import home_joint_ballot as joint
+    import home_target_score as target
+
+    obj, observed = setup(monkeypatch, 2, [], raw=raw)
+    del obj.option_votes
+    obj.args.joint_scene_name = True
+    if raw != TITLE:
+        joint.SceneSchedule(obj, raw, CATALOG).record()
+    obj.engine.template = SimpleNamespace(truncation_strategy="left")
+    adapters = SimpleNamespace(active=None, paired_prefill=True)
+    adapters.select = lambda role: setattr(adapters, "active", role)
+    obj.room_adapters = adapters
+    pairs = []
+
+    def result(row, idx):
+        size = len(row[1]["options"])
+        if idx is None:
+            return [1 / size] * size
+        return [float(i == idx) for i in range(size)]
+
+    def single(engine, rows):
+        assert len(rows) == 1 and engine.template.truncation_strategy == "raise"
+        if adapters.active == "scene_intent":
+            return [result(rows[0], intent)], 3
+        assert adapters.active == "default"
+        return [result(rows[0], 2)], 5
+
+    def combined(engine, active, left, right, score, roles, *, separate_attention):
+        assert separate_attention
+        assert engine.template.truncation_strategy == "raise" and active.active == roles[0]
+        assert all(raw in state.values() for state, _ in [*left, *right])
+        pairs.append(roles)
+        if raw == TITLE:
+            assert roles == ("scene_intent", "default") and len(right) == 1
+            return [result(left[0], intent)], [result(right[0], name)], 11
+        assert roles == ("default", "default") and len(right) == 4
+        from home_room_request_purpose import scene_command_review
+
+        specs = scene_command_review(raw, TITLE)
+        picks = [list(spec[2]).index(k) if review == 0 else None for spec, k in zip(specs, CHECK, strict=True)]
+        return [result(left[0], name)], [result(row, i) for row, i in zip(right, picks, strict=True)], 11
+
+    monkeypatch.setattr(target, "score_option_rows", single)
+    monkeypatch.setattr(target, "option_probabilities", lambda response: response)
+    monkeypatch.setattr(joint, "_score_roles", combined)
+    answer = obj.registered_scene(raw, CATALOG)
+    assert answer["action"] == expected and answer["executed"] is False
+    assert answer["scene_id"] == (SCENE["id"] if expected == "run_scene" else None)
+    assert bool(observed) == (raw != TITLE)
+    assert len(pairs) == int(raw == TITLE or intent == 0)
+    fallback = 5 if intent == 0 and name != 0 else 0
+    assert answer["inference_ms"] == (0 if raw == TITLE else 3) + 11 * len(pairs) + fallback
+    assert obj.engine.template.truncation_strategy == "left"
+
+
+def test_scene_schedule_only_follows_actual_review(monkeypatch):
+    from home_joint_ballot import SceneSchedule
+
+    obj, _ = setup(monkeypatch, 2, [[False], [True], [None], ["unclear"], [True], ["outdoor"], CHECK])
+    obj.args.joint_scene_name = True
+    assert obj.registered_scene(RAW, CATALOG)["action"] == "delegate"
+    assert not obj._scene_schedules
+    assert obj.registered_scene(RAW, CATALOG)["action"] == "clarify_scene"
+    assert not obj._scene_schedules
+    assert obj.registered_scene(RAW, CATALOG)["action"] == "run_scene"
+    assert not SceneSchedule(obj, RAW + " ", CATALOG).repeat
+    assert not SceneSchedule(obj, RAW, dict(CATALOG, revision="7" * 64)).repeat
+    assert not SceneSchedule(obj, RAW, dict(CATALOG, scenes=[dict(SCENE, id="another")])).repeat
+    assert SceneSchedule(obj, RAW, CATALOG).repeat
+    assert not SceneSchedule(obj, RAW, CATALOG).repeat
+
+
+def test_scene_hints_are_bounded_digests_and_do_not_keep_decisions():
+    from home_joint_ballot import SceneSchedule
+
+    obj = SimpleNamespace()
+    for index in range(33):
+        SceneSchedule(obj, RAW + str(index), CATALOG).record()
+    assert len(obj._scene_schedules) == 32
+    assert all(type(k) is bytes and len(k) == 32 and v is True for k, v in obj._scene_schedules.items())
+    assert not SceneSchedule(obj, RAW + "0", CATALOG).repeat
+    assert SceneSchedule(obj, RAW + "1", CATALOG).repeat
+    assert not SceneSchedule(SimpleNamespace(), RAW + "2", CATALOG).repeat

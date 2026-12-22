@@ -89,6 +89,59 @@ class PurposeBallot:
         return scorer.winning_action(option_probabilities(response), list(spec[2]), 0), 0
 
 
+class SceneSchedule:
+    """Pair only repeatedly co-used questions, never reuse a previous vote.
+
+    Pop on lookup. A failed or shorter path must earn its hint again.
+    Only a bounded number of digests survive a request on this scorer.
+    """
+
+    def __init__(self, scorer, text, catalog):
+        encoded = json.dumps([text, catalog], ensure_ascii=False, allow_nan=False)
+        self.digest = hashlib.sha256(encoded.encode()).digest()
+        self.history = vars(scorer).setdefault("_scene_schedules", {})
+        self.repeat = self.history.pop(self.digest, False)
+
+    def record(self):
+        if len(self.history) >= 32:
+            del self.history[next(iter(self.history))]
+        self.history[self.digest] = True
+
+
+class SceneBallot:
+    """Precompute the next scene question in this call, retaining its independent vote."""
+
+    def __init__(self, role, specs):
+        from copy import deepcopy
+
+        self.role = role
+        self.specs = deepcopy(tuple(specs))
+        self.started = False
+        self.responses = None
+
+    def run(self, scorer, rows, score):
+        if (self.started or len(rows) != 1 or scorer.room_adapters.active != self.role
+                or (self.role, len(self.specs)) not in (("scene_intent", 1), ("default", 3), ("default", 4))):
+            raise ValueError("Unexpected scene ballot")
+        self.started = True
+        other = [(state, {"question": q, "options": list(options.values())}) for state, q, options in self.specs]
+        primary, self.responses, elapsed = _score_roles(
+            scorer.engine, scorer.room_adapters, rows, other, score, (self.role, "default"), separate_attention=True)
+        return primary, elapsed
+
+    def consume(self, scorer, specs):
+        from home_target_score import option_probabilities
+
+        responses, self.responses = self.responses, None
+        if (responses is None or len(responses) != len(specs) or len(specs) != len(self.specs)
+                or any(_purpose_key("", *a) != _purpose_key("", *b) for a, b in zip(specs, self.specs, strict=True))):
+            raise ValueError("Scene questions changed or already consumed")
+        scorer.room_adapters.select("default")
+        votes = (scorer.winning_action(option_probabilities(response), list(spec[2]), 0)
+                 for spec, response in zip(specs, responses, strict=True))
+        return votes, 0
+
+
 class NamedBallot:
     """One optional second score, scoped to this invocation of the named selector."""
 
@@ -456,14 +509,15 @@ def _direct_prefill(block, paired):
     return True
 
 
-def _attention_only(block, lane):
+def _attention_only(block, lane, *, separate_attention=False):
     """Match the pinned decoder up to the first residual addition."""
     x, kw = lane
     states = block.input_layernorm(x)
     if hasattr(block, "linear_attn"):
-        # _gdn_inputs has already applied the original padding mask. In the
-        # pinned implementation it is used only at entry to linear_attn.
-        return block.linear_attn(hidden_states=states, cache_params=kw.get("past_key_values"), attention_mask=None)
+        # Joined GDN inputs have already been masked. A separate attention
+        # pass must still use its own original mask.
+        mask = kw.get("attention_mask") if separate_attention else None
+        return block.linear_attn(hidden_states=states, cache_params=kw.get("past_key_values"), attention_mask=mask)
     result, _ = block.self_attn(hidden_states=states, **kw)
     return result
 
@@ -534,9 +588,9 @@ def _gdn_pair(torch, block, original, adapted, left, right, roles, *, direct=Fal
 
 
 def _combine(torch, block, original, adapted, left, right, roles, *, gdn_mask=None, checks=None,
-             paired_prefill=False):
+             paired_prefill=False, separate_attention=False):
     direct = _direct_prefill(block, paired_prefill)
-    if (paired_prefill and hasattr(block, "linear_attn")
+    if (paired_prefill and not separate_attention and hasattr(block, "linear_attn")
             and (roles == ("purpose", "scene_intent") or right[0].size(0) == 3)):
         with _gdn_inputs(torch, block, left, right, gdn_mask, checks, reuse_mask=direct):
             return _gdn_pair(torch, block, original, adapted, left, right, roles, direct=direct)
@@ -555,13 +609,16 @@ def _combine(torch, block, original, adapted, left, right, roles, *, gdn_mask=No
     def residual(lane):
         if not direct:
             return original(lane[0], **lane[1])
-        value = lane[0] + _attention_only(block, lane)
+        value = lane[0] + _attention_only(block, lane, separate_attention=separate_attention)
         features.append(block.post_attention_layernorm(value))
         return value
 
     use_mask = direct and hasattr(block, "linear_attn")
-    with (_gdn_inputs(torch, block, left, right, gdn_mask, checks, member_inputs=members, reuse_mask=use_mask),
-          nullcontext() if direct else _forward(block.mlp, capture)):
+    # Joining the short name row with a longer prompt changes the GDN
+    # projection scores on GB10. Share only the unadapted MLP in this case.
+    inputs = (nullcontext() if separate_attention else
+              _gdn_inputs(torch, block, left, right, gdn_mask, checks, member_inputs=members, reuse_mask=use_mask))
+    with inputs, nullcontext() if direct else _forward(block.mlp, capture):
         if any(module.active_adapters != [roles[0]] for module in adapted):
             raise RuntimeError("unexpected adapter")
         a = residual(left)
@@ -583,7 +640,7 @@ def _combine(torch, block, original, adapted, left, right, roles, *, gdn_mask=No
 
 
 def _interleave(torch, blocks, roles, left, right, *, timeout, names=("member", "default"),
-                gdn_mask=None, paired_prefill=False):
+                gdn_mask=None, paired_prefill=False, separate_attention=False):
     """The calling thread owns the first head. Release it only after restoring that head."""
     submit, ready = Queue(), Queue()
     owner = threading.current_thread()
@@ -644,7 +701,8 @@ def _interleave(torch, blocks, roles, left, right, *, timeout, names=("member", 
             if index != expected or index != completed:
                 raise RuntimeError("mismatched layer order")
             a, b = _combine(torch, block, original, roles[index], (hidden, params), (x, kw), names,
-                            gdn_mask=gdn_mask, checks=checks, paired_prefill=paired_prefill)
+                            gdn_mask=gdn_mask, checks=checks, paired_prefill=paired_prefill,
+                            separate_attention=separate_attention)
             completed += 1
             ready.put(a)
             return b
@@ -728,7 +786,7 @@ def _paired_layers(model, blocks, first_role, second_role):
     return roles
 
 
-def _score_roles(engine, adapters, first_rows, other_rows, score, names):
+def _score_roles(engine, adapters, first_rows, other_rows, score, names, *, separate_attention=False):
     import torch
 
     first_role, second_role = names
@@ -749,7 +807,8 @@ def _score_roles(engine, adapters, first_rows, other_rows, score, names):
 
         first, second = _interleave(torch, blocks, roles, lambda: score(engine, first_rows)[0],
                                     direction, timeout=6, names=names, gdn_mask=getattr(adapters, "gdn_mask", None),
-                                    paired_prefill=getattr(adapters, "paired_prefill", False))
+                                    paired_prefill=getattr(adapters, "paired_prefill", False),
+                                    separate_attention=separate_attention)
         if (adapters.active != first_role or model.active_adapters != [first_role]
                 or len(first) != len(first_rows) or len(second) != len(other_rows)):
             raise RuntimeError("invalid joint readout")

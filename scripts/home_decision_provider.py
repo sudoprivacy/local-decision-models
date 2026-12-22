@@ -374,6 +374,7 @@ class Scorer:
         from home_target_score import load_engine
 
         start = time.perf_counter()
+        vars(self).pop("_scene_schedules", None)
         engine = load_engine(self.args.base_model, self.args.adapter)
         if getattr(self.args, "expand_nf4", False):
             import torch
@@ -485,13 +486,34 @@ class Scorer:
         from home_registered_scene import scene_route
 
         tied = False
+        pending = None
 
         def choose(role, state, question, options):
-            nonlocal tied
+            nonlocal tied, pending
             extra = {}
+            spec = (state, question, options)
+            if pair and pending is None:
+                from home_joint_ballot import SceneBallot
+                from home_registered_scene import name_question, scene_catalog
+
+                name = name_question(text, scene_catalog(scenes))
+                if role == "scene_intent" and text == scenes[0]["name"]:
+                    pending = SceneBallot(role, (name,))
+                elif role == "default" and contextual and spec == name and not tied:
+                    from home_room_request_purpose import scene_command_review
+
+                    checks = scene_command_review(text, scenes[0]["name"])
+                    if checks:
+                        pending = SceneBallot(role, checks)
+                if pending is not None:
+                    extra["ballot"] = pending
             if role == "scene_intent" and purpose_ballot is not None and not contextual:
                 extra["ballot"] = purpose_ballot
-            votes, elapsed = self.option_votes(((state, question, options),), role, **extra)
+            if role == "default" and pending is not None and pending.role == "scene_intent":
+                votes, elapsed = pending.consume(self, (spec,))
+                pending = None
+            else:
+                votes, elapsed = self.option_votes((spec,), role, **extra)
             try:
                 return next(votes), elapsed
             except TiedDecision:
@@ -503,6 +525,18 @@ class Scorer:
         contextual = (self.scene_context is not None and intent_role == "scene_intent"
                       and getattr(self.args, "purpose_adapter", None) is not None
                       and len(scenes) == 1 and text != scenes[0]["name"] and text.count(scenes[0]["name"]) == 1)
+        # Only scheduling changes. A name requires positive intent and every
+        # command veto still runs at its original point in the selector.
+        pair = (getattr(self.args, "joint_scene_name", False) is True and purpose_ballot is None
+                and intent_role == "scene_intent" and len(scenes) == 1
+                and (contextual or text == scenes[0]["name"]))
+        schedule = None
+        if pair and contextual:
+            from home_joint_ballot import SceneSchedule
+
+            self.ensure_loaded()
+            schedule = SceneSchedule(self, text, catalog)
+            pair = schedule.repeat
         pick, intent = partial(choose, "default"), partial(choose, intent_role)
         if contextual:
             from home_scene_context import contextual_route, reconsider
@@ -521,7 +555,10 @@ class Scorer:
             title = next(scene["name"] for scene in catalog["scenes"] if scene["id"] == scene_id)
             if text != title:
                 accepted, extra = self.review_scene_command(
-                    text, title, review_type=contextual and not tied and ballots == 3)
+                    text, title, review_type=contextual and not tied and ballots == 3,
+                    **({"prepared": pending} if pending is not None else {}))
+                if schedule is not None:
+                    schedule.record()
                 elapsed += extra
                 if not accepted:
                     action, scene_id = "clarify_scene", None
@@ -554,14 +591,15 @@ class Scorer:
         answer = self.request_purpose(text)
         return answer["purpose"] == "operate", elapsed + answer["inference_ms"]
 
-    def review_scene_command(self, text, title, *, strict=False, review_type=False):
+    def review_scene_command(self, text, title, *, strict=False, review_type=False, prepared=None):
         """Veto only. Never infer a missing target, promote a delegation or dispatch a scene."""
         from home_room_request_purpose import scene_command_review
 
         questions = scene_command_review(text, title)
         if not questions:
             return False, 0
-        votes, cost = self.option_votes(questions, "default")
+        votes, cost = (self.option_votes(questions, "default") if prepared is None
+                       else prepared.consume(self, questions))
         try:
             answers = list(votes)
         except TiedDecision:
@@ -657,8 +695,11 @@ class Scorer:
         from home_target_score import option_probabilities, score_option_rows
 
         self.ensure_loaded()
+        if ballot is not None:
+            from home_joint_ballot import SceneBallot
+        paired_name = ballot is not None and isinstance(ballot, SceneBallot)
         if self.room_adapters is not None:
-            paired_scene = (ballot is not None and role == "scene_intent"
+            paired_scene = (ballot is not None and not paired_name and role == "scene_intent"
                             and getattr(self.room_adapters, "paired_prefill", False))
             self.room_adapters.select("purpose" if paired_scene else role)
         self.last_use = time.monotonic()
@@ -669,6 +710,8 @@ class Scorer:
             template.truncation_strategy = "raise"
             if ballot is None:
                 responses, elapsed = score_option_rows(self.engine, rows)
+            elif paired_name:
+                responses, elapsed = ballot.run(self, rows, score_option_rows)
             elif role == "default":
                 from home_joint_ballot import GroupSchedule
 
@@ -1308,7 +1351,7 @@ class Handler(BaseHTTPRequestHandler):
                 options = {}
                 if (turn and getattr(self.server, "joint_scene_purpose", False)
                         and not any(s["name"] in text for s in observation["scenes"])):
-                    # Never add speculative work to named scenes. This affects
+                    # Never pair purpose with a named scene here. This affects
                     # scheduling only. All scene decisions still come from the model.
                     from home_joint_ballot import PurposeBallot
 
@@ -1454,6 +1497,8 @@ def main():
                         help="Pair previously co-used lamp group questions on repeated inputs, rescoring every vote.")
     parser.add_argument("--joint-group-check", action="store_true",
                         help="Score a repeated family membership check with two earlier default-adapter questions.")
+    parser.add_argument("--joint-scene-name", action="store_true",
+                        help="Share decoder work for a single registered scene while retaining separate votes.")
     parser.add_argument("--joint-scene-purpose", action="store_true",
                         help="Pair scene intent and request purpose on correlated office model calls.")
     parser.add_argument("--gb10-pointwise", action="store_true",
@@ -1521,6 +1566,8 @@ def main():
         parser.error("--batch-named-open requires --batch-kelvin-roles and --named-lamp-review")
     if args.joint_named_power and not (args.batch_named_open and args.relation_members and not args.defer_lamp_reference):
         parser.error("--joint-named-power requires named opening and full relation ballots")
+    if args.joint_scene_name and not (args.joint_scene_purpose and args.gb10_packed_columns):
+        parser.error("--joint-scene-name requires paired scene purpose and packed GB10 scoring")
     if args.joint_group_check and not (args.joint_group_power and args.gb10_packed_columns):
         parser.error("--joint-group-check requires joint group power and packed GB10 scoring")
     if args.joint_group_power and not (args.joint_named_power and args.batch_group_direction and args.paired_prefill):

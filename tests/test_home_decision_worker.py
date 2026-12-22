@@ -76,6 +76,12 @@ def test_joint_groups_require_resident_paired_roles_and_direction():
         review_flags(dict(config, joint_group_power=1))
     packed = dict(config, gb10_pointwise=True, gb10_row_norms=True, gb10_causal_conv=True, gb10_packed_columns=True)
     assert "--joint-group-check" not in review_flags(packed)
+    assert "--joint-scene-name" not in review_flags(packed)
+    scene = dict(packed, joint_scene_name=True)
+    assert review_flags(scene) == [*review_flags(packed), "--joint-scene-name"]
+    for bad in ({"joint_scene_purpose": False}, {"gb10_packed_columns": False}, {"joint_scene_name": 1}):
+        with pytest.raises(ValueError):
+            review_flags({**scene, **bad})
     fast = dict(packed, joint_group_check=True)
     assert review_flags(fast) == [*review_flags(packed), "--joint-group-check"]
     for bad in ({"joint_group_power": False}, {"gb10_packed_columns": False}, {"joint_group_check": 1}):
