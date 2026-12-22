@@ -75,6 +75,7 @@ def remember_scene_timing(policy, message, timings):
     turn.scene_costs = {k: timings[k] for k in (
         "room_read", "scene_catalog", "early_join_ms", "scene_request_purpose",
         "scene_purpose_overlap_ms", "scene_name_model", "scene_name_resolution",
+        "scene_name_prepared_ms", "scene_name_overlap_ms",
     ) if type(timings.get(k)) is int and 0 <= timings[k] <= 120000}
 
 

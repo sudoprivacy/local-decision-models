@@ -13,7 +13,7 @@ from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 from langchain.agents import create_agent
 from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
@@ -1175,6 +1175,150 @@ class EarlyReadTests(unittest.IsolatedAsyncioTestCase):
         confirm.assert_called_once()
         execute.assert_not_called()
         query.assert_called_once()
+
+    def allow_scene_name(self, **extra):
+        from early_plugin.office_scene_plan import direct_approval_key
+
+        grant = direct_approval_key(self.policy, "scene", "0" * 64, "dim lights")
+        self.policy.update(room_batch_control=True, direct_scene_approvals={"scene": grant},
+                           scene_booking={"mentor_model": "review"}, **extra)
+        self.binding.write_text(json.dumps(self.policy), encoding="utf8")
+
+    async def test_early_name_vote_runs_once_and_does_not_grant_permission(self):
+        self.allow_scene_name()
+        with (patch.object(self.mod, "local_scene_name_review", return_value=False) as review,
+              patch.object(self.mod, "execute_scene") as execute):
+            query = await self.scene_hint("hold")
+            review.assert_called_once()
+            self.assertEqual(review.call_args.args[2], "夜晚")
+            costs = await self.hint_reply()
+            review.assert_called_once()
+            query.assert_called_once()
+            execute.assert_not_called()
+        self.assertEqual(costs["scene_name_prepared_ms"], costs["scene_name_overlap_ms"])
+        self.assertNotIn("scene_name_model", costs)
+
+    async def test_early_name_model_error_cannot_be_retried_as_approval(self):
+        self.allow_scene_name()
+        with (patch.object(self.mod, "local_scene_name_review", side_effect=ValueError("invalid vote")) as review,
+              patch.object(self.mod, "execute_scene") as execute):
+            await self.scene_hint("hold")
+            await self.hint_reply()
+            review.assert_called_once()
+            execute.assert_not_called()
+            self.assertEqual(self.context.model_factory.get_chat_model.call_args_list,
+                             [call(self.cfg["model"]), call(self.cfg["model"])])
+
+    async def test_early_name_not_needed_for_read(self):
+        self.allow_scene_name()
+        with patch.object(self.mod, "local_scene_name_review") as review:
+            await self.scene_hint("read")
+            await self.hint_reply()
+            review.assert_not_called()
+
+    async def test_do_not_prepare_name_if_disabled(self):
+        self.allow_scene_name(local_scene_name_review=False)
+        with patch.object(self.mod, "local_scene_name_review") as review:
+            await self.scene_hint("hold")
+            review.assert_not_called()
+
+    async def test_prepared_name_never_bypasses_booking(self):
+        self.allow_scene_name()
+        with (patch.object(self.mod, "local_scene_name_review", return_value=True) as review,
+              patch.object(self.mod.office_booking, "after_room_score",
+                           return_value=self.mod.chat_reply("pending")) as resolve,
+              patch.object(self.mod, "execute_scene") as execute):
+            await self.scene_hint("hold")
+            costs = await self.hint_reply()
+            self.assertNotIn("scene_name_prepared_ms", costs)
+            review.assert_called_once()
+            resolve.assert_called_once()
+            execute.assert_not_called()
+
+    async def test_prepared_name_does_not_bypass_final_scene_plan(self):
+        from early_plugin import room_scene
+
+        self.allow_scene_name()
+        with (patch.object(self.mod, "local_scene_name_review", return_value=True) as review,
+              patch.object(room_scene, "offer_and_frame", side_effect=ValueError("plan changed")) as plan,
+              patch.object(self.mod, "execute_scene") as execute):
+            await self.scene_hint("hold")
+            plan.assert_not_called()
+            await self.hint_reply()
+            plan.assert_called_once()
+            review.assert_called_once()
+            execute.assert_not_called()
+
+    def test_prepared_name_keeps_original_scope_until_consumed(self):
+        self.allow_scene_name()
+        self.enable_history_read()
+        plugin = self.mod
+        catalog = plugin.office_booking.catalog(self.policy)
+        entry, = catalog["scenes"]
+        pending = plugin._ScenePurpose()
+        options = dict(require_groups=True, catalog=catalog)
+        with (patch.object(plugin, "local_scene_name_review", return_value=True) as review,
+              patch.object(plugin, "_history_read_mode", return_value="overlap"),
+              patch.object(plugin, "room_sample_current", return_value=True)):
+            pending.publish(("hold", "other"), self.req, self.policy, "夜晚",
+                            {"scene_id": entry["id"]}, options, lambda: True)
+            for key, value in (("actor", "other"), ("thread", "other"), ("direct_scene_approvals", {})):
+                altered = {**self.policy, key: value}
+                self.binding.write_text(json.dumps(altered), encoding="utf8")
+                with self.assertRaisesRegex(ValueError, "context changed"):
+                    pending.review({}, self.req, altered, "夜晚", entry, {}, None)
+            self.binding.write_text(json.dumps(self.policy), encoding="utf8")
+            with self.assertRaisesRegex(ValueError, "context changed"):
+                pending.review({}, self.req, self.policy, "夜晚", entry, {}, SimpleNamespace(drain_requested=True))
+            with patch.object(plugin, "room_sample_current", return_value=False):
+                with self.assertRaisesRegex(ValueError, "context changed"):
+                    pending.review({}, self.req, self.policy, "夜晚", entry, {}, None)
+            review.assert_called_once()
+
+    def test_purpose_remains_available_during_name_review(self):
+        self.allow_scene_name()
+        plugin = self.mod
+        catalog = plugin.office_booking.catalog(self.policy)
+        entry, = catalog["scenes"]
+        pending = plugin._ScenePurpose()
+        entered, release = threading.Event(), threading.Event()
+
+        def name_vote(*args):
+            entered.set()
+            self.assertTrue(release.wait(5))
+            return True
+
+        with (patch.object(plugin, "local_scene_name_review", side_effect=name_vote) as review,
+              patch.object(plugin, "_history_read_mode", return_value="overlap"),
+              patch.object(plugin, "room_sample_current", return_value=True)):
+            thread = threading.Thread(target=pending.publish, args=(
+                ("hold", "other"), self.req, self.policy, "夜晚", {"scene_id": entry["id"]},
+                dict(require_groups=True, catalog=catalog), lambda: True))
+            thread.start()
+            try:
+                self.assertTrue(entered.wait(5))
+                self.assertEqual(pending.result(timeout=0)[0], ("hold", "other"))
+                self.assertFalse(pending.name_vote[1].done())
+                self.send.assert_not_called()
+            finally:
+                release.set()
+                thread.join(5)
+            self.assertFalse(thread.is_alive())
+            self.assertIs(pending.review({}, self.req, self.policy, "夜晚", entry, {}, None), True)
+            review.assert_called_once()
+
+    def test_do_not_start_name_after_turn_handoff_or_for_other_text(self):
+        self.allow_scene_name()
+        plugin = self.mod
+        options = dict(require_groups=True, catalog=plugin.office_booking.catalog(self.policy))
+        with patch.object(plugin, "local_scene_name_review") as review:
+            for text, owned in (("夜晚", False), ("明天运行夜晚", True)):
+                pending = plugin._ScenePurpose()
+                pending.publish(("hold", "other"), self.req, self.policy, text, {"scene_id": "scene"},
+                                options, lambda: owned)
+                self.assertIsNone(pending.name_vote)
+                self.assertEqual(pending.result(timeout=0)[0], ("hold", "other"))
+            review.assert_not_called()
 
     async def test_scene_purpose_still_passes_through_booking_resolution(self):
         query = await self.scene_hint()

@@ -2487,6 +2487,45 @@ class _ScenePurposeStopped(Exception):
 class _ScenePurpose(Future):
     """Read-only intent for one authenticated turn, never a device or scene plan."""
 
+    name_vote = None
+
+    def publish(self, decision, request, policy, text, vote, options, current):
+        finished = time.perf_counter()
+        if (decision[0] == "hold" and options["require_groups"] and policy.get("direct_scene_approvals")
+                and len(options["catalog"]["scenes"]) == 1):
+            entry, = options["catalog"]["scenes"]
+            if entry["id"] == vote["scene_id"] and text == entry["name"]:
+                key = office_booking.pending_local_review_key(text, entry, policy)
+                if key is not None and current():
+                    self.name_vote = (key, Future())
+        # The original purpose is available even if the main route resolves a
+        # pending booking or returns early without ever needing a name review.
+        self.set_result((decision, finished))
+        if self.name_vote is not None:
+            _, pending = self.name_vote
+            try:
+                began = time.perf_counter()
+                result = local_scene_name_review(request, policy, text, entry)
+                pending.set_result((result, began, time.perf_counter()))
+            except BaseException as exc:
+                pending.set_exception(exc)
+                if not isinstance(exc, Exception):
+                    raise
+
+    def review(self, timings, request, policy, text, entry, snapshot, control):
+        if self.name_vote is None:
+            return timed_call(timings, "scene_name_model", local_scene_name_review, request, policy, text, entry)
+        key, pending = self.name_vote
+        joined = time.perf_counter()
+        result, began, finished = pending.result()
+        timings["scene_name_prepared_ms"] = round(1000 * (finished - began))
+        timings["scene_name_overlap_ms"] = round(1000 * max(0, min(joined, finished) - began))
+        if (getattr(control, "drain_requested", False) or not registered_model(request, policy)
+                or _load_binding() != policy or not _history_read_mode(policy, notice_only=True)
+                or not room_sample_current(snapshot) or office_booking._review_key(text, entry, policy) != key):
+            raise ValueError("Scene name context changed")
+        return result
+
 
 def _purpose_candidate(policy, vote, options, overlap):
     if (not overlap or not policy.get("scene_booking") or not _history_read_mode(policy, notice_only=True)
@@ -2878,8 +2917,8 @@ class _EarlyRead:
         binding, owner, original, (sample, vote), _, _, _, finished = prepared
         if (not vote or sample is not snapshot or owner is not model or original != text or binding != policy):
             return
-        # Keep scene choice in score_initial_room. Only the separate purpose
-        # question can overlap the remaining graph work, on enrolled dashboards.
+        # Keep scene choice and permission checks in the normal route. Only
+        # read-only model questions can overlap the remaining graph work.
         scene = vote.get("action") == "run_scene"
         if vote.get("action") != "delegate" and not _purpose_candidate(policy, vote, options, overlap):
             return
@@ -2908,7 +2947,15 @@ class _EarlyRead:
         try:
             if scene:
                 decision = scoped_operation(_model_purpose(request, text))
-                outcome.set_result((decision, time.perf_counter()))
+
+                def current():
+                    with self.lock:
+                        owned = self._owns_offer(slot, pending)
+                    return (owned and not getattr(control, "drain_requested", False)
+                            and registered_model(request, policy) and _load_binding() == policy
+                            and _offer_enabled(policy, overlap) and room_sample_current(snapshot))
+
+                outcome.publish(decision, request, policy, text, vote, options, current)
                 return
             result = score_initial_room(request, snapshot, text, vote, **options)
             scored_at = time.perf_counter()
@@ -2918,7 +2965,8 @@ class _EarlyRead:
                 costs.update(early_history_score=1, score_before_graph=int(before_join))
             outcome.set_result((result, scored_at, costs))
         except BaseException as exc:
-            outcome.set_exception(exc)
+            if not outcome.done():
+                outcome.set_exception(exc)
             raise
         self._scored_identity(outcome, snapshot, result)
 
@@ -3724,12 +3772,14 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
             conflict = scene_scope_issue(entry["name"], text, snapshot)
             if conflict:
                 return chat_reply(conflict, history_read=True)
-            if purpose == "hold" and not timed_call(
-                    timings, "scene_name_resolution", office_booking.confirm_scene_now,
-                    text, entry, booking_context, policy,
-                    local_review=partial(timed_call, timings, "scene_name_model",
-                                         local_scene_name_review, request, policy, text, entry)):
-                return chat_reply("已保持设备现状。", history_read=True)
+            if purpose == "hold":
+                local_review = (partial(purpose_offer[1].review, timings, request, policy, text, entry, snapshot, control)
+                                if purpose_offer is not None else partial(
+                                    timed_call, timings, "scene_name_model",
+                                    local_scene_name_review, request, policy, text, entry))
+                if not timed_call(timings, "scene_name_resolution", office_booking.confirm_scene_now,
+                                  text, entry, booking_context, policy, local_review=local_review):
+                    return chat_reply("已保持设备现状。", history_read=True)
             if not with_history or not groups_enabled or not room_sample_current(snapshot):
                 return chat_reply("当前会话无法核对这套场景的设备和批量控制登记。", history_read=True)
             if purpose_offer is not None and getattr(control, "drain_requested", False):

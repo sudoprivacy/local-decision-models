@@ -243,6 +243,17 @@ def _reviewed(key):
         return key in _NAME_REVIEWS
 
 
+def pending_local_review_key(raw, scene, policy):
+    """Check whether the normal resolution would need a local name vote."""
+    if policy.get("local_scene_name_review", True) is not True:
+        return None
+    key = _review_key(raw, scene, policy)
+    if key is None or _reviewed(key):
+        return None
+    with _REVIEW_LOCK:
+        return None if key in _PRIMING else key
+
+
 def _remember_review(key):
     with _REVIEW_LOCK:
         _NAME_REVIEWS.pop(key, None)
