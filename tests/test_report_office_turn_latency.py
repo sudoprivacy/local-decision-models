@@ -3,7 +3,14 @@ import sys
 
 import pytest
 
-from scripts.report_office_turn_latency import interactive_pairs, main, segments, signed_pairs, summarize
+from scripts.report_office_turn_latency import (
+    interactive_pairs,
+    interactive_scenes,
+    main,
+    segments,
+    signed_pairs,
+    summarize,
+)
 
 
 def query():
@@ -619,3 +626,46 @@ def test_interactive_cli_redacts_private_fields_and_paths(tmp_path, monkeypatch,
     monkeypatch.setattr(sys, "argv", ["report", "--signed-pairs", "--interactive-pairs", str(path)])
     with pytest.raises(SystemExit):
         main()
+
+
+def scene_with_question(end=20):
+    x = interactive(end, scene=True)
+    x["records"][1].update(message_count=5, owns_ack=True, owns_final=True, asked=True, query_answered=True,
+                           whole_room_metadata=True, submitted_question_at_ms=660, answer_visible_ms=200)
+    return x
+
+
+def test_scene_report_keeps_slow_answers_and_counts_missing_stage_timers(tmp_path, monkeypatch, capsys):
+    a, b = scene_with_question(), scene_with_question(30)
+    b["records"][1].update(answer_visible_ms=1800, office_room_timing=dict(
+        scene_catalog=113, scene_request_purpose=129, scene_purpose_overlap_ms=93, private=77777))
+    result = interactive_scenes([b, a])
+    assert result["verified_scenes"] == 2
+    assert result["question_visible_before_room_result"] == result["ack_and_answer_both_under_one_second"] == 1
+    times = result["ms"]
+    assert times["question_to_visible_answer"]["median"] == 1000
+    assert times["scene_purpose_overlap_ms"]["samples"] == 1
+    assert times["key_to_visible_ack"]["median"] == 561 and times["key_to_verified_room"]["median"] == 950
+    assert times["ack_to_changed_read"]["median"] == 240
+    path = tmp_path / "private.json"
+    path.write_text(json.dumps(b))
+    monkeypatch.setattr(sys, "argv", ["report", "--scene-pairs", str(path)])
+    main()
+    output = capsys.readouterr().out
+    assert "private" not in output and "77777" not in output
+    assert json.loads(output)["verified_scenes"] == 1
+
+
+@pytest.mark.parametrize("changes", [
+    {"owns_final": False}, {"other_properties_unchanged": False}, {"frame_ack_ms": [590]},
+    {"push_ms": [720]}, {"query_answered": False}, {"answer_visible_ms": None},
+    {"submitted_question_at_ms": 500}, {"whole_room_metadata": False}, {"progress_ms": True},
+    {"office_room_timing": {"scene_request_purpose": 12, "scene_purpose_overlap_ms": 14}},
+])
+def test_scene_report_rejects_unverified_or_out_of_order_timing(changes):
+    x = scene_with_question()
+    x["records"][1].update(changes)
+    with pytest.raises(ValueError):
+        interactive_scenes([x])
+    with pytest.raises(ValueError):
+        interactive_scenes([interactive()])

@@ -637,10 +637,67 @@ def interactive_pairs(captures):
     }
 
 
+def interactive_scenes(captures):
+    """Measure an acknowledged scene, a follow-up, and the verified room result separately."""
+    pairs = list(captures)
+    # This also checks non-overlap, both writes, the matching signed baselines
+    # and the independent room comparison. Never treat an already satisfied
+    # scene or an ordinary power restore as evidence of an actual scene change.
+    interactive_pairs(pairs)
+    turns = []
+    for pair in pairs:
+        row = pair["records"][1]
+        if (row.get("child") is not True or _ms(row, "message_count") != 5
+                or not all(row.get(k) is True for k in (
+                    "owns_ack", "owns_final", "asked", "query_answered", "whole_room_metadata",
+                ))):
+            raise ValueError("expected verified scene and same-thread question")
+        ack, progress, observed, paint = (_ms(row, k) for k in ("ack", "progress_ms", "observed", "paint_ms"))
+        frame, = row["frame_ack_ms"]
+        push, = row["push_ms"]
+        submitted = _ms(row, "submitted_question_at_ms")
+        latency = _ms(row, "answer_visible_ms")
+        if (type(frame) is not int or type(push) is not int or not ack <= frame <= progress <= submitted < paint
+                or not observed <= push <= paint):
+            raise ValueError("inconsistent browser event order")
+        sample = {
+            "key_to_visible_ack": progress,
+            "question_to_visible_answer": latency,
+            "key_to_verified_room": paint,
+            "ack_to_changed_read": observed - ack,
+            "changed_read_to_final_paint": paint - observed,
+            "pre_write_recheck": _ms(row, "fresh_ms"),
+        }
+        # Older dashboards did not emit these stages. Do not assume missing
+        # latencies were zero, or sum durations that can already overlap.
+        timing = row["office_room_timing"]
+        for k in ("room_read", "early_join_ms", "scene_catalog", "scene_request_purpose",
+                  "scene_purpose_overlap_ms", "scene_name_resolution"):
+            if k in timing:
+                sample[k] = _ms(timing, k)
+        if ("scene_purpose_overlap_ms" in sample
+                and sample["scene_purpose_overlap_ms"] > sample["scene_request_purpose"]):
+            raise ValueError("invalid purpose timing")
+        turns.append((sample, submitted + latency < paint, progress < 1000 and latency < 1000))
+
+    result = {}
+    for key in sorted(set().union(*(s for s, _, _ in turns))):
+        values = [s[key] for s, _, _ in turns if key in s]
+        result[key] = {"samples": len(values), **_distribution(values), "max": max(values)}
+    return {
+        "verified_scenes": len(turns),
+        "question_visible_before_room_result": sum(first for _, first, _ in turns),
+        "ack_and_answer_both_under_one_second": sum(fast for _, _, fast in turns),
+        "ms": result,
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("captures", type=Path, nargs="+")
     modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--scene-pairs", action="store_true",
+                       help="compare visible acknowledgements, follow-up answers and verified scene results")
     modes.add_argument("--interactive-pairs", action="store_true",
                        help="compare local employee lamp read waits across direct and scene restores")
     modes.add_argument("--signed-pairs", action="store_true",
@@ -650,6 +707,8 @@ def main():
         report = signed_pairs if args.signed_pairs else summarize
         if args.interactive_pairs:
             report = interactive_pairs
+        elif args.scene_pairs:
+            report = interactive_scenes
         result = report(json.loads(p.read_bytes()) for p in args.captures)
     except (AttributeError, OSError, ValueError, KeyError, TypeError):
         parser.error("expected complete same-host office timing captures")
