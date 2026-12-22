@@ -128,6 +128,139 @@ class NamedBallot:
         return (option_probabilities(r) for r in responses), 0
 
 
+class GroupSchedule:
+    """Remember which forwards ran together, never their outputs or a device state.
+
+    A new text/inventory takes the ordinary serial route. The only persistent
+    state is a bounded in-process set of digests with a family-review bit.
+    A miss or an evicted hint merely changes how the next call is scheduled.
+    """
+
+    def __init__(self, scorer, text, snapshot):
+        devices = [(d["product_type"], d["label"], d.get("display_name"), d.get("demo_lamp"))
+                   for d in snapshot["devices"]]
+        self.digest = hashlib.sha256(json.dumps([text, devices], ensure_ascii=False).encode()).digest()
+        self.history = vars(scorer).setdefault("_group_schedules", {})
+        self.repeat = self.digest in self.history
+        self.repeat_family = self.history.pop(self.digest, False)
+        self.requested = self.used_members = self.used_family = False
+        self.text, self.snapshot = text, snapshot
+        self.pending = None
+
+    def finish(self):
+        if self.requested and self.used_members:
+            if len(self.history) >= 32:
+                del self.history[next(iter(self.history))]
+            self.history[self.digest] = self.used_family
+
+    def _family(self):
+        from home_room_selection import family_review_questions, room_power_groups
+
+        return family_review_questions(self.text, room_power_groups(self.snapshot))[1]
+
+    def scope(self, scorer, spec):
+        if not self.repeat_family or self.pending is not None:
+            return None
+        from home_room_selection import group_scope_question
+
+        if not any(GroupBallot._key((spec,)) == GroupBallot._key((group_scope_question(self.text, p),))
+                   for p in (True, False)):
+            return None
+        extra = self._family()
+        if extra is None:
+            return None
+        votes, cost = scorer.option_votes((spec, *extra), "default", ballot=self)
+        votes = iter(votes)
+        self.pending = GroupBallot._key(extra), votes
+        return votes, cost
+
+    def run(self, scorer, rows, score):
+        # Preserve each lane's original padding, mask and readout dimensions.
+        # Joining all three rows into one batch changes the option scores.
+        if len(rows) != 3:
+            raise ValueError("expected one scope and two family rows")
+        first, other, cost = _score_roles(scorer.engine, scorer.room_adapters, rows[:1], rows[1:],
+                                          score, ("default", "default"))
+        return [*first, *other], cost
+
+    def family(self, specs):
+        if not self.used_members:
+            return None
+        questions = self._family()
+        if questions is None or GroupBallot._key(specs) != GroupBallot._key(questions):
+            return None
+        self.used_family = True
+        if self.pending is not None:
+            (key, votes), self.pending = self.pending, None
+            if key == GroupBallot._key(specs):
+                return votes, 0
+        return None
+
+
+class GroupBallot:
+    """Score the two lamp membership rows alongside the group class and direction.
+
+    This object lives in one selection only. The class still decides whether
+    membership is read at all. Neither head can bypass the final scope review.
+    """
+
+    @staticmethod
+    def _key(specs):
+        return tuple((state, q, tuple(options.items())) for state, q, options in specs)
+
+    @classmethod
+    def prepare(cls, text, devices, first, second):
+        from home_lamp_relation import relation_questions
+        from home_room_selection import (
+            group_device_class_question,
+            lamp_direction_question,
+            lamp_relation_inputs,
+        )
+
+        # The same callback is used for the independent family review.
+        if cls._key((first, second)) != cls._key((group_device_class_question(text), lamp_direction_question(text))):
+            return None
+        lamps = [d for d in devices if d["product_type"] == 3]
+        names = [d.get("display_name", d["label"]) for d in lamps]
+        if len(names) != 4 or len(set(names)) != 4 or len({d["label"] for d in lamps}) != 4:
+            return None
+        bound = [name for name, d in zip(names, lamps, strict=True) if d.get("demo_lamp") is True]
+        display, refs = lamp_relation_inputs(names, bound[0] if len(bound) == 1 else None)
+        if refs is None:
+            return None
+        return cls((first, second), relation_questions(text, display, refs))
+
+    def __init__(self, specs, questions):
+        from copy import deepcopy
+
+        self.specs = specs
+        self.questions = questions
+        self.key = deepcopy(self._key(questions))
+        self.responses = self.pending = None
+
+    def run(self, scorer, rows, score):
+        if len(rows) != 2 or self.responses is not None:
+            raise ValueError("expected one full lamp group ballot")
+        other = [(state, {"question": q, "options": list(opts.values())}) for state, q, opts in self.specs]
+        first, self.responses, cost = _score_roles(
+            scorer.engine, scorer.room_adapters, rows, other, score, ("member", "default"))
+        return first, cost
+
+    def score(self, scorer):
+        from home_target_score import option_probabilities
+
+        self.pending, cost = scorer.option_votes(self.questions, "member", ballot=self)
+        votes = (scorer.winning_action(option_probabilities(r), list(spec[2]), 0)
+                 for r, spec in zip(self.responses, self.specs, strict=True))
+        return votes, cost
+
+    def consume(self, questions):
+        pending, self.pending = self.pending, None
+        if pending is None or self._key(questions) != self.key:
+            raise ValueError("group member ballot changed or already consumed")
+        return pending, 0
+
+
 _pointwise = weakref.WeakKeyDictionary()
 
 

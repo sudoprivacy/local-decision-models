@@ -141,14 +141,20 @@ def review_unclear_direction(text, direction, elapsed, paired):
     return "unclear", elapsed + cost
 
 
-def lamp_relation_vote(text, names, batch, choose, *, demo_name=None, defer_reference=False):
-    from home_lamp_relation import reference_options, relation_questions, resolve
+def lamp_relation_inputs(names, demo_name):
+    from home_lamp_relation import reference_options
 
     # Keep canonical binding names for resolution; expose the registered role
     # in the two model questions that have no access to the full room snapshot.
     display = {name: (f"{name}（办公室演示灯）" if name == demo_name else name) for name in names}
     descriptions = [display[name] for name in names]
-    references = reference_options(names, display=display)
+    return descriptions, reference_options(names, display=display)
+
+
+def lamp_relation_vote(text, names, batch, choose, *, demo_name=None, defer_reference=False):
+    from home_lamp_relation import relation_questions, resolve
+
+    descriptions, references = lamp_relation_inputs(names, demo_name)
     if references is None:
         return lamp_scope_vote(text, descriptions, batch, choose)
     questions = relation_questions(text, descriptions, references)
@@ -219,7 +225,7 @@ def group_device_class_question(text):
     return {"员工原话": text}, "仅从原话判断：要同时操作的是哪一类实体设备？即使现场没有也按原话选。", categories
 
 
-def review_whole_lamp_selection(text, groups, choose, pair):
+def family_review_questions(text, groups):
     """Challenge a whole-room proposal against a named family in the inventory.
 
     Keep the request untouched and provide a second rendering in which the family
@@ -231,7 +237,7 @@ def review_whole_lamp_selection(text, groups, choose, pair):
     def key(value):
         return "".join(normalize("NFKC", value).casefold().split())
 
-    names = [row.get("display_name", row["label"]) for row in groups["全部灯具"]]
+    names = [row.get("display_name", row["label"]) for row in groups.get("全部灯具", ())]
     normalized = key(text)
     mentions = {}
     for name in names:
@@ -239,22 +245,30 @@ def review_whole_lamp_selection(text, groups, choose, pair):
         if family and key(family) in normalized:
             mentions.setdefault(family, []).append(name)
     if len(mentions) != 1:
-        return "全部灯具", 0
+        return "全部灯具", None
     family, mentioned = next(iter(mentions.items()))
     if len(mentioned) < 2 or len(mentioned) == len(names):
-        return "全部灯具", 0
+        return "全部灯具", None
     if (len({key(n) for n in names}) != len(names) or any(key(n) in normalized for n in names)
             or family not in text or "甲类设备" in normalized):
-        return "clarify", 0
+        return "clarify", None
     candidate = "全部" + family
     actual = {d.get("display_name", d["label"]) for d in groups.get(candidate, ())}
     if actual != set(mentioned):
-        return "clarify", 0
+        return "clarify", None
     state = {"员工原话": text, "同类灯": family, "用甲类代称后的原话": text.replace(family, "甲类设备")}
     question = "员工要求的设备范围是哪一种？"
     choices = {"narrow": "仅甲类设备", "wide": "还含甲类以外的设备"}
     first = state, question, choices
     second = state, question, dict(reversed(list(choices.items())))
+    return candidate, (first, second)
+
+
+def review_whole_lamp_selection(text, groups, choose, pair):
+    candidate, specs = family_review_questions(text, groups)
+    if specs is None:
+        return candidate, 0
+    first, second = specs
     if pair:
         votes, cost = pair(first, second)
         left, right = votes

@@ -8,9 +8,8 @@ from itertools import product
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
-import pytest
-
 import home_decision_worker as worker
+import pytest
 from home_decision_worker import main, review_flags
 
 HISTORY = "room-v4-" + "0" * 64
@@ -60,6 +59,21 @@ def test_worker_only_removes_a_closed_unix_socket(tmp_path):
             client.connect(str(endpoint))
     worker.remove_stale_socket(endpoint)
     assert not endpoint.exists()
+
+
+def test_joint_groups_require_resident_paired_roles_and_direction():
+    config = dict(room_history_package=HISTORY, batch_group_direction=True, batch_kelvin_roles=True,
+                  named_lamp_review=True, batch_named_open=True, joint_named_power=True,
+                  joint_scene_purpose=True, scene_intent_adapter=True, curtain_adapter=True, power_review=True,
+                  joint_gdn_inputs=True, paired_prefill=True, prefill_graph=True, idle_seconds=0)
+    assert "--joint-group-power" not in review_flags(config)
+    config["joint_group_power"] = True
+    assert review_flags(config).count("--joint-group-power") == 1
+    for key in ("paired_prefill", "batch_group_direction", "joint_named_power"):
+        with pytest.raises(ValueError):
+            review_flags({**config, key: False})
+    with pytest.raises(ValueError):
+        review_flags(dict(config, joint_group_power=1))
 
 
 @pytest.mark.parametrize("values", list(product((False, True), repeat=3)))

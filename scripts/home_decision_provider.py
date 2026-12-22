@@ -669,6 +669,12 @@ class Scorer:
             template.truncation_strategy = "raise"
             if ballot is None:
                 responses, elapsed = score_option_rows(self.engine, rows)
+            elif role == "default":
+                from home_joint_ballot import GroupSchedule
+
+                if not isinstance(ballot, GroupSchedule):
+                    raise ValueError("unexpected default ballot")
+                responses, elapsed = ballot.run(self, rows, score_option_rows)
             elif role in ("member", "scene_intent"):
                 responses, elapsed = ballot.run(self, rows, score_option_rows)
             else:
@@ -758,6 +764,12 @@ class Scorer:
         named_review = None
         open_votes = None
         opening_scope = None
+        group_scope = None
+        schedule = None
+        if getattr(getattr(self, "args", None), "joint_group_power", False):
+            from home_joint_ballot import GroupSchedule
+
+            schedule = GroupSchedule(self, text, snapshot)
         lamp_objects = getattr(self, "lamp_object_models", None)
         mentions = []
         active_pair = None
@@ -790,6 +802,12 @@ class Scorer:
 
         def choose(inputs, question, options, **role):
             nonlocal elapsed
+            if schedule is not None and active_pair is None and not role:
+                prepared = schedule.scope(self, (inputs, question, options))
+                if prepared is not None:
+                    votes, cost = prepared
+                    elapsed += cost
+                    return next(votes), cost
             if active_pair is not None and active_pair.phase == "second" and active_pair.changed_boundary:
                 role["lamp_pair"] = active_pair
             choice, latency = self.choose(inputs, {"question": question, "options": list(options.values())},
@@ -811,6 +829,28 @@ class Scorer:
                     votes, open_votes = open_votes, None
                     return votes, 0
             votes, cost = self.kelvin_votes(first, second)
+            elapsed += cost
+            return votes, cost
+
+        def group_paired(first, second):
+            nonlocal elapsed, group_scope
+            if schedule is None or opening_scope is not None:
+                return paired(first, second)
+            prepared = schedule.family((first, second))
+            if prepared is not None:
+                return prepared
+            if schedule.requested:
+                return paired(first, second)
+            from home_joint_ballot import GroupBallot
+
+            candidate = GroupBallot.prepare(text, snapshot["devices"], first, second)
+            if candidate is None:
+                return paired(first, second)
+            schedule.requested = True
+            if not schedule.repeat:
+                return paired(first, second)
+            group_scope = candidate
+            votes, cost = group_scope.score(self)
             elapsed += cost
             return votes, cost
 
@@ -880,6 +920,10 @@ class Scorer:
                          if row["product_type"] == 3 and row.get("demo_lamp") is True]
                 demo_name = bound[0] if len(bound) == 1 else None
                 scope_votes = partial(member_votes, opening=opening, **options) if opening or joint else member_votes
+                if direction is not None and schedule is not None and schedule.requested and not (opening or joint):
+                    schedule.used_members = True
+                    if group_scope is not None:
+                        scope_votes = group_scope.consume
                 return lamp_relation_vote(raw, names, scope_votes, choose_direction, demo_name=demo_name,
                                           defer_reference=getattr(self.args, "defer_lamp_reference", False))
             if getattr(self.args, "scope_only_members", False):
@@ -940,7 +984,7 @@ class Scorer:
                                         partial(choose, purpose=True) if getattr(args, "purpose_adapter", None) else None),
                         choose_pair=paired if getattr(args, "batch_kelvin_roles", False) else None,
                         group_pair=paired if getattr(args, "batch_group_class", False) else None,
-                        direction_pair=paired if getattr(args, "batch_group_direction", False) else None,
+                        direction_pair=group_paired if getattr(args, "batch_group_direction", False) else None,
                         ground_panel=getattr(args, "ground_room_panel", False),
                         lamp_members=getattr(args, "score_lamp_members", False),
                         review_inventory=getattr(args, "review_room_inventory", False),
@@ -969,6 +1013,8 @@ class Scorer:
         except TiedDecision as tie:
             selected = {"target": "clarify", "action": "clarify", "inference_ms": elapsed + tie.elapsed_ms,
                         "reason": "tied_model_scores"}
+        if schedule is not None:
+            schedule.finish()
         advice = {"mode": "advice", "model": MODEL, "observed_at": snapshot["observed_at"],
                   **selected, "executed": False}
         choices = snapshot.get("lamp_kelvin_choices")
@@ -1404,6 +1450,8 @@ def main():
                         help="Batch power direction with both confirmations for a named, unlit lamp.")
     parser.add_argument("--joint-named-power", action="store_true",
                         help="Experimentally share unadapted MLPs for named single-lamp votes.")
+    parser.add_argument("--joint-group-power", action="store_true",
+                        help="Pair previously co-used lamp group questions on repeated inputs, rescoring every vote.")
     parser.add_argument("--joint-scene-purpose", action="store_true",
                         help="Pair scene intent and request purpose on correlated office model calls.")
     parser.add_argument("--gb10-pointwise", action="store_true",
@@ -1471,6 +1519,8 @@ def main():
         parser.error("--batch-named-open requires --batch-kelvin-roles and --named-lamp-review")
     if args.joint_named_power and not (args.batch_named_open and args.relation_members and not args.defer_lamp_reference):
         parser.error("--joint-named-power requires named opening and full relation ballots")
+    if args.joint_group_power and not (args.joint_named_power and args.batch_group_direction and args.paired_prefill):
+        parser.error("--joint-group-power requires paired prefill, joint named power and batched group direction")
     if args.joint_scene_purpose and not (args.joint_named_power and args.named_lamp_review and args.power_veto
                                          and args.scene_intent_adapter and args.purpose_adapter):
         parser.error("--joint-scene-purpose requires both adapters and complete named lamp review")

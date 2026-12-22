@@ -22,6 +22,182 @@ def test_ballot_is_bound_to_one_ordered_direction_and_consumed_once(monkeypatch)
     assert joint.NamedBallot("关闭阅读灯", False).consume(dummy, ballot.specs) is None
 
 
+def group_devices():
+    return [{"product_type": 3, "label": f"L{i}", "display_name": name, "demo_lamp": i == 2}
+            for i, name in enumerate(("灯带1", "灯带2", "筒灯", "阅读灯"))]
+
+
+def test_group_schedule_is_bounded_binds_exact_inputs_and_drops_unused_hints():
+    scorer = SimpleNamespace()
+    devices = group_devices()
+    snapshot = {"devices": devices}
+    for i in range(38):
+        plan = joint.GroupSchedule(scorer, str(i), snapshot)
+        assert not plan.repeat
+        plan.requested = plan.used_members = True
+        plan.finish()
+    hints = scorer._group_schedules
+    assert len(hints) == 32 and all(isinstance(k, bytes) and len(k) == 32 for k in hints)
+    assert all(v is False for v in hints.values())
+    assert not joint.GroupSchedule(scorer, "0", snapshot).repeat
+    assert not joint.GroupSchedule(scorer, " 37", snapshot).repeat
+    assert not joint.GroupSchedule(scorer, "37", {"devices": devices[::-1]}).repeat
+    changed = [dict(devices[0], display_name="灯带3"), *devices[1:]]
+    assert not joint.GroupSchedule(scorer, "37", {"devices": changed}).repeat
+    devices[0]["state"] = {"power": True}
+    plan = joint.GroupSchedule(scorer, "37", snapshot)
+    assert plan.repeat and not plan.repeat_family
+    plan.requested = True
+    plan.finish()
+    assert not joint.GroupSchedule(scorer, "37", snapshot).repeat
+
+
+def test_repeated_family_rechecks_order_and_consumes_only_matching_current_votes():
+    from home_room_selection import family_review_questions, group_scope_question, room_power_groups
+
+    snapshot = {"devices": group_devices()}
+    text = "请关掉灯带"
+    traces = []
+
+    def evaluate(specs, role, ballot):
+        traces.append((specs, role))
+        return iter((True, "narrow", "wide")), 17
+
+    scorer = SimpleNamespace(option_votes=evaluate)
+    first = joint.GroupSchedule(scorer, text, snapshot)
+    first.requested = first.used_members = first.used_family = True
+    first.finish()
+    plan = joint.GroupSchedule(scorer, text, snapshot)
+    spec = group_scope_question(text, True)
+    _, questions = family_review_questions(text, room_power_groups(snapshot))
+    assert plan.scope(scorer, (*spec[:2], dict(reversed(spec[2].items())))) is None
+    scoped, cost = plan.scope(scorer, spec)
+    assert next(scoped) is True and cost == 17
+    assert traces == [((spec, *questions), "default")]
+    assert plan.family(questions) is None
+    plan.requested = plan.used_members = True
+    assert plan.family(questions[::-1]) is None
+    votes, cost = plan.family(questions)
+    assert list(votes) == ["narrow", "wide"] and cost == 0
+    assert plan.family(questions) is None
+    plan.finish()
+    next_plan = joint.GroupSchedule(scorer, text, snapshot)
+    assert next_plan.repeat_family and next_plan.pending is None
+    next_plan.requested = next_plan.used_members = True
+    next_plan.finish()
+    assert not joint.GroupSchedule(scorer, text, snapshot).repeat_family
+
+
+def test_group_ballot_binds_role_order_inventory_and_one_use():
+    from home_room_selection import group_device_class_question, lamp_direction_question
+
+    raw = "  只关两根灯带  "
+    first, second = group_device_class_question(raw), lamp_direction_question(raw)
+    devices = group_devices()
+    prepare = joint.GroupBallot.prepare
+    assert prepare(raw, devices[:3], first, second) is None
+    assert prepare(raw, devices[:3] + [devices[0]], first, second) is None
+    assert prepare(raw, devices, first, lamp_direction_question(raw.strip())) is None
+    assert prepare(raw, devices, (*first[:2], dict(reversed(first[2].items()))), second) is None
+    ballot = prepare(raw, devices, first, second)
+    assert ballot.questions[0][0]["已登记灯具"][2] == "筒灯（办公室演示灯）"
+    ballot.pending = iter(("all",))
+    reordered = prepare(raw, devices[::-1], first, second)
+    with pytest.raises(ValueError):
+        ballot.consume(reordered.questions)
+    with pytest.raises(ValueError):
+        ballot.consume(ballot.questions)
+
+
+@pytest.mark.parametrize(("enabled", "category", "review", "action"), [
+    (False, "lamp", "exact", "turn_off"),
+    (True, "lamp", "exact", "turn_off"),
+    (True, "lamp", "different", "clarify"),
+    (True, "other", None, "clarify"),
+    (True, "tie", None, "clarify"),
+])
+def test_group_ballot_keeps_class_family_and_exact_review(monkeypatch, enabled, category, review, action):
+    from home_decision_provider import Scorer
+    from home_room_selection import group_scope_question, select_power_group
+
+    raw = "  把灯带都关上吧  "
+    snapshot = dict(devices=group_devices(), observed_at="fixture", completed_power_changes=[], latest_change=None)
+    scorer = Scorer.__new__(Scorer)
+    scorer.args = SimpleNamespace(joint_group_power=enabled, batch_group_direction=True,
+                                  relation_members=True, member_adapter="test", score_request_purpose=True)
+    scorer.power_veto = None
+    scorer.ensure_loaded = lambda: None
+    scorer.room_adapters = SimpleNamespace(select=lambda _: None)
+    scorer.engine = SimpleNamespace(template=SimpleNamespace(truncation_strategy="prior"))
+    calls = []
+
+    def route(text, room, *args, direction_pair, member_batch, use_member_direction, **kwargs):
+        choose = args[-1]
+        grouped, cost = choose(*group_scope_question(text, True))
+        assert grouped
+
+        def verify(state, question, choices):
+            calls.append("verify")
+            assert state["员工原话"] == raw and state["将被操作的全部设备"] == ["灯带1", "灯带2"]
+            return review, 3
+
+        result = select_power_group(text, room, verify, member_batch=member_batch,
+                                    use_member_direction=use_member_direction, direction_pair=direction_pair)
+        result["inference_ms"] += cost
+        return result
+
+    def rows(engine, specs):
+        if len(specs) == 1:
+            assert specs[0][0] == {"用户原话": raw}
+            calls.append("scope")
+            return [[0, 1]], 4
+        assert len(specs) == 2 and all(s["员工原话"] == raw for s, _ in specs)
+        if "已登记灯具" in specs[0][0]:
+            calls.append("members")
+            # The second row is deliberately invalid. "all" needs no reference.
+            return [[1, 0, 0, 0], None], 8
+        if "同类灯" in specs[0][0]:
+            calls.append("family")
+            return [[1, 0], [0, 1]], 5
+        calls.append("class")
+        if category == "tie":
+            return [[0.5, 0.5, 0, 0, 0], None], 7
+        if category == "other":
+            return [[0, 0, 0, 0, 1], None], 7
+        return [[1, 0, 0, 0, 0], [0, 1, 0]], 7
+
+    def both(engine, adapters, left, right, score, roles):
+        if roles == ("default", "default"):
+            assert len(left) == 1 and len(right) == 2
+            return score(engine, left)[0], score(engine, right)[0], 6
+        assert roles == ("member", "default") and engine.template.truncation_strategy == "raise"
+        return score(engine, left)[0], score(engine, right)[0], 10
+
+    monkeypatch.setattr("home_room_request_purpose.select_purpose_action", route)
+    monkeypatch.setattr("home_target_score.score_option_rows", rows)
+    monkeypatch.setattr("home_target_score.option_probabilities", lambda x: x)
+    monkeypatch.setattr(joint, "_score_roles", both)
+    expected_category, expected_review = category, review
+    category, review = "lamp", "exact"
+    first = scorer.observed_room(raw, snapshot)
+    assert first["action"] == "turn_off" and first["inference_ms"] == 27
+    assert calls == ["scope", "class", "members", "family", "verify"]
+    calls.clear()
+    category, review = expected_category, expected_review
+    advice = scorer.observed_room(raw, snapshot)
+    assert advice["action"] == action and not advice["executed"]
+    if enabled:
+        assert advice["inference_ms"] == 16 + (3 if review else 0)
+        assert calls == ["scope", "family", "members", "class"] + (["verify"] if review else [])
+        if not review:
+            assert not scorer._group_schedules
+    else:
+        assert advice["inference_ms"] == 27
+        assert calls == ["scope", "class", "members", "family", "verify"]
+        assert not hasattr(scorer, "_group_schedules")
+    assert scorer.engine.template.truncation_strategy == "prior"
+
+
 @pytest.fixture
 def torch_cpu(monkeypatch):
     import torch
@@ -124,6 +300,20 @@ def test_tiny_paired_forward_matches_both_independent_adapter_passes(torch_cpu):
         a, b, elapsed = joint.score_pair(engine, adapters, left, right, score)
         assert (a, b) == (first, second) and elapsed > 0
         check_idle(layers, adapters)
+
+
+def test_group_two_by_two_prefill_keeps_each_readout_and_adapter(torch_cpu):
+    engine, adapters, left, right, score, layers = tiny_model(torch_cpu)
+    right.pop()
+    first = score(engine, left)[0]
+    adapters.select("default")
+    second = score(engine, right)[0]
+    adapters.select("member")
+    a, b, elapsed = joint._score_roles(engine, adapters, left, right, score, ("member", "default"))
+    assert (a, b) == (first, second) and elapsed > 0
+    check_idle(layers, adapters)
+    with pytest.raises(ValueError, match="named lamp ballot"):
+        joint.score_pair(engine, adapters, left, right, score)
 
 
 @pytest.mark.parametrize("fault", ["member", "default", "interrupt", "short", "shape"])
