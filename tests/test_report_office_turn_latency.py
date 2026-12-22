@@ -646,6 +646,13 @@ def test_scene_report_keeps_slow_answers_and_counts_missing_stage_timers(tmp_pat
     times = result["ms"]
     assert times["question_to_visible_answer"]["median"] == 1000
     assert times["scene_purpose_overlap_ms"]["samples"] == 1
+    assert times["scene_purpose_wait_ms"]["samples"] == 1
+    assert times["scene_purpose_wait_ms"]["median"] == 36
+    assert times["key_to_gateway_send"]["median"] == 520
+    assert times["gateway_exchange_ms"]["median"] == 20
+    assert times["ack_to_visible_ms"]["median"] == 21
+    assert times["changed_read_to_push_ms"]["median"] == 130
+    assert times["push_to_final_paint_ms"]["median"] == 40
     assert times["key_to_visible_ack"]["median"] == 561 and times["key_to_verified_room"]["median"] == 950
     assert times["ack_to_changed_read"]["median"] == 240
     path = tmp_path / "private.json"
@@ -657,11 +664,28 @@ def test_scene_report_keeps_slow_answers_and_counts_missing_stage_timers(tmp_pat
     assert json.loads(output)["verified_scenes"] == 1
 
 
+def test_scene_counts_full_overlap_separately_from_unmeasured_overlap():
+    a, b = scene_with_question(), scene_with_question(30)
+    a["records"][1].update(office_room_timing=dict(scene_request_purpose=200))
+    b["records"][1].update(query_count=1, query_read_ms=31, query_model_ms=85, office_room_timing=dict(
+        scene_name_model=44, scene_name_resolution=45, scene_request_purpose=144, scene_purpose_overlap_ms=144))
+    times = interactive_scenes([a, b])["ms"]
+    assert times["scene_request_purpose"]["samples"] == 2
+    assert times["scene_purpose_wait_ms"]["samples"] == 1
+    assert times["scene_purpose_wait_ms"]["max"] == 0
+    for key, value in (("scene_name_model", 44), ("query_read_ms", 31), ("query_model_ms", 85)):
+        assert times[key]["samples"] == 1 and times[key]["median"] == value
+
+
 @pytest.mark.parametrize("changes", [
     {"owns_final": False}, {"other_properties_unchanged": False}, {"frame_ack_ms": [590]},
     {"push_ms": [720]}, {"query_answered": False}, {"answer_visible_ms": None},
     {"submitted_question_at_ms": 500}, {"whole_room_metadata": False}, {"progress_ms": True},
     {"office_room_timing": {"scene_request_purpose": 12, "scene_purpose_overlap_ms": 14}},
+    {"office_room_timing": {"scene_purpose_overlap_ms": 0}},
+    {"office_room_timing": {"scene_request_purpose": 562}},
+    {"office_room_timing": {"scene_name_resolution": 36, "scene_name_model": 37}},
+    {"query_count": True}, {"query_count": 2}, {"query_model_ms": -1}, {"query_read_ms": False},
 ])
 def test_scene_report_rejects_unverified_or_out_of_order_timing(changes):
     x = scene_with_question()

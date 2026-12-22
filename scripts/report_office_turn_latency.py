@@ -660,11 +660,17 @@ def interactive_scenes(captures):
         if (type(frame) is not int or type(push) is not int or not ack <= frame <= progress <= submitted < paint
                 or not observed <= push <= paint):
             raise ValueError("inconsistent browser event order")
+        sent = _ms(row, "send")
         sample = {
+            "key_to_gateway_send": sent,
+            "gateway_exchange_ms": ack - sent,
+            "ack_to_visible_ms": progress - ack,
             "key_to_visible_ack": progress,
             "question_to_visible_answer": latency,
             "key_to_verified_room": paint,
             "ack_to_changed_read": observed - ack,
+            "changed_read_to_push_ms": push - observed,
+            "push_to_final_paint_ms": paint - push,
             "changed_read_to_final_paint": paint - observed,
             "pre_write_recheck": _ms(row, "fresh_ms"),
         }
@@ -672,12 +678,25 @@ def interactive_scenes(captures):
         # latencies were zero, or sum durations that can already overlap.
         timing = row["office_room_timing"]
         for k in ("room_read", "early_join_ms", "scene_catalog", "scene_request_purpose",
-                  "scene_purpose_overlap_ms", "scene_name_resolution"):
+                  "scene_purpose_overlap_ms", "scene_name_resolution", "scene_name_model"):
             if k in timing:
                 sample[k] = _ms(timing, k)
-        if ("scene_purpose_overlap_ms" in sample
-                and sample["scene_purpose_overlap_ms"] > sample["scene_request_purpose"]):
+        if "query_count" in row and _ms(row, "query_count") != 1:
+            raise ValueError("expected exactly one follow-up")
+        for k in ("query_read_ms", "query_model_ms"):
+            if k in row:
+                sample[k] = _ms(row, k)
+        purpose = sample.get("scene_request_purpose")
+        if purpose is not None and purpose > progress:
             raise ValueError("invalid purpose timing")
+        if "scene_purpose_overlap_ms" in sample:
+            overlap = sample["scene_purpose_overlap_ms"]
+            if purpose is None or overlap > purpose:
+                raise ValueError("invalid purpose overlap")
+            sample["scene_purpose_wait_ms"] = purpose - overlap
+        if ("scene_name_model" in sample and "scene_name_resolution" in sample
+                and sample["scene_name_model"] > sample["scene_name_resolution"]):
+            raise ValueError("invalid scene resolution timing")
         turns.append((sample, submitted + latency < paint, progress < 1000 and latency < 1000))
 
     result = {}
