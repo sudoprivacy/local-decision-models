@@ -1,9 +1,9 @@
 """Project confirmed employee-room power transitions into the residential scorer's context."""
 
-from contextlib import closing, nullcontext
 import json
 import os
 import sqlite3
+from contextlib import closing, nullcontext
 from pathlib import Path
 
 from .lamp_review import _database, raw_digest
@@ -33,7 +33,7 @@ def begin(policy, message, text, *, connection=None):
         return None if inserted else status
 
 
-def finish(policy, message, event, *, connection=None):
+def finish(policy, message, event, *, connection=None, expected_status="power"):
     key = policy["actor"], policy["thread"], message
     status, binding, before, after = "boundary", None, None, None
     if event in ("read", "booking"):
@@ -55,7 +55,7 @@ def finish(policy, message, event, *, connection=None):
                 status, binding, before, after = "boundary", None, None, None
         changed = db.execute("""UPDATE room_power_history SET status=?,binding=?,power_before=?,power_after=?
             WHERE actor=? AND thread=? AND message=? AND status='pending'""", (status, binding, before, after, *key))
-    return changed.rowcount == 1 and status == "power"
+    return changed.rowcount == 1 and status == expected_status
 
 
 def observed(policy, message, history_ids, labels, *, connection=None):

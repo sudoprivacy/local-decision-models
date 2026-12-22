@@ -8,6 +8,7 @@ import os
 import sqlite3
 import sys
 import tempfile
+import threading
 import unittest
 from contextlib import closing
 from copy import deepcopy
@@ -104,7 +105,7 @@ class RepeatPowerTests(unittest.TestCase):
         self.final.assert_called_once()
         self.second.assert_not_called()
 
-    def http_turn(self, *, header="1", lost=False, broken_writer=False, baseline=None, stream=None):
+    def http_turn(self, *, header="1", lost=False, broken_writer=False, baseline=None, stream=None, body_gate=None):
         key = self.binding.with_suffix(".key")
         key.write_bytes(b"synthetic-office-group-scoring-key")
         self.policy.update(web_score_key_file=str(key), service_key="synthetic")
@@ -142,6 +143,10 @@ class RepeatPowerTests(unittest.TestCase):
 
             def read(size):
                 events.append("body")
+                if body_gate is not None:
+                    body_gate[0].set()
+                    if not body_gate[1].wait(8):
+                        raise AssertionError("missing test release")
                 if lost:
                     raise ConnectionResetError
                 body = json.loads(conn.request.call_args.args[2])
@@ -172,6 +177,128 @@ class RepeatPowerTests(unittest.TestCase):
             self.assertEqual(conn.request.call_args.args[3]["X-Office-Observe-Power"], "1")
             conn.close.assert_called_once()
         return events, meta
+
+    async def delayed_group(self, case):
+        app = self.app
+        mw = app.LampTurn()
+        offer = Mock(return_value=case != "declined")
+        offer_one = Mock()
+        turn = app.power_delivery.PowerTurn(("employee", "room", "fresh"), offer_one, asyncio.Event(),
+                                           offer_group=offer if case != "legacy" else None)
+        entered, resume = threading.Event(), threading.Event()
+        outcome = {}
+        if case == "changed":
+            def changed(policy, **kwargs):
+                room = self.readback(policy, **kwargs)
+                room["devices"][-1]["state"]["power"] = True
+                return room
+            self.final.side_effect = changed
+
+        def run(request, context):
+            outcome["events"], outcome["meta"] = self.http_turn(
+                baseline="enabled", lost=case == "lost", body_gate=(entered, resume),
+                header="0" if case == "negative" else "1")
+            return "full response"
+
+        task = asyncio.create_task(mw.power.route(turn, run, self.request, None))
+        try:
+            self.assertTrue(await asyncio.to_thread(entered.wait, 5), task.exception() if task.done() else None)
+            self.assertTrue(mw.power.busy())
+            offer_one.assert_not_called()
+            if case in ("negative", "legacy", "declined"):
+                await asyncio.sleep(0)
+                self.assertFalse(task.done())
+                resume.set()
+                self.assertEqual(await task, "full response")
+                self.assertIsNone(mw.power.group)
+                return
+            answer = (await asyncio.wait_for(task, 1)).result[0]
+            self.assertEqual(answer.additional_kwargs, {"office_group_ack_for": "fresh"})
+            self.assertIn("壁灯1、壁灯2", answer.content)
+            self.assertNotIn("已核实", answer.content)
+            self.assertFalse(turn.result.done())
+            self.assertEqual(mw.power.group, turn.identity)
+            offer.assert_called_once_with("fresh", ("壁灯1", "壁灯2"), True, 2, turn.result)
+            if case == "ledger":
+                from group_repeat_test import room_power_history
+                self.enterContext(patch.object(room_power_history, "finish", return_value=False))
+            next_task = None
+            if case in ("read", "opposite", "lost"):
+                req = SimpleNamespace(model=self.request.model, runtime=SimpleNamespace(control=object()),
+                                      state={"messages": [app.HumanMessage(content="现在怎样", id="next")]})
+                self.enterContext(patch.object(app, "runtime_config", return_value={
+                    "configurable": {"user": "employee", "thread_id": "room"}}))
+                probe = threading.Event()
+                def score(*args, **kwargs):
+                    probe.set()
+                    return dict(target="壁灯1", action="read" if case == "read" else "turn_off", executed=False,
+                                observed_at=self.room["observed_at"], inference_ms=5)
+                self.score.side_effect = score
+                def dispatch_once(*args):
+                    self.assertTrue(resume.is_set())
+                    self.assertFalse(mw.power.busy())
+                    return app.chat_reply("fresh route")
+                original = self.enterContext(patch.object(app, "route", side_effect=dispatch_once))
+                await mw.abefore_agent(req.state, req.runtime)
+                await mw.abefore_model(req.state, req.runtime)
+                next_task = asyncio.create_task(mw.awrap_model_call(req, None))
+                self.assertTrue(await asyncio.to_thread(probe.wait, 2))
+                if case == "read":
+                    query = (await asyncio.wait_for(next_task, 1)).result[0]
+                    self.assertIn("壁灯1", query.content)
+                    self.assertIn("网关读取时间", query.content)
+                    self.assertTrue(query.response_metadata["office_room_timing"]["during_group"])
+                    self.assertFalse(turn.result.done())
+                else:
+                    self.assertFalse(next_task.done())
+                original.assert_not_called()
+            resume.set()
+            final = await asyncio.wait_for(turn.result, 2)
+            if case == "ledger":
+                self.assertIsNone(final)
+            elif case == "changed":
+                self.assertEqual(final[:4], (False, 2, 2, 1))
+            elif case == "lost":
+                self.assertFalse(final[0])
+                self.assertIn("未发送", (await next_task).result[0].content)
+                original.assert_not_called()
+            else:
+                self.assertEqual(final[:4], (True, 2, 2, 0))
+                self.assertEqual(final[4]["office_room_timing"]["room_model_inference_ms"], 349)
+                self.assertIn("group_dispatch_to_ack_ms", final[4]["office_batch_timing"])
+                if case == "opposite":
+                    self.assertEqual((await next_task).result[0].content, "fresh route")
+                    original.assert_called_once()
+            self.assertFalse(mw.power.busy())
+            self.assertEqual(self.packet.call_count, 1)
+            self.final.assert_called_once()
+        finally:
+            resume.set()
+            await mw.power.wait()
+
+    def test_group_accepted_then_read_without_waiting(self):
+        asyncio.run(self.delayed_group("read"))
+
+    def test_group_conflict_waits_for_a_fresh_route(self):
+        asyncio.run(self.delayed_group("opposite"))
+
+    def test_group_unclear_result_blocks_immediate_opposite(self):
+        asyncio.run(self.delayed_group("lost"))
+
+    def test_group_retained_change_not_verified(self):
+        asyncio.run(self.delayed_group("changed"))
+
+    def test_group_history_failure_not_verified(self):
+        asyncio.run(self.delayed_group("ledger"))
+
+    def test_group_without_positive_ack_waits(self):
+        asyncio.run(self.delayed_group("negative"))
+
+    def test_group_host_decline_waits(self):
+        asyncio.run(self.delayed_group("declined"))
+
+    def test_group_unmodified_host_waits(self):
+        asyncio.run(self.delayed_group("legacy"))
 
     def test_repeat_uses_signed_input_only_for_this_registration(self):
         from group_repeat_test.lamp_score_receipt import request_digest, verify_group_baseline

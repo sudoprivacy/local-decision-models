@@ -27,9 +27,13 @@ def inference_costs(result):
 
 
 class PowerTurn:
-    def __init__(self, identity, offer, cancel):
+    def __init__(self, identity, offer, cancel, *, offer_group=None):
         self.identity = identity
         self.offer = offer
+        self.offer_group = offer_group
+        self.group = None
+        self.group_result = None
+        self.detached = False
         self.cancel = cancel
         self.loop = asyncio.get_running_loop()
         self.ack = self.loop.create_future()
@@ -77,6 +81,66 @@ def acknowledge(policy, message, name, binding, goal, *, timings=None):
         pass  # The worker still consumes and verifies the receipt on shutdown.
 
 
+def group_ack(policy, message, members, goal, timings):
+    """Only a positive packet ACK for an already approved same-turn lamp group."""
+    turn = _current.get()
+    if (turn is None or not callable(turn.offer_group) or turn.expected is not None
+            or turn.identity != (policy["actor"], policy["thread"], message) or type(goal) is not bool):
+        return
+    names = tuple(m["name"] for m in members)
+    if (not 2 <= len(names) <= 16 or len(set(names)) != len(names)
+            or not all(type(m["before"]) is bool for m in members)):
+        return
+    writes = sum(m["before"] != goal for m in members)
+    if not writes:
+        return
+    turn.expected = turn.group = (names, goal, writes)
+    turn.costs = {k: timings[k] for k in ("group_ack_ms", "group_dispatch_to_ack_ms")
+                  if type(timings.get(k)) is int and 0 <= timings[k] <= 120000}
+    turn.loop.call_soon_threadsafe(turn.signal, names, goal)
+
+
+def current_group(policy, message):
+    turn = _current.get()
+    if turn and turn.group and turn.identity == (policy["actor"], policy["thread"], message):
+        return turn
+    return None
+
+
+def group_recorded(turn, meta):
+    # Called only after the batch transaction AND the history boundary commit.
+    names, _, writes = turn.group
+    report = meta.get("office_batch_readback", {})
+    timing = meta.get("office_batch_timing", {})
+    score = meta.get("office_batch_score", {})
+    if (timing.get("same_turn_group") is not True or score.get("source") != "approved_repeat"
+            or score.get("selected_members") != len(names) or report.get("targets") != len(names)
+            or timing.get("verified_writes") != report.get("verified_writes")):
+        return
+    count = report["verified_writes"]
+    matched = report.get("at_goal")
+    changed = report.get("retained_lamps_changed")
+    ok = (report.get("status") == "verified" and report.get("write_receipts_complete", True) is True
+          and count == writes and matched == len(names) and changed == 0)
+    turn.group_result = (ok, count, matched, changed, {})
+
+
+def group_costs(policy, message, meta):
+    turn = current_group(policy, message)
+    if turn is None or turn.group_result is None:
+        return
+    # No text, device bindings or actor information goes to the notification worker.
+    metrics = turn.group_result[-1]
+    for section, keys in (
+        ("office_room_timing", ("room_read", "scene_catalog", "room_model", "room_model_inference_ms",
+                                "scene_catalog_inference_ms", "total_ms", "ledger_claim_end_ms")),
+        ("office_batch_timing", ("group_ack_ms", "group_dispatch_to_ack_ms", "group_dispatch_ms",
+                                 "group_partial_ms", "final_room_read_ms", "total_ms")),
+    ):
+        data = meta.get(section, {})
+        metrics[section] = {k: data[k] for k in keys if type(data.get(k)) is int and 0 <= data[k] <= 120000}
+
+
 def recorded(policy, message, event):
     turn = _current.get()
     if (turn is not None and turn.expected is not None and event == turn.expected
@@ -88,7 +152,7 @@ class DashboardPower:
     """One registered conversation. Never wait for a push under the same session lock."""
 
     def __init__(self):
-        self.pending = self.worker = None
+        self.pending = self.worker = self.group = None
 
     def busy(self):
         return self.pending is not None and not self.pending.done()
@@ -106,11 +170,14 @@ class DashboardPower:
         self.pending = ticket.result
 
         def finish(worker):
-            succeeded = not worker.cancelled() and worker.exception() is None and ticket.confirmed
+            completed = not worker.cancelled() and worker.exception() is None
+            succeeded = completed and ticket.confirmed
+            if ticket.group:
+                succeeded = ticket.group_result if completed else None
             if not ticket.result.done():
                 ticket.result.set_result(succeeded)
             if self.pending is ticket.result:
-                self.pending = self.worker = None
+                self.pending = self.worker = self.group = None
 
         task.add_done_callback(finish)
         # asyncio.wait does not cancel the field reader if the dashboard disconnects.
@@ -118,6 +185,22 @@ class DashboardPower:
         if not task.done() and not ticket.cancel.is_set():
             name, goal = ticket.ack.result()
             message = ticket.identity[-1]
+            if ticket.group:
+                names, goal, writes = ticket.group
+                provisional = AIMessage(
+                    content=f"网关已收到{'打开' if goal else '关闭'}{'、'.join(names)}的指令。灯态以整组读回为准。",
+                    additional_kwargs={"office_group_ack_for": message},
+                    response_metadata={"office_batch_timing": {**ticket.costs, "same_turn_group": True}},
+                )
+                try:
+                    accepted = ticket.offer_group(message, names, goal, writes, ticket.result) is True
+                except Exception:
+                    accepted = False
+                if accepted:
+                    ticket.detached = True
+                    self.group = ticket.identity
+                    return ModelResponse(result=[provisional])
+                return await asyncio.shield(task)
             # The dashboard can display this event and the later readback in
             # one bubble. Keep the first statement true after settlement too.
             provisional = AIMessage(

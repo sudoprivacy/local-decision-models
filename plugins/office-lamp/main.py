@@ -1692,10 +1692,13 @@ def _execute_room_batch(request, policy, reference, history, plan, timing, start
                         timing["group_ack_ms"] = round((now - started) * 1000)
                         timing["group_dispatch_to_ack_ms"] = round((now - dispatch_started) * 1000)
                         device_progress(request, "power_ack")
+                        power_delivery.group_ack(policy, reference, members, goal, timing)
 
                     def report_partial():
                         timing["group_partial_ms"] = round((time.perf_counter() - started) * 1000)
-                        device_progress(request, "group_partial")
+                        ticket = power_delivery.current_group(policy, reference)
+                        if ticket is None or not ticket.detached:
+                            device_progress(request, "group_partial")
 
                     dispatch = partial(dispatch, on_ack=report_packet, on_partial=report_partial)
                     if _baseline_enabled(policy, group=True):
@@ -1846,9 +1849,13 @@ def _execute_room_batch(request, policy, reference, history, plan, timing, start
                 if "field_group_status" in timing:
                     report["field_group_status"] = timing["field_group_status"]
             with db:
-                db.execute("UPDATE batches SET state=?,plan=? WHERE code=? AND state='running'",
-                           ("complete" if report["status"] == "verified" else "requires_review",
-                            json.dumps({**plan, "final_readback": report}, ensure_ascii=False), code))
+                updated = db.execute(
+                    "UPDATE batches SET state=?,plan=? WHERE code=? AND state='running'",
+                    ("complete" if report["status"] == "verified" else "requires_review",
+                     json.dumps({**plan, "final_readback": report}, ensure_ascii=False), code),
+                )
+                if updated.rowcount != 1:
+                    raise ValueError("Group result could not be recorded")
         else:
             batch.finish(db, code, "requires_review")
         reply = chat_reply("批量操作回执\n" + "\n".join(summaries) +
@@ -2288,7 +2295,7 @@ def _start_identity(policy, message, control, delay, *, outcome=None):
     return timer
 
 
-def _can_prepare(policy, message):
+def _can_prepare(policy, message, *, reading_during=None):
     """Read existing tables only. The normal route still owns the atomic claim."""
     from . import lamp_review
 
@@ -2296,9 +2303,10 @@ def _can_prepare(policy, message):
     path = lamp_review._database().resolve(strict=True)
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0)) as db:
         conflict = db.execute(
-            "SELECT 1 FROM room_power_history WHERE actor=? AND thread=? AND (message=? OR status='pending') "
+            "SELECT 1 FROM room_power_history WHERE actor=? AND thread=? "
+            "AND (message=? OR (status='pending' AND message IS NOT ?)) "
             "UNION ALL SELECT 1 FROM reviews WHERE actor=? AND thread=? AND message=? LIMIT 1",
-            (*key, *key),
+            (*key, reading_during, *key),
         ).fetchone()
     return conflict is None
 
@@ -2548,6 +2556,7 @@ class _EarlyRead:
                     close.bind_read_notice = partial(self._bind_notice, pending)
                     close.arm_read_notice = partial(self._arm_notice, pending, loop)
                     close.supports_power_receipt = True
+                    close.supports_group_receipt = True
                     close.supports_history_hint = pending.overlap
                 loop.call_later(3, close)
                 return close
@@ -2566,7 +2575,7 @@ class _EarlyRead:
             pending.ticket.signal = signal
             return True
 
-    def _arm_notice(self, pending, loop, cancel, *, offer_power=None, recent_ids=None):
+    def _arm_notice(self, pending, loop, cancel, *, offer_power=None, recent_ids=None, offer_group=None):
         # Only the normalized, authenticated stream owns a cancellation event.
         if (asyncio.get_running_loop() is not loop or not isinstance(cancel, asyncio.Event)
                 or cancel.is_set()):
@@ -2577,7 +2586,7 @@ class _EarlyRead:
             pending.ticket.armed = True
             if callable(offer_power):
                 pending.ticket.power = power_delivery.PowerTurn(
-                    (pending.actor, pending.thread, pending.message), offer_power, cancel)
+                    (pending.actor, pending.thread, pending.message), offer_power, cancel, offer_group=offer_group)
                 if pending.overlap and callable(recent_ids):
                     pending.ticket.recent_ids = recent_ids
 
@@ -3124,6 +3133,21 @@ def score_room(request, snapshot, text, *, require_groups, events=None, latest=N
     return result
 
 
+def room_inventory_reply(snapshot, history):
+    rows = snapshot["devices"]
+    if snapshot.get("primary_only"):
+        description = f"此连接只提供办公室演示灯的读数。网关读取时间 {snapshot['observed_at']}。"
+    else:
+        names = []
+        for row in rows:
+            label = row["label"]
+            alias = row.get("display_name", label)
+            names.append(label if alias == label else f"{alias}（{label}）")
+        description = (f"本次查到 {len(rows)} 台已登记设备。\n" + "、".join(names)
+                       + f"。\n网关读取时间 {snapshot['observed_at']}。")
+    return office_booking.carry_time_question(chat_reply(description, history_read=True), history)
+
+
 def room_read_reply(policy, snapshot, row, result):
     """Render the observation selected by the room model."""
     target, action = row["label"], result["action"]
@@ -3384,6 +3408,7 @@ def route_room(request, policy, text, message, history, booking_context=None):
         reply.result[0].response_metadata["office_room_timing"] = phases
         meta = reply.result[0].response_metadata
         if meta.get("office_batch_timing", {}).get("same_turn_group") and "office_batch_readback" in meta:
+            power_delivery.group_costs(policy, message, meta)
             reply.result[0].content += (
                 f"\n办公室插件处理 {phases['total_ms']} 毫秒，含模型推理 {phases['room_model_inference_ms']} 毫秒。"
             )
@@ -3440,7 +3465,10 @@ def _registered_room(request, policy, text, message, history, power_control, tim
     event = extra.pop("room_power_event", None)
     msg = msg.model_copy(update={"additional_kwargs": extra})
     try:
-        if room_power_history.finish(policy, message, event, connection=connection):
+        if event is None and (group := power_delivery.current_group(policy, message)):
+            if room_power_history.finish(policy, message, event, connection=connection, expected_status="boundary"):
+                power_delivery.group_recorded(group, msg.response_metadata)
+        elif room_power_history.finish(policy, message, event, connection=connection):
             power_delivery.recorded(policy, message, event)
     except (OSError, ValueError, sqlite3.Error):
         msg = msg.model_copy(update={"content": msg.content + "\n本机未能登记本次结果，后续恢复需核对现场回执。"})
@@ -3707,18 +3735,7 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
                 and lamp_review.interactive() and room_sample_current(snapshot)):
             office_booking.prepare_scene_name(booking_context, policy)
         if (target, action) == ("room", "list_devices"):
-            rows = snapshot["devices"]
-            if snapshot.get("primary_only"):
-                description = f"此连接只提供办公室演示灯的读数。网关读取时间 {snapshot['observed_at']}。"
-            else:
-                names = []
-                for row in rows:
-                    label = row["label"]
-                    alias = row.get("display_name", label)
-                    names.append(label if alias == label else f"{alias}（{label}）")
-                description = (f"本次查到 {len(rows)} 台已登记设备。\n" + "、".join(names)
-                               + f"。\n网关读取时间 {snapshot['observed_at']}。")
-            return office_booking.carry_time_question(chat_reply(description, history_read=True), history)
+            return room_inventory_reply(snapshot, history)
         special = {"clarify": "请说明想调整的设备或位置。", "future_rule": "这是一条未来规则，创建规则的功能尚未启用。",
                    "unsupported": "此房间尚无对应的已登记设备或能力。"}
         if target == action == "clarify" and result.get("request_purpose") == "help":
@@ -4611,6 +4628,79 @@ def curtain_reply(response, frame):
     return ModelResponse(result=[AIMessage(content=json.dumps(result, ensure_ascii=False, indent=2))])
 
 
+def read_during_group(request, identity):
+    """A fresh model-selected observation only. Nothing here can dispatch a command.
+
+    A non-query returns to the normal route AFTER settlement, with its original
+    history, a new observation and a new decision. Never reuse a speculative vote.
+    """
+    from . import room_power_history
+
+    actor, thread, prior = identity
+    try:
+        policy = _load_binding()
+        cfg = runtime_config(request).get("configurable") or {}
+        messages = request.state.get("messages") or []
+        last = messages[-1] if messages else None
+        control = getattr(request.runtime, "control", None)
+        if (not isinstance(last, HumanMessage) or not last.id or last.id == prior
+                or "mosswork_cron_occurrence" in cfg or "mosswork_cron_occurrence" in last.additional_kwargs
+                or cfg.get("user") is None or str(cfg["user"]) != actor or cfg.get("thread_id") != thread
+                or not policy or (policy["actor"], policy["thread"]) != (actor, thread)
+                or policy.get("room_advice") is not True or policy.get("room_batch_control") is not True
+                or not _parallel_read(policy, True) or not registered_model(request, policy)
+                or getattr(control, "drain_requested", False)
+                or not _can_prepare(policy, last.id, reading_during=prior)):
+            return None
+        text = employee_text(last.content)
+        if text is None:
+            return None
+        history = messages[:-1]
+        timings = {"during_group": True}
+        snapshot, vote = first_room_read(request, policy, text, timings, {}, with_history=True)
+        if (not isinstance(snapshot, dict) or not vote or vote.get("action") != "delegate"
+                or not room_sample_current(snapshot)):
+            return None
+        events, latest = current_room_history(policy, snapshot, last.id, history)
+        context = room_capability_context(policy, text)
+        result = timed_call(timings, "room_model", score_initial_room, request, snapshot, text, vote,
+                            **_score_options(policy, events, latest, context))
+        target, action = result["target"], result["action"]
+        if (result.get("executed") is not False or result.get("observed_at") != snapshot["observed_at"]
+                or not room_sample_current(snapshot) or not registered_model(request, policy)
+                or getattr(control, "drain_requested", False) or policy != _load_binding()):
+            return None
+        if "catalog" in context:
+            from .office_scene_plan import device_scope_issue
+            if device_scope_issue(context["catalog"], text, result):
+                return None
+        if (target, action) == ("room", "list_devices"):
+            reply = room_inventory_reply(snapshot, history)
+        elif action in ("read", "read_motion", "read_lux"):
+            row, = (r for r in snapshot["devices"] if r["label"] == target)
+            reply = office_booking.carry_time_question(room_read_reply(policy, snapshot, row, result), history)
+        else:
+            return None
+        if not _can_prepare(policy, last.id, reading_during=prior):
+            return None
+    except (APIError, OSError, KeyError, TypeError, ValueError, RuntimeError, sqlite3.Error, http.client.HTTPException):
+        return None
+    # Claim only an actual read. A failed claim cannot be converted into a new write.
+    try:
+        with room_power_history.open_turn() as db:
+            if room_power_history.begin(policy, last.id, text, connection=db) is not None:
+                return chat_reply("这条消息已受理，请核对原回执。")
+            if not room_power_history.finish(policy, last.id, "read", connection=db, expected_status="read"):
+                return chat_reply("未能登记这次查询，本次没有发出设备指令。")
+    except (OSError, ValueError, sqlite3.Error):
+        return chat_reply("未能登记这次查询，本次没有发出设备指令。")
+    msg = reply.result[0]
+    msg.additional_kwargs.pop("room_power_event", None)
+    msg.content = "以下为查询时的读数，上一条灯组指令请以单独回执为准。\n" + msg.content
+    msg.response_metadata["office_room_timing"] = timings
+    return reply
+
+
 class LampTurn(AgentMiddleware):
     def __init__(self, context=None):
         self.context = context
@@ -4651,6 +4741,8 @@ class LampTurn(AgentMiddleware):
     async def abefore_agent(self, state, runtime):
         wall = time.time_ns() // 1_000_000
         started = time.perf_counter()
+        if self.power.group:
+            return
         await self.power.wait()
         waited = time.perf_counter()
         _idle_collection.cancel_pending()
@@ -4671,6 +4763,8 @@ class LampTurn(AgentMiddleware):
 
     async def abefore_model(self, state, runtime):
         self._hook_mark(self._turn_key(getattr(runtime, "control", None), state.get("messages")), time.perf_counter())
+        if self.power.group:
+            return
         await self.power.wait()
         # Hosts without the recall hook still get the original preparation.
         # If recall already started it, the occupied slot prevents a second read.
@@ -4697,6 +4791,18 @@ class LampTurn(AgentMiddleware):
         key = self._turn_key(control, getattr(request, "messages", None))
         spans = self._hook_mark(key, time.perf_counter(), consume=True)
         try:
+            if self.power.group:
+                pending = self.power.pending
+                query = await asyncio.to_thread(read_during_group, request, self.power.group)
+                if query is not None:
+                    return query
+                # A conflicting request may use only a fresh post-settlement
+                # observation. Unknown prior effects must be reconciled first.
+                outcome = await asyncio.shield(pending)
+                if not outcome or outcome[0] is not True:
+                    return chat_reply("上一条灯组指令仍待核对，本次未发送设备指令。请先查询状态。")
+                if getattr(control, "drain_requested", False):
+                    return chat_reply("本次请求已停止，没有发送设备指令。")
             await self.power.wait()
             result = await self.power.route(_early_read.power_ticket(control), route, request, self.context)
         finally:
