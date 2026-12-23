@@ -902,6 +902,87 @@ def reused_tiny(torch, *, staged=False, compact=False, one_hour=False, eight_hou
     return run, counts, values, calls, store, left, layers
 
 
+@pytest.mark.parametrize("compact,expected", [(False, [0, 14, 15, 22, 23, 30, 31]), (True, [0, 30, 31])])
+def test_paired_exact_hits_only_exchange_at_live_blocks_and_restores(torch_cpu, monkeypatch, compact, expected):
+    exchanges = []
+    previous = joint._LayerPass.previous
+
+    def probe(self, index, lanes):
+        exchanges.append(index)
+        return previous(self, index, lanes)
+
+    monkeypatch.setattr(joint._LayerPass, "previous", probe)
+    run, _, keys, _, _, _, _ = reused_tiny(torch_cpu, staged=True, compact=compact)
+    first = run()
+    assert exchanges == list(range(32))
+    exchanges.clear()
+    assert run() == first
+    assert exchanges == expected
+    exchanges.clear()
+    keys["token"] = 9
+    run()
+    assert exchanges == list(range(32))
+
+
+@pytest.mark.parametrize("bad_lane", [None, 0, 1, 2])
+def test_cached_group_keeps_each_lane_in_order_and_releases_workers(torch_cpu, monkeypatch, bad_lane):
+    torch = torch_cpu
+    engine, adapters, _, _, score, layers = tiny_model(torch)
+    adapters.select("default")
+    adapters.gdn_mask = object()
+    adapters.paired_prefill = True
+    scorer = SimpleNamespace(engine=engine, room_adapters=adapters)
+    root = engine.model.get_base_model()
+
+    class Input(torch.nn.Module):
+        def forward(self, **kwargs):
+            pass
+
+    root.model = Input()
+    root.model.language_model = SimpleNamespace(layers=layers)
+    adapters.layer_reuse = joint.LayerReuse(engine.model, staged=True, compact=True)
+    rows = [3, 5, 11, 7]
+    expected = score(engine, rows)[0]
+    calls, exchanges = [], []
+    previous = joint._LayerPass.previous
+
+    def probe(self, index, lanes):
+        exchanges.append(index)
+        return previous(self, index, lanes)
+
+    def combine(runtime, block, roles, lanes, mask, checks):
+        calls.append(block.i)
+        return [type(block).forward(block, x, **params) for x, params in lanes]
+
+    def trace(current, batch):
+        with torch.inference_mode():
+            root.model(input_ids=torch.tensor([batch]))
+            if fail and batch == (rows[:1], rows[1:3], rows[3:])[bad_lane]:
+                x = layers[0](torch.tensor(batch, dtype=torch.float32).reshape(-1, 1, 1), offset=2)
+                layers[2](x, offset=2)
+                pytest.fail("an out-of-order passthrough was accepted")
+        return score(current, batch)
+
+    monkeypatch.setattr(joint._LayerPass, "previous", probe)
+    monkeypatch.setattr(joint, "_check_block", combine)
+    fail = False
+    assert joint._score_checked_scope(scorer, rows, trace)[0] == expected
+    assert calls == exchanges == list(range(32))
+    if bad_lane is not None:
+        fail = True
+        with pytest.raises(RuntimeError, match="family check"):
+            joint._score_checked_scope(scorer, rows, trace)
+        assert not joint._exclusive.locked()
+        assert not any(t.name in ("lamp-family", "lamp-check") for t in threading.enumerate())
+        assert all("forward" not in vars(layer) for layer in layers)
+        fail = False
+    calls.clear()
+    exchanges.clear()
+    assert joint._score_checked_scope(scorer, rows, trace)[0] == expected
+    assert calls == [31] and exchanges == [0, 30, 31]
+    assert not root.model._forward_pre_hooks
+
+
 def test_reuse_runs_both_scoring_heads_and_all_attribution_layers(torch_cpu):
     run, counts, flags, calls, store, left, layers = reused_tiny(torch_cpu)
     first = run()
