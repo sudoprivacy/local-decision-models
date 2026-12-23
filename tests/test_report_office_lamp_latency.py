@@ -21,6 +21,32 @@ def trace(initial=False, change_at=1800):
     return rows
 
 
+def test_poll_starts_by_live_power_keep_missing_polls_and_early_changes_distinct():
+    opening, closing = trace(False), trace(True)
+    # ACK at 120 ms. The first old poll starts at 250 and returns at 500.
+    opening[3].update(elapsed_ms=620, read_ms=250)
+    opening[4].update(elapsed_ms=890, read_ms=20)
+    opening[5].update(elapsed_ms=1015, read_ms=20)
+    closing[3].update(elapsed_ms=365, power=False)
+    closing[4].update(elapsed_ms=640, power=False)  # after first change
+    unchanged = trace(True, None)[:4]
+    unchanged[3].update(elapsed_ms=614)  # 474 ms is outside the 500 ms window
+    invalid = trace(False)
+    invalid[1]["power"] = True
+    data = summarize(map(json.dumps, [opening, closing, unchanged, opening[:3], invalid]))
+    assert data["excluded"] == 1
+    by_power = data["by_pre_write_power"]
+    for power in ("off", "on"):
+        assert by_power[power]["acknowledged"] == 2
+        assert by_power[power]["no_power_change_observed"] == 1
+    off = by_power["off"]["poll_start_ms_within_25"]
+    on = by_power["on"]["poll_start_ms_within_25"]
+    assert off["250"] == off["750"] == {"reads": 1, "first_new_power": 0}
+    assert off["875"] == on["250"] == {"reads": 1, "first_new_power": 1}
+    assert off["500"] == on["500"] == {"reads": 0, "first_new_power": 0}
+    assert sum(row["reads"] for row in on.values()) == 1
+
+
 def test_measure_first_change_in_either_direction_without_assuming_ack_is_success():
     data = summarize(json.dumps(trace(power, t)) for power, t in [(False, 1500), (True, 2100), (False, None)])
     assert data["acknowledged"] == 3

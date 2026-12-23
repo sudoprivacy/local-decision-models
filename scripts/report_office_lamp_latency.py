@@ -93,6 +93,21 @@ def _poll_windows():
     ]
 
 
+def _early_slots():
+    # Count starts close to a scheduled check, not everything between two
+    # midpoints. A missing poll is never evidence of the previous state.
+    return {str(ms): {"reads": 0, "first_new_power": 0} for ms in (250, 500, 750, 875, 1000)}
+
+
+def _record_early_poll(slots, start_ms, changed):
+    if start_ms <= 1025:
+        for time_ms, counts in slots.items():
+            if abs(start_ms - int(time_ms)) <= 25:
+                counts["reads"] += 1
+                counts["first_new_power"] += int(changed)
+                break
+
+
 class _Change(NamedTuple):
     recheck: int
     exchange: int
@@ -203,6 +218,11 @@ def summarize(samples):
     groups = {name: _poll_windows() for name in ("live_initial", "signed_baseline")}
     observed = {name: [] for name in groups}
     counts = dict.fromkeys(groups, 0)
+    # Stratify by the last live pre-write power, not inferred user intent.
+    # A trace with no change still contributes its ACK and any completed polls.
+    early = {name: _early_slots() for name in ("off", "on")}
+    initial_counts = dict.fromkeys(early, 0)
+    initial_changes = {name: [] for name in early}
     active, waiting = [], []
     windows = _poll_windows()
     skipped = 0
@@ -221,6 +241,8 @@ def summarize(samples):
             source = "live_initial"
         group = groups[source]
         counts[source] += 1
+        power = "on" if rows[1]["power"] else "off"
+        initial_counts[power] += 1
         recheck.append(rows[1]["read_ms"])
         # Per-read costs include every recorded poll. Do not charge the wait
         # between polls to the gateway or count it as part of a single read.
@@ -239,15 +261,18 @@ def summarize(samples):
             start = max(0, end - row["read_ms"])
             index = bisect_right(POLL_STARTS_MS, start) - 1
             new_power = row["power"] != rows[0]["power"]
+            _record_early_poll(early[power], start, new_power)
             for window in (windows[index], group[index]):
                 window["reads"] += 1
                 window["busy_ms"] += row["read_ms"]
                 window["first_new_power"] += int(new_power)
             busy += row["read_ms"]
             if new_power:
-                observed[source].append(_Change(
+                change = _Change(
                     rows[1]["read_ms"], ack["exchange_ms"], row["elapsed_ms"], end, busy, last_old_start,
-                ))
+                )
+                observed[source].append(change)
+                initial_changes[power].append(change)
                 changed.append(end)
                 reads.append(n)
                 gap.append(end - stale)
@@ -264,6 +289,13 @@ def summarize(samples):
         "no_power_change_observed": len(exchange) - len(changed),
         "first_change_costs_by_source": {
             source: _change_costs(turns, counts[source]) for source, turns in observed.items()
+        },
+        "by_pre_write_power": {
+            power: {
+                **_change_costs(turns, initial_counts[power]),
+                "poll_start_ms_within_25": early[power],
+            }
+            for power, turns in initial_changes.items()
         },
         "field_start_to_send_ms": _timings(before),
         "initial_read_ms": _read_costs(initial),
