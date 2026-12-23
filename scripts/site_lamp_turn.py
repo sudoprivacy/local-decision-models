@@ -137,7 +137,7 @@ def device(config, *args, run_command=None, preflight_ms=None, records=None):
         if tail.startswith(b"LDM_LAMP_TRACE ") and len(tail) <= 8192:
             try:
                 samples = json.loads(tail.removeprefix(b"LDM_LAMP_TRACE "))
-                # Absolute power can record one extra, bounded read at 750 ms.
+                # Signed absolute power can use three optional reads in place of two early slots.
                 if isinstance(samples, list) and 0 < len(samples) <= (26 if absolute else 25):
                     if (absolute and isinstance(samples[0], dict) and samples[0].get("event") == "read"
                             and isinstance(preflight_ms, dict)

@@ -2629,6 +2629,55 @@ def test_signed_probe_shortens_late_gap_and_never_writes_twice(baseline_bridge, 
     assert events[-3:] == [("gateway_get.node", 101), ("gateway_get.topology", None), ("gateway_get.node", 101)]
 
 
+@pytest.mark.parametrize("case", ["earlier", "still_old", "contradiction", "timed_out", "prior_timeout", "slow_pair"])
+def test_one_short_check_after_unchanged_two_second_pair(baseline_bridge, monkeypatch, case):
+    """A negative hint or a timed-out read must leave the normal 2.25 s check intact."""
+    server, cfg, gw, events = baseline_bridge
+    answer = gw.respond
+    nodes = []
+
+    def lag(req):
+        result = answer(req)
+        if req["method"] == "gateway_get.node" and req["params"]["id"] == 101:
+            nodes.append(req["id"])
+            n = len(nodes)
+            # The 9th node is paired with topology at 2 s. The 10th
+            # is either a short hint or, on an unhealthy stream, the normal poll.
+            if case == "prior_timeout" and n == 5:
+                time.sleep(.12)
+            if case == "slow_pair" and n == 9:
+                time.sleep(.16)
+            if case == "timed_out" and n == 10:
+                time.sleep(.12)
+            ready = n >= (11 if case == "still_old" else 10)
+            result["nodes"][0]["params"]["p"] = ready and not (case == "contradiction" and n == 11)
+        return result
+
+    monkeypatch.setattr(gw, "respond", lag)
+    body, _ = baseline_request(cfg, gw, "second-pair", True)
+    status, ack, receipt = post_power(server, body)
+    assert (status, ack, receipt["executed"], receipt["power_after"]) == (200, "1", True, True)
+    assert gw.mock_commands_sent == 1
+    assert events[-2:] == [("gateway_get.topology", None), ("gateway_get.node", 101)]
+    with contextlib.closing(sqlite3.connect(cfg["ledger"])) as con:
+        rows = json.loads(con.execute("select samples from field_readbacks").fetchone()[0])
+    assert [r["power"] for r in rows[3:]] == [False] * (len(rows) - 4) + [True]
+    starts = [r["elapsed_ms"] - r["read_ms"] - rows[2]["elapsed_ms"] for r in rows[3:]]
+    assert sum(2124 <= ms < 2200 for ms in starts) == int(case in ("earlier", "still_old", "contradiction"))
+    if case == "earlier":
+        assert 2124 <= starts[-1] < 2200 and "probe_ms" in rows[-1]
+    else:
+        assert 2249 <= starts[-1] < 2400
+    if case == "contradiction":
+        assert "probe_ms" in rows[-2] and "reuse_ms" in rows[-2]["readback_ms"]
+    if case in ("timed_out", "prior_timeout"):
+        assert len(rows[2]["missed_probe_ms"]) == 1
+    if case in ("timed_out", "contradiction"):
+        assert set(rows[-1]["readback_ms"]) == {"connect_poll_ms"}
+    assert len(nodes) == {"earlier": 11, "still_old": 12, "contradiction": 12,
+                          "timed_out": 11, "prior_timeout": 11, "slow_pair": 11}[case]
+
+
 @pytest.mark.parametrize("fault", ["changed_room", "offline", "duplicate", "rejected", "stale_id"])
 def test_late_probe_never_substitutes_for_room_validation(baseline_bridge, monkeypatch, fault):
     server, cfg, gw, events = baseline_bridge

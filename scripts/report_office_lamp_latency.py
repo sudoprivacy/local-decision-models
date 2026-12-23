@@ -20,7 +20,11 @@ def _sample(raw):
         rows = json.loads(raw)
     except (ValueError, TypeError):
         return None
-    if not isinstance(rows, list) or not 3 <= len(rows) <= 25:
+    if not isinstance(rows, list) or not 3 <= len(rows) <= 26:
+        return None
+    # A delayed absolute read skips two slots, adds three short probes
+    # and can still reach all three native fallback checks.
+    if len(rows) == 26 and (not isinstance(rows[0], dict) or rows[0].get("event") != "signed_baseline"):
         return None
     previous = 0
     for i, row in enumerate(rows):

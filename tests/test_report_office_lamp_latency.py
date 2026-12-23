@@ -311,3 +311,13 @@ def test_first_negative_hint_needs_the_verified_prewrite_observation():
     rows[3]["power"] = False
     rows[4]["prewrite_reference"] = True
     assert summarize([json.dumps(rows)])["excluded"] == 1
+
+
+
+def test_full_signed_schedule_can_include_three_native_fallback_reads():
+    rows = signed_trace()[:3]
+    rows.extend(dict(event="read", elapsed_ms=500 + 250 * i, read_ms=20, power=False) for i in range(23))
+    extra = dict(event="read", elapsed_ms=6500, read_ms=20, power=True)
+    data = summarize(map(json.dumps, [rows, [*rows, extra], trace()[:3] + rows[3:]]))
+    assert data["acknowledged"] == data["no_power_change_observed"] == 1
+    assert data["excluded"] == 2

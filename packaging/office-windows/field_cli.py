@@ -332,7 +332,11 @@ def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_a
     prepared_check = verified_reader = None
     poll_options = {}
 
+    missed = False
+
     def missed_probe(started):
+        nonlocal missed
+        missed = True
         # A timeout is neither an old state nor a new state. Keep its cost
         # separate from explicit observations, without consuming a sample slot.
         for row in reversed(samples):
@@ -509,6 +513,7 @@ def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_a
         # Preserve the native full-state comparison, including real changes to
         # brightness or temperature. Extend reads only while the old state persists.
         if policy.node_id == node:
+            unchanged_at_two = False
             for offset in READBACK_OFFSETS_SECONDS:
                 if delayed and offset <= 0.25:
                     continue
@@ -528,11 +533,20 @@ def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_a
                 elif offset == 2.0 and session is not None and session.can_probe:
                     # Reinvest one saved request just before the two-second check.
                     lead = 0.125
+                elif offset == 2.25 and unchanged_at_two and not missed:
+                    # The 2s full pair was still unchanged. Try one node hint
+                    # on that healthy socket only. A hint cannot confirm power:
+                    # a change still needs a new pair within the remaining time.
+                    lead = 0.125
                 if lead is not None and remaining > lead:
                     time.sleep(remaining - lead)
                     extra = read(reader, policy, next_poll=due, probe=True)
                     if extra is not None and extra != before:
                         return extra
+                    if offset == 2.25 and extra is not None:
+                        # The hint changed, but its independent pair disagreed.
+                        # Do not keep probing this stream on the regular slot.
+                        session.close()
                     remaining = due - time.monotonic()
                 if remaining > 0:
                     time.sleep(remaining)
@@ -544,6 +558,8 @@ def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_a
                                 next_poll=due + 0.25 if probe else None)
                 if observed is not None:
                     value = observed
+                    if offset == 2.0 and session is not None:
+                        unchanged_at_two = observed == before and session.can_probe and session.stream is not None
         # If scheduling skipped every complete check, do not return a hint.
         if value is None:
             return read(reader, policy, after_ack=True)
