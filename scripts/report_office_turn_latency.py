@@ -761,18 +761,59 @@ def employee_milestones(captures):
                 events["visible_result"] = paint
             groups["scene" if scene else "direct"].append(events)
 
-    def stats(turns, event):
-        values = [t[event] for t in turns if event in t]
-        return {
-            "samples": len(values), "missing": len(turns) - len(values),
-            "under_1s": sum(v < 1000 for v in values),
-            **({"ms": {**_distribution(values), "max": max(values)}} if values else {}),
-        }
-
     return {
         name: {"turns": len(turns), **{
-            event: stats(turns, event) for event in ("visible_ack", "gateway_change", "visible_result")
+            event: _milestone_stats(turns, event) for event in ("visible_ack", "gateway_change", "visible_result")
         }} for name, turns in groups.items()
+    }
+
+
+def _milestone_stats(turns, event):
+    values = [t[event] for t in turns if event in t]
+    return {
+        "samples": len(values), "missing": len(turns) - len(values),
+        "under_1s": sum(v < 1000 for v in values),
+        **({"ms": {**_distribution(values), "max": max(values)}} if values else {}),
+    }
+
+
+def read_wait_sensitivity(captures):
+    """Estimate how far eliminating each pre-write delay alone could move the UI.
+
+    Hold everything else fixed per turn. Never subtract a whole room read
+    that ran alongside inference. A scene's per-member check does not
+    describe the whole scene, so include direct lamp operations only.
+    """
+    pairs = list(captures)
+    measured = employee_milestones(pairs)
+    estimates = {"no_join_wait": [], "no_recheck_wait": [], "neither_wait": []}
+    for pair in pairs:
+        for row in pair["records"]:
+            if row.get("child") is True:
+                continue
+            timing = row["office_room_timing"]
+            join = timing["early_join_ms"]
+            check = row["fresh_ms"]
+            if join + check > row["send"]:
+                raise ValueError("pre-write waits exceed time to send")
+            for name, saving in (("no_join_wait", join), ("no_recheck_wait", check),
+                                 ("neither_wait", join + check)):
+                events = {
+                    "visible_ack": row["progress_ms"] - saving,
+                    "gateway_change": row["observed"] - saving,
+                }
+                if row.get("paint_ms") is not None:
+                    events["visible_result"] = row["paint_ms"] - saving
+                estimates[name].append(events)
+
+    return {
+        "measured": measured["direct"],
+        "scene_restores_excluded": measured["scene"]["turns"],
+        "sensitivity_only": {
+            name: {key: _milestone_stats(group, key)
+                   for key in ("visible_ack", "gateway_change", "visible_result")}
+            for name, group in estimates.items()
+        },
     }
 
 
@@ -845,6 +886,8 @@ def main():
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--poll-study", type=Path,
                        help="compare direct waits to a separate read-only forward/reverse polling study")
+    modes.add_argument("--read-wait-sensitivity", action="store_true",
+                       help="estimate local direct-turn latency without each measured pre-write wait")
     modes.add_argument("--milestones", action="store_true",
                        help="measure the three Enter-key milestones for local direct and scene operations")
     modes.add_argument("--scene-pairs", action="store_true",
@@ -858,6 +901,8 @@ def main():
         report = signed_pairs if args.signed_pairs else summarize
         if args.interactive_pairs:
             report = interactive_pairs
+        elif args.read_wait_sensitivity:
+            report = read_wait_sensitivity
         elif args.milestones:
             report = employee_milestones
         elif args.scene_pairs:

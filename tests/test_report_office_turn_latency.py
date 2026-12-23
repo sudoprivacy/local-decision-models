@@ -9,6 +9,7 @@ from scripts.report_office_turn_latency import (
     interactive_scenes,
     main,
     polling_comparison,
+    read_wait_sensitivity,
     segments,
     signed_pairs,
     summarize,
@@ -862,3 +863,49 @@ def test_poll_study_rejects_bad_measurements(fault):
         rows[1][fault] = False
     with pytest.raises(ValueError):
         polling_comparison([interactive()], data)
+
+
+def test_read_wait_estimates_keep_visible_result_missing_and_exclude_scene_member():
+    pair = local_pair(interactive(scene=True))
+    first = pair["records"][0]
+    first["office_room_timing"].update(room_read=450, early_join_ms=82)
+    first["paint_ms"] = None
+    result = read_wait_sensitivity(iter([pair]))
+    assert result["measured"] == employee_milestones([pair])["direct"]
+    assert result["scene_restores_excluded"] == 1
+    for name, delta in [("no_join_wait", 82), ("no_recheck_wait", 35), ("neither_wait", 117)]:
+        est = result["sensitivity_only"][name]
+        assert est["visible_ack"]["ms"]["median"] == 561 - delta
+        assert est["gateway_change"]["ms"]["median"] == 780 - delta
+        assert est["visible_result"] == {"missing": 1, "samples": 0, "under_1s": 0}
+
+
+def test_read_wait_sensitivity_uses_paired_costs_before_sorting_and_keeps_1s_boundary():
+    a = local_pair(interactive(10))
+    b = local_pair(interactive(20, scene=True))
+    first = a["records"][0]
+    first.update(progress_ms=1035, paint_ms=1200)
+    first["office_room_timing"].update(room_read=400, early_join_ms=250)
+    b["records"][0].update(progress_ms=890, paint_ms=970)
+    result = read_wait_sensitivity([a, b])
+    est = result["sensitivity_only"]
+    assert est["no_recheck_wait"]["visible_ack"]["under_1s"] == 2
+    assert est["no_join_wait"]["visible_ack"]["under_1s"] == 3
+    assert est["neither_wait"]["visible_ack"]["ms"]["median"] == 750
+    assert est["neither_wait"]["visible_result"]["ms"]["max"] == 935
+
+
+def test_read_wait_sensitivity_cli_reuses_local_proof(tmp_path, capsys, monkeypatch):
+    a = local_pair(interactive())
+    a["private"] = "secret"
+    path = tmp_path / "sample.json"
+    path.write_text(json.dumps(a), encoding="utf8")
+    monkeypatch.setattr(sys, "argv", ["report", "--read-wait-sensitivity", str(path)])
+    main()
+    out = capsys.readouterr().out
+    assert "secret" not in out and json.loads(out) == read_wait_sensitivity([a])
+    with pytest.raises(ValueError):
+        read_wait_sensitivity([a, a])
+    a["traffic"]["off_host"] = 1
+    with pytest.raises(ValueError):
+        read_wait_sensitivity([a])
