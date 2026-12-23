@@ -39,7 +39,7 @@ def registered_gateway_reader(config):
     return YeelightReader(select_registered(discovery.gateways, config["gateway_identity"]).host)
 
 
-def verify_gateway_address(gateway, interface, *, retry_if=None):
+def verify_gateway_address(gateway, interface, *, retry_if=None, repeat_directed=False):
     """Confirm the discovery identity at its current address. Never send a device command."""
     matches = [lan for lan in lan_interfaces(interface) if ipaddress.IPv4Address(gateway.host) in lan.network]
     if len(matches) != 1:
@@ -54,10 +54,21 @@ def verify_gateway_address(gateway, interface, *, retry_if=None):
     current = [item for item in lan_interfaces(interface) if ipaddress.IPv4Address(gateway.host) in item.network]
     if current != matches:
         raise ValueError("network interfaces changed before address retry")
-    return _address_rounds(gateway, lan, (0.12,))
+    if not repeat_directed:
+        return _address_rounds(gateway, lan, (0.12,))
+
+    def remain_on_lan():
+        if not retry_if():
+            return False
+        return [item for item in lan_interfaces(interface)
+                if ipaddress.IPv4Address(gateway.host) in item.network] == matches and retry_if()
+
+    # A second directed pair shares the fresh socket and the original 120 ms.
+    # Keep listening on it so a delayed reply to the first pair still counts.
+    return _address_rounds(gateway, lan, (0.06, 0.12), repeat_if=remain_on_lan)
 
 
-def _address_rounds(gateway, lan, offsets):
+def _address_rounds(gateway, lan, offsets, *, repeat_if=None):
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
         sock.bind((lan.address, 0))
         started = time.monotonic()
@@ -68,9 +79,14 @@ def _address_rounds(gateway, lan, offsets):
             deadline = started + offset
             if time.monotonic() >= deadline:
                 continue
+            if attempt == 2 and repeat_if is not None:
+                if not repeat_if():
+                    raise ValueError("Gateway or registration changed before repeated status probe")
+                if time.monotonic() >= deadline:
+                    break
             for probe in PROBES:
                 sock.sendto(probe, (gateway.host, DISCOVERY_PORT))
-            if attempt == 2:
+            if attempt == 2 and repeat_if is None:
                 try:
                     sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
                     for probe in PROBES:
@@ -99,7 +115,11 @@ def _address_rounds(gateway, lan, offsets):
 class RegisteredGatewayMonitor:
     """Keep running full discovery windows for one enrolled read service; never store device state."""
 
-    def __init__(self, config, *, track_interfaces=False, first_window=None, retry_status_probe=False):
+    def __init__(self, config, *, track_interfaces=False, first_window=None, retry_status_probe=False,
+                 repeat_status_probe=False):
+        if repeat_status_probe and not retry_status_probe:
+            raise ValueError("Repeated status probe requires directed retries")
+        self.repeat_status_probe = repeat_status_probe
         self.first_window = first_window
         self.config = config
         self.track_interfaces = track_interfaces
@@ -215,7 +235,8 @@ class RegisteredGatewayMonitor:
                 return (latest is not None and latest[1:] == sample[1:]
                         and 0 <= time.monotonic() - latest[0] <= 4 and approval_active(self.config))
 
-            verified = verify_gateway_address(gateway, self.config.get("interface"), retry_if=still_current)
+            options = {"repeat_directed": True} if self.repeat_status_probe else {}
+            verified = verify_gateway_address(gateway, self.config.get("interface"), retry_if=still_current, **options)
         else:
             verified = verify_gateway_address(gateway, self.config.get("interface"))
         if timings is not None:
@@ -517,6 +538,12 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
+def status_monitor(config, args):
+    """Enable the extra directed query only on the status process, never on an actuator."""
+    return RegisteredGatewayMonitor(config, retry_status_probe=args.retry_status_probe,
+                                    repeat_status_probe=args.retry_status_probe and args.repeat_status_probe)
+
+
 def status_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, required=True)
@@ -524,6 +551,8 @@ def status_parser():
     parser.add_argument("--stop-directory", type=Path)
     parser.add_argument("--retry-status-probe", action=argparse.BooleanOptionalAction, default=True,
                         help="On address timeout, try one fresh directed probe before full discovery.")
+    parser.add_argument("--repeat-status-probe", action=argparse.BooleanOptionalAction, default=True,
+                        help="Repeat a missed directed retry halfway through its existing time budget.")
     return parser
 
 
@@ -550,5 +579,5 @@ if __name__ == "__main__":
         server.auth = b"Bearer " + key
         from site_server import serve
 
-        with RegisteredGatewayMonitor(config, retry_status_probe=args.retry_status_probe) as server.gateway_monitor:
+        with status_monitor(config, args) as server.gateway_monitor:
             serve(server, args.stop_directory)
