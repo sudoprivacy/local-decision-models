@@ -1375,3 +1375,126 @@ def test_prepare_once_after_an_interactive_query(case, tmp_path, sample):
             owner.close()
 
     asyncio.run(exercise())
+
+
+@pytest.fixture
+def head_saver(sample):
+    import os
+    import sqlite3
+    from contextlib import closing
+    from types import ModuleType
+
+    path = os.environ.get("LDM_OFFICE_CHECKPOINT_SOURCE")
+    if not path:
+        pytest.skip("requires pinned office source")
+    sc = ModuleType("head_saver")
+    exec(history.build_checkpoint_overlay(Path(path).read_bytes()), sc.__dict__)
+    with closing(sqlite3.connect(":memory:")) as conn:
+        saver = sc.CompactSqliteSaver(conn)
+        saver.setup()
+        owner = history.ReceiptPairHistory("office")
+        owner.use_when = idle
+        owner._foreground = object()
+        saver.codec.office_history = owner
+        checkpoint = sample[0].loads_typed(sample[1])
+        checkpoint["channel_values"]["memory_contents"] = "z" * 512
+        checkpoint["id"] = "first"
+        yield saver, owner, checkpoint
+
+
+def test_committed_message_head_prepares_two_independent_copies(head_saver):
+    saver, owner, checkpoint = head_saver
+    saved = saver.put(BOUND, checkpoint, {}, {})
+    assert owner.prepare(idle)
+    old = saver.get_tuple(saved).checkpoint
+    assert old == checkpoint
+    old["channel_values"]["messages"].value[-1].content = "changed"
+    assert saver.get_tuple(BOUND).checkpoint == checkpoint
+    assert owner.hits == 2
+    assert saver.get_tuple(saved).checkpoint == checkpoint
+    assert owner.hits == 2
+
+
+@pytest.mark.parametrize("reason", ["thread", "namespace", "unbound", "disabled", "small", "plain", "inline"])
+def test_head_seed_requires_registered_root_and_real_compact_snapshot(head_saver, reason):
+    saver, owner, checkpoint = head_saver
+    cfg = BOUND["configurable"].copy()
+    if reason == "thread":
+        cfg["thread_id"] = "another"
+    if reason == "namespace":
+        cfg["checkpoint_ns"] = "subgraph"
+    if reason == "unbound":
+        owner._foreground = None
+    if reason == "disabled":
+        owner.use_when = None
+    if reason == "small":
+        checkpoint["channel_values"]["messages"].value[0].content = "tiny"
+    if reason == "plain":
+        checkpoint["channel_values"]["messages"] = checkpoint["channel_values"]["messages"].value
+    if reason == "inline":
+        saver.compact = False
+    saved = saver.put({"configurable": cfg}, checkpoint, {}, {})
+    assert not owner.prepare(idle)
+    assert saver.get_tuple(saved).checkpoint == checkpoint
+    assert owner.hits == 0
+
+
+@pytest.mark.parametrize("reason", ["revoked", "expired", "other", "changed", "removed", "policy"])
+def test_head_revalidates_current_database_registration_and_expiry(head_saver, reason, monkeypatch):
+    saver, owner, checkpoint = head_saver
+    saved = saver.put(BOUND, checkpoint, {}, {})
+    assert owner.prepare(idle)
+    if reason == "revoked":
+        owner.use_when = lambda: False
+    if reason == "expired":
+        owner._clock = lambda: float("inf")
+    if reason == "other":
+        saved = saver.put({"configurable": {"thread_id": "another"}}, checkpoint, {}, {})
+    if reason == "changed":
+        checkpoint["channel_values"]["messages"].value[-1].content = "replaced"
+        saver.codec.office_history = None
+        saver.put(BOUND, checkpoint, {}, {})
+        saver.codec.office_history = owner
+    if reason == "policy":
+        monkeypatch.setattr(saver.codec.base, "pickle_fallback", True)
+    if reason == "removed":
+        saver.conn.execute("DELETE FROM hm_checkpoint_blobs")
+        saver.conn.commit()
+        with pytest.raises(ValueError, match="Missing checkpoint content"):
+            saver.get_tuple(saved)
+    else:
+        assert saver.get_tuple(saved).checkpoint == checkpoint
+    assert owner.hits == 0
+
+
+def test_ordinary_head_does_not_discard_prepared_delta_seed(head_saver):
+    saver, owner, checkpoint = head_saver
+    old = saver.put(BOUND, checkpoint, {}, {})
+    assert owner.prepare(idle)
+    small = {"channel_values": {"memory_contents": "z" * 512}, "id": "second"}
+    new = saver.put(old, small, {}, {})
+    assert saver.get_tuple(new).checkpoint == small
+    assert owner.hits == 0
+    assert saver.get_tuple(old).checkpoint == checkpoint
+    assert owner.hits == 1
+
+
+def test_rejected_write_never_prepares_and_failed_hint_never_repeats_commit(head_saver, monkeypatch):
+    import sqlite3
+
+    saver, owner, checkpoint = head_saver
+    saver.conn.execute("CREATE TRIGGER fail BEFORE INSERT ON checkpoints BEGIN SELECT RAISE(ABORT, 'no'); END")
+    with pytest.raises(sqlite3.IntegrityError):
+        saver.put(BOUND, checkpoint, {}, {})
+    assert not owner.prepare(idle)
+    assert saver.conn.execute("SELECT count(*) FROM hm_checkpoint_blobs").fetchone() == (0,)
+    saver.conn.execute("DROP TRIGGER fail")
+
+    def error(*args):
+        raise ValueError("optional")
+
+    monkeypatch.setattr(owner, "committed", error)
+    saved = saver.put(BOUND, checkpoint, {}, {})
+    assert saver.conn.execute("SELECT count(*) FROM checkpoints").fetchone() == (1,)
+    assert saver.get_tuple(saved).checkpoint == checkpoint
+    assert not owner.prepare(idle)

@@ -418,6 +418,57 @@ class ReceiptPairHistory(PackedHistory):
     _after_ack = PAIR_AFTER_ACK
     use_when = None
 
+    def committed(self, config, checkpoint, base, envelope, unpack):
+        """A full checkpoint can replace the delta seed while saving the ACK.
+
+        Keep only its encoded message snapshot for the existing idle job. No
+        decoding, scheduling or extra database access belongs on this path.
+        """
+        from langgraph.checkpoint.serde.jsonplus import _DeltaSnapshot
+
+        key = config["configurable"]
+        turn = self._foreground
+        if (turn is None or self.use_when is None or key.get("thread_id") != self._thread
+                or key.get("checkpoint_ns", "") != "" or len(envelope) < MIN_BYTES
+                or type(checkpoint["channel_values"].get("messages")) is not _DeltaSnapshot):
+            return
+        with self._lock:
+            generation = self._generation
+        kind, refs, raw = unpack(envelope)
+        if kind != "msgpack" or "messages" in refs or not MIN_BYTES <= len(raw) <= MAX_BYTES:
+            return
+        policy = _policy(base)
+        if policy is None:
+            return
+        with self._lock:
+            if self._generation == generation and self._foreground is turn:
+                self._generation += 1
+                self._slot = policy, raw, self._clock() + MAX_AGE, None
+
+    @contextmanager
+    def head(self, config):
+        previous = getattr(self._scope, "head", None)
+        self._scope.head = config
+        try:
+            yield
+        finally:
+            self._scope.head = previous
+
+    def decode(self, base, data):
+        # get_tuple also runs for small, non-snapshot checkpoints. Do not
+        # consume the pending delta preparation on those reads.
+        config = getattr(self._scope, "head", None)
+        if (config is not None and self.use_when is not None
+                and getattr(self._scope, "state", None) is None
+                and data[0] == "msgpack" and type(data[1]) is bytes
+                and MIN_BYTES <= len(data[1]) <= MAX_BYTES):
+            with self._lock:
+                slot = self._slot
+            if slot is not None and slot[3] is not None and slot[1] == data[1]:
+                with self.reading(config, ["messages"]):
+                    return super().decode(base, data)
+        return super().decode(base, data)
+
     def _prepare(self, base, raw, available):
         first = _idle_decode(base, raw, available)
         packed = _pack_messages(first["channel_values"]["messages"], available)
@@ -447,7 +498,14 @@ def build_checkpoint_overlay(source: bytes) -> bytes:
         else:
             checkpoint = history.decode(self.base, (inner_kind, payload))"""
     entry = "    def setup(self) -> None:"
-    reader = "    _office_history_sha = " + repr(CHECKPOINT_SHA) + "\n\n" + """    def get_delta_channel_history(self, *, config, channels):
+    reader = "    _office_history_sha = " + repr(CHECKPOINT_SHA) + "\n\n" + """    def get_tuple(self, config):
+        head = getattr(getattr(self.codec, "office_history", None), "head", None)
+        if head is None:
+            return super().get_tuple(config)
+        with head(config):
+            return super().get_tuple(config)
+
+    def get_delta_channel_history(self, *, config, channels):
         history = getattr(self.codec, "office_history", None)
         if history is None:
             return super().get_delta_channel_history(config=config, channels=channels)
@@ -457,6 +515,16 @@ def build_checkpoint_overlay(source: bytes) -> bytes:
 """
     if text.count(original) != 1 or text.count(entry) != 1:
         raise ValueError("unexpected saver layout")
+    committed = '        return {"configurable": {"thread_id": cfg["thread_id"], "checkpoint_ns": ns,'
+    if text.count(committed) != 1:
+        raise ValueError("unexpected checkpoint commit")
+    text = text.replace(committed, """        history = getattr(self.codec, "office_history", None)
+        if kind == FORMAT and history is not None and hasattr(history, "committed"):
+            try:
+                history.committed(config, checkpoint, self.codec.base, value, unpack_envelope)
+            except Exception:
+                pass  # Optional preparation cannot invalidate an already committed write.
+""" + committed)
     text = text.replace(original, hook).replace(entry, reader + entry)
     compile(text, "<office-checkpoint>", "exec")
     return text.encode()
