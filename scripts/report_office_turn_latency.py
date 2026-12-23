@@ -768,6 +768,54 @@ def employee_milestones(captures):
     }
 
 
+def browser_delivery(captures):
+    """Separate device completion, server work, the history fetch and display.
+
+    The automation callback can run late. Only a browser protocol timestamp
+    paired with the persisted message and history response anchors this report.
+    The server's checked mark precedes the append, so this does not claim to
+    measure SQLite commit latency alone.
+    """
+    pairs = list(captures)
+    employee_milestones(pairs)
+    groups = {"direct": [], "scene": []}
+    for pair in pairs:
+        for row in pair["records"]:
+            paths = row["receipt_network"]
+            if (not row["owns_ack"] or not row["owns_final"] or not isinstance(paths, dict)
+                    or paths.get("matched") is not True):
+                raise ValueError("unmatched dashboard history")
+            marks = row["delivery"]
+            origin = _ms(marks, "accepted_at_ms")
+            if not row["ack"] <= origin <= row["observed"]:
+                raise ValueError("unmatched ACK origin")
+            phases = ("worker", "session_lock", "thread_lock", "access", "employee", "agent", "history", "checked")
+            times = [origin + _ms(marks, key) for key in phases]
+            wire = [_ms(paths, k) for k in ("frame", "request", "headers", "loaded")]
+            paint = _ms(row, "paint_ms")
+            seen = row["observed"]
+            timeline = [seen, *times, *wire, paint]
+            if timeline != sorted(timeline):
+                raise ValueError("out-of-order server or browser receipt")
+            worker, _, locked, _, _, agent, history, checked = times
+            frame, request, headers, loaded = wire
+            group = "scene" if row.get("child") else "direct"
+            groups[group].append({
+                "read_to_worker": worker - seen, "worker_to_locks": locked - worker,
+                "locks_to_agent": agent - locked, "read_history": history - agent,
+                "match_receipt": checked - history, "append_and_push": frame - checked,
+                "frame_to_request": request - frame, "request_to_headers": headers - request,
+                "headers_to_loaded": loaded - headers, "loaded_to_paint": paint - loaded,
+                "frame_to_paint": paint - frame, "read_to_paint": paint - seen,
+            })
+    return {
+        key: {"turns": len(rows), "ms": {
+            phase: {**_distribution([r[phase] for r in rows]), "max": max(r[phase] for r in rows)}
+            for phase in rows[0]
+        } if rows else {}} for key, rows in groups.items()
+    }
+
+
 def _milestone_stats(turns, event):
     values = [t[event] for t in turns if event in t]
     return {
@@ -936,6 +984,8 @@ def main():
                        help="locate the last unchanged gateway reply and the first confirmed update")
     modes.add_argument("--milestones", action="store_true",
                        help="measure the three Enter-key milestones for local direct and scene operations")
+    modes.add_argument("--browser-delivery", action="store_true",
+                       help="split verified readback to display using matched CDP and dashboard events")
     modes.add_argument("--scene-pairs", action="store_true",
                        help="compare visible acknowledgements, follow-up answers and verified scene results")
     modes.add_argument("--interactive-pairs", action="store_true",
@@ -953,6 +1003,8 @@ def main():
             report = readback_window
         elif args.milestones:
             report = employee_milestones
+        elif args.browser_delivery:
+            report = browser_delivery
         elif args.scene_pairs:
             report = interactive_scenes
         captures = (json.loads(p.read_bytes()) for p in args.captures)
