@@ -909,6 +909,80 @@ def read_wait_sensitivity(captures):
     }
 
 
+def cache_at_confirmation(captures):
+    """Replay a latest-completed power cache alongside independent verified writes.
+
+    Both clocks are from one machine. Age begins at query start. Only samples
+    requested after ACK qualify, and neither a later reply nor an equal-tick
+    reply can be assumed available. The in-flight one-second checkpoint is
+    about the commanded value, not the time when a fixture physically moved.
+    """
+    checkpoints = {"ack_plus_1s": [], "verified_read": [], "final_paint": []}
+    seen = set()
+    for pair in captures:
+        records, monitor = pair["records"], pair["collection"]
+        if (pair["phase"] != "done" or pair["closed"] is not True or pair["restored"] is not True
+                or pair["listener_ready"] is not True or _ms(pair, "listener_exit")
+                or _ms(pair, "hardware_writes") != 2 or len(records) != 2
+                or monitor["complete"] is not True or monitor["closed"] is not False
+                or _ms(monitor, "unmatched") or len(monitor["push"]) != 2
+                or _network_sample(pair)["browser_off_host"]):
+            raise ValueError("expected a complete local on and restore pair")
+
+        samples = monitor["rows"]
+        if not isinstance(samples, list) or not samples:
+            raise ValueError("missing independent polling stream")
+        previous = 0
+        for start, end, power, *_ in samples:
+            if (type(start) is not int or type(end) is not int or type(power) is not bool
+                    or not previous <= start <= end):
+                raise ValueError("invalid sample order")
+            previous = end
+
+        for index, (row, (push, power)) in enumerate(zip(records, monitor["push"], strict=True)):
+            goal = index == 0
+            if (row["open"] is not goal or row["submitted"] is not True or row["state_verified"] is not True
+                    or row["ordered_stream"] is not True or row["dom"]["failed"] is not False
+                    or row.get("no_anchor") or row.get("ui_error") or power is not goal or type(push) is not int):
+                raise ValueError("missing verified same-lamp turn")
+            enter = _ms(row, "clock")
+            ack = enter + _ms(row, "ack")
+            verified = enter + _ms(row, "observed")
+            paint = enter + _ms(row["dom"], "finalPaint")
+            stop = _ms(records[1], "clock") if goal else samples[-1][1] + 1
+            _field_trace(row, earliest=0)
+            if (enter in seen or not samples[0][0] <= enter <= enter + _ms(row, "send") <= ack < verified <= paint < stop
+                    or not ack <= push < stop):
+                raise ValueError("ambiguous or repeated turn")
+            seen.add(enter)
+            polls = [(a, b, p) for a, b, p, *_ in samples if ack < a <= b < stop]
+            if not polls or polls[0][2] is goal or polls[-1][2] is not goal or any(
+                    one[2] is goal and two[2] is not goal for one, two in zip(polls, polls[1:])):
+                raise ValueError("independent stream did not confirm a single transition")
+
+            for key, when in (("ack_plus_1s", ack + 1000), ("verified_read", verified), ("final_paint", paint)):
+                # No extrapolation across a second command or beyond the recording.
+                if when >= stop or when > samples[-1][1] or any(b == when for _, b, _ in polls):
+                    checkpoints[key].append(None)
+                    continue
+                latest = next(((when - a, p is goal) for a, b, p in reversed(polls) if b < when), None)
+                checkpoints[key].append(latest)
+
+    if not seen:
+        raise ValueError("missing verified pairs")
+    result = {}
+    for name, entries in checkpoints.items():
+        valid = [item for item in entries if item is not None]
+        limits = []
+        for limit in (100, 200, 500):
+            eligible = [age for age, _ in valid if age <= limit]
+            old = [age for age, matches in valid if age <= limit and not matches]
+            limits.append(dict(max_age_ms=limit, eligible=len(eligible), previous_value=len(old),
+                               youngest_previous_ms=min(old, default=None)))
+        result[name] = dict(unavailable=len(entries) - len(valid), thresholds=limits)
+    return dict(turns=len(seen), checkpoints=result)
+
+
 def polling_comparison(captures, study):
     """Cross each direct turn with every independently timed polling opportunity.
 
@@ -976,6 +1050,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("captures", type=Path, nargs="+")
     modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--cache-consistency", action="store_true",
+                       help="compare completed background samples to verified lamp updates")
     modes.add_argument("--poll-study", type=Path,
                        help="compare direct waits to a separate read-only forward/reverse polling study")
     modes.add_argument("--read-wait-sensitivity", action="store_true",
@@ -995,7 +1071,9 @@ def main():
     args = parser.parse_args()
     try:
         report = signed_pairs if args.signed_pairs else summarize
-        if args.interactive_pairs:
+        if args.cache_consistency:
+            report = cache_at_confirmation
+        elif args.interactive_pairs:
             report = interactive_pairs
         elif args.read_wait_sensitivity:
             report = read_wait_sensitivity

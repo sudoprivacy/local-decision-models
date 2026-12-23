@@ -4,6 +4,7 @@ import sys
 import pytest
 
 from scripts.report_office_turn_latency import (
+    cache_at_confirmation,
     employee_milestones,
     interactive_pairs,
     interactive_scenes,
@@ -990,3 +991,81 @@ def test_readback_window_accepts_complete_fallback_but_no_probe_in_probe():
     old["probe_ms"] = 0
     with pytest.raises(ValueError):
         readback_window([pair])
+
+
+def cached_pair():
+    action = dict(power(), clock=10000, ordered_stream=True, open=True,
+                  trace=[[1020, 10], [1100, 40], [1226, 0], [3400, 20]])
+    restore = dict(action, clock=15000, open=False)
+    pair = capture(action, restore, writes=2)
+    pair.update(traffic=dict(http=7, ws=1, off_host=0), listener_ready=True, listener_exit=0,
+                collection=dict(complete=True, closed=False, unmatched=0, push=[[13510, True], [18410, False]],
+                                rows=[[9900, 9920, False], [12150, 12180, False], [13321, 13350, False],
+                                      [13380, 13410, True], [13520, 13540, True],
+                                      [17100, 17110, True], [18200, 18202, False], [18510, 18520, False]]))
+    return pair
+
+
+def test_cache_consistency_uses_completed_samples_at_each_checkpoint():
+    result = cache_at_confirmation(iter([cached_pair()]))
+    assert result["turns"] == 2
+    marks = result["checkpoints"]
+    assert marks["ack_plus_1s"]["thresholds"][1]["previous_value"] == 2
+    # An independent sample returning ten milliseconds later cannot help.
+    assert marks["verified_read"]["thresholds"][0] == dict(
+        max_age_ms=100, eligible=1, previous_value=1, youngest_previous_ms=79)
+    assert marks["verified_read"]["thresholds"][1]["eligible"] == 2
+    assert marks["final_paint"]["thresholds"][1]["previous_value"] == 0
+    assert marks["final_paint"]["thresholds"][1]["eligible"] == 1
+
+
+def test_cache_consistency_uses_start_time_and_rejects_ties_and_pre_ack_samples():
+    pair = cached_pair()
+    rows = pair["collection"]["rows"]
+    rows[1] = [11210, 12180, False]  # Already in flight when the ACK arrived.
+    rows[2] = [13100, 13390, False]  # Returned recently, but started 300 ms ago.
+    rows[3] = [13395, 13410, True]
+    rows[6] = [18200, 18400, False]  # Same clock tick as confirmation.
+    marks = cache_at_confirmation([pair])["checkpoints"]
+    assert marks["ack_plus_1s"]["unavailable"] == 1
+    assert marks["verified_read"]["unavailable"] == 1
+    assert marks["verified_read"]["thresholds"][1]["eligible"] == 0
+    assert marks["verified_read"]["thresholds"][2]["youngest_previous_ms"] == 300
+
+
+@pytest.mark.parametrize("change", [
+    lambda p: p.update(restored=False),
+    lambda p: p.update(listener_exit=1),
+    lambda p: p["traffic"].update(off_host=1),
+    lambda p: p["records"][0].update(ordered_stream=False),
+    lambda p: p["records"][1].update(state_verified=False),
+    lambda p: p["records"][0].update(open=1),
+    lambda p: p["records"][0]["trace"][-1].__setitem__(1, 2175),
+    lambda p: p["records"][0]["dom"].update(finalPaint=5000),
+    lambda p: p["collection"].update(complete=False),
+    lambda p: p["collection"].update(unmatched=1),
+    lambda p: p["collection"]["rows"][4].__setitem__(2, False),
+    lambda p: p["collection"]["rows"][3].__setitem__(0, 13349),
+    lambda p: p["collection"]["rows"][3].__setitem__(2, 1),
+    lambda p: p["collection"]["push"][1].__setitem__(1, True),
+])
+def test_cache_consistency_rejects_invalid_evidence(change):
+    pair = cached_pair()
+    change(pair)
+    with pytest.raises(ValueError):
+        cache_at_confirmation([pair])
+
+
+def test_cache_consistency_cli_only_reports_aggregates(tmp_path, monkeypatch, capsys):
+    pair = cached_pair()
+    pair["records"][0]["private"] = "SENSITIVE"
+    source = tmp_path / "PRIVATE.json"
+    source.write_text(json.dumps(pair), encoding="utf8")
+    monkeypatch.setattr(sys, "argv", ["report", "--cache-consistency", str(source)])
+    main()
+    out = capsys.readouterr().out
+    assert "PRIVATE" not in out and "SENSITIVE" not in out and json.loads(out) == cache_at_confirmation([pair])
+    with pytest.raises(ValueError):
+        cache_at_confirmation([pair, pair])
+    with pytest.raises(ValueError):
+        cache_at_confirmation([])
