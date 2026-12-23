@@ -2321,12 +2321,16 @@ def _can_prepare(policy, message, *, reading_during=None):
     key = policy["actor"], policy["thread"], message
     path = lamp_review._database().resolve(strict=True)
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0)) as db:
-        conflict = db.execute(
-            "SELECT 1 FROM room_power_history WHERE actor=? AND thread=? "
-            "AND (message=? OR (status='pending' AND message IS NOT ?)) "
-            "UNION ALL SELECT 1 FROM reviews WHERE actor=? AND thread=? AND message=? LIMIT 1",
-            (*key, reading_during, *key),
-        ).fetchone()
+        # Keep a single snapshot while letting each arm use its own index.
+        # A read may overlap its predecessor but must never replay that message.
+        conflict = db.execute("""
+            SELECT 1 FROM room_power_history WHERE actor=?1 AND thread=?2 AND message=?3
+            UNION ALL
+            SELECT 1 FROM room_power_history
+            WHERE actor=?1 AND thread=?2 AND status='pending' AND message IS NOT ?4
+            UNION ALL
+            SELECT 1 FROM reviews WHERE actor=?1 AND thread=?2 AND message=?3
+            LIMIT 1""", (*key, reading_during)).fetchone()
     return conflict is None
 
 

@@ -85,6 +85,76 @@ class EarlyReadTests(unittest.IsolatedAsyncioTestCase):
                                                                      inference_ms=1)))
         self.send = self.enterContext(patch.object(p, "request_lamp", side_effect=AssertionError("unexpected write")))
 
+    def test_prepare_separates_replay_review_and_overlapping_turns(self):
+        from early_plugin import lamp_review
+
+        can = self.mod._can_prepare
+        policy, log = self.policy, self.history
+        for other in (dict(policy, thread="other"), dict(policy, actor="other")):
+            log.begin(other, "next", "change")
+            lamp_review.lookup(other, "next", offer={"test": True})
+        self.assertTrue(can(policy, "next"))
+        self.assertFalse(can(policy, "earlier"))
+        lamp_review.lookup(policy, "proposed", offer={"test": True})
+        self.assertFalse(can(policy, "proposed"))
+        log.begin(policy, "live", "on")
+        self.assertFalse(can(policy, "next"))
+        self.assertFalse(can(policy, "live", reading_during="live"))
+        self.assertFalse(can(policy, "proposed", reading_during="live"))
+        self.assertTrue(can(policy, "next", reading_during="live"))
+        log.begin(policy, "another", "off")
+        self.assertFalse(can(policy, "next", reading_during="live"))
+
+    def test_index_upgrade_preserves_existing_pending_and_older_power(self):
+        log, policy, can = self.history, self.policy, self.mod._can_prepare
+        log.begin(policy, "first", "on")
+        self.assertTrue(log.finish(policy, "first", ("power", "a", False, True)))
+        log.begin(policy, "live", "on")
+        with log.open_turn() as db:
+            for name in ("room_power_pending", "room_power_changes"):
+                db.execute(f"DROP INDEX IF EXISTS {name}")
+            self.assertFalse(can(policy, "next"))
+            log.record_read(policy, "next", "check")
+            self.assertFalse(can(policy, "new"))
+            self.assertTrue(can(policy, "new", reading_during="live"))
+            self.assertTrue(log.finish(policy, "live", ("power", "b", False, True)))
+            self.assertTrue(can(policy, "new"))
+            result, latest = log.observed(policy, "new", {"first", "live"}, {"a": "A", "b": "B"}, connection=db)
+            self.assertEqual((latest, list(result)), ("B", ["B", "A"]))
+
+    def test_finish_detects_newer_change_even_when_no_pending_turn_remains(self):
+        log, policy = self.history, self.policy
+        log.begin(policy, "slow", "on")
+        log.begin(policy, "fast", "off")
+        self.assertFalse(log.finish(policy, "fast", ("power", "b", True, False)))
+        self.assertFalse(log.finish(policy, "slow", ("power", "a", False, True)))
+        self.assertEqual(log.observed(policy, "third", {"fast", "slow"}, {"a": "A", "b": "B"}), ({}, None))
+
+    def test_recent_history_work_stays_bounded_on_a_long_thread(self):
+        # Count SQLite operations instead of depending on elapsed time or a particular query plan.
+        log, policy = self.history, self.policy
+        actor, thread = policy["actor"], policy["thread"]
+        ticks = []
+        connect = self.mod.sqlite3.connect
+
+        def measured(*args, **kwargs):
+            db = connect(*args, **kwargs)
+            db.set_progress_handler(lambda: ticks.append(1), 1000)
+            return db
+
+        with log.open_turn() as db:
+            with db:
+                db.executemany(
+                    "INSERT INTO room_power_history VALUES (?,?,?,'x','power','a',0,1)",
+                    ((actor, thread, f"lamp-{i}") for i in range(2500)))
+            log.begin(policy, "now", "off", connection=db)
+        with patch.object(self.mod.sqlite3, "connect", measured):
+            self.assertTrue(self.mod._can_prepare(policy, "next", reading_during="now"))
+            self.assertTrue(log.finish(policy, "now", ("power", "a", True, False)))
+            _, latest = log.observed(policy, "next", {"now"}, {"a": "A"})
+            self.assertEqual(latest, "A")
+        self.assertLess(len(ticks), 5)
+
     def test_collection_timing_is_opt_in_and_time_limited(self):
         import gc
 

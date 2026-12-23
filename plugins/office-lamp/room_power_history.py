@@ -35,6 +35,12 @@ def _insert(policy, message, text, status, connection):
             actor TEXT NOT NULL, thread TEXT NOT NULL, message TEXT NOT NULL, digest TEXT NOT NULL,
             status TEXT NOT NULL, binding TEXT, power_before INTEGER, power_after INTEGER,
             UNIQUE(actor,thread,message))""")
+        # Install on the normal write path, also for existing databases. The
+        # implicit rowid suffix gives newest-first history within one thread.
+        db.execute("""CREATE INDEX IF NOT EXISTS room_power_pending
+            ON room_power_history(actor,thread,message) WHERE status='pending'""")
+        db.execute("""CREATE INDEX IF NOT EXISTS room_power_changes
+            ON room_power_history(actor,thread) WHERE status NOT IN ('read','booking')""")
         key = policy["actor"], policy["thread"], message
         digest = raw_digest(text)
         inserted = db.execute("INSERT INTO room_power_history VALUES (?,?,?,?,?,NULL,NULL,NULL) "
@@ -60,10 +66,14 @@ def finish(policy, message, event, *, connection=None, expected_status="power"):
         db.execute("BEGIN IMMEDIATE")
         if status in ("power", "restored"):
             # Submission order cannot establish physical order for overlapping writes.
-            overlap = db.execute("""SELECT 1 FROM room_power_history WHERE actor=? AND thread=? AND message<>?
-                AND (status='pending' OR (status NOT IN ('read','booking') AND rowid >
-                (SELECT rowid FROM room_power_history WHERE actor=? AND thread=? AND message=?))) LIMIT 1""",
-                                 (*key, *key)).fetchone()
+            overlap = db.execute("""
+                SELECT 1 FROM room_power_history
+                WHERE actor=?1 AND thread=?2 AND message<>?3 AND status='pending'
+                UNION ALL
+                SELECT 1 FROM room_power_history
+                WHERE actor=?1 AND thread=?2 AND message<>?3 AND status NOT IN ('read','booking')
+                  AND rowid > (SELECT rowid FROM room_power_history WHERE actor=?1 AND thread=?2 AND message=?3)
+                LIMIT 1""", key).fetchone()
             if overlap:
                 status, binding, before, after = "boundary", None, None, None
         changed = db.execute("""UPDATE room_power_history SET status=?,binding=?,power_before=?,power_after=?
