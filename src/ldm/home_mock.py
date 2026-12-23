@@ -18,6 +18,8 @@ class MockGateway:
         self.closed = threading.Event()
         self.online = True
         self.mock_commands_sent = 0
+        # Test short-lived and persistent connections independently.
+        self.requests_per_connection = 16
         self.nodes = [
             {
                 "id": 101,
@@ -38,7 +40,7 @@ class MockGateway:
             def handle(self):
                 self.connection.settimeout(0.5)
                 try:
-                    for _ in range(16):
+                    for _ in range(gateway.requests_per_connection):
                         line = self.rfile.readline(65537)
                         if not line or gateway.closed.is_set():
                             return

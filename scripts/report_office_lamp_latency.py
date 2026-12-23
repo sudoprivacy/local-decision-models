@@ -20,13 +20,13 @@ def _sample(raw):
         rows = json.loads(raw)
     except (ValueError, TypeError):
         return None
-    if not isinstance(rows, list) or not 3 <= len(rows) <= 26:
+    if not isinstance(rows, list) or not 3 <= len(rows) <= 29:
         return None
-    # A delayed absolute read skips two slots, adds three short probes
-    # and can still reach all three native fallback checks.
-    if len(rows) == 26 and (not isinstance(rows[0], dict) or rows[0].get("event") != "signed_baseline"):
+    # Only signed power can include the early and up to three late checks.
+    if len(rows) >= 26 and (not isinstance(rows[0], dict) or rows[0].get("event") != "signed_baseline"):
         return None
     previous = 0
+    late_slots = []
     for i, row in enumerate(rows):
         if not isinstance(row, dict):
             return None
@@ -51,6 +51,13 @@ def _sample(raw):
                 return None
             duration = row.get("read_ms")
         hint = isinstance(row.get("readback_ms"), dict) and "unchanged_ms" in row["readback_ms"]
+        if "late_slot_ms" in row:
+            slot = row["late_slot_ms"]
+            if (i < 3 or rows[0]["event"] != "signed_baseline" or type(slot) is not int
+                    or slot not in (2625, 2875, 3125) or (late_slots and slot <= late_slots[-1])
+                    or not (hint or type(row.get("probe_ms")) is int)):
+                return None
+            late_slots.append(slot)
         if "prewrite_reference" in row and (i != 3 or not hint or row["prewrite_reference"] is not True):
             return None
         if i > 2 and hint:
@@ -62,7 +69,7 @@ def _sample(raw):
         if type(duration) is not int or not 0 <= duration <= elapsed - previous + 1:
             return None
         previous = elapsed
-    if rows[0]["power"] != rows[1]["power"]:
+    if len(rows) - len(late_slots) > 26 or rows[0]["power"] != rows[1]["power"]:
         return None
     return rows
 

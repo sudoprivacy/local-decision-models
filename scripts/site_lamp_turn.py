@@ -137,8 +137,15 @@ def device(config, *args, run_command=None, preflight_ms=None, records=None):
         if tail.startswith(b"LDM_LAMP_TRACE ") and len(tail) <= 8192:
             try:
                 samples = json.loads(tail.removeprefix(b"LDM_LAMP_TRACE "))
-                # Signed absolute power can use three optional reads in place of two early slots.
-                if isinstance(samples, list) and 0 < len(samples) <= (26 if absolute else 25):
+                # Only a signed baseline can add the three bounded late checks.
+                signed = (absolute and isinstance(samples, list) and samples and isinstance(samples[0], dict)
+                          and samples[0].get("event") == "signed_baseline")
+                limit = 26 if absolute else 25
+                if signed and 26 < len(samples) <= 29:
+                    slots = {r["late_slot_ms"] for r in samples[3:] if isinstance(r, dict)
+                             and type(r.get("late_slot_ms")) is int and r["late_slot_ms"] in (2625, 2875, 3125)}
+                    limit += len(slots)
+                if isinstance(samples, list) and 0 < len(samples) <= limit:
                     if (absolute and isinstance(samples[0], dict) and samples[0].get("event") == "read"
                             and isinstance(preflight_ms, dict)
                             and preflight_ms.keys() == {"names", "probe", "both", "to_worker"}

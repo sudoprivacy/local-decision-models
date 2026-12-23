@@ -3227,3 +3227,97 @@ def test_expired_second_probe_keeps_replay_closed_but_allows_the_next_turn(basel
         status, ack, result = post_power(server, req)
         assert (status, ack, result["power_after"]) == (200, "1", goal)
     assert gw.mock_commands_sent == 2 and gw.nodes[0]["params"]["p"] is False
+
+
+@pytest.mark.parametrize("case, probe_index, due_ms", [
+    ("changed", 13, 2625), ("changed", 15, 2875), ("changed", 17, 3125),
+    ("unchanged", 17, 3250), ("slow", 13, 2750), ("contradiction", 13, 2750),
+    ("stale_id", 13, None), ("rejected", 15, None), ("changed_room", 17, None),
+])
+def test_late_single_lamp_hints_require_fresh_pairs_and_keep_regular_slots(
+    baseline_bridge, monkeypatch, case, probe_index, due_ms,
+):
+    server, cfg, gw, events = baseline_bridge
+    gw.requests_per_connection = 48
+    original = gw.respond
+    nodes = []
+
+    def lag(req):
+        result = original(req)
+        if req["method"] == "gateway_get.node" and req["params"]["id"] == 101:
+            nodes.append(req["id"])
+            index = len(nodes)
+            if index < probe_index or (index == probe_index and case == "unchanged"):
+                result["nodes"][0]["params"]["p"] = False
+            if index == probe_index:
+                if case == "slow":
+                    time.sleep(.12)
+                elif case == "stale_id":
+                    result["id"] = nodes[0]
+                elif case == "rejected":
+                    result["error"] = "refused"
+            if index == probe_index + 1 and case == "contradiction":
+                result["nodes"][0]["params"]["p"] = False
+        if case == "changed_room" and len(nodes) == probe_index and req["method"] == "gateway_get.topology":
+            for row in result["nodes"]:
+                if row["id"] == 101:
+                    row["roomid"] += 1
+        return result
+
+    monkeypatch.setattr(gw, "respond", lag)
+    body, _ = baseline_request(cfg, gw, "after-two-and-half", True)
+    status, ack, receipt = post_power(server, body)
+    assert (status, ack, gw.mock_commands_sent) == (200, "1", 1)
+    assert len(set(nodes)) == len(nodes)
+    if due_ms is None:
+        assert receipt["executed"] is not True
+        assert len(nodes) == probe_index + int(case == "changed_room")
+        return
+    assert receipt["executed"] is receipt["power_after"] is True
+    assert events[-2:] == [("gateway_get.topology", None), ("gateway_get.node", 101)]
+    with contextlib.closing(sqlite3.connect(cfg["ledger"])) as db:
+        rows = json.loads(db.execute("select samples from field_readbacks").fetchone()[0])
+    ack_time = rows[2]["elapsed_ms"]
+    starts = [r["elapsed_ms"] - r["read_ms"] - ack_time for r in rows[3:]]
+    assert all(any(t - 1 <= v < t + 70 for v in starts) for t in range(2500, due_ms, 250))
+    assert due_ms - 1 <= starts[-1] < due_ms + 70
+    assert all(r["power"] is False for r in rows[3:-1])
+    assert "unchanged_ms" not in rows[-1]["readback_ms"]
+    if case == "changed":
+        assert "probe_ms" in rows[-1]
+    if case == "slow":
+        assert len(rows[2]["missed_probe_ms"]) == 1
+    if case in ("slow", "contradiction"):
+        assert set(rows[-1]["readback_ms"]) == {"connect_poll_ms"}
+    assert post_power(server, body) == (403, None, {})
+    assert gw.mock_commands_sent == 1
+
+
+def test_late_probe_does_not_confirm_across_a_closed_gateway_stream(baseline_bridge, monkeypatch):
+    """The original mock closes after 16 replies, between the hint and its full pair."""
+    server, cfg, gw, events = baseline_bridge
+    assert gw.requests_per_connection == 16
+    original = gw.respond
+    nodes = []
+
+    def respond(req):
+        result = original(req)
+        if req["method"] == "gateway_get.node" and req["params"]["id"] == 101:
+            nodes.append(req["id"])
+            if len(nodes) < 13:
+                result["nodes"][0]["params"]["p"] = False
+        return result
+
+    monkeypatch.setattr(gw, "respond", respond)
+    body, _ = baseline_request(cfg, gw, "limited-stream", True)
+    status, ack, receipt = post_power(server, body)
+    assert (status, ack, receipt["executed"], gw.mock_commands_sent) == (200, "1", True, 1)
+    assert len(nodes) == len(set(nodes)) == 14
+    assert events[-2:] == [("gateway_get.topology", None), ("gateway_get.node", 101)]
+    with contextlib.closing(sqlite3.connect(cfg["ledger"])) as db:
+        rows = json.loads(db.execute("select samples from field_readbacks").fetchone()[0])
+    assert len(rows[2]["missed_probe_ms"]) == 1
+    start = rows[-1]["elapsed_ms"] - rows[-1]["read_ms"] - rows[2]["elapsed_ms"]
+    assert 2749 <= start < 2820
+    assert set(rows[-1]["readback_ms"]) == {"connect_poll_ms"}
+    assert all(r["power"] is False for r in rows[3:-1])

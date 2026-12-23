@@ -21,6 +21,11 @@ READBACK_OFFSETS_SECONDS = (
 )
 
 
+# On one healthy, signed single-lamp stream, check halfway to each of
+# these regular slots. No new connection and no read outside this write.
+_LATE_CHECK_SLOTS = (2.75, 3.0, 3.25)
+
+
 def _sample_offsets(origin, started, finished):
     """Read and write spans share the same rounded clock boundaries."""
     end = round((finished - origin) * 1000)
@@ -383,7 +388,8 @@ def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_a
     def record(started, *, wire=None, **row):
         # Absolute power has at most two pre-write reads. Native code can also do
         # three final checks after the wrapper exhausts its polling schedule.
-        if len(samples) < 7 + int(absolute) + len(READBACK_OFFSETS_SECONDS):
+        late = len(_LATE_CHECK_SLOTS) if absolute and baseline is not None else 0
+        if len(samples) < 7 + int(absolute) + len(READBACK_OFFSETS_SECONDS) + late:
             finished = time.monotonic()
             elapsed, duration = _sample_offsets(start, started, finished)
             if wire is not None and (spans := wire.split(start, started, finished)) is not None:
@@ -412,10 +418,11 @@ def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_a
                 row.setdefault("missed_probe_ms", []).append(round((time.monotonic() - started) * 1000))
                 break
 
-    def read(reader, policy, *, initial=False, after_ack=False, next_poll=None, probe=False, full_slot=False):
+    def read(reader, policy, *, initial=False, after_ack=False, next_poll=None, probe=False, full_slot=False,
+             late_slot=None):
         nonlocal check_pending
         started = time.monotonic()
-        detail = {}
+        detail = {} if late_slot is None else {"late_slot_ms": late_slot}
         sample = None
         session = poll_options.get("session")
         probing = probe and session is not None and session.can_probe
@@ -439,7 +446,7 @@ def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_a
             if unchanged:
                 record(started, event="read", power=before.power, brightness_percent=before.brightness,
                        color_temperature_kelvin=before.color_temperature, readback_ms={"unchanged_ms": cost},
-                       **({"prewrite_reference": True} if next_poll is None else {}))
+                       **({"prewrite_reference": True} if next_poll is None else detail))
                 return None
             # A change, even in just a secondary field, requires a new pair.
             detail["probe_ms"] = cost
@@ -600,6 +607,7 @@ def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_a
         # brightness or temperature. Extend reads only while the old state persists.
         if policy.node_id == node:
             unchanged_at_two = False
+            late_stream = None
             for offset in READBACK_OFFSETS_SECONDS:
                 if delayed and offset <= 0.25:
                     continue
@@ -624,12 +632,18 @@ def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_a
                     # on that healthy socket only. A hint cannot confirm power:
                     # a change still needs a new pair within the remaining time.
                     lead = 0.125
+                elif (offset in _LATE_CHECK_SLOTS and late_stream is not None and not missed
+                      and session.stream is late_stream and session.can_probe):
+                    # Keep all regular slots. Only borrow idle time after a
+                    # verified unchanged pair at 2.5 s, on that same stream.
+                    lead = 0.125
                 if lead is not None and remaining > lead:
                     time.sleep(remaining - lead)
-                    extra = read(reader, policy, next_poll=due, probe=True)
+                    late_slot = round((offset - lead) * 1000) if offset in _LATE_CHECK_SLOTS else None
+                    extra = read(reader, policy, next_poll=due, probe=True, late_slot=late_slot)
                     if extra is not None and extra != before:
                         return extra
-                    if offset == 2.25 and extra is not None:
+                    if (offset == 2.25 or offset in _LATE_CHECK_SLOTS) and extra is not None:
                         # The hint changed, but its independent pair disagreed.
                         # Do not keep probing this stream on the regular slot.
                         session.close()
@@ -652,6 +666,9 @@ def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_a
                     value = observed
                     if offset == 2.0 and session is not None:
                         unchanged_at_two = observed == before and session.can_probe and session.stream is not None
+                    if (offset == 2.5 and unchanged_at_two and not missed and observed == before
+                            and session is not None and session.can_probe):
+                        late_stream = session.stream
         # If scheduling skipped every complete check, do not return a hint.
         if value is None:
             return read(reader, policy, after_ack=True)
