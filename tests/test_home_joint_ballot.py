@@ -1553,11 +1553,13 @@ def test_reuse_checks_nested_parameters_and_buffers_in_one_traversal(torch_cpu, 
     assert skipped == [index] * 5
 
 
-@pytest.mark.parametrize("name", ["purpose", "default", "scene_intent"])
-def test_title_decoder_matches_input_and_runs_last_block_and_head(torch_cpu, name):
+@pytest.mark.parametrize("name,batch", [
+    ("purpose", 2), ("default", 1), ("default", 2), ("scene_intent", 1),
+])
+def test_title_decoder_matches_input_and_runs_last_block_and_head(torch_cpu, name, batch):
     torch = torch_cpu
     engine, adapters, _, rows, _, blocks = tiny_model(torch)
-    rows[:] = [2, 4] if name == "purpose" else [4]
+    rows[:] = [2, 4] if batch == 2 else [4]
     for block in blocks:
         block.role.lora_A[name] = None
         block.role._active_adapter = [name]
@@ -1604,6 +1606,12 @@ def test_title_decoder_matches_input_and_runs_last_block_and_head(torch_cpu, nam
     assert len(store.entries) == 1
     head[0] += 1
     assert run(True) == [x + 1 for x in initial]
+    if batch == 2:
+        rows.reverse()
+        run(False)
+        run(True)
+        rows.reverse()
+        run(True)
     rows[0] += 1
     run(False)
     run(True)

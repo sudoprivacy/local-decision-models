@@ -114,6 +114,13 @@ def test_joint_groups_require_resident_paired_roles_and_direction():
         review_flags(dict(combined, reuse_title_purpose=True))
     with pytest.raises(ValueError, match="booleans"):
         review_flags(dict(repeated, reuse_title_purpose=1))
+    assert review_flags(dict(repeated, reuse_title_steps=True)) == [
+        *review_flags(repeated), "--reuse-title-steps"]
+    assert review_flags(dict(repeated, reuse_title_steps=False)) == review_flags(repeated)
+    with pytest.raises(ValueError, match="requires scene title"):
+        review_flags(dict(combined, reuse_title_steps=True))
+    with pytest.raises(ValueError, match="booleans"):
+        review_flags(dict(repeated, reuse_title_steps=1))
     assert review_flags(dict(repeated, stage_group_purpose=True)) == [
         *review_flags(repeated), "--stage-group-purpose"]
     with pytest.raises(ValueError, match="Group purpose"):

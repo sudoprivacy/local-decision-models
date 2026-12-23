@@ -659,7 +659,14 @@ class Scorer:
         from home_registered_scene import scene_step_options
 
         specs = scene_step_options(text, frame)
-        votes, elapsed = self.option_votes(specs, "default")
+        # The title selects only a decoder implementation. Each request still
+        # builds its ordered rows from the current changed devices, scores the
+        # final block and attaches this frame's revision and observation time.
+        extra = {}
+        if (getattr(getattr(self, "args", None), "reuse_title_steps", False)
+                and text == frame["scene"]["name"] and len(specs) in (1, 2)):
+            extra["scene_title"] = True
+        votes, elapsed = self.option_votes(specs, "default", **extra)
         try:
             steps = [{**step, "action": action} for step, action in zip(frame["steps"], votes, strict=True)]
         except TiedDecision:
@@ -1523,6 +1530,8 @@ def main():
                         help="Reuse decoder activations on identical registered title questions.")
     parser.add_argument("--reuse-title-purpose", action="store_true",
                         help="Include the immediate standalone purpose question for a selected exact title.")
+    parser.add_argument("--reuse-title-steps", action="store_true",
+                        help="Reuse exact decoder inputs for one or two changed steps of a named scene.")
     parser.add_argument("--capture-repeated-layers", action="store_true",
                         help="Collect checkpoints for repeated ordered batches or requests already identified by the group scheduler.")
     parser.add_argument("--reuse-layers-for-eight-hours", action="store_true",
@@ -1609,6 +1618,8 @@ def main():
         parser.error("--reuse-scene-titles requires --reuse-compact-layers")
     if args.reuse_title_purpose and not (args.reuse_scene_titles and args.purpose_adapter):
         parser.error("--reuse-title-purpose requires title reuse and a purpose adapter")
+    if args.reuse_title_steps and not args.reuse_scene_titles:
+        parser.error("--reuse-title-steps requires --reuse-scene-titles")
     if args.capture_repeated_layers and not args.reuse_early_layers:
         parser.error("Repeat admission requires early layer reuse")
     if args.reuse_layers_for_eight_hours and (not args.reuse_compact_layers or args.reuse_layers_for_hour):

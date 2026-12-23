@@ -10,6 +10,66 @@ preview = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(preview)
 
 
+@pytest.mark.parametrize("enabled,text,count,reuse", [
+    (False, "收工", 1, False), (True, "收工", 1, True), (True, "收工", 2, True),
+    (True, "收工", 3, False), (True, "请收工", 1, False), (True, "收工 ", 2, False),
+])
+def test_step_reuse_preserves_fresh_ordered_questions_and_votes(monkeypatch, enabled, text, count, reuse):
+    from types import SimpleNamespace
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    from home_registered_scene import scene_step_options, validate_scene_steps
+
+    scorer = object.__new__(preview.Scorer)
+    scorer.args = SimpleNamespace(reuse_title_steps=enabled)
+    scene = {"id": "e1", "name": "收工", "description": "关灯"}
+    steps = [{"label": f"灯{i}", "property": "power", "channel": None, "before": True, "goal": False}
+             for i in range(count)]
+    calls = []
+
+    def votes(specs, role, **kwargs):
+        assert specs == scene_step_options(text, frame)
+        assert role == "default" and kwargs == ({"scene_title": True} if reuse else {})
+        calls.append(specs)
+        return iter([action] * count), len(calls)
+
+    scorer.option_votes = votes
+    for i, action in enumerate(("turn_off", "keep", "clarify", "turn_on")):
+        if i == 2:
+            steps = list(reversed(steps))
+        if i == 3:
+            steps = [dict(item, before=False, goal=True) for item in steps]
+        frame = {"scene": scene, "revision": str(i) * 64, "observed_at": f"t{i}", "steps": steps}
+        validate_scene_steps(frame)
+        result = scorer.score_scene_steps(text, frame)
+        assert result["steps"] == [dict(item, action=action) for item in steps]
+        assert result["inference_ms"] == i + 1 and result["executed"] is False
+        assert result["observed_at"] == f"t{i}" and result["revision"] == str(i) * 64
+    assert calls[0] == calls[1] and calls[0] != calls[-1]
+    if count > 1:
+        assert calls[1] != calls[2]
+
+
+def test_tie_in_second_step_discards_entire_vote(monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    scorer = object.__new__(preview.Scorer)
+    scorer.args = SimpleNamespace(reuse_title_steps=True)
+    frame = {"revision": "a" * 64, "observed_at": "now",
+             "scene": {"id": "e1", "name": "收工", "description": "关灯"},
+             "steps": [{"label": f"灯{i}", "property": "power", "channel": None, "before": True, "goal": False}
+                       for i in range(2)]}
+
+    def tied():
+        yield "turn_off"
+        raise preview.TiedDecision(2)
+
+    scorer.option_votes = lambda *a, **k: (tied(), 2)
+    result = scorer.score_scene_steps("收工", frame)
+    assert result["steps"] == [] and result["executed"] is False
+
+
 @pytest.mark.parametrize("enabled,multiple,text,expected", [
     (True, False, "收工", True),
     (False, False, "收工", False),
