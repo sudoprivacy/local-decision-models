@@ -1381,6 +1381,15 @@ def test_early_scene_steps_are_advice_for_one_graph_turn(employee_room, monkeypa
     entered, reread = Event(), Event()
     handoff = case.startswith("join_")
     racing = case in ("in_flight", "drain_during_steps", "changed_binding")
+    hints = []
+
+    def record_hint(bound, child, control, delay):
+        assert bound == policy and control is runtime.control
+        assert room.read_count == 1 and not room.writes
+        hints.append((child, delay))
+
+    monkeypatch.setattr(app, "_identity_enabled", lambda _: True)
+    monkeypatch.setattr(app, "_start_identity", record_hint)
     if racing:
         original_sample_time = room.sample_time
 
@@ -1484,11 +1493,13 @@ def test_early_scene_steps_are_advice_for_one_graph_turn(employee_room, monkeypa
             worker.join(4)
         assert not worker.is_alive() and not room.questions
         if case in ("join_hold", "join_cancel"):
-            assert not calls and not room.writes
+            assert not calls and not room.writes and not hints
             return
         report = result.response_metadata["office_scene"]
         assert report["complete"] and report["at_goal"] == 15
         assert len(room.writes) == len(calls) == report["verified_writes"] == 1
+        expected_delay = .015 if case in ("join_review", "join_ticket") else .045
+        assert hints == [(room.observe_power[0][0], expected_delay)]
         if case in ("join_review", "join_ticket"):
             assert report["timings_ms"]["member_score_overlap"] > 0
         else:
@@ -1544,6 +1555,14 @@ def test_early_scene_steps_are_advice_for_one_graph_turn(employee_room, monkeypa
     if racing:
         worker.join(4)
         assert reread.is_set() and not worker.is_alive()
+    if case in ("direct", "review", "in_flight"):
+        assert hints == [(room.observe_power[0][0], .045 if racing else .015)]
+    elif case in ("multi", "all_done", "drain", "pending_booking", "hold", "query"):
+        assert not hints
+    elif case == "changed_room":
+        assert len(hints) == 1 and hints[0][1] == .015
+    elif case == "error":
+        assert len(hints) == 1 and hints[0][1] == .045
     if case in ("direct", "review", "multi", "all_done", "changed_room", "in_flight"):
         assert "office_scene" in result.response_metadata, (result.content, result.response_metadata)
         report = result.response_metadata["office_scene"]

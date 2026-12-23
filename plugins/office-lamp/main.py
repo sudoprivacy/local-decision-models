@@ -2051,9 +2051,12 @@ def execute_scene(request, policy, message, text, history, proposal, *, selectio
     control = _identity_control(request, policy, message) if interactive and selection.power_ordinal is not None else None
 
     def prepare_identity(child):
-        # Let the room service start its own directed discovery first. The
-        # field's independent checks can then overlap node reads and scoring.
-        _start_identity(policy, child, control, .045)
+        # Stagger the two discovery probes. Once scoring has already finished,
+        # only the fresh room check remains to overlap the field's own probe.
+        # The timer cannot consume the vote or select a device.
+        steps = prepared_steps[-1] if prepared_steps is not None else None
+        ready = steps is not None and steps.done() and not steps.cancelled() and steps.exception() is None
+        _start_identity(policy, child, control, .015 if ready else .045)
 
     # No thread is started unless the signed single-lamp path emits a sample.
     with ThreadPoolExecutor(max_workers=1, thread_name_prefix="office-scene-readback") as pool:
