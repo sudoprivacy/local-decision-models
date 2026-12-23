@@ -108,6 +108,15 @@ def test_joint_groups_require_resident_paired_roles_and_direction():
     assert review_flags(dict(combined, reuse_scene_titles=True)) == [*review_flags(combined), "--reuse-scene-titles"]
     assert review_flags(dict(combined, reuse_scene_titles=False)) == review_flags(combined)
     repeated = dict(combined, capture_repeated_layers=True, reuse_scene_titles=True)
+    assert review_flags(dict(repeated, joint_first_family_check=True)) == [
+        *review_flags(repeated), "--joint-first-family-check"]
+    assert review_flags(dict(repeated, joint_first_family_check=False)) == review_flags(repeated)
+    with pytest.raises(ValueError, match="booleans"):
+        review_flags(dict(repeated, joint_first_family_check=1))
+    with pytest.raises(ValueError, match="First family"):
+        review_flags(dict(combined, joint_first_family_check=True))
+    with pytest.raises(ValueError, match="First family"):
+        review_flags(dict(repeated, joint_first_family_check=True, joint_staged_family=False, joint_whole_review=False))
     assert review_flags(dict(repeated, reuse_title_purpose=True)) == [
         *review_flags(repeated), "--reuse-title-purpose"]
     with pytest.raises(ValueError, match="requires scene title"):

@@ -181,6 +181,7 @@ class GroupSchedule:
         self.repeat_check = self.allow_check and hint is _WITH_CHECK
         self.stage_first = (self.allow_check and not self.repeat
                             and getattr(scorer.args, "joint_staged_family", False) is True)
+        self.first_checked = False
         self.allow_whole = self.stage_first and getattr(scorer.args, "joint_whole_review", False) is True
         self.prepared_whole = None
         self.scored_whole = False
@@ -286,7 +287,17 @@ class GroupSchedule:
         extra = self._family()
         if extra is None:
             return None
-        if self.stage_first:
+        check = None
+        if self.stage_first and getattr(scorer.args, "joint_first_family_check", False) is True:
+            # Only schedule the original, independent heads. A scope vote
+            # must still select multiple devices before any member is used.
+            from home_room_selection import group_device_class_question, lamp_direction_question
+
+            if GroupBallot.prepare(self.text, self.snapshot["devices"], group_device_class_question(self.text),
+                                   lamp_direction_question(self.text)) is not None:
+                check = self._candidate_check()
+                self.first_checked = check is not None
+        if self.stage_first and not self.first_checked:
             from home_room_selection import group_device_class_question, lamp_direction_question
 
             # Keep class and direction in their original two-row lane. Do not
@@ -296,7 +307,8 @@ class GroupSchedule:
             votes = iter(votes)
             self.early_class = GroupBallot._key(pair), votes
             return votes, cost
-        check = self._candidate_check() if self.repeat_check else None
+        if self.repeat_check:
+            check = self._candidate_check()
         questions = (spec, *extra) if check is None else (spec, *extra, check)
         votes, cost = scorer.option_votes(questions, "default", ballot=self)
         votes = iter(votes)
@@ -328,7 +340,7 @@ class GroupSchedule:
     def run(self, scorer, rows, score):
         # Preserve each lane's original padding, mask and readout dimensions.
         # Joining all three rows into one batch changes the option scores.
-        if len(rows) == 4 and self.repeat_check:
+        if len(rows) == 4 and (self.repeat_check or self.first_checked):
             return _score_checked_scope(scorer, rows, score)
         if len(rows) != 3:
             raise ValueError("expected one scope and two family rows")
@@ -1389,7 +1401,7 @@ def _score_checked_scope(scorer, rows, score):
         store = getattr(adapters, "layer_reuse", None)
         names = ("default",) * 3
         batches = (rows[:1], rows[1:3], rows[3:])
-        # This three-lane pass is only selected on a repeated full-group review.
+        # Use the same exact-input checks on initial and repeated family reviews.
         capture = store is not None and store.collect(names, batches, scheduled_repeat=True)
         observed = [] if capture else None
         roles = _paired_layers(model, blocks, "default", "default", observed=observed)

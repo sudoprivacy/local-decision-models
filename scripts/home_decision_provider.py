@@ -893,7 +893,7 @@ class Scorer:
                 prepared = schedule.take_class((first, second))
                 if prepared is not None:
                     return prepared
-            if not schedule.repeat:
+            if not (schedule.repeat or schedule.first_checked):
                 return paired(first, second)
             group_scope = candidate
             votes, cost = group_scope.score(self)
@@ -1545,6 +1545,8 @@ def main():
                         help="Allow exact compact activation reuse for eight hours from insertion, in memory only.")
     parser.add_argument("--joint-whole-review", action="store_true",
                         help="Pair an expected full member-list review only after lamp group selection.")
+    parser.add_argument("--joint-first-family-check", action="store_true",
+                        help="Use the repeat layout for eligible initial lamp family votes and rescore every head.")
     parser.add_argument("--joint-staged-family", action="store_true",
                         help="On first group requests, pair scope with class and delay family work until requested.")
     parser.add_argument("--joint-group-check", action="store_true",
@@ -1641,6 +1643,8 @@ def main():
         parser.error("--reuse-staged-layers requires --reuse-early-layers")
     if args.reuse_early_layers and not args.joint_group_check:
         parser.error("--reuse-early-layers requires the pinned joint group check profile")
+    if args.joint_first_family_check and not (args.joint_staged_family and args.capture_repeated_layers):
+        parser.error("--joint-first-family-check requires --joint-staged-family and --capture-repeated-layers")
     if args.joint_whole_review and not args.joint_staged_family:
         parser.error("--joint-whole-review requires --joint-staged-family")
     if args.joint_staged_family and not args.joint_group_check:

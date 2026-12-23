@@ -1875,3 +1875,145 @@ def test_title_decoder_matches_input_and_runs_last_block_and_head(torch_cpu, nam
     with pytest.raises(RuntimeError, match="inconsistent"):
         joint.score_title_rows(engine, adapters, rows, score, name)
     assert not joint._exclusive.locked()
+
+
+@pytest.mark.parametrize("category,review,action", [
+    ("other", None, "clarify"), ("tie", None, "clarify"),
+    ("lamp", "different", "clarify"), ("lamp", "tie", "clarify"), ("lamp", "exact", "turn_off"),
+])
+def test_first_family_reuses_layout_but_not_decisions(monkeypatch, category, review, action):
+    from home_decision_provider import Scorer
+    from home_room_selection import group_scope_question, select_power_group
+
+    raw = "  把灯带都关上吧  "
+    snapshot = dict(devices=group_devices(), observed_at="t0", completed_power_changes=[], latest_change=None)
+    scorer = Scorer.__new__(Scorer)
+    scorer.args = SimpleNamespace(joint_group_power=True, batch_group_direction=True, joint_group_check=True,
+                                  joint_staged_family=True, joint_whole_review=True, joint_first_family_check=True,
+                                  relation_members=True, member_adapter="test", score_request_purpose=True)
+    scorer.power_veto = None
+    scorer.ensure_loaded = lambda: None
+    scorer.room_adapters = SimpleNamespace(select=lambda _: None)
+    scorer.engine = SimpleNamespace(template=SimpleNamespace(truncation_strategy="prior"))
+    calls = []
+
+    def route(text, room, *args, direction_pair, member_batch, use_member_direction, **kwargs):
+        choose = args[-1]
+        grouped, cost = choose(*group_scope_question(text, True))
+        assert grouped and cost == 11
+        out = select_power_group(text, room, choose, member_batch=member_batch,
+                                 use_member_direction=use_member_direction, direction_pair=direction_pair)
+        out["inference_ms"] += cost
+        return out
+
+    def scope(owner, rows, score):
+        assert owner is scorer and len(rows) == 4
+        assert rows[0][0] == {"用户原话": raw}
+        assert all("同类灯" in r[0] for r in rows[1:3])
+        assert rows[3][0]["将被操作的全部设备"] == ["灯带1", "灯带2"]
+        calls.append("scope")
+        verdict = {"different": [0, 1], "exact": [1, 0], "tie": [0.5, 0.5]}.get(review)
+        return [[0, 1], [1, 0], [0, 1], verdict], 11
+
+    def paired(engine, adapters, left, right, score, roles, *, scheduled_repeat=False):
+        assert roles == ("member", "default") and len(left) == len(right) == 2
+        assert "已登记灯具" in left[0][0]
+        assert scheduled_repeat
+        calls.append("class")
+        if category == "other":
+            return [None, None], [[0, 0, 0, 0, 1], None], 8
+        if category == "tie":
+            return [None, None], [[0.5, 0.5, 0, 0, 0], None], 8
+        return [[1, 0, 0, 0], None], [[1, 0, 0, 0, 0], [0, 1, 0]], 8
+
+    monkeypatch.setattr("home_room_request_purpose.select_purpose_action", route)
+    monkeypatch.setattr("home_target_score.option_probabilities", lambda x: x)
+    monkeypatch.setattr(joint, "_score_roles", paired)
+    monkeypatch.setattr(joint, "_score_checked_scope", scope)
+    for index in range(2):
+        snapshot["observed_at"] = str(index)
+        advice = scorer.observed_room(raw, snapshot)
+        assert advice["action"] == action and not advice["executed"]
+        assert advice["observed_at"] == str(index)
+        assert scorer.engine.template.truncation_strategy == "prior"
+        if review is None:
+            break
+    assert calls == ["scope", "class"] * (2 if review else 1)
+
+
+@pytest.mark.parametrize("change", ["membership", "order", "inventory", "skip", "none"])
+def test_first_check_keeps_full_review_bound_to_current_request(change):
+    from copy import deepcopy
+
+    from home_room_selection import group_scope_question
+
+    text = "  请关掉所有灯带  "
+    room = {"devices": group_devices()}
+    scope = group_scope_question(text, True)
+    args = SimpleNamespace(joint_group_check=True, joint_staged_family=True, joint_first_family_check=True)
+
+    def evaluate(specs, role, ballot):
+        assert role == "default"
+        assert specs == (scope, *ballot._family(), ballot._candidate_check())
+
+        def answers():
+            yield True
+            yield "narrow"
+            yield "narrow"
+            assert change == "none", "unrequested check was consumed"
+            yield "different"
+
+        return answers(), 13
+
+    scorer = SimpleNamespace(args=args, option_votes=evaluate)
+    plan = joint.GroupSchedule(scorer, text, room)
+    review = deepcopy(plan._candidate_check())
+    first, cost = plan.scope(scorer, scope)
+    assert next(first) and cost == 13 and plan.first_checked and not plan.repeat
+    if change == "skip":
+        plan.finish()
+        assert not plan.used_check and not scorer._group_schedules
+        return
+    plan.requested = plan.used_members = True
+    choices, cost = plan.family(plan._family(), scorer)
+    assert list(choices) == ["narrow", "narrow"] and cost == 0
+    if change == "membership":
+        review[0]["将被操作的全部设备"].reverse()
+    elif change == "order":
+        review = (*review[:2], dict(reversed(review[2].items())))
+    elif change == "inventory":
+        room["devices"][2]["demo_lamp"] = False
+    result = plan.scope(scorer, review)
+    if change == "none":
+        assert list(result[0]) == ["different"] and result[1] == 0
+    else:
+        assert result is None
+    assert plan.pending_check is None and plan.scope(scorer, review) is None
+
+
+@pytest.mark.parametrize("change", ["disabled", "unknown_device", "named", "ambiguous", "other_question"])
+def test_first_family_only_schedules_eligible_votes(change):
+    from home_room_selection import group_scope_question
+
+    text = {"named": "请打开灯带1", "ambiguous": "请把灯打开"}.get(change, "把灯带一起打开")
+    room = {"devices": group_devices()}
+    if change == "unknown_device":
+        room["devices"].pop()
+    scope = group_scope_question(text, True)
+    args = SimpleNamespace(joint_group_check=True, joint_staged_family=True,
+                           joint_first_family_check=change != "disabled")
+
+    def evaluate(specs, role, ballot):
+        assert len(specs) == 3 and specs[0] == scope
+        return iter((True, "lamp", "turn_on")), 9
+
+    scorer = SimpleNamespace(args=args, option_votes=evaluate)
+    plan = joint.GroupSchedule(scorer, text, room)
+    if change == "other_question":
+        scope = (scope[0], scope[1] + "?", scope[2])
+    result = plan.scope(scorer, scope)
+    assert not plan.first_checked
+    if change in ("disabled", "unknown_device"):
+        assert next(result[0]) and result[1] == 9
+    else:
+        assert result is None

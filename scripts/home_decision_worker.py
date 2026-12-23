@@ -147,7 +147,7 @@ def review_flags(config):
             "reuse_early_layers", "reuse_staged_layers", "reuse_compact_layers", "reuse_layers_for_hour",
             "reuse_layers_for_eight_hours", "capture_repeated_layers", "joint_staged_family", "joint_whole_review",
             "gb10_direct_inputs", "reuse_scene_titles", "stage_group_purpose", "reuse_title_purpose",
-            "reuse_title_steps", "reuse_sixteen_entries", "gb10_folded_chunks")
+            "reuse_title_steps", "reuse_sixteen_entries", "gb10_folded_chunks", "joint_first_family_check")
     if not any(key in config for key in keys):
         return ["--batch-group-direction", "--defer-lamp-reference"] if legacy else []
     if "defer_group_reference" in config:
@@ -176,6 +176,9 @@ def review_flags(config):
         raise ValueError("Staged checkpoints require early layer reuse")
     if config.get("reuse_early_layers") and not config.get("joint_group_check"):
         raise ValueError("Early layer reuse requires resident joint group checks")
+    if config.get("joint_first_family_check") and not (
+            config.get("joint_staged_family") and config.get("capture_repeated_layers")):
+        raise ValueError("First family checks require staged groups and repeated layer capture")
     if config.get("joint_whole_review") and not config.get("joint_staged_family"):
         raise ValueError("Whole lamp review requires staged group checks")
     if config.get("joint_staged_family") and not config.get("joint_group_check"):
