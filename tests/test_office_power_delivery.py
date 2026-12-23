@@ -522,6 +522,141 @@ class PowerDeliveryTests(unittest.IsolatedAsyncioTestCase):
             self.release.set()
         self.assertTrue(await pending)
 
+    async def test_followup_reopens_only_after_authenticated_interruption(self):
+        app = self.mod
+        first = app.first_room_read
+        self.policy["status"] = dict(host="127.0.0.1", port=18774, service_key="fixture")
+        pending = await self.pending_single()
+        self.read.side_effect = first
+        from delivery_plugin import office_scene_plan
+
+        self.enterContext(patch.object(office_scene_plan, "catalog", return_value={}))
+        vote = app._SceneVote({"action": "delegate"}, "a" * 32)
+        catalog = self.enterContext(patch.object(app, "initial_scene_vote", return_value=vote))
+        early, retry = Mock(), Mock()
+
+        def interrupted():
+            response = Mock(status=503)
+            response.read.return_value = b""
+            nonce = json.loads(early.request.call_args.args[2])["request_id"]
+            response.getheader.side_effect = {"X-Room-Read-Interrupted": nonce, "Content-Length": "0"}.get
+            return response
+
+        early.getresponse.side_effect = interrupted
+        response = retry.getresponse.return_value
+        response.status = 200
+        response.getheader.return_value = None
+
+        def fresh(_):
+            body = json.loads(retry.request.call_args.args[2])
+            return json.dumps(dict(request_id=body["request_id"], **self.read.return_value[0])).encode()
+
+        response.read.side_effect = fresh
+        try:
+            with patch.object(app.http.client, "HTTPConnection", side_effect=[early, retry]) as sockets:
+                self.addCleanup(self.dashboard_followup())
+                answer = await self.follow()
+                self.assertEqual([call.kwargs["timeout"] for call in sockets.call_args_list], [.8, .18])
+            self.assertEqual(early.request.call_args.args[3]["X-Room-Probe"], "1")
+            self.assertNotIn("X-Room-Probe", retry.request.call_args.args[3])
+            self.assertNotEqual(early.request.call_args.args[2], retry.request.call_args.args[2])
+            self.assertTrue(early.close.called and retry.close.called)
+            timing = answer.response_metadata["office_room_timing"]
+            self.assertEqual(timing["followup_interrupted"], 1)
+            self.assertEqual(timing["followup_recovered"], 1)
+            self.assertIn("57 勒克斯", answer.content)
+            catalog.assert_called_once()
+            self.decide.assert_called_once()
+            self.fallback.assert_not_called()
+            self.assertEqual(len(self.posts), 1)
+        finally:
+            self.release.set()
+        self.assertTrue(await pending)
+
+    def test_followup_cannot_reopen_an_unmarked_or_mismatched_status_failure(self):
+        app = self.mod
+        policy = dict(self.policy, status=dict(host="127.0.0.1", port=18774, service_key="test"))
+        for code, body, marker, extra in (
+            (403, b"", True, {}), (503, b"", False, {}), (503, b"error", True, {}),
+            (503, b"", None, {}), (500, b"", True, {}), (503, b"", True, {"Transfer-Encoding": ""}),
+            (503, b"", True, {"Transfer-Encoding": "chunked"}), (503, b"", True, {"Content-Length": "0, 0"}),
+        ):
+            conn = Mock()
+
+            def reply():
+                nonce = json.loads(conn.request.call_args.args[2])["request_id"]
+                response = Mock(status=code)
+                response.read.return_value = body
+                headers = {"X-Room-Read-Interrupted": nonce if marker else ("bad" if marker is False else None),
+                           "Content-Length": str(len(body)), **extra}
+                response.getheader.side_effect = headers.get
+                return response
+
+            conn.getresponse.side_effect = reply
+            costs = {}
+            with patch.object(app.http.client, "HTTPConnection", return_value=conn):
+                result = app.read_status(policy, room=True, room_properties=True, timing_out=costs, followup_probe=True)
+            self.assertIsInstance(result, str)
+            self.assertNotIn("followup_interrupted", costs)
+            self.assertTrue(conn.close.called)
+
+    def test_interrupted_preparation_is_scoped_to_one_live_followup(self):
+        app = self.mod
+        req = SimpleNamespace(model=object())
+        vote = app._SceneVote({"action": "delegate"}, "a" * 32)
+        for case in ("cancel", "settle", "drain", "group", "other_model", "expired", "changed",
+                     "different_action", "legacy", "unknown", "no_registration", "slow", "second_failure"):
+            with self.subTest(case=case):
+                future = Future()
+                ticket = app._FollowupRead(self.policy, self.identity, case == "group", future, "next",
+                                           "查一下照度", "home-decision-9b")
+                self.addCleanup(ticket.close)
+                owner = (req, self.policy)
+                fresh = owner
+                if case == "other_model":
+                    fresh = SimpleNamespace(model=object()), self.policy
+                if case == "expired":
+                    fresh = None
+                if case == "changed":
+                    fresh = req, dict(self.policy, actor="changed")
+                clock = [10.0]
+
+                def prepare(_req, _policy, _text, costs, server, **kw):
+                    self.assertTrue(kw["followup_probe"])
+                    costs["room_read"] = 25
+                    server["followup_interrupted"] = 1
+                    if case == "drain":
+                        ticket.control = SimpleNamespace(drain_requested=True)
+                    if case == "cancel":
+                        ticket.stop.set()
+                    if case == "settle":
+                        future.set_result(True)
+                    if case == "slow":
+                        clock[0] += 0.5
+                    if case == "different_action":
+                        return "lost", app._SceneVote({"action": "run_scene"}, "b" * 32)
+                    if case == "legacy":
+                        return "lost", {"action": "delegate"}
+                    if case == "unknown":
+                        return "lost", None
+                    return "lost", vote
+
+                with (patch.object(app, "_checked_request", side_effect=[owner, fresh]),
+                      patch.object(app, "time", SimpleNamespace(perf_counter=lambda: clock[0])),
+                      patch.object(app, "_history_read_mode", side_effect=[True, case != "no_registration"]),
+                      patch.object(app, "first_room_read", side_effect=prepare),
+                      patch.object(app, "read_status", return_value="still unavailable") as reread):
+                    _, pair, times, _, _ = ticket.prepare(None)
+                if case == "second_failure":
+                    self.assertEqual(pair[0], "still unavailable")
+                    self.assertEqual(times["followup_recovered"], 0)
+                    reread.assert_called_once_with(self.policy, room=True, room_properties=True,
+                                                  followup_probe=True, recovery_probe=True)
+                else:
+                    self.assertEqual(pair[0], "lost")
+                    reread.assert_not_called()
+                ticket.close()
+
     async def test_failed_followup_is_not_misreported_as_a_timeout(self):
         pending = await self.pending_single()
         try:

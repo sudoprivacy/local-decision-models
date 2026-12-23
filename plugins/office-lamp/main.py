@@ -206,7 +206,7 @@ class _RoomIdentity:
 def read_status(
     policy, *, all_devices=False, curtain_observation=False, lamp_observation=False, query=None, channel=None,
     named_lamp=None, named_inventory=False, room=False, room_properties=False, primary_snapshot=False, scoped_read=False,
-    timing_out=None, followup_probe=False, prepared_room=None,
+    timing_out=None, followup_probe=False, prepared_room=None, recovery_probe=False,
 ):
     binding = policy.get("status")
     if not binding:
@@ -217,13 +217,16 @@ def read_status(
     # Only a speculative follow-up gets this short loopback socket budget.
     # A stalled probe must not hold the chat lock for the full foreground timeout.
     probing = followup_probe and room
+    if recovery_probe and not (probing and room_properties):
+        raise ValueError("Expected an initial follow-up room read")
     prior = None
     if prepared_room is not None:
         if not room or not room_properties or probing:
             raise ValueError("Only the initial scene recheck can use a room probe")
         identity, message = prepared_room
         prior = identity.take(policy, message, timing_out)
-    conn, nonce = prior or (http.client.HTTPConnection(host, binding["port"], timeout=.8 if probing else 25),
+    timeout = .18 if recovery_probe else .8 if probing else 25
+    conn, nonce = prior or (http.client.HTTPConnection(host, binding["port"], timeout=timeout),
                             uuid.uuid4().hex)
     body = {"actor": policy["actor"], "thread": policy["thread"], "request_id": nonce}
     connected = prior is not None
@@ -232,11 +235,14 @@ def read_status(
             conn.connect()
             connected = True
         room_path = "/room-property-observation" if room_properties else "/room-observation"
+        headers = {"Authorization": "Bearer " + binding["service_key"], "Content-Type": "application/json"}
+        if probing and room_properties and not recovery_probe:
+            headers["X-Room-Probe"] = "1"
         conn.request(
             "POST",
             room_path if room else ("/named-lamps" if named_lamp is not None or named_inventory else ("/site-observations" if all_devices else "/lamp-status")),
             json.dumps(body).encode(),
-            {"Authorization": "Bearer " + binding["service_key"], "Content-Type": "application/json"},
+            headers,
         )
         response = conn.getresponse()
         limit = 65536 if room or all_devices or named_lamp is not None or named_inventory else 4096
@@ -246,6 +252,8 @@ def read_status(
                 return "现场服务未接受当前员工会话的房间读取授权，无法取得已登记设备及状态。"
             return "现场查询服务未接受本次会话的查询授权，当前灯态未知。"
         if room and response.status == 404:
+            if recovery_probe:
+                return "现场查询接口已改变，当前状态未知。"
             if room_properties:
                 # Older field services expose the base snapshot under the same employee read grant.
                 return read_status(policy, room=True, scoped_read=scoped_read, timing_out=timing_out,
@@ -256,6 +264,10 @@ def read_status(
                 return read_status(policy, primary_snapshot=True)
             return "现场服务未提供房间读取接口，无法向住宅模型提供设备清单。"
         if response.status == 503:
+            if (probing and room_properties and not recovery_probe and timing_out is not None
+                    and not raw and response.getheader("X-Room-Read-Interrupted") == nonce
+                    and response.getheader("Content-Length") == "0" and response.getheader("Transfer-Encoding") is None):
+                timing_out["followup_interrupted"] = 1
             return "现场服务未取得绑定灯具的有效读数，当前灯态未知。"
         if response.status != 200:
             return f"现场查询服务返回 HTTP {response.status}，当前灯态未知。"
@@ -5162,6 +5174,22 @@ class _FollowupRead:
                                on_read=lambda _: None, followup_probe=True)
         if server.get("followup_probe_timeout"):
             costs["followup_probe_timeout"] = 1
+        if (server.get("followup_interrupted") and not isinstance(pair[0], dict)
+                and isinstance(pair[1], _SceneVote) and pair[1].get("action") == "delegate"
+                and not self.group and time.perf_counter() - started < .15 and self.active()):
+            # The catalog vote contains no device data. Only the interrupted
+            # read may be replaced. Never repeat a decision or a command.
+            costs["followup_interrupted"] = 1
+            if not self.stop.wait(.045) and self.active() and not getattr(self.control, "drain_requested", False):
+                current = _checked_request(context, actor, thread, self.message, self.ref, reading_during=prior)
+                if (current and current[0].model is request.model and current[1] == policy
+                        and _history_read_mode(policy, notice_only=True) and self.active()
+                        and not getattr(self.control, "drain_requested", False) and time.perf_counter() - started < .21):
+                    costs["followup_first_read_ms"] = costs["room_read"]
+                    fresh = timed_call(costs, "room_read", read_status, policy, room=True, room_properties=True,
+                                       followup_probe=True, recovery_probe=True)
+                    pair = fresh, pair[1]
+                    costs["followup_recovered"] = int(isinstance(fresh, dict))
         return request, pair, costs, started, time.perf_counter()
 
     def bind(self, state, runtime):
@@ -5226,6 +5254,10 @@ class _FollowupRead:
         # Its room_read and scene_catalog still describe the observation actually used.
         if not isinstance(pair[0], dict):
             timings["followup_discarded_ms"] = round(1000 * (ready - start))
+            if costs.get("followup_interrupted"):
+                timings["followup_interrupted"] = 1
+                if "followup_recovered" in costs:
+                    timings["followup_recovered"] = costs["followup_recovered"]
             if costs.get("followup_probe_timeout"):
                 timings["followup_probe_timeout"] = 1
             return None
