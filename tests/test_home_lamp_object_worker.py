@@ -206,6 +206,15 @@ def test_joint_ballot_requires_named_review_and_keeps_the_base_profile_unchanged
     with pytest.raises(ValueError, match="require packed columns"):
         launch(**packed, gb10_direct_inputs=True)
     direct = launch(**packed, gb10_packed_columns=True, gb10_direct_inputs=True)
+    options = dict(packed, gb10_packed_columns=True, gb10_direct_inputs=True)
+    assert launch(**options, gb10_folded_chunks=False) == direct
+    with pytest.raises(ValueError, match="direct inputs"):
+        launch(**packed, gb10_packed_columns=True, gb10_folded_chunks=True)
+    with pytest.raises(ValueError, match="booleans"):
+        launch(**options, gb10_folded_chunks=1)
+    folded = launch(**options, gb10_folded_chunks=True)
+    folded.remove("--gb10-folded-chunks")
+    assert folded == direct
     direct.remove("--gb10-direct-inputs")
     assert direct == accelerated
     helper, = [x for x in accelerated if "home_gb10_pack.py" in x]

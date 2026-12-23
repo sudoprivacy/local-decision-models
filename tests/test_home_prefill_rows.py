@@ -96,6 +96,12 @@ class PrefillRowsTest(unittest.TestCase):
                     self.assertTrue(torch.equal(left.view(torch.int32), right.view(torch.int32)))
 
     def test_direct_graph_overwrites_padding_and_preserves_prior_output(self):
+        self._check_direct_graph(folded=False)
+
+    def test_folded_graph_overwrites_padding_and_preserves_prior_output(self):
+        self._check_direct_graph(folded=True)
+
+    def _check_direct_graph(self, *, folded):
         import sys
         from pathlib import Path
         from unittest.mock import patch
@@ -107,7 +113,9 @@ class PrefillRowsTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "require packed columns"):
                 self.prefill._fixed_graphs(self.rows, device, packed_columns=False, direct=True)
             with patch.object(sys, "path", [str(Path(self.prefill.__file__).parent), *sys.path]):
-                graphs = self.prefill._fixed_graphs(self.rows, device, packed_columns=True, direct=True)
+                graphs = self.prefill._fixed_graphs(self.rows, device, packed_columns=True,
+                                                    direct=True, folded=folded)
+            self.assertEqual(graphs.folded is not None, folded)
             self.assertFalse(callable(graphs.packer))
             for batch, padded in graphs.shapes:
                 prior = None
@@ -133,6 +141,64 @@ class PrefillRowsTest(unittest.TestCase):
                 self.assertIsNone(graphs.run((q, k, wrong_stride, *args[3:])))
                 with torch.cuda.stream(torch.cuda.Stream()):
                     self.assertIsNone(graphs.run(args))
+
+    def test_folded_chunk_intermediates_match_fp32_reference(self):
+        torch = self.torch
+        folded = self.prefill._FoldedChunks(self.rows.cupy)
+        gen = torch.Generator(device="cuda").manual_seed(3240)
+
+        def noise(shape):
+            return torch.randn(shape, generator=gen, device="cuda", dtype=torch.float32)
+
+        with torch.inference_mode():
+            mask = torch.ones(64, 64, device="cuda", dtype=torch.bool).triu_()
+            for batch, length in self.prefill._ChunkGraphs.shapes:
+                shape = batch, 32, length // 64, 64, 64
+                decay = noise(shape).abs_().neg_().exp_().tril_()
+                for scale in (0.04, 1e-38):
+                    attn = noise(shape).mul_(scale)
+                    attn[..., ::4] = 0
+                    expected = attn.clone().mul_(decay).masked_fill_(mask, 0).neg_()
+                    self.rows(expected)
+                    expected.diagonal(dim1=-2, dim2=-1).fill_(1)
+                    folded.update_rows(attn, decay)
+                    self.assertTrue(torch.equal(attn.view(torch.int32), expected.view(torch.int32)))
+                state = noise((batch, 32, 128, 128))
+                change = noise(state.shape)
+                factor = noise((batch, 32, 1, 1)).abs_().neg_().exp_()
+                expected = state * factor + change
+                actual = folded.update_state(state, factor, change)
+                self.assertTrue(torch.equal(actual.view(torch.int32), expected.view(torch.int32)))
+                x = [noise((batch, 32, length, 128)).mul_(0.065) for _ in range(4)]
+                g = noise((batch, 32, length)).abs_().neg_()
+                args = self.rows, *x, g, length, torch.float32, 64
+                ref, _ = self.prefill._finish_chunks(*args, packed=True)
+                out, _ = self.prefill._finish_chunks(*args, packed=True, folded=folded)
+                self.assertTrue(torch.equal(out.view(torch.int32), ref.view(torch.int32)))
+
+    def test_folded_chunk_contract_and_startup_mismatch(self):
+        import sys
+        from pathlib import Path
+        from unittest.mock import patch
+
+        torch = self.torch
+        device = torch.device("cuda", 0)
+        with torch.inference_mode(), patch.object(sys, "path", [str(Path(self.prefill.__file__).parent), *sys.path]):
+            with self.assertRaisesRegex(ValueError, "direct inputs"):
+                self.prefill._fixed_graphs(self.rows, device, packed_columns=True, folded=True)
+            folded = self.prefill._FoldedChunks(self.rows.cupy)
+            dummy = torch.ones((1, 32, 64, 64), device=device)
+            with self.assertRaisesRegex(ValueError, "chunk buffer"):
+                folded.update_rows(dummy.transpose(-1, -2), dummy)
+            with self.assertRaisesRegex(ValueError, "decay per"):
+                folded.update_state(dummy, dummy, dummy)
+            with self.assertRaisesRegex(ValueError, "independent direct"):
+                self.prefill._finish_chunks(self.rows, dummy, dummy, dummy, dummy, dummy[..., 0],
+                                            64, torch.float32, 64, packed=True, output_final_state=True,
+                                            folded=folded)
+            with patch.object(self.prefill._FoldedChunks, "update_rows", lambda self, attn, decay: attn.zero_()):
+                with self.assertRaisesRegex(ValueError, "startup comparison failed"):
+                    self.prefill._fixed_graphs(self.rows, device, packed_columns=True, direct=True, folded=True)
 
     def test_packed_graph_retains_table_and_clears_shorter_inputs(self):
         import gc

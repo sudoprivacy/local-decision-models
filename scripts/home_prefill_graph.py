@@ -130,14 +130,24 @@ _COLUMN_KERNEL = r"""
 // coefficients and its own previously updated values. Preserve every FP32
 // product and the four-accumulator sum, including terms above the diagonal.
 // Unrolling lets NVRTC place the column in registers on the pinned GB10.
+#ifdef FOLD_DECAY
+extern "C" __global__ void update_chunk_rows(float* matrices, const float* decay) {
+#else
 extern "C" __global__ void update_chunk_rows(float* matrices) {
+#endif
     const int col=threadIdx.x;
     float *matrix=matrices + static_cast<size_t>(blockIdx.x)*4096;
     __shared__ float orig[64][64];
     float work[64];
     #pragma unroll
     for(int i=0;i<64;++i) {
+#ifdef FOLD_DECAY
+        // Match masked_fill_(..., 0).neg_() including the sign of zero.
+        float val=col<i ? -__fmul_rn(matrix[64*i+col],
+            decay[static_cast<size_t>(blockIdx.x)*4096+64*i+col]) : -0.0f;
+#else
         float val=matrix[64*i+col];
+#endif
         orig[i][col]=val;
         work[i]=val;
     }
@@ -161,9 +171,67 @@ extern "C" __global__ void update_chunk_rows(float* matrices) {
         if(col < i) work[i]=__fadd_rn(orig[i][col],delta);
     }
     #pragma unroll
+#ifdef FOLD_DECAY
+    for(int i=0;i<64;++i) matrix[i*64+col]=(i==col ? 1.0f : work[i]);
+#else
     for(int i=1;i<64;++i) matrix[i*64+col]=work[i];
+#endif
 }
 """
+
+
+_STATE_KERNEL = r"""
+extern "C" __global__ void change_state(float* change, const float* previous, const float* decay) {
+    const int idx=blockIdx.x*blockDim.x+threadIdx.x;
+    // Match the separate FP32 multiply and add in the reference recurrence.
+    change[idx]=__fadd_rn(__fmul_rn(previous[idx],decay[idx/16384]),change[idx]);
+}
+"""
+
+
+class _FoldedChunks:
+    """Capture-only operations on the five fixed direct-input shapes."""
+
+    def __init__(self, cupy):
+        self.cupy = cupy
+        self.columns = cupy.RawKernel(_COLUMN_KERNEL, "update_chunk_rows",
+                                      options=("--std=c++17", "-DFOLD_DECAY"))
+        self.state = cupy.RawKernel(_STATE_KERNEL, "change_state", options=("--std=c++17",))
+
+    def _launch(self, kernel, threads, elements_per_block, *tensors):
+        device = tensors[0].device
+        count = tensors[0].numel()
+        if (device.type != "cuda" or not 0 < count < 2**31 or count % elements_per_block
+                or any(t.device != device or t.dtype != torch.float32 or not t.is_contiguous()
+                       for t in tensors)):
+            raise ValueError("Unexpected GB10 chunk buffer")
+        cupy = self.cupy
+        with cupy.cuda.Device(device.index):
+            stream = cupy.cuda.Stream.from_external(torch.cuda.current_stream(device))
+            with stream:
+                arrays = tuple(cupy.asarray(t.detach()) for t in tensors)
+                if any(a.data.ptr != t.data_ptr() for a, t in zip(arrays, tensors, strict=True)):
+                    raise RuntimeError("Expected zero-copy GB10 chunk buffers")
+                kernel((count // elements_per_block,), (threads,), arrays, stream=stream)
+
+    def update_rows(self, attn, decay):
+        if attn.shape != decay.shape or attn.shape[-2:] != (64, 64):
+            raise ValueError("Expected matching 64 by 64 decay and attention matrices")
+        self._launch(self.columns, 64, 4096, attn, decay)
+
+    def update_state(self, previous, decay, change):
+        if (change.shape != previous.shape or change.shape[-2:] != (128, 128)
+                or decay.shape != (*change.shape[:-2], 1, 1)):
+            raise ValueError("Expected one decay per 128 by 128 state")
+        self._launch(self.state, 256, 256, change, previous, decay)
+        return change
+
+
+def _accumulate(value, left, right, sign):
+    # Collapse only the batch/head axes. baddbmm applies the sign and
+    # residual in its epilogue, without overwriting any incoming tensor.
+    return torch.baddbmm(value.flatten(0, 1), left.flatten(0, 1), right.flatten(0, 1),
+                         alpha=sign).view(value.shape)
 
 
 def _row_update_for_device(device, *, columns=False):
@@ -205,9 +273,12 @@ class _ChunkGraphs:
 
     shapes = ((1, 192), (1, 128), (2, 256), (2, 128), (3, 128))
 
-    def __init__(self, rows, device, *, packer=None, direct=False):
+    def __init__(self, rows, device, *, packer=None, direct=False, folded=False):
         if not isinstance(rows, _FusedRowUpdate):
             raise ValueError("Paired prefill requires the checked GB10 kernel")
+        if folded and (not direct or packer is None):
+            raise ValueError("Folded GB10 chunks require direct inputs")
+        self.folded = _FoldedChunks(rows.cupy) if folded else None
         # CUDA records raw pointers, so the table and kernel must outlive every replay.
         self.packer = packer
         self.direct = direct
@@ -233,7 +304,8 @@ class _ChunkGraphs:
 
         def compute():
             if self.direct:
-                return _finish_chunks(rows, *static, length, torch.bfloat16, 64, packed=True)[0]
+                return _finish_chunks(rows, *static, length, torch.bfloat16, 64,
+                                      packed=True, folded=self.folded)[0]
             return _graph_prefill(rows, *static, use_qk_l2norm_in_kernel=True, packer=self.packer)[0]
 
         with torch.cuda.stream(side):
@@ -249,6 +321,19 @@ class _ChunkGraphs:
             finally:
                 graph.capture_end()
         self.stream.wait_stream(side)
+        if self.folded is not None:
+            # Validate the actual captured graph including the strided batch
+            # views. Use a private generator so model RNG state is unaffected.
+            gen = torch.Generator(device=device).manual_seed(3239 + length + batch)
+            for tensor in static[:-1]:
+                tensor.normal_(std=0.065, generator=gen)
+            static[-1].uniform_(-0.43, 0, generator=gen)
+            expected = _finish_chunks(rows, *static, length, torch.bfloat16, 64, packed=True)[0]
+            graph.replay()
+            if not torch.equal(output.view(torch.int16), expected.view(torch.int16)):
+                raise ValueError("Folded GB10 graph startup comparison failed")
+            for tensor in static:
+                tensor.zero_()
         return static, graph, output
 
     def run(self, args):
@@ -362,7 +447,7 @@ def _graph_prefill(
 
 
 def _finish_chunks(update_rows, query, key, k_beta, v_beta, g, sequence_length, initial_dtype, chunk_size, *,
-                   packed, initial_state=None, output_final_state=False, prefix=None, prefix_layer=None):
+                   packed, initial_state=None, output_final_state=False, prefix=None, prefix_layer=None, folded=None):
     batch_size, num_heads, total_sequence_length, k_head_dim = key.shape
     v_head_dim = v_beta.shape[-1]
     # reshape to chunks
@@ -370,18 +455,24 @@ def _finish_chunks(update_rows, query, key, k_beta, v_beta, g, sequence_length, 
         x.reshape(x.shape[0], x.shape[1], -1, chunk_size, x.shape[-1]) for x in (query, key, k_beta, v_beta)
     ]
     g = g.reshape(g.shape[0], g.shape[1], -1, chunk_size)
-    mask = torch.triu(torch.ones(chunk_size, chunk_size, dtype=torch.bool, device=query.device), diagonal=0)
+    if folded is None:
+        mask = torch.triu(torch.ones(chunk_size, chunk_size, dtype=torch.bool, device=query.device), diagonal=0)
+    elif not packed or initial_state is not None or prefix is not None or output_final_state:
+        raise ValueError("Folded chunks require an independent direct prefill")
 
     # chunk decay
     g = g.cumsum(dim=-1)
     # Mask after exp. Above-diagonal values never enter a matrix product.
     decay_mask = (g.unsqueeze(-1) - g.unsqueeze(-2)).exp().tril()
     attn = k_beta @ key.transpose(-1, -2)
-    attn.mul_(decay_mask).masked_fill_(mask, 0).neg_()
-    update_rows(attn)
-    # Row updates only touch the strict lower triangle. The diagonal
-    # is zero, so restore the identity without another full allocation.
-    attn.diagonal(dim1=-2, dim2=-1).fill_(1)
+    if folded is None:
+        attn.mul_(decay_mask).masked_fill_(mask, 0).neg_()
+        update_rows(attn)
+        # Row updates only touch the strict lower triangle. The diagonal
+        # is zero, so restore the identity without another full allocation.
+        attn.diagonal(dim1=-2, dim2=-1).fill_(1)
+    else:
+        folded.update_rows(attn, decay_mask)
     value = attn @ v_beta
     # An uncached first chunk has no incoming contribution. Keep the absent
     # state implicit until a later chunk or prefix snapshot needs it.
@@ -413,10 +504,15 @@ def _finish_chunks(update_rows, query, key, k_beta, v_beta, g, sequence_length, 
                 keys = row_weights[:, :, i] @ (k_beta[:, :, i] * decay)
             else:
                 keys = k_cumdecay[:, :, i]
-            v_prime = keys @ last_recurrent_state
-            v_new = v_i - v_prime
-            attn_inter = (q_i * decay) @ last_recurrent_state
-            output = attn_inter + attn @ v_new
+            if folded is None:
+                v_prime = keys @ last_recurrent_state
+                v_new = v_i - v_prime
+                attn_inter = (q_i * decay) @ last_recurrent_state
+                output = attn_inter + attn @ v_new
+            else:
+                v_new = _accumulate(v_i, keys, last_recurrent_state, -1)
+                attn_inter = (q_i * decay) @ last_recurrent_state
+                output = _accumulate(attn_inter, attn, v_new, 1)
         # Cast straight into the final sequence-major layout, excluding padding.
         dest = core_attn_out[:, i * chunk_size:(i + 1) * chunk_size]
         dest.copy_(output.transpose(1, 2)[:, :dest.shape[1]])
@@ -427,6 +523,9 @@ def _finish_chunks(update_rows, query, key, k_beta, v_beta, g, sequence_length, 
         change = k_decay.transpose(-1, -2) @ v_new
         if last_recurrent_state is None:
             last_recurrent_state = change
+        elif folded is not None:
+            last_recurrent_state = folded.update_state(last_recurrent_state,
+                                                      g[:, :, i, -1, None, None].exp(), change)
         else:
             last_recurrent_state = last_recurrent_state * g[:, :, i, -1, None, None].exp() + change
 
@@ -436,7 +535,9 @@ def _finish_chunks(update_rows, query, key, k_beta, v_beta, g, sequence_length, 
     return core_attn_out, last_recurrent_state if output_final_state else None
 
 
-def _fixed_graphs(rows, device, *, packed_columns, direct=False):
+def _fixed_graphs(rows, device, *, packed_columns, direct=False, folded=False):
+    if folded and not direct:
+        raise ValueError("Folded GB10 chunks require direct inputs")
     if not packed_columns:
         if direct:
             raise ValueError("Direct inputs require packed columns")
@@ -447,10 +548,10 @@ def _fixed_graphs(rows, device, *, packed_columns, direct=False):
     if not isinstance(rows, _FusedRowUpdate) or not isinstance(accelerated, _FusedRowUpdate):
         raise ValueError("Packed prefill requires verified GB10 row and column kernels")
     factory = DirectInputs if direct else PackedInputs
-    return _ChunkGraphs(accelerated, device, packer=factory(accelerated.cupy, device), direct=direct)
+    return _ChunkGraphs(accelerated, device, packer=factory(accelerated.cupy, device), direct=direct, folded=folded)
 
 
-def enable_prefill_graph(model, *, paired=False, packed_columns=False, direct=False):
+def enable_prefill_graph(model, *, paired=False, packed_columns=False, direct=False, folded=False):
     """Install on the pinned fallback only. Leave other models and fast kernels alone."""
     digest = hashlib.sha256(inspect.getsource(torch_chunk_gated_delta_rule).encode()).hexdigest()
     layers = [m for m in model.modules() if isinstance(m, Qwen3_5GatedDeltaNet)]
@@ -462,9 +563,12 @@ def enable_prefill_graph(model, *, paired=False, packed_columns=False, direct=Fa
         raise ValueError("Packed columns require paired prefill")
     if direct and not packed_columns:
         raise ValueError("Direct inputs require packed columns")
+    if folded and not direct:
+        raise ValueError("Folded GB10 chunks require direct inputs")
     device = next(layers[0].parameters()).device
     update_rows = _row_update_for_device(device)
-    chunks = _fixed_graphs(update_rows, device, packed_columns=packed_columns, direct=direct) if paired else None
+    chunks = (_fixed_graphs(update_rows, device, packed_columns=packed_columns, direct=direct, folded=folded)
+              if paired else None)
     prefill = partial(_graph_prefill, update_rows, chunks=chunks)
     for layer in layers:
         layer.chunk_gated_delta_rule = prefill

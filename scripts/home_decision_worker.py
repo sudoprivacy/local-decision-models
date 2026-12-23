@@ -147,7 +147,7 @@ def review_flags(config):
             "reuse_early_layers", "reuse_staged_layers", "reuse_compact_layers", "reuse_layers_for_hour",
             "reuse_layers_for_eight_hours", "capture_repeated_layers", "joint_staged_family", "joint_whole_review",
             "gb10_direct_inputs", "reuse_scene_titles", "stage_group_purpose", "reuse_title_purpose",
-            "reuse_title_steps", "reuse_sixteen_entries")
+            "reuse_title_steps", "reuse_sixteen_entries", "gb10_folded_chunks")
     if not any(key in config for key in keys):
         return ["--batch-group-direction", "--defer-lamp-reference"] if legacy else []
     if "defer_group_reference" in config:
@@ -206,6 +206,8 @@ def review_flags(config):
         raise ValueError("Sixteen activation entries require compact checkpoints")
     if config.get("gb10_direct_inputs") and not config.get("gb10_packed_columns"):
         raise ValueError("Direct GB10 inputs require packed columns")
+    if config.get("gb10_folded_chunks") and not config.get("gb10_direct_inputs"):
+        raise ValueError("Folded GB10 chunks require direct inputs")
     if config.get("paired_prefill") and not (
             config.get("joint_gdn_inputs") and config.get("prefill_graph") is True and config.get("idle_seconds") == 0):
         raise ValueError("Paired prefill requires resident joint GDN and prefill graph scoring")
