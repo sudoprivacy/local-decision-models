@@ -14,7 +14,7 @@ import weakref
 from contextlib import ExitStack, contextmanager, nullcontext
 from functools import wraps
 from pathlib import Path
-from queue import Empty, Queue
+from queue import Empty, SimpleQueue
 
 _exclusive = threading.Lock()
 
@@ -728,7 +728,9 @@ def _combine(torch, block, original, adapted, left, right, roles, *, gdn_mask=No
 def _interleave(torch, blocks, roles, left, right, *, timeout, names=("member", "default"),
                 gdn_mask=None, paired_prefill=False, reuse=None):
     """The calling thread owns the first head. Release it only after restoring that head."""
-    submit, ready = Queue(), Queue()
+    # Each channel has one producer and one consumer. The next layer waits
+    # for its reply, so we need neither capacity tracking nor task accounting.
+    submit, ready = SimpleQueue(), SimpleQueue()
     owner = threading.current_thread()
     stream = torch.cuda.current_stream()
     stopped = threading.Event()
@@ -758,6 +760,7 @@ def _interleave(torch, blocks, roles, left, right, *, timeout, names=("member", 
             ready.put(None)
 
     worker = threading.Thread(target=work, name="lamp-direction")
+    positions = [0, 0]
 
     def layer(index, block):
         original = block.forward
@@ -767,9 +770,16 @@ def _interleave(torch, blocks, roles, left, right, *, timeout, names=("member", 
             nonlocal completed
             if torch.is_grad_enabled() or torch.cuda.current_stream() != stream or stopped.is_set():
                 raise RuntimeError("expected inference on the request stream")
-            if threading.current_thread() is owner:
-                if completed != index:
-                    raise RuntimeError("unexpected member layer")
+            current = threading.current_thread()
+            if current is not owner and current is not worker:
+                raise RuntimeError("foreign model call")
+            slot = int(current is worker)
+            if positions[slot] != index:
+                raise RuntimeError("mismatched layer order" if slot else "unexpected member layer")
+            positions[slot] += 1
+            if reuse is not None and reuse.passthrough(index):
+                return x
+            if current is owner:
                 submit.put((index, x, kw))
                 if index == 0:
                     worker.start()
@@ -781,10 +791,8 @@ def _interleave(torch, blocks, roles, left, right, *, timeout, names=("member", 
                     if errors or len(result) != 1:
                         raise RuntimeError("missing direction readout")
                 return hidden
-            if threading.current_thread() is not worker:
-                raise RuntimeError("foreign model call")
             expected, hidden, params = wait(submit)
-            if index != expected or index != completed:
+            if index != expected:
                 raise RuntimeError("mismatched layer order")
             both = reuse.previous(index, ((hidden, params), (x, kw))) if reuse is not None else None
             if both is None:
@@ -793,7 +801,7 @@ def _interleave(torch, blocks, roles, left, right, *, timeout, names=("member", 
                 if reuse is not None:
                     reuse.capture(index, both)
             a, b = both
-            completed += 1
+            completed = index + 1
             ready.put(a)
             return b
 
@@ -850,8 +858,34 @@ def _second_readout(torch, adapters, first, second):
             raise
 
 
+def _adapter_check():
+    """Avoid AttributeError on plain torch modules. Never cache a module's adapter state."""
+    from torch.nn import Module
+
+    ordinary = {}
+
+    def has_adapter(module):
+        cls = type(module)
+        simple = ordinary.get(cls)
+        if simple is None:
+            # PEFT wrappers may forward missing attributes to the base layer.
+            # Descriptors and custom lookup must still run on every visit.
+            simple = (type(cls) is type and cls.__getattribute__ is object.__getattribute__
+                      and getattr(cls, "__getattr__", None) is Module.__getattr__
+                      and not any("lora_A" in parent.__dict__ for parent in cls.__mro__))
+            ordinary[cls] = simple
+        if not simple:
+            return hasattr(module, "lora_A")
+        values = module.__dict__
+        return ("lora_A" in values or "lora_A" in values["_modules"]
+                or "lora_A" in values["_parameters"] or "lora_A" in values["_buffers"])
+
+    return has_adapter
+
+
 def _paired_layers(model, blocks, first_role, second_role, *, observed=None):
     """Validate all adapters on each call without scanning every layer twice."""
+    has_adapter = _adapter_check()
     roles = []
     inspected = set()
     for block in blocks:
@@ -860,10 +894,10 @@ def _paired_layers(model, blocks, first_role, second_role, *, observed=None):
         for _, module in block.named_modules(memo=members):
             if observed is not None:
                 observed.append(module)
-            if hasattr(module, "lora_A"):
+            if has_adapter(module):
                 adapted.append(module)
         if (not adapted or any(first_role not in m.lora_A or second_role not in m.lora_A for m in adapted)
-                or any(hasattr(m, "lora_A") for m in block.mlp.modules())):
+                or any(has_adapter(m) for m in block.mlp.modules())):
             raise RuntimeError("incompatible layer adapters")
         roles.append(adapted)
         inspected.update(members)
@@ -874,7 +908,7 @@ def _paired_layers(model, blocks, first_role, second_role, *, observed=None):
     for _, module in model.named_modules(memo=inspected):
         if module in missing:
             missing.remove(module)
-        elif hasattr(module, "lora_A"):
+        elif has_adapter(module):
             raise RuntimeError("adapter outside paired decoder blocks")
     if missing:
         raise RuntimeError("detached paired decoder blocks")
@@ -1038,6 +1072,13 @@ class _LayerPass:
             else:
                 self.eligible = False
                 return
+
+    def passthrough(self, index):
+        """Only identity blocks between validated restores are independent of all other lanes."""
+        # Block zero validates every lane together. Always rendezvous again
+        # when cloning saved inputs, computing attribution or scoring a head.
+        return (self.found is not None and 0 < index < self.checkpoints[-1]
+                and index not in self.checkpoints and index - 1 not in self.checkpoints)
 
     def previous(self, index, lanes):
         if index == 0 and self.eligible and self.seen == self.expected:
@@ -1234,9 +1275,10 @@ def _interleave_check(torch, blocks, roles, mask, calls, *, timeout, reuse=None)
     """Park each Swift caller at its next block. Only one caller runs at a time."""
     stream = torch.cuda.current_stream()
     owner = threading.current_thread()
-    requests = [Queue(), Queue()]
-    replies = [Queue(), Queue()]
+    requests = [SimpleQueue(), SimpleQueue()]
+    replies = [SimpleQueue(), SimpleQueue()]
     parked = [None, None]
+    positions = [0, 0, 0]
     results = [None, None]
     errors = []
     checks = []
@@ -1272,12 +1314,17 @@ def _interleave_check(torch, blocks, roles, mask, calls, *, timeout, reuse=None)
             thread = threading.current_thread()
             if torch.is_grad_enabled() or torch.cuda.current_stream() != stream:
                 raise RuntimeError("expected inference on the request stream")
-            if thread in workers:
-                slot = workers.index(thread)
+            if thread is not owner and thread not in workers:
+                raise RuntimeError("unexpected family check layer")
+            slot = 2 if thread is owner else workers.index(thread)
+            if positions[slot] != index:
+                raise RuntimeError("unexpected family check layer")
+            positions[slot] += 1
+            if reuse is not None and reuse.passthrough(index):
+                return x
+            if thread is not owner:
                 requests[slot].put((index, x, kw))
                 return wait(replies[slot])
-            if thread is not owner or completed != index:
-                raise RuntimeError("unexpected family check layer")
             lanes = [(x, kw)]
             for slot, worker in enumerate(workers):
                 if index == 0:
@@ -1294,7 +1341,7 @@ def _interleave_check(torch, blocks, roles, mask, calls, *, timeout, reuse=None)
                 if reuse is not None:
                     reuse.capture(index, hidden)
             scoped, parked[0], parked[1] = hidden
-            completed += 1
+            completed = index + 1
             if completed == len(blocks):
                 # Each readout runs while the other two callers are parked.
                 for slot in (1, 0):

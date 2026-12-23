@@ -335,6 +335,72 @@ def test_reject_concurrent_or_adapted_mlp_before_swapping(torch_cpu):
     check_idle(layers, adapters)
 
 
+@pytest.mark.parametrize("location", ["attribute", "child", "buffer", "parameter"])
+def test_adapter_presence_rechecks_torch_registries_on_every_visit(torch_cpu, location):
+    nn = torch_cpu.nn
+    block = nn.Module()
+    check = joint._adapter_check()
+    assert not check(block)
+    if location == "attribute":
+        block.lora_A = None
+    elif location == "child":
+        block.lora_A = nn.ModuleDict()
+    elif location == "buffer":
+        block.register_buffer("lora_A", None)
+    else:
+        block.register_parameter("lora_A", None)
+    assert check(block) and hasattr(block, "lora_A")
+    del block.lora_A
+    assert not check(block)
+
+
+@pytest.mark.parametrize("lookup", ["class", "property", "getattr", "getattribute"])
+def test_adapter_presence_honors_wrappers_and_descriptors(torch_cpu, lookup):
+    class Wrapper(torch_cpu.nn.Module):
+        pass
+
+    def dynamic(module):
+        if not module.enabled:
+            raise AttributeError("inactive")
+        return module.enabled
+
+    if lookup == "property":
+        Wrapper.lora_A = property(dynamic)
+    elif lookup == "getattr":
+        def forwarded(self, name):
+            return dynamic(self) if name == "lora_A" else super(Wrapper, self).__getattr__(name)
+        Wrapper.__getattr__ = forwarded
+    elif lookup == "getattribute":
+        def intercepted(self, name):
+            return dynamic(self) if name == "lora_A" else object.__getattribute__(self, name)
+        Wrapper.__getattribute__ = intercepted
+    else:
+        Wrapper.lora_A = None
+
+    class Wrapped(Wrapper):
+        pass
+
+    obj = Wrapped()
+    check = joint._adapter_check()
+    for enabled in (False, True, False):
+        obj.enabled = enabled
+        assert check(obj) is hasattr(obj, "lora_A") is (enabled or lookup == "class")
+
+
+def test_adapter_validation_does_not_reuse_class_layout_across_calls(torch_cpu, monkeypatch):
+    engine, _, _, _, _, layers = tiny_model(torch_cpu)
+
+    class Child(torch_cpu.nn.Module):
+        pass
+
+    extra = Child()
+    engine.model.add_module("outside", extra)
+    joint._paired_layers(engine.model, layers, "member", "default")
+    monkeypatch.setattr(Child, "lora_A", {}, raising=False)
+    with pytest.raises(RuntimeError, match="outside"):
+        joint._paired_layers(engine.model, layers, "member", "default")
+
+
 @pytest.mark.parametrize("mutation", ["detached", "external", "incomplete", "adapted_mlp"])
 def test_paired_traversal_checks_attachment_and_adapters_again_after_a_good_call(torch_cpu, mutation):
     engine, adapters, left, right, score, layers = tiny_model(torch_cpu)
@@ -834,6 +900,87 @@ def reused_tiny(torch, *, staged=False, compact=False, one_hour=False, eight_hou
             check_idle(layers, adapters)
 
     return run, counts, values, calls, store, left, layers
+
+
+@pytest.mark.parametrize("compact,expected", [(False, [0, 14, 15, 22, 23, 30, 31]), (True, [0, 30, 31])])
+def test_paired_exact_hits_only_exchange_at_live_blocks_and_restores(torch_cpu, monkeypatch, compact, expected):
+    exchanges = []
+    previous = joint._LayerPass.previous
+
+    def probe(self, index, lanes):
+        exchanges.append(index)
+        return previous(self, index, lanes)
+
+    monkeypatch.setattr(joint._LayerPass, "previous", probe)
+    run, _, keys, _, _, _, _ = reused_tiny(torch_cpu, staged=True, compact=compact)
+    first = run()
+    assert exchanges == list(range(32))
+    exchanges.clear()
+    assert run() == first
+    assert exchanges == expected
+    exchanges.clear()
+    keys["token"] = 9
+    run()
+    assert exchanges == list(range(32))
+
+
+@pytest.mark.parametrize("bad_lane", [None, 0, 1, 2])
+def test_cached_group_keeps_each_lane_in_order_and_releases_workers(torch_cpu, monkeypatch, bad_lane):
+    torch = torch_cpu
+    engine, adapters, _, _, score, layers = tiny_model(torch)
+    adapters.select("default")
+    adapters.gdn_mask = object()
+    adapters.paired_prefill = True
+    scorer = SimpleNamespace(engine=engine, room_adapters=adapters)
+    root = engine.model.get_base_model()
+
+    class Input(torch.nn.Module):
+        def forward(self, **kwargs):
+            pass
+
+    root.model = Input()
+    root.model.language_model = SimpleNamespace(layers=layers)
+    adapters.layer_reuse = joint.LayerReuse(engine.model, staged=True, compact=True)
+    rows = [3, 5, 11, 7]
+    expected = score(engine, rows)[0]
+    calls, exchanges = [], []
+    previous = joint._LayerPass.previous
+
+    def probe(self, index, lanes):
+        exchanges.append(index)
+        return previous(self, index, lanes)
+
+    def combine(runtime, block, roles, lanes, mask, checks):
+        calls.append(block.i)
+        return [type(block).forward(block, x, **params) for x, params in lanes]
+
+    def trace(current, batch):
+        with torch.inference_mode():
+            root.model(input_ids=torch.tensor([batch]))
+            if fail and batch == (rows[:1], rows[1:3], rows[3:])[bad_lane]:
+                x = layers[0](torch.tensor(batch, dtype=torch.float32).reshape(-1, 1, 1), offset=2)
+                layers[2](x, offset=2)
+                pytest.fail("an out-of-order passthrough was accepted")
+        return score(current, batch)
+
+    monkeypatch.setattr(joint._LayerPass, "previous", probe)
+    monkeypatch.setattr(joint, "_check_block", combine)
+    fail = False
+    assert joint._score_checked_scope(scorer, rows, trace)[0] == expected
+    assert calls == exchanges == list(range(32))
+    if bad_lane is not None:
+        fail = True
+        with pytest.raises(RuntimeError, match="family check"):
+            joint._score_checked_scope(scorer, rows, trace)
+        assert not joint._exclusive.locked()
+        assert not any(t.name in ("lamp-family", "lamp-check") for t in threading.enumerate())
+        assert all("forward" not in vars(layer) for layer in layers)
+        fail = False
+    calls.clear()
+    exchanges.clear()
+    assert joint._score_checked_scope(scorer, rows, trace)[0] == expected
+    assert calls == [31] and exchanges == [0, 30, 31]
+    assert not root.model._forward_pre_hooks
 
 
 def test_reuse_runs_both_scoring_heads_and_all_attribution_layers(torch_cpu):
