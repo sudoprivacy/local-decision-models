@@ -17,6 +17,7 @@ SUPPORTED_FIELD_RELEASES = {SINGLE_LAMP_RELEASE, NAMED_LAMP_RELEASE}
 
 
 _PARTIAL = object()
+_SAMPLE = object()
 
 
 class NativeFieldProcess:
@@ -71,13 +72,15 @@ class NativeFieldProcess:
         self.io.shutdown(wait=True)
 
     @staticmethod
-    def reply(process, marker=None, *, partial_marker=None):
+    def reply(process, marker=None, *, partial_marker=None, sample_marker=None):
         line = process.stdout.readline(131073)
         if len(line) > 131072 or not line.endswith(b"\n"):
             raise ValueError("Missing native field receipt")
         data = json.loads(line)
         if marker is not None and data == {"power_ack": marker}:
             return None
+        if sample_marker is not None and data == {"power_sample": sample_marker}:
+            return _SAMPLE
         if partial_marker is not None and data == {"group_partial": partial_marker}:
             return _PARTIAL
         if not isinstance(data, list) or len(data) != 3:
@@ -159,7 +162,7 @@ class NativeFieldProcess:
                     self._hint_done = None
 
     def run_command(self, command, *, input, capture_output, timeout, on_power_ack=None, gateway_probe=None,
-                    checked_lamp=None, checked_group=None, on_group_partial=None):
+                    checked_lamp=None, checked_group=None, on_group_partial=None, on_power_sample=None):
         # A concurrent turn may use its original process *before* dispatch.
         # A dispatched operation is never retried after a missing reply.
         deadline = time.monotonic() + timeout if checked_group is not None else None
@@ -196,11 +199,19 @@ class NativeFieldProcess:
             observes_power = args[-5:-4] == ["set-power"] or (len(args) == 3 and args[0] == "set-group-power")
             if on_power_ack is not None and observes_power and self.cli[-1] == NAMED_LAMP_RELEASE:
                 marker = payload["observe_power"] = secrets.token_hex(16)
+            if on_power_sample is not None:
+                if marker is None or not isinstance(checked_lamp, dict) or "baseline" not in checked_lamp:
+                    raise ValueError("Lamp sample requires an observed signed baseline")
+                payload["observe_sample"] = True
             if on_group_partial is not None:
                 if marker is None or checked_group is None:
                     raise ValueError("Member progress requires an observed signed group")
                 payload["observe_partial"] = True
             frame = json.dumps(payload, ensure_ascii=checked_group is None).encode() + b"\n"
+            if len(frame) > 8192 and "observe_sample" in payload:
+                del payload["observe_sample"]
+                on_power_sample = None
+                frame = json.dumps(payload).encode() + b"\n"
             if len(frame) > 8192 and "observe_partial" in payload:
                 # Optional progress must never displace a previously valid frame.
                 del payload["observe_partial"]
@@ -220,17 +231,18 @@ class NativeFieldProcess:
                     # Only this signed group may yield one intermediate observation.
                     # Drain the original pipe, keeping the original deadline and send.
                     partial_marker = marker if on_group_partial is not None else None
-                    final = self.io.submit(self.reply, self.process, partial_marker=partial_marker)
+                    final = self.io.submit(self.reply, self.process, partial_marker=partial_marker,
+                                           sample_marker=marker if on_power_sample is not None else None)
                     try:
                         on_power_ack()
                     except Exception:
                         # Even a disconnected web client must drain the native reply.
                         pass
                     result = final.result(max(0, deadline - time.monotonic()))
-                    if result is _PARTIAL:
+                    if result is _PARTIAL or result is _SAMPLE:
                         final = self.io.submit(self.reply, self.process)
                         try:
-                            on_group_partial()
+                            (on_group_partial if result is _PARTIAL else on_power_sample)()
                         except Exception:
                             pass
                         result = final.result(max(0, deadline - time.monotonic()))

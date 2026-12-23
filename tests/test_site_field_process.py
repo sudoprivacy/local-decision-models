@@ -465,3 +465,57 @@ def test_group_partial_pipe_limits(monkeypatch, case):
             assert len(sent) == 8192 and "observe_partial" not in json.loads(sent)
         if case in ("too_early", "mismatch"):
             assert "partial" not in seen
+
+
+@pytest.mark.parametrize("case", ["ok", "absent", "duplicate", "too_early", "wrong", "broken", "limit", "no_baseline"])
+def test_power_sample_private_pipe(monkeypatch, case):
+    from io import BytesIO
+    from types import SimpleNamespace
+
+    import site_field_process as transport
+
+    marker = "b" * 32
+    monkeypatch.setattr(transport.secrets, "token_hex", lambda _: marker)
+    replies = [{"power_ack": marker}]
+    if case not in ("absent", "limit"):
+        replies.append({"power_sample": "old" if case == "wrong" else marker})
+    if case == "duplicate":
+        replies.append(replies[-1])
+    if case == "too_early":
+        replies.reverse()
+    replies.append([0, "finished", ""])
+    stream = BytesIO(b"".join(json.dumps(v).encode() + b"\n" for v in replies))
+    process = SimpleNamespace(stdin=BytesIO(), stdout=stream, poll=lambda: None)
+    worker = NativeFieldProcess(["fixture", transport.NAMED_LAMP_RELEASE], "config")
+    monkeypatch.setattr(worker, "start", lambda: setattr(worker, "process", process))
+    closed, seen = [], []
+    monkeypatch.setattr(worker, "close_process", lambda *, abort: closed.append(abort))
+    args = ["set-power", "off", "on", "test-message", "local"]
+    checked = {} if case == "no_baseline" else {"baseline": ""}
+    if case == "limit":
+        frame = dict(token="test", gateway_probe="probe", checked_args=args, checked_lamp=checked, observe_power=marker)
+        checked["baseline"] = "x" * (8191 - len(json.dumps(frame).encode()))
+
+    def sample():
+        seen.append("sample")
+        if case == "broken":
+            raise BrokenPipeError
+
+    def run():
+        return worker.run_command([*worker.cli, *args], input=b"test\n", capture_output=True, timeout=3,
+                                  gateway_probe="probe", checked_lamp=checked, on_power_ack=lambda: seen.append("ack"),
+                                  on_power_sample=sample)
+
+    with worker:
+        if case in ("duplicate", "too_early", "wrong", "no_baseline"):
+            with pytest.raises(ValueError):
+                run()
+            assert closed == ([] if case == "no_baseline" else [True])
+            assert seen.count("sample") == int(case == "duplicate")
+        else:
+            assert run().stdout == b"finished"
+            assert seen == (["ack"] if case in ("absent", "limit") else ["ack", "sample"])
+        sent = process.stdin.getvalue()
+        assert sent.count(b"\n") == int(case != "no_baseline")
+        if case == "limit":
+            assert len(sent) == 8192 and "observe_sample" not in json.loads(sent)

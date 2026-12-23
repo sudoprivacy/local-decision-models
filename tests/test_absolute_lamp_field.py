@@ -2446,6 +2446,61 @@ def test_single_power_trace_and_closure_durable_before_reply(baseline_bridge, mo
     assert gw.mock_commands_sent == 2
 
 
+@pytest.mark.parametrize("fault", ["none", "save", "brightness", "temperature"])
+def test_scene_sample_precedes_save_but_cannot_finish_turn(baseline_bridge, monkeypatch, fault):
+    import http.client
+    import threading
+
+    import site_lamp_turn as site
+
+    server, cfg, gw, _ = baseline_bridge
+    req, _ = baseline_request(cfg, gw, "scene-on", True)
+    original = gw.respond
+
+    def respond(request):
+        result = original(request)
+        if request["method"] == "gateway_set.prop" and fault in ("brightness", "temperature"):
+            gw.nodes[0]["params"]["l" if fault == "brightness" else "ct"] += -1 if fault == "brightness" else 100
+        return result
+
+    monkeypatch.setattr(gw, "respond", respond)
+    entered, release = threading.Event(), threading.Event()
+    save = site.PowerRecords.save
+
+    def hold(records):
+        entered.set()
+        if not release.wait(6) or fault == "save":
+            raise sqlite3.OperationalError("save unavailable")
+        save(records)
+
+    monkeypatch.setattr(site.PowerRecords, "save", hold)
+    headers = {"Authorization": "Bearer test-service", "Content-Type": "application/json",
+               "X-Office-Observe-Power": "1", "X-Office-Observe-Sample": "1"}
+    with contextlib.closing(http.client.HTTPConnection(*server.server_address, timeout=8)) as conn:
+        conn.request("POST", "/absolute-lamp-turn", json.dumps(req).encode(), headers)
+        response = conn.getresponse()
+        assert response.status == 200 and response.getheader("X-Office-Power-Ack") == "1"
+        assert response.getheader("Content-Type") == "application/x-ndjson"
+        try:
+            if fault in ("none", "save"):
+                assert response.readline(4097) == b'{"stage":"power_sample"}\n'
+                assert entered.wait(3)
+        finally:
+            release.set()
+        raw = response.read()
+        if fault == "save":
+            assert raw == b""
+        elif fault == "none":
+            receipt = json.loads(raw)
+            assert receipt["executed"] is receipt["power_after"] is True
+            conn.request("POST", "/absolute-lamp-turn", json.dumps(req).encode(), headers)
+            replay = conn.getresponse()
+            assert replay.getheader("X-Office-Power-Ack") is None and json.loads(replay.read()) == receipt
+        else:
+            assert b"power_sample" not in raw
+    assert gw.mock_commands_sent == 1
+
+
 def post_power(server, body):
     status, ack, raw = _post_power_raw(server, body)
     return status, ack, json.loads(raw) if status == 200 else {}

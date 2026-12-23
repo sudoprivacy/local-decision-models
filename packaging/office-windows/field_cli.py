@@ -247,7 +247,7 @@ def probe_during_names(registration, scope):
 def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_ack_reader=None, late_scope=None,
         on_power_ack=None, final_check=None, final_monitor=None, reserve_stream=None, final_seed=None,
         check_name=None, baseline=None, check_group=None, group_cadence=None, ordered_group=False,
-        group_baseline=None, on_group_partial=None, joint_room=None):
+        group_baseline=None, on_group_partial=None, joint_room=None, on_power_sample=None):
     if baseline is not None:
         if (check_name is None or final_monitor is None or final_check is None or group_enrolled is None
                 or args[-5:-4] != ["set-power"] or args[-4] == args[-3]):
@@ -480,6 +480,21 @@ def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_a
         return before
 
     def read_after_ack(reader, policy):
+        acknowledged = pending is not None and pending[0] == policy.node_id
+        value = poll_lamp(reader, policy)
+        # Only wake a second, independent reader. Native confirmation and
+        # both ledgers still determine whether the scene can finish.
+        if (on_power_sample is not None and acknowledged and absolute and baseline is not None
+                and before is not None and command[1] != command[2] and value is not None
+                and value.power is (command[2] == "on") and value.power is not before.power
+                and value.brightness == before.brightness and value.color_temperature == before.color_temperature):
+            try:
+                on_power_sample()
+            except (OSError, ValueError):
+                pass
+        return value
+
+    def poll_lamp(reader, policy):
         nonlocal before, pending
         acknowledged = pending is not None and pending[0] == policy.node_id
         # The opted-in office mesh echoed the previous state on both early
@@ -781,6 +796,11 @@ def serve(field, archive, expected, registration):
 
                 check_group = group_baseline = joint_room = None
                 enrolled = active
+                report_sample = "observe_sample" in request
+                if report_sample and ("observe_power" not in request or request.pop("observe_sample") is not True
+                                      or not isinstance(request.get("checked_lamp"), dict)
+                                      or "baseline" not in request["checked_lamp"]):
+                    return 1
                 report_partial = "observe_partial" in request
                 if report_partial and ("checked_group" not in request or "observe_power" not in request
                                        or request.pop("observe_partial") is not True):
@@ -851,6 +871,9 @@ def serve(field, archive, expected, registration):
                         def emit_ack():
                             print(json.dumps({"power_ack": request["observe_power"]}), file=pipe, flush=True)
 
+                        def emit_sample():
+                            print(json.dumps({"power_sample": request["observe_power"]}), file=pipe, flush=True)
+
                         def emit_partial():
                             print(json.dumps({"group_partial": request["observe_power"]}), file=pipe, flush=True)
 
@@ -883,6 +906,7 @@ def serve(field, archive, expected, registration):
                                        final_check=check, final_monitor=probe, final_seed=final_seed,
                                        after_ack_reader=LampReadback if named else None,
                                        late_scope=late_scope,
+                                       on_power_sample=emit_sample if report_sample else None,
                                        on_power_ack=emit_ack if named and "observe_power" in request else None)
                     finally:
                         sys.stdin = incoming

@@ -711,7 +711,7 @@ class LampObservation:
         return self.read(target)
 
 
-def power_handlers(worker, read, on_ack, *, identity=None, message=None, active=None, records=None):
+def power_handlers(worker, read, on_ack, *, identity=None, message=None, active=None, records=None, on_sample=None):
     """Bind the private probe to this invocation, never to the HTTP request body."""
     probe = finished = checked = None
     elapsed = {}
@@ -765,6 +765,8 @@ def power_handlers(worker, read, on_ack, *, identity=None, message=None, active=
                 elapsed["to_worker"] = round(1000 * (time.perf_counter() - finished))
             if checked is not None:
                 kwargs["checked_lamp"] = checked
+                if on_sample is not None and "baseline" in checked:
+                    kwargs["on_power_sample"] = on_sample
             return worker.run_command(*cmd, **kwargs, on_power_ack=on_ack, gateway_probe=probe)
 
         return device(local, *args, run_command=run, preflight_ms=elapsed, records=records)
@@ -1091,7 +1093,7 @@ class Handler(BaseHTTPRequestHandler):
         self._ack_started = True
         self.close_connection = True
         self.send_response(200)
-        if getattr(self, "_observe_partial", False):
+        if getattr(self, "_observe_partial", False) or getattr(self, "_observe_sample", False):
             self.send_header("Content-Type", "application/x-ndjson")
         else:
             self.send_header("Content-Type", "application/json")
@@ -1099,6 +1101,11 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Office-Power-Ack", "1")
         self.end_headers()
         self.wfile.flush()
+
+    def _power_sample(self):
+        if getattr(self, "_ack_started", False) and self._observe_sample:
+            self.wfile.write(b'{"stage":"power_sample"}\n')
+            self.wfile.flush()
 
     def _group_partial(self):
         if getattr(self, "_ack_started", False) and self._observe_partial:
@@ -1253,8 +1260,10 @@ class Handler(BaseHTTPRequestHandler):
                     read = getattr(self.server, "read_named_lamps", None)
                     ack = self._power_ack if self.headers.get("X-Office-Observe-Power") == "1" else None
                     if worker is not None and read is not None and self.server.environment == "office":
+                        self._observe_sample = ack is not None and self.headers.get("X-Office-Observe-Sample") == "1"
                         call_device, read = power_handlers(
                             worker, read, ack, identity=getattr(self.server, "power_identity", None), records=records,
+                            on_sample=self._power_sample if self._observe_sample else None,
                             message=request.get("message") if isinstance(request, dict) else None, active=still_enrolled)
                     elif worker is not None and ack is not None:
                         call_device = partial(device, run_command=partial(worker.run_command, on_power_ack=ack),
@@ -1281,7 +1290,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_error(400)
         body = json.dumps(result).encode()
         if getattr(self, "_ack_started", False):
-            if getattr(self, "_observe_partial", False):
+            if getattr(self, "_observe_partial", False) or getattr(self, "_observe_sample", False):
                 body += b"\n"
             self.wfile.write(body)
             return
