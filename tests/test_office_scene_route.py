@@ -84,6 +84,7 @@ def employee_room(site, tmp_path, monkeypatch, request):
     control.sample_time = lambda: datetime.now(UTC).isoformat()
     control.on_write = None
     control.observe_power = []
+    control.stream_lamp = None
     control.lamp_requests = []
     control.on_contact = None
 
@@ -207,6 +208,9 @@ def employee_room(site, tmp_path, monkeypatch, request):
         def do_POST(self):
             assert self.headers["Authorization"] == "Bearer " + token
             reply = field(self.path, json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+            if self.path == "/absolute-lamp-turn" and control.stream_lamp is not None:
+                control.stream_lamp(self, reply)
+                return
             encoded = json.dumps(reply).encode()
             self.send_response(200)
             self.send_header("Content-Length", str(len(encoded)))
@@ -226,7 +230,8 @@ def employee_room(site, tmp_path, monkeypatch, request):
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
     binding = tmp_path / "binding.json"
     monkeypatch.setenv("MOSSWORK_LAMP_BINDING", str(binding))
-    server_class = ThreadingHTTPServer if independent_contacts else HTTPServer
+    threaded = independent_contacts or getattr(request, "param", None) == "sample"
+    server_class = ThreadingHTTPServer if threaded else HTTPServer
     with server_class(("127.0.0.1", 0), Handler) as server:
         port = server.server_port
         policy.update(port=port, status=dict(host="127.0.0.1", port=port, service_key=token))
@@ -914,6 +919,87 @@ def direct_fixture(room):
     }
     room.binding.write_text(json.dumps(policy))
     return policy, dict(scene_id=entry["id"], plan_revision=entry["revision"], description=entry["description"])
+
+
+@pytest.mark.parametrize("employee_room", ["sample"], indirect=True)
+@pytest.mark.parametrize("case", ["ok", "old", "absent", "wrong", "lost", "wrong_child", "duplicate", "drift",
+                                  "no_ack", "stale", "disabled", "drain", "no_thread"])
+def test_scene_overlaps_only_verified_lamp_readback(employee_room, monkeypatch, case):
+    from hashlib import sha256
+    from threading import Event
+
+    import employee_scene_plugin as app
+
+    room = employee_room
+    policy, _ = direct_fixture(room)
+    monkeypatch.setattr(app, "_identity_enabled", lambda _: True)
+    monkeypatch.setattr(app, "_start_identity", lambda *args: None)
+    digest = sha256(json.dumps(policy, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    if case != "disabled":
+        room.binding.with_name("office-lamp-baseline.txt").write_text("baseline-v1 " + digest)
+    for label, row in room.rows.items():
+        state = row["state"]
+        if "power" in state:
+            state.update(power=label == "device-3", color_temperature_kelvin=4100)
+        if "channel_power" in state:
+            state["channel_power"] = dict.fromkeys(state["channel_power"], False)
+    room.rows["device-5"]["state"].update(position_percent=50, target_position_percent=50)
+    room.drift = case == "drift"
+    read = Event()
+    before_final, requested, stamps = [], [], []
+    marker = b'{"stage":"power_sample"}\n'
+    overlap = case in ("ok", "lost", "wrong_child", "duplicate", "drift", "stale")
+
+    def sampled():
+        if room.writes:
+            read.set()
+        stamps.append(stamps[0] if case == "stale" and len(stamps) == 2 else datetime.now(UTC).isoformat())
+        return stamps[-1]
+
+    def stream(handler, reply):
+        requested.append(handler.headers.get("X-Office-Observe-Sample"))
+        handler.send_response(200)
+        handler.send_header("Content-Type", "application/json" if case == "old" else "application/x-ndjson")
+        if case != "no_ack":
+            handler.send_header("X-Office-Power-Ack", "1")
+        handler.end_headers()
+        if case not in ("old", "absent", "disabled", "drain"):
+            handler.wfile.write(marker if case != "wrong" else b'{"stage":"unknown"}\n')
+            handler.wfile.flush()
+        before_final.append(read.wait(4) if overlap else read.is_set())
+        if case == "lost":
+            return
+        if case == "wrong_child":
+            reply["message"] += "-other"
+        if case == "duplicate":
+            handler.wfile.write(marker)
+        handler.wfile.write(json.dumps(reply).encode() + (b"" if case == "old" else b"\n"))
+
+    if case == "no_thread":
+        submit = app.ThreadPoolExecutor.submit
+
+        def limited(self, fn, *a, **kw):
+            if fn.__name__ == "sample_room":
+                raise RuntimeError("cannot schedule read")
+            return submit(self, fn, *a, **kw)
+
+        monkeypatch.setattr(app.ThreadPoolExecutor, "submit", limited)
+    room.sample_time = sampled
+    room.stream_lamp = stream
+    events = []
+    runtime = SimpleNamespace(control=SimpleNamespace(drain_requested=case == "drain"), stream_writer=events.append)
+    report = room.submit(runtime=runtime).response_metadata["office_scene"]
+    assert requested == ([None] if case in ("disabled", "drain") else ["1"])
+    assert before_final == [overlap]
+    assert report["complete"] is (case in ("ok", "old", "absent", "disabled", "drain", "no_thread", "stale"))
+    assert report["verified_writes"] == int(report["complete"] or case == "drift")
+    assert not any(event.get("stage") == "power_sample" for event in events)
+    if case in ("ok", "drift", "stale"):
+        assert room.read_count == (4 if case == "stale" else 3)
+        assert report["final_observed_at"] == stamps[-1]
+        assert any("overlap_ms" in r.get("server_ms", {}) for r in report["room_reads"])
+    room.submit(runtime=runtime)
+    assert len(room.writes) == 1
 
 
 def test_direct_scene_claim_is_committed_before_batch_and_replay(employee_room, monkeypatch):

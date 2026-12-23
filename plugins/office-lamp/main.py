@@ -1174,7 +1174,7 @@ def open_scored_compound(request, policy, message, text, history, opening, snaps
 
 
 def room_power_turn(request, policy, message, text, history, snapshot, row, result, goal, timings, *, restoring=False,
-                    receipt_out=None, single_scene_power=False, direct=False):
+                    receipt_out=None, single_scene_power=False, direct=False, on_power_sample=None):
     bound = absolute_binding(policy, snapshot, row)
     if not bound or not room_sample_current(snapshot):
         return chat_reply("未取得目标灯的有效绑定及新鲜读数。", history_read=True)
@@ -1201,6 +1201,8 @@ def room_power_turn(request, policy, message, text, history, snapshot, row, resu
 
         try:
             extra["lamp_baseline"] = bind_observation(policy["web_score_key_file"], snapshot, signed)
+            if scene_lamp and on_power_sample is not None:
+                extra["on_power_sample"] = on_power_sample
         except (KeyError, TypeError, ValueError, OverflowError, OSError):
             return chat_reply("本次灯态读数不完整或已过期，未发送设备指令。", history_read=True)
     return request_lamp(request, policy, message, history, text, room_named=named, absolute_goal=goal,
@@ -1942,14 +1944,40 @@ def execute_scene(request, policy, message, text, history, proposal, *, selectio
         response = score_advice(request, "residential.scene.steps.v1\n" + json.dumps(frame, ensure_ascii=False), text)
         return json.loads(response.text)
 
+    pending = None
+
+    def sample_room():
+        marks = {}
+        started = time.perf_counter()
+        room = read_status(policy, room=True, room_properties=True, timing_out=marks)
+        return room, marks, started, time.perf_counter()
+
+    def start_readback():
+        # Never start from ACK alone. The field must have checked the changed
+        # power and unchanged brightness and temperature after the write.
+        nonlocal pending
+        if pending is None and not getattr(control, "drain_requested", False):
+            try:
+                pending = pool.submit(sample_room)
+            except RuntimeError:
+                pass  # A draining executor leaves the ordinary read in place.
+
     def write(child, snapshot, member, decision, *, single_power=False):
+        nonlocal pending
         row, = (r for r in snapshot["devices"] if r["label"] == member["label"])
         receipt = {}
         if member["property"] == "power":
             if single_power:
                 power_delivery.arm_scene(policy, message, child, proposal, row.get("display_name"), member["goal"])
-            room_power_turn(request, policy, child, text, history, snapshot, row, decision, member["goal"], {},
-                            receipt_out=receipt, single_scene_power=single_power)
+            extras = {"on_power_sample": start_readback} if single_power and control is not None else {}
+            try:
+                room_power_turn(request, policy, child, text, history, snapshot, row, decision, member["goal"], {},
+                                receipt_out=receipt, single_scene_power=single_power, **extras)
+            finally:
+                # A missing or invalid final receipt gets the ordinary
+                # diagnostic read. A sample alone can never close a batch.
+                if pending is not None and not room_scene.confirmed_member(child, member, receipt):
+                    pending = None
         elif member["property"] == "position_percent":
             if policy.get("curtain_web_score_key_file"):
                 execute_room_curtain(policy, child, text, snapshot, row, decision, request=request, receipt_out=receipt)
@@ -1987,6 +2015,19 @@ def execute_scene(request, policy, message, text, history, proposal, *, selectio
                                    {**score, "action": "set_member_power"} if mixed else score)
 
     def read(timings):
+        nonlocal pending
+        if pending is not None:
+            # This one-shot future belongs to the only changing member of
+            # this turn. A retry for timestamp ordering must read again.
+            job, pending = pending, None
+            joined = time.perf_counter()
+            sample, marks, started, finished = job.result()
+            if _load_binding() != policy:
+                raise ValueError("Scene binding changed during readback")
+            if joined - finished <= 1.0:
+                timings.update(marks)
+                timings["overlap_ms"] = round(max(0, min(joined, finished) - started) * 1000, 3)
+                return sample
         return read_status(policy, room=True, room_properties=True, timing_out=timings)
 
     interactive = selection is not None and isinstance(message, str) and not message.startswith("cron:")
@@ -1997,10 +2038,12 @@ def execute_scene(request, policy, message, text, history, proposal, *, selectio
         # field's independent checks can then overlap node reads and scoring.
         _start_identity(policy, child, control, .045)
 
-    report = room_scene.run(policy, message, proposal, raw=text, read=read,
-                            fresh=room_sample_current, score=score, write=write, write_lamps=write_lamps,
-                            selection=selection, prepare_identity=prepare_identity if control is not None else None,
-                            write_single_power=partial(write, single_power=True) if interactive else None)
+    # No thread is started unless the signed single-lamp path emits a sample.
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="office-scene-readback") as pool:
+        report = room_scene.run(policy, message, proposal, raw=text, read=read,
+                                fresh=room_sample_current, score=score, write=write, write_lamps=write_lamps,
+                                selection=selection, prepare_identity=prepare_identity if control is not None else None,
+                                write_single_power=partial(write, single_power=True) if interactive else None)
     return scene_reply(proposal, report)
 
 
@@ -4541,7 +4584,7 @@ def route_individual(request, policy, text, message, history):
 def request_lamp(request, policy, message, history, text, *, recheck_open=False, room_named=None,
                  restore_reference=None, room_power=None, employee_text=None, prepared_score=None, after_submit=None,
                  timings=None, absolute_off=False, absolute_goal=None, history_binding=None, restoring=False, receipt_out=None,
-                 single_scene_power=False, lamp_baseline=None, dashboard_power=False):
+                 single_scene_power=False, lamp_baseline=None, dashboard_power=False, on_power_sample=None):
     lamp_started = time.perf_counter()
     timings = {} if timings is None else timings
     named = None
@@ -4658,6 +4701,10 @@ def request_lamp(request, policy, message, history, text, *, recheck_open=False,
                    and callable(getattr(getattr(request, "runtime", None), "stream_writer", None)))
         if observe:
             headers["X-Office-Observe-Power"] = "1"
+        sampling = (observe and single_scene_power and lamp_baseline is not None and on_power_sample is not None
+                    and absolute and not restoring and receipt_out is not None)
+        if sampling:
+            headers["X-Office-Observe-Sample"] = "1"
         conn.request(
             "POST",
             path,
@@ -4667,6 +4714,7 @@ def request_lamp(request, policy, message, history, text, *, recheck_open=False,
         if after_submit is not None:
             after_submit()
         response = conn.getresponse()
+        prefix = b""
         if observe and response.status == 200 and response.getheader("X-Office-Power-Ack") == "1":
             timings["control_to_ack"] = round((time.perf_counter() - control_started) * 1000)
             device_progress(request, "power_ack")
@@ -4675,7 +4723,12 @@ def request_lamp(request, policy, message, history, text, *, recheck_open=False,
                 power_delivery.acknowledge(policy, message, name, history_binding, absolute_goal, timings=timings)
             elif single_scene_power and absolute and not restoring and receipt_out is not None:
                 power_delivery.scene_ack(policy, message, name, absolute_goal, timings)
-        raw = response.read(4097)
+                if sampling and response.getheader("Content-Type") == "application/x-ndjson":
+                    prefix = response.readline(4097)
+                    if prefix == b'{"stage":"power_sample"}\n':
+                        prefix = b""
+                        on_power_sample()
+        raw = prefix + response.read(4097 - len(prefix))
         timings["control_request"] = round((time.perf_counter() - control_started) * 1000)
         if response.status == 403:
             reply = "本次会话或操作没有可用的现场授权。"
