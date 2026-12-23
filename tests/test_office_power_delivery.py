@@ -391,6 +391,49 @@ class PowerDeliveryTests(unittest.IsolatedAsyncioTestCase):
             self.release.set()
         self.assertTrue(await pending)
 
+    async def test_prior_write_finishes_while_the_graph_waits_for_a_followup_vote(self):
+        """A concurrent read must not claim the turn using pre-settlement history."""
+        pending = await self.pending_single()
+        scoring = threading.Event()
+        release_score, joining = threading.Event(), threading.Event()
+
+        def blocked_score(*args, **kwargs):
+            scoring.set()
+            self.assertTrue(release_score.wait(4))
+            return self.action
+
+        self.decide.side_effect = blocked_score
+        self.addCleanup(self.dashboard_followup())
+        slot = self.mw._followup
+        take_score = slot.scored
+
+        def join_score(*args):
+            joining.set()
+            return take_score(*args)
+
+        slot.scored = join_score
+        task = asyncio.create_task(self.follow())
+        try:
+            self.assertTrue(await asyncio.to_thread(scoring.wait, 2))
+            self.assertTrue(await asyncio.to_thread(joining.wait, 2))
+            self.assertFalse(pending.done())
+            self.release.set()
+            self.assertTrue(await asyncio.wait_for(asyncio.shield(pending), 2))
+            self.assertFalse(task.done())
+            _, latest = self.history.observed(self.policy, "next", ["m"], {"c" * 64: "吊灯"})
+            self.assertEqual(latest, "吊灯")
+            self.assertTrue(self.mod._can_prepare(self.policy, "next"))
+        finally:
+            self.release.set()
+            release_score.set()
+        reply = await asyncio.wait_for(task, 2)
+        self.assertEqual(reply.content, "fresh")
+        self.fallback.assert_called_once()
+        self.decide.assert_called_once()
+        self.read.assert_called_once()
+        self.assertTrue(self.mod._can_prepare(self.policy, "next"))
+        self.assertEqual(len(self.posts), 1)
+
     async def test_followup_drain_during_score_discards_read_does_not_claim_or_resubmit(self):
         pending = await self.pending_single()
         resume = threading.Event()
