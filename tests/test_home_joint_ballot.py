@@ -956,6 +956,10 @@ def test_activation_retention_with_a_rotating_working_set(torch_cpu, monkeypatch
         run()
         assert all(counts)
     old = list(store.entries)
+    for token in (1, 2, 3) * 4:
+        flags["token"] = token
+        run()
+        assert not counts[0] and counts[-1]
     flags["token"] = 2
     clock[0] = 50
     run()
@@ -979,7 +983,7 @@ def test_rotating_reuse_retires_idle_entries_and_keeps_byte_limit(torch_cpu):
         torch_cpu, staged=True, compact=True, on_repeat=True, rotating_reuse=True)
     store.capacity = 3
     run()
-    for token in (1, 2, 3, 3, 3, 3, 3, 4):
+    for token in (1, 2) + (3,) * 14 + (4,):
         flags["token"] = token
         run()
         if token == 1:
@@ -1002,7 +1006,7 @@ def test_full_activation_set_damps_churn_but_cannot_pin_old_workload(torch_cpu):
         torch_cpu, staged=True, compact=True, on_repeat=True, rotating_reuse=True)
     store.capacity = 3
     run()
-    for token in (1, 2, 3, 4):
+    for token in (1, 2, 3) * 5 + (4,):
         flags["token"] = token
         run()
     initial = set(store.entries)
@@ -1021,6 +1025,36 @@ def test_full_activation_set_damps_churn_but_cannot_pin_old_workload(torch_cpu):
     flags["token"] = 20
     run()
     assert all(counts) and len(store.entries) == 1 and store.rotated_at is None
+
+
+def test_cold_run_resumes_normal_admission_before_oldest_entry_expires(torch_cpu):
+    run, counts, flags, _, store, *_ = reused_tiny(
+        torch_cpu, staged=True, compact=True, on_repeat=True, rotating_reuse=True)
+    run()
+    for token in range(1, 13):
+        flags["token"] = token
+        run()
+    for token in range(1, 13):
+        flags["token"] = token
+        run()
+        assert not counts[0]
+    for token in range(13, 25):
+        flags["token"] = token
+        run()
+        assert all(counts)
+    assert len(store.window) == 12 and not any(store.window)
+    assert store.rotated_at is None
+    for token in range(25, 31):
+        flags["token"] = token
+        run()
+        assert all(counts)
+    for token in range(25, 31):
+        flags["token"] = token
+        run()
+        assert not counts[0] and counts[-1]
+    store.signature = None
+    run()
+    assert all(counts) and list(store.window) == [False]
 
 
 def test_rotating_reuse_requires_bounded_repeated_capture(torch_cpu):

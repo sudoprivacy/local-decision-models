@@ -11,6 +11,7 @@ import json
 import threading
 import time
 import weakref
+from collections import deque
 from contextlib import ExitStack, contextmanager, nullcontext
 from functools import wraps
 from pathlib import Path
@@ -893,6 +894,7 @@ class LayerReuse:
         if type(rotating_reuse) is not bool or (rotating_reuse and not (compact and on_repeat)):
             raise ValueError("Rotating reuse requires compact, repeat-only capture")
         self.access = {} if rotating_reuse else None
+        self.window = deque(maxlen=self.capacity) if rotating_reuse else None
         self.tick = 0
         self.rotated_at = None
         if type(eight_hours) is not bool or (eight_hours and (not compact or one_hour)):
@@ -971,6 +973,7 @@ class LayerReuse:
             self.entries.clear()
             if self.access is not None:
                 self.access.clear()
+                self.window.clear()
                 self.rotated_at = None
             self.signature = signature
         checkpoints = self.checkpoints
@@ -994,7 +997,12 @@ class LayerReuse:
             # single miss can displace each of the next requests in turn.
             # Count bypasses too so an unrelated burst cannot pin the set.
             oldest = min(self.entries, key=self.access.__getitem__)
-            if self.tick - self.access[oldest] >= 2 * self.capacity:
+            if len(self.window) < self.window.maxlen or 2 * sum(self.window) < len(self.window):
+                # Novel inputs are taking over. Admit them in insertion order
+                # instead of protecting a previously hot set across a switch.
+                self.rotated_at = None
+                self.discard(next(iter(self.entries)))
+            elif self.tick - self.access[oldest] >= 2 * self.capacity:
                 self.discard(oldest)
             elif self.rotated_at is not None and self.tick - self.rotated_at < self.capacity:
                 self.tick += 1
@@ -1063,6 +1071,8 @@ class _LayerPass:
                 else:
                     self.store.touch(self.key)
                     self.found = entry[2]
+            if self.store.window is not None:
+                self.store.window.append(self.found is not None)
         if self.found is None or index > self.checkpoints[-1] or index - 1 in self.checkpoints:
             return None
         if index not in self.checkpoints:
