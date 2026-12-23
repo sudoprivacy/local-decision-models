@@ -3782,14 +3782,30 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
                     return chat_reply("已保持设备现状。", history_read=True)
             if not with_history or not groups_enabled or not room_sample_current(snapshot):
                 return chat_reply("当前会话无法核对这套场景的设备和批量控制登记。", history_read=True)
-            if purpose_offer is not None and getattr(control, "drain_requested", False):
+            draining = getattr(control, "drain_requested", False)
+            if purpose_offer is not None and draining:
                 return chat_reply("本次请求已停止，没有发送设备指令。")
             proposal, selection_frame = room_scene.offer_and_frame(policy, snapshot, result)
             if not lamp_review.interactive():
                 return chat_reply(f"请在员工对话中核对「{proposal['name']}」的{proposal['display']}。", history_read=True)
+            direct = approved_directly(policy, proposal)
+            # Keep synchronous drain handling on the original review path.
+            # A speculative purpose offer has already stopped above on drain.
+            if direct and connection is not None and not draining:
+                if getattr(control, "drain_requested", False):
+                    return chat_reply("本次请求已停止，没有发送设备指令。")
+                if (not registered_model(request, policy) or _load_binding() != policy
+                        or not timed_call(timings, "scene_claim", lamp_review.claim_direct_scene,
+                                          policy, message, proposal, text, connection)):
+                    return chat_reply("未能确认本次场景登记，请核对原请求和现场回执。")
+                if (getattr(control, "drain_requested", False) or _load_binding() != policy
+                        or not registered_model(request, policy)):
+                    return chat_reply("本次请求已停止或登记发生变化，没有发送设备指令。")
+                power_delivery.remember_scene_timing(policy, message, timings)
+                return execute_scene(request, policy, message, text, history, proposal, selection_frame=selection_frame)
             power_delivery.remember_scene_timing(policy, message, timings)
             offer = {"scene": proposal, "raw_digest": lamp_review.raw_digest(text)}
-            if approved_directly(policy, proposal):
+            if direct:
                 offer["direct_scene"] = True
             saved = lamp_review.lookup(policy, message, offer=offer)
             return finish_review(request, policy, message, text, history, saved, selection_frame=selection_frame)

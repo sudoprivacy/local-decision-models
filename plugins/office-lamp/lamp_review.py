@@ -58,6 +58,35 @@ def raw_digest(text):
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def claim_direct_scene(policy, message, proposal, text, connection):
+    """Commit a new, already approved offer once, before starting a batch.
+
+    The registered room route already owns a pending history row and has
+    checked for an existing review. Recheck both in the insert. An existing
+    card, even one for an identical proposal, must never be promoted here.
+    """
+    from .office_scene_plan import approved_directly
+
+    if connection.in_transaction or not interactive() or not approved_directly(policy, proposal):
+        return False
+    digest = raw_digest(text)
+    offer = json.dumps({"scene": proposal, "raw_digest": digest, "direct_scene": True}, ensure_ascii=False)
+    created = time.time()
+    with connection:
+        inserted = connection.execute(
+            "INSERT INTO reviews (actor,thread,message,offer,created,status) "
+            "SELECT actor,thread,message,?,?,'claimed' FROM room_power_history "
+            "WHERE actor=? AND thread=? AND message=? AND digest=? AND status='pending' "
+            "ON CONFLICT(actor,thread,message) DO NOTHING",
+            (offer, created, policy["actor"], policy["thread"], message, digest),
+        ).rowcount
+        if inserted != 1:
+            return False
+        if not 0 <= time.time() - created <= 300:
+            raise ValueError("Expired direct scene claim")
+    return True
+
+
 def decide(policy, message, saved, text):
     """A graph resume always reviews the original offer, even if the room has since changed."""
     offer = json.loads(saved["offer"])

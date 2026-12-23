@@ -904,6 +904,190 @@ def test_direct_scene_uses_registered_scope_without_a_card(employee_room, grant)
     assert second.response_metadata["office_scene"] == first.response_metadata["office_scene"]
     assert room.writes == writes
 
+def direct_fixture(room):
+    from employee_scene_plugin.office_scene_plan import direct_approval_key
+
+    policy = json.loads(room.binding.read_bytes())
+    entry, = policy["registered_scenes"]
+    policy["direct_scene_approvals"] = {
+        entry["id"]: direct_approval_key(policy, entry["id"], entry["revision"], entry["description"])
+    }
+    room.binding.write_text(json.dumps(policy))
+    return policy, dict(scene_id=entry["id"], plan_revision=entry["revision"], description=entry["description"])
+
+
+def test_direct_scene_claim_is_committed_before_batch_and_replay(employee_room, monkeypatch):
+    import employee_scene_plugin as app
+    from employee_scene_plugin import lamp_review, room_power_history
+
+    room = employee_room
+    policy, _ = direct_fixture(room)
+    runs, statements = [], []
+    claim, execute = lamp_review.claim_direct_scene, app.execute_scene
+
+    def traced(*args):
+        connection = args[-1]
+        connection.set_trace_callback(statements.append)
+        try:
+            return claim(*args)
+        finally:
+            connection.set_trace_callback(None)
+
+    def checked(request, binding, message, text, history, proposal, **kwargs):
+        assert not room.writes
+        with room_power_history.open_turn() as db:
+            row = lamp_review.lookup(policy, message, connection=db)
+            assert row["status"] == "claimed"
+            assert json.loads(row["offer"]) == dict(scene=proposal, direct_scene=True,
+                                                     raw_digest=lamp_review.raw_digest(text))
+        runs.append(message)
+        return execute(request, binding, message, text, history, proposal, **kwargs)
+
+    monkeypatch.setattr(lamp_review, "claim_direct_scene", traced)
+    monkeypatch.setattr(app, "execute_scene", checked)
+    report = room.submit().response_metadata["office_scene"]
+    assert report["complete"] and room.writes and not room.questions
+    before = room.writes.copy()
+    assert room.submit().response_metadata["office_scene"] == report
+    assert room.writes == before and len(runs) == 1
+    assert statements.count("COMMIT") == 1
+    assert not any("UPDATE reviews" in s for s in statements)
+
+
+@pytest.mark.parametrize("mismatch", ["text", "employee", "thread", "message", "revision", "description",
+                                      "grant", "existing", "read", "completed", "not_interactive"])
+def test_direct_scene_claim_requires_new_matching_turn(employee_room, mismatch, monkeypatch):
+    from employee_scene_plugin import lamp_review, room_power_history
+
+    policy, proposal = direct_fixture(employee_room)
+    message, text = "current", "execute synthetic scene"
+    with room_power_history.open_turn() as db:
+        assert room_power_history.begin(policy, message, text, connection=db) is None
+        assert lamp_review.lookup(policy, message, connection=db) is None
+        if mismatch == "existing":
+            lamp_review.lookup(policy, message, offer={"scene": proposal, "raw_digest": lamp_review.raw_digest(text)},
+                               connection=db)
+        if mismatch in ("read", "completed"):
+            event = "read" if mismatch == "read" else None
+            assert room_power_history.finish(policy, message, event, connection=db, expected_status=event or "boundary")
+        if mismatch == "not_interactive":
+            monkeypatch.setattr(lamp_review, "interactive", lambda: False)
+        if mismatch == "revision":
+            proposal["plan_revision"] = "obsolete"
+        if mismatch == "description":
+            proposal["description"] += " changed"
+        if mismatch == "grant":
+            policy["direct_scene_approvals"].clear()
+        if mismatch in ("employee", "thread"):
+            policy["actor" if mismatch == "employee" else "thread"] = "other"
+        before = db.execute("SELECT * FROM reviews").fetchall()
+        assert not lamp_review.claim_direct_scene(policy, "other" if mismatch == "message" else message, proposal,
+                                                 "changed" if mismatch == "text" else text, db)
+        assert db.execute("SELECT * FROM reviews").fetchall() == before
+
+
+def test_direct_scene_one_winner_across_connections(employee_room):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from employee_scene_plugin import lamp_review, room_power_history
+
+    policy, proposal = direct_fixture(employee_room)
+    with room_power_history.open_turn() as db:
+        room_power_history.begin(policy, "key", "intent", connection=db)
+        assert lamp_review.lookup(policy, "key", connection=db) is None
+    ready = Barrier(2, timeout=5)
+
+    def claim():
+        with room_power_history.open_turn() as db:
+            ready.wait()
+            return lamp_review.claim_direct_scene(policy, "key", proposal, "intent", db)
+
+    with ThreadPoolExecutor(2) as workers:
+        results = [workers.submit(claim) for _ in range(2)]
+        assert sorted(task.result(timeout=10) for task in results) == [False, True]
+
+
+@pytest.mark.parametrize("fault", ["insert", "commit", "expired", "backward"])
+def test_direct_scene_store_failure_never_reaches_field(employee_room, monkeypatch, fault):
+    import sqlite3
+
+    from employee_scene_plugin import lamp_review, room_power_history
+
+    room = employee_room
+    policy, _ = direct_fixture(room)
+    claim = lamp_review.claim_direct_scene
+
+    def failing(*args):
+        db = args[-1]
+        if fault in ("insert", "commit"):
+            def authorizer(op, name, *rest):
+                if ((fault == "commit" and op == sqlite3.SQLITE_TRANSACTION and name == "COMMIT")
+                        or (fault == "insert" and op == sqlite3.SQLITE_INSERT and name == "reviews")):
+                    return sqlite3.SQLITE_DENY
+                return sqlite3.SQLITE_OK
+            db.set_authorizer(authorizer)
+        else:
+            after = 301 if fault == "expired" else -1
+            monkeypatch.setattr(lamp_review, "time", SimpleNamespace(time=iter([0, after]).__next__))
+        try:
+            return claim(*args)
+        finally:
+            db.set_authorizer(None)
+
+    monkeypatch.setattr(lamp_review, "claim_direct_scene", failing)
+    assert "office_scene" not in room.submit().response_metadata
+    assert not room.writes and not room.questions
+    with room_power_history.open_turn() as db:
+        assert db.execute("SELECT COUNT(*) FROM reviews").fetchone() == (0,)
+        assert db.execute("SELECT status FROM room_power_history").fetchone() == ("boundary",)
+
+
+def test_direct_scene_stop_during_plan_never_falls_through_to_review(employee_room, monkeypatch):
+    from employee_scene_plugin import lamp_review, room_scene
+
+    room = employee_room
+    direct_fixture(room)
+    control = SimpleNamespace(drain_requested=False)
+    prepare = room_scene.offer_and_frame
+
+    def stopping(*args):
+        result = prepare(*args)
+        control.drain_requested = True
+        return result
+
+    monkeypatch.setattr(room_scene, "offer_and_frame", stopping)
+    response = room.submit(runtime=SimpleNamespace(control=control))
+    assert "没有发送设备指令" in response.content
+    assert not room.writes and not room.questions
+    assert lamp_review.lookup(json.loads(room.binding.read_bytes()), "fixture-turn") is None
+
+
+@pytest.mark.parametrize("fault", ["cancel", "new_registration", "wrong_model"])
+def test_direct_scene_context_changed_during_commit(employee_room, monkeypatch, fault):
+    from employee_scene_plugin import lamp_review
+
+    room = employee_room
+    policy, _ = direct_fixture(room)
+    claim = lamp_review.claim_direct_scene
+    control = SimpleNamespace(drain_requested=False)
+
+    def changed(*args):
+        assert claim(*args)
+        if fault == "cancel":
+            control.drain_requested = True
+        elif fault == "new_registration":
+            policy["direct_scene_approvals"].clear()
+            room.binding.write_text(json.dumps(policy))
+        else:
+            room.model.model_name = "unregistered"
+        return True
+
+    monkeypatch.setattr(lamp_review, "claim_direct_scene", changed)
+    response = room.submit(runtime=SimpleNamespace(control=control))
+    assert "没有发送设备指令" in response.content
+    assert not room.writes and not room.questions
+
+
 @pytest.mark.parametrize("purpose, operation", [("rule", "rule"), ("read", "unsupported")])
 def test_scene_name_vote_cannot_override_booking_or_query(employee_room, monkeypatch, purpose, operation):
     import employee_scene_plugin as app
@@ -1721,8 +1905,8 @@ def test_old_scene_offer_rechecks_separate_device_before_dispatch(employee_room,
 def test_scene_releases_dashboard_after_its_only_power_ack(employee_room, monkeypatch, case):
     import asyncio
 
-    import employee_scene_plugin as app
-    from employee_scene_plugin import power_delivery as delivery, room_power_history
+    from employee_scene_plugin import power_delivery as delivery
+    from employee_scene_plugin import room_power_history
     from employee_scene_plugin.office_scene_plan import direct_approval_key
 
     room = employee_room
