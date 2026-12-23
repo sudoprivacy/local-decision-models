@@ -390,8 +390,13 @@ def parallel_room_observation(config, monitor, *, include_backlight, timings):
 
     def resolve():
         verified = monitor.reader(timings=timings)
-        timings["resolve"] = (time.monotonic() - start) * 1000
-        return verified
+        elapsed = time.monotonic() - start
+        timings["resolve"] = elapsed * 1000
+        # The normal reader performs full discovery before starting its read
+        # timeout. Exclude only that initial scan, never retries or network I/O
+        # after resolution. The speculative rows still expire at 350 ms.
+        scan = min(elapsed, timings.get("discovery", 0) / 1000)
+        return verified, start + scan + min(reader.timeout, verified.timeout)
 
     def check(verified):
         if (monitor.config is not config or not approval_active(config) or monitor.room_target() != target
@@ -407,7 +412,7 @@ def parallel_room_observation(config, monitor, *, include_backlight, timings):
             rows = None
         finally:
             timings["observe"] = (time.monotonic() - start) * 1000
-            verified = probe.result()
+            verified, deadline = probe.result()
     check(verified)
     if rows is not None:
         result = _describe_devices(config, *rows, stamp, for_model=True, include_backlight=include_backlight)
@@ -416,9 +421,11 @@ def parallel_room_observation(config, monitor, *, include_backlight, timings):
             return result
     # A lost response, slow probe or full rediscovery cannot license an older
     # sample. Permit one completely fresh pair within the original budget.
+    if time.monotonic() >= deadline:
+        raise ValueError("Room observation budget exhausted")
     fresh = monitor.reader() if rows is None else verified
     check(fresh)
-    remaining = start + reader.timeout - time.monotonic()
+    remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise ValueError("Room observation budget exhausted")
     clean = YeelightReader(fresh.host, fresh.port, timeout=min(fresh.timeout, remaining))
@@ -426,6 +433,8 @@ def parallel_room_observation(config, monitor, *, include_backlight, timings):
     result = observe_devices(config, for_model=True, include_backlight=include_backlight, reader=clean)
     timings["renew"] = (time.monotonic() - renew) * 1000
     check(fresh)
+    if time.monotonic() >= deadline:
+        raise ValueError("Room observation budget exhausted")
     return result
 
 

@@ -149,6 +149,50 @@ def test_retry_keeps_one_budget_and_cannot_reuse_old_rows(monkeypatch, change):
         assert reads.call_count == 2 and probe.call_count == (2 if change == "interrupted" else 1)
 
 
+@pytest.mark.parametrize("fault", ["none", "expired", "interrupted", "renew_slow", "renew_late"])
+def test_full_discovery_does_not_spend_the_verified_read_budget(monkeypatch, fault):
+    monitor, gw, _ = monitor_for(monkeypatch)
+    clock = [time.monotonic()]
+    monkeypatch.setattr(site, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    sampled = threading.Event()
+    calls = []
+
+    def resolve(*, timings=None):
+        if timings is not None:
+            assert sampled.wait(2)
+            clock[0] += 3.42
+            timings["discovery"] = 3000
+            if fault == "expired":
+                monitor.config["expires_at"] = 0
+        elif fault == "renew_slow":
+            # A subsequent verification must not restart the deadline.
+            clock[0] += 3.1
+            monitor.latest = clock[0], *monitor.latest[1:]
+        return site.YeelightReader(gw.host)
+
+    def read(reader):
+        calls.append(reader.timeout)
+        if len(calls) == 1:
+            sampled.set()
+            if fault in ("interrupted", "renew_slow"):
+                raise site.GatewayReadInterrupted("closed")
+        elif fault == "renew_late":
+            clock[0] += 3.1
+            monitor.latest = clock[0], *monitor.latest[1:]
+        return inventory(len(calls))
+
+    monkeypatch.setattr(monitor, "reader", resolve)
+    monkeypatch.setattr(site, "room_collections", read)
+    if fault in ("expired", "renew_slow", "renew_late"):
+        with pytest.raises(ValueError):
+            site.parallel_room_observation(monitor.config, monitor, include_backlight=True, timings={})
+        assert len(calls) == (2 if fault == "renew_late" else 1)
+    else:
+        result = site.parallel_room_observation(monitor.config, monitor, include_backlight=True, timings={})
+        assert result["devices"][0]["display_name"] == "lamp2"
+        assert len(calls) == 2 and 2.5 < calls[1] <= 3
+
+
 def test_feature_requires_explicit_opt_in():
     parse = site.status_parser().parse_args
     assert not parse(["--config", "test"]).overlap_room_probe
