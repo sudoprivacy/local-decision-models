@@ -888,7 +888,14 @@ class LayerReuse:
     budget = 96 * 1024 * 1024
     max_entry = 24 * 1024 * 1024
 
-    def __init__(self, model, *, staged=False, compact=False, one_hour=False, eight_hours=False, on_repeat=False):
+    def __init__(self, model, *, staged=False, compact=False, one_hour=False, eight_hours=False, on_repeat=False,
+                 sixteen_entries=False):
+        if type(sixteen_entries) is not bool or (sixteen_entries and not compact):
+            raise ValueError("Sixteen activation entries require compact checkpoints")
+        if sixteen_entries:
+            # Several small title and group passes can exhaust the entry
+            # count well below the byte limit. Only lift the count limit.
+            self.capacity = 16
         if type(eight_hours) is not bool or (eight_hours and (not compact or one_hour)):
             raise ValueError("Eight-hour reuse requires compact checkpoints and a single retention period")
         if (compact or one_hour) and not staged:
@@ -924,7 +931,7 @@ class LayerReuse:
         ).encode()).digest()
         if key in self.recent:
             return True
-        if len(self.recent) >= 8 * self.capacity:
+        if len(self.recent) >= min(96, 8 * self.capacity):
             del self.recent[next(iter(self.recent))]
         self.recent[key] = now
         return False

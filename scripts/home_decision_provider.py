@@ -423,6 +423,7 @@ class Scorer:
                     compact=getattr(self.args, "reuse_compact_layers", False),
                     one_hour=getattr(self.args, "reuse_layers_for_hour", False),
                     eight_hours=getattr(self.args, "reuse_layers_for_eight_hours", False),
+                    sixteen_entries=getattr(self.args, "reuse_sixteen_entries", False),
                     on_repeat=getattr(self.args, "capture_repeated_layers", False))
             if member_path:
                 engine.max_batch_size = 4
@@ -1535,6 +1536,8 @@ def main():
                         help="Include the immediate standalone purpose question for a selected exact title.")
     parser.add_argument("--reuse-title-steps", action="store_true",
                         help="Reuse exact decoder inputs for one or two changed steps of a named scene.")
+    parser.add_argument("--reuse-sixteen-entries", action="store_true",
+                        help="Fit up to 16 compact activation entries within the existing 96 MiB limit.")
     parser.add_argument("--capture-repeated-layers", action="store_true",
                         help="Collect checkpoints for repeated ordered batches or requests already identified by the group scheduler.")
     parser.add_argument("--reuse-layers-for-eight-hours", action="store_true",
@@ -1623,6 +1626,8 @@ def main():
         parser.error("--reuse-title-purpose requires title reuse and a purpose adapter")
     if args.reuse_title_steps and not args.reuse_scene_titles:
         parser.error("--reuse-title-steps requires --reuse-scene-titles")
+    if args.reuse_sixteen_entries and not args.reuse_compact_layers:
+        parser.error("--reuse-sixteen-entries requires --reuse-compact-layers")
     if args.capture_repeated_layers and not args.reuse_early_layers:
         parser.error("Repeat admission requires early layer reuse")
     if args.reuse_layers_for_eight_hours and (not args.reuse_compact_layers or args.reuse_layers_for_hour):
