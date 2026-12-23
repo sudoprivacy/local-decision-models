@@ -997,6 +997,32 @@ def test_rotating_reuse_retires_idle_entries_and_keeps_byte_limit(torch_cpu):
     assert not store.entries and not store.access
 
 
+def test_full_activation_set_damps_churn_but_cannot_pin_old_workload(torch_cpu):
+    run, counts, flags, _, store, *_ = reused_tiny(
+        torch_cpu, staged=True, compact=True, on_repeat=True, rotating_reuse=True)
+    store.capacity = 3
+    run()
+    for token in (1, 2, 3, 4):
+        flags["token"] = token
+        run()
+    initial = set(store.entries)
+    assert len(initial) == 3
+    for token in (5, 6):
+        flags["token"] = token
+        run()
+        assert all(counts) and set(store.entries) == initial
+    for token in range(7, 20):
+        flags["token"] = token
+        run()
+        assert all(counts) and len(store.entries) == 3
+        assert set(store.entries) == set(store.access)
+    assert not initial.intersection(store.entries)
+    store.signature = None
+    flags["token"] = 20
+    run()
+    assert all(counts) and len(store.entries) == 1 and store.rotated_at is None
+
+
 def test_rotating_reuse_requires_bounded_repeated_capture(torch_cpu):
     for kwargs in (dict(on_repeat=True), dict(staged=True, compact=True)):
         with pytest.raises(ValueError, match="Rotating reuse"):

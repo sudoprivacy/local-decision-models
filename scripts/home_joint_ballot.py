@@ -894,6 +894,7 @@ class LayerReuse:
             raise ValueError("Rotating reuse requires compact, repeat-only capture")
         self.access = {} if rotating_reuse else None
         self.tick = 0
+        self.rotated_at = None
         if type(eight_hours) is not bool or (eight_hours and (not compact or one_hour)):
             raise ValueError("Eight-hour reuse requires compact checkpoints and a single retention period")
         if (compact or one_hour) and not staged:
@@ -970,6 +971,7 @@ class LayerReuse:
             self.entries.clear()
             if self.access is not None:
                 self.access.clear()
+                self.rotated_at = None
             self.signature = signature
         checkpoints = self.checkpoints
         # Never jump past an observed layer. The attribution hook needs the
@@ -988,13 +990,17 @@ class LayerReuse:
             return
         self.discard(key)
         if self.access is not None and len(self.entries) >= self.capacity:
-            # On a repeating sequence slightly longer than the table, the latest
-            # item is due last. Allow one pass plus a pair of accesses before
-            # treating an inactive slot as stale when the working set shrinks.
+            # Give a hot set one pass between replacements. Otherwise a
+            # single miss can displace each of the next requests in turn.
+            # Count bypasses too so an unrelated burst cannot pin the set.
             oldest = min(self.entries, key=self.access.__getitem__)
-            if self.tick - self.access[oldest] >= self.capacity + 2:
+            if self.tick - self.access[oldest] >= 2 * self.capacity:
                 self.discard(oldest)
+            elif self.rotated_at is not None and self.tick - self.rotated_at < self.capacity:
+                self.tick += 1
+                return
             else:
+                self.rotated_at = self.tick
                 self.discard(max(self.entries, key=self.access.__getitem__))
         while self.entries and (len(self.entries) >= self.capacity or
                                 size + sum(entry[1] for entry in self.entries.values()) > self.budget):
