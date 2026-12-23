@@ -9,6 +9,7 @@ from contextlib import closing
 from datetime import datetime, timedelta
 from itertools import groupby
 from time import perf_counter_ns, sleep
+from typing import NamedTuple
 from unicodedata import normalize
 
 from openai import APIError
@@ -52,6 +53,12 @@ def explain_registered_scene(policy, catalog, snapshot, text):
     return f"「{entry['name']}」会{describe(plan)}。本次只查看了设置，没有操作设备。"
 
 
+class SceneSelection(NamedTuple):
+    # Keep the local registration ordinal out of both the prompt and the saved offer.
+    frame: dict
+    power_ordinal: int | None
+
+
 def offer_and_frame(policy, snapshot, result):
     directory = planner.catalog(policy)
     meta, = (s for s in directory["scenes"] if s["id"] == result["scene_id"])
@@ -61,7 +68,12 @@ def offer_and_frame(policy, snapshot, result):
     proposal = {"scene_id": meta["id"], "name": meta["name"], "description": meta["description"],
                 "catalog_revision": directory["revision"], "plan_revision": plan["revision"],
                 "display": describe(plan), "targets": len(plan["members"])}
-    return proposal, planner.step_frame(meta, plan["revision"], plan, snapshot["observed_at"])
+    frame = planner.step_frame(meta, plan["revision"], plan, snapshot["observed_at"])
+    ordinal = None
+    if len(frame["steps"]) == 1 and frame["steps"][0]["property"] == "power":
+        # Child IDs use the full registration order, even when earlier members are at goal.
+        ordinal, = (i for i, member in enumerate(plan["members"]) if member["goal"] != plan["observations"][i])
+    return proposal, SceneSelection(frame, ordinal)
 
 
 def other_properties(snapshot, members):
@@ -160,7 +172,7 @@ def contact_receipts(write, snapshot, jobs):
             yield pending[future], receipt
 
 
-def run(policy, message, approved, *, raw, read, fresh, score, write, write_lamps=None, selection_frame=None,
+def run(policy, message, approved, *, raw, read, fresh, score, write, write_lamps=None, selection=None,
         prepare_identity=None, write_single_power=None):
     """Read and score the complete change set before the first field submission."""
     started = perf_counter_ns()
@@ -220,23 +232,6 @@ def run(policy, message, approved, *, raw, read, fresh, score, write, write_lamp
             last_sample, received_ns = stamp, received
             return sample, plan
 
-        def initial_observation():
-            sample, plan = observe("initial_room_read")
-            # Only preflight an identity, never a target or an action. A scene
-            # child is keyed by its registration ordinal, not its change index.
-            if prepare_identity and len(selection_frame["steps"]) == 1:
-                step, = selection_frame["steps"]
-                if step["property"] == "power" and fresh(selection_frame):
-                    changes = [i for i, member in enumerate(plan["members"])
-                               if member["goal"] != plan["observations"][i]]
-                    if len(changes) == 1:
-                        i, = changes
-                        member = plan["members"][i]
-                        if (member["property"] == "power" and member["label"] == step["label"]
-                                and member["goal"] == step["goal"] and plan["observations"][i] == step["before"]):
-                            prepare_identity(room_batch.child_id(code, i))
-            return sample, plan
-
         def readback(baseline):
             sample, observed = observe("final_room_read")
             report["at_goal"] = sum(member["goal"] == value for member, value in
@@ -249,13 +244,20 @@ def run(policy, message, approved, *, raw, read, fresh, score, write, write_lamp
             meta, = (s for s in directory["scenes"] if s["id"] == approved["scene_id"])
             if directory["revision"] != approved["catalog_revision"]:
                 raise ValueError("Scene changed after review")
+            selection_frame = selection.frame if selection is not None else None
             overlap = bool(selection_frame and selection_frame["steps"] and fresh(selection_frame))
             if overlap:
                 # The field read is independent of the model. Keep the model on the
                 # calling thread and join the read before validating or dispatching.
                 last_sample = datetime.fromisoformat(selection_frame["observed_at"])
+                # After the scene claim, the child ID is known. Only start the
+                # identity probe here. A changed room still requires a new frame,
+                # and the field can consume a hint only for this exact child.
+                if (prepare_identity and selection.power_ordinal is not None
+                        and selection_frame["revision"] == approved["plan_revision"]):
+                    prepare_identity(room_batch.child_id(code, selection.power_ordinal))
                 with ThreadPoolExecutor(max_workers=1) as worker:
-                    pending_read = worker.submit(initial_observation)
+                    pending_read = worker.submit(observe, "initial_room_read")
                     earlier_advice = timed("member_scoring", score, selection_frame)
                     snapshot, plan = pending_read.result()
             else:

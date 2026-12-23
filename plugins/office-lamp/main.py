@@ -1872,7 +1872,7 @@ def _execute_room_batch(request, policy, reference, history, plan, timing, start
         return reply
 
 
-def finish_review(request, policy, message, text, history, saved, *, selection_frame=None):
+def finish_review(request, policy, message, text, history, saved, *, selection=None):
     from . import lamp_review
 
     if not registered_model(request, policy):
@@ -1891,7 +1891,7 @@ def finish_review(request, policy, message, text, history, saved, *, selection_f
         return chat_reply(status)
     if "scene" in plan:
         return execute_scene(request, policy, message, text, history, plan["scene"],
-                             selection_frame=selection_frame if plan.get("direct_scene") is True else None)
+                             selection=selection if plan.get("direct_scene") is True else None)
     if "batch" in plan:
         if policy.get("room_batch_control") is not True:
             return chat_reply("当前会话的批量控制授权已变更，整批未发送。")
@@ -1929,7 +1929,7 @@ def finish_review(request, policy, message, text, history, saved, *, selection_f
                         restore_reference=plan["restore_ref"])
 
 
-def execute_scene(request, policy, message, text, history, proposal, *, selection_frame=None):
+def execute_scene(request, policy, message, text, history, proposal, *, selection=None):
     from . import room_scene
 
     def score(frame):
@@ -1983,15 +1983,15 @@ def execute_scene(request, policy, message, text, history, proposal, *, selectio
     def read(timings):
         return read_status(policy, room=True, room_properties=True, timing_out=timings)
 
-    interactive = selection_frame is not None and isinstance(message, str) and not message.startswith("cron:")
-    control = _identity_control(request, policy, message) if interactive and len(selection_frame["steps"]) == 1 else None
+    interactive = selection is not None and isinstance(message, str) and not message.startswith("cron:")
+    control = _identity_control(request, policy, message) if interactive and selection.power_ordinal is not None else None
 
     def prepare_identity(child):
         _start_identity(policy, child, control, 0)
 
     report = room_scene.run(policy, message, proposal, raw=text, read=read,
                             fresh=room_sample_current, score=score, write=write, write_lamps=write_lamps,
-                            selection_frame=selection_frame, prepare_identity=prepare_identity if control is not None else None,
+                            selection=selection, prepare_identity=prepare_identity if control is not None else None,
                             write_single_power=partial(write, single_power=True) if interactive else None)
     return scene_reply(proposal, report)
 
@@ -3827,7 +3827,7 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
             draining = getattr(control, "drain_requested", False)
             if purpose_offer is not None and draining:
                 return chat_reply("本次请求已停止，没有发送设备指令。")
-            proposal, selection_frame = room_scene.offer_and_frame(policy, snapshot, result)
+            proposal, selection = room_scene.offer_and_frame(policy, snapshot, result)
             if not lamp_review.interactive():
                 return chat_reply(f"请在员工对话中核对「{proposal['name']}」的{proposal['display']}。", history_read=True)
             direct = approved_directly(policy, proposal)
@@ -3844,13 +3844,13 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
                         or not registered_model(request, policy)):
                     return chat_reply("本次请求已停止或登记发生变化，没有发送设备指令。")
                 power_delivery.remember_scene_timing(policy, message, timings)
-                return execute_scene(request, policy, message, text, history, proposal, selection_frame=selection_frame)
+                return execute_scene(request, policy, message, text, history, proposal, selection=selection)
             power_delivery.remember_scene_timing(policy, message, timings)
             offer = {"scene": proposal, "raw_digest": lamp_review.raw_digest(text)}
             if direct:
                 offer["direct_scene"] = True
             saved = lamp_review.lookup(policy, message, offer=offer)
-            return finish_review(request, policy, message, text, history, saved, selection_frame=selection_frame)
+            return finish_review(request, policy, message, text, history, saved, selection=selection)
         if target is None and action == "help_request":
             if result["topic"] == "other" and context.get("catalog"):
                 from .room_scene import explain_registered_scene

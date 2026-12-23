@@ -1557,6 +1557,77 @@ def test_scene_single_lamp_child_hint_and_ack_stream(employee_room, monkeypatch,
     assert (room.writes, hints, events.count(ack)) == before
 
 
+@pytest.mark.parametrize("case", ["stable", "already_changed", "different_lamp", "unavailable", "invalid_vote"])
+def test_scene_identity_overlaps_real_recheck_but_cannot_select_a_write(employee_room, monkeypatch, case):
+    import employee_scene_plugin as app
+    from employee_scene_plugin import room_batch
+
+    room = employee_room
+    direct_fixture(room)
+    for label, row in room.rows.items():
+        state = row["state"]
+        if "power" in state:
+            state["power"] = label == "device-3"
+        if "channel_power" in state:
+            state["channel_power"] = dict.fromkeys(state["channel_power"], False)
+    room.rows["device-5"]["state"].update(position_percent=50, target_position_percent=50)
+    room.bad_vote = case == "invalid_vote"
+    runtime = SimpleNamespace(control=SimpleNamespace(drain_requested=False), stream_writer=lambda event: None)
+    claims, hints, reads, frames = [], [], [], []
+    claim = room_batch.start_confirmed
+    clock, invoke = room.sample_time, room.model.invoke.side_effect
+
+    def claimed(*args):
+        code = claim(*args)
+        if code:
+            claims.append(code)
+        return code
+
+    def hint(policy, child, control, delay):
+        assert len(claims) == 1 and room.read_count == 1 and not room.writes
+        assert control is runtime.control and delay == 0
+        hints.append(child)
+
+    def sample():
+        if room.read_count == 2:
+            reads.append(len(hints))
+            if case == "unavailable":
+                room.rows["device-3"]["online"] = False
+            if case in ("already_changed", "different_lamp"):
+                room.rows["device-3"]["state"]["power"] = False
+            if case == "different_lamp":
+                room.rows["device-1"]["state"]["power"] = True
+        return clock()
+
+    def score(messages, **kwargs):
+        protocol, data = messages[0].content.split("\n", 1)
+        if protocol == "residential.scene.steps.v1":
+            assert len(hints) == 1
+            frame = json.loads(data)
+            assert set(frame) == {"scene", "revision", "observed_at", "steps"}
+            frames.append(frame)
+        return invoke(messages, **kwargs)
+
+    room.sample_time = sample
+    room.model.invoke.side_effect = score
+    monkeypatch.setattr(room_batch, "start_confirmed", claimed)
+    monkeypatch.setattr(app, "_identity_enabled", lambda _: True)
+    monkeypatch.setattr(app, "_start_identity", hint)
+    report = room.submit(runtime=runtime).response_metadata["office_scene"]
+    assert reads == [1] and len(hints) == 1
+    assert frames[0]["steps"][0]["label"] == "device-3"
+    if case in ("invalid_vote", "unavailable"):
+        assert report["status"] == "held" and not room.writes
+    elif case == "already_changed":
+        assert report["complete"] and not room.writes and not report["selection_score_reused"]
+    else:
+        assert report["complete"] and len(room.writes) == 1
+        assert (hints[0] == room.observe_power[0][0]) is (case == "stable")
+        assert report["selection_score_reused"] is (case == "stable")
+        if case == "different_lamp":
+            assert len(frames) == 2 and frames[1]["steps"][0]["label"] == "device-1"
+
+
 @pytest.mark.parametrize("case", ["primary", "named", "disabled", "multi", "bad_vote", "missing_state", "lost_ack"])
 def test_only_interactive_single_change_scene_binds_latest_lamp_sample(employee_room, monkeypatch, case):
     from hashlib import sha256
