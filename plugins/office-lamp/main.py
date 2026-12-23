@@ -1937,12 +1937,29 @@ def finish_review(request, policy, message, text, history, saved, *, selection=N
                         restore_reference=plan["restore_ref"])
 
 
-def execute_scene(request, policy, message, text, history, proposal, *, selection=None):
+def _scene_steps_input(frame):
+    return "residential.scene.steps.v1\n" + json.dumps(frame, ensure_ascii=False)
+
+
+def execute_scene(request, policy, message, text, history, proposal, *, selection=None, prepared_steps=None):
     from . import room_scene
 
     def score(frame):
-        response = score_advice(request, "residential.scene.steps.v1\n" + json.dumps(frame, ensure_ascii=False), text)
-        return json.loads(response.text)
+        return json.loads(score_advice(request, _scene_steps_input(frame), text).text)
+
+    def take_steps(frame):
+        # Never use a prepared answer for a different model input or turn.
+        model, source, raw, prompt, future = prepared_steps
+        if (source != message or raw != text or request.model is not model or prompt != _scene_steps_input(frame)):
+            raise ValueError("Prepared scene steps belong to a different request")
+        joined = time.perf_counter_ns()
+        advice, started, finished = future.result()
+        owner = getattr(getattr(request, "runtime", None), "control", None)
+        if (owner is None or getattr(owner, "drain_requested", False) or not registered_model(request, policy)
+                or _load_binding() != policy or not _history_read_mode(policy, notice_only=True)
+                or not room_sample_current(frame)):
+            raise ValueError("Scene steps changed while awaiting the model")
+        return advice, max(0, min(joined, finished) - started)
 
     pending = None
 
@@ -2043,7 +2060,8 @@ def execute_scene(request, policy, message, text, history, proposal, *, selectio
         report = room_scene.run(policy, message, proposal, raw=text, read=read,
                                 fresh=room_sample_current, score=score, write=write, write_lamps=write_lamps,
                                 selection=selection, prepare_identity=prepare_identity if control is not None else None,
-                                write_single_power=partial(write, single_power=True) if interactive else None)
+                                write_single_power=partial(write, single_power=True) if interactive else None,
+                                early_score=take_steps if interactive and prepared_steps is not None else None)
     return scene_reply(proposal, report)
 
 
@@ -2575,9 +2593,10 @@ class _ScenePurposeStopped(Exception):
 
 
 class _ScenePurpose(Future):
-    """Read-only intent for one authenticated turn, never a device or scene plan."""
+    """Read-only model results for one authenticated turn. No execution authority."""
 
     name_vote = None
+    steps = None
 
     def publish(self, decision, request, policy, text, vote, options, current):
         finished = time.perf_counter()
@@ -2597,10 +2616,41 @@ class _ScenePurpose(Future):
                 began = time.perf_counter()
                 result = local_scene_name_review(request, policy, text, entry)
                 pending.set_result((result, began, time.perf_counter()))
+                return result is True
             except BaseException as exc:
                 pending.set_exception(exc)
                 if not isinstance(exc, Exception):
                     raise
+        return decision[0] == "operate"
+
+    def prepare_steps(self, request, policy, message, text, vote, options, snapshot, current, attach):
+        """Ask the same model question early, without claiming or starting the scene."""
+        from . import office_scene_plan, room_scene
+
+        if (not options["require_groups"] or not policy.get("direct_scene_approvals")
+                or not policy.get("status") or message.startswith("cron:") or not current()):
+            return
+        try:
+            proposal, selection = room_scene.offer_and_frame(policy, snapshot, {**vote, "target": "scene"})
+            if (not selection.frame["steps"] or not office_scene_plan.approved_directly(policy, proposal)
+                    or office_scene_plan.scene_scope_issue(proposal["name"], text, snapshot)):
+                return
+            prompt = _scene_steps_input(selection.frame)
+        except (KeyError, TypeError, ValueError, OSError):
+            # No model call was started. The normal route must still rebuild
+            # the plan against its live registration or decline the request.
+            return
+        future = Future()
+        if not current() or not attach((request.model, message, text, prompt, future)):
+            return
+        try:
+            began = time.perf_counter_ns()
+            advice = json.loads(score_advice(request, prompt, text).text)
+            future.set_result((advice, began, time.perf_counter_ns()))
+        except BaseException as exc:
+            future.set_exception(exc)
+            if not isinstance(exc, Exception):
+                raise
 
     def review(self, timings, request, policy, text, entry, snapshot, control):
         if self.name_vote is None:
@@ -3051,7 +3101,17 @@ class _EarlyRead:
                             and registered_model(request, policy) and _load_binding() == policy
                             and _offer_enabled(policy, overlap) and room_sample_current(snapshot))
 
-                outcome.publish(decision, request, policy, text, vote, options, current)
+                def attach(steps):
+                    # take() claims this slot under the same lock. Once it wins,
+                    # only the synchronous route may ask the steps question.
+                    with self.lock:
+                        if not self._owns_offer(slot, pending):
+                            return False
+                        outcome.steps = steps
+                        return True
+
+                if outcome.publish(decision, request, policy, text, vote, options, current):
+                    outcome.prepare_steps(request, policy, message, text, vote, options, snapshot, current, attach)
                 return
             result = score_initial_room(request, snapshot, text, vote, **options)
             scored_at = time.perf_counter()
@@ -3901,7 +3961,9 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
                         or not registered_model(request, policy)):
                     return chat_reply("本次请求已停止或登记发生变化，没有发送设备指令。")
                 power_delivery.remember_scene_timing(policy, message, timings)
-                return execute_scene(request, policy, message, text, history, proposal, selection=selection)
+                steps = purpose_offer[1].steps if purpose_offer is not None else None
+                return execute_scene(request, policy, message, text, history, proposal, selection=selection,
+                                     prepared_steps=steps)
             power_delivery.remember_scene_timing(policy, message, timings)
             offer = {"scene": proposal, "raw_digest": lamp_review.raw_digest(text)}
             if direct:

@@ -173,7 +173,7 @@ def contact_receipts(write, snapshot, jobs):
 
 
 def run(policy, message, approved, *, raw, read, fresh, score, write, write_lamps=None, selection=None,
-        prepare_identity=None, write_single_power=None):
+        prepare_identity=None, write_single_power=None, early_score=None):
     """Read and score the complete change set before the first field submission."""
     started = perf_counter_ns()
     report = {"targets": approved["targets"], "verified_writes": 0, "at_goal": None, "complete": False}
@@ -258,7 +258,11 @@ def run(policy, message, approved, *, raw, read, fresh, score, write, write_lamp
                     prepare_identity(room_batch.child_id(code, selection.power_ordinal))
                 with ThreadPoolExecutor(max_workers=1) as worker:
                     pending_read = worker.submit(observe, "initial_room_read")
-                    earlier_advice = timed("member_scoring", score, selection_frame)
+                    if early_score is None:
+                        earlier_advice = timed("member_scoring", score, selection_frame)
+                    else:
+                        earlier_advice, hidden = timed("member_scoring", early_score, selection_frame)
+                        durations["member_score_overlap"] = hidden
                     snapshot, plan = pending_read.result()
             else:
                 snapshot, plan = observe("initial_room_read")

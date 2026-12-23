@@ -294,7 +294,8 @@ def employee_room(site, tmp_path, monkeypatch, request):
         worker = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})
         worker.start()
         try:
-            control.submit = lambda **kw: app.route(SimpleNamespace(model=model, state={"messages": [user]}, **kw)).result[0]
+            control.submit = lambda booking_context=None, **kw: app.route(
+                SimpleNamespace(model=model, state={"messages": [user]}, **kw), booking_context).result[0]
             control.binding = binding
             control.rows = rows
             yield control
@@ -1335,6 +1336,160 @@ def test_local_name_review_preserves_field_and_member_checks(employee_room, monk
         assert "scene_name_model" in result.response_metadata["office_room_timing"]
         app.route(request, ctx)
         assert len(room.writes) == 12 and len(reviews) == 1
+
+
+@pytest.mark.parametrize("employee_room", ["catalog_name"], indirect=True)
+@pytest.mark.parametrize("case", ["direct", "review", "hold", "query", "rule", "veto", "error", "stale_identity",
+                                  "changed_intent", "different_frame", "drain", "changed_room", "busy", "all_done",
+                                  "multi", "wrong_model", "lost_ack", "pending_booking",
+                                  "in_flight", "drain_during_steps", "changed_binding", "late_graph"])
+def test_early_scene_steps_are_advice_for_one_graph_turn(employee_room, monkeypatch, case):
+    from concurrent.futures import Future
+    from time import perf_counter
+
+    import employee_scene_plugin as app
+    from employee_scene_plugin import lamp_review, room_power_history
+    from employee_scene_plugin.office_scene_plan import catalog
+    from langchain_core.messages import AIMessage
+
+    room = employee_room
+    enable_catalog_overlap(room)
+    policy, _ = direct_fixture(room)
+    entry, = policy["registered_scenes"]
+    raw = entry["name"]
+    context = Mock()
+    runtime = SimpleNamespace(control=SimpleNamespace(drain_requested=False), stream_writer=lambda _: None)
+    monkeypatch.setattr(app, "_history_read_mode", lambda *a, **kw: "overlap")
+    room_power_history.record_read(policy, "other", "query")
+    lamp_review.lookup(policy, "other")
+    for label, row in room.rows.items():
+        state = row["state"]
+        if "power" in state:
+            state.update(power=case != "all_done" and label == "device-3", color_temperature_kelvin=4100)
+        if "channel_power" in state:
+            state["channel_power"] = dict.fromkeys(state["channel_power"], False)
+    if case not in ("multi", "drain_during_steps"):
+        room.rows["device-5"]["state"].update(position_percent=50, target_position_percent=50)
+    room.bad_vote = case == "veto"
+    room.no_ack = case == "lost_ack"
+    previous = room.model.invoke.side_effect
+    calls = []
+    selecting = True
+    message = "fixture-turn"
+    entered, reread = Event(), Event()
+    racing = case in ("in_flight", "drain_during_steps", "changed_binding")
+    if racing:
+        original_sample_time = room.sample_time
+
+        def field_time():
+            if room.read_count == 2:
+                assert not room.writes
+                reread.set()
+            return original_sample_time()
+
+        room.sample_time = field_time
+
+    def model(messages, **kw):
+        schema, encoded = messages[0].content.split("\n", 1)
+        assert messages[1].content == raw
+        common = dict(model="home-decision-9b", mode="advice", inference_ms=7, executed=False)
+        if schema == "residential.request.purpose.v1":
+            purpose = {"review": "hold", "hold": "hold", "query": "read", "rule": "rule"}.get(case, "operate")
+            return AIMessage(content=json.dumps(dict(common, purpose=purpose, operation="other")))
+        if schema == "residential.scene.name_review.v1":
+            return AIMessage(content=json.dumps(dict(common, scene_id=entry["id"], revision=catalog(policy)["revision"],
+                                                     purpose="hold" if case == "hold" else "operate")))
+        assert schema == "residential.scene.steps.v1"
+        calls.append((selecting, encoded))
+        if racing:
+            entered.set()
+            assert reread.wait(4)
+            if case == "drain_during_steps":
+                runtime.control.drain_requested = True
+            if case == "changed_binding":
+                room.binding.write_text(json.dumps(dict(policy, actor="updated")))
+        if case == "error":
+            raise ValueError("model failed")
+        return previous(messages, **kw)
+
+    room.model.invoke.side_effect = model
+    sampled = app.read_status(policy, room=True, room_properties=True)
+    vote = dict(mode="advice", model="home-decision-9b", revision=catalog(policy)["revision"], executed=False,
+                action="run_scene", scene_id=entry["id"], inference_ms=8)
+    observed, future = Future(), Future()
+    now = perf_counter()
+    observed.set_result((policy, room.model, raw, sampled, now))
+    future.set_result((policy, room.model, raw, (sampled, vote), {}, {}, now, now))
+    early = app._early_read
+    early.slot = runtime.control, message, future, observed
+    if case == "busy":
+        room_power_history.begin(policy, "interleaved", raw)
+    if racing:
+        worker = Thread(target=early._offer, args=(early.slot, [], True))
+        worker.start()
+        assert entered.wait(4)
+    else:
+        if case == "late_graph":
+            # A handoff while the read-only plan is being built prevents a
+            # second model call. The original foreground path owns the score.
+            from employee_scene_plugin import room_scene
+            offer = room_scene.offer_and_frame
+
+            def handoff(*args):
+                result = offer(*args)
+                early.slot = None
+                return result
+
+            monkeypatch.setattr(room_scene, "offer_and_frame", handoff)
+        early._offer(early.slot, [], True)
+        if case == "late_graph":
+            assert not calls and early.advice[3].steps is None
+            return
+    assert not room.writes and not room.questions and room.read_count == 1
+    if case == "busy":
+        assert early.advice is None and not calls
+        return
+    assert app._can_prepare(policy, message)
+    selecting = False
+    assert len(calls) == int(case not in ("hold", "query", "rule", "all_done"))
+    if calls:
+        assert calls[0][0] and json.loads(calls[0][1])["observed_at"] == sampled["observed_at"]
+    if case == "changed_room":
+        room.rows["device-3"]["state"]["power"] = False
+    if case == "drain":
+        runtime.control.drain_requested = True
+    if case == "pending_booking":
+        monkeypatch.setattr(app.office_booking, "after_room_score", lambda *a, **kw: app.chat_reply("pending"))
+    if case in ("stale_identity", "different_frame", "changed_intent", "wrong_model"):
+        outcome = early.advice[3]
+        parts = list(outcome.steps)
+        parts[{"wrong_model": 0, "stale_identity": 1, "changed_intent": 2, "different_frame": 3}[case]] = "other"
+        outcome.steps = tuple(parts)
+    if case == "rule":
+        assert not calls and early.advice[3].steps is None
+        return
+    result = room.submit(runtime=runtime, booking_context=context)
+    if racing:
+        worker.join(4)
+        assert reread.is_set() and not worker.is_alive()
+    if case in ("direct", "review", "multi", "all_done", "changed_room", "in_flight"):
+        assert "office_scene" in result.response_metadata, (result.content, result.response_metadata)
+        report = result.response_metadata["office_scene"]
+        assert report["complete"] and report["at_goal"] == 15
+        assert len(room.writes) == (2 if case == "multi" else 0 if case in ("all_done", "changed_room") else 1)
+        if case != "all_done":
+            assert report["timings_ms"]["member_score_overlap"] > 0
+            assert report["selection_score_reused"] is (case != "changed_room")
+    elif case == "lost_ack":
+        assert len(room.writes) == 1 and not result.response_metadata["office_scene"]["complete"]
+    else:
+        assert not room.writes
+    assert not context.model_factory.get_chat_model.called
+    assert not room.questions and all(early for early, _ in calls)
+    saved = list(room.writes)
+    if saved:
+        room.submit(runtime=runtime, booking_context=context)
+        assert room.writes == saved and len(calls) == 1
 
 
 def test_overlapped_scene_still_needs_its_purpose_and_member_votes(employee_room, monkeypatch):
