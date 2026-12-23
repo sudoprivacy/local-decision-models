@@ -344,7 +344,7 @@ def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_a
                 row.setdefault("missed_probe_ms", []).append(round((time.monotonic() - started) * 1000))
                 break
 
-    def read(reader, policy, *, initial=False, after_ack=False, next_poll=None, probe=False):
+    def read(reader, policy, *, initial=False, after_ack=False, next_poll=None, probe=False, full_slot=False):
         nonlocal check_pending
         started = time.monotonic()
         detail = {}
@@ -377,9 +377,12 @@ def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_a
             detail["probe_ms"] = cost
         # The native executor reads again in order immediately before sending.
         if next_poll is not None:
-            sample = after_ack_reader.try_before(reader, policy.node_id, next_poll, **poll_options)
+            options = {**poll_options, "full_slot": True} if full_slot else poll_options
+            sample = after_ack_reader.try_before(reader, policy.node_id, next_poll, **options)
             if sample is None:
-                if probing:
+                if full_slot:
+                    session.close()  # Next slot must request a new full pair.
+                if probing or full_slot:
                     missed_probe(started)
                 return None
             value = read_state(sample, policy)
@@ -554,8 +557,14 @@ def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_a
                 # the stream, forcing the next read to take both replies.
                 intermediate = offset % 0.5 == 0.25 or offset in (0.5, 1.5)
                 probe = intermediate and session is not None and session.can_probe
-                observed = read(reader, policy, after_ack=True, probe=probe,
-                                next_poll=due + 0.25 if probe else None)
+                # Do not stack the split-read fallback on top of a timed-out
+                # full pair. Only a signed, previously working stream gets
+                # this path, and at most once can it fail per command.
+                bounded = (offset in (1.0, 2.0) and not missed and session is not None
+                           and session.can_probe and session.stream is not None
+                           and getattr(reader, "_try_ordered_room_reads", True))
+                observed = read(reader, policy, after_ack=True, probe=probe, full_slot=bounded,
+                                next_poll=due + 0.25 if probe or bounded else None)
                 if observed is not None:
                     value = observed
                     if offset == 2.0 and session is not None:

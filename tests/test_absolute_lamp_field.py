@@ -2678,6 +2678,53 @@ def test_one_short_check_after_unchanged_two_second_pair(baseline_bridge, monkey
                           "timed_out": 11, "prior_timeout": 11, "slow_pair": 11}[case]
 
 
+@pytest.mark.parametrize("slot, node_number", [(1000, 4), (2000, 9)])
+@pytest.mark.parametrize("case", ["late", "wrong_id", "refusal", "offline"])
+def test_signed_slow_full_pair_keeps_next_slot_and_explicit_errors_stop(
+    baseline_bridge, monkeypatch, slot, node_number, case,
+):
+    server, cfg, gw, events = baseline_bridge
+    answer = gw.respond
+    nodes = []
+
+    def inject(req):
+        result = answer(req)
+        if req["method"] == "gateway_get.node" and req["params"]["id"] == 101:
+            nodes.append(req["id"])
+            if len(nodes) <= node_number:
+                result["nodes"][0]["params"]["p"] = False
+            if len(nodes) == node_number:
+                if case == "late":
+                    time.sleep(.38)
+                elif case == "wrong_id":
+                    result["id"] -= 1
+                elif case == "refusal":
+                    result["error"] = "refused"
+                else:
+                    result["nodes"][0]["o"] = False
+        return result
+
+    monkeypatch.setattr(gw, "respond", inject)
+    body, _ = baseline_request(cfg, gw, "bounded-full-pair", True)
+    status, ack, receipt = post_power(server, body)
+    assert (status, ack, gw.mock_commands_sent) == (200, "1", 1)
+    if case != "late":
+        assert receipt["executed"] is not True
+        assert len(nodes) == node_number
+        return
+    assert receipt["executed"] is receipt["gateway_ack"] is receipt["power_after"] is True
+    assert len(nodes) == node_number + 1
+    assert events[-4:] == [("gateway_get.topology", None), ("gateway_get.node", 101)] * 2
+    with contextlib.closing(sqlite3.connect(cfg["ledger"])) as con:
+        rows = json.loads(con.execute("select samples from field_readbacks").fetchone()[0])
+    assert len(rows[2]["missed_probe_ms"]) == 1
+    assert len(rows[3:]) == node_number
+    assert set(rows[-1]["readback_ms"]) == {"connect_poll_ms"}
+    start = rows[-1]["elapsed_ms"] - rows[-1]["read_ms"] - rows[2]["elapsed_ms"]
+    assert slot + 249 <= start < slot + 350
+    assert [r["power"] for r in rows[3:]] == [False] * (node_number - 1) + [True]
+
+
 @pytest.mark.parametrize("fault", ["changed_room", "offline", "duplicate", "rejected", "stale_id"])
 def test_late_probe_never_substitutes_for_room_validation(baseline_bridge, monkeypatch, fault):
     server, cfg, gw, events = baseline_bridge

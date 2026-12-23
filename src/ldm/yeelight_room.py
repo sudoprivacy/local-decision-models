@@ -461,13 +461,16 @@ class LampReadback:
             self.timing[span] = round((time.monotonic() - started) * 1000)
 
     @classmethod
-    def try_before(cls, reader, node_id, next_poll, *, session=None):
+    def try_before(cls, reader, node_id, next_poll, *, session=None, full_slot=False):
         """One optional paired read. Reserve time for the next normal check.
 
         Do not fall back to a second connection or change the reader's mode
         in this slot. An explicit refusal or invalid inventory still fails.
         """
-        window = min(0.125, next_poll - time.monotonic() - 0.075)
+        # An established full slot gets a larger budget than a speculative
+        # read. Leave time to discard the stream and start the next check.
+        remaining = next_poll - time.monotonic()
+        window = min(0.200, remaining - 0.050) if full_slot else min(0.125, remaining - 0.075)
         if window < 0.025 or not getattr(reader, "_try_ordered_room_reads", True):
             return None
         try:

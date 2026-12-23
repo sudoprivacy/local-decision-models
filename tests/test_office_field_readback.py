@@ -38,6 +38,9 @@ def test_extra_read_deadline_and_incompatible_reader(monkeypatch):
     for due in [1.0, 0.91]:
         assert wire.LampReadback.try_before(reader, 42, due) is None
     assert budgets == pytest.approx([0.125, 0.085])
+    for due in [1.0, 0.91, 0.79]:
+        assert wire.LampReadback.try_before(reader, 42, due, full_slot=True) is None
+    assert budgets[2:] == pytest.approx([0.200, 0.110])
     assert reader._try_ordered_room_reads and reader.timeout == 3
 
 
