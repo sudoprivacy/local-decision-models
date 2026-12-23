@@ -24,6 +24,9 @@ READBACK_OFFSETS_SECONDS = (
 # On one healthy, signed single-lamp stream, check halfway to each of
 # these regular slots. No new connection and no read outside this write.
 _LATE_CHECK_SLOTS = (2.75, 3.0, 3.25)
+# Optional midpoints follow a successful full one-second check. As above,
+# these are the regular deadlines. The hint starts 125 ms before each one.
+_MIDPOINT_SLOTS = (1.25, 1.5)
 
 
 def _sample_offsets(origin, started, finished):
@@ -306,6 +309,18 @@ def _instant_primary(registration, scope, now):
             and 0 <= now - int(start) < 180)
 
 
+def readback_midpoints_enabled(registration, scope):
+    """Extra reads in this enrollment only. No changes to the command or its deadline."""
+    if not scope:
+        return False
+    expected = ("midpoints-v1 " + scope).encode("ascii")
+    try:
+        with registration.with_name("lamp-readback.txt").open("rb") as stream:
+            return stream.read(len(expected) + 1) == expected
+    except OSError:
+        return False
+
+
 def group_overlap_enabled(registration, scope):
     """Local scheduling preference only. current_group checks all baseline requirements."""
     if not scope:
@@ -333,7 +348,7 @@ def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_a
         on_power_ack=None, final_check=None, final_monitor=None, reserve_stream=None, final_seed=None,
         check_name=None, baseline=None, check_group=None, group_cadence=None, ordered_group=False,
         group_baseline=None, on_group_partial=None, joint_room=None, on_power_sample=None,
-        transition_registration=None):
+        transition_registration=None, readback_registration=None):
     if baseline is not None:
         if (check_name is None or final_monitor is None or final_check is None or group_enrolled is None
                 or args[-5:-4] != ["set-power"] or args[-4] == args[-3]):
@@ -405,6 +420,8 @@ def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_a
         # Absolute power has at most two pre-write reads. Native code can also do
         # three final checks after the wrapper exhausts its polling schedule.
         late = len(_LATE_CHECK_SLOTS) if absolute and baseline is not None else 0
+        if late and readback_registration is not None:
+            late += len(_MIDPOINT_SLOTS)
         if len(samples) < 7 + int(absolute) + len(READBACK_OFFSETS_SECONDS) + late:
             finished = time.monotonic()
             elapsed, duration = _sample_offsets(start, started, finished)
@@ -622,6 +639,7 @@ def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_a
         # Preserve the native full-state comparison, including real changes to
         # brightness or temperature. Extend reads only while the old state persists.
         if policy.node_id == node:
+            midpoint_stream = None
             unchanged_at_two = False
             late_stream = None
             for offset in READBACK_OFFSETS_SECONDS:
@@ -640,6 +658,9 @@ def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_a
                 if (absolute and offset == 1.0 and getattr(reader, "_try_ordered_room_reads", True)
                         and hasattr(after_ack_reader, "try_before")):
                     lead = 0.25
+                elif (offset in _MIDPOINT_SLOTS and midpoint_stream is not None and not missed
+                      and session.stream is midpoint_stream and session.can_probe):
+                    lead = 0.125
                 elif offset == 2.0 and session is not None and session.can_probe:
                     # Reinvest one saved request just before the two-second check.
                     lead = 0.125
@@ -655,11 +676,12 @@ def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_a
                     lead = 0.125
                 if lead is not None and remaining > lead:
                     time.sleep(remaining - lead)
-                    late_slot = round((offset - lead) * 1000) if offset in _LATE_CHECK_SLOTS else None
+                    tagged = offset in _MIDPOINT_SLOTS or offset in _LATE_CHECK_SLOTS
+                    late_slot = round((offset - lead) * 1000) if tagged else None
                     extra = read(reader, policy, next_poll=due, probe=True, late_slot=late_slot)
                     if extra is not None and extra != before:
                         return extra
-                    if (offset == 2.25 or offset in _LATE_CHECK_SLOTS) and extra is not None:
+                    if (offset == 2.25 or tagged) and extra is not None:
                         # The hint changed, but its independent pair disagreed.
                         # Do not keep probing this stream on the regular slot.
                         session.close()
@@ -680,6 +702,11 @@ def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_a
                                 next_poll=due + 0.25 if probe or bounded else None)
                 if observed is not None:
                     value = observed
+                    if (offset == 1.0 and bounded and baseline is not None and absolute
+                            and not missed and observed == before and session.can_probe
+                            and session.stream is not None and readback_registration is not None
+                            and readback_midpoints_enabled(readback_registration, late_scope)):
+                        midpoint_stream = session.stream
                     if offset == 2.0 and session is not None:
                         unchanged_at_two = observed == before and session.can_probe and session.stream is not None
                     if (offset == 2.5 and unchanged_at_two and not missed and observed == before
@@ -1023,6 +1050,7 @@ def serve(field, archive, expected, registration):
                                        after_ack_reader=LampReadback if named else None,
                                        late_scope=late_scope,
                                        transition_registration=registration if baseline else None,
+                                       readback_registration=registration if baseline else None,
                                        on_power_sample=emit_sample if report_sample else None,
                                        on_power_ack=emit_ack if named and "observe_power" in request else None)
                     finally:

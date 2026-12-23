@@ -3385,3 +3385,70 @@ def test_late_probe_does_not_confirm_across_a_closed_gateway_stream(baseline_bri
     assert 2749 <= start < 2820
     assert set(rows[-1]["readback_ms"]) == {"connect_poll_ms"}
     assert all(r["power"] is False for r in rows[3:-1])
+
+
+@pytest.mark.parametrize("case, index, expected_ms", [
+    ("change", 5, 1125), ("change", 7, 1375), ("unchanged", 7, 1500),
+    ("slow", 5, 1250), ("mismatch", 5, 1250), ("stale_id", 5, None),
+    ("rejected", 7, None), ("wrong_room", 7, None), ("wrong_scope", 5, 1250),
+])
+def test_signed_midpoints_need_a_full_pair_and_do_not_move_other_checks(
+    baseline_bridge, tmp_path, monkeypatch, case, index, expected_ms,
+):
+    import field_cli
+
+    server, cfg, gw, events = baseline_bridge
+    scope = field_cli.registration_scope(cfg) if case != "wrong_scope" else "c" * 64
+    (tmp_path / "lamp-readback.txt").write_bytes(f"midpoints-v1 {scope}".encode())
+    original = gw.respond
+    nodes = []
+
+    def reply(req):
+        value = original(req)
+        if req["method"] == "gateway_get.node" and req["params"]["id"] == 101:
+            nodes.append(req["id"])
+            n = len(nodes)
+            if n < index or (n == index and case == "unchanged") or (n == index + 1 and case == "mismatch"):
+                value["nodes"][0]["params"]["p"] = False
+            if n == index:
+                if case == "slow":
+                    time.sleep(.12)
+                elif case == "stale_id":
+                    value["id"] = nodes[0]
+                elif case == "rejected":
+                    value["error"] = "refused"
+        if case == "wrong_room" and len(nodes) == index and req["method"] == "gateway_get.topology":
+            for row in value["nodes"]:
+                if row["id"] == 101:
+                    row["roomid"] += 1
+        return value
+
+    monkeypatch.setattr(gw, "respond", reply)
+    body, _ = baseline_request(cfg, gw, "midpoint", True)
+    status, ack, receipt = post_power(server, body)
+    assert (status, ack, gw.mock_commands_sent) == (200, "1", 1)
+    assert len(set(nodes)) == len(nodes)
+    if expected_ms is None:
+        assert receipt["executed"] is not True
+        assert len(nodes) == index + int(case == "wrong_room")
+        return
+    assert receipt["executed"] is receipt["power_after"] is True
+    assert events[-2:] == [("gateway_get.topology", None), ("gateway_get.node", 101)]
+    with contextlib.closing(sqlite3.connect(cfg["ledger"])) as db:
+        rows = json.loads(db.execute("select samples from field_readbacks").fetchone()[0])
+    starts = [r["elapsed_ms"] - r["read_ms"] - rows[2]["elapsed_ms"] for r in rows[3:]]
+    for slot in range(250, expected_ms, 250):
+        assert any(slot - 1 <= t < slot + 70 for t in starts)
+    assert expected_ms - 1 <= starts[-1] < expected_ms + 70
+    assert all(r["power"] is False for r in rows[3:-1])
+    assert "unchanged_ms" not in rows[-1]["readback_ms"]
+    if case == "change":
+        assert rows[-1]["late_slot_ms"] == expected_ms and "probe_ms" in rows[-1]
+    if case == "wrong_scope":
+        assert all("late_slot_ms" not in row for row in rows)
+    if case == "slow":
+        assert len(rows[2]["missed_probe_ms"]) == 1
+    if case in ("slow", "mismatch"):
+        assert set(rows[-1]["readback_ms"]) == {"connect_poll_ms"}
+    assert post_power(server, body) == (200, None, receipt)
+    assert gw.mock_commands_sent == 1
