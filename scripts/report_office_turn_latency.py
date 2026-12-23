@@ -12,9 +12,9 @@ from pathlib import Path
 from statistics import median
 
 if __package__:
-    from .report_office_lamp_latency import completed_queries
+    from .report_office_lamp_latency import completed_queries, validate_readback_paths
 else:
-    from report_office_lamp_latency import completed_queries
+    from report_office_lamp_latency import completed_queries, validate_readback_paths
 
 
 def _ms(obj, key):
@@ -777,6 +777,50 @@ def _milestone_stats(turns, event):
     }
 
 
+def readback_window(captures):
+    """Locate the last old reading and the first confirmed new one in each local turn.
+
+    Start times belong to completed reads. An old reply can be a node-only
+    probe. The new value needs a full check. The intervening gap may include
+    missed probes or other work and does not measure a device transition.
+    """
+    pairs = list(captures)
+    employee_milestones(pairs)
+    groups = {"direct": [], "scene": []}
+    for pair in pairs:
+        for row in pair["records"]:
+            polls = row["trace"][3:]
+            paths = _read_paths(row, polls)
+            if not paths:
+                raise ValueError("need the ordered field reads")
+            validate_readback_paths(paths)
+            ack = row["ack"]
+            changed, duration = polls[-1]
+            metrics = dict(ack_to_confirmed_read=changed - ack, confirming_read=duration)
+            if len(polls) > 1:
+                old, cost = polls[-2]
+                metrics.update(
+                    enter_to_last_old_start=old - cost,
+                    ack_to_last_old_start=old - cost - ack,
+                    last_old_read=cost,
+                    gap_between_reads=changed - duration - old,
+                    last_old_start_to_confirmation=changed - old + cost,
+                )
+            groups["scene" if row.get("child") else "direct"].append(metrics)
+
+    def report(rows):
+        with_old = [r for r in rows if "last_old_read" in r]
+        return {
+            "turns": len(rows),
+            "confirmed_on_first_read": len(rows) - len(with_old),
+            "old_read_started_at_least_1s_after_enter": sum(r["enter_to_last_old_start"] >= 1000 for r in with_old),
+            "old_read_started_at_least_1s_after_ack": sum(r["ack_to_last_old_start"] >= 1000 for r in with_old),
+            "ms": {key: _milestone_stats(rows, key) for key in sorted(set().union(*rows))},
+        }
+
+    return {name: report(rows) for name, rows in groups.items()}
+
+
 def read_wait_sensitivity(captures):
     """Estimate how far eliminating each pre-write delay alone could move the UI.
 
@@ -888,6 +932,8 @@ def main():
                        help="compare direct waits to a separate read-only forward/reverse polling study")
     modes.add_argument("--read-wait-sensitivity", action="store_true",
                        help="estimate local direct-turn latency without each measured pre-write wait")
+    modes.add_argument("--readback-window", action="store_true",
+                       help="locate the last unchanged gateway reply and the first confirmed update")
     modes.add_argument("--milestones", action="store_true",
                        help="measure the three Enter-key milestones for local direct and scene operations")
     modes.add_argument("--scene-pairs", action="store_true",
@@ -903,6 +949,8 @@ def main():
             report = interactive_pairs
         elif args.read_wait_sensitivity:
             report = read_wait_sensitivity
+        elif args.readback_window:
+            report = readback_window
         elif args.milestones:
             report = employee_milestones
         elif args.scene_pairs:

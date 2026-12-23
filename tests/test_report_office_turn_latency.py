@@ -10,6 +10,7 @@ from scripts.report_office_turn_latency import (
     main,
     polling_comparison,
     read_wait_sensitivity,
+    readback_window,
     segments,
     signed_pairs,
     summarize,
@@ -909,3 +910,83 @@ def test_read_wait_sensitivity_cli_reuses_local_proof(tmp_path, capsys, monkeypa
     a["traffic"]["off_host"] = 1
     with pytest.raises(ValueError):
         read_wait_sensitivity([a])
+
+
+def window_pair():
+    pair = local_pair(interactive(scene=True))
+    direct, scene = pair["records"]
+    direct["trace"][-1:] = [[1560, 20], [1830, 30]]
+    direct.update(observed=1830, push_ms=[1840], paint_ms=1860, read_paths=[
+        dict(cost=20, same=True, parts={"unchanged_ms": 20}),
+        dict(cost=30, same=False, probe_ms=10, parts={"reuse_ms": 20}),
+    ])
+    scene["read_paths"] = [dict(cost=14, same=False, parts={"reuse_ms": 14})]
+    return pair
+
+
+def test_readback_window_separates_clocks_and_keeps_first_confirmation():
+    report = readback_window(iter([window_pair()]))
+    direct = report["direct"]
+    assert direct["turns"] == 1 and direct["confirmed_on_first_read"] == 0
+    assert direct["old_read_started_at_least_1s_after_ack"] == 1
+    assert direct["old_read_started_at_least_1s_after_enter"] == 1
+    assert {k: v["ms"]["median"] for k, v in direct["ms"].items()} == {
+        "enter_to_last_old_start": 1540, "ack_to_last_old_start": 1000,
+        "ack_to_confirmed_read": 1290, "confirming_read": 30,
+        "last_old_read": 20, "gap_between_reads": 240, "last_old_start_to_confirmation": 290,
+    }
+    scene = report["scene"]
+    assert scene["turns"] == scene["confirmed_on_first_read"] == 1
+    assert "gap_between_reads" not in scene["ms"]
+
+
+def test_readback_window_does_not_treat_missing_old_read_as_zero():
+    pair = window_pair()
+    other = window_pair()
+    other["seq"] += 12
+    row = other["records"][0]
+    row["trace"].pop(-2)
+    row["read_paths"].pop(0)
+    gap = readback_window([pair, other])["direct"]["ms"]["gap_between_reads"]
+    assert (gap["missing"], gap["samples"], gap["ms"]["median"]) == (1, 1, 240)
+
+
+@pytest.mark.parametrize("change", [
+    {"parts": {"unknown_ms": 15}}, {"cost": 29}, {"same": True}, {"parts": {"unchanged_ms": 30}}, {"parts": {}},
+    {"parts": {"reuse_ms": 23}}, {"parts": {"reuse_ms": True}}, {"parts": {"reuse_ms": -1}},
+])
+def test_readback_window_requires_ordered_confirmation(change):
+    pair = window_pair()
+    pair["records"][0]["read_paths"][-1].update(change)
+    with pytest.raises(ValueError):
+        readback_window([pair])
+
+
+def test_readback_window_cli_redacts_messages_and_checks_local_path(tmp_path, monkeypatch, capsys):
+    pair = window_pair()
+    pair["records"][0]["text"] = "private prompt"
+    path = tmp_path / "private.json"
+    path.write_text(json.dumps(pair), encoding="utf8")
+    monkeypatch.setattr(sys, "argv", ["report", "--readback-window", str(path)])
+    main()
+    out = capsys.readouterr().out
+    assert "private" not in out and json.loads(out) == readback_window([pair])
+    with pytest.raises(ValueError):
+        readback_window([pair, pair])
+    pair["traffic"]["off_host"] = 1
+    with pytest.raises(ValueError):
+        readback_window([pair])
+    pair["traffic"]["off_host"] = 0
+    del pair["records"][0]["read_paths"]
+    with pytest.raises(ValueError):
+        readback_window([pair])
+
+
+def test_readback_window_accepts_complete_fallback_but_no_probe_in_probe():
+    pair = window_pair()
+    old, final = pair["records"][0]["read_paths"]
+    final["parts"] = {"connect_poll_ms": 6, "topology_ms": 7, "node_ms": 7}
+    assert readback_window([pair])["direct"]["turns"] == 1
+    old["probe_ms"] = 0
+    with pytest.raises(ValueError):
+        readback_window([pair])

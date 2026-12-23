@@ -129,14 +129,30 @@ def _change_costs(turns, acknowledged):
     }
 
 
-def _readback_costs(polls):
-    """Separate actual read paths. Never infer a retry from an old sample's duration."""
+def _readback_paths():
     ordered, split = ("ordered_ms",), ("topology_ms", "node_ms")
     paths = {"ordered": ordered, "fallback": ordered + split, "separate": split}
     for path, metric in (("connect_poll", "connect_poll_ms"), ("reuse", "reuse_ms")):
         paths[path] = (metric,)
         paths[path + "_fallback"] = (metric, *split)
     paths["unchanged"] = ("unchanged_ms",)
+    return paths
+
+
+def validate_readback_paths(rows):
+    """Require a known completed path, including paired reads with fallback."""
+    known = {frozenset(keys) for keys in _readback_paths().values()}
+    for row in rows:
+        data = row["readback_ms"]
+        if (frozenset(data) not in known or ("unchanged_ms" in data and "probe_ms" in row)
+                or any(type(ms) is not int or ms < 0 for ms in data.values())
+                or sum(data.values()) + row.get("probe_ms", 0) > row["read_ms"] + 2):
+            raise ValueError("invalid readback cost")
+
+
+def _readback_costs(polls):
+    """Separate actual read paths. Never infer a retry from an old sample's duration."""
+    paths = _readback_paths()
     values = {name: {k: [] for k in (*keys, "read_ms")} for name, keys in paths.items()}
     unknown = 0
     for duration, timing in polls:
