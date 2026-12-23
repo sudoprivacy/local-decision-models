@@ -95,6 +95,47 @@ class PrefillRowsTest(unittest.TestCase):
                 for left, right in zip(staged, expected, strict=True):
                     self.assertTrue(torch.equal(left.view(torch.int32), right.view(torch.int32)))
 
+    def test_short_tail_graph_at_boundary_and_after_longer_inputs(self):
+        import sys
+        from pathlib import Path
+        from unittest.mock import patch
+
+        torch = self.torch
+        device = torch.device("cuda", 0)
+        generator = torch.Generator(device=device).manual_seed(3053)
+        with torch.inference_mode(), patch.object(sys, "path", [str(Path(self.prefill.__file__).parent), *sys.path]):
+            with self.assertRaisesRegex(ValueError, "require direct inputs"):
+                self.prefill._fixed_graphs(self.rows, device, packed_columns=True, short_tail=True)
+            graphs = self.prefill._fixed_graphs(self.rows, device, packed_columns=True, direct=True, short_tail=True)
+            for batch, padded in graphs.shapes:
+                full = graphs.entries[batch, padded]
+                short = graphs.short_entries[batch, padded]
+                self.assertIs(full[0], short[0])
+                self.assertEqual(short[2].size(1), padded - 32)
+                previous = None
+                for gap in (0, 32, 31, 63, 33, 5, 45, 32, 0):
+                    size = padded - gap
+                    shape = (batch, size, 32, 128)
+                    opts = dict(device=device, dtype=torch.bfloat16, generator=generator)
+                    q, k = (torch.randn(shape, **opts) for _ in range(2))
+                    v = torch.randn((batch, size, 64, 128), **opts)[:, :, :32]
+                    g = -torch.rand(shape[:-1], device=device, generator=generator)
+                    args = q, k, v if gap % 2 else v.contiguous(), g, g.sigmoid().bfloat16()
+                    with self.subTest(batch=batch, length=size):
+                        with patch.dict(graphs.short_entries, {}, clear=True):
+                            expected, _ = graphs.run(args)
+                        chosen = short if gap >= 32 else full
+                        with patch.dict(graphs.short_entries if gap < 32 else graphs.entries,
+                                        {(batch, padded): None}):
+                            actual, carry = graphs.run(args)
+                        self.assertIsNone(carry)
+                        self.assertEqual(actual.shape, q.shape)
+                        self.assertTrue(torch.equal(actual.view(torch.int16), expected.view(torch.int16)))
+                        self.assertNotEqual(actual.data_ptr(), chosen[2].data_ptr())
+                        if previous:
+                            self.assertTrue(torch.equal(*previous))
+                        previous = actual, expected
+
     def test_direct_graph_overwrites_padding_and_preserves_prior_output(self):
         import sys
         from pathlib import Path

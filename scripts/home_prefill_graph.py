@@ -205,7 +205,9 @@ class _ChunkGraphs:
 
     shapes = ((1, 192), (1, 128), (2, 256), (2, 128), (3, 128))
 
-    def __init__(self, rows, device, *, packer=None, direct=False):
+    def __init__(self, rows, device, *, packer=None, direct=False, short_tail=False):
+        if short_tail and not direct:
+            raise ValueError("Short final chunks require direct inputs")
         if not isinstance(rows, _FusedRowUpdate):
             raise ValueError("Paired prefill requires the checked GB10 kernel")
         # CUDA records raw pointers, so the table and kernel must outlive every replay.
@@ -213,14 +215,22 @@ class _ChunkGraphs:
         self.direct = direct
         self.stream = torch.cuda.current_stream(device)
         self.entries = {}
+        self.short_entries = {}
         with torch.cuda.device(device), torch.inference_mode():
             for batch, length in self.shapes:
                 self.entries[batch, length] = self._capture(rows, batch, length)
+                if short_tail:
+                    # Both graphs consume the same fully overwritten input on
+                    # the same stream. No additional copy or cached prefix.
+                    static = self.entries[batch, length][0]
+                    self.short_entries[batch, length] = self._capture(rows, batch, length, shared=static)
 
-    def _capture(self, rows, batch, length):
+    def _capture(self, rows, batch, length, *, shared=None):
         shape = (batch, length, 32, 128)
         device = self.stream.device
-        if self.direct:
+        if shared is not None:
+            static = shared
+        elif self.direct:
             layout = (batch, 32, length, 128)
             static = tuple(torch.zeros(dims, dtype=torch.float32, device=device)
                            for dims in (layout, layout, layout, layout, layout[:-1]))
@@ -233,7 +243,9 @@ class _ChunkGraphs:
 
         def compute():
             if self.direct:
-                return _finish_chunks(rows, *static, length, torch.bfloat16, 64, packed=True)[0]
+                limit = length if shared is None else length - 32
+                return _finish_chunks(rows, *static, limit, torch.bfloat16, 64, packed=True,
+                                      short_tail=shared is not None)[0]
             return _graph_prefill(rows, *static, use_qk_l2norm_in_kernel=True, packer=self.packer)[0]
 
         with torch.cuda.stream(side):
@@ -254,7 +266,9 @@ class _ChunkGraphs:
     def run(self, args):
         q, k, v, g, beta = args
         batch, length = q.shape[:2]
-        entry = self.entries.get((batch, (length + 63) // 64 * 64))
+        padded = (length + 63) // 64 * 64
+        entries = self.short_entries if self.short_entries and padded - length >= 32 else self.entries
+        entry = entries.get((batch, padded))
         if (entry is None or not torch.is_inference_mode_enabled() or torch.is_autocast_enabled()
                 or q.shape[2:] != (32, 128) or q.dtype != torch.bfloat16 or q.device != self.stream.device
                 or k.shape != q.shape or v.shape != q.shape or beta.shape != q.shape[:-1] or g.shape != beta.shape
@@ -362,8 +376,12 @@ def _graph_prefill(
 
 
 def _finish_chunks(update_rows, query, key, k_beta, v_beta, g, sequence_length, initial_dtype, chunk_size, *,
-                   packed, initial_state=None, output_final_state=False, prefix=None, prefix_layer=None):
+                   packed, initial_state=None, output_final_state=False, prefix=None, prefix_layer=None,
+                   short_tail=False):
     batch_size, num_heads, total_sequence_length, k_head_dim = key.shape
+    if short_tail and (not packed or chunk_size != 64 or sequence_length != total_sequence_length - 32
+                       or initial_state is not None or output_final_state or prefix is not None or prefix_layer is not None):
+        raise ValueError("Short final chunk requires 32 padded rows and no recurrent state")
     v_head_dim = v_beta.shape[-1]
     # reshape to chunks
     query, key, k_beta, v_beta = [
@@ -382,7 +400,9 @@ def _finish_chunks(update_rows, query, key, k_beta, v_beta, g, sequence_length, 
     # Row updates only touch the strict lower triangle. The diagonal
     # is zero, so restore the identity without another full allocation.
     attn.diagonal(dim1=-2, dim2=-1).fill_(1)
-    value = attn @ v_beta
+    # A half-full terminal chunk has no successor. Keep the full-width row
+    # recurrence above, then multiply only its causal 32 x 32 leading block.
+    value = v_beta if short_tail else attn @ v_beta
     # An uncached first chunk has no incoming contribution. Keep the absent
     # state implicit until a later chunk or prefix snapshot needs it.
     last_recurrent_state = initial_state
@@ -403,14 +423,24 @@ def _finish_chunks(update_rows, query, key, k_beta, v_beta, g, sequence_length, 
     # Propagate only when a previous state exists. A supplied state always counts.
     for i in range(0, total_sequence_length // chunk_size):
         q_i, k_i, v_i = query[:, :, i], key[:, :, i], value[:, :, i]
-        attn = q_i @ k_i.transpose(-1, -2) * decay_mask[:, :, i]
+        weights = row_weights[:, :, i] if packed else None
+        decay_i = decay_mask[:, :, i]
+        g_i = g[:, :, i, :, None]
+        beta_i = k_beta[:, :, i]
+        if short_tail:
+            if i + 1 == total_sequence_length // chunk_size:
+                q_i, k_i, v_i = q_i[:, :, :32], k_i[:, :, :32], v_i[:, :, :32]
+                decay_i, weights = decay_i[:, :, :32, :32], weights[:, :, :32, :32]
+                g_i, beta_i = g_i[:, :, :32], beta_i[:, :, :32]
+            v_i = weights @ v_i
+        attn = q_i @ k_i.transpose(-1, -2) * decay_i
         if last_recurrent_state is None:
             v_new = v_i
             output = attn @ v_new
         else:
-            decay = g[:, :, i, :, None].exp()
+            decay = g_i.exp()
             if packed:
-                keys = row_weights[:, :, i] @ (k_beta[:, :, i] * decay)
+                keys = weights @ (beta_i * decay)
             else:
                 keys = k_cumdecay[:, :, i]
             v_prime = keys @ last_recurrent_state
@@ -436,7 +466,9 @@ def _finish_chunks(update_rows, query, key, k_beta, v_beta, g, sequence_length, 
     return core_attn_out, last_recurrent_state if output_final_state else None
 
 
-def _fixed_graphs(rows, device, *, packed_columns, direct=False):
+def _fixed_graphs(rows, device, *, packed_columns, direct=False, short_tail=False):
+    if short_tail and not direct:
+        raise ValueError("Short final chunks require direct inputs")
     if not packed_columns:
         if direct:
             raise ValueError("Direct inputs require packed columns")
@@ -447,10 +479,11 @@ def _fixed_graphs(rows, device, *, packed_columns, direct=False):
     if not isinstance(rows, _FusedRowUpdate) or not isinstance(accelerated, _FusedRowUpdate):
         raise ValueError("Packed prefill requires verified GB10 row and column kernels")
     factory = DirectInputs if direct else PackedInputs
-    return _ChunkGraphs(accelerated, device, packer=factory(accelerated.cupy, device), direct=direct)
+    return _ChunkGraphs(accelerated, device, packer=factory(accelerated.cupy, device), direct=direct,
+                        short_tail=short_tail)
 
 
-def enable_prefill_graph(model, *, paired=False, packed_columns=False, direct=False):
+def enable_prefill_graph(model, *, paired=False, packed_columns=False, direct=False, short_tail=False):
     """Install on the pinned fallback only. Leave other models and fast kernels alone."""
     digest = hashlib.sha256(inspect.getsource(torch_chunk_gated_delta_rule).encode()).hexdigest()
     layers = [m for m in model.modules() if isinstance(m, Qwen3_5GatedDeltaNet)]
@@ -462,9 +495,12 @@ def enable_prefill_graph(model, *, paired=False, packed_columns=False, direct=Fa
         raise ValueError("Packed columns require paired prefill")
     if direct and not packed_columns:
         raise ValueError("Direct inputs require packed columns")
+    if short_tail and not direct:
+        raise ValueError("Short final chunks require direct inputs")
     device = next(layers[0].parameters()).device
     update_rows = _row_update_for_device(device)
-    chunks = _fixed_graphs(update_rows, device, packed_columns=packed_columns, direct=direct) if paired else None
+    chunks = (_fixed_graphs(update_rows, device, packed_columns=packed_columns, direct=direct,
+                            short_tail=short_tail) if paired else None)
     prefill = partial(_graph_prefill, update_rows, chunks=chunks)
     for layer in layers:
         layer.chunk_gated_delta_rule = prefill
