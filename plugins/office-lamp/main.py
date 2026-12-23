@@ -12,6 +12,7 @@ import sqlite3
 import threading
 import time
 import uuid
+import weakref
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import closing
 from contextvars import copy_context
@@ -150,10 +151,62 @@ def room_server_timings(header, detail=None):
     return metrics
 
 
+def _room_identity_enabled(policy):
+    status = policy.get("status")
+    return (isinstance(status, dict) and status.get("host") == "127.0.0.1" and status.get("port") == 18774
+            and bool(status.get("service_key")) and _identity_enabled(policy))
+
+
+class _RoomIdentity:
+    """One use of one local connection. The first POST never requests a room sample."""
+
+    def __init__(self, policy, message):
+        self.message = message
+        self.issued = time.monotonic()
+        self.nonce = uuid.uuid4().hex
+        self.scope = self._scope(policy)
+        binding = policy["status"]
+        self.conn = http.client.HTTPConnection(binding["host"], binding["port"], timeout=.25)
+        # An unused offer can disappear before the authenticated graph takes it.
+        self.close = weakref.finalize(self, self.conn.close)
+        data = {"actor": policy["actor"], "thread": policy["thread"], "request_id": self.nonce}
+        try:
+            self.conn.request("POST", "/prepare-room-identity", json.dumps(data).encode(),
+                              {"Authorization": "Bearer " + binding["service_key"], "Content-Type": "application/json"})
+        except BaseException:
+            self.close()
+            raise
+
+    @staticmethod
+    def _scope(policy):
+        return hashlib.sha256(json.dumps(policy, sort_keys=True, separators=(",", ":")).encode()).digest()
+
+    def take(self, policy, message, timing):
+        if (not self.close.alive or self.message != message or self.scope != self._scope(policy)
+                or _load_binding() != policy or not _room_identity_enabled(policy)):
+            raise ValueError("Unmatched room identity")
+        now = time.monotonic()
+        if timing is not None:
+            timing["identity_lead_ms"] = round(1000 * (now - self.issued), 3)
+        with self.conn.getresponse() as reply:
+            if reply.status == 404:  # Previous gateways implement the ordinary room request only.
+                self.close()
+                return None
+            if (reply.status != 204 or reply.getheader("X-Room-Request") != self.nonce
+                    or reply.will_close or reply.read(1) or self.conn.sock is None):
+                raise ValueError("Room identity was not verified")
+        if timing is not None:
+            timing["identity_join_ms"] = round(1000 * (time.monotonic() - now), 3)
+        self.conn.sock.settimeout(25)
+        self.conn.auto_open = False
+        self.close.detach()  # read_status now owns the socket, including error cleanup.
+        return self.conn, self.nonce
+
+
 def read_status(
     policy, *, all_devices=False, curtain_observation=False, lamp_observation=False, query=None, channel=None,
     named_lamp=None, named_inventory=False, room=False, room_properties=False, primary_snapshot=False, scoped_read=False,
-    timing_out=None, followup_probe=False,
+    timing_out=None, followup_probe=False, prepared_room=None,
 ):
     binding = policy.get("status")
     if not binding:
@@ -161,16 +214,23 @@ def read_status(
     host = binding["host"]
     if host not in LOCAL_HOSTS:
         raise ValueError("status bridge must be local to this web host")
-    nonce = uuid.uuid4().hex
-    body = {"actor": policy["actor"], "thread": policy["thread"], "request_id": nonce}
     # Only a speculative follow-up gets this short loopback socket budget.
     # A stalled probe must not hold the chat lock for the full foreground timeout.
     probing = followup_probe and room
-    conn = http.client.HTTPConnection(host, binding["port"], timeout=.8 if probing else 25)
-    connected = False
+    prior = None
+    if prepared_room is not None:
+        if not room or not room_properties or probing:
+            raise ValueError("Only the initial scene recheck can use a room probe")
+        identity, message = prepared_room
+        prior = identity.take(policy, message, timing_out)
+    conn, nonce = prior or (http.client.HTTPConnection(host, binding["port"], timeout=.8 if probing else 25),
+                            uuid.uuid4().hex)
+    body = {"actor": policy["actor"], "thread": policy["thread"], "request_id": nonce}
+    connected = prior is not None
     try:
-        conn.connect()
-        connected = True
+        if not connected:
+            conn.connect()
+            connected = True
         room_path = "/room-property-observation" if room_properties else "/room-observation"
         conn.request(
             "POST",
@@ -1941,7 +2001,8 @@ def _scene_steps_input(frame):
     return "residential.scene.steps.v1\n" + json.dumps(frame, ensure_ascii=False)
 
 
-def execute_scene(request, policy, message, text, history, proposal, *, selection=None, prepared_steps=None):
+def execute_scene(request, policy, message, text, history, proposal, *, selection=None, prepared_steps=None,
+                  room_identity=None):
     from . import room_scene
 
     def score(frame):
@@ -2039,7 +2100,15 @@ def execute_scene(request, policy, message, text, history, proposal, *, selectio
         return last_sample
 
     def read_once(timings):
-        nonlocal pending
+        nonlocal pending, room_identity
+        if room_identity is not None:
+            # room_scene calls read for the first time after the atomic batch claim.
+            # No retry, next member or final read may consume this connection.
+            identity, room_identity = room_identity, None
+            if control is None or getattr(control, "drain_requested", False):
+                raise ValueError("The original scene is no longer active")
+            return read_status(policy, room=True, room_properties=True, timing_out=timings,
+                               prepared_room=(identity, message))
         if pending is not None:
             # This one-shot future belongs to the only changing member of
             # this turn. A retry for timestamp ordering must read again.
@@ -2614,8 +2683,24 @@ class _ScenePurpose(Future):
     name_vote = None
     steps = None
     receiver = None
+    room_identity = None
 
-    def publish(self, decision, request, policy, text, vote, options, current):
+    def prepare_reader(self, policy, message, snapshot, vote, current):
+        from . import office_scene_plan, room_scene
+
+        if (not _room_identity_enabled(policy) or not policy.get("direct_scene_approvals")
+                or message.startswith("cron:")):
+            return
+        try:
+            proposal, selection = room_scene.offer_and_frame(policy, snapshot, {**vote, "target": "scene"})
+            if (selection.power_ordinal is not None and office_scene_plan.approved_directly(policy, proposal)
+                    and current()):
+                self.room_identity = _RoomIdentity(policy, message)
+        except (OSError, http.client.HTTPException, KeyError, TypeError, ValueError):
+            # A failure to send a speculative hint leaves the normal check intact.
+            return
+
+    def publish(self, decision, request, policy, text, vote, options, current, *, message=None, snapshot=None):
         finished = time.perf_counter()
         if (decision[0] == "hold" and options["require_groups"] and policy.get("direct_scene_approvals")
                 and len(options["catalog"]["scenes"]) == 1):
@@ -2624,6 +2709,9 @@ class _ScenePurpose(Future):
                 key = office_booking.pending_local_review_key(text, entry, policy)
                 if key is not None and current():
                     self.name_vote = (key, Future())
+        if (message and options["require_groups"] and (decision[0] == "operate" or self.name_vote is not None)
+                and current()):
+            self.prepare_reader(policy, message, snapshot, vote, current)
         # The original purpose is available even if the main route resolves a
         # pending booking or returns early without ever needing a name review.
         self.set_result((decision, finished))
@@ -3093,7 +3181,7 @@ class _EarlyRead:
         if (not vote or sample is not snapshot or owner is not model or original != text or binding != policy):
             return
         # Keep scene choice and permission checks in the normal route. Only
-        # read-only model questions can overlap the remaining graph work.
+        # read-only model questions and an identity probe can overlap graph work.
         scene = vote.get("action") == "run_scene"
         if vote.get("action") != "delegate" and not _purpose_candidate(policy, vote, options, overlap):
             return
@@ -3144,7 +3232,8 @@ class _EarlyRead:
                         outcome.steps = steps
                         return True
 
-                if outcome.publish(decision, request, policy, text, vote, options, current):
+                if outcome.publish(decision, request, policy, text, vote, options, current,
+                                   message=message, snapshot=snapshot):
                     outcome.prepare_steps(request, policy, message, text, vote, options, snapshot, current, attach)
                 return
             result = score_initial_room(request, snapshot, text, vote, **options)
@@ -3862,12 +3951,12 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
                 return office_booking.BookingTurn(policy, text, message, history)
             return chat_reply("已识别为未来规则，当前连接尚未支持自动化规则。", history_read=True)
         return chat_reply(snapshot)
+    purpose_offer = None
     try:
         events, latest = (current_room_history(policy, snapshot, message, history, connection=connection)
                           if with_history else (None, None))
         context = room_capability_context(policy, text)
         options = _score_options(policy, events, latest, context)
-        purpose_offer = None
         prepared = None
         if offers:
             key, began, overlap, outcome = offers[0]
@@ -4001,7 +4090,8 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
                 steps = (_early_read.finish_scene_offer(purpose_offer[1], control)
                          if purpose_offer is not None else None)
                 return execute_scene(request, policy, message, text, history, proposal, selection=selection,
-                                     prepared_steps=steps)
+                                     prepared_steps=steps,
+                                     room_identity=purpose_offer[1].room_identity if purpose_offer else None)
             power_delivery.remember_scene_timing(policy, message, timings)
             offer = {"scene": proposal, "raw_digest": lamp_review.raw_digest(text)}
             if direct:
@@ -4266,6 +4356,9 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
         description = names[action]
     except (APIError, OSError, KeyError, TypeError, ValueError, RuntimeError, sqlite3.Error):
         return chat_reply("未取得与本次整房间读数匹配的模型回执。")
+    finally:
+        if purpose_offer is not None and purpose_offer[1].room_identity is not None:
+            purpose_offer[1].room_identity.close()
 
     if demo_open:
         room_power = row["state"]["power"] if room_sample_current(snapshot) else None

@@ -207,7 +207,24 @@ def employee_room(site, tmp_path, monkeypatch, request):
 
         def do_POST(self):
             assert self.headers["Authorization"] == "Bearer " + token
-            reply = field(self.path, json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            if self.path == "/prepare-room-identity":
+                assert body.keys() == {"actor", "thread", "request_id"}
+                assert (body["actor"], body["thread"]) == (policy["actor"], policy["thread"])
+                control.probes.append(("prepare", control.read_count, len(control.writes)))
+                if control.probe_mode in ("old", "denied"):
+                    return self.send_error(404 if control.probe_mode == "old" else 403)
+                self.probe_body = body
+                self.send_response(204)
+                self.send_header("Connection", "keep-alive")
+                self.send_header("X-Room-Request", "wrong" if control.probe_mode == "nonce" else body["request_id"])
+                self.end_headers()
+                return
+            if hasattr(self, "probe_body"):
+                assert self.path == "/room-property-observation" and body == self.probe_body
+                control.probes.append(("consume", control.read_count, len(control.writes)))
+                self.close_connection = True
+            reply = field(self.path, body)
             if self.path == "/absolute-lamp-turn" and control.stream_lamp is not None:
                 control.stream_lamp(self, reply)
                 return
@@ -1346,6 +1363,30 @@ def test_local_name_review_preserves_field_and_member_checks(employee_room, monk
                                   "join_review", "join_hold", "join_cancel", "join_late",
                                   "join_ticket", "join_ticket_cancel", "join_replaced"])
 def test_early_scene_steps_are_advice_for_one_graph_turn(employee_room, monkeypatch, case):
+    exercise_scene_offer(employee_room, monkeypatch, case)
+
+
+@pytest.mark.parametrize("employee_room", ["catalog_name"], indirect=True)
+@pytest.mark.parametrize("mode,case", [
+    ("new", "direct"), ("new", "review"), ("new", "changed_room"), ("old", "direct"),
+    ("new", "hold"), ("new", "query"), ("new", "rule"), ("new", "drain"),
+    ("new", "pending_booking"), ("new", "veto"), ("denied", "denied"), ("nonce", "nonce"),
+    ("new", "multi"), ("new", "all_done"),
+])
+def test_scene_room_identity_is_optional_and_never_grants_a_write(employee_room, monkeypatch, mode, case):
+    import employee_scene_plugin as app
+
+    room = employee_room
+    room.probes = []
+    room.probe_mode = mode
+    monkeypatch.setattr(app, "_room_identity_enabled", lambda _: True)
+    exercise_scene_offer(room, monkeypatch, case)
+    assert room.probes == ([] if case in ("query", "rule", "multi", "all_done") else [("prepare", 1, 0)] + (
+        [("consume", 1, 0)] if mode == "new" and case in ("direct", "review", "changed_room", "veto") else []))
+    assert len(room.writes) == (2 if case == "multi" else int(case in ("direct", "review")))
+
+
+def exercise_scene_offer(employee_room, monkeypatch, case):
     from concurrent.futures import Future
     from time import perf_counter
 
