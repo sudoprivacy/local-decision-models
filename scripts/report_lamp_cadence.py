@@ -99,13 +99,61 @@ def summarize(series, *, period_ms=2000, jitter_ms=100, max_separation_ms=15000)
     }
 
 
+def probe_opportunities(series, *, slots_ms, budget_ms):
+    """Bound the effect of *one* optional check at a time, without interpolation.
+
+    A candidate has to start after the previous reply, with time to finish
+    strictly before the next request. A later stale read rules out an earlier
+    persistent change. An open gap is not evidence that the lamp had changed.
+    Keep mixed versions separate when comparing deployments.
+    """
+    summarize(series)  # Same chronological and input validation as the cadence report.
+    if (type(budget_ms) is not int or budget_ms <= 0 or not slots_ms
+            or not isinstance(slots_ms, (tuple, list))
+            or any(type(t) is not int or t <= 0 for t in slots_ms)
+            or sorted(set(slots_ms)) != list(slots_ms)):
+        raise ValueError("expected strictly increasing positive offsets and a positive budget")
+
+    def at(slot, selected):
+        available = stale = 0
+        for polls in selected:
+            end = 0
+            for index, (reply, duration) in enumerate(polls):
+                if reply >= slot:
+                    # A tie is ambiguous at millisecond precision. Do not
+                    # insert a query into an overlapping or occupied slot.
+                    if end < slot and slot + budget_ms < reply - duration:
+                        available += 1
+                        if index < len(polls) - 1:
+                            stale += 1
+                    break
+                end = reply
+        return dict(unoccupied=available, later_stale=stale, possible_earlier=available - stale)
+
+    return {
+        "trials": len(series), "budget_ms": budget_ms,
+        "slots": [
+            dict(offset_ms=slot, on=at(slot, (p for _, g, p in series if g == 1)),
+                 off=at(slot, (p for _, g, p in series if g == 0)))
+            for slot in slots_ms
+        ],
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("export", type=Path)
+    parser.add_argument("--probe-ms", type=int, nargs="+",
+                        help="compare one extra read at each alternative offset after ACK")
+    parser.add_argument("--budget-ms", type=int,
+                        help="time reserved for the entire extra check, including verification")
     args = parser.parse_args()
+    if (args.probe_ms is None) != (args.budget_ms is None):
+        parser.error("--probe-ms and --budget-ms must be used together")
     try:
         series = json.loads(args.export.read_bytes())["series"]
-        result = summarize(series)
+        result = (summarize(series) if args.probe_ms is None else
+                  probe_opportunities(series, slots_ms=args.probe_ms, budget_ms=args.budget_ms))
     except (OSError, KeyError, ValueError, TypeError):
         parser.error("invalid or unavailable single-lamp timing export")
     print(json.dumps(result, sort_keys=True))
