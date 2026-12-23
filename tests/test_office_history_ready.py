@@ -612,6 +612,161 @@ def test_receipt_source_refuses_unknown_version():
         history.ReceiptHistory(1, "agent", "office", "key", "home", prepare_pair="false")
 
 
+@pytest.fixture
+def snapshot_store(sample):
+    import os
+    import sqlite3
+    from contextlib import closing
+    from types import ModuleType
+
+    path = os.environ.get("LDM_OFFICE_CHECKPOINT_SOURCE")
+    if not path:
+        pytest.skip("requires the matching office web source")
+    sc = ModuleType("head_saver")
+    exec(history.build_checkpoint_overlay(Path(path).read_bytes()), sc.__dict__)
+    with closing(sqlite3.connect(":memory:", check_same_thread=False)) as db:
+        saver = sc.CompactSqliteSaver(db, serde=sample[0])
+        saver.setup()
+        h = saver.codec.office_history = history.ReceiptPairHistory("office")
+        obj = sample[0].loads_typed(sample[1])
+        obj["channel_values"]["memory_contents"] = "Z" * 512
+        obj["id"] = "01"
+        yield saver, h, obj
+
+
+def test_head_snapshot_committed_bytes_make_two_separate_reads(snapshot_store):
+    saver, h, obj = snapshot_store
+    config = saver.put(BOUND, obj, {}, {})
+    assert h.prepare(idle)
+    # Explicit historical reads must not spend a copy for the live conversation.
+    assert saver.get_tuple(config).checkpoint == obj and h.hits == 0
+    first = saver.get_tuple(BOUND).checkpoint
+    assert first == obj and h.hits == 1
+    first["channel_values"]["messages"].value[0].content = "edited"
+    assert saver.get_tuple(BOUND).checkpoint == obj and h.hits == 2
+    assert saver.get_tuple(BOUND).checkpoint == obj and h.hits == 2
+
+
+def test_head_snapshot_available_to_next_delta_read(snapshot_store):
+    saver, h, obj = snapshot_store
+    saver.put(BOUND, obj, {}, {})
+    h.clear()
+    assert not h.prepare(idle)
+    assert saver.get_tuple(BOUND).checkpoint == obj
+    assert h.prepare(idle)
+    delta = {"id": "02", "channel_values": {"memory_contents": "b" * 700}}
+    saver.put(BOUND, delta, {}, {})
+    assert saver.get_tuple(BOUND).checkpoint == delta and h.hits == 0
+    _, envelope, _ = saver.codec.encode(obj)
+    with h.reading(BOUND, CHANNEL):
+        assert saver.codec.loads_typed(("harness-checkpoint-v1", envelope)) == obj
+    assert h.hits == 1
+
+
+@pytest.mark.parametrize("case", ["other", "child", "rollback", "compact_off", "no_snapshot"])
+def test_head_snapshot_ignores_unrelated_or_failed_writes(snapshot_store, case):
+    import sqlite3
+
+    saver, h, obj = snapshot_store
+    bound = {"configurable": dict(BOUND["configurable"])}
+    if case == "other":
+        bound["configurable"]["thread_id"] = "elsewhere"
+    elif case == "child":
+        bound["configurable"]["checkpoint_ns"] = "child"
+    elif case == "compact_off":
+        saver.compact = False
+    elif case == "no_snapshot":
+        obj["channel_values"]["messages"] = ["y" * history.MIN_BYTES]
+    else:
+        saver.conn.execute("CREATE TRIGGER fail BEFORE INSERT ON checkpoints BEGIN SELECT RAISE(ABORT,'test'); END")
+        with pytest.raises(sqlite3.IntegrityError):
+            saver.put(bound, obj, {}, {})
+        assert not h.prepare(idle) and saver.get_tuple(BOUND) is None
+        return
+    saver.put(bound, obj, {}, {})
+    assert not h.prepare(idle)
+    assert saver.get_tuple(bound).checkpoint == obj
+    assert not h.prepare(idle) and h.hits == 0
+
+
+def test_head_snapshot_cannot_mask_missing_external_field(snapshot_store):
+    saver, h, obj = snapshot_store
+    saver.put(BOUND, obj, {}, {})
+    assert h.prepare(idle)
+    saver.conn.execute("DELETE FROM hm_checkpoint_blobs")
+    saver.conn.commit()
+    with pytest.raises(ValueError, match="Missing checkpoint"):
+        saver.get_tuple(BOUND)
+    assert h.hits == 0
+
+
+def test_head_snapshot_rechecks_original_bytes(snapshot_store):
+    saver, h, obj = snapshot_store
+    saver.put(BOUND, obj, {}, {})
+    assert h.prepare(idle)
+    obj["channel_values"]["messages"].value[-1].content = "newer"
+    kind, raw, _ = saver.codec.encode(obj)
+    saver.conn.execute("UPDATE checkpoints SET type=?, checkpoint=?", (kind, raw))
+    saver.conn.commit()
+    assert saver.get_tuple(BOUND).checkpoint == obj
+    assert h.hits == 0
+
+
+def test_head_snapshot_unavailable_after_registration_changes(snapshot_store):
+    saver, h, obj = snapshot_store
+    saver.put(BOUND, obj, {}, {})
+    assert h.prepare(idle)
+    h.use_when = lambda: False
+    assert saver.get_tuple(BOUND).checkpoint == obj
+    assert h.hits == 0
+    h.use_when = idle
+    assert saver.get_tuple(BOUND).checkpoint == obj
+    assert h.hits == 0
+
+
+def test_head_snapshot_cannot_repopulate_a_detached_scope(snapshot_store, monkeypatch):
+    saver, h, obj = snapshot_store
+    encode = saver.codec.encode
+
+    def cancelled(checkpoint):
+        data = encode(checkpoint)
+        h.clear()
+        return data
+
+    monkeypatch.setattr(saver.codec, "encode", cancelled)
+    saver.put(BOUND, obj, {}, {})
+    assert not h.prepare(idle)
+    assert saver.get_tuple(BOUND).checkpoint == obj
+    assert h.hits == 0
+
+
+def test_head_snapshot_optional_failure_preserves_committed_result(snapshot_store, monkeypatch):
+    saver, h, obj = snapshot_store
+
+    def unavailable(*args):
+        raise RuntimeError("after commit")
+
+    monkeypatch.setattr(h, "remember_head", unavailable)
+    assert saver.put(BOUND, obj, {}, {})["configurable"]["checkpoint_id"] == "01"
+    assert not h.prepare(idle)
+    assert saver.get_tuple(BOUND).checkpoint == obj
+
+
+def test_head_snapshot_cannot_advance_after_an_incomplete_read(snapshot_store):
+    saver, h, obj = snapshot_store
+    saver.put(BOUND, obj, {}, {})
+    assert h.prepare(idle)
+    saver.conn.execute("UPDATE checkpoints SET metadata=?", (b"{",))
+    saver.conn.commit()
+    with pytest.raises(ValueError):
+        saver.get_tuple(BOUND)
+    assert not h.prepare(idle) and h._slot is None
+    saver.conn.execute("UPDATE checkpoints SET metadata=?", (b"{}",))
+    saver.conn.commit()
+    hits = h.hits
+    assert saver.get_tuple(BOUND).checkpoint == obj and h.hits == hits
+
+
 def test_pair_rechecks_bytes_between_first_and_second_consumption(sample):
     h = history.ReceiptPairHistory("office")
     base, data = sample
@@ -995,7 +1150,7 @@ def test_registered_stage_pins_files_and_keeps_launcher_untouched(tmp_path, monk
         history.build_history_launcher(updated, digest)
 
 
-@pytest.mark.parametrize("active", [False, True, "query", "scene", "open"])
+@pytest.mark.parametrize("active", [False, True, "query", "scene", "open", "followup"])
 @pytest.mark.parametrize("case", ["valid", "stale_marker", "prior_changed", "reader_changed",
                                   "extra_anchor", "old_launcher", "bad_digest"])
 def test_group_upgrade_keeps_previous_host_and_setting(tmp_path, monkeypatch, case, active):
@@ -1008,7 +1163,7 @@ def test_group_upgrade_keeps_previous_host_and_setting(tmp_path, monkeypatch, ca
     old_id, new_id = sha(old), sha(helper)
     pins = {
         False: "REGISTERED", True: "ACTIVE_GROUP", "query": "ACTIVE_QUERY",
-        "scene": "ACTIVE_SCENE", "open": "ACTIVE_OPEN",
+        "scene": "ACTIVE_SCENE", "open": "ACTIVE_OPEN", "followup": "ACTIVE_FOLLOWUP",
     }
     helper_pin = pins[active] + "_HELPER_SHA"
     monkeypatch.setattr(history, helper_pin, old_id)

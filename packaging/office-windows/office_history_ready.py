@@ -1,7 +1,7 @@
 """Optional preparation of an office message snapshot.
 
 Only for the dedicated, registered office conversation. The owner may prepare
-a previously read snapshot during the wait for a verified device result.
+a previously read or committed snapshot while waiting for a verified device result.
 The owner must clear on idle expiry, unbinding and shutdown.
 The saver still reads the current row and validates external fields on every
 request. No message reducer, final history, hardware reading or action is cached.
@@ -418,6 +418,52 @@ class ReceiptPairHistory(PackedHistory):
     _after_ack = PAIR_AFTER_ACK
     use_when = None
 
+    @contextmanager
+    def reading_head(self, config):
+        """Scope the latest root read, consuming a slot only for a large seed.
+
+        A normal delta head is small. Its separate get_delta_channel_history
+        still owns the slot. No seek, historical read or child graph may take it.
+        """
+        key = config.get("configurable") or {}
+        prior = getattr(self._scope, "head", None)
+        self._scope.head = None
+        try:
+            with ExitStack() as stack:
+                if (key.get("thread_id") == self._thread and key.get("checkpoint_ns", "") == ""
+                        and not key.get("checkpoint_id") and not key.get("thread_ts")):
+                    self._scope.head = (stack, config)
+                yield
+        finally:
+            self._scope.head = prior
+
+    def decode(self, base, data):
+        head = getattr(self._scope, "head", None)
+        if (head is not None and getattr(self._scope, "state", None) is None
+                and data[0] == "msgpack" and type(data[1]) is bytes and MIN_BYTES <= len(data[1]) <= MAX_BYTES):
+            stack, config = head
+            stack.enter_context(self.reading(config, ["messages"]))
+        return super().decode(base, data)
+
+    def remember_head(self, config, checkpoint, base, data, generation):
+        """Offer the committed seed bytes, never the writer's mutable messages."""
+        from langgraph.checkpoint.serde.jsonplus import _DeltaSnapshot
+
+        cfg = config["configurable"]
+        if (cfg.get("thread_id") != self._thread or cfg.get("checkpoint_ns", "") != ""
+                or type(checkpoint["channel_values"].get("messages")) is not _DeltaSnapshot):
+            return
+        kind, _, raw = data
+        if kind != "msgpack" or type(raw) is not bytes or not MIN_BYTES <= len(raw) <= MAX_BYTES:
+            return
+        policy = _policy(base)
+        if policy is None:
+            return
+        with self._lock:
+            if self._generation == generation:
+                self._generation += 1
+                self._slot = policy, raw, self._clock() + MAX_AGE, None
+
     def _prepare(self, base, raw, available):
         first = _idle_decode(base, raw, available)
         packed = _pack_messages(first["channel_values"]["messages"], available)
@@ -457,7 +503,30 @@ def build_checkpoint_overlay(source: bytes) -> bytes:
 """
     if text.count(original) != 1 or text.count(entry) != 1:
         raise ValueError("unexpected saver layout")
-    text = text.replace(original, hook).replace(entry, reader + entry)
+    head = """    def get_tuple(self, config):
+        history = getattr(self.codec, "office_history", None)
+        if not hasattr(history, "reading_head"):
+            return super().get_tuple(config)
+        with history.reading_head(config):
+            return super().get_tuple(config)
+
+"""
+    begin = "        if self.compact:"
+    start = """        history = getattr(self.codec, "office_history", None)
+        generation = getattr(history, "_generation", None)
+"""
+    end = '        return {"configurable": {"thread_id": cfg["thread_id"]'
+    committed = f"""        if (kind == FORMAT and len(value) >= {MIN_BYTES} and hasattr(history, "remember_head")
+                and getattr(self.codec, "office_history", None) is history):
+            try:
+                history.remember_head(config, checkpoint, self.codec.base, unpack_envelope(value), generation)
+            except Exception:
+                pass  # Optional preparation cannot change a committed write's result.
+"""
+    if text.count(begin) != 1 or text.count(end) != 1:
+        raise ValueError("unexpected checkpoint writer layout")
+    text = text.replace(begin, start + begin).replace(end, committed + end)
+    text = text.replace(original, hook).replace(entry, head + reader + entry)
     compile(text, "<office-checkpoint>", "exec")
     return text.encode()
 
@@ -1053,7 +1122,13 @@ ACTIVE_SCENE_LAUNCHER_SHA = "47c95d6e532d0caa9f78b0f5ac59b2c0f7d2fcc00879ce0ee11
 ACTIVE_SCENE_HELPER_SHA = "cc4926f592ef87b405fb88e866924121605beb50088b076863976956ac0c0352"
 
 
+ACTIVE_FOLLOWUP_LAUNCHER_SHA = "65b808f3618534778c34063b9310f322561134d3e900cab47f64a68bc447f301"
+ACTIVE_FOLLOWUP_HELPER_SHA = "98716d450aae7b8ccff708bf96c5b27a16961f28c6559ec104c8b473ffdb8c24"
+
+
 def _active_helper(origin):
+    if origin == ACTIVE_FOLLOWUP_LAUNCHER_SHA:
+        return ACTIVE_FOLLOWUP_HELPER_SHA
     if origin == ACTIVE_OPEN_LAUNCHER_SHA:
         return ACTIVE_OPEN_HELPER_SHA
     if origin == ACTIVE_SCENE_LAUNCHER_SHA:
@@ -1073,7 +1148,7 @@ def build_group_launcher(source, digest):
     previous = _active_helper(origin)
     if (not isinstance(digest, str) or len(digest) != 64
             or digest in (REGISTERED_HELPER_SHA, ACTIVE_GROUP_HELPER_SHA, ACTIVE_QUERY_HELPER_SHA,
-                          ACTIVE_SCENE_HELPER_SHA, ACTIVE_OPEN_HELPER_SHA)
+                          ACTIVE_SCENE_HELPER_SHA, ACTIVE_OPEN_HELPER_SHA, ACTIVE_FOLLOWUP_HELPER_SHA)
             or any(ch not in "0123456789abcdef" for ch in digest)):
         raise ValueError("invalid group helper digest")
     replacements = [
