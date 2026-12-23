@@ -121,6 +121,13 @@ def test_joint_groups_require_resident_paired_roles_and_direction():
         review_flags(dict(combined, reuse_title_steps=True))
     with pytest.raises(ValueError, match="booleans"):
         review_flags(dict(repeated, reuse_title_steps=1))
+    assert review_flags(dict(repeated, reuse_sensor_detail=False)) == review_flags(repeated)
+    assert review_flags(dict(repeated, reuse_sensor_detail=True)) == [
+        *review_flags(repeated), "--reuse-sensor-detail"]
+    with pytest.raises(ValueError, match="compact"):
+        review_flags(dict(active, reuse_sensor_detail=True))
+    with pytest.raises(ValueError, match="booleans"):
+        review_flags(dict(repeated, reuse_sensor_detail=1))
     assert review_flags(dict(repeated, reuse_sixteen_entries=False)) == review_flags(repeated)
     assert review_flags(dict(repeated, reuse_sixteen_entries=True)) == [
         *review_flags(repeated), "--reuse-sixteen-entries"]

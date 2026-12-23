@@ -945,6 +945,9 @@ class LayerReuse:
         # One optional scene-step checkpoint may use spare bytes. Never
         # displace a regular entry or borrow from the next regular insert.
         self.steps = {}
+        # A single exact sensor-detail checkpoint has the lowest priority.
+        # It can use spare bytes but never evict a title, scene or group.
+        self.sensor = {}
         self.signature = None
         self.recent = {} if on_repeat else None
 
@@ -971,6 +974,8 @@ class LayerReuse:
         return False
 
     def expire(self, now):
+        if self.sensor and now - next(iter(self.sensor.values()))[0] >= self.lifetime:
+            self.sensor.clear()
         if self.steps and now - next(iter(self.steps.values()))[0] >= self.lifetime:
             self.steps.clear()
         while self.entries and now - next(iter(self.entries.values()))[0] >= self.lifetime:
@@ -999,6 +1004,7 @@ class LayerReuse:
         if signature != self.signature:
             self.entries.clear()
             self.steps.clear()
+            self.sensor.clear()
             self.signature = signature
         checkpoints = self.checkpoints
         # Never jump past an observed layer. The attribution hook needs the
@@ -1011,12 +1017,26 @@ class LayerReuse:
             slot.eligible = False
         return slot
 
+    def insert_sensor(self, key, outputs):
+        size = sum(x.numel() * x.element_size() for x in outputs)
+        used = sum(e[1] for e in self.entries.values()) + sum(e[1] for e in self.steps.values())
+        if size > self.max_entry or used + size > self.budget:
+            return
+        self.sensor.clear()
+        self.sensor[key] = (time.monotonic(), size, outputs)
+
+    def _trim_sensor(self):
+        if self.sensor and sum(e[1] for table in (self.entries, self.steps, self.sensor)
+                               for e in table.values()) > self.budget:
+            self.sensor.clear()
+
     def insert_steps(self, key, outputs):
         size = sum(x.numel() * x.element_size() for x in outputs)
         if size > self.max_entry or size + sum(e[1] for e in self.entries.values()) > self.budget:
             return
         self.steps.clear()
         self.steps[key] = (time.monotonic(), size, outputs)
+        self._trim_sensor()
 
     def insert(self, key, outputs):
         size = sum(x.numel() * x.element_size() for x in outputs)
@@ -1030,6 +1050,7 @@ class LayerReuse:
                            + sum(e[1] for e in self.entries.values()) > self.budget):
             self.steps.clear()
         self.entries[key] = (time.monotonic(), size, outputs)
+        self._trim_sensor()
 
 
 class _LayerPass:
@@ -1045,7 +1066,8 @@ class _LayerPass:
         self.seen = 0
         self.eligible = True
         self.key = self.found = self.candidate = None
-        self.scene_steps = False
+        self.table = store.entries
+        self.insert = store.insert
         self.checkpoints = checkpoints
         self.fragments = []
 
@@ -1083,7 +1105,7 @@ class _LayerPass:
     def previous(self, index, lanes):
         if index == 0 and self.eligible and self.seen == self.expected:
             self.key = self.digest.digest()
-            entries = self.store.steps if self.scene_steps else self.store.entries
+            entries = self.table
             entry = entries.get(self.key)
             if entry is not None:
                 # Validate every lane before skipping even the first block.
@@ -1123,8 +1145,7 @@ class _LayerPass:
 
     def commit(self):
         if self.candidate is not None and self.eligible and self.seen == self.expected:
-            insert = self.store.insert_steps if self.scene_steps else self.store.insert
-            insert(self.key, self.candidate)
+            self.insert(self.key, self.candidate)
 
 
 @contextmanager
@@ -1149,13 +1170,22 @@ def _layer_pass(adapters, blocks, roles, batches, observed, *, stage=None):
 
 def score_title_rows(engine, adapters, rows, score, name, *, scene_steps=False):
     """One frozen decoder pass for an exact registered title. Always run the final block and head."""
-    import torch
-
     if (name not in ("scene_intent", "default", "purpose") or len(rows) not in (1, 2)
             or (scene_steps and name != "default")):
         raise ValueError("unexpected scene title inputs")
+    return _score_exact_rows(engine, adapters, rows, score, name, "steps" if scene_steps else "title")
+
+
+def score_sensor_row(engine, adapters, row, score):
+    """Match a single detail vote, including the freshly selected device state."""
+    return _score_exact_rows(engine, adapters, [row], score, "default", "sensor")
+
+
+def _score_exact_rows(engine, adapters, rows, score, name, slot):
+    import torch
+
     if not _exclusive.acquire(blocking=False):
-        raise RuntimeError("concurrent scene scoring")
+        raise RuntimeError("concurrent exact row scoring")
     try:
         started = time.perf_counter()
         model = engine.model
@@ -1163,11 +1193,11 @@ def score_title_rows(engine, adapters, rows, score, name, *, scene_steps=False):
         if (model.training or len(blocks) != 32 or adapters.model is not model or adapters.active != name
                 or model.active_adapters != [name] or engine.template.truncation_strategy != "raise"
                 or not adapters.layer_reuse.compact):
-            raise RuntimeError("incompatible scene model or template")
+            raise RuntimeError("incompatible exact row model or template")
         observed = []
         roles = _paired_layers(model, blocks, name, name, observed=observed)
         if any(module.active_adapters != [name] for layer in roles for module in layer):
-            raise RuntimeError("inconsistent scene adapters")
+            raise RuntimeError("inconsistent exact row adapters")
         # A listener can depend on any intermediate value. Let it see the original pass.
         if any(m._forward_hooks or m._forward_pre_hooks for m in observed):
             return score(engine, rows)
@@ -1179,7 +1209,7 @@ def score_title_rows(engine, adapters, rows, score, name, *, scene_steps=False):
             def run(x, **kw):
                 nonlocal step
                 if threading.current_thread() is not owner or torch.is_grad_enabled() or i != step:
-                    raise RuntimeError("unexpected scene decoder order")
+                    raise RuntimeError("unexpected exact row decoder order")
                 step += 1
                 previous = reuse.previous(i, ((x, kw),))
                 if previous is not None:
@@ -1190,14 +1220,17 @@ def score_title_rows(engine, adapters, rows, score, name, *, scene_steps=False):
             return run
 
         with _layer_pass(adapters, blocks, (name,), (rows,), observed) as reuse:
-            reuse.scene_steps = scene_steps
+            if slot == "steps":
+                reuse.table, reuse.insert = reuse.store.steps, reuse.store.insert_steps
+            elif slot == "sensor":
+                reuse.table, reuse.insert = reuse.store.sensor, reuse.store.insert_sensor
             with ExitStack() as stack:
                 for i, block in enumerate(blocks):
                     stack.enter_context(_forward(block, wrap(i, block.forward)))
                 answers, _ = score(engine, rows)
             if (step != len(blocks) or len(answers) != len(rows) or adapters.active != name
                     or model.active_adapters != [name]):
-                raise RuntimeError("incomplete scene decoder readout")
+                raise RuntimeError("incomplete exact row decoder readout")
         return answers, (time.perf_counter() - started) * 1000
     finally:
         _exclusive.release()

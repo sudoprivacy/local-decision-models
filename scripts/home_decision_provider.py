@@ -457,6 +457,17 @@ class Scorer:
                     if purpose or lamp_pair is not None:
                         raise ValueError("Incompatible read serialization mode")
                     score = score_options(self.engine, state, question, dense_read_json=dense_read_json)
+                elif (getattr(getattr(self, "args", None), "reuse_sensor_detail", False) and not purpose and lamp_pair is None
+                      and tuple(actions) == ("read_lux", "read_motion", "clarify")
+                      and set(state) == {"员工原话", "设备", "当前状态"}):
+                    # The full room and timestamp were scored normally. Match the
+                    # complete second vote only, never an answer or sensor value.
+                    from home_joint_ballot import score_sensor_row
+                    from home_target_score import option_probabilities, score_option_rows
+
+                    responses, elapsed_ms = score_sensor_row(
+                        self.engine, self.room_adapters, (state, question), score_option_rows)
+                    score = {"probabilities": option_probabilities(responses[0]), "latency_ms": elapsed_ms}
                 else:
                     score = score_options(self.engine, state, question)
                 if lamp_pair is not None and lamp_pair.reused:
@@ -1537,6 +1548,8 @@ def main():
                         help="Include the immediate standalone purpose question for a selected exact title.")
     parser.add_argument("--reuse-title-steps", action="store_true",
                         help="Reuse exact decoder inputs for one or two changed steps of a named scene.")
+    parser.add_argument("--reuse-sensor-detail", action="store_true",
+                        help="Reuse exact sensor detail decoder inputs in one spare compact slot.")
     parser.add_argument("--reuse-sixteen-entries", action="store_true",
                         help="Fit up to 16 compact activation entries within the existing 96 MiB limit.")
     parser.add_argument("--capture-repeated-layers", action="store_true",
@@ -1629,6 +1642,8 @@ def main():
         parser.error("--reuse-title-purpose requires title reuse and a purpose adapter")
     if args.reuse_title_steps and not args.reuse_scene_titles:
         parser.error("--reuse-title-steps requires --reuse-scene-titles")
+    if args.reuse_sensor_detail and not args.reuse_compact_layers:
+        parser.error("--reuse-sensor-detail requires --reuse-compact-layers")
     if args.reuse_sixteen_entries and not args.reuse_compact_layers:
         parser.error("--reuse-sixteen-entries requires --reuse-compact-layers")
     if args.capture_repeated_layers and not args.reuse_early_layers:
