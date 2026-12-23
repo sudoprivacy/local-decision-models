@@ -121,3 +121,26 @@ def test_rejects_bad_rows(area, key, value):
     item["records"][1][area][key] = value
     with pytest.raises(ValueError):
         browser_delivery([item])
+
+
+@pytest.mark.parametrize("member", [0, 1])
+def test_network_ack_can_precede_render_even_when_automation_is_late(member):
+    item = pair()
+    row = item["records"][member]
+    row.update(network_ms={"power_ack": [548]}, frame_ack_ms=[562])
+    report = browser_delivery([item])
+    assert report["direct"]["ms"] == report["scene"]["ms"]
+    assert row["frame_ack_ms"] == [562] and row["progress_ms"] == 561
+
+
+@pytest.mark.parametrize(("network", "callback"), [
+    (None, [550]), ({}, [550]), ({"power_ack": []}, [550]), ({"power_ack": [541, 542]}, [550]),
+    ({"power_ack": [539]}, [550]), ({"power_ack": [551]}, [550]), ({"power_ack": [562]}, [563]),
+    ({"power_ack": [541]}, [781]), ({"power_ack": [True]}, [550]), ({"power_ack": [541]}, [True]),
+    ({"power_ack": [541]}, [549, 550]), ({"power_ack": [541]}, []),
+])
+def test_malformed_network_ack_does_not_fall_back_to_callback(network, callback):
+    item = pair()
+    item["records"][0].update(network_ms=network, frame_ack_ms=callback)
+    with pytest.raises(ValueError):
+        browser_delivery([item])

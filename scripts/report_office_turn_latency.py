@@ -541,6 +541,29 @@ def signed_pairs(captures):
     }
 
 
+def _ack_received_ms(row):
+    """Use browser receipt time when measured, and verify the observer independently.
+
+    frame_ack_ms comes from the automation callback, which can run *after*
+    the acknowledgement is painted. Both signals must match a single receipt.
+    Older captures only have the callback and retain the stricter legacy order.
+    """
+    callbacks = row["frame_ack_ms"]
+    if not isinstance(callbacks, list) or len(callbacks) != 1 or type(callbacks[0]) is not int:
+        raise ValueError("missing or ambiguous acknowledgement callback")
+    callback = callbacks[0]
+    if "network_ms" not in row:
+        return callback
+    events = row["network_ms"]
+    stamps = events.get("power_ack") if isinstance(events, dict) else None
+    if not isinstance(stamps, list) or len(stamps) != 1 or type(stamps[0]) is not int:
+        raise ValueError("missing or ambiguous network acknowledgement")
+    received = stamps[0]
+    if not _ms(row, "ack") <= received <= callback <= _ms(row, "observed"):
+        raise ValueError("acknowledgement callback outside the power operation")
+    return received
+
+
 def _interactive_lamp(row, trace):
     """Keep a slow initial read even when its optional sub-timings are absent."""
     if row.get("owns_ack") is not True or row.get("owns_final") is not True:
@@ -548,7 +571,7 @@ def _interactive_lamp(row, trace):
     start = trace[1][0] - trace[1][1]
     sent, ack, seen = (_ms(row, k) for k in ("send", "ack", "observed"))
     progress = _ms(row, "progress_ms")
-    frame, = row["frame_ack_ms"]
+    frame = _ack_received_ms(row)
     push, = row["push_ms"]
     if (type(frame) is not int or type(push) is not int or not sent <= ack <= frame <= progress
             or not ack < seen <= push):
@@ -653,7 +676,7 @@ def interactive_scenes(captures):
                 ))):
             raise ValueError("expected verified scene and same-thread question")
         ack, progress, observed, paint = (_ms(row, k) for k in ("ack", "progress_ms", "observed", "paint_ms"))
-        frame, = row["frame_ack_ms"]
+        frame = _ack_received_ms(row)
         push, = row["push_ms"]
         submitted = _ms(row, "submitted_question_at_ms")
         latency = _ms(row, "answer_visible_ms")
@@ -746,7 +769,7 @@ def employee_milestones(captures):
                 if type(row[key]) is not bool:
                     raise ValueError("missing receipt ownership")
             if row["owns_ack"]:
-                frame, = row["frame_ack_ms"]
+                frame = _ack_received_ms(row)
                 visible = _ms(row, "progress_ms")
                 if type(frame) is not int or not row["ack"] <= frame <= visible:
                     raise ValueError("inconsistent acknowledgement display")
