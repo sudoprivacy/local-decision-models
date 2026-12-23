@@ -335,6 +335,72 @@ def test_reject_concurrent_or_adapted_mlp_before_swapping(torch_cpu):
     check_idle(layers, adapters)
 
 
+@pytest.mark.parametrize("location", ["attribute", "child", "buffer", "parameter"])
+def test_adapter_presence_rechecks_torch_registries_on_every_visit(torch_cpu, location):
+    nn = torch_cpu.nn
+    block = nn.Module()
+    check = joint._adapter_check()
+    assert not check(block)
+    if location == "attribute":
+        block.lora_A = None
+    elif location == "child":
+        block.lora_A = nn.ModuleDict()
+    elif location == "buffer":
+        block.register_buffer("lora_A", None)
+    else:
+        block.register_parameter("lora_A", None)
+    assert check(block) and hasattr(block, "lora_A")
+    del block.lora_A
+    assert not check(block)
+
+
+@pytest.mark.parametrize("lookup", ["class", "property", "getattr", "getattribute"])
+def test_adapter_presence_honors_wrappers_and_descriptors(torch_cpu, lookup):
+    class Wrapper(torch_cpu.nn.Module):
+        pass
+
+    def dynamic(module):
+        if not module.enabled:
+            raise AttributeError("inactive")
+        return module.enabled
+
+    if lookup == "property":
+        Wrapper.lora_A = property(dynamic)
+    elif lookup == "getattr":
+        def forwarded(self, name):
+            return dynamic(self) if name == "lora_A" else super(Wrapper, self).__getattr__(name)
+        Wrapper.__getattr__ = forwarded
+    elif lookup == "getattribute":
+        def intercepted(self, name):
+            return dynamic(self) if name == "lora_A" else object.__getattribute__(self, name)
+        Wrapper.__getattribute__ = intercepted
+    else:
+        Wrapper.lora_A = None
+
+    class Wrapped(Wrapper):
+        pass
+
+    obj = Wrapped()
+    check = joint._adapter_check()
+    for enabled in (False, True, False):
+        obj.enabled = enabled
+        assert check(obj) is hasattr(obj, "lora_A") is (enabled or lookup == "class")
+
+
+def test_adapter_validation_does_not_reuse_class_layout_across_calls(torch_cpu, monkeypatch):
+    engine, _, _, _, _, layers = tiny_model(torch_cpu)
+
+    class Child(torch_cpu.nn.Module):
+        pass
+
+    extra = Child()
+    engine.model.add_module("outside", extra)
+    joint._paired_layers(engine.model, layers, "member", "default")
+    monkeypatch.setattr(Child, "lora_A", {}, raising=False)
+    with pytest.raises(RuntimeError, match="outside"):
+        joint._paired_layers(engine.model, layers, "member", "default")
+
+
 @pytest.mark.parametrize("mutation", ["detached", "external", "incomplete", "adapted_mlp"])
 def test_paired_traversal_checks_attachment_and_adapters_again_after_a_good_call(torch_cpu, mutation):
     engine, adapters, left, right, score, layers = tiny_model(torch_cpu)
