@@ -18,6 +18,15 @@ site = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(site)
 
 
+def test_only_status_service_defaults_to_one_directed_retry():
+    parser = site.status_parser()
+    config = ["--config", "site.json"]
+    assert parser.parse_args(config).retry_status_probe is True
+    assert parser.parse_args(config + ["--retry-status-probe"]).retry_status_probe is True
+    assert parser.parse_args(config + ["--no-retry-status-probe"]).retry_status_probe is False
+    assert site.RegisteredGatewayMonitor({}).retry_status_probe is False
+
+
 @pytest.mark.parametrize("failed_method", [None, "gateway_get.topology", "gateway_get.node"])
 def test_room_collections_reads_both_live_and_propagates_either_failure(failed_method):
     rendezvous = threading.Barrier(2, timeout=5)
@@ -221,6 +230,94 @@ def test_directed_discovery_timeout_uses_full_resolution(monkeypatch):
     timings = {}
     assert monitor.reader(timings=timings) == "10.0.0.3"
     assert set(timings) == {"probe", "discovery"} and min(timings.values()) >= 0
+
+
+@pytest.mark.parametrize("case,attempts", [
+    ("normal", 1), ("one_miss", 2), ("both_miss", 2), ("expired", 1), ("changed_interface", 1),
+    ("conflict", 1), ("error", 1), ("retry_conflict", 2), ("changed_scan", 2), ("expired_during_retry", 2),
+])
+def test_status_probe_checks_freshness_and_falls_back_on_timeout(monkeypatch, case, attempts):
+    from ldm.lan_interfaces import LanInterface
+
+    gateway = Gateway("10.0.0.2", "a", "b", "1")
+    lan = LanInterface("10.0.0.1", site.ipaddress.IPv4Network("10.0.0.0/24"))
+    interfaces = [lan]
+    config = dict(gateway_identity=gateway.identity, expires_at=time.time() + 60)
+    monitor = site.RegisteredGatewayMonitor(config, retry_status_probe=True)
+    monitor.first_scan.set()
+    monitor.latest = (time.monotonic(), gateway, None)
+    rounds, scans = [], []
+
+    def probe(candidate, interface, offsets):
+        assert candidate == gateway and interface == lan
+        rounds.append(offsets)
+        if len(rounds) == 1:
+            if case == "conflict":
+                raise ValueError("conflicting identity")
+            if case == "error":
+                raise OSError("socket error")
+            if case == "changed_interface":
+                interfaces.clear()
+            if case == "expired":
+                config["expires_at"] = 0
+            return case == "normal"
+        if case == "retry_conflict":
+            raise ValueError("conflicting identity")
+        if case == "changed_scan":
+            monitor.latest = None
+        if case == "expired_during_retry":
+            config["expires_at"] = 0
+        return case != "both_miss"
+
+    def discover(interface):
+        scans.append(interface)
+        return Discovery([Gateway("10.0.0.3", "a", "b", "1")], 1)
+
+    monkeypatch.setattr(site, "lan_interfaces", lambda _: list(interfaces))
+    monkeypatch.setattr(site, "_address_rounds", probe)
+    monkeypatch.setattr(site, "discover_gateways", discover)
+    timings = {}
+    if case in ("normal", "one_miss", "both_miss"):
+        reader = monitor.reader(timings=timings)
+        assert reader.host == ("10.0.0.3" if case == "both_miss" else gateway.host)
+        assert set(timings) == ({"probe", "discovery"} if case == "both_miss" else {"probe"})
+    else:
+        with pytest.raises(OSError if case == "error" else ValueError):
+            monitor.reader(timings=timings)
+    assert scans == ([None] if case == "both_miss" else [])
+    assert rounds == [(0.15, 0.225, 0.3), (0.12,)][:attempts]
+
+
+def test_timeout_retry_uses_a_fresh_socket_and_no_more_broadcasts(monkeypatch):
+    from unittest.mock import MagicMock
+
+    from ldm.lan_interfaces import LanInterface
+
+    gateway = Gateway("10.0.0.2", "00:11:22:33:44:55", "demo", "1")
+    lan = LanInterface("10.0.0.1", site.ipaddress.IPv4Network("10.0.0.0/24"))
+    first, second = MagicMock(), MagicMock()
+    clock = [0.0]
+
+    def timeout(_):
+        clock[0] += first.settimeout.call_args.args[0]
+        raise TimeoutError
+
+    first.recvfrom.side_effect = timeout
+    second.recvfrom.return_value = (
+        f"ip:{gateway.host}\r\nmac:{gateway.mac}\r\ndid:{gateway.did}\r\npid:1".encode(),
+        (gateway.host, site.DISCOVERY_PORT),
+    )
+    sockets = iter((first, second))
+    monkeypatch.setattr(site.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(site, "lan_interfaces", lambda _: [lan])
+    monkeypatch.setattr(site.socket, "socket", lambda *_: MagicMock(__enter__=lambda _: next(sockets)))
+    assert site.verify_gateway_address(gateway, None, retry_if=lambda: True)
+    assert clock[0] == pytest.approx(0.3)
+    second.settimeout.assert_called_once_with(pytest.approx(0.12))
+    second.setsockopt.assert_not_called()
+    assert [s.args for s in second.sendto.call_args_list] == [
+        (packet, (gateway.host, site.DISCOVERY_PORT)) for packet in site.PROBES
+    ]
 
 
 @pytest.mark.parametrize("reply,expected_rounds", [

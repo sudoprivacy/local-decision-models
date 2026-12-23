@@ -39,19 +39,32 @@ def registered_gateway_reader(config):
     return YeelightReader(select_registered(discovery.gateways, config["gateway_identity"]).host)
 
 
-def verify_gateway_address(gateway, interface):
+def verify_gateway_address(gateway, interface, *, retry_if=None):
     """Confirm the discovery identity at its current address. Never send a device command."""
     matches = [lan for lan in lan_interfaces(interface) if ipaddress.IPv4Address(gateway.host) in lan.network]
     if len(matches) != 1:
         return False
     lan = matches[0]
+    if _address_rounds(gateway, lan, (0.15, 0.225, 0.3)):
+        return True
+    # Only the status process may opt in. Retry a timeout once, never a
+    # conflicting identity, a network error, or any device operation.
+    if retry_if is None or not retry_if():
+        return False
+    current = [item for item in lan_interfaces(interface) if ipaddress.IPv4Address(gateway.host) in item.network]
+    if current != matches:
+        raise ValueError("network interfaces changed before address retry")
+    return _address_rounds(gateway, lan, (0.12,))
+
+
+def _address_rounds(gateway, lan, offsets):
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
         sock.bind((lan.address, 0))
         started = time.monotonic()
         # Some gateways miss directed discovery while still answering the protocol's
         # LAN broadcast. Send it after the first miss so a slower broadcast reply
         # has 150 ms to arrive, and retain all three directed rounds.
-        for attempt, offset in enumerate((0.15, 0.225, 0.3), start=1):
+        for attempt, offset in enumerate(offsets, start=1):
             deadline = started + offset
             if time.monotonic() >= deadline:
                 continue
@@ -86,10 +99,11 @@ def verify_gateway_address(gateway, interface):
 class RegisteredGatewayMonitor:
     """Keep running full discovery windows for one enrolled read service; never store device state."""
 
-    def __init__(self, config, *, track_interfaces=False, first_window=None):
+    def __init__(self, config, *, track_interfaces=False, first_window=None, retry_status_probe=False):
         self.first_window = first_window
         self.config = config
         self.track_interfaces = track_interfaces
+        self.retry_status_probe = retry_status_probe
         self.stopping = threading.Event()
         self.first_scan = threading.Event()
         self.lock = threading.Lock()
@@ -194,7 +208,16 @@ class RegisteredGatewayMonitor:
         if self.track_interfaces and sample[2] != self.monitored_interfaces():
             raise ValueError("network interfaces changed since discovery")
         started = time.perf_counter()
-        verified = verify_gateway_address(gateway, self.config.get("interface"))
+        if self.retry_status_probe:
+            def still_current():
+                with self.lock:
+                    latest = self.latest
+                return (latest is not None and latest[1:] == sample[1:]
+                        and 0 <= time.monotonic() - latest[0] <= 4 and approval_active(self.config))
+
+            verified = verify_gateway_address(gateway, self.config.get("interface"), retry_if=still_current)
+        else:
+            verified = verify_gateway_address(gateway, self.config.get("interface"))
         if timings is not None:
             timings["probe"] = (time.perf_counter() - started) * 1000
         if not verified:
@@ -494,11 +517,18 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
-if __name__ == "__main__":
+def status_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--port", type=int, default=18774)
     parser.add_argument("--stop-directory", type=Path)
+    parser.add_argument("--retry-status-probe", action=argparse.BooleanOptionalAction, default=True,
+                        help="On address timeout, try one fresh directed probe before full discovery.")
+    return parser
+
+
+if __name__ == "__main__":
+    parser = status_parser()
     args = parser.parse_args()
     config = json.loads(args.config.read_bytes())
     if (
@@ -520,5 +550,5 @@ if __name__ == "__main__":
         server.auth = b"Bearer " + key
         from site_server import serve
 
-        with RegisteredGatewayMonitor(config) as server.gateway_monitor:
+        with RegisteredGatewayMonitor(config, retry_status_probe=args.retry_status_probe) as server.gateway_monitor:
             serve(server, args.stop_directory)
