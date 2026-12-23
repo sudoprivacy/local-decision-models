@@ -212,6 +212,16 @@ def test_joint_ballot_requires_named_review_and_keeps_the_base_profile_unchanged
     with pytest.raises(ValueError, match="require direct inputs"):
         launch(**packed, gb10_packed_columns=True, gb10_short_tail=True)
     shortened = launch(**packed, gb10_packed_columns=True, gb10_direct_inputs=True, gb10_short_tail=True)
+    assert launch(**packed, gb10_packed_columns=True, gb10_direct_inputs=True, gb10_long_prefill=False) == direct
+    with pytest.raises(ValueError, match="booleans"):
+        launch(**packed, gb10_packed_columns=True, gb10_direct_inputs=True, gb10_long_prefill=1)
+    with pytest.raises(ValueError, match="requires direct inputs"):
+        launch(**packed, gb10_packed_columns=True, gb10_long_prefill=True)
+    for use_short, baseline in ((True, shortened), (False, direct)):
+        extended = launch(**packed, gb10_packed_columns=True, gb10_direct_inputs=True,
+                          gb10_short_tail=use_short, gb10_long_prefill=True)
+        extended.remove("--gb10-long-prefill")
+        assert extended == baseline
     shortened.remove("--gb10-short-tail")
     assert shortened == direct
     direct.remove("--gb10-direct-inputs")

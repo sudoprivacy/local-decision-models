@@ -147,7 +147,7 @@ def review_flags(config):
             "reuse_early_layers", "reuse_staged_layers", "reuse_compact_layers", "reuse_layers_for_hour",
             "reuse_layers_for_eight_hours", "capture_repeated_layers", "joint_staged_family", "joint_whole_review",
             "gb10_direct_inputs", "reuse_scene_titles", "stage_group_purpose", "reuse_title_purpose",
-            "gb10_short_tail")
+            "gb10_short_tail", "gb10_long_prefill")
     if not any(key in config for key in keys):
         return ["--batch-group-direction", "--defer-lamp-reference"] if legacy else []
     if "defer_group_reference" in config:
@@ -202,6 +202,8 @@ def review_flags(config):
         raise ValueError("Title purpose reuse requires scene title reuse")
     if config.get("gb10_direct_inputs") and not config.get("gb10_packed_columns"):
         raise ValueError("Direct GB10 inputs require packed columns")
+    if config.get("gb10_long_prefill") and not config.get("gb10_direct_inputs"):
+        raise ValueError("Long prefill requires direct inputs")
     if config.get("gb10_short_tail") and not config.get("gb10_direct_inputs"):
         raise ValueError("Short final chunks require direct inputs")
     if config.get("paired_prefill") and not (

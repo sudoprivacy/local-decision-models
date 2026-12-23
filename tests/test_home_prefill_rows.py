@@ -136,6 +136,41 @@ class PrefillRowsTest(unittest.TestCase):
                             self.assertTrue(torch.equal(*previous))
                         previous = actual, expected
 
+    def test_long_prefill_matches_uncaptured_path_and_rejects_other_buckets(self):
+        import sys
+        from pathlib import Path
+        from unittest.mock import patch
+
+        torch = self.torch
+        device = torch.device("cuda", 0)
+        gen = torch.Generator(device=device).manual_seed(3057)
+        with torch.inference_mode(), patch.object(sys, "path", [str(Path(self.prefill.__file__).parent), *sys.path]):
+            build = self.prefill._fixed_graphs
+            with self.assertRaisesRegex(ValueError, "requires direct inputs"):
+                build(self.rows, device, packed_columns=True, long_prefill=True)
+            graphs = build(self.rows, device, packed_columns=True, direct=True, short_tail=True, long_prefill=True)
+            self.assertEqual(set(graphs.entries) - set(graphs.shapes), {(1, 1024)})
+            self.assertNotIn((1, 1024), graphs.short_entries)
+            prior = None
+            for i, size in enumerate((1024, 961, 994, 992, 993, 1023, 962, 1024, 960, 1025)):
+                with self.subTest(size=size):
+                    opts = dict(device=device, dtype=torch.bfloat16, generator=gen)
+                    shape = (1, size, 32, 128)
+                    q, k = (torch.randn(shape, **opts) for _ in range(2))
+                    v = torch.randn((1, size, 64, 128), **opts)[:, :, 32:]
+                    g = -torch.rand(shape[:-1], device=device, generator=gen)
+                    args = q, k, v if i % 2 else v.contiguous(), g, g.sigmoid().bfloat16()
+                    if size in (960, 1025):
+                        self.assertIsNone(graphs.run(args))
+                        continue
+                    expected, _ = self.prefill._graph_prefill(self.rows, *args, use_qk_l2norm_in_kernel=True)
+                    actual, state = graphs.run(args)
+                    self.assertIsNone(state)
+                    self.assertTrue(torch.equal(expected.view(torch.int16), actual.view(torch.int16)))
+                    if prior:
+                        self.assertTrue(torch.equal(*prior))
+                    prior = actual, expected
+
     def test_direct_graph_overwrites_padding_and_preserves_prior_output(self):
         import sys
         from pathlib import Path
@@ -149,6 +184,7 @@ class PrefillRowsTest(unittest.TestCase):
                 self.prefill._fixed_graphs(self.rows, device, packed_columns=False, direct=True)
             with patch.object(sys, "path", [str(Path(self.prefill.__file__).parent), *sys.path]):
                 graphs = self.prefill._fixed_graphs(self.rows, device, packed_columns=True, direct=True)
+            self.assertNotIn((1, 1024), graphs.entries)
             self.assertFalse(callable(graphs.packer))
             for batch, padded in graphs.shapes:
                 prior = None

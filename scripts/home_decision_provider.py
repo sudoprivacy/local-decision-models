@@ -396,7 +396,8 @@ class Scorer:
             enable_prefill_graph(engine.model, paired=getattr(self.args, "paired_prefill", False),
                                  packed_columns=getattr(self.args, "gb10_packed_columns", False),
                                  direct=getattr(self.args, "gb10_direct_inputs", False),
-                                 short_tail=getattr(self.args, "gb10_short_tail", False))
+                                 short_tail=getattr(self.args, "gb10_short_tail", False),
+                                 long_prefill=getattr(self.args, "gb10_long_prefill", False))
         if getattr(self.args, "batch_kelvin_roles", False) or getattr(self.args, "batch_group_class", False):
             engine.max_batch_size = 2
         purpose_path = getattr(self.args, "purpose_adapter", None)
@@ -1542,6 +1543,8 @@ def main():
                         help="Use checked column recurrence and packed inputs for the fixed GB10 graphs")
     parser.add_argument("--gb10-direct-inputs", action="store_true",
                         help="Prepare padded inputs directly in the GB10 graph buffers before replay")
+    parser.add_argument("--gb10-long-prefill", action="store_true",
+                        help="Capture one extra GB10 graph for single sequences of 961 to 1024 tokens")
     parser.add_argument("--gb10-short-tail", action="store_true",
                         help="Skip the unused half of terminal GB10 chunks when at least 32 positions are padding")
     parser.add_argument("--gb10-row-norms", action="store_true",
@@ -1643,6 +1646,8 @@ def main():
         parser.error("--gb10-packed-columns requires --gb10-causal-conv and --gb10-row-norms")
     if args.gb10_direct_inputs and not args.gb10_packed_columns:
         parser.error("--gb10-direct-inputs requires --gb10-packed-columns")
+    if args.gb10_long_prefill and not args.gb10_direct_inputs:
+        parser.error("--gb10-long-prefill requires --gb10-direct-inputs")
     if args.gb10_short_tail and not args.gb10_direct_inputs:
         parser.error("--gb10-short-tail requires --gb10-direct-inputs")
     if args.paired_prefill and not (args.joint_gdn_inputs and args.prefill_graph and args.idle_seconds == 0):
