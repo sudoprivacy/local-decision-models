@@ -153,7 +153,7 @@ def room_server_timings(header, detail=None):
 def read_status(
     policy, *, all_devices=False, curtain_observation=False, lamp_observation=False, query=None, channel=None,
     named_lamp=None, named_inventory=False, room=False, room_properties=False, primary_snapshot=False, scoped_read=False,
-    timing_out=None,
+    timing_out=None, followup_probe=False,
 ):
     binding = policy.get("status")
     if not binding:
@@ -163,7 +163,10 @@ def read_status(
         raise ValueError("status bridge must be local to this web host")
     nonce = uuid.uuid4().hex
     body = {"actor": policy["actor"], "thread": policy["thread"], "request_id": nonce}
-    conn = http.client.HTTPConnection(host, binding["port"], timeout=25)
+    # Only a speculative follow-up gets this short loopback socket budget.
+    # A stalled probe must not hold the chat lock for the full foreground timeout.
+    probing = followup_probe and room
+    conn = http.client.HTTPConnection(host, binding["port"], timeout=.8 if probing else 25)
     connected = False
     try:
         conn.connect()
@@ -185,7 +188,8 @@ def read_status(
         if room and response.status == 404:
             if room_properties:
                 # Older field services expose the base snapshot under the same employee read grant.
-                return read_status(policy, room=True, scoped_read=scoped_read, timing_out=timing_out)
+                return read_status(policy, room=True, scoped_read=scoped_read, timing_out=timing_out,
+                                   followup_probe=probing)
             if scoped_read:
                 return read_status(policy, all_devices=True, scoped_read=True, timing_out=timing_out)
             if policy.get("legacy_primary_reader") is True:
@@ -372,6 +376,8 @@ def read_status(
     except socket.gaierror:
         return "网页服务未能解析只读通道的主机名，当前灯态未知。"
     except TimeoutError:
+        if probing and timing_out is not None:
+            timing_out["followup_probe_timeout"] = 1
         if connected:
             return "现场查询回执超时，当前灯态未知。"
         return "网页服务连接只读通道超时，当前灯态未知。"
@@ -3190,14 +3196,16 @@ class _EarlyRead:
 _early_read = _EarlyRead()
 
 
-def first_room_read(request, policy, text, timings, server_ms, *, with_history, on_read=None):
+def first_room_read(request, policy, text, timings, server_ms, *, with_history, on_read=None,
+                    followup_probe=False):
     # LangGraph looks up the current graph namespace when publishing an event.
     # A pool worker has no such context. Carry it only for the notification.
     progress_context = copy_context()
 
     def read():
+        options = {"followup_probe": True} if followup_probe else {}
         snapshot = timed_call(timings, "room_read", read_status, policy, room=True,
-                              room_properties=True, timing_out=server_ms)
+                              room_properties=True, timing_out=server_ms, **options)
         # The room observation is independent of the scene vote. Report only
         # that observation, even if the model is still deciding what to do.
         if isinstance(snapshot, dict) and snapshot.get("devices"):
@@ -4889,7 +4897,11 @@ class _FollowupRead:
             return None
         costs = {}
         started = time.perf_counter()
-        pair = first_room_read(request, policy, self.text, costs, {}, with_history=True, on_read=lambda _: None)
+        server = {}
+        pair = first_room_read(request, policy, self.text, costs, server, with_history=True,
+                               on_read=lambda _: None, followup_probe=True)
+        if server.get("followup_probe_timeout"):
+            costs["followup_probe_timeout"] = 1
         return request, pair, costs, started, time.perf_counter()
 
     def bind(self, state, runtime):
@@ -4950,10 +4962,17 @@ class _FollowupRead:
             return None
         owner, pair, costs, start, ready = prepared
         now = time.perf_counter()
+        # Retain only numeric probe diagnostics if the normal read has to run.
+        # Its room_read and scene_catalog still describe the observation actually used.
+        if not isinstance(pair[0], dict):
+            timings["followup_discarded_ms"] = round(1000 * (ready - start))
+            if costs.get("followup_probe_timeout"):
+                timings["followup_probe_timeout"] = 1
+            return None
         if (not self.active() or getattr(request, "model", None) is not owner.model or policy != _load_binding()
                 or not _history_read_mode(policy, notice_only=True) or now - ready > 1
                 or getattr(self.control, "drain_requested", False)
-                or not isinstance(pair[0], dict) or not room_sample_current(pair[0])):
+                or not room_sample_current(pair[0])):
             return None
         timings.update(costs)
         timings["followup_read_overlap_ms"] = round(1000 * max(0, min(joined, ready) - start))

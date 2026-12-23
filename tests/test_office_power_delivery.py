@@ -437,6 +437,65 @@ class PowerDeliveryTests(unittest.IsolatedAsyncioTestCase):
             self.release.set()
         self.assertTrue(await pending)
 
+    async def test_stalled_followup_only_shortens_the_background_read(self):
+        app = self.mod
+        first = app.first_room_read
+        self.policy["status"] = dict(host="127.0.0.1", port=18774, service_key="fixture")
+        pending = await self.pending_single()
+        self.read.side_effect = first
+        from delivery_plugin import office_scene_plan
+
+        self.enterContext(patch.object(office_scene_plan, "catalog", return_value={}))
+        self.enterContext(patch.object(app, "initial_scene_vote", return_value={"action": "delegate"}))
+        early, foreground = Mock(), Mock()
+        early.getresponse.side_effect = TimeoutError("late response")
+        response = foreground.getresponse.return_value
+        response.status = 200
+        response.getheader.return_value = None
+
+        def fresh(_):
+            body = json.loads(foreground.request.call_args.args[2])
+            return json.dumps(dict(request_id=body["request_id"], **self.read.return_value[0])).encode()
+
+        response.read.side_effect = fresh
+        try:
+            with patch.object(app.http.client, "HTTPConnection", side_effect=[early, foreground]) as socket:
+                self.addCleanup(self.dashboard_followup())
+                answer = await self.follow()
+                self.assertEqual([call.kwargs["timeout"] for call in socket.call_args_list], [.8, 25])
+            self.assertIn("57 勒克斯", answer.content)
+            self.assertNotIn("late response", answer.content)
+            self.assertTrue(early.close.called and foreground.close.called)
+            self.assertNotEqual(early.request.call_args.args[2], foreground.request.call_args.args[2])
+            timings = answer.response_metadata["office_room_timing"]
+            self.assertEqual(timings["followup_probe_timeout"], 1)
+            self.assertGreaterEqual(timings["followup_discarded_ms"], 0)
+            self.assertNotIn("followup_read_overlap_ms", timings)
+            self.assertIn("room_read", timings)
+            self.decide.assert_called_once()
+            self.fallback.assert_not_called()
+            self.assertEqual(len(self.posts), 1)
+        finally:
+            self.release.set()
+        self.assertTrue(await pending)
+
+    async def test_failed_followup_is_not_misreported_as_a_timeout(self):
+        pending = await self.pending_single()
+        try:
+            self.read.side_effect = [("unavailable", {"action": "delegate"}), self.read.return_value]
+            self.addCleanup(self.dashboard_followup())
+            answer = await self.follow()
+            timing = answer.response_metadata["office_room_timing"]
+            self.assertIn("followup_discarded_ms", timing)
+            self.assertNotIn("followup_probe_timeout", timing)
+            self.assertNotIn("followup_read_overlap_ms", timing)
+            self.assertIn("57 勒克斯", answer.content)
+            self.decide.assert_called_once()
+            self.assertEqual(len(self.posts), 1)
+        finally:
+            self.release.set()
+        self.assertTrue(await pending)
+
     async def test_followup_expired_sample_cannot_be_published(self):
         pending = await self.pending_single()
         try:
