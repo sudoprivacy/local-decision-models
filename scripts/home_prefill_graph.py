@@ -190,7 +190,7 @@ extern "C" __global__ void change_state(float* change, const float* previous, co
 
 
 class _FoldedChunks:
-    """Capture-only operations on the five fixed direct-input shapes."""
+    """Capture-only operations on the fixed direct-input shapes."""
 
     def __init__(self, cupy):
         self.cupy = cupy
@@ -265,7 +265,7 @@ def _row_update_for_device(device, *, columns=False):
 
 
 class _ChunkGraphs:
-    """Five fixed, stream-local scratch buffers for the office GB10 inferencer.
+    """Fixed, stream-local scratch buffers for the office GB10 inferencer.
 
     Only capture on startup and only on the fused row implementation. Ordinary
     fallback, including every cache or prefix mode, never initiates capture.
@@ -273,7 +273,9 @@ class _ChunkGraphs:
 
     shapes = ((1, 192), (1, 128), (2, 256), (2, 128), (3, 128))
 
-    def __init__(self, rows, device, *, packer=None, direct=False, folded=False):
+    def __init__(self, rows, device, *, packer=None, direct=False, folded=False, long_prefill=False):
+        if long_prefill and not folded:
+            raise ValueError("Long prefill requires checked folded chunks")
         if not isinstance(rows, _FusedRowUpdate):
             raise ValueError("Paired prefill requires the checked GB10 kernel")
         if folded and (not direct or packer is None):
@@ -287,6 +289,10 @@ class _ChunkGraphs:
         with torch.cuda.device(device), torch.inference_mode():
             for batch, length in self.shapes:
                 self.entries[batch, length] = self._capture(rows, batch, length)
+            if long_prefill:
+                # One extra padded bucket for a full room observation. The same
+                # startup parity check must pass as for every smaller graph.
+                self.entries[1, 1024] = self._capture(rows, 1, 1024)
 
     def _capture(self, rows, batch, length):
         shape = (batch, length, 32, 128)
@@ -535,7 +541,9 @@ def _finish_chunks(update_rows, query, key, k_beta, v_beta, g, sequence_length, 
     return core_attn_out, last_recurrent_state if output_final_state else None
 
 
-def _fixed_graphs(rows, device, *, packed_columns, direct=False, folded=False):
+def _fixed_graphs(rows, device, *, packed_columns, direct=False, folded=False, long_prefill=False):
+    if long_prefill and not folded:
+        raise ValueError("Long prefill requires checked folded chunks")
     if folded and not direct:
         raise ValueError("Folded GB10 chunks require direct inputs")
     if not packed_columns:
@@ -548,10 +556,11 @@ def _fixed_graphs(rows, device, *, packed_columns, direct=False, folded=False):
     if not isinstance(rows, _FusedRowUpdate) or not isinstance(accelerated, _FusedRowUpdate):
         raise ValueError("Packed prefill requires verified GB10 row and column kernels")
     factory = DirectInputs if direct else PackedInputs
-    return _ChunkGraphs(accelerated, device, packer=factory(accelerated.cupy, device), direct=direct, folded=folded)
+    return _ChunkGraphs(accelerated, device, packer=factory(accelerated.cupy, device), direct=direct,
+                        folded=folded, long_prefill=long_prefill)
 
 
-def enable_prefill_graph(model, *, paired=False, packed_columns=False, direct=False, folded=False):
+def enable_prefill_graph(model, *, paired=False, packed_columns=False, direct=False, folded=False, long_prefill=False):
     """Install on the pinned fallback only. Leave other models and fast kernels alone."""
     digest = hashlib.sha256(inspect.getsource(torch_chunk_gated_delta_rule).encode()).hexdigest()
     layers = [m for m in model.modules() if isinstance(m, Qwen3_5GatedDeltaNet)]
@@ -559,6 +568,8 @@ def enable_prefill_graph(model, *, paired=False, packed_columns=False, direct=Fa
         raise ValueError("Unsupported Qwen3.5 gated delta implementation for captured row operations")
     if any(layer.chunk_gated_delta_rule is not torch_chunk_gated_delta_rule for layer in layers):
         raise ValueError("Prefill graph requires the stock PyTorch gated delta rule")
+    if long_prefill and not folded:
+        raise ValueError("Long prefill requires checked folded chunks")
     if packed_columns and not paired:
         raise ValueError("Packed columns require paired prefill")
     if direct and not packed_columns:
@@ -567,8 +578,8 @@ def enable_prefill_graph(model, *, paired=False, packed_columns=False, direct=Fa
         raise ValueError("Folded GB10 chunks require direct inputs")
     device = next(layers[0].parameters()).device
     update_rows = _row_update_for_device(device)
-    chunks = (_fixed_graphs(update_rows, device, packed_columns=packed_columns, direct=direct, folded=folded)
-              if paired else None)
+    chunks = (_fixed_graphs(update_rows, device, packed_columns=packed_columns, direct=direct, folded=folded,
+                            long_prefill=long_prefill) if paired else None)
     prefill = partial(_graph_prefill, update_rows, chunks=chunks)
     for layer in layers:
         layer.chunk_gated_delta_rule = prefill

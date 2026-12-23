@@ -213,6 +213,14 @@ def test_joint_ballot_requires_named_review_and_keeps_the_base_profile_unchanged
     with pytest.raises(ValueError, match="booleans"):
         launch(**options, gb10_folded_chunks=1)
     folded = launch(**options, gb10_folded_chunks=True)
+    assert launch(**options, gb10_folded_chunks=True, gb10_long_prefill=False) == folded
+    with pytest.raises(ValueError, match="booleans"):
+        launch(**options, gb10_folded_chunks=True, gb10_long_prefill=1)
+    with pytest.raises(ValueError, match="checked folded"):
+        launch(**options, gb10_long_prefill=True)
+    long_graph = launch(**options, gb10_folded_chunks=True, gb10_long_prefill=True)
+    long_graph.remove("--gb10-long-prefill")
+    assert long_graph == folded
     folded.remove("--gb10-folded-chunks")
     assert folded == direct
     direct.remove("--gb10-direct-inputs")

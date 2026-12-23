@@ -396,7 +396,8 @@ class Scorer:
             enable_prefill_graph(engine.model, paired=getattr(self.args, "paired_prefill", False),
                                  packed_columns=getattr(self.args, "gb10_packed_columns", False),
                                  direct=getattr(self.args, "gb10_direct_inputs", False),
-                                 folded=getattr(self.args, "gb10_folded_chunks", False))
+                                 folded=getattr(self.args, "gb10_folded_chunks", False),
+                                 long_prefill=getattr(self.args, "gb10_long_prefill", False))
         if getattr(self.args, "batch_kelvin_roles", False) or getattr(self.args, "batch_group_class", False):
             engine.max_batch_size = 2
         purpose_path = getattr(self.args, "purpose_adapter", None)
@@ -1570,6 +1571,8 @@ def main():
                         help="Use checked column recurrence and packed inputs for the fixed GB10 graphs")
     parser.add_argument("--gb10-direct-inputs", action="store_true",
                         help="Prepare padded inputs directly in the GB10 graph buffers before replay")
+    parser.add_argument("--gb10-long-prefill", action="store_true",
+                        help="Capture a checked single-row GB10 graph for 961 to 1024 tokens.")
     parser.add_argument("--gb10-folded-chunks", action="store_true",
                         help="Combine decay and accumulation in verified direct GB10 graphs")
     parser.add_argument("--gb10-row-norms", action="store_true",
@@ -1677,6 +1680,8 @@ def main():
         parser.error("--gb10-packed-columns requires --gb10-causal-conv and --gb10-row-norms")
     if args.gb10_direct_inputs and not args.gb10_packed_columns:
         parser.error("--gb10-direct-inputs requires --gb10-packed-columns")
+    if args.gb10_long_prefill and not args.gb10_folded_chunks:
+        parser.error("--gb10-long-prefill requires --gb10-folded-chunks")
     if args.gb10_folded_chunks and not args.gb10_direct_inputs:
         parser.error("--gb10-folded-chunks requires --gb10-direct-inputs")
     if args.paired_prefill and not (args.joint_gdn_inputs and args.prefill_graph and args.idle_seconds == 0):
