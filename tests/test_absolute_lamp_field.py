@@ -2957,6 +2957,70 @@ def test_signed_power_can_claim_a_matching_hint_arriving_between_checks(
             assert identity.slot[0] == "another"
 
 
+def test_transition_trial_is_scoped_and_expires(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "packaging/office-windows"))
+    import field_cli
+
+    path = tmp_path / "test-site.json"
+    marker = tmp_path / "lamp-transition.txt"
+    scope = "a" * 64
+    start = 1_800_000_000
+    raw = f"instant-primary-v1 {scope} {start}".encode()
+    assert not field_cli._instant_primary(path, scope, start)
+    for bad in (raw + b"\n", raw[:-1], raw + b"0", raw[:-1] + b"x", raw.replace(b"primary", b"other")):
+        marker.write_bytes(bad)
+        assert not field_cli._instant_primary(path, scope, start)
+    marker.write_bytes(raw)
+    assert not field_cli._instant_primary(path, None, start)
+    assert not field_cli._instant_primary(path, "b" * 64, start)
+    assert not field_cli._instant_primary(path, scope, start - 0.01)
+    assert field_cli._instant_primary(path, scope, start)
+    assert field_cli._instant_primary(path, scope, start + 179.99)
+    assert not field_cli._instant_primary(path, scope, start + 180)
+
+
+def test_primary_transition_trial_does_not_change_replay_or_confirmation(baseline_bridge, tmp_path, monkeypatch):
+    import field_cli
+
+    server, cfg, gw, _ = baseline_bridge
+    scope = field_cli.registration_scope(cfg)
+    marker = tmp_path / "lamp-transition.txt"
+    original = gw.respond
+    writes = []
+
+    def record(request):
+        if request["method"] == "gateway_set.prop":
+            writes.append(copy.deepcopy(request["nodes"]))
+        return original(request)
+
+    monkeypatch.setattr(gw, "respond", record)
+    for i, (setting, goal) in enumerate([("valid", True), ("valid", False), ("expired", True),
+                                         ("other", False), (None, True), (None, False)]):
+        if setting:
+            stamp = int(time.time()) - (200 if setting == "expired" else 0)
+            key = scope if setting != "other" else "b" * 64
+            marker.write_bytes(f"instant-primary-v1 {key} {stamp}".encode())
+        elif marker.exists():
+            marker.unlink()
+        request, _ = baseline_request(cfg, gw, f"fade-{i}", goal)
+        status, ack, receipt = post_power(server, request)
+        assert (status, ack) == (200, "1")
+        assert receipt["executed"] is receipt["gateway_ack"] is True
+        assert receipt["power_after"] is gw.nodes[0]["params"]["p"] is goal
+        expected = {"id": 101, "nt": 2, "set": {"p": goal}}
+        if setting == "valid":
+            expected["duration"] = 0
+        assert writes[-1] == [expected]
+        assert post_power(server, request) == (200, None, receipt)
+        assert len(writes) == gw.mock_commands_sent == i + 1
+        with contextlib.closing(sqlite3.connect(cfg["ledger"])) as db:
+            rows = json.loads(db.execute("SELECT samples FROM field_readbacks ORDER BY rowid DESC LIMIT 1").fetchone()[0])
+        assert rows[0]["event"] == "signed_baseline" and rows[1]["power"] is not goal
+        assert rows[2]["event"] == "write_reply" and rows[2]["ack"] is True
+        assert rows[2].get("transition_ms") == (0 if setting == "valid" else None)
+        assert rows[-1]["power"] is goal and "unchanged_ms" not in rows[-1]["readback_ms"]
+
+
 def test_signed_lamp_http_native_pipe_and_replay(baseline_bridge, monkeypatch):
     from report_office_lamp_latency import report
 

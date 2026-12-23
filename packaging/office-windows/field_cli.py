@@ -291,6 +291,21 @@ def baseline_enabled(registration, scope):
         return False
 
 
+def _instant_primary(registration, scope, now):
+    """Three-minute, enrollment-bound trial. Only the native primary lamp may use it."""
+    if not scope:
+        return False
+    prefix = ("instant-primary-v1 " + scope + " ").encode("ascii")
+    try:
+        with registration.with_name("lamp-transition.txt").open("rb") as stream:
+            raw = stream.read(len(prefix) + 11)
+    except OSError:
+        return False
+    start = raw[len(prefix):]
+    return (raw.startswith(prefix) and len(start) == 10 and start.isdigit()
+            and 0 <= now - int(start) < 180)
+
+
 def group_overlap_enabled(registration, scope):
     """Local scheduling preference only. current_group checks all baseline requirements."""
     if not scope:
@@ -317,7 +332,8 @@ def probe_during_names(registration, scope):
 def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_ack_reader=None, late_scope=None,
         on_power_ack=None, final_check=None, final_monitor=None, reserve_stream=None, final_seed=None,
         check_name=None, baseline=None, check_group=None, group_cadence=None, ordered_group=False,
-        group_baseline=None, on_group_partial=None, joint_room=None, on_power_sample=None):
+        group_baseline=None, on_group_partial=None, joint_room=None, on_power_sample=None,
+        transition_registration=None):
     if baseline is not None:
         if (check_name is None or final_monitor is None or final_check is None or group_enrolled is None
                 or args[-5:-4] != ["set-power"] or args[-4] == args[-3]):
@@ -678,11 +694,24 @@ def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_a
         nonlocal pending
         if request.get("method") != "gateway_set.prop":
             return exchange(host, port, request, timeout)
+        # The pinned executor has already reserved and verified this exact write.
+        # Only the fade of its one primary lamp can change. Never rewrite a
+        # group, another target, a recovery, or a request with other properties.
+        instant = False
+        if (transition_registration is not None and baseline is not None and absolute
+                and args[:1] == ["set-power"] and before is not None and command[1] != command[2]):
+            expected = {"id": baseline.enrollment["target"]["node_id"], "nt": 2,
+                        "set": {"p": command[2] == "on"}}
+            if (request == {"id": 2, "method": "gateway_set.prop", "nodes": [expected]}
+                    and request["nodes"][0]["set"]["p"] is expected["set"]["p"]
+                    and _instant_primary(transition_registration, late_scope, time.time())):
+                request = {**request, "nodes": [{**expected, "duration": 0}]}
+                instant = True
         wire = _ExchangeClock(exchange)
         started = time.monotonic()
         reply = wire.measure(exchange, host, port, request, timeout)
         ack = isinstance(reply, dict) and reply.get("result") == "ok"
-        record(started, event="write_reply", ack=ack, wire=wire)
+        record(started, event="write_reply", ack=ack, wire=wire, **({"transition_ms": 0} if instant else {}))
         nodes = request.get("nodes", [])
         if ack and len(nodes) == 1 and before is not None:
             node = nodes[0]
@@ -993,6 +1022,7 @@ def serve(field, archive, expected, registration):
                                        final_check=check, final_monitor=probe, final_seed=final_seed,
                                        after_ack_reader=LampReadback if named else None,
                                        late_scope=late_scope,
+                                       transition_registration=registration if baseline else None,
                                        on_power_sample=emit_sample if report_sample else None,
                                        on_power_ack=emit_ack if named and "observe_power" in request else None)
                     finally:
