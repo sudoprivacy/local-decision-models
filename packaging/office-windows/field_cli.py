@@ -5,6 +5,7 @@ import importlib
 import io
 import json
 import os
+import socket
 import sqlite3
 import sys
 import time
@@ -24,6 +25,70 @@ def _sample_offsets(origin, started, finished):
     """Read and write spans share the same rounded clock boundaries."""
     end = round((finished - origin) * 1000)
     return end, end - round((started - origin) * 1000)
+
+
+class _ExchangeClock:
+    """Observe one native exchange on its own thread without touching socket functions.
+
+    The pinned commissioning package uses a single create_connection,
+    sendall and receive loop. Other implementations can omit the split.
+    Keep timings only for an unambiguous sequence on that exact code path.
+    """
+
+    def __init__(self, exchange):
+        self.wire = getattr(exchange, "__code__", None)
+        self.connect = getattr(socket.create_connection, "__code__", None)
+        self.points = []
+        self.disabled = False
+
+    def __call__(self, frame, event, arg):
+        if self.disabled:
+            return
+        try:
+            self._observe(frame, event, arg)
+        except Exception:
+            # A restricted frame or interpreter must not interrupt an exchange.
+            self.disabled = True
+
+    def _observe(self, frame, event, arg):
+        if frame.f_code is self.connect:
+            if frame.f_back is not None and frame.f_back.f_code is self.wire and event in ("call", "return"):
+                self.points.append((event, time.monotonic()))
+        elif frame.f_code is self.wire and event in ("c_call", "c_return"):
+            if not isinstance(getattr(arg, "__self__", None), socket.SocketType):
+                return
+            if arg.__name__ == "sendall":
+                self.points.append((event, time.monotonic()))
+            elif arg.__name__ == "recv" and event == "c_return" and len(self.points) == 4:
+                self.points.append(("first_receive", time.monotonic()))
+
+    def measure(self, exchange, host, port, request, timeout):
+        # Leave existing profiling/debugging tools alone. The exchange must
+        # run exactly once even when the interpreter disallows measurement.
+        if self.wire and self.connect and sys.getprofile() is None and sys.gettrace() is None:
+            try:
+                sys.setprofile(self)
+            except (RuntimeError, PermissionError):
+                pass
+        try:
+            return exchange(host, port, request, timeout)
+        finally:
+            if sys.getprofile() is self:
+                sys.setprofile(None)
+
+    def split(self, origin, started, finished):
+        if self.disabled:
+            return None
+        if [key for key, _ in self.points] != ["call", "return", "c_call", "c_return", "first_receive"]:
+            return None
+        times = [started, *(at for _, at in self.points), finished]
+        if times != sorted(times):
+            return None
+        # Adjacent boundaries share the same clock and rounding as exchange_ms.
+        left, connected, framing, sent, first, rest = [
+            _sample_offsets(origin, a, b)[1] for a, b in zip(times, times[1:])
+        ]
+        return dict(setup=left + framing, connect=connected, send=sent, first_receive=first, finish=rest)
 
 
 class InitialLampRead:
@@ -315,11 +380,14 @@ def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_a
     before = None
     pending = None
 
-    def record(started, **row):
+    def record(started, *, wire=None, **row):
         # Absolute power has at most two pre-write reads. Native code can also do
         # three final checks after the wrapper exhausts its polling schedule.
         if len(samples) < 7 + int(absolute) + len(READBACK_OFFSETS_SECONDS):
-            elapsed, duration = _sample_offsets(start, started, time.monotonic())
+            finished = time.monotonic()
+            elapsed, duration = _sample_offsets(start, started, finished)
+            if wire is not None and (spans := wire.split(start, started, finished)) is not None:
+                row["transport_ms"] = spans
             row["elapsed_ms"] = elapsed
             if row["event"] == "signed_baseline":
                 row["verify_ms"] = duration
@@ -591,24 +659,26 @@ def run(field, args, *, overlap_initial_read=False, group_enrolled=None, after_a
 
     def send(host, port, request, timeout):
         nonlocal pending
+        if request.get("method") != "gateway_set.prop":
+            return exchange(host, port, request, timeout)
+        wire = _ExchangeClock(exchange)
         started = time.monotonic()
-        reply = exchange(host, port, request, timeout)
-        if request.get("method") == "gateway_set.prop":
-            ack = isinstance(reply, dict) and reply.get("result") == "ok"
-            record(started, event="write_reply", ack=ack)
-            nodes = request.get("nodes", [])
-            if ack and len(nodes) == 1 and before is not None:
-                node = nodes[0]
-                target_power = node.get("set", {}).get("p")
-                if node.get("nt") == 2 and type(target_power) is bool and target_power != before.power:
-                    pending = node["id"], time.monotonic()
-                    if (absolute and on_power_ack is not None and target_power is (command[2] == "on")
-                            and command[1] != command[2]):
-                        try:
-                            on_power_ack()
-                        except (OSError, ValueError):
-                            # Losing the observer must not interrupt native readback or the ledger.
-                            pass
+        reply = wire.measure(exchange, host, port, request, timeout)
+        ack = isinstance(reply, dict) and reply.get("result") == "ok"
+        record(started, event="write_reply", ack=ack, wire=wire)
+        nodes = request.get("nodes", [])
+        if ack and len(nodes) == 1 and before is not None:
+            node = nodes[0]
+            target_power = node.get("set", {}).get("p")
+            if node.get("nt") == 2 and type(target_power) is bool and target_power != before.power:
+                pending = node["id"], time.monotonic()
+                if (absolute and on_power_ack is not None and target_power is (command[2] == "on")
+                        and command[1] != command[2]):
+                    try:
+                        on_power_ack()
+                    except (OSError, ValueError):
+                        # Losing the observer must not interrupt native readback or the ledger.
+                        pass
         return reply
 
     # One CLI process handles one confirmed operation. Native code owns authorization,

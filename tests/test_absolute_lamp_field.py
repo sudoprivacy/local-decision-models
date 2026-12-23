@@ -183,6 +183,28 @@ def test_absolute_off_without_prior_message_and_durable_replay(office):
     assert turn("a", "另一条请求", True, "turn_off")["executed"] is None and gw.mock_commands_sent == 2
 
 
+def test_archived_exchange_breakdown_stays_in_the_private_ledger(office, monkeypatch):
+    from types import ModuleType
+
+    gateway, turn, legacy, _ = office
+    archive = ModuleType("ldm.named_wire")
+    archive.__package__ = "ldm"
+    with zipfile.ZipFile(os.environ["LDM_NAMED_FIELD_ARCHIVE"]) as bundle:
+        exec(compile(bundle.read("ldm/yeelight.py"), "ldm/yeelight.py", "exec"), archive.__dict__)
+    monkeypatch.setattr(legacy.field, "exchange", archive.exchange)
+    gateway.nodes[0]["params"]["p"] = False
+    result = turn("c", "开灯", False, "turn_on")
+    assert result["gateway_ack"] is result["executed"] is True
+    assert "transport_ms" not in json.dumps(result)
+    assert legacy.field.exchange is archive.exchange and gateway.mock_commands_sent == 1
+    with sqlite3.connect(legacy.config["ledger"]) as db:
+        [(raw,)] = db.execute("SELECT samples FROM field_readbacks WHERE action='set-power'").fetchall()
+    rows = json.loads(raw)
+    [ack] = [row for row in rows if "transport_ms" in row]
+    assert ack["event"] == "write_reply" and ack["ack"] is True
+    assert sum(ack["transport_ms"].values()) == ack["exchange_ms"]
+
+
 @pytest.mark.parametrize("observer_disconnected", [True, False])
 def test_power_progress_precedes_observation_and_never_replays(office, monkeypatch, observer_disconnected):
     from ldm import yeelight_room

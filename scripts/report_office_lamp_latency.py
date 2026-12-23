@@ -194,11 +194,41 @@ def completed_queries(polls):
     }
 
 
+_WIRE_PHASES = ("setup", "connect", "send", "first_receive", "finish")
+
+
+def _transport_costs(replies):
+    """Keep old traces and incomplete timing evidence out of per-phase statistics."""
+    valid = []
+    incomplete = missing = 0
+    for reply in replies:
+        if "transport_ms" not in reply:
+            missing += 1
+            continue
+        spans = reply["transport_ms"]
+        if (not isinstance(spans, dict) or spans.keys() != set(_WIRE_PHASES)
+                or any(type(v) is not int or v < 0 for v in spans.values())
+                or sum(spans.values()) != reply["exchange_ms"]):
+            incomplete += 1
+            continue
+        valid.append(spans)
+    return {
+        "measured": len(valid), "unmeasured": missing, "invalid": incomplete,
+        "phases_ms": {k: _read_costs([s[k] for s in valid]) for k in _WIRE_PHASES},
+        "at_least_500_ms": {
+            "exchanges": sum(sum(s.values()) >= 500 for s in valid),
+            "phases_ms": {
+                k: _read_costs([s[k] for s in valid if sum(s.values()) >= 500]) for k in _WIRE_PHASES
+            },
+        },
+    }
+
+
 def summarize(samples):
     """Measure one process clock. Never infer light output or execution from the ACK."""
     exchange, before, changed, last_old, reads, gap = [], [], [], [], [], []
     initial, recheck, verify = [], [], []
-    paired_reads = []
+    paired_reads, replies = [], []
     readback_rows, missed_probes, completed_polls = [], [], []
     groups = {name: _poll_windows() for name in ("live_initial", "signed_baseline")}
     observed = {name: [] for name in groups}
@@ -227,6 +257,7 @@ def summarize(samples):
         completed_polls.extend(rows[3:])
         readback_rows.extend((row["read_ms"], row.get("readback_ms")) for row in rows[3:])
         exchange.append(ack["exchange_ms"])
+        replies.append(ack)
         before.append(ack["elapsed_ms"] - ack["exchange_ms"])
         missed_probes.extend(ack.get("missed_probe_ms", []))
         # Misses occur in a gap between completed reads. Report these
@@ -285,6 +316,7 @@ def summarize(samples):
             "by_initial_source": groups,
         },
         "gateway_exchange_ms": _timings(exchange),
+        "gateway_transport": _transport_costs(replies),
         "ack_to_first_changed_read_ms": _timings(changed),
         "reads_to_change": _timings(reads),
         "last_old_or_ack_to_changed_read_ms": _timings(gap),

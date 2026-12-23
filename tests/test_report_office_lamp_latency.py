@@ -321,3 +321,27 @@ def test_full_signed_schedule_can_include_three_native_fallback_reads():
     data = summarize(map(json.dumps, [rows, [*rows, extra], trace()[:3] + rows[3:]]))
     assert data["acknowledged"] == data["no_power_change_observed"] == 1
     assert data["excluded"] == 2
+
+
+def test_gateway_parts_account_for_the_same_exchange_without_guessing_missing_spans():
+    def sample(parts, extra=0):
+        rows = trace()
+        rows[2]["transport_ms"] = parts
+        rows[2]["exchange_ms"] += extra
+        for row in rows[2:]:
+            row["elapsed_ms"] += extra
+        return json.dumps(rows)
+
+    good = dict(setup=1, connect=5, send=1, first_receive=8, finish=2)
+    rows = [json.dumps(trace()), sample(good), sample(dict(good, connect=505), 500)]
+    rows += [sample(x) for x in (None, {}, [], dict(good, setup=True), dict(good, send=-1, finish=4),
+                                 dict(good, first_receive=9), dict(good, raw="private"))]
+    result = summarize(rows)
+    assert result["acknowledged"] == 10 and result["excluded"] == 0
+    costs = result["gateway_transport"]
+    assert (costs["measured"], costs["invalid"], costs["unmeasured"]) == (2, 7, 1)
+    assert costs["phases_ms"]["connect"]["median"] == 255
+    assert costs["phases_ms"]["first_receive"]["median"] == 8
+    slow = costs["at_least_500_ms"]
+    assert slow["exchanges"] == 1 and slow["phases_ms"]["connect"]["median"] == 505
+    assert "private" not in json.dumps(result)
