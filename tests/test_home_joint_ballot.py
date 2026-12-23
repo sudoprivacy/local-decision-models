@@ -785,7 +785,8 @@ def test_check_block_preserves_separate_padded_rows(torch_cpu, monkeypatch, line
             joint._check_block(torch, block, [SimpleNamespace(active_adapters=["member"])], lanes, mask, [])
 
 
-def reused_tiny(torch, *, staged=False, compact=False, one_hour=False, eight_hours=False, on_repeat=False):
+def reused_tiny(torch, *, staged=False, compact=False, one_hour=False, eight_hours=False, on_repeat=False,
+                rotating_reuse=False):
     engine, adapters, left, right, score, layers = tiny_model(torch)
     root = engine.model.get_base_model()
 
@@ -796,7 +797,8 @@ def reused_tiny(torch, *, staged=False, compact=False, one_hour=False, eight_hou
     root.model = Input()
     root.model.language_model = SimpleNamespace(layers=layers)
     adapters.layer_reuse = store = joint.LayerReuse(
-        engine.model, staged=staged, compact=compact, one_hour=one_hour, eight_hours=eight_hours, on_repeat=on_repeat)
+        engine.model, staged=staged, compact=compact, one_hour=one_hour, eight_hours=eight_hours, on_repeat=on_repeat,
+        rotating_reuse=rotating_reuse)
     calls = []
     values = {"token": 1, "offset": 0, "mask": 1}
     counts = [0] * len(layers)
@@ -936,6 +938,69 @@ def test_failed_readout_cannot_publish_an_intermediate(torch_cpu):
     flags["fail"] = False
     run()
     assert all(counts) and len(store.entries) == 1
+
+
+@pytest.mark.parametrize("rotating", [False, True])
+def test_activation_retention_with_a_rotating_working_set(torch_cpu, monkeypatch, rotating):
+    run, counts, flags, _, store, *_ = reused_tiny(
+        torch_cpu, staged=True, compact=True, on_repeat=True, rotating_reuse=rotating)
+    clock = [0.]
+    monkeypatch.setattr(joint, "time", SimpleNamespace(monotonic=lambda: clock[0], perf_counter=joint.time.perf_counter))
+    assert store.capacity == 12 and store.budget == 96 * 2**20
+    store.capacity = 3
+    run()  # First sighting is not captured.
+    assert not store.entries
+    for token in (1, 2, 3):
+        flags["token"] = token
+        clock[0] += 1
+        run()
+        assert all(counts)
+    old = list(store.entries)
+    flags["token"] = 2
+    clock[0] = 50
+    run()
+    assert not counts[0] and counts[-1]
+    flags["token"] = 4
+    run()
+    assert all(counts)
+    assert list(store.entries)[:2] == ([old[0], old[2]] if rotating else old[1:])
+    assert len(store.entries) == 3
+    store.expire(62)
+    assert list(store.entries)[0] == old[2]
+    assert len(store.entries) == 2
+    if rotating:
+        assert set(store.entries) == set(store.access)
+    else:
+        assert store.access is None
+
+
+def test_rotating_reuse_retires_idle_entries_and_keeps_byte_limit(torch_cpu):
+    run, _, flags, _, store, *_ = reused_tiny(
+        torch_cpu, staged=True, compact=True, on_repeat=True, rotating_reuse=True)
+    store.capacity = 3
+    run()
+    for token in (1, 2, 3, 3, 3, 3, 3, 4):
+        flags["token"] = token
+        run()
+        if token == 1:
+            first = next(iter(store.entries))
+    assert first not in store.entries and len(store.entries) == 3
+    store.budget = next(iter(store.entries.values()))[1]
+    flags["token"] = 5
+    run()
+    assert len(store.entries) == 1 and set(store.access) == set(store.entries)
+    store.signature = None
+    flags["token"] = 6
+    run()
+    assert len(store.entries) == 1 and set(store.access) == set(store.entries)
+    store.expire(float("inf"))
+    assert not store.entries and not store.access
+
+
+def test_rotating_reuse_requires_bounded_repeated_capture(torch_cpu):
+    for kwargs in (dict(on_repeat=True), dict(staged=True, compact=True)):
+        with pytest.raises(ValueError, match="Rotating reuse"):
+            reused_tiny(torch_cpu, rotating_reuse=True, **kwargs)
 
 
 def test_layer_reuse_expiry_and_capacity(torch_cpu, monkeypatch):

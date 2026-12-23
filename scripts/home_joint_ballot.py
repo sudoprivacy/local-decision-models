@@ -888,7 +888,12 @@ class LayerReuse:
     budget = 96 * 1024 * 1024
     max_entry = 24 * 1024 * 1024
 
-    def __init__(self, model, *, staged=False, compact=False, one_hour=False, eight_hours=False, on_repeat=False):
+    def __init__(self, model, *, staged=False, compact=False, one_hour=False, eight_hours=False, on_repeat=False,
+                 rotating_reuse=False):
+        if type(rotating_reuse) is not bool or (rotating_reuse and not (compact and on_repeat)):
+            raise ValueError("Rotating reuse requires compact, repeat-only capture")
+        self.access = {} if rotating_reuse else None
+        self.tick = 0
         if type(eight_hours) is not bool or (eight_hours and (not compact or one_hour)):
             raise ValueError("Eight-hour reuse requires compact checkpoints and a single retention period")
         if (compact or one_hour) and not staged:
@@ -926,9 +931,20 @@ class LayerReuse:
         self.recent[key] = now
         return False
 
+    def discard(self, key):
+        self.entries.pop(key, None)
+        if self.access is not None:
+            self.access.pop(key, None)
+
+    def touch(self, key):
+        # Keep access order separate. Hits must never extend the original lifetime.
+        if self.access is not None:
+            self.tick += 1
+            self.access[key] = self.tick
+
     def expire(self, now):
         while self.entries and now - next(iter(self.entries.values()))[0] >= self.lifetime:
-            del self.entries[next(iter(self.entries))]
+            self.discard(next(iter(self.entries)))
 
     def begin(self, model, blocks, names, batches, observed):
         if self.owner() is not model or model.training or len(blocks) != 32:
@@ -952,6 +968,8 @@ class LayerReuse:
         ))
         if signature != self.signature:
             self.entries.clear()
+            if self.access is not None:
+                self.access.clear()
             self.signature = signature
         checkpoints = self.checkpoints
         # Never jump past an observed layer. The attribution hook needs the
@@ -968,11 +986,21 @@ class LayerReuse:
         size = sum(x.numel() * x.element_size() for x in outputs)
         if size > min(self.budget, self.max_entry):
             return
-        self.entries.pop(key, None)
+        self.discard(key)
+        if self.access is not None and len(self.entries) >= self.capacity:
+            # On a repeating sequence slightly longer than the table, the latest
+            # item is due last. Allow one pass plus a pair of accesses before
+            # treating an inactive slot as stale when the working set shrinks.
+            oldest = min(self.entries, key=self.access.__getitem__)
+            if self.tick - self.access[oldest] >= self.capacity + 2:
+                self.discard(oldest)
+            else:
+                self.discard(max(self.entries, key=self.access.__getitem__))
         while self.entries and (len(self.entries) >= self.capacity or
                                 size + sum(entry[1] for entry in self.entries.values()) > self.budget):
-            del self.entries[next(iter(self.entries))]
+            self.discard(next(iter(self.entries)))
         self.entries[key] = (time.monotonic(), size, outputs)
+        self.touch(key)
 
 
 class _LayerPass:
@@ -1025,8 +1053,9 @@ class _LayerPass:
                 if (len(lanes) != self.expected or len(saved) != self.expected * len(self.checkpoints)
                         or any((h.shape, h.dtype, h.device) != (x.shape, x.dtype, x.device)
                                for h, (x, _) in zip(saved, tuple(lanes) * len(self.checkpoints), strict=True))):
-                    del self.store.entries[self.key]
+                    self.store.discard(self.key)
                 else:
+                    self.store.touch(self.key)
                     self.found = entry[2]
         if self.found is None or index > self.checkpoints[-1] or index - 1 in self.checkpoints:
             return None

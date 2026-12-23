@@ -425,7 +425,8 @@ class Scorer:
                     compact=getattr(self.args, "reuse_compact_layers", False),
                     one_hour=getattr(self.args, "reuse_layers_for_hour", False),
                     eight_hours=getattr(self.args, "reuse_layers_for_eight_hours", False),
-                    on_repeat=getattr(self.args, "capture_repeated_layers", False))
+                    on_repeat=getattr(self.args, "capture_repeated_layers", False),
+                    rotating_reuse=getattr(self.args, "rotating_reuse", False))
             if member_path:
                 engine.max_batch_size = 4
         if getattr(self.args, "choice_readout", False):
@@ -1525,6 +1526,8 @@ def main():
                         help="Reuse decoder activations on identical registered title questions.")
     parser.add_argument("--reuse-title-purpose", action="store_true",
                         help="Include the immediate standalone purpose question for a selected exact title.")
+    parser.add_argument("--rotating-reuse", action="store_true",
+                        help="Adjust activation eviction for rotating workloads at the existing capacity.")
     parser.add_argument("--capture-repeated-layers", action="store_true",
                         help="Collect checkpoints for repeated ordered batches or requests already identified by the group scheduler.")
     parser.add_argument("--reuse-layers-for-eight-hours", action="store_true",
@@ -1615,6 +1618,8 @@ def main():
         parser.error("--reuse-scene-titles requires --reuse-compact-layers")
     if args.reuse_title_purpose and not (args.reuse_scene_titles and args.purpose_adapter):
         parser.error("--reuse-title-purpose requires title reuse and a purpose adapter")
+    if args.rotating_reuse and not (args.reuse_compact_layers and args.capture_repeated_layers):
+        parser.error("--rotating-reuse requires --reuse-compact-layers and --capture-repeated-layers")
     if args.capture_repeated_layers and not args.reuse_early_layers:
         parser.error("Repeat admission requires early layer reuse")
     if args.reuse_layers_for_eight_hours and (not args.reuse_compact_layers or args.reuse_layers_for_hour):
