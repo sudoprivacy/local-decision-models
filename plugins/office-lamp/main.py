@@ -2597,6 +2597,7 @@ class _ScenePurpose(Future):
 
     name_vote = None
     steps = None
+    receiver = None
 
     def publish(self, decision, request, policy, text, vote, options, current):
         finished = time.perf_counter()
@@ -3006,6 +3007,23 @@ class _EarlyRead:
         return (self.slot is not None and self.slot[2] is pending.future
                 and not getattr(self.slot[0], "drain_requested", False))
 
+    def _can_finish_scene(self, slot, pending, outcome):
+        # Under the slot lock. Once the graph takes this exact model result,
+        # only its still-active consumer may receive a late steps score.
+        if self._owns_offer(slot, pending):
+            return True
+        return (outcome.receiver is not None and self.slot is None and self.pending is None
+                and not getattr(outcome.receiver, "drain_requested", False)
+                and (pending is None or not pending.ticket.power.cancel.is_set()))
+
+    def finish_scene_offer(self, outcome, control):
+        with self.lock:
+            if outcome.receiver is not control:
+                raise ValueError("Different scene consumer")
+            # The ordinary scorer wins if no worker attached before this point.
+            outcome.receiver = None
+            return outcome.steps
+
     def _offer(self, slot, history, overlap, pending=None):
         from . import lamp_review, room_power_history
 
@@ -3096,16 +3114,16 @@ class _EarlyRead:
 
                 def current():
                     with self.lock:
-                        owned = self._owns_offer(slot, pending)
+                        owned = self._can_finish_scene(slot, pending, outcome)
                     return (owned and not getattr(control, "drain_requested", False)
                             and registered_model(request, policy) and _load_binding() == policy
                             and _offer_enabled(policy, overlap) and room_sample_current(snapshot))
 
                 def attach(steps):
-                    # take() claims this slot under the same lock. Once it wins,
-                    # only the synchronous route may ask the steps question.
+                    # finish_scene_offer() closes this handoff under the same
+                    # lock before the ordinary scorer can ask this question.
                     with self.lock:
-                        if not self._owns_offer(slot, pending):
+                        if not self._can_finish_scene(slot, pending, outcome):
                             return False
                         outcome.steps = steps
                         return True
@@ -3296,6 +3314,9 @@ class _EarlyRead:
         timings["early_overlap_ms"] = round(1000 * max(0, min(joined, finished) - started))
         timings["early_join_ms"] = round(1000 * (time.perf_counter() - joined))
         if advice is not None and offers is not None:
+            if isinstance(advice[3], _ScenePurpose):
+                with self.lock:
+                    advice[3].receiver = control
             offers.append(advice)
         return pair
 
@@ -3961,7 +3982,8 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
                         or not registered_model(request, policy)):
                     return chat_reply("本次请求已停止或登记发生变化，没有发送设备指令。")
                 power_delivery.remember_scene_timing(policy, message, timings)
-                steps = purpose_offer[1].steps if purpose_offer is not None else None
+                steps = (_early_read.finish_scene_offer(purpose_offer[1], control)
+                         if purpose_offer is not None else None)
                 return execute_scene(request, policy, message, text, history, proposal, selection=selection,
                                      prepared_steps=steps)
             power_delivery.remember_scene_timing(policy, message, timings)

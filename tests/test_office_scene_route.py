@@ -1342,7 +1342,9 @@ def test_local_name_review_preserves_field_and_member_checks(employee_room, monk
 @pytest.mark.parametrize("case", ["direct", "review", "hold", "query", "rule", "veto", "error", "stale_identity",
                                   "changed_intent", "different_frame", "drain", "changed_room", "busy", "all_done",
                                   "multi", "wrong_model", "lost_ack", "pending_booking",
-                                  "in_flight", "drain_during_steps", "changed_binding", "late_graph"])
+                                  "in_flight", "drain_during_steps", "changed_binding", "late_graph",
+                                  "join_review", "join_hold", "join_cancel", "join_late",
+                                  "join_ticket", "join_ticket_cancel", "join_replaced"])
 def test_early_scene_steps_are_advice_for_one_graph_turn(employee_room, monkeypatch, case):
     from concurrent.futures import Future
     from time import perf_counter
@@ -1377,6 +1379,7 @@ def test_early_scene_steps_are_advice_for_one_graph_turn(employee_room, monkeypa
     selecting = True
     message = "fixture-turn"
     entered, reread = Event(), Event()
+    handoff = case.startswith("join_")
     racing = case in ("in_flight", "drain_during_steps", "changed_binding")
     if racing:
         original_sample_time = room.sample_time
@@ -1394,11 +1397,16 @@ def test_early_scene_steps_are_advice_for_one_graph_turn(employee_room, monkeypa
         assert messages[1].content == raw
         common = dict(model="home-decision-9b", mode="advice", inference_ms=7, executed=False)
         if schema == "residential.request.purpose.v1":
+            if handoff:
+                return AIMessage(content=json.dumps(dict(common, purpose="hold", operation="other")))
             purpose = {"review": "hold", "hold": "hold", "query": "read", "rule": "rule"}.get(case, "operate")
             return AIMessage(content=json.dumps(dict(common, purpose=purpose, operation="other")))
         if schema == "residential.scene.name_review.v1":
+            if handoff:
+                entered.set()
+                assert reread.wait(4)
             return AIMessage(content=json.dumps(dict(common, scene_id=entry["id"], revision=catalog(policy)["revision"],
-                                                     purpose="hold" if case == "hold" else "operate")))
+                                                     purpose="hold" if case in ("hold", "join_hold") else "operate")))
         assert schema == "residential.scene.steps.v1"
         calls.append((selecting, encoded))
         if racing:
@@ -1424,6 +1432,70 @@ def test_early_scene_steps_are_advice_for_one_graph_turn(employee_room, monkeypa
     early.slot = runtime.control, message, future, observed
     if case == "busy":
         room_power_history.begin(policy, "interleaved", raw)
+    if handoff:
+        # Hold the actual name review while the employee graph accepts
+        # the observation. Only one worker may start a steps invocation.
+        original = early.take
+        ticket = SimpleNamespace(recent_ids=lambda: ("other",), power=SimpleNamespace(cancel=Event()))
+        pending = SimpleNamespace(ticket=ticket, future=future) if case.startswith("join_ticket") else None
+        release = Event()
+        stage = Event()
+        import threading
+        source = threading.get_ident()
+
+        def take(*args, **kw):
+            pair = original(*args, **kw)
+            assert pair and kw["offers"]
+            if case == "join_cancel":
+                runtime.control.drain_requested = True
+            if case == "join_ticket_cancel":
+                ticket.power.cancel.set()
+            if case == "join_replaced":
+                early.slot = (object(), "another", Future(), Future())
+            reread.set()
+            if case == "join_late":
+                assert stage.wait(4)
+            else:
+                worker.join(4)
+                assert not worker.is_alive()
+                if case in ("join_ticket_cancel", "join_replaced"):
+                    assert not calls
+            return pair
+
+        if case == "join_late":
+            from employee_scene_plugin import room_scene
+            make_offer = room_scene.offer_and_frame
+
+            def slow_offer(*args):
+                if threading.get_ident() != source:
+                    stage.set()
+                    assert release.wait(4)
+                return make_offer(*args)
+            monkeypatch.setattr(room_scene, "offer_and_frame", slow_offer)
+        monkeypatch.setattr(early, "take", take)
+        worker = Thread(target=early._offer, args=(early.slot, [], True, pending))
+        worker.start()
+        assert entered.wait(4)
+        assert not calls and not room.writes
+        try:
+            result = room.submit(runtime=runtime, booking_context=context)
+        finally:
+            release.set()
+            worker.join(4)
+        assert not worker.is_alive() and not room.questions
+        if case in ("join_hold", "join_cancel"):
+            assert not calls and not room.writes
+            return
+        report = result.response_metadata["office_scene"]
+        assert report["complete"] and report["at_goal"] == 15
+        assert len(room.writes) == len(calls) == report["verified_writes"] == 1
+        if case in ("join_review", "join_ticket"):
+            assert report["timings_ms"]["member_score_overlap"] > 0
+        else:
+            if case == "join_late":
+                assert stage.is_set()
+            assert "member_score_overlap" not in report["timings_ms"]
+        return
     if racing:
         worker = Thread(target=early._offer, args=(early.slot, [], True))
         worker.start()
