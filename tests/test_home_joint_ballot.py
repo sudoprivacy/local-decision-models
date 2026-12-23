@@ -785,7 +785,8 @@ def test_check_block_preserves_separate_padded_rows(torch_cpu, monkeypatch, line
             joint._check_block(torch, block, [SimpleNamespace(active_adapters=["member"])], lanes, mask, [])
 
 
-def reused_tiny(torch, *, staged=False, compact=False, one_hour=False, eight_hours=False, on_repeat=False):
+def reused_tiny(torch, *, staged=False, compact=False, one_hour=False, eight_hours=False, on_repeat=False,
+                sixteen_entries=False):
     engine, adapters, left, right, score, layers = tiny_model(torch)
     root = engine.model.get_base_model()
 
@@ -796,7 +797,8 @@ def reused_tiny(torch, *, staged=False, compact=False, one_hour=False, eight_hou
     root.model = Input()
     root.model.language_model = SimpleNamespace(layers=layers)
     adapters.layer_reuse = store = joint.LayerReuse(
-        engine.model, staged=staged, compact=compact, one_hour=one_hour, eight_hours=eight_hours, on_repeat=on_repeat)
+        engine.model, staged=staged, compact=compact, one_hour=one_hour, eight_hours=eight_hours, on_repeat=on_repeat,
+        sixteen_entries=sixteen_entries)
     calls = []
     values = {"token": 1, "offset": 0, "mask": 1}
     counts = [0] * len(layers)
@@ -960,6 +962,58 @@ def test_layer_reuse_expiry_and_capacity(torch_cpu, monkeypatch):
     store.budget = 1
     run()
     assert not store.entries
+
+
+@pytest.mark.parametrize("extended, limit", [(False, 12), (True, 16)])
+def test_mixed_activation_capacity_does_not_refresh_or_expand_admission(torch_cpu, monkeypatch, extended, limit):
+    run, counts, flags, _, store, *_ = reused_tiny(
+        torch_cpu, staged=True, compact=True, eight_hours=True, sixteen_entries=extended)
+    clock = [0.]
+    monkeypatch.setattr(joint, "time", SimpleNamespace(monotonic=lambda: clock[0], perf_counter=joint.time.perf_counter))
+    assert (store.capacity, store.budget, store.max_entry) == (limit, 96 * 2**20, 24 * 2**20)
+    for token in range(1, 14):
+        flags["token"] = token
+        run()
+        assert counts[0]
+    flags["token"] = 1
+    run()
+    assert bool(counts[0]) is (not extended)
+    assert counts[31] and len(store.entries) == min(limit, 13)
+    for token in range(14, 18):
+        flags["token"] = token
+        run()
+    assert len(store.entries) == limit
+    clock[0] = store.lifetime - 1
+    run()
+    assert not counts[0]
+    clock[0] = 8 * 3600
+    run()
+    assert counts[0] and len(store.entries) == 1
+    store.recent = {}
+    for i in range(110):
+        assert not store.collect(("purpose",), ([i],))
+    assert len(store.recent) == 96
+
+
+def test_mixed_activation_byte_limit_still_evicts_oldest(torch_cpu):
+    run, counts, flags, _, store, *_ = reused_tiny(torch_cpu, staged=True, compact=True, sixteen_entries=True)
+    run()
+    first = next(iter(store.entries))
+    store.budget = store.entries[first][1] * 2
+    for token in (2, 3):
+        flags["token"] = token
+        run()
+    assert len(store.entries) == 2 and first not in store.entries
+    assert sum(entry[1] for entry in store.entries.values()) == store.budget
+    flags["token"] = 1
+    run()
+    assert counts[0]
+
+
+@pytest.mark.parametrize("options", [{"compact": False}, {"sixteen_entries": 1}])
+def test_mixed_activation_slots_require_explicit_compact_mode(options):
+    with pytest.raises(ValueError, match="compact"):
+        joint.LayerReuse(None, **{"staged": True, "compact": True, "sixteen_entries": True, **options})
 
 
 def test_staged_reuse_recomputes_both_attribution_layers_and_the_final_block(torch_cpu):
