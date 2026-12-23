@@ -242,6 +242,21 @@ class RegisteredGatewayMonitor:
             return registered_gateway_reader(target)
         return self.reader()
 
+    def room_target(self):
+        """Previously discovered address on the same interface, for inventory reads only."""
+        self.first_scan.wait(4)
+        if not self.track_interfaces or not approval_active(self.config):
+            raise ValueError("Room observation not registered")
+        interfaces = self.monitored_interfaces()
+        with self.lock:
+            sample = self.latest
+            if (sample is None or not 0 <= time.monotonic() - sample[0] <= 4
+                    or sample[1].identity != self.config["gateway_identity"]
+                    or sample[2] != interfaces
+                    or sum(ipaddress.IPv4Address(sample[1].host) in lan.network for lan in interfaces) != 1):
+                raise ValueError("Room gateway or network has changed")
+            return sample[1:]
+
     def verified_group_room(self, identity, pool):
         """Only the read-only room pair can overlap the directed identity probe."""
         from ldm.yeelight_room import GroupFinalSession
@@ -359,12 +374,71 @@ def model_room_observation(config, monitor, *, include_backlight, reader=None):
     return result
 
 
+def parallel_room_observation(config, monitor, *, include_backlight, timings):
+    """Overlap the read-only inventory with the directed identity check.
+
+    A discovery sample never authorizes returning data. Only the ordinary
+    credential-free room reads are speculative. Recheck the gateway, interface
+    and registration before interpreting or returning either response.
+    """
+    if monitor.config is not config or not approval_active(config):
+        raise ValueError("Mismatched room registration")
+    target = monitor.room_target()
+    reader = YeelightReader(target[0].host)
+    first = YeelightReader(reader.host, reader.port, timeout=min(0.35, reader.timeout))
+    start = time.monotonic()
+
+    def resolve():
+        verified = monitor.reader(timings=timings)
+        timings["resolve"] = (time.monotonic() - start) * 1000
+        return verified
+
+    def check(verified):
+        if (monitor.config is not config or not approval_active(config) or monitor.room_target() != target
+                or (verified.host, verified.port) != (reader.host, reader.port)):
+            raise ValueError("Gateway changed during room observation")
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        probe = pool.submit(resolve)
+        try:
+            rows = room_collections(first)
+            stamp = datetime.now(UTC).isoformat(timespec="milliseconds")
+        except GatewayReadInterrupted:
+            rows = None
+        finally:
+            timings["observe"] = (time.monotonic() - start) * 1000
+            verified = probe.result()
+    check(verified)
+    if rows is not None:
+        result = _describe_devices(config, *rows, stamp, for_model=True, include_backlight=include_backlight)
+        if time.monotonic() - start <= first.timeout and "discovery" not in timings:
+            check(verified)
+            return result
+    # A lost response, slow probe or full rediscovery cannot license an older
+    # sample. Permit one completely fresh pair within the original budget.
+    fresh = monitor.reader() if rows is None else verified
+    check(fresh)
+    remaining = start + reader.timeout - time.monotonic()
+    if remaining <= 0:
+        raise ValueError("Room observation budget exhausted")
+    clean = YeelightReader(fresh.host, fresh.port, timeout=min(fresh.timeout, remaining))
+    renew = time.monotonic()
+    result = observe_devices(config, for_model=True, include_backlight=include_backlight, reader=clean)
+    timings["renew"] = (time.monotonic() - renew) * 1000
+    check(fresh)
+    return result
+
+
 def observe_devices(config, *, for_model=False, include_backlight=False, reader=None):
-    allowed = config["read_nodes"]
     if reader is None:
         reader = registered_gateway_reader(config)
     topology, nodes = room_collections(reader)
     when = datetime.now(UTC).isoformat(timespec="milliseconds")
+    return _describe_devices(config, topology, nodes, when, for_model=for_model, include_backlight=include_backlight)
+
+
+def _describe_devices(config, topology, nodes, when, *, for_model, include_backlight):
+    allowed = config["read_nodes"]
     # All references are discarded before returning the observation.
     normalized = build_home_profile({"nodes": nodes}, "0" * 32, when)["collections"]["nodes"]
     by_id = {node["id"]: row for node, row in zip(nodes, normalized, strict=True)}
@@ -491,20 +565,25 @@ class Handler(BaseHTTPRequestHandler):
         try:
             monitor = getattr(self.server, "gateway_monitor", None)
             timings = {}
-            source = {}
-            if monitor is not None:
-                started = time.perf_counter()
-                source["reader"] = monitor.reader(timings=timings)
-                timings["resolve"] = (time.perf_counter() - started) * 1000
-            reader = {"/lamp-status": observe, "/site-observations": observe_devices, "/named-lamps": named_lamps}
-            started = time.perf_counter()
-            if self.path in ("/room-observation", "/room-property-observation"):
-                observation = model_room_observation(
-                    config, monitor, include_backlight=self.path == "/room-property-observation", **source
+            room = self.path in ("/room-observation", "/room-property-observation")
+            backlight = self.path == "/room-property-observation"
+            if room and monitor is not None and getattr(self.server, "overlap_room_probe", False):
+                observation = parallel_room_observation(
+                    config, monitor, include_backlight=backlight, timings=timings
                 )
             else:
-                observation = reader[self.path](config, **source)
-            timings["observe"] = (time.perf_counter() - started) * 1000
+                source = {}
+                if monitor is not None:
+                    started = time.perf_counter()
+                    source["reader"] = monitor.reader(timings=timings)
+                    timings["resolve"] = (time.perf_counter() - started) * 1000
+                started = time.perf_counter()
+                if room:
+                    observation = model_room_observation(config, monitor, include_backlight=backlight, **source)
+                else:
+                    reader = {"/lamp-status": observe, "/site-observations": observe_devices, "/named-lamps": named_lamps}
+                    observation = reader[self.path](config, **source)
+                timings["observe"] = (time.perf_counter() - started) * 1000
             body = json.dumps({"request_id": nonce, **observation}, allow_nan=False).encode()
         except (OSError, ValueError, DomainError):
             return self.send_error(503)
@@ -524,6 +603,8 @@ def status_parser():
     parser.add_argument("--stop-directory", type=Path)
     parser.add_argument("--retry-status-probe", action=argparse.BooleanOptionalAction, default=True,
                         help="On address timeout, try one fresh directed probe before full discovery.")
+    parser.add_argument("--overlap-room-probe", action=argparse.BooleanOptionalAction, default=False,
+                        help="Overlap registered room reads with gateway verification on a stable LAN.")
     return parser
 
 
@@ -550,5 +631,7 @@ if __name__ == "__main__":
         server.auth = b"Bearer " + key
         from site_server import serve
 
-        with RegisteredGatewayMonitor(config, retry_status_probe=args.retry_status_probe) as server.gateway_monitor:
+        server.overlap_room_probe = args.overlap_room_probe
+        with RegisteredGatewayMonitor(config, track_interfaces=args.overlap_room_probe,
+                                      retry_status_probe=args.retry_status_probe) as server.gateway_monitor:
             serve(server, args.stop_directory)

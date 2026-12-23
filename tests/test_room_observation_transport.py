@@ -16,7 +16,7 @@ from ldm.yeelight import YeelightReader
 
 
 @contextmanager
-def room_server(faults, *, refresh="same"):
+def room_server(faults, *, refresh="same", parallel=None):
     calls = Counter()
     lock = threading.Lock()
     release = threading.Event()
@@ -73,6 +73,13 @@ def room_server(faults, *, refresh="same"):
             return readers[-1]
 
         server.gateway_monitor = Mock(reader=Mock(side_effect=resolve))
+        if parallel is not None:
+            server.overlap_room_probe = True
+            server.gateway_monitor.config = config
+            host, port = wire.server_address
+            server.gateway_monitor.room_target.return_value = (Mock(host=host), ())
+            parallel.setattr(site, "YeelightReader", lambda address, *args, **kw:
+                             YeelightReader(address, *(args or (port,)), **kw))
         workers = [threading.Thread(target=s.serve_forever, args=(0.01,)) for s in (wire, server)]
         for thread in workers:
             thread.start()
@@ -109,6 +116,27 @@ def test_both_halves_are_fresh_after_interruption(fault, leg, path):
         assert device["state"]["power"] is True and device["display_name"] == "Room2"
         assert calls == {"topology": 2, "node": 2} and monitor.reader.call_count == 2
         assert all(reader.timeout == 3.0 for reader in readers)
+
+
+@pytest.mark.parametrize("path", ["/room-observation", "/room-property-observation"])
+@pytest.mark.parametrize("fault,refresh,expected_count,expected_code", [
+    (None, "same", 1, 200), ("closed", "same", 2, 200), ("silent", "same", 2, 200),
+    ("denied", "same", 1, 503), ("invalid", "same", 1, 503),
+    ("closed", "expired", 1, 503), ("closed", "changed", 1, 503), ("closed", "unverified", 1, 503),
+])
+def test_parallel_http_observation(monkeypatch, path, fault, refresh, expected_count, expected_code):
+    with room_server({("node", 1): fault}, refresh=refresh, parallel=monkeypatch) as (query, calls, monitor, _):
+        assert query(path, actor="wrong") == (403, None)
+        assert not calls and not monitor.reader.called and not monitor.room_target.called
+        code, reply = query(path)
+        assert code == expected_code
+        assert calls == {"topology": expected_count, "node": expected_count}
+        if expected_code == 200:
+            device, = reply["devices"]
+            assert device["state"]["power"] is (expected_count == 2)
+            assert device["display_name"] == f"Room{expected_count}"
+        else:
+            assert reply is None
 
 
 @pytest.mark.parametrize("leg", ["node", "topology"])
