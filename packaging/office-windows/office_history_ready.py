@@ -701,6 +701,29 @@ def receipt_marker(scope, binding_bytes):
     return f"receipt-history-v1 {hashlib.sha256(data).hexdigest()}\n".encode("ascii")
 
 
+def _latest_scene_ack(repo, thread, message, followup):
+    """Require the committed human/ACK pair, optionally followed by the current human."""
+    if (not message or not followup or message == followup
+            or repo.projection_status(thread) != "ready"):
+        return False
+    end = repo.head(thread)
+    rows = repo.range_rows(thread, max(0, end - 3), end)
+    if len(rows) < 2 or rows[-1].seq != end:
+        return False
+    if rows[-1].role == "human":
+        if len(rows) != 3 or rows[-1].message_id != followup or rows[-2].seq + 1 != end:
+            return False
+        rows = rows[:-1]
+    user, ack = rows[-2:]
+    if (user.role != "human" or user.message_id != message or ack.role != "ai"
+            or user.seq + 1 != ack.seq or not ack.message_id):
+        return False
+    event = json.loads(ack.message_json)
+    return (event["type"] == "ai" and event["data"]["id"] == ack.message_id
+            and event["data"]["additional_kwargs"].get("office_power_ack_for") == message
+            and repo.head(thread) == end and repo.projection_status(thread) == "ready")
+
+
 class RegisteredHistory(_MarkedHistory):
     """Recheck the registration and switch on every turn and while waiting.
 
@@ -728,6 +751,8 @@ class RegisteredHistory(_MarkedHistory):
             if not hasattr(history, "_registration"):
                 history._registration = object()
             receipt._history_registration = history._registration
+            history.previous_turn = getattr(history, "_foreground", None)
+            history.foreground_message = getattr(receipt, "message", None)
             history._foreground = receipt._history_turn = object()
             # An authenticated dashboard request already holds this lock.
             # Observe it only. Never acquire it or queue behind the request.
@@ -805,6 +830,45 @@ class RegisteredHistory(_MarkedHistory):
                     history.wake_receipt = None
                 if timer is not None:
                     timer.cancel()
+
+    def _waiting_for_followup(self, receipt):
+        """Only observe the very next dashboard turn. Never enter its graph."""
+        history = self._history
+        if (history is None or not self.matches(receipt)
+                or getattr(receipt, "_history_registration", None) is not history._registration
+                or history.previous_turn is not getattr(receipt, "_history_turn", None)
+                or not history.followup or "session_lock" in receipt._times):
+            return False
+        lock, _ = history.followup
+        locks = receipt.manager._thread_execution_locks
+        return (locks.get((receipt.agent, receipt.thread)) is lock and lock.locked()
+                and self._still_registered() and receipt._session() is not None)
+
+    async def scene_progress(self, receipt):
+        """A transient owner-only measurement. Do not append or refresh chat here."""
+        from octop.infra.agents.dashboard_read import _authorized
+        from octop.infra.utils.asyncio import offload
+
+        if not self._waiting_for_followup(receipt):
+            return
+        manager, scope = receipt.manager, self._scope
+        thread, message, followup = receipt.thread, receipt.message, self._history.foreground_message
+
+        def authorized():
+            return _authorized(manager._repos, *scope) and _latest_scene_ack(
+                manager._repos.thread_message_repo, thread, message, followup,
+            )
+
+        if manager.employee_resources is not None:
+            await manager.employee_resources.authorize(receipt.actor, receipt.agent, prepared=True)
+        if not await offload(authorized) or not self._waiting_for_followup(receipt):
+            return
+        label, count = receipt._scene
+        await receipt.gateway.ws_hub.push_to_user(receipt.actor, {
+            "type": "office_scene_readback", "agent_id": receipt.agent, "thread_id": receipt.thread,
+            "message_id": receipt.message, "scene": label, "verified_targets": count,
+        })
+        receipt._mark("scene_progress")
 
     def _still_registered(self):
         # This runs off the event loop. Never close or detach the owner here.
@@ -929,7 +993,24 @@ class DashboardPowerReceipt(_OriginalPowerReceipt):
         if self._scene:
             self._scene_verified = (not result.cancelled() and result.exception() is None
                                     and result.result() is True)
-        await super()._complete(name, goal, result, key)
+        notice = None
+        if self._scene and self._scene_verified and self._history_owner is not None:
+            notice = asyncio.create_task(self._progress_if_busy(), name="office-scene-progress")
+        try:
+            await super()._complete(name, goal, result, key)
+        finally:
+            if notice is not None:
+                notice.cancel()
+
+    async def _progress_if_busy(self):
+        # A short uncontended handoff needs only the normal durable receipt.
+        try:
+            await asyncio.sleep(0.040)
+            if "session_lock" not in self._times:
+                async with asyncio.timeout(0.5):
+                    await self._history_owner.scene_progress(self)
+        except Exception as exc:
+            logger.debug("Scene progress unavailable (%s)", type(exc).__name__)
 
     async def _deliver(self, text):
         if self._scene:
@@ -1126,7 +1207,13 @@ ACTIVE_FOLLOWUP_LAUNCHER_SHA = "65b808f3618534778c34063b9310f322561134d3e900cab4
 ACTIVE_FOLLOWUP_HELPER_SHA = "98716d450aae7b8ccff708bf96c5b27a16961f28c6559ec104c8b473ffdb8c24"
 
 
+ACTIVE_HEAD_LAUNCHER_SHA = "62155cb8c6a2b9be9a80675b7fc931ec6222fb7ca00f68591e9bd1cb6ddceb47"
+ACTIVE_HEAD_HELPER_SHA = "12d05c9590013ebd162dd98b5944e63c862be44054f241bbec3ba100b9a71a62"
+
+
 def _active_helper(origin):
+    if origin == ACTIVE_HEAD_LAUNCHER_SHA:
+        return ACTIVE_HEAD_HELPER_SHA
     if origin == ACTIVE_FOLLOWUP_LAUNCHER_SHA:
         return ACTIVE_FOLLOWUP_HELPER_SHA
     if origin == ACTIVE_OPEN_LAUNCHER_SHA:
@@ -1148,7 +1235,8 @@ def build_group_launcher(source, digest):
     previous = _active_helper(origin)
     if (not isinstance(digest, str) or len(digest) != 64
             or digest in (REGISTERED_HELPER_SHA, ACTIVE_GROUP_HELPER_SHA, ACTIVE_QUERY_HELPER_SHA,
-                          ACTIVE_SCENE_HELPER_SHA, ACTIVE_OPEN_HELPER_SHA, ACTIVE_FOLLOWUP_HELPER_SHA)
+                          ACTIVE_SCENE_HELPER_SHA, ACTIVE_OPEN_HELPER_SHA, ACTIVE_FOLLOWUP_HELPER_SHA,
+                          ACTIVE_HEAD_HELPER_SHA)
             or any(ch not in "0123456789abcdef" for ch in digest)):
         raise ValueError("invalid group helper digest")
     replacements = [
