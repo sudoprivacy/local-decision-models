@@ -271,6 +271,43 @@ def create_supersession_table(db):
     db.execute("CREATE TABLE IF NOT EXISTS absolute_closures (trial TEXT PRIMARY KEY, message TEXT NOT NULL)")
 
 
+def _retain_turn_wal(resources, config, registration, stop_directory):
+    """Keep the installed WAL open between commits, with no transaction or shared writer."""
+    local = os.environ.get("LOCALAPPDATA")
+    if not local or config.get("environment") != "office" or not config.get("ledger"):
+        return None
+    root = Path(local) / "LocalDecisionModels" / "OfficeGateway"
+    path = root / "turns.sqlite"
+    if (not root.is_absolute() or registration != root / "turn.json" or stop_directory != root
+            or Path(config["ledger"]) != path):
+        return None
+    try:
+        if path.resolve(strict=True) != path or not path.is_file():
+            return None
+        if sys.platform == "win32":
+            import ctypes
+
+            if ctypes.windll.kernel32.GetDriveTypeW(path.anchor) != 3:
+                return None
+        # mode=rw never creates a missing file, and permits SQLite to clean up
+        # its WAL on last close. Request threads keep their own FULL commits.
+        with ExitStack() as pending:
+            db = pending.enter_context(closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=0)))
+            db.execute("PRAGMA query_only=ON")
+            if (db.execute("PRAGMA journal_mode").fetchone() != ("wal",)
+                    or db.execute("PRAGMA synchronous").fetchone() != (2,)
+                    or db.execute("PRAGMA query_only").fetchone() != (1,)):
+                return None
+            db.execute("SELECT count(*) FROM sqlite_schema").fetchone()
+            if db.in_transaction:
+                return None
+            resources.enter_context(pending.pop_all())
+            return db
+    except (sqlite3.Error, OSError, RuntimeError, ValueError):
+        # A missing, busy or incompatible ledger retains per-operation open/close.
+        return None
+
+
 class PowerRecords:
     """One synchronous site commit after native persistence, before the HTTP result."""
 
@@ -1354,6 +1391,7 @@ if __name__ == "__main__":
     if len(key) < 32:
         parser.error("a site web credential is required")
     with ExitStack() as resources:
+        _retain_turn_wal(resources, config, args.config, args.stop_directory)
         call_device = device
         worker = None
         if config["environment"] == "fixture":
