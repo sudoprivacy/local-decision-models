@@ -680,6 +680,11 @@ class EarlyReadTests(unittest.IsolatedAsyncioTestCase):
         metrics = reply.result[0].response_metadata["office_room_timing"]
         self.assertEqual(metrics["score_context_ms"], metrics["score_context_hidden_ms"])
         self.assertGreaterEqual(metrics["after_scene_ms"], 0)
+        self.assert_stage_sum(metrics)
+        parts = [metrics[k] for k in ("score_key_ms", "score_binding_stat_ms", "score_binding_read_ms",
+                                      "score_binding_decode_ms", "score_model_check_ms")]
+        self.assertTrue(all(type(v) is int and v >= 0 for v in parts))
+        self.assertEqual(sum(parts), metrics["score_binding_ms"])
         self.assertIn("advice_overlap_ms", metrics)
         self.score.assert_called_once()
         self.vote.assert_called_once()
@@ -1108,6 +1113,41 @@ class EarlyReadTests(unittest.IsolatedAsyncioTestCase):
                                     "score_handoff_ms")]
         self.assertTrue(all(type(v) is int and v >= 0 for v in pieces))
         self.assertEqual(sum(pieces), costs["after_scene_ms"])
+
+    def test_binding_parts_have_same_rounding_as_outer_join(self):
+        times = (1.0014, 1.0017, 1.2357, 1.2363)
+        subject = self.mod._binding_costs(1., 1.0003, times, 1.2366, 1., 1.015625)
+        self.assertEqual(subject, {
+            "score_key_ms": 1, "score_binding_stat_ms": 1, "score_binding_read_ms": 234,
+            "score_binding_decode_ms": 0, "score_model_check_ms": 1, "score_binding_cpu_ms": 16,
+        })
+        outer = self.mod._score_join_costs(1., .98, .99, 1., 1.0003, 1.2366, 1.24, 1.25)
+        subject.pop("score_binding_cpu_ms")
+        self.assertEqual(sum(subject.values()), outer["score_binding_ms"])
+        self.assert_stage_sum(outer)
+
+    def test_missing_thread_clock_and_incomplete_marks_are_not_reported_as_zero(self):
+        with patch.object(self.mod.time, "thread_time", side_effect=OSError, create=True):
+            self.assertIsNone(self.mod._thread_cpu())
+        for start, end in [(None, 1.), (1., None), (2., 1.)]:
+            costs = self.mod._binding_costs(1., .999, [1., 1.001, 1.003, 1.006], 1.01, start, end)
+            self.assertNotIn("score_binding_cpu_ms", costs)
+            self.assertEqual(sum(costs.values()), 10)
+        self.assertEqual(self.mod._binding_costs(1., 1., [1., 1.1], 1.2, 1., 1.), {})
+
+    def test_binding_marks_read_once_and_still_require_current_contents(self):
+        self.binding.write_text('{"thread":"first"}', encoding="utf8")
+        marks = []
+        self.assertEqual(self.mod._load_binding(marks=marks), {"thread": "first"})
+        self.assertEqual(len(marks), 2)
+        self.assertLessEqual(marks[0], marks[1])
+        self.binding.write_text('{"thread":"second"}', encoding="utf8")
+        self.assertEqual(self.mod._load_binding(), {"thread": "second"})
+        self.binding.write_text("invalid", encoding="utf8")
+        with self.assertRaises(json.JSONDecodeError):
+            self.mod._load_binding(marks=[])
+        self.binding.unlink()
+        self.assertIsNone(self.mod._load_binding(marks=[]))
 
     def test_scene_gap_if_context_finishes_before_vote(self):
         costs = self.mod._score_join_costs(1., .900, .925, .980, 1.002, 1.004, 1.011, 1.013)

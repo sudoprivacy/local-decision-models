@@ -2195,9 +2195,16 @@ def _parallel_read(policy, with_history):
             and not policy.get("legacy_field_transport") and policy.get("parallel_scene_read", True) is True)
 
 
-def _load_binding():
+def _load_binding(*, marks=None):
     path = Path(os.environ.get("MOSSWORK_LAMP_BINDING", str(Path.home() / ".mosswork/office-lamp-binding.json")))
-    return json.loads(path.read_bytes()) if path.is_file() else None
+    if not path.is_file():
+        return None
+    if marks is not None:
+        marks.append(time.perf_counter())
+    content = path.read_bytes()
+    if marks is not None:
+        marks.append(time.perf_counter())
+    return json.loads(content)
 
 
 def _baseline_enabled(policy, *, group=False):
@@ -2440,6 +2447,34 @@ def _score_key(snapshot, text, vote, options):
 def _score_options(policy, events, latest, context):
     return dict(require_groups=policy.get("room_batch_control") is True, events=events, latest=latest,
                 legacy_writer=policy.get("legacy_field_transport") is True, **context)
+
+
+def _thread_cpu():
+    try:
+        return time.thread_time()
+    except (AttributeError, OSError, NotImplementedError):
+        return None
+
+
+def _binding_costs(finished, resumed, marks, binding_end, cpu_start, cpu_end):
+    """Partition score_binding_ms using its original clock and rounding boundaries."""
+    if len(marks) != 4:
+        return {}
+    start, key, stat, read, policy, end = (
+        max(0, round(1000 * (t - finished))) for t in (resumed, *marks, binding_end)
+    )
+    costs = {
+        "score_key_ms": key - start,
+        "score_binding_stat_ms": stat - key,
+        "score_binding_read_ms": read - stat,
+        "score_binding_decode_ms": policy - read,
+        "score_model_check_ms": end - policy,
+    }
+    # Thread CPU is an independent, sometimes coarse clock. Never count it
+    # as extra wall time or infer the cause of a pause from it alone.
+    if cpu_start is not None and cpu_end is not None and cpu_end >= cpu_start:
+        costs["score_binding_cpu_ms"] = round(1000 * (cpu_end - cpu_start))
+    return costs
 
 
 def _score_join_costs(finished, context_start, ids_end, context_end, resumed, binding_end, claim_end, started):
@@ -2912,6 +2947,7 @@ class _EarlyRead:
         context_end = time.perf_counter()
         prepared = future.result()
         resumed = time.perf_counter()
+        cpu_start = _thread_cpu()
         if not prepared:
             return
         binding, owner, original, (sample, vote), _, _, _, finished = prepared
@@ -2924,9 +2960,14 @@ class _EarlyRead:
             return
         key = _score_key(snapshot, text, vote, options)
         request = SimpleNamespace(model=model)
-        if _load_binding() != policy or not registered_model(request, policy):
+        marks = [time.perf_counter()]
+        if _load_binding(marks=marks) != policy:
+            return
+        marks.append(time.perf_counter())
+        if not registered_model(request, policy):
             return
         binding_end = time.perf_counter()
+        cpu_end = _thread_cpu()
         if not _can_prepare(policy, message):
             return
         claim_end = time.perf_counter()
@@ -2961,6 +3002,7 @@ class _EarlyRead:
             scored_at = time.perf_counter()
             costs = _score_join_costs(finished, context_start, ids_end, context_end, resumed,
                                       binding_end, claim_end, started)
+            costs.update(_binding_costs(finished, resumed, marks, binding_end, cpu_start, cpu_end))
             if pending is not None:
                 costs.update(early_history_score=1, score_before_graph=int(before_join))
             outcome.set_result((result, scored_at, costs))

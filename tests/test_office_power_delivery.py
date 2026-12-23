@@ -130,7 +130,9 @@ class PowerDeliveryTests(unittest.IsolatedAsyncioTestCase):
         turn = p.power_delivery.PowerTurn(self.identity, self.offer, self.cancel)
         gap = {"score_start_lag_ms": 1, "score_ids_tail_ms": 2, "score_history_tail_ms": 3,
                "score_resume_ms": 4, "score_binding_ms": 5, "score_conflict_check_ms": 6,
-               "score_handoff_ms": 7, "score_context_hidden_ms": 30}
+               "score_handoff_ms": 7, "score_context_hidden_ms": 30,
+               "score_key_ms": 1, "score_binding_stat_ms": 0, "score_binding_read_ms": 3,
+               "score_binding_decode_ms": 1, "score_model_check_ms": 0, "score_binding_cpu_ms": 2}
         timing = {**gap, "score_before_graph": 1, "room_model": 420, "early_history_score": True,
                   "graph_identity_lead_ms": 113, "control_to_ack": -2, "content": "private", "room_read": 300000}
         def signal(*args):
