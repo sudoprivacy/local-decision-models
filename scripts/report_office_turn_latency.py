@@ -721,6 +721,61 @@ def interactive_scenes(captures):
     }
 
 
+def employee_milestones(captures):
+    """From Enter to visible receipt, first changed gateway read and final visible result.
+
+    Compare verified local pairs only. A gateway observation does not establish
+    the time at which a physical fixture moved or illuminated.
+    """
+    pairs = list(captures)
+    interactive_pairs(pairs)
+    groups = {"direct": [], "scene": []}
+    for pair in pairs:
+        traffic = pair["traffic"]
+        if (not _ms(traffic, "http") or not _ms(traffic, "ws") or _ms(traffic, "off_host")
+                or pair.get("monitor_error") or any(
+                    pair[k].get("ssh_local") is not True or _ms(pair[k], "nonlocal_connections")
+                    for k in ("before", "after"))):
+            raise ValueError("incomplete local connection evidence")
+        for row in pair["records"]:
+            scene = row.get("child") is True
+            events = {"gateway_change": _ms(row, "observed")}
+            # Some older scene restores only record the member's receipt. The
+            # employee must have seen the parent scene's own update to count it.
+            for key in ("owns_ack", "owns_final"):
+                if type(row[key]) is not bool:
+                    raise ValueError("missing receipt ownership")
+            if row["owns_ack"]:
+                frame, = row["frame_ack_ms"]
+                visible = _ms(row, "progress_ms")
+                if type(frame) is not int or not row["ack"] <= frame <= visible:
+                    raise ValueError("inconsistent acknowledgement display")
+                events["visible_ack"] = visible
+            if row["owns_final"] and row.get("paint_ms") is not None:
+                push, = row["push_ms"]
+                paint = _ms(row, "paint_ms")
+                if (type(push) is not int or not row["observed"] <= push <= paint
+                        or paint < events.get("visible_ack", 0)
+                        or (scene and row.get("whole_room_metadata") is not True)):
+                    raise ValueError("inconsistent final result")
+                events["visible_result"] = paint
+            groups["scene" if scene else "direct"].append(events)
+
+    def stats(turns, event):
+        values = [t[event] for t in turns if event in t]
+        return {
+            "samples": len(values), "missing": len(turns) - len(values),
+            "under_1s": sum(v < 1000 for v in values),
+            **({"ms": {**_distribution(values), "max": max(values)}} if values else {}),
+        }
+
+    return {
+        name: {"turns": len(turns), **{
+            event: stats(turns, event) for event in ("visible_ack", "gateway_change", "visible_result")
+        }} for name, turns in groups.items()
+    }
+
+
 def polling_comparison(captures, study):
     """Cross each direct turn with every independently timed polling opportunity.
 
@@ -790,6 +845,8 @@ def main():
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--poll-study", type=Path,
                        help="compare direct waits to a separate read-only forward/reverse polling study")
+    modes.add_argument("--milestones", action="store_true",
+                       help="measure the three Enter-key milestones for local direct and scene operations")
     modes.add_argument("--scene-pairs", action="store_true",
                        help="compare visible acknowledgements, follow-up answers and verified scene results")
     modes.add_argument("--interactive-pairs", action="store_true",
@@ -801,6 +858,8 @@ def main():
         report = signed_pairs if args.signed_pairs else summarize
         if args.interactive_pairs:
             report = interactive_pairs
+        elif args.milestones:
+            report = employee_milestones
         elif args.scene_pairs:
             report = interactive_scenes
         captures = (json.loads(p.read_bytes()) for p in args.captures)

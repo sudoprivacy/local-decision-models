@@ -4,6 +4,7 @@ import sys
 import pytest
 
 from scripts.report_office_turn_latency import (
+    employee_milestones,
     interactive_pairs,
     interactive_scenes,
     main,
@@ -627,6 +628,74 @@ def test_interactive_cli_redacts_private_fields_and_paths(tmp_path, monkeypatch,
     monkeypatch.setattr(sys, "argv", ["report", "--signed-pairs", "--interactive-pairs", str(path)])
     with pytest.raises(SystemExit):
         main()
+
+
+def local_pair(pair):
+    for key in ("before", "after"):
+        pair[key] = {"ssh_local": True, "nonlocal_connections": 0}
+    pair["traffic"] = {"http": 8, "ws": 1, "off_host": 0}
+    return pair
+
+
+def test_local_milestones_keep_three_independent_enter_anchors():
+    a = local_pair(interactive(20))
+    b = local_pair(scene_with_question(32))
+    a["records"][0].update(progress_ms=1000, paint_ms=None)
+    a["records"][1].update(paint_ms=1250)
+    result = employee_milestones(iter([b, a]))
+    direct = result["direct"]
+    assert direct["turns"] == 3
+    assert direct["visible_ack"] == {
+        "samples": 3, "missing": 0, "under_1s": 2, "ms": {"median": 561, "p90": 1000, "max": 1000},
+    }
+    assert direct["gateway_change"]["ms"]["median"] == 780
+    assert direct["visible_result"] == {
+        "samples": 2, "missing": 1, "under_1s": 1, "ms": {"median": 1100, "p90": 1250, "max": 1250},
+    }
+    assert result["scene"]["turns"] == 1
+    assert result["scene"]["visible_result"]["ms"]["median"] == 950
+
+
+def test_local_milestones_do_not_claim_member_receipt_as_visible_scene():
+    scene = employee_milestones([local_pair(interactive(scene=True))])["scene"]
+    assert scene["gateway_change"]["samples"] == 1
+    assert scene["visible_ack"] == scene["visible_result"] == {"samples": 0, "missing": 1, "under_1s": 0}
+    assert employee_milestones([local_pair(interactive())])["scene"]["turns"] == 0
+
+
+@pytest.mark.parametrize(("key", "field", "value"), [
+    ("before", "ssh_local", False), ("after", "nonlocal_connections", 1),
+    ("traffic", "ws", 0), ("traffic", "http", False), ("traffic", "off_host", 1),
+])
+def test_local_milestones_reject_unverified_local_path(key, field, value):
+    pair = local_pair(interactive())
+    pair[key][field] = value
+    with pytest.raises(ValueError):
+        employee_milestones([pair])
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("owns_ack", 1), ("owns_final", None), ("whole_room_metadata", False),
+    ("frame_ack_ms", [572]), ("progress_ms", 539), ("push_ms", [771]), ("paint_ms", 570),
+])
+def test_local_milestones_reject_unverified_scene_timing(field, value):
+    pair = local_pair(scene_with_question())
+    pair["records"][1][field] = value
+    with pytest.raises(ValueError):
+        employee_milestones([pair])
+
+
+def test_local_milestone_command_reports_only_aggregates(tmp_path, capsys, monkeypatch):
+    pair = local_pair(scene_with_question())
+    pair["records"][1]["identity"] = "secret-identity"
+    path = tmp_path / "secret-filename.json"
+    path.write_text(json.dumps(pair))
+    monkeypatch.setattr(sys, "argv", ["report", "--milestones", str(path)])
+    main()
+    output = capsys.readouterr().out
+    assert "secret" not in output and json.loads(output) == employee_milestones([pair])
+    with pytest.raises(ValueError):
+        employee_milestones([pair, pair])
 
 
 def scene_with_question(end=20):
