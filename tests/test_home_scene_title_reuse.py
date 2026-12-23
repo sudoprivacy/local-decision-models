@@ -29,7 +29,7 @@ def test_step_reuse_preserves_fresh_ordered_questions_and_votes(monkeypatch, ena
 
     def votes(specs, role, **kwargs):
         assert specs == scene_step_options(text, frame)
-        assert role == "default" and kwargs == ({"scene_title": True} if reuse else {})
+        assert role == "default" and kwargs == ({"scene_steps": True} if reuse else {})
         calls.append(specs)
         return iter([action] * count), len(calls)
 

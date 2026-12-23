@@ -901,6 +901,9 @@ class LayerReuse:
         self.lifetime = 8 * 3600 if eight_hours else (3600 if one_hour else 60)
         self.owner = weakref.ref(model)
         self.entries = {}
+        # One optional scene-step checkpoint may use spare bytes. Never
+        # displace a regular entry or borrow from the next regular insert.
+        self.steps = {}
         self.signature = None
         self.recent = {} if on_repeat else None
 
@@ -927,6 +930,8 @@ class LayerReuse:
         return False
 
     def expire(self, now):
+        if self.steps and now - next(iter(self.steps.values()))[0] >= self.lifetime:
+            self.steps.clear()
         while self.entries and now - next(iter(self.entries.values()))[0] >= self.lifetime:
             del self.entries[next(iter(self.entries))]
 
@@ -952,6 +957,7 @@ class LayerReuse:
         ))
         if signature != self.signature:
             self.entries.clear()
+            self.steps.clear()
             self.signature = signature
         checkpoints = self.checkpoints
         # Never jump past an observed layer. The attribution hook needs the
@@ -964,6 +970,13 @@ class LayerReuse:
             slot.eligible = False
         return slot
 
+    def insert_steps(self, key, outputs):
+        size = sum(x.numel() * x.element_size() for x in outputs)
+        if size > self.max_entry or size + sum(e[1] for e in self.entries.values()) > self.budget:
+            return
+        self.steps.clear()
+        self.steps[key] = (time.monotonic(), size, outputs)
+
     def insert(self, key, outputs):
         size = sum(x.numel() * x.element_size() for x in outputs)
         if size > min(self.budget, self.max_entry):
@@ -972,6 +985,9 @@ class LayerReuse:
         while self.entries and (len(self.entries) >= self.capacity or
                                 size + sum(entry[1] for entry in self.entries.values()) > self.budget):
             del self.entries[next(iter(self.entries))]
+        if self.steps and (size + next(iter(self.steps.values()))[1]
+                           + sum(e[1] for e in self.entries.values()) > self.budget):
+            self.steps.clear()
         self.entries[key] = (time.monotonic(), size, outputs)
 
 
@@ -988,6 +1004,7 @@ class _LayerPass:
         self.seen = 0
         self.eligible = True
         self.key = self.found = self.candidate = None
+        self.scene_steps = False
         self.checkpoints = checkpoints
         self.fragments = []
 
@@ -1018,14 +1035,15 @@ class _LayerPass:
     def previous(self, index, lanes):
         if index == 0 and self.eligible and self.seen == self.expected:
             self.key = self.digest.digest()
-            entry = self.store.entries.get(self.key)
+            entries = self.store.steps if self.scene_steps else self.store.entries
+            entry = entries.get(self.key)
             if entry is not None:
                 # Validate every lane before skipping even the first block.
                 saved = entry[2]
                 if (len(lanes) != self.expected or len(saved) != self.expected * len(self.checkpoints)
                         or any((h.shape, h.dtype, h.device) != (x.shape, x.dtype, x.device)
                                for h, (x, _) in zip(saved, tuple(lanes) * len(self.checkpoints), strict=True))):
-                    del self.store.entries[self.key]
+                    del entries[self.key]
                 else:
                     self.found = entry[2]
         if self.found is None or index > self.checkpoints[-1] or index - 1 in self.checkpoints:
@@ -1057,7 +1075,8 @@ class _LayerPass:
 
     def commit(self):
         if self.candidate is not None and self.eligible and self.seen == self.expected:
-            self.store.insert(self.key, self.candidate)
+            insert = self.store.insert_steps if self.scene_steps else self.store.insert
+            insert(self.key, self.candidate)
 
 
 @contextmanager
@@ -1080,11 +1099,12 @@ def _layer_pass(adapters, blocks, roles, batches, observed, *, stage=None):
         stage(slot)
 
 
-def score_title_rows(engine, adapters, rows, score, name):
+def score_title_rows(engine, adapters, rows, score, name, *, scene_steps=False):
     """One frozen decoder pass for an exact registered title. Always run the final block and head."""
     import torch
 
-    if name not in ("scene_intent", "default", "purpose") or len(rows) not in (1, 2):
+    if (name not in ("scene_intent", "default", "purpose") or len(rows) not in (1, 2)
+            or (scene_steps and name != "default")):
         raise ValueError("unexpected scene title inputs")
     if not _exclusive.acquire(blocking=False):
         raise RuntimeError("concurrent scene scoring")
@@ -1122,6 +1142,7 @@ def score_title_rows(engine, adapters, rows, score, name):
             return run
 
         with _layer_pass(adapters, blocks, (name,), (rows,), observed) as reuse:
+            reuse.scene_steps = scene_steps
             with ExitStack() as stack:
                 for i, block in enumerate(blocks):
                     stack.enter_context(_forward(block, wrap(i, block.forward)))

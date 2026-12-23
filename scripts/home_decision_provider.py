@@ -665,7 +665,7 @@ class Scorer:
         extra = {}
         if (getattr(getattr(self, "args", None), "reuse_title_steps", False)
                 and text == frame["scene"]["name"] and len(specs) in (1, 2)):
-            extra["scene_title"] = True
+            extra["scene_steps"] = True
         votes, elapsed = self.option_votes(specs, "default", **extra)
         try:
             steps = [{**step, "action": action} for step, action in zip(frame["steps"], votes, strict=True)]
@@ -675,7 +675,7 @@ class Scorer:
                 "scene_id": frame["scene"]["id"], "observed_at": frame["observed_at"],
                 "inference_ms": elapsed, "steps": steps}
 
-    def option_scores(self, specs, role, *, ballot=None, scene_title=False):
+    def option_scores(self, specs, role, *, ballot=None, scene_title=False, scene_steps=False):
         from home_target_score import option_probabilities, score_option_rows
 
         self.ensure_loaded()
@@ -689,12 +689,15 @@ class Scorer:
         previous = template.truncation_strategy
         try:
             template.truncation_strategy = "raise"
-            if scene_title:
+            if scene_title or scene_steps:
                 from home_joint_ballot import score_title_rows
 
                 if ballot is not None or not getattr(self.args, "reuse_scene_titles", False):
                     raise ValueError("unexpected scene title scoring")
-                responses, elapsed = score_title_rows(self.engine, self.room_adapters, rows, score_option_rows, role)
+                if scene_steps and (scene_title or not getattr(self.args, "reuse_title_steps", False)):
+                    raise ValueError("unexpected scene step scoring")
+                responses, elapsed = score_title_rows(self.engine, self.room_adapters, rows, score_option_rows,
+                                                      role, scene_steps=scene_steps)
             elif ballot is None:
                 responses, elapsed = score_option_rows(self.engine, rows)
             elif role == "default":

@@ -1553,10 +1553,36 @@ def test_reuse_checks_nested_parameters_and_buffers_in_one_traversal(torch_cpu, 
     assert skipped == [index] * 5
 
 
-@pytest.mark.parametrize("name,batch", [
-    ("purpose", 2), ("default", 1), ("default", 2), ("scene_intent", 1),
+def test_scene_checkpoints_use_spare_bytes_and_cannot_displace_regular_entries(torch_cpu):
+    engine, _, _, _, _, _ = tiny_model(torch_cpu)
+    store = joint.LayerReuse(engine.model, staged=True, compact=True)
+    store.capacity, store.budget, store.max_entry = 2, 10, 8
+
+    def data(size):
+        return (torch_cpu.zeros(size, dtype=torch_cpu.uint8),)
+
+    store.insert("a", data(4))
+    store.insert_steps("first", data(6))
+    store.insert_steps("too-large", data(7))
+    assert list(store.steps) == ["first"]
+    store.insert_steps("new", data(4))
+    assert list(store.steps) == ["new"]
+    store.insert("b", data(3))
+    assert list(store.entries) == ["a", "b"] and not store.steps
+    store.insert_steps("small", data(3))
+    store.insert("c", data(4))
+    assert list(store.entries) == ["b", "c"] and list(store.steps) == ["small"]
+    store.expire(store.steps["small"][0] + store.lifetime)
+    assert not store.steps
+    store.insert_steps("oversize", data(9))
+    assert not store.steps
+
+
+@pytest.mark.parametrize("name,batch,scene_steps", [
+    ("purpose", 2, False), ("default", 1, False), ("default", 2, False), ("scene_intent", 1, False),
+    ("default", 1, True), ("default", 2, True),
 ])
-def test_title_decoder_matches_input_and_runs_last_block_and_head(torch_cpu, name, batch):
+def test_title_decoder_matches_input_and_runs_last_block_and_head(torch_cpu, name, batch, scene_steps):
     torch = torch_cpu
     engine, adapters, _, rows, _, blocks = tiny_model(torch)
     rows[:] = [2, 4] if batch == 2 else [4]
@@ -1595,7 +1621,7 @@ def test_title_decoder_matches_input_and_runs_last_block_and_head(torch_cpu, nam
 
     def run(hit):
         counts[:] = [0] * 32
-        got, _ = joint.score_title_rows(engine, adapters, rows, score, name)
+        got, _ = joint.score_title_rows(engine, adapters, rows, score, name, scene_steps=scene_steps)
         assert counts == ([0] * 31 + [1] if hit else [1] * 32)
         assert not root.model._forward_pre_hooks and not joint._exclusive.locked()
         assert all("forward" not in vars(block) for block in blocks)
@@ -1603,7 +1629,7 @@ def test_title_decoder_matches_input_and_runs_last_block_and_head(torch_cpu, nam
         return got
 
     initial = run(False)
-    assert len(store.entries) == 1
+    assert (len(store.steps), len(store.entries)) == ((1, 0) if scene_steps else (0, 1))
     head[0] += 1
     assert run(True) == [x + 1 for x in initial]
     if batch == 2:
@@ -1611,7 +1637,7 @@ def test_title_decoder_matches_input_and_runs_last_block_and_head(torch_cpu, nam
         run(False)
         run(True)
         rows.reverse()
-        run(True)
+        run(not scene_steps)
     rows[0] += 1
     run(False)
     run(True)
@@ -1632,14 +1658,16 @@ def test_title_decoder_matches_input_and_runs_last_block_and_head(torch_cpu, nam
     run(True)
     blocks[6].role.change.add_(1)
     run(False)
+    run(True)
     store.entries.clear()
+    store.steps.clear()
 
     def fail(current, ordered):
         score(current, ordered)
         raise ValueError("lost head")
     with pytest.raises(ValueError, match="lost head"):
-        joint.score_title_rows(engine, adapters, rows, fail, name)
-    assert not store.entries and not joint._exclusive.locked()
+        joint.score_title_rows(engine, adapters, rows, fail, name, scene_steps=scene_steps)
+    assert not store.entries and not store.steps and not joint._exclusive.locked()
     assert not root.model._forward_pre_hooks and all("forward" not in vars(block) for block in blocks)
     run(False)
     blocks[0].role._active_adapter = ["other"]
