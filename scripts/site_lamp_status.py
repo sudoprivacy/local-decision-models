@@ -39,12 +39,14 @@ def registered_gateway_reader(config):
     return YeelightReader(select_registered(discovery.gateways, config["gateway_identity"]).host)
 
 
-def verify_gateway_address(gateway, interface, *, retry_if=None, repeat_directed=False):
+def verify_gateway_address(gateway, interface, *, retry_if=None, repeat_directed=False, first_only=False):
     """Confirm the discovery identity at its current address. Never send a device command."""
     matches = [lan for lan in lan_interfaces(interface) if ipaddress.IPv4Address(gateway.host) in lan.network]
     if len(matches) != 1:
         return False
     lan = matches[0]
+    if first_only:
+        return _address_rounds(gateway, lan, (0.15,))
     if _address_rounds(gateway, lan, (0.15, 0.225, 0.3)):
         return True
     # Only the status process may opt in. Retry a timeout once, never a
@@ -218,8 +220,12 @@ class RegisteredGatewayMonitor:
             self.first_scan.set()
             self.stopping.wait(0.2 if sample else 1)
 
-    def reader(self, *, timings=None):
-        self.first_scan.wait(4)
+    def reader(self, *, timings=None, prepare_only=False):
+        if prepare_only:
+            if not self.first_scan.is_set():
+                return None
+        else:
+            self.first_scan.wait(4)
         with self.lock:
             sample = self.latest
         if sample is None or time.monotonic() - sample[0] > 4 or not approval_active(self.config):
@@ -228,7 +234,13 @@ class RegisteredGatewayMonitor:
         if self.track_interfaces and sample[2] != self.monitored_interfaces():
             raise ValueError("network interfaces changed since discovery")
         started = time.perf_counter()
-        if self.retry_status_probe:
+        if prepare_only:
+            # Timeout here means no hint. Leave retries, broadcast and full
+            # rediscovery to the authenticated read, if it actually arrives.
+            verified = verify_gateway_address(gateway, self.config.get("interface"), first_only=True)
+            if not verified:
+                return None
+        elif self.retry_status_probe:
             def still_current():
                 with self.lock:
                     latest = self.latest
@@ -262,6 +274,32 @@ class RegisteredGatewayMonitor:
                 or target.get("interface") != self.config.get("interface")):
             return registered_gateway_reader(target)
         return self.reader()
+
+    def prepare_room_reader(self):
+        """Verify only the gateway. No topology or device state crosses the claim boundary."""
+        started = time.monotonic()
+        with self.lock:
+            sample = self.latest
+        interfaces = self.monitored_interfaces()
+        reader = self.reader(prepare_only=True)
+        return started, sample, interfaces, reader
+
+    def take_room_reader(self, prepared, timings):
+        started, sample, interfaces, reader = prepared
+        if self.monitored_interfaces() != interfaces or not approval_active(self.config):
+            raise ValueError("Network or registration changed after room probe")
+        with self.lock:
+            latest = self.latest
+            now = time.monotonic()
+            if (latest is None or not 0 <= now - latest[0] <= 4
+                    or (sample is not None and latest[1:] != sample[1:])):
+                raise ValueError("Room gateway changed after probe")
+            if (reader is not None and sample is latest and reader.host == latest[1].host
+                    and 0 <= now - started <= 0.25):
+                return reader
+        # A slow consumer or a new scan needs a new directed check. Never use
+        # this reservation to extend the normal registration or discovery TTL.
+        return self.reader(timings=timings)
 
     def verified_group_room(self, identity, pool):
         """Only the read-only room pair can overlap the directed identity probe."""
@@ -485,14 +523,21 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         self.connection.settimeout(5)
+        # One authenticated preparation and one authenticated read, on this
+        # connection only. No shared map, timers or worker left on disconnect.
+        prepared = getattr(self, "_room_reader", None)
+        self._room_reader = None
+        self.close_connection = True
+        preparing = self.path == "/prepare-room-identity"
         if self.path not in ("/lamp-status", "/site-observations", "/named-lamps",
-                             "/room-observation", "/room-property-observation"):
+                             "/room-observation", "/room-property-observation", "/prepare-room-identity"):
             return self.send_error(404)
         if not hmac.compare_digest(self.headers.get("Authorization", "").encode(), self.server.auth):
             return self.send_error(403)
         try:
             size = int(self.headers.get("Content-Length", "0"))
-            if not 0 < size <= 2048 or self.headers.get_content_type() != "application/json":
+            if (not 0 < size <= 2048 or self.headers.get_content_type() != "application/json"
+                    or len(self.headers.get_all("Content-Length", [])) != 1 or "Transfer-Encoding" in self.headers):
                 return self.send_error(400)
             request = json.loads(self.rfile.read(size))
             if not isinstance(request, dict) or set(request) != {"actor", "thread", "request_id"}:
@@ -513,9 +558,29 @@ class Handler(BaseHTTPRequestHandler):
             monitor = getattr(self.server, "gateway_monitor", None)
             timings = {}
             source = {}
+            if prepared is not None:
+                prior, context, owner, reservation = prepared
+                if (self.path != "/room-property-observation" or request != prior or monitor is not owner
+                        or json.dumps(config, sort_keys=True) != context):
+                    return self.send_error(403)
+            if preparing:
+                if monitor is None or self.request_version != "HTTP/1.1":
+                    return self.send_error(404)
+                context = json.dumps(config, sort_keys=True)
+                reservation = monitor.prepare_room_reader()
+                if not approval_active(config):
+                    return self.send_error(403)
+                self._room_reader = request, context, monitor, reservation
+                self.send_response(204)
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Connection", "keep-alive")
+                self.send_header("X-Room-Request", nonce)
+                self.end_headers()
+                return
             if monitor is not None:
                 started = time.perf_counter()
-                source["reader"] = monitor.reader(timings=timings)
+                source["reader"] = (monitor.take_room_reader(reservation, timings) if prepared is not None
+                                    else monitor.reader(timings=timings))
                 timings["resolve"] = (time.perf_counter() - started) * 1000
             reader = {"/lamp-status": observe, "/site-observations": observe_devices, "/named-lamps": named_lamps}
             started = time.perf_counter()
