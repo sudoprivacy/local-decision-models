@@ -2347,13 +2347,13 @@ def _prepare_read(context, actor, thread, message, text, ref, observed, history_
     return policy, request.model, text, pair, timings, server, started, time.perf_counter()
 
 
-def _checked_request(context, actor, thread, message, ref):
+def _checked_request(context, actor, thread, message, ref, *, reading_during=None):
     policy = _load_binding()
     if (not policy or actor != policy["actor"] or thread != policy["thread"]
             or policy.get("room_advice") is not True or not policy.get("web_score_key_file")
             or not (policy.get("room_lamp_control") is True or policy.get("room_named_lamp_control") is True)
             or not _parallel_read(policy, True) or policy.get("early_room_read", True) is not True
-            or not _can_prepare(policy, message)):
+            or not _can_prepare(policy, message, reading_during=reading_during)):
         return None
     factory = context.model_factory
     if not ref:
@@ -4855,7 +4855,132 @@ def curtain_reply(response, frame):
     return ModelResponse(result=[AIMessage(content=json.dumps(result, ensure_ascii=False, indent=2))])
 
 
-def read_during_power(request, identity, *, group):
+class _FollowupRead:
+    """One authenticated dashboard query while an earlier power receipt is open.
+
+    No writer, device plan, claim or control ticket can leave this worker.
+    The graph still owns the message, exact history comparison and final reply.
+    """
+
+    def __init__(self, policy, identity, group, pending, message, text, ref):
+        self.policy, self.identity, self.group, self.pending = policy, identity, group, pending
+        self.message, self.text, self.ref = message, text, ref
+        self.stop = threading.Event()
+        self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="office-followup")
+        self.control = self.advice = None
+
+    def close(self):
+        self.stop.set()
+        self.pool.shutdown(wait=False, cancel_futures=True)
+
+    def active(self):
+        return not self.stop.is_set() and not self.pending.done()
+
+    def prepare(self, context):
+        actor, thread, prior = self.identity
+        checked = _checked_request(context, actor, thread, self.message, self.ref, reading_during=prior)
+        if checked is None:
+            return None
+        request, policy = checked
+        if (policy != self.policy or not _history_read_mode(policy, notice_only=True)
+                or not self.active()):
+            return None
+        costs = {}
+        started = time.perf_counter()
+        pair = first_room_read(request, policy, self.text, costs, {}, with_history=True, on_read=lambda _: None)
+        return request, pair, costs, started, time.perf_counter()
+
+    def bind(self, state, runtime):
+        # Run on the graph owner, after history loading and before the model node.
+        messages = state.get("messages") or []
+        last = messages[-1] if messages else None
+        control = getattr(runtime, "control", None)
+        if (self.control is not None or control is None or getattr(control, "drain_requested", False)
+                or not self.active() or not isinstance(last, HumanMessage) or last.id != self.message
+                or employee_text(last.content) != self.text or "mosswork_cron_occurrence" in last.additional_kwargs):
+            return
+        cfg = runtime_config(SimpleNamespace(runtime=runtime)).get("configurable") or {}
+        if (cfg.get("user") is None or (str(cfg["user"]), cfg.get("thread_id")) != self.identity[:2]
+                or "mosswork_cron_occurrence" in cfg or (cfg.get("model") or self.ref) != self.ref):
+            return
+        self.control = control
+        # Pass only message IDs, never mutable message or graph objects, to the worker.
+        ids = dict.fromkeys(field_message_id(m) for m in messages[:-1] if isinstance(m, HumanMessage) and m.id)
+        self.advice = self.pool.submit(copy_context().run, self.score, ids)
+
+    def score(self, ids):
+        from . import lamp_review, room_power_history
+
+        prepared = self.read.result()
+        if prepared is None or not self.active():
+            return None
+        request, (snapshot, vote), _, _, ready = prepared
+        if (not isinstance(snapshot, dict) or not vote or vote.get("action") != "delegate"
+                or not room_sample_current(snapshot) or time.perf_counter() - ready > 1):
+            return None
+        policy = self.policy
+        path = lamp_review._database().resolve(strict=True)
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0)) as db:
+            events, latest = room_power_history.observed(
+                policy, self.message, ids, history_bindings(policy, snapshot), connection=db)
+        options = _score_options(policy, events, latest, room_capability_context(policy, self.text))
+        key = _score_key(snapshot, self.text, vote, options)
+        if (policy != _load_binding() or not registered_model(request, policy)
+                or not _history_read_mode(policy, notice_only=True)
+                or not _can_prepare(policy, self.message, reading_during=self.identity[2])
+                or getattr(self.control, "drain_requested", False) or not self.active()):
+            return None
+        start = time.perf_counter()
+        result = score_initial_room(request, snapshot, self.text, vote, **options)
+        return key, result, start, time.perf_counter()
+
+    def take(self, request, identity, group, policy, last, text, timings):
+        if (not self.active() or self.control is None or getattr(request.runtime, "control", None) is not self.control
+                or identity != self.identity or group != self.group or policy != self.policy
+                or last.id != self.message or text != self.text):
+            return None
+        joined = time.perf_counter()
+        try:
+            prepared = self.read.result()
+        except Exception:
+            return None
+        if not prepared:
+            return None
+        owner, pair, costs, start, ready = prepared
+        now = time.perf_counter()
+        if (not self.active() or getattr(request, "model", None) is not owner.model or policy != _load_binding()
+                or not _history_read_mode(policy, notice_only=True) or now - ready > 1
+                or getattr(self.control, "drain_requested", False)
+                or not isinstance(pair[0], dict) or not room_sample_current(pair[0])):
+            return None
+        timings.update(costs)
+        timings["followup_read_overlap_ms"] = round(1000 * max(0, min(joined, ready) - start))
+        timings["followup_read_wait_ms"] = round(1000 * (now - joined))
+        device_progress(request, "state_read")
+        return pair
+
+    def scored(self, snapshot, text, vote, options, timings):
+        if self.advice is None:
+            return None
+        joined = time.perf_counter()
+        try:
+            offered = self.advice.result()
+        except Exception:
+            return None
+        if not offered:
+            return None
+        key, result, start, end = offered
+        if (key != _score_key(snapshot, text, vote, options) or not self.active()
+                or time.perf_counter() - end > 1 or getattr(self.control, "drain_requested", False)
+                or not _history_read_mode(self.policy, notice_only=True)):
+            return None
+        timings["room_model"] = round(1000 * (end - start))
+        timings["followup_score_overlap_ms"] = round(1000 * max(0, min(joined, end) - start))
+        timings["followup_score_wait_ms"] = round(1000 * (time.perf_counter() - joined))
+        return result
+
+
+def read_during_power(request, identity, *, group, followup=None):
     """A fresh model-selected observation only. Nothing here can dispatch a command.
 
     A non-query returns to the normal route AFTER settlement, with its original
@@ -4887,14 +5012,23 @@ def read_during_power(request, identity, *, group):
             return None
         history = messages[:-1]
         timings = {"during_group" if group else "during_power": True}
-        snapshot, vote = first_room_read(request, policy, text, timings, {}, with_history=True)
+        prepared = followup.take(request, identity, group, policy, last, text, timings) if followup else None
+        snapshot, vote = prepared or first_room_read(request, policy, text, timings, {}, with_history=True)
         if (not isinstance(snapshot, dict) or not vote or vote.get("action") != "delegate"
                 or not room_sample_current(snapshot)):
             return None
         events, latest = current_room_history(policy, snapshot, last.id, history)
         context = room_capability_context(policy, text)
-        result = timed_call(timings, "room_model", score_initial_room, request, snapshot, text, vote,
-                            **_score_options(policy, events, latest, context))
+        options = _score_options(policy, events, latest, context)
+        result = followup.scored(snapshot, text, vote, options, timings) if prepared else None
+        if prepared and (not followup.active() or getattr(control, "drain_requested", False)
+                         or not room_sample_current(snapshot) or policy != _load_binding()
+                         or not registered_model(request, policy)):
+            # Settlement may have changed the undo history during scoring.
+            # Let the ordinary post-settlement route take a fresh observation.
+            return None
+        if result is None:
+            result = timed_call(timings, "room_model", score_initial_room, request, snapshot, text, vote, **options)
         target, action = result["target"], result["action"]
         if (result.get("executed") is not False or result.get("observed_at") != snapshot["observed_at"]
                 or not room_sample_current(snapshot) or not registered_model(request, policy)
@@ -4933,6 +5067,7 @@ class LampTurn(AgentMiddleware):
     def __init__(self, context=None):
         self.context = context
         self.power = power_delivery.DashboardPower()
+        self._followup = None
         self._hook_lock = threading.Lock()
         self._hook_sample = None
 
@@ -4956,9 +5091,34 @@ class LampTurn(AgentMiddleware):
             metrics.setdefault("agent_to_before_model_ms", round((now - ended) * 1000))
 
     def prepare_read_before_history(self, actor, thread, message, text, ref):
-        if self.power.busy():
+        if not self.power.busy():
+            return _early_read.before_history(self.context, actor, thread, message, text, ref)
+        identity = self.power.group or self.power.single
+        if (self.context is None or self._followup is not None or not identity
+                or identity[:2] != (actor, thread) or not message or message == identity[2]
+                or not ref or not text or employee_text(text) != text or message.startswith("cron:")):
             return None
-        return _early_read.before_history(self.context, actor, thread, message, text, ref)
+        policy = _load_binding()
+        group = self.power.group is not None
+        if (not policy or (policy.get("actor"), policy.get("thread")) != identity[:2]
+                or (group and policy.get("room_batch_control") is not True)
+                or not _history_read_mode(policy, notice_only=True)):
+            return None
+        turn = _FollowupRead(policy, identity, group, self.power.pending, message, text, ref)
+
+        def release():
+            if self._followup is turn:
+                self._followup = None
+            turn.close()
+
+        self._followup = turn
+        try:
+            turn.read = turn.pool.submit(copy_context().run, turn.prepare, self.context)
+            asyncio.get_running_loop().call_later(3, release)
+            return release
+        except Exception:
+            release()
+            return None
 
     def prepare_read_before_recall(self, state, runtime):
         if self.power.busy():
@@ -4970,6 +5130,12 @@ class LampTurn(AgentMiddleware):
         wall = time.time_ns() // 1_000_000
         started = time.perf_counter()
         if self.power.group or self.power.single:
+            if self._followup is not None:
+                try:
+                    self._followup.bind(state, runtime)
+                except Exception:
+                    # A failed hint cannot interrupt a field receipt or a new turn.
+                    self._followup.close()
             return
         await self.power.wait()
         waited = time.perf_counter()
@@ -5023,7 +5189,10 @@ class LampTurn(AgentMiddleware):
             if identity:
                 group = self.power.group is not None
                 pending = self.power.pending
-                query = await asyncio.to_thread(read_during_power, request, identity, group=group)
+                read = self._followup
+                if read is not None and read.pending is not pending:
+                    read = None
+                query = await asyncio.to_thread(read_during_power, request, identity, group=group, followup=read)
                 if query is not None:
                     return query
                 # A conflicting request may use only a fresh post-settlement

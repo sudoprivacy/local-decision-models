@@ -244,6 +244,213 @@ class PowerDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((last, events[last][1]["after"]), ("吊灯", True))
         self.assertEqual(len(self.posts), 1)
 
+    def dashboard_followup(self, *, scheduled=False):
+        app = self.mod
+        self.mode = self.enterContext(patch.object(app, "_history_read_mode", return_value="overlap"))
+        self.question.model = object()
+        factory = SimpleNamespace(get_chat_model=Mock(return_value=self.question.model))
+        self.mw.context = SimpleNamespace(model_factory=factory)
+        self.question.runtime.stream_writer = Mock()
+        if scheduled:
+            self.question.state["messages"][-1].additional_kwargs["mosswork_cron_occurrence"] = "x"
+        return self.mw.prepare_read_before_history("1", "room", "next", "现在怎样", "home-decision-9b")
+
+    async def early_followup(self):
+        close = self.dashboard_followup()
+        self.assertTrue(callable(close))
+        self.addCleanup(close)
+        slot = self.mw._followup
+        # Actual worker, parked field response and graph order; no sleep to
+        # guess which one ran first.
+        self.assertIsNotNone(await asyncio.wrap_future(slot.read))
+        self.decide.assert_not_called()
+        self.question.runtime.stream_writer.assert_not_called()
+        await self.mw.abefore_agent(self.question.state, self.question.runtime)
+        self.assertIsNotNone(await asyncio.wrap_future(slot.advice))
+        self.decide.assert_called_once()
+        self.assertTrue(self.mod._can_prepare(self.policy, "next", reading_during="m"))
+        self.assertEqual(len(self.posts), 1)
+        return close
+
+    async def test_followup_reads_before_graph_scores_after_history_and_claims_only_on_use(self):
+        pending = await self.pending_single()
+        try:
+            close = await self.early_followup()
+            answer = await self.follow()
+            self.assertIn("57 勒克斯", answer.content)
+            timing = answer.response_metadata["office_room_timing"]
+            self.assertTrue(timing["during_power"])
+            self.assertIn("followup_read_overlap_ms", timing)
+            self.assertIn("followup_score_overlap_ms", timing)
+            self.assertFalse(pending.done())
+            self.read.assert_called_once()
+            self.decide.assert_called_once()
+            self.question.runtime.stream_writer.assert_called_once_with(
+                {"kind": "device_progress", "stage": "state_read"})
+            self.assertEqual(self.history.begin(self.policy, "next", "现在怎样"), "read")
+            self.fallback.assert_not_called()
+            close()
+            self.assertIsNone(self.mw._followup)
+        finally:
+            self.release.set()
+        self.assertTrue(await pending)
+        self.assertEqual(len(self.posts), 1)
+
+    async def test_followup_wrong_thread_message_model_and_release_never_reuse(self):
+        pending = await self.pending_single()
+        try:
+            await self.early_followup()
+            slot = self.mw._followup
+            last = self.question.state["messages"][-1]
+            def take(**kw):
+                args = dict(request=self.question, identity=self.identity, group=False, policy=self.policy,
+                            last=last, text=last.content, timings={})
+                return slot.take(**{**args, **kw})
+            self.assertIsNone(take(identity=("1", "room", "different")))
+            self.assertIsNone(take(group=True))
+            self.assertIsNone(take(policy=dict(self.policy, actor="2")))
+            self.assertIsNone(take(last=last.model_copy(update={"id": "different"})))
+            self.assertIsNone(take(text="换句话"))
+            self.assertIsNone(take(request=SimpleNamespace(runtime=SimpleNamespace(control=object()))))
+            with patch.object(self.question, "model", object()):
+                self.assertIsNone(take())
+            self.mode.return_value = False
+            self.assertIsNone(take())
+            self.mode.return_value = "overlap"
+            slot.close()
+            self.assertIsNone(take())
+            self.question.runtime.stream_writer.assert_not_called()
+        finally:
+            self.release.set()
+        self.assertTrue(await pending)
+
+    async def test_followup_live_history_recheck_supersedes_advice(self):
+        pending = await self.pending_single()
+        try:
+            await self.early_followup()
+            self.decide.return_value = dict(self.action, target="吊灯", action="turn_off")
+            with patch.object(self.mod, "current_room_history", return_value=({}, "吊灯")):
+                called = threading.Event()
+                self.decide.side_effect = lambda *a, **kw: (called.set(), self.decide.return_value)[1]
+                task = asyncio.create_task(self.follow())
+                self.assertTrue(await asyncio.to_thread(called.wait, 2))
+                self.assertFalse(task.done())
+                self.assertEqual(self.decide.call_count, 2)
+                self.fallback.assert_not_called()
+                self.assertTrue(self.mod._can_prepare(self.policy, "next", reading_during="m"))
+        finally:
+            self.release.set()
+        self.assertTrue(await pending)
+        self.assertEqual((await task).content, "fresh")
+        self.assertEqual(len(self.posts), 1)
+
+    async def test_followup_non_query_rolls_forward_only_after_settlement(self):
+        pending = await self.pending_single()
+        try:
+            self.decide.return_value = dict(self.action, target="吊灯", action="turn_off")
+            await self.early_followup()
+            req = self.question
+            result = await asyncio.to_thread(self.mod.read_during_power, req, self.identity,
+                                             group=False, followup=self.mw._followup)
+            self.assertIsNone(result)
+            self.decide.assert_called_once()
+            self.assertTrue(self.mod._can_prepare(self.policy, "next", reading_during="m"))
+            self.assertFalse(pending.done())
+            self.fallback.assert_not_called()
+        finally:
+            self.release.set()
+        self.assertTrue(await pending)
+        self.assertEqual(len(self.posts), 1)
+
+    async def test_followup_settled_while_loading_graph_discards_preparation(self):
+        pending = await self.pending_single()
+        try:
+            await self.early_followup()
+        finally:
+            self.release.set()
+        self.assertTrue(await pending)
+        reply = await self.follow()
+        self.assertEqual(reply.content, "fresh")
+        self.fallback.assert_called_once()
+        self.question.runtime.stream_writer.assert_not_called()
+        self.assertEqual(len(self.posts), 1)
+
+    async def test_followup_scheduled_input_never_scores(self):
+        pending = await self.pending_single()
+        try:
+            close = self.dashboard_followup(scheduled=True)
+            self.addCleanup(close)
+            self.assertIsNotNone(await asyncio.wrap_future(self.mw._followup.read))
+            await self.mw.abefore_agent(self.question.state, self.question.runtime)
+            self.assertIsNone(self.mw._followup.advice)
+            close()
+            self.assertIsNone(self.mw._followup)
+            self.decide.assert_not_called()
+            self.question.runtime.stream_writer.assert_not_called()
+        finally:
+            self.release.set()
+        self.assertTrue(await pending)
+
+    async def test_followup_drain_during_score_discards_read_does_not_claim_or_resubmit(self):
+        pending = await self.pending_single()
+        resume = threading.Event()
+        started = threading.Event()
+        control = self.question.runtime.control = SimpleNamespace(drain_requested=False)
+
+        def score(*args, **kwargs):
+            started.set()
+            self.assertTrue(resume.wait(3))
+            return self.action
+
+        self.decide.side_effect = score
+        try:
+            close = self.dashboard_followup()
+            self.addCleanup(close)
+            task = asyncio.create_task(self.follow())
+            self.assertTrue(await asyncio.to_thread(started.wait, 2))
+            control.drain_requested = True
+            resume.set()
+            self.release.set()
+            self.assertTrue(await pending)
+            reply = await asyncio.wait_for(task, 2)
+            self.assertIn("停止", reply.content)
+            self.assertTrue(self.mod._can_prepare(self.policy, "next"))
+            self.fallback.assert_not_called()
+            self.assertEqual(len(self.posts), 1)
+        finally:
+            resume.set()
+            self.release.set()
+
+    async def test_followup_worker_error_does_not_close_the_live_turn(self):
+        pending = await self.pending_single()
+        try:
+            self.read.side_effect = [OSError("lost read"), self.read.return_value]
+            close = self.dashboard_followup()
+            self.addCleanup(close)
+            answer = await self.follow()
+            self.assertIn("57 勒克斯", answer.content)
+            self.assertNotIn("followup_read_overlap_ms", answer.response_metadata["office_room_timing"])
+            self.assertEqual(self.read.call_count, 2)
+            self.decide.assert_called_once()
+            self.fallback.assert_not_called()
+        finally:
+            self.release.set()
+        self.assertTrue(await pending)
+
+    async def test_followup_expired_sample_cannot_be_published(self):
+        pending = await self.pending_single()
+        try:
+            await self.early_followup()
+            slot = self.mw._followup
+            last = self.question.state["messages"][-1]
+            with patch.object(self.mod, "room_sample_current", return_value=False):
+                self.assertIsNone(slot.take(self.question, self.identity, False, self.policy, last, last.content, {}))
+            self.question.runtime.stream_writer.assert_not_called()
+            self.assertTrue(self.mod._can_prepare(self.policy, "next", reading_during="m"))
+        finally:
+            self.release.set()
+        self.assertTrue(await pending)
+
     async def conflict(self, failed=False):
         self.disconnect = failed
         pending = await self.pending_single()

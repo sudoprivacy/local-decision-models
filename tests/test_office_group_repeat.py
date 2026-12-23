@@ -178,7 +178,7 @@ class RepeatPowerTests(unittest.TestCase):
             conn.close.assert_called_once()
         return events, meta
 
-    async def delayed_group(self, case):
+    async def delayed_group(self, case, *, early=False):
         app = self.app
         mw = app.LampTurn()
         offer = Mock(return_value=case != "declined")
@@ -239,7 +239,17 @@ class RepeatPowerTests(unittest.TestCase):
                     self.assertFalse(mw.power.busy())
                     return app.chat_reply("fresh route")
                 original = self.enterContext(patch.object(app, "route", side_effect=dispatch_once))
+                if early:
+                    self.enterContext(patch.object(app, "_history_read_mode", return_value="overlap"))
+                    mw.context = SimpleNamespace(model_factory=SimpleNamespace(
+                        get_chat_model=Mock(return_value=req.model)))
+                    close = mw.prepare_read_before_history(
+                        "employee", "room", "next", "现在怎样", "home-decision-9b")
+                    self.assertTrue(callable(close))
+                    self.addCleanup(close)
                 await mw.abefore_agent(req.state, req.runtime)
+                if early:
+                    self.assertIsNotNone(await asyncio.wrap_future(mw._followup.advice))
                 await mw.abefore_model(req.state, req.runtime)
                 next_task = asyncio.create_task(mw.awrap_model_call(req, None))
                 self.assertTrue(await asyncio.to_thread(probe.wait, 2))
@@ -248,6 +258,8 @@ class RepeatPowerTests(unittest.TestCase):
                     self.assertIn("壁灯1", query.content)
                     self.assertIn("网关读取时间", query.content)
                     self.assertTrue(query.response_metadata["office_room_timing"]["during_group"])
+                    if early:
+                        self.assertIn("followup_score_overlap_ms", query.response_metadata["office_room_timing"])
                     self.assertFalse(turn.result.done())
                 else:
                     self.assertFalse(next_task.done())
@@ -278,6 +290,12 @@ class RepeatPowerTests(unittest.TestCase):
 
     def test_group_accepted_then_read_without_waiting(self):
         asyncio.run(self.delayed_group("read"))
+
+    def test_group_early_followup_only_reuses_a_read(self):
+        asyncio.run(self.delayed_group("read", early=True))
+
+    def test_group_early_followup_awaits_fresh_write_decision(self):
+        asyncio.run(self.delayed_group("opposite", early=True))
 
     def test_group_conflict_waits_for_a_fresh_route(self):
         asyncio.run(self.delayed_group("opposite"))
