@@ -2382,3 +2382,152 @@ def test_scene_releases_dashboard_after_its_only_power_ack(employee_room, monkey
         assert len(room.writes) == (2 if case == "multi" else 1)
 
     asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("case", [
+    "lux", "motion", "changed", "other_sensor", "offline", "wrong_stamp", "lamp", "write", "failed",
+    "wrong_turn", "new_history", "drain", "expired", "released", "changed_model", "device_scope",
+    "approval", "no_evidence", "old_evidence", "null_value", "duplicate", "changed_text", "bad_outcome",
+])
+def test_sensor_followup_joins_a_finishing_scene(employee_room, monkeypatch, case):
+    """Hold the real signed loopback scene after its ACK until the next vote is in flight."""
+    import asyncio
+
+    import employee_scene_plugin as app
+    from employee_scene_plugin import power_delivery as delivery
+    from employee_scene_plugin import room_power_history as history
+    from employee_scene_plugin.office_scene_plan import direct_approval_key
+
+    room = employee_room
+    policy = json.loads(room.binding.read_bytes())
+    entry, = policy["registered_scenes"]
+    policy["direct_scene_approvals"] = {
+        entry["id"]: direct_approval_key(policy, entry["id"], entry["revision"], entry["description"])
+    }
+    room.binding.write_text(json.dumps(policy))
+    for row in room.rows.values():
+        state = row["state"]
+        if "power" in state:
+            state["power"] = row["label"] == "device-3"
+        if "channel_power" in state:
+            state["channel_power"] = dict.fromkeys(state["channel_power"], False)
+        if row["product_type"] == 138:
+            state.update(illuminance_lux=None if case == "null_value" else 57, motion_detected=False)
+    room.rows["device-5"]["state"].update(position_percent=50, target_position_percent=50)
+    room.drift = case == "failed"
+    settle, scoring, waiting, respond = Event(), Event(), Event(), Event()
+    original = delivery.scene_ack
+
+    def pause(*args):
+        original(*args)
+        assert settle.wait(6)
+
+    def score(request, sample, text, vote, **kwargs):
+        assert text == question
+        scoring.set()
+        assert respond.wait(6)
+        return dict(target="device-3" if case == "lamp" else "device-12", executed=False,
+                    action={"motion": "read_motion", "write": "turn_on"}.get(case, "read_lux"),
+                    observed_at="wrong" if case == "wrong_stamp" else sample["observed_at"])
+
+    question = "查一下移动情况" if case == "motion" else "查一下照度"
+    monkeypatch.setattr(delivery, "scene_ack", pause)
+    offer = Mock(return_value=True, supports_power_query=True, supports_scene_query=True)
+    factory = SimpleNamespace(get_chat_model=Mock(return_value=room.model))
+    mw = app.LampTurn(SimpleNamespace(model_factory=factory))
+
+    async def run():
+        runtime = SimpleNamespace(control=SimpleNamespace(drain_requested=False), stream_writer=Mock())
+        actor, thread = policy["actor"], policy["thread"]
+        ticket = delivery.PowerTurn((actor, thread, "fixture-turn"), offer, asyncio.Event(), offer_group=Mock())
+        close = None
+        try:
+            ack = await mw.power.route(ticket, lambda *_: room.submit(runtime=runtime), None, None)
+            assert mw.power.busy() and ticket.scene and len(room.writes) == 1
+            monkeypatch.setattr(app, "_history_read_mode", lambda *a, **kw: "overlap")
+            monkeypatch.setattr(app, "_parallel_read", lambda *a: True)
+            monkeypatch.setattr(app, "initial_scene_vote", lambda *a, **kw: {"action": "delegate"})
+            vote = Mock(side_effect=score)
+            monkeypatch.setattr(app, "score_initial_room", vote)
+            close = mw.prepare_read_before_history(actor, thread, "next", question, "home-decision-9b")
+            assert callable(close)
+            join = mw._followup.scored
+
+            def joining(*args):
+                waiting.set()
+                return join(*args)
+
+            mw._followup.scored = joining
+            messages = [app.HumanMessage(content="test", id="fixture-turn"), ack.result[0],
+                        app.HumanMessage(content=question, id="next")]
+            req = SimpleNamespace(model=room.model, state={"messages": messages}, runtime=runtime)
+            await mw.abefore_agent(req.state, runtime)
+            await mw.abefore_model(req.state, runtime)
+            fallback = Mock(return_value=app.chat_reply("new observation"))
+            monkeypatch.setattr(app, "route", fallback)
+            task = asyncio.create_task(mw.awrap_model_call(req, None))
+            assert await asyncio.to_thread(scoring.wait, 3)
+            assert await asyncio.to_thread(waiting.wait, 2)
+            if case in ("changed", "other_sensor"):
+                room.rows["device-13" if case == "other_sensor" else "device-12"]["state"]["illuminance_lux"] = 58
+            if case == "offline":
+                room.rows["device-12"]["online"] = False
+            settle.set()
+            assert await asyncio.wait_for(asyncio.shield(ticket.result), 3) is (case != "failed")
+            if case == "approval":
+                room.binding.write_text(json.dumps(dict(policy, room_advice=False)))
+            if case == "no_evidence":
+                ticket.scene_sensors = None
+            if case == "old_evidence":
+                ticket.scene_sensors = ("2001-01-01T00:00:00+00:00", ticket.scene_sensors[1])
+            if case == "duplicate":
+                assert history.record_read(policy, "next", question) is None
+            if case == "changed_text":
+                messages[-1].content = "不要查了"
+            if case == "bad_outcome":
+                ticket.confirmed = False
+            if case == "wrong_turn":
+                ticket.identity = (actor, thread, "other")
+            if case == "new_history":
+                assert history.begin(policy, "later", "test") is None
+                assert history.finish(policy, "later", None, expected_status="boundary")
+            if case == "drain":
+                runtime.control.drain_requested = True
+            if case == "expired":
+                monkeypatch.setattr(app, "room_sample_current", lambda _: False)
+            if case == "released":
+                close()
+            if case == "changed_model":
+                req.model = Mock()
+            if case == "device_scope":
+                from employee_scene_plugin import office_scene_plan
+                monkeypatch.setattr(office_scene_plan, "device_scope_issue", lambda *a: "conflict")
+            respond.set()
+            msg, = (await asyncio.wait_for(task, 3)).result
+            assert len(room.writes) == 1
+            vote.assert_called_once()
+            if case in ("lux", "motion"):
+                fallback.assert_not_called()
+                assert ("57 勒克斯" if case == "lux" else "未检测到移动") in msg.content
+                assert msg.response_metadata["office_room_timing"]["followup_scene_revalidated"] == 1
+                assert history.begin(policy, "next", question) == "read"
+            elif case == "duplicate":
+                assert history.begin(policy, "next", question) == "read"
+                assert "57 勒克斯" not in msg.content
+            else:
+                assert app._can_prepare(policy, "next")
+                if case == "failed":
+                    assert "仍待核对" in msg.content
+                elif case == "drain":
+                    assert "停止" in msg.content
+                else:
+                    assert msg.content == "new observation"
+                    fallback.assert_called_once()
+        finally:
+            respond.set()
+            settle.set()
+            if close:
+                close()
+            await mw.power.wait()
+
+    asyncio.run(run())

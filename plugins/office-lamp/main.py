@@ -2031,7 +2031,14 @@ def execute_scene(request, policy, message, text, history, proposal, *, selectio
         return dispatch_lamp_group(policy, packet, text, members,
                                    {**score, "action": "set_member_power"} if mixed else score)
 
+    last_sample = None
+
     def read(timings):
+        nonlocal last_sample
+        last_sample = read_once(timings)
+        return last_sample
+
+    def read_once(timings):
         nonlocal pending
         if pending is not None:
             # This one-shot future belongs to the only changing member of
@@ -2065,6 +2072,12 @@ def execute_scene(request, policy, message, text, history, proposal, *, selectio
                                 selection=selection, prepare_identity=prepare_identity if control is not None else None,
                                 write_single_power=partial(write, single_power=True) if interactive else None,
                                 early_score=take_steps if interactive and prepared_steps is not None else None)
+    # The final room read is already ordered after the field response. Only
+    # the owner of an accepted scene ACK may pass this evidence to a query.
+    turn = power_delivery.current_scene(policy, message)
+    if (turn is not None and report.get("complete") is True and last_sample
+            and report.get("final_observed_at") == last_sample["observed_at"]):
+        turn.scene_sensors = _sensor_sample(policy, last_sample)
     return scene_reply(proposal, report)
 
 
@@ -5009,6 +5022,15 @@ def curtain_reply(response, frame):
     return ModelResponse(result=[AIMessage(content=json.dumps(result, ensure_ascii=False, indent=2))])
 
 
+def _sensor_sample(policy, sample):
+    # This evidence stays on the one pending turn. No sensor cache or second
+    # gateway call. Include the complete ordered set so another sensor changing
+    # cannot silently alter the meaning of a comparative query.
+    rows = [r for r in sample["devices"] if r["product_type"] == 138]
+    data = json.dumps([policy, rows], sort_keys=True, ensure_ascii=False, allow_nan=False)
+    return sample["observed_at"], hashlib.sha256(data.encode()).digest()
+
+
 class _FollowupRead:
     """One authenticated dashboard query while an earlier power receipt is open.
 
@@ -5022,6 +5044,7 @@ class _FollowupRead:
         self.stop = threading.Event()
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="office-followup")
         self.control = self.advice = None
+        self.scene_ticket = None
 
     def close(self):
         self.stop.set()
@@ -5135,7 +5158,7 @@ class _FollowupRead:
         if not offered:
             return None
         key, result, start, end = offered
-        if (key != _score_key(snapshot, text, vote, options) or not self.active()
+        if (key != _score_key(snapshot, text, vote, options) or self.stop.is_set()
                 or time.perf_counter() - end > 1 or getattr(self.control, "drain_requested", False)
                 or not _history_read_mode(self.policy, notice_only=True)):
             return None
@@ -5143,6 +5166,33 @@ class _FollowupRead:
         timings["followup_score_overlap_ms"] = round(1000 * max(0, min(joined, end) - start))
         timings["followup_score_wait_ms"] = round(1000 * (time.perf_counter() - joined))
         return result
+
+    def matches_finished_scene(self, request, snapshot, last, history, options, result):
+        """Only a joined sensor read can survive the preceding scene finishing."""
+        ticket = self.scene_ticket
+        if (ticket is None or self.group or ticket.identity != self.identity or ticket.result is not self.pending
+                or not ticket.scene or not ticket.confirmed or not ticket.scene_sensors
+                or not self.pending.done() or self.pending.cancelled() or self.pending.result() is not True
+                or self.stop.is_set() or self.control is not request.runtime.control
+                or not result or result.get("action") not in ("read_motion", "read_lux")
+                or last.id != self.message or employee_text(last.content) != self.text
+                or getattr(request, "model", None) is not self.read.result()[0].model
+                or not _history_read_mode(self.policy, notice_only=True)):
+            return False
+        stamp, evidence = ticket.scene_sensors
+        before, fingerprint = _sensor_sample(self.policy, snapshot)
+        if (fingerprint != evidence or datetime.fromisoformat(stamp) <= datetime.fromisoformat(before)
+                or not room_sample_current({"observed_at": stamp})):
+            return False
+        row, = (r for r in snapshot["devices"] if r["label"] == result["target"])
+        if row["product_type"] != 138 or row["online"] is not True:
+            return False
+        field = "illuminance_lux" if result["action"] == "read_lux" else "motion_detected"
+        if type(row["state"].get(field)) not in ((int, float) if field == "illuminance_lux" else (bool,)):
+            return False
+        events, latest = current_room_history(self.policy, snapshot, self.message, history)
+        return (not events and latest is None and not options["events"] and options["latest"] is None
+                and _score_options(self.policy, events, latest, room_capability_context(self.policy, self.text)) == options)
 
 
 def read_during_power(request, identity, *, group, followup=None):
@@ -5186,12 +5236,16 @@ def read_during_power(request, identity, *, group, followup=None):
         context = room_capability_context(policy, text)
         options = _score_options(policy, events, latest, context)
         result = followup.scored(snapshot, text, vote, options, timings) if prepared else None
-        if prepared and (not followup.active() or getattr(control, "drain_requested", False)
-                         or not room_sample_current(snapshot) or policy != _load_binding()
-                         or not registered_model(request, policy)):
-            # Settlement may have changed the undo history during scoring.
-            # Let the ordinary post-settlement route take a fresh observation.
+        settled = bool(prepared and not followup.active())
+        if prepared and (getattr(control, "drain_requested", False) or not room_sample_current(snapshot)
+                         or policy != _load_binding() or not registered_model(request, policy)):
             return None
+        if settled:
+            # Never carry an action across settlement. The original timed
+            # observation must agree with the scene's later independent read.
+            if not followup.matches_finished_scene(request, snapshot, last, history, options, result):
+                return None
+            timings["followup_scene_revalidated"] = 1
         if result is None:
             result = timed_call(timings, "room_model", score_initial_room, request, snapshot, text, vote, **options)
         target, action = result["target"], result["action"]
@@ -5216,14 +5270,26 @@ def read_during_power(request, identity, *, group, followup=None):
         return None
     # Claim only an actual read. A failed claim cannot be converted into a new write.
     try:
-        if room_power_history.record_read(policy, last.id, text) is not None:
+        if settled:
+            if (followup.stop.is_set() or getattr(control, "drain_requested", False)
+                    or not registered_model(request, policy) or _load_binding() != policy):
+                return None
+            status = room_power_history.record_scene_read(policy, last.id, text, prior)
+            if status == "changed":
+                return None
+        else:
+            status = room_power_history.record_read(policy, last.id, text)
+        if status is not None:
             return chat_reply("这条消息已受理，请核对原回执。")
     except (OSError, ValueError, sqlite3.Error):
         return chat_reply("未能登记这次查询，本次没有发出设备指令。")
     msg = reply.result[0]
     msg.additional_kwargs.pop("room_power_event", None)
     noun = "灯组" if group else "开关灯"
-    msg.content = f"以下为查询时的读数，上一条{noun}指令请以单独回执为准。\n" + msg.content
+    if settled:
+        msg.content = "以下为查询时的读数，已与场景完成时的传感器读数核对。\n" + msg.content
+    else:
+        msg.content = f"以下为查询时的读数，上一条{noun}指令请以单独回执为准。\n" + msg.content
     msg.response_metadata["office_room_timing"] = timings
     return reply
 
@@ -5270,6 +5336,7 @@ class LampTurn(AgentMiddleware):
                 or not _history_read_mode(policy, notice_only=True)):
             return None
         turn = _FollowupRead(policy, identity, group, self.power.pending, message, text, ref)
+        turn.scene_ticket = self.power.scene_ticket
 
         def release():
             if self._followup is turn:

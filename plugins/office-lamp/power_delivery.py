@@ -35,6 +35,7 @@ class PowerTurn:
         self.group_result = None
         self.room_read = {}
         self.scene_child = self.scene = None
+        self.scene_sensors = None
         self.scene_costs = {}
         self.detached = False
         self.cancel = cancel
@@ -230,6 +231,7 @@ class DashboardPower:
 
     def __init__(self):
         self.pending = self.worker = self.group = self.single = None
+        self.scene_ticket = None
 
     def busy(self):
         return self.pending is not None and not self.pending.done()
@@ -255,6 +257,7 @@ class DashboardPower:
                 ticket.result.set_result(succeeded)
             if self.pending is ticket.result:
                 self.pending = self.worker = self.group = self.single = None
+                self.scene_ticket = None
 
         task.add_done_callback(finish)
         # asyncio.wait does not cancel the field reader if the dashboard disconnects.
@@ -303,6 +306,7 @@ class DashboardPower:
                 if ticket.offer(message, name, goal, ticket.result, **options) is True:
                     if queries:
                         self.single = ticket.identity
+                        self.scene_ticket = ticket if ticket.scene else None
                     return ModelResponse(result=[provisional])
             except Exception:
                 pass  # A missing delivery path falls back to the same final response.

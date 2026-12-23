@@ -29,6 +29,18 @@ def record_read(policy, message, text):
     return _insert(policy, message, text, "read", None)
 
 
+def record_scene_read(policy, message, text, prior):
+    """Claim only while the verified scene still bounds the undo history."""
+    with open_turn() as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        latest = db.execute("""SELECT message,status FROM room_power_history
+            WHERE actor=? AND thread=? AND status NOT IN ('read','booking')
+            ORDER BY rowid DESC LIMIT 1""", (policy["actor"], policy["thread"])).fetchone()
+        if latest != (prior, "boundary"):
+            return "changed"
+        return _insert(policy, message, text, "read", db)
+
+
 def _insert(policy, message, text, status, connection):
     with (nullcontext(connection) if connection is not None else open_turn()) as db, db:
         db.execute("""CREATE TABLE IF NOT EXISTS room_power_history (
