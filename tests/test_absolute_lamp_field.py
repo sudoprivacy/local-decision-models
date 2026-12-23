@@ -2392,11 +2392,12 @@ def baseline_request(cfg, gw, msg, goal):
     score = dict(mode="advice", model="home-decision-9b", executed=False, lamp_name=name, power_before=not goal,
                  model_action="turn_on" if goal else "turn_off", inference_ms=19)
     context = lamp_context(cfg["actor"], cfg["thread"], msg, text)
-    advice = sign(key, score, context, NAMED_LAMP)
     state = dict(power=params["p"], brightness_percent=params["l"], color_temperature_kelvin=params["ct"])
     row = dict(display_name=name, product_type=3, demo_lamp=True, online=True, state=state)
     room = dict(lamp_bindings={name: {"bound": True}}, devices=[row], absolute_lamp_power=True,
                 observed_at=datetime.now(UTC).isoformat(timespec="milliseconds"))
+    # The observation is an input to the score, including across a UTC second boundary.
+    advice = sign(key, score, context, NAMED_LAMP)
     return dict(actor=cfg["actor"], thread=cfg["thread"], text=text, message=msg, advice=advice,
                 baseline=list(bind_observation(key, room, advice))), room
 
