@@ -390,6 +390,10 @@ def room_collections(reader):
         return topology.result(), nodes
 
 
+class _RepeatedRoomInterruption(GatewayReadInterrupted):
+    """Both reads broke on the same verified gateway, within the first request's budget."""
+
+
 def model_room_observation(config, monitor, *, include_backlight, reader=None):
     """Discard an interrupted room read. Renew identity and read both halves once more."""
     def observe(source):
@@ -412,7 +416,12 @@ def model_room_observation(config, monitor, *, include_backlight, reader=None):
         if ((fresh.host, fresh.port) != (reader.host, reader.port)
                 or remaining <= 0 or not approval_active(config)):
             raise
-        result = observe(YeelightReader(fresh.host, fresh.port, timeout=min(fresh.timeout, remaining)))
+        try:
+            result = observe(YeelightReader(fresh.host, fresh.port, timeout=min(fresh.timeout, remaining)))
+        except GatewayReadInterrupted as exc:
+            if time.monotonic() >= deadline:
+                raise
+            raise _RepeatedRoomInterruption(exc.code) from None
     if not approval_active(config):
         raise ValueError("Registration changed during room observation")
     return result
@@ -592,6 +601,20 @@ class Handler(BaseHTTPRequestHandler):
                 observation = reader[self.path](config, **source)
             timings["observe"] = (time.perf_counter() - started) * 1000
             body = json.dumps({"request_id": nonce, **observation}, allow_nan=False).encode()
+        except _RepeatedRoomInterruption:
+            # A follow-up can distinguish a broken transport from a denial or
+            # an invalid/missing device. No partial data or internal exception
+            # crosses the boundary. Only the authenticated probe gets a nonce.
+            if (self.path != "/room-property-observation" or prepared is not None
+                    or self.headers.get_all("X-Room-Probe") != ["1"]
+                    or not approval_active(config)):
+                return self.send_error(503)
+            self.send_response(503)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", "0")
+            self.send_header("X-Room-Read-Interrupted", nonce)
+            self.end_headers()
+            return
         except (OSError, ValueError, DomainError):
             return self.send_error(503)
         self.send_response(200)

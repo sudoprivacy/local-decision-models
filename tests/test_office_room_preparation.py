@@ -21,7 +21,7 @@ spec.loader.exec_module(site)
 
 
 @contextmanager
-def reader_session(monkeypatch):
+def reader_session(monkeypatch, *, stub_observation=True):
     gateway = Gateway("127.0.0.1", "mock-mac", "mock-did", "mock-pid")
     config = dict(actor="actor", thread="thread", expires_at=time.time() + 60,
                   read_nodes=[{"label": "fixture"}], gateway_identity=gateway.identity)
@@ -44,7 +44,8 @@ def reader_session(monkeypatch):
 
     monkeypatch.setattr(monitor, "monitored_interfaces", lambda: tuple(interfaces))
     monkeypatch.setattr(site, "verify_gateway_address", verify)
-    monkeypatch.setattr(site, "model_room_observation", observe)
+    if stub_observation:
+        monkeypatch.setattr(site, "model_room_observation", observe)
     with site.ThreadingHTTPServer(("127.0.0.1", 0), site.Handler) as server:
         server.gateway_monitor = monitor
         server.config = config
@@ -196,3 +197,50 @@ def test_disconnect_during_preparation_never_starts_a_room_read(monkeypatch):
         assert r.calls == ["probe"]
         assert post(r.conn)[0] == 200
         assert r.calls == ["probe", "probe", "read"]
+
+
+@pytest.mark.parametrize("failure", [
+    "closed", "refused", "changed", "expired", "legacy", "wrong-actor", "prepared",
+    "moved", "second-refused", "second-changed", "second-expired", "duplicate-header",
+])
+def test_only_live_authenticated_unprepared_probe_marks_transport_interruption(monkeypatch, failure):
+    nonce = "9" * 32
+    with reader_session(monkeypatch, stub_observation=False) as r:
+        attempts = []
+
+        def unavailable(*args, **kw):
+            attempts.append(kw["reader"].host)
+            if failure == "moved":
+                with r.monitor.lock:
+                    r.monitor.latest = (time.monotonic(), Gateway("127.0.0.2", "mock-mac", "mock-did", "mock-pid"), None)
+            if failure == "refused" or (failure == "second-refused" and len(attempts) == 2):
+                raise site.DomainError("gateway_request_rejected")
+            if failure == "changed" or (failure == "second-changed" and len(attempts) == 2):
+                raise ValueError("Registered device changed type")
+            if failure == "expired" or (failure == "second-expired" and len(attempts) == 2):
+                r.config["expires_at"] = time.time() - 1
+            raise site.GatewayReadInterrupted("gateway_connection_closed")
+
+        monkeypatch.setattr(site, "observe_devices", unavailable)
+        if failure == "prepared":
+            assert post(r.conn, PREPARE, nonce=nonce)[0] == 204
+        body = {"request_id": nonce, "thread": "thread", "actor": "other" if failure == "wrong-actor" else "actor"}
+        headers = {"Content-Type": "application/json", "Authorization": "Bearer test"}
+        if failure != "legacy":
+            headers["X-Room-Probe"] = "1"
+        if failure == "duplicate-header":
+            headers["x-room-probe"] = "1"
+        r.conn.request("POST", "/room-property-observation", json.dumps(body), headers)
+        with r.conn.getresponse() as response:
+            assert response.status == (403 if failure == "wrong-actor" else 503)
+            if failure == "closed":
+                assert attempts == ["127.0.0.1", "127.0.0.1"]
+                assert response.getheader("X-Room-Read-Interrupted") == nonce
+                assert response.getheader("Cache-Control") == "no-store"
+                assert response.getheader("Content-Length") == "0"
+                assert response.read() == b""
+            else:
+                assert response.getheader("X-Room-Read-Interrupted") is None
+                assert b"gateway_" not in response.read()
+            if failure == "moved":
+                assert attempts == ["127.0.0.1"]
