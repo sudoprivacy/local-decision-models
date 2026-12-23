@@ -1544,7 +1544,7 @@ def test_scene_single_lamp_child_hint_and_ack_stream(employee_room, monkeypatch,
     if case in ("multi", "at_goal", "draining", "disabled"):
         assert not hints
     else:
-        assert len(hints) == 1 and hints[0][1:] == (runtime.control, 0)
+        assert len(hints) == 1 and hints[0][1:] == (runtime.control, .045)
         if room.writes:
             assert hints[0][0] == room.observe_power[0][0]
     if room.writes:
@@ -1585,7 +1585,7 @@ def test_scene_identity_overlaps_real_recheck_but_cannot_select_a_write(employee
 
     def hint(policy, child, control, delay):
         assert len(claims) == 1 and room.read_count == 1 and not room.writes
-        assert control is runtime.control and delay == 0
+        assert control is runtime.control and delay == .045
         hints.append(child)
 
     def sample():

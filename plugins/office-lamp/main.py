@@ -1987,7 +1987,9 @@ def execute_scene(request, policy, message, text, history, proposal, *, selectio
     control = _identity_control(request, policy, message) if interactive and selection.power_ordinal is not None else None
 
     def prepare_identity(child):
-        _start_identity(policy, child, control, 0)
+        # Let the room service start its own directed discovery first. The
+        # field's independent checks can then overlap node reads and scoring.
+        _start_identity(policy, child, control, .045)
 
     report = room_scene.run(policy, message, proposal, raw=text, read=read,
                             fresh=room_sample_current, score=score, write=write, write_lamps=write_lamps,
