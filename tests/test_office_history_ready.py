@@ -995,7 +995,7 @@ def test_registered_stage_pins_files_and_keeps_launcher_untouched(tmp_path, monk
         history.build_history_launcher(updated, digest)
 
 
-@pytest.mark.parametrize("active", [False, True, "query", "scene"])
+@pytest.mark.parametrize("active", [False, True, "query", "scene", "open"])
 @pytest.mark.parametrize("case", ["valid", "stale_marker", "prior_changed", "reader_changed",
                                   "extra_anchor", "old_launcher", "bad_digest"])
 def test_group_upgrade_keeps_previous_host_and_setting(tmp_path, monkeypatch, case, active):
@@ -1006,7 +1006,10 @@ def test_group_upgrade_keeps_previous_host_and_setting(tmp_path, monkeypatch, ca
 
     old, helper, reader = b"original", b"candidate", b"reader"
     old_id, new_id = sha(old), sha(helper)
-    pins = {False: "REGISTERED", True: "ACTIVE_GROUP", "query": "ACTIVE_QUERY", "scene": "ACTIVE_SCENE"}
+    pins = {
+        False: "REGISTERED", True: "ACTIVE_GROUP", "query": "ACTIVE_QUERY",
+        "scene": "ACTIVE_SCENE", "open": "ACTIVE_OPEN",
+    }
     helper_pin = pins[active] + "_HELPER_SHA"
     monkeypatch.setattr(history, helper_pin, old_id)
     monkeypatch.setattr(history, "GROUP_READ_SHA", sha(reader))
@@ -1251,6 +1254,124 @@ def test_interactive_receipt_preparation_never_reserves_a_session(case, tmp_path
             assert h.submissions == int(prepared or case == "next_during")
             assert h.hits == (2 if case == "ready" else 0)
         finally:
+            owner.close()
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("case", [
+    "ready", "already_active", "held", "no_read", "no_lock", "revoked", "different_session",
+    "cancelled", "changed", "third_turn", "expired", "disconnected", "quick_result", "detached",
+    "replaced_lock", "replaced_history",
+])
+def test_prepare_once_after_an_interactive_query(case, tmp_path, sample):
+    import asyncio
+    import os
+    import time
+    from types import ModuleType
+    from types import SimpleNamespace as Obj
+
+    path = os.environ.get("LDM_OFFICE_GROUP_RECEIPT_SOURCE")
+    if not path:
+        pytest.skip("requires pinned group-capable office source")
+    rc = ModuleType("interactive_query_history")
+    exec(history.build_query_overlay(Path(path).read_bytes()), rc.__dict__)
+    marker = tmp_path / "on"
+    binding = tmp_path / "binding"
+    binding.write_bytes(b"fixture")
+    marker.write_bytes(history.receipt_marker(_PILOT_SCOPE, binding.read_bytes()))
+
+    async def exercise():
+        loop = asyncio.get_running_loop()
+        result = loop.create_future()
+        saver = Obj(codec=Obj(), _office_history_sha=history.CHECKPOINT_SHA)
+        harness = Obj(_checkpointer_instance=Obj(_checkpointer=saver))
+        owner = history.RegisteredHistory(_PILOT_SCOPE, marker, binding, binding.read_bytes())
+        lock = asyncio.Lock()
+        locks = {("desk", "office"): lock} if case != "no_lock" else {}
+        manager = Obj(get_agent=lambda _: harness, office_receipt_history=owner, _thread_execution_locks=locks)
+        auth = Obj(user_id=1, agent_id="desk", thread_id="office", session_key="session", channel_type="dashboard")
+        gateway = Obj(require_session=lambda *_: auth)
+        receipt = rc.DashboardPowerReceipt(manager, gateway, *_PILOT_SCOPE, "request")
+        receipt._allow_queries = True
+        receipt._origin = time.perf_counter_ns() - (5_000_000_000 if case == "expired" else 0)
+        h = saver.codec.office_history
+        serializer, data = sample
+        current = serializer.loads_typed(data)
+        current["channel_values"]["messages"].value[-1].content = "query"
+        new = serializer.dumps_typed(current)
+        task = asyncio.create_task(receipt._open_wait(result))
+
+        async def prepared():
+            while not (h._slot and h._slot[3] is not None):
+                await asyncio.sleep(.01)
+
+        try:
+            fetch(h, *sample)
+            if case == "replaced_history":
+                owner._detach()
+            elif case == "expired":
+                await asyncio.sleep(.3)
+                assert h.wake_receipt is None and not task.done()
+            elif case != "already_active":
+                async with asyncio.timeout(1):
+                    while h.wake_receipt is None:
+                        await asyncio.sleep(.005)
+            async with lock:
+                scope = _PILOT_SCOPE
+                if case == "different_session":
+                    scope = (*scope[:3], "other", scope[-1])
+                rc.DashboardPowerReceipt(manager, gateway, *scope, "query")
+                if case == "replaced_history":
+                    h = saver.codec.office_history
+                if case == "replaced_lock":
+                    locks["desk", "office"] = asyncio.Lock()
+                if case != "no_read":
+                    assert fetch(h, serializer, new) == current
+                if case == "held":
+                    await asyncio.sleep(.42)
+                    assert not h.submissions and not task.done()
+                    result.set_result(True)
+                elif case == "cancelled":
+                    task.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await task
+                    assert not result.done() and not h.submissions
+                    return
+                elif case == "revoked":
+                    marker.unlink()
+                elif case == "disconnected":
+                    auth = None
+                elif case == "detached":
+                    owner.close()
+                elif case == "quick_result":
+                    result.set_result(False)
+            if case in ("ready", "already_active", "changed", "third_turn"):
+                await asyncio.wait_for(prepared(), 2)
+                assert not lock.locked() and not task.done() and h.submissions == 1
+                if case == "third_turn":
+                    async with lock:
+                        rc.DashboardPowerReceipt(manager, gateway, *scope, "later")
+                        fetch(h, *sample)
+                    await asyncio.sleep(.4)
+                    assert h.submissions == 1 and h.hits == 0
+            else:
+                await asyncio.sleep(.47)
+                assert not h.submissions
+            if not result.done():
+                result.set_result(True)
+            await asyncio.wait_for(task, 1)
+            assert not lock.locked()
+            if case in ("ready", "already_active"):
+                a, b = fetch(h, serializer, new), fetch(h, serializer, new)
+                assert a == b == current and a is not b and h.hits == 2
+            elif case == "changed":
+                assert fetch(h, *sample) == serializer.loads_typed(data)
+                assert not h.hits
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
             owner.close()
 
     asyncio.run(exercise())

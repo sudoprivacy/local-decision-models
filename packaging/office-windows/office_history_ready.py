@@ -11,7 +11,7 @@ import asyncio
 import hashlib
 import json
 import time
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from threading import Event, Lock, local
@@ -316,6 +316,7 @@ class PackedHistory(IdleHistory):
     """
 
     _foreground = None
+    followup = wake_receipt = None
     _start_after = PREPARE_DELAY
     _after_ack = 0.0
 
@@ -371,6 +372,11 @@ class PackedHistory(IdleHistory):
             if remaining > 0:
                 timer = loop.call_later(max(remaining, time.get_clock_info("monotonic").resolution), submit)
                 return
+            # A newer checkpoint read can invalidate the captured slot even
+            # without a follow-up on this session. Skip queuing a known miss.
+            with self._lock:
+                if self._generation != generation:
+                    return
             try:
                 loop.run_in_executor(None, self.prepare, available, generation)
                 self.submissions += 1
@@ -649,12 +655,87 @@ class RegisteredHistory(_MarkedHistory):
             # history. An unfinished decode yields even if the graph is busy.
             # Completed copies still require identical bytes and live opt-in.
             self._history.use_when = self._still_registered
-            self._history._foreground = receipt._history_turn = object()
+            history = self._history
+            if not hasattr(history, "_registration"):
+                history._registration = object()
+            receipt._history_registration = history._registration
+            history._foreground = receipt._history_turn = object()
+            # An authenticated dashboard request already holds this lock.
+            # Observe it only. Never acquire it or queue behind the request.
+            locks = getattr(receipt.manager, "_thread_execution_locks", None)
+            lock = locks.get((receipt.agent, receipt.thread)) if type(locks) is dict else None
+            history.followup = None
+            if type(lock) is asyncio.Lock and lock.locked():
+                with history._lock:
+                    generation = history._generation
+                history.followup = lock, generation
+                wake = getattr(history, "wake_receipt", None)
+                if wake is not None:
+                    wake()
 
     def waiting(self, receipt, result, timeout):
-        if self._history is None or self._history._foreground is not getattr(receipt, "_history_turn", None):
+        history = self._history
+        turn = getattr(receipt, "_history_turn", None)
+        if (history is None or turn is None or not self.matches(receipt)
+                or getattr(receipt, "_history_registration", None) is not history._registration):
+            return nullcontext()
+        if getattr(receipt, "_allow_queries", False) is True:
+            return self._interactive(receipt, result, timeout, history, turn)
+        if history._foreground is not turn:
             return nullcontext()
         return super().waiting(receipt, result, timeout)
+
+    @contextmanager
+    def _interactive(self, receipt, result, timeout, history, turn):
+        """Allow one new preparation after a subsequent foreground read finishes."""
+        loop = asyncio.get_running_loop()
+        until = loop.time() + timeout
+        timer = None
+        waiting = super().waiting
+        with ExitStack() as windows:
+            if history._foreground is turn:
+                windows.enter_context(waiting(receipt, result, timeout))
+
+            def check():
+                nonlocal timer
+                timer = None
+                remaining = until - loop.time()
+                if (remaining <= PAIR_DELAY or result.done() or history is not self._history
+                        or history.wake_receipt is not wake or history.followup is None):
+                    return
+                lock, generation = history.followup
+                locks = getattr(receipt.manager, "_thread_execution_locks", None)
+                if type(locks) is not dict or locks.get((receipt.agent, receipt.thread)) is not lock:
+                    return
+                if lock.locked():
+                    wake()
+                    return
+                # A graph read took place during the follow-up. The optional
+                # worker still yields to the next request and the field result.
+                with history._lock:
+                    if history._generation <= generation:
+                        return
+                history.wake_receipt = None
+                try:
+                    windows.enter_context(waiting(receipt, result, remaining))
+                except Exception:
+                    pass  # The original, validated foreground read still runs.
+
+            def wake():
+                nonlocal timer
+                if timer is None and not result.done() and loop.time() + PAIR_DELAY < until:
+                    timer = loop.call_later(PAIR_DELAY, check)
+
+            history.wake_receipt = wake
+            try:
+                if history._foreground is not turn and history.followup is not None:
+                    wake()
+                yield
+            finally:
+                if history.wake_receipt is wake:
+                    history.wake_receipt = None
+                if timer is not None:
+                    timer.cancel()
 
     def _still_registered(self):
         # This runs off the event loop. Never close or detach the owner here.
@@ -964,11 +1045,17 @@ ACTIVE_QUERY_LAUNCHER_SHA = "3983d025b260be996a9106436dfd9b3f987705b4ffadd8992a3
 ACTIVE_QUERY_HELPER_SHA = "57e73c7171055bf7c62ddd6f764a4f5d352341d46b2604621d37e785f2b7e5a0"
 
 
+ACTIVE_OPEN_LAUNCHER_SHA = "463f63bcbca06271d975bed56eb123663b5cf8c0985812c873843cc7c386dc91"
+ACTIVE_OPEN_HELPER_SHA = "da361db6051c60e0411fbd0947f30b43ca0f7ce70a09e3feb347776997fb9d76"
+
+
 ACTIVE_SCENE_LAUNCHER_SHA = "47c95d6e532d0caa9f78b0f5ac59b2c0f7d2fcc00879ce0ee118ed119cb6d473"
 ACTIVE_SCENE_HELPER_SHA = "cc4926f592ef87b405fb88e866924121605beb50088b076863976956ac0c0352"
 
 
 def _active_helper(origin):
+    if origin == ACTIVE_OPEN_LAUNCHER_SHA:
+        return ACTIVE_OPEN_HELPER_SHA
     if origin == ACTIVE_SCENE_LAUNCHER_SHA:
         return ACTIVE_SCENE_HELPER_SHA
     if origin == ACTIVE_QUERY_LAUNCHER_SHA:
@@ -986,7 +1073,7 @@ def build_group_launcher(source, digest):
     previous = _active_helper(origin)
     if (not isinstance(digest, str) or len(digest) != 64
             or digest in (REGISTERED_HELPER_SHA, ACTIVE_GROUP_HELPER_SHA, ACTIVE_QUERY_HELPER_SHA,
-                          ACTIVE_SCENE_HELPER_SHA)
+                          ACTIVE_SCENE_HELPER_SHA, ACTIVE_OPEN_HELPER_SHA)
             or any(ch not in "0123456789abcdef" for ch in digest)):
         raise ValueError("invalid group helper digest")
     replacements = [
