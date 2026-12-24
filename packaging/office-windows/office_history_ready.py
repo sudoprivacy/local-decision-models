@@ -434,6 +434,15 @@ class ReceiptPairHistory(PackedHistory):
     _after_ack = PAIR_AFTER_ACK
     use_when = None
 
+    def prepare_queued(self, idle, generation):
+        """Keep one ready decode and a separate immutable image for the later append."""
+        def queued(base, raw, available):
+            first = _idle_decode(base, raw, available)
+            packed = _pack_messages(first["channel_values"]["messages"], available)
+            return first, packed
+
+        return self._prepare_slot(idle, generation, queued)
+
     def prepare_next(self, idle, generation):
         # The next graph load needs only one seed. No extra pack/unpack and
         # no second copy that could outlive this next live read.
@@ -502,7 +511,12 @@ class ReceiptPairHistory(PackedHistory):
         if self.use_when is not None and not self.use_when():
             raise ValueError("office history setting changed")
         policy, raw, deadline, copies = slot
-        return copies[0], (policy, raw, deadline, copies[1:] or None)
+        item = copies[0]
+        # A queued receipt may have prepared only the first independent object.
+        # Decode the second on use, after the original caller has left the graph.
+        if type(item) is bytes:
+            item = _unpack_messages(raw, item)
+        return item, (policy, raw, deadline, copies[1:] or None)
 
 
 def build_checkpoint_overlay(source: bytes) -> bytes:
@@ -995,6 +1009,38 @@ class RegisteredHistory(_MarkedHistory):
             "message_id": receipt.message, "scene": label, "verified_targets": count,
         })
         receipt._mark("scene_progress")
+        self._prepare_queued_scene(receipt)
+
+    def _prepare_queued_scene(self, receipt):
+        """Prepare the two receipt reads only while an authorized follow-up owns the graph."""
+        if not self._waiting_for_followup(receipt):
+            return
+        history = self._history
+        _, previous = history.followup
+        with history._lock:
+            generation = history._generation
+            if (generation <= previous or history._busy or history._slot is None
+                    or history._slot[3] is not None or getattr(receipt, "_queued_stop", None) is not None):
+                return
+        # No database access or acquisition of the session or thread lock. Only the generation already
+        # read by the foreground may be prepared. A writer can still replace it.
+        current = history._foreground
+        deadline = history._clock() + 0.4
+        stop = receipt._queued_stop = Event()
+
+        def available():
+            return (not stop.is_set() and self._history is history and history._foreground is current
+                    and history._generation == generation and history._clock() < deadline)
+
+        def prepare():
+            try:
+                if available() and self._still_registered() and available():
+                    history.prepare_queued(available, generation)
+            except Exception:
+                pass  # The original foreground read still validates the live bytes.
+
+        asyncio.get_running_loop().run_in_executor(None, prepare)
+        history.submissions += 1
 
     def _still_registered(self):
         # This runs off the event loop. Never close or detach the owner here.
@@ -1093,6 +1139,12 @@ class DashboardPowerReceipt(_OriginalPowerReceipt):
     _allow_queries = False
 
     _scene = None
+    _queued_stop = None
+
+    def _mark(self, phase):
+        if phase == "session_lock" and self._queued_stop is not None:
+            self._queued_stop.set()
+        super()._mark(phase)
 
     def offer(self, message, name, goal, result, *, allow_queries=False, scene=None):
         if self.used:
@@ -1153,6 +1205,8 @@ class DashboardPowerReceipt(_OriginalPowerReceipt):
         finally:
             if notice is not None:
                 notice.cancel()
+            if self._queued_stop is not None:
+                self._queued_stop.set()
         if (getattr(self, "_delta_delivered", False) and not result.cancelled()
                 and result.exception() is None and result.result() is True
                 and hasattr(self._history_owner, "after_delivery")):
@@ -1377,8 +1431,14 @@ ACTIVE_COUNT_HELPER_SHA = "c58ed6eaa84026ae0b9ec75509df9f77dc61e78afe44f5f5fe959
 ACTIVE_COMMITTED_LAUNCHER_SHA = "e7ef9d9a3d03c816ee520cea6ceff7269bead3d6f90a60cc13b37bff0a868366"
 ACTIVE_COMMITTED_HELPER_SHA = "82a8d06c0f88d5a1ce250d01629910c4ef1389d78c62556678b4f0172e4e3a6f"
 
+# Office launcher with post-delivery preparation of the next message seed.
+ACTIVE_NEXT_LAUNCHER_SHA = "1b45569768a6ea4b96b8e2785d4b7522bc7eb1492aa2d257f2d7f52d673d31e1"
+ACTIVE_NEXT_HELPER_SHA = "2b5c9b2d5f060a746f471f3b14a5a15bb233f844d3588f228cdf828bd2fc08ce"
+
 
 def _active_helper(origin):
+    if origin == ACTIVE_NEXT_LAUNCHER_SHA:
+        return ACTIVE_NEXT_HELPER_SHA
     if origin == ACTIVE_COMMITTED_LAUNCHER_SHA:
         return ACTIVE_COMMITTED_HELPER_SHA
     if origin == ACTIVE_COUNT_LAUNCHER_SHA:
@@ -1407,7 +1467,8 @@ def build_group_launcher(source, digest):
     if (not isinstance(digest, str) or len(digest) != 64
             or digest in (REGISTERED_HELPER_SHA, ACTIVE_GROUP_HELPER_SHA, ACTIVE_QUERY_HELPER_SHA,
                           ACTIVE_SCENE_HELPER_SHA, ACTIVE_OPEN_HELPER_SHA, ACTIVE_FOLLOWUP_HELPER_SHA,
-                          ACTIVE_HEAD_HELPER_SHA, ACTIVE_COUNT_HELPER_SHA, ACTIVE_COMMITTED_HELPER_SHA)
+                          ACTIVE_HEAD_HELPER_SHA, ACTIVE_COUNT_HELPER_SHA, ACTIVE_COMMITTED_HELPER_SHA,
+                          ACTIVE_NEXT_HELPER_SHA)
             or any(ch not in "0123456789abcdef" for ch in digest)):
         raise ValueError("invalid group helper digest")
     replacements = [

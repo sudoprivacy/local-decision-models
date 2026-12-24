@@ -1303,7 +1303,7 @@ def test_registered_stage_pins_files_and_keeps_launcher_untouched(tmp_path, monk
         history.build_history_launcher(updated, digest)
 
 
-@pytest.mark.parametrize("active", [False, True, "query", "scene", "open", "followup", "head", "count", "committed"])
+@pytest.mark.parametrize("active", [False, True, "query", "scene", "open", "followup", "head", "count", "committed", "next"])
 @pytest.mark.parametrize("case", ["valid", "stale_marker", "prior_changed", "reader_changed",
                                   "extra_anchor", "old_launcher", "bad_digest"])
 def test_group_upgrade_keeps_previous_host_and_setting(tmp_path, monkeypatch, case, active):
@@ -1317,7 +1317,7 @@ def test_group_upgrade_keeps_previous_host_and_setting(tmp_path, monkeypatch, ca
     pins = {
         False: "REGISTERED", True: "ACTIVE_GROUP", "query": "ACTIVE_QUERY",
         "scene": "ACTIVE_SCENE", "open": "ACTIVE_OPEN", "followup": "ACTIVE_FOLLOWUP",
-        "head": "ACTIVE_HEAD", "count": "ACTIVE_COUNT", "committed": "ACTIVE_COMMITTED",
+        "head": "ACTIVE_HEAD", "count": "ACTIVE_COUNT", "committed": "ACTIVE_COMMITTED", "next": "ACTIVE_NEXT",
     }
     helper_pin = pins[active] + "_HELPER_SHA"
     monkeypatch.setattr(history, helper_pin, old_id)
@@ -1726,3 +1726,31 @@ def test_prepare_once_after_an_interactive_query(case, tmp_path, sample):
             owner.close()
 
     asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("case", ["changed_bytes", "expired", "revoked", "clear", "decode_error", "ok"])
+def test_queued_second_read_still_validates_the_current_snapshot(sample, monkeypatch, case):
+    now = [0.0]
+    h = history.ReceiptPairHistory("office", clock=lambda: now[0])
+    base, data = sample
+    original = fetch(h, base, data)
+    assert h.prepare_queued(idle, h._generation)
+    cached = fetch(h, base, data)
+    assert cached == original and h.hits == 1
+    cached["channel_values"]["messages"].value[0].additional_kwargs["edited"] = True
+    if case == "changed_bytes":
+        original["channel_values"]["messages"].value[1].content = "updated turn"
+        data = base.dumps_typed(original)
+    elif case == "expired":
+        now[0] = history.MAX_AGE
+    elif case == "revoked":
+        h.use_when = lambda: False
+    elif case == "clear":
+        h.clear()
+    elif case == "decode_error":
+        def broken(*args):
+            raise ValueError("fixture")
+        monkeypatch.setattr(history, "_unpack_messages", broken)
+    assert fetch(h, base, data) == original
+    assert fetch(h, base, data) == original
+    assert h.hits == (2 if case == "ok" else 1)
