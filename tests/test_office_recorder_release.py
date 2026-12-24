@@ -3,10 +3,13 @@
 import sys
 from hashlib import sha256
 from importlib.util import find_spec
+from pathlib import Path
 from types import ModuleType
 
-import office_recorder_release as release
 import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "packaging" / "office-windows"))
+import office_recorder_release as release  # noqa: E402
 
 
 def test_launcher(monkeypatch):
