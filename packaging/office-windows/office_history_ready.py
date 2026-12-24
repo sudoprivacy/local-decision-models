@@ -1298,7 +1298,13 @@ ACTIVE_HEAD_LAUNCHER_SHA = "62155cb8c6a2b9be9a80675b7fc931ec6222fb7ca00f68591e9b
 ACTIVE_HEAD_HELPER_SHA = "12d05c9590013ebd162dd98b5944e63c862be44054f241bbec3ba100b9a71a62"
 
 
+ACTIVE_COUNT_LAUNCHER_SHA = "0c9d581da16343eeb151fc30a99a32eed7e5b61a56bed87369cd549d5fe30274"
+ACTIVE_COUNT_HELPER_SHA = "c58ed6eaa84026ae0b9ec75509df9f77dc61e78afe44f5f5fe959e17abaa0a4b"
+
+
 def _active_helper(origin):
+    if origin == ACTIVE_COUNT_LAUNCHER_SHA:
+        return ACTIVE_COUNT_HELPER_SHA
     if origin == ACTIVE_HEAD_LAUNCHER_SHA:
         return ACTIVE_HEAD_HELPER_SHA
     if origin == ACTIVE_FOLLOWUP_LAUNCHER_SHA:
@@ -1323,7 +1329,7 @@ def build_group_launcher(source, digest):
     if (not isinstance(digest, str) or len(digest) != 64
             or digest in (REGISTERED_HELPER_SHA, ACTIVE_GROUP_HELPER_SHA, ACTIVE_QUERY_HELPER_SHA,
                           ACTIVE_SCENE_HELPER_SHA, ACTIVE_OPEN_HELPER_SHA, ACTIVE_FOLLOWUP_HELPER_SHA,
-                          ACTIVE_HEAD_HELPER_SHA)
+                          ACTIVE_HEAD_HELPER_SHA, ACTIVE_COUNT_HELPER_SHA)
             or any(ch not in "0123456789abcdef" for ch in digest)):
         raise ValueError("invalid group helper digest")
     replacements = [
