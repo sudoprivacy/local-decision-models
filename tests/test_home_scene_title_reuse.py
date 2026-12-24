@@ -226,3 +226,91 @@ def test_title_hint_is_only_for_the_immediate_matching_purpose_post(monkeypatch,
         post(preview.REQUEST_PURPOSE_PREFIX, {}, text)
         assert seen == [(requested, case == "match"), (text, False)]
         assert server.title_hint is None
+
+
+@pytest.mark.parametrize("case", [
+    "hold", "no_reuse", "operate", "read", "unresolved", "delegate", "clarify_scene",
+    "wrong_token", "no_token", "bool_version", "wrong_text", "multiple", "bad_review",
+])
+def test_correlated_title_asks_the_original_questions_inside_only_one_post(monkeypatch, case):
+    import http.client
+    import json
+    from http.server import HTTPServer
+    from threading import Thread
+    from types import SimpleNamespace
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    title = "闭馆"
+    entry = {"id": "after", "name": title, "description": "关灯"}
+    catalog = dict(revision="a" * 64, scenes=[entry])
+    payload = dict(catalog, office_turn="b" * 32, office_title_checks="v1")
+    raw = title
+    if case == "no_token":
+        del payload["office_turn"]
+    elif case == "wrong_token":
+        payload["office_turn"] = "x"
+    elif case == "bool_version":
+        payload["office_title_checks"] = True
+    elif case == "multiple":
+        payload["scenes"] = [entry, {"id": "before", "name": "开馆", "description": "开灯"}]
+    elif case == "wrong_text":
+        raw += "吗"
+    seen = []
+    common = dict(mode="advice", model=preview.MODEL, executed=False, inference_ms=7)
+
+    def first(text, frame):
+        assert text == title and frame == catalog
+        seen.append("catalog")
+        action = case if case in ("delegate", "clarify_scene") else "run_scene"
+        return dict(common, revision=catalog["revision"], action=action,
+                    scene_id=entry["id"] if action == "run_scene" else None)
+
+    def purpose(text, *, scene_title=False):
+        assert text == title and scene_title is (case != "no_reuse")
+        seen.append("purpose")
+        return dict(common, purpose=case if case in ("read", "operate") else "hold", operation="other")
+
+    def review(text, frame):
+        assert text == title and frame == {"revision": catalog["revision"], "scene": entry}
+        seen.append("name")
+        if case == "bad_review":
+            raise RuntimeError("unavailable")
+        return dict(common, purpose="unresolved" if case == "unresolved" else "operate",
+                    scene_id=entry["id"], revision=catalog["revision"])
+
+    with HTTPServer(("127.0.0.1", 0), preview.Handler) as server:
+        server.authorization = b"Bearer test"
+        server.score = SimpleNamespace(args=SimpleNamespace(reuse_title_purpose=case != "no_reuse"),
+                                       registered_scene=first, request_purpose=purpose, review_scene_name=review)
+        server.timeout = 5
+        task = Thread(target=server.handle_request)
+        task.start()
+        conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+        try:
+            messages = [dict(role="system", content=preview.SCENE_CATALOG_PREFIX + json.dumps(payload)),
+                        dict(role="user", content=raw)]
+            conn.request("POST", "/v1/chat/completions", json.dumps(dict(model=preview.MODEL, messages=messages)),
+                         {"Authorization": "Bearer test", "Content-Type": "application/json"})
+            response = conn.getresponse()
+            data = json.loads(response.read())
+        finally:
+            conn.close()
+            task.join(6)
+        assert not task.is_alive() and server.title_hint is None and server.pending_purpose is None
+    if case in ("no_token", "wrong_token", "bool_version", "multiple", "wrong_text"):
+        assert response.status == 400 and seen == []
+    elif case == "bad_review":
+        assert response.status == 503 and seen == ["catalog", "purpose", "name"] and "choices" not in data
+    else:
+        assert response.status == 200
+        reply = json.loads(data["choices"][0]["message"]["content"])
+        if case in ("delegate", "clarify_scene"):
+            assert seen == ["catalog"] and "title_checks" not in reply
+        else:
+            checks = reply["title_checks"]
+            assert checks["office_turn"] == payload["office_turn"] and checks["purpose"]["executed"] is False
+            if case in ("read", "operate"):
+                assert seen == ["catalog", "purpose"] and checks["name_review"] is None
+            else:
+                assert seen == ["catalog", "purpose", "name"]
+                assert checks["name_review"]["purpose"] == ("unresolved" if case == "unresolved" else "operate")

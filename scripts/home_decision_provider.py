@@ -105,11 +105,18 @@ def read_observation(messages, *, transport=None):
 
         catalog = json.loads(frames[0][len(SCENE_CATALOG_PREFIX):])
         _extract_turn(catalog, transport)
+        if transport is not None and isinstance(catalog, dict) and "office_title_checks" in catalog:
+            if not transport.get("office_turn") or catalog.pop("office_title_checks") != "v1":
+                raise ValueError("expected a correlated title request")
+            transport["title_checks"] = True
         if (messages[0].get("role") != "system" or messages[1].get("role") != "user"
                 or not isinstance(catalog, dict) or set(catalog) != {"revision", "scenes"}
                 or not isinstance(catalog["revision"], str) or not re.fullmatch("[0-9a-f]{64}", catalog["revision"])):
             raise ValueError("expected a versioned site scene catalog")
         scene_catalog(catalog["scenes"])
+        if transport and transport.get("title_checks") and (
+                len(catalog["scenes"]) != 1 or messages[1]["content"] != catalog["scenes"][0]["name"]):
+            raise ValueError("title checks require the exact sole registered title")
         return catalog
     if frames[0].startswith(REQUEST_PURPOSE_PREFIX):
         if (messages[0].get("role") != "system" or messages[1].get("role") != "user"
@@ -1279,6 +1286,15 @@ class Scorer:
         }
 
 
+def _title_checks(score, text, catalog, turn, reuse_title):
+    """Run the unchanged follow-up questions for this post only, with no room or device authority."""
+    purpose = score.request_purpose(text, **({"scene_title": True} if reuse_title else {}))
+    review = None
+    if purpose["purpose"] == "hold":
+        review = score.review_scene_name(text, {"revision": catalog["revision"], "scene": catalog["scenes"][0]})
+    return {"office_turn": turn, "purpose": purpose, "name_review": review}
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
@@ -1386,11 +1402,16 @@ class Handler(BaseHTTPRequestHandler):
                 # The next standalone purpose frame has no catalog or turn ID.
                 # This one-use hint can only select a decoder implementation.
                 # Never transfer a score, model decision or device context.
-                if (getattr(getattr(self.server.score, "args", None), "reuse_title_purpose", False)
+                reuse_title = getattr(getattr(self.server.score, "args", None), "reuse_title_purpose", False)
+                if ((reuse_title or transport.get("title_checks"))
                         and result["action"] == "run_scene" and len(observation["scenes"]) == 1
                         and result["scene_id"] == observation["scenes"][0]["id"]
                         and text == observation["scenes"][0]["name"]):
-                    self.server.title_hint = time.monotonic() + 1, hashlib.sha256(text.encode()).digest()
+                    if transport.get("title_checks"):
+                        checks = _title_checks(self.server.score, text, observation, turn, reuse_title)
+                        result = {**result, "title_checks": checks}
+                    elif reuse_title:
+                        self.server.title_hint = time.monotonic() + 1, hashlib.sha256(text.encode()).digest()
             elif observation.get("request_purpose_only") is True:
                 if (title_hint is not None and time.monotonic() < title_hint[0]
                         and hashlib.sha256(text.encode()).digest() == title_hint[1]):
