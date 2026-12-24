@@ -137,13 +137,14 @@ def device(config, *args, run_command=None, preflight_ms=None, records=None):
         if tail.startswith(b"LDM_LAMP_TRACE ") and len(tail) <= 8192:
             try:
                 samples = json.loads(tail.removeprefix(b"LDM_LAMP_TRACE "))
-                # Only a signed baseline can add the three bounded late checks.
+                # Only a signed baseline can add four bounded midpoints and three late checks.
                 signed = (absolute and isinstance(samples, list) and samples and isinstance(samples[0], dict)
                           and samples[0].get("event") == "signed_baseline")
                 limit = 26 if absolute else 25
-                if signed and 26 < len(samples) <= 29:
+                if signed and 26 < len(samples) <= 33:
                     slots = {r["late_slot_ms"] for r in samples[3:] if isinstance(r, dict)
-                             and type(r.get("late_slot_ms")) is int and r["late_slot_ms"] in (2625, 2875, 3125)}
+                             and type(r.get("late_slot_ms")) is int
+                             and r["late_slot_ms"] in (1125, 1375, 1625, 2375, 2625, 2875, 3125)}
                     limit += len(slots)
                 if isinstance(samples, list) and 0 < len(samples) <= limit:
                     if (absolute and isinstance(samples[0], dict) and samples[0].get("event") == "read"

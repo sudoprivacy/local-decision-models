@@ -364,3 +364,21 @@ def test_up_to_three_late_samples_fit_only_the_signed_trace():
     rows[5]["late_slot_ms"] = 2625
     rows[0] = trace()[0]
     assert summarize([json.dumps(rows)])["acknowledged"] == 0
+
+
+@pytest.mark.parametrize("slots", [(1125, 1375), (1125, 1375, 1625, 2375)])
+def test_extra_signed_midpoints_have_a_separate_bounded_trace_budget(slots):
+    rows = trace(change_at=None)
+    rows[0] = dict(event="signed_baseline", power=False, elapsed_ms=30, verify_ms=2)
+    for slot in (*slots, 2625, 2875, 3125):
+        rows.append(dict(event="read", elapsed_ms=rows[2]["elapsed_ms"] + slot + 10, read_ms=10, power=False,
+                         late_slot_ms=slot, readback_ms={"unchanged_ms": 10}))
+    while len(rows) < 29 + len(slots):
+        rows.append(dict(event="read", elapsed_ms=rows[-1]["elapsed_ms"] + 125, read_ms=10, power=False))
+    rows[-1]["power"] = True
+    assert summarize([json.dumps(rows)])["acknowledged"] == 1
+    for invalid in (True, 1125.0, 1250, 1375, 1126):
+        rows[5]["late_slot_ms"] = invalid
+        assert summarize([json.dumps(rows)])["acknowledged"] == 0
+    del rows[5]["late_slot_ms"]
+    assert summarize([json.dumps(rows)])["acknowledged"] == 0

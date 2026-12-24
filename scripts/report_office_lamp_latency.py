@@ -20,9 +20,9 @@ def _sample(raw):
         rows = json.loads(raw)
     except (ValueError, TypeError):
         return None
-    if not isinstance(rows, list) or not 3 <= len(rows) <= 29:
+    if not isinstance(rows, list) or not 3 <= len(rows) <= 33:
         return None
-    # Only signed power can include the early and up to three late checks.
+    # Only signed power can include the four optional midpoints and three late checks.
     if len(rows) >= 26 and (not isinstance(rows[0], dict) or rows[0].get("event") != "signed_baseline"):
         return None
     previous = 0
@@ -54,7 +54,8 @@ def _sample(raw):
         if "late_slot_ms" in row:
             slot = row["late_slot_ms"]
             if (i < 3 or rows[0]["event"] != "signed_baseline" or type(slot) is not int
-                    or slot not in (2625, 2875, 3125) or (late_slots and slot <= late_slots[-1])
+                    or slot not in (1125, 1375, 1625, 2375, 2625, 2875, 3125)
+                    or (late_slots and slot <= late_slots[-1])
                     or not (hint or type(row.get("probe_ms")) is int)):
                 return None
             late_slots.append(slot)
