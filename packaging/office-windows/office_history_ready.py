@@ -1373,8 +1373,14 @@ ACTIVE_HEAD_HELPER_SHA = "12d05c9590013ebd162dd98b5944e63c862be44054f241bbec3ba1
 ACTIVE_COUNT_LAUNCHER_SHA = "0c9d581da16343eeb151fc30a99a32eed7e5b61a56bed87369cd549d5fe30274"
 ACTIVE_COUNT_HELPER_SHA = "c58ed6eaa84026ae0b9ec75509df9f77dc61e78afe44f5f5fe959e17abaa0a4b"
 
+# Office launcher with committed dashboard delivery and empty recall replay.
+ACTIVE_COMMITTED_LAUNCHER_SHA = "e7ef9d9a3d03c816ee520cea6ceff7269bead3d6f90a60cc13b37bff0a868366"
+ACTIVE_COMMITTED_HELPER_SHA = "82a8d06c0f88d5a1ce250d01629910c4ef1389d78c62556678b4f0172e4e3a6f"
+
 
 def _active_helper(origin):
+    if origin == ACTIVE_COMMITTED_LAUNCHER_SHA:
+        return ACTIVE_COMMITTED_HELPER_SHA
     if origin == ACTIVE_COUNT_LAUNCHER_SHA:
         return ACTIVE_COUNT_HELPER_SHA
     if origin == ACTIVE_HEAD_LAUNCHER_SHA:
@@ -1401,7 +1407,7 @@ def build_group_launcher(source, digest):
     if (not isinstance(digest, str) or len(digest) != 64
             or digest in (REGISTERED_HELPER_SHA, ACTIVE_GROUP_HELPER_SHA, ACTIVE_QUERY_HELPER_SHA,
                           ACTIVE_SCENE_HELPER_SHA, ACTIVE_OPEN_HELPER_SHA, ACTIVE_FOLLOWUP_HELPER_SHA,
-                          ACTIVE_HEAD_HELPER_SHA, ACTIVE_COUNT_HELPER_SHA)
+                          ACTIVE_HEAD_HELPER_SHA, ACTIVE_COUNT_HELPER_SHA, ACTIVE_COMMITTED_HELPER_SHA)
             or any(ch not in "0123456789abcdef" for ch in digest)):
         raise ValueError("invalid group helper digest")
     replacements = [
