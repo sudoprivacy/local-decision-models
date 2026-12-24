@@ -634,6 +634,68 @@ def snapshot_store(sample):
         yield saver, h, obj
 
 
+@pytest.mark.parametrize("channels", [["messages", "files"], ("files", "messages")])
+def test_graph_walk_reuses_only_newest_message_seed_and_reads_live_file_writes(snapshot_store, channels):
+    from copy import deepcopy
+
+    from langgraph.checkpoint.serde.jsonplus import _DeltaSnapshot
+
+    saver, h, latest = snapshot_store
+    root = {"id": "00", "channel_values": {"files": _DeltaSnapshot({"a": "start"})}}
+    parent = saver.put(BOUND, root, {}, {})
+    older = deepcopy(latest)
+    older["channel_values"]["messages"].value[-1].content = "old"
+    parent = saver.put(parent, older, {}, {})
+    latest["id"] = "02"
+    parent = saver.put(parent, latest, {}, {})
+    cfg = saver.put(parent, {"id": "03", "channel_values": {}}, {}, {})
+    h.clear()
+
+    def walk():
+        return saver.get_delta_channel_history(config=cfg, channels=channels)
+
+    first = walk()
+    assert first["files"]["seed"] == root["channel_values"]["files"]
+    assert first["messages"]["seed"] == latest["channel_values"]["messages"]
+    assert h.prepare_next(idle, h._generation)
+    saver.put_writes(parent, [("files", {"a": "current"})], "file-edit")
+    saver.put_writes(parent, [("messages", ["new delta"])], "new-message")
+    second = walk()
+    assert h.hits == 1
+    assert second["files"]["writes"] == [("file-edit", "files", {"a": "current"})]
+    assert second["messages"]["writes"] == [("new-message", "messages", ["new delta"])]
+    assert second == walk() and h.hits == 1
+    assert second["messages"]["seed"] == first["messages"]["seed"]
+    assert second["messages"]["seed"] is not first["messages"]["seed"]
+
+
+@pytest.mark.parametrize("cfg, channels", [
+    (BOUND, ["files"]), (BOUND, ["files", "messages", "other"]), (BOUND, ["messages", "messages"]),
+    ({"configurable": {"thread_id": "another"}}, ["messages", "files"]),
+    ({"configurable": {"thread_id": "office", "checkpoint_ns": "child"}}, ["files", "messages"]),
+])
+def test_unrelated_walk_does_not_use_or_displace_next_turn(sample, cfg, channels):
+    h = history.ReceiptPairHistory("office")
+    first = fetch(h, *sample)
+    assert h.prepare_next(idle, h._generation)
+    assert fetch(h, *sample, cfg, channels) == first and h.hits == 0
+    assert fetch(h, *sample, BOUND, ["messages", "files"]) == first and h.hits == 1
+
+
+@pytest.mark.parametrize("factory", FACTORIES)
+def test_checkpoint_with_embedded_file_data_never_prepared(sample, factory):
+    base, data = sample
+    obj = base.loads_typed(data)
+    obj["channel_values"]["files"] = {"example": "contents"}
+    h = factory("office")
+    for channels in (CHANNEL, ["messages", "files"]):
+        assert fetch(h, base, base.dumps_typed(obj), BOUND, channels) == obj
+        assert not h.prepare(idle)
+        if isinstance(h, history.ReceiptPairHistory):
+            assert not h.prepare_next(idle, h._generation)
+        assert h.hits == 0
+
+
 def test_head_snapshot_committed_bytes_make_two_separate_reads(snapshot_store):
     saver, h, obj = snapshot_store
     config = saver.put(BOUND, obj, {}, {})
@@ -645,6 +707,97 @@ def test_head_snapshot_committed_bytes_make_two_separate_reads(snapshot_store):
     first["channel_values"]["messages"].value[0].content = "edited"
     assert saver.get_tuple(BOUND).checkpoint == obj and h.hits == 2
     assert saver.get_tuple(BOUND).checkpoint == obj and h.hits == 2
+
+
+@pytest.mark.parametrize("case", [
+    "ready", "other_session", "no_slot", "already_prepared", "turn_before_timer",
+    "turn_in_queue", "turn_in_decode", "generation", "deadline", "detached", "closed",
+    "expired", "rotated", "late_revocation", "different_bytes", "loop_shutdown",
+])
+def test_idle_after_delivery_only_prepares_one_current_seed(tmp_path, sample, case, monkeypatch):
+    import asyncio
+    from types import SimpleNamespace as Obj
+
+    async def run():
+        path, binding = tmp_path / "flag", tmp_path / "binding"
+        binding.write_bytes(b"local")
+        path.write_bytes(history.receipt_marker(_PILOT_SCOPE, b"local"))
+        owner = history.RegisteredHistory(_PILOT_SCOPE, path, binding, b"local")
+        saver = Obj(codec=Obj(), _office_history_sha=history.CHECKPOINT_SHA)
+        harness = Obj(_checkpointer_instance=Obj(_checkpointer=saver))
+        req = Obj(actor=1, agent="desk", thread="office", session="session", model="model",
+                  manager=Obj(get_agent=lambda _: harness), _session=lambda: True)
+        owner.arm(req)
+        h = saver.codec.office_history
+        now = [0.]
+        h._clock = lambda: now[0]
+        base, data = sample
+        if case != "no_slot":
+            fetch(h, *sample)
+        if case == "already_prepared":
+            assert h.prepare(idle)
+        if case == "other_session":
+            req.session = "unrelated"
+        loop = asyncio.get_running_loop()
+        timers, queue = [], []
+
+        def queue_work(pool, task):
+            if case == "loop_shutdown":
+                raise RuntimeError("closed")
+            queue.append(task)
+
+        def interrupt(*args):
+            h._foreground = object()
+            return decode(*args)
+
+        decode = history._idle_decode
+        with monkeypatch.context() as patch:
+            patch.setattr(loop, "call_later", lambda delay, fn: timers.append((delay, fn)))
+            patch.setattr(loop, "run_in_executor", queue_work)
+            owner.after_delivery(req)
+            if case in ("other_session", "no_slot", "already_prepared"):
+                assert not timers
+                owner.close()
+                return
+            (delay, fire), = timers
+            now[0] = delay
+            assert 0 < delay < 1
+            if case == "turn_before_timer":
+                h._foreground = object()
+            if case == "closed":
+                owner.close()
+            fire()
+            if case in ("turn_before_timer", "closed", "loop_shutdown"):
+                assert not queue
+            else:
+                task, = queue
+                if case == "turn_in_queue":
+                    h._foreground = object()
+                elif case == "turn_in_decode":
+                    patch.setattr(history, "_idle_decode", interrupt)
+                elif case == "generation":
+                    fetch(h, *sample)
+                elif case == "deadline":
+                    now[0] = 1.01
+                elif case == "detached":
+                    saver.codec.office_history = None
+                elif case == "rotated":
+                    binding.write_bytes(b"changed")
+                task()
+                if case == "late_revocation":
+                    path.unlink()
+                elif case == "expired":
+                    now[0] = history.MAX_AGE
+                elif case == "different_bytes":
+                    data = data[0], data[1].replace(b"xxxx", b"zzzz")
+        expected = base.loads_typed(data)
+        value = fetch(h, base, data)
+        assert value == expected and h.hits == int(case == "ready")
+        value["channel_values"]["messages"].value[0].content = "changed"
+        assert fetch(h, base, data) == expected and h.hits == int(case == "ready")
+        owner.close()
+
+    asyncio.run(run())
 
 
 def test_head_snapshot_available_to_next_delta_read(snapshot_store):
@@ -1234,6 +1387,48 @@ def test_group_pin_does_not_enable_the_previous_module(monkeypatch):
     assert b"self._history_owner.waiting" in history.build_receipt_overlay(body, group=True)
     with pytest.raises(ValueError, match="unverified"):
         history.build_receipt_overlay(body + b"\n", group=True)
+
+@pytest.mark.parametrize("outcome", ["ok", "false", "cancelled", "exception", "reload", "shutdown"])
+def test_next_load_runs_only_after_verified_delivery(monkeypatch, outcome):
+    import asyncio
+    import os
+    from types import ModuleType, SimpleNamespace
+    from unittest.mock import Mock
+
+    path = os.environ.get("LDM_OFFICE_GROUP_RECEIPT_SOURCE")
+    if not path:
+        pytest.skip("requires pinned group-capable office source")
+    rc = ModuleType("verified_delivery")
+    exec(history.build_query_overlay(Path(path).read_bytes()), rc.__dict__)
+
+    async def run():
+        result = asyncio.get_running_loop().create_future()
+        if outcome == "cancelled":
+            result.cancel()
+        elif outcome == "exception":
+            result.set_exception(ValueError("unknown result"))
+        else:
+            result.set_result(outcome != "false")
+        completed = []
+
+        async def deliver(self, *args):
+            assert not seen.called
+            self._delta_delivered = outcome != "reload"
+            completed.append(True)
+
+        monkeypatch.setattr(rc._OriginalPowerReceipt, "_complete", deliver)
+        seen = Mock(side_effect=RuntimeError("closed") if outcome == "shutdown" else None)
+        item = object.__new__(rc.DashboardPowerReceipt)
+        item._history_owner = SimpleNamespace(after_delivery=seen)
+        await item._complete("desk", True, result, "key")
+        assert completed == [True]
+        if outcome in ("ok", "shutdown"):
+            seen.assert_called_once_with(item)
+        else:
+            seen.assert_not_called()
+
+    asyncio.run(run())
+
 
 @pytest.mark.parametrize("support,verified", [(True, True), (True, False), (False, True)])
 @pytest.mark.parametrize("scene", [None, ("下班离场", 15)])

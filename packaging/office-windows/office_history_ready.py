@@ -1,7 +1,7 @@
 """Optional preparation of an office message snapshot.
 
 Only for the dedicated, registered office conversation. The owner may prepare
-a previously read or committed snapshot while waiting for a verified device result.
+a previously read or committed snapshot during verification or after delivery.
 The owner must clear on idle expiry, unbinding and shutdown.
 The saver still reads the current row and validates external fields on every
 request. No message reducer, final history, hardware reading or action is cached.
@@ -61,7 +61,8 @@ def _plain_messages(raw, idle):
         raise ValueError("unsupported snapshot extension")
 
     doc = ormsgpack.unpackb(raw, ext_hook=check)
-    return count == 1 and doc["channel_values"]["messages"] is snapshot
+    channels = doc["channel_values"]
+    return count == 1 and channels["messages"] is snapshot and "files" not in channels
 
 
 def _idle_decode(base, raw, idle):
@@ -114,6 +115,8 @@ class _Read:
 class IdleHistory:
     """Scope a single slot to a successful read of one thread's root message channel."""
 
+    _allow_files_walk = False
+
     def __init__(self, thread, *, clock=time.monotonic):
         if type(thread) is not str or not thread.strip():
             raise ValueError("missing office thread")
@@ -141,7 +144,11 @@ class IdleHistory:
             if (
                 key.get("thread_id") != self._thread
                 or key.get("checkpoint_ns", "") != ""
-                or channels not in (["messages"], ("messages",))
+                or not (
+                    channels in (["messages"], ("messages",))
+                    or (self._allow_files_walk and type(channels) in (list, tuple)
+                        and tuple(channels) in (("messages", "files"), ("files", "messages")))
+                )
             ):
                 yield
                 return
@@ -171,6 +178,9 @@ class IdleHistory:
         kind, raw = data
         if (
             state is None
+            # SQLite walks newest first. An older ancestor may still be
+            # needed for files, but cannot replace this read's message seed.
+            or state.pending is not None
             or kind != "msgpack"
             or type(raw) is not bytes
             or not MIN_BYTES <= len(raw) <= MAX_BYTES
@@ -214,6 +224,9 @@ class IdleHistory:
         return result
 
     def prepare(self, idle, expected_generation=None):
+        return self._prepare_slot(idle, expected_generation, self._prepare)
+
+    def _prepare_slot(self, idle, expected_generation, decode):
         """Do optional work outside the lock. A new read always takes priority."""
         with self._lock:
             if expected_generation is not None and self._generation != expected_generation:
@@ -244,7 +257,7 @@ class IdleHistory:
             with self._lock:
                 if generation != self._generation:
                     return False
-            result = self._prepare(base, raw, available)
+            result = decode(base, raw, available)
             if not idle() or self._clock() >= deadline or _policy(base) != policy:
                 return False
             with self._lock:
@@ -414,9 +427,20 @@ class ReceiptPairHistory(PackedHistory):
 
     # Allow the 250 ms check and its response to finish, while retaining a
     # minimum quiet interval after the session lock. Only preparation waits.
+    # The full graph asks the saver for both channels in one walk. Keep
+    # the original query, file seeds and every delta write on the live path.
+    _allow_files_walk = True
     _start_after = PAIR_DELAY
     _after_ack = PAIR_AFTER_ACK
     use_when = None
+
+    def prepare_next(self, idle, generation):
+        # The next graph load needs only one seed. No extra pack/unpack and
+        # no second copy that could outlive this next live read.
+        def one(base, raw, available):
+            return (_idle_decode(base, raw, available),)
+
+        return self._prepare_slot(idle, generation, one)
 
     @contextmanager
     def reading_head(self, config):
@@ -906,6 +930,46 @@ class RegisteredHistory(_MarkedHistory):
                 "agent_name": str(name).strip() if isinstance(name, str) and name.strip() else receipt.agent,
                 "text": text, "office_receipt": delta}
 
+    def after_delivery(self, receipt):
+        """One optional decode after a confirmed, committed dashboard push.
+
+        Only use the existing slot. No database access, refill, renewal, or
+        follow-up action. The timer never retains the receipt or its session.
+        """
+        history = self._history
+        turn = getattr(receipt, "_history_turn", None)
+        if (not isinstance(history, ReceiptPairHistory) or not self.matches(receipt)
+                or turn is None or turn is not history._foreground
+                or getattr(receipt, "_history_registration", None) is not history._registration):
+            return
+        with history._lock:
+            if history._busy or history._slot is None or history._slot[3] is not None:
+                return
+            generation = history._generation
+            deadline = min(history._slot[2], history._clock() + 1.0)
+        loop = asyncio.get_running_loop()
+
+        def idle():
+            return (self._history is history and history._foreground is turn
+                    and history._generation == generation and history._clock() < deadline
+                    and getattr(self._codec, "office_history", None) is history)
+
+        def prepare():
+            try:
+                if idle() and self._still_registered() and idle():
+                    history.prepare_next(idle, generation)
+            except Exception:
+                pass  # A missing binding or a decoder failure leaves the live path intact.
+
+        def submit():
+            if idle():
+                try:
+                    loop.run_in_executor(None, prepare)
+                except RuntimeError:
+                    pass  # Loop shutdown.
+
+        loop.call_later(0.200, submit)
+
     async def scene_progress(self, receipt):
         """A transient owner-only measurement. Do not append or refresh chat here."""
         from octop.infra.agents.dashboard_read import _authorized
@@ -1015,7 +1079,8 @@ def build_query_overlay(source: bytes) -> bytes:
             if frame is None:
                 await self.gateway.notify_dashboard_push(session, self.agent, text)
             else:
-                await self.gateway.ws_hub.push_to_user(self.actor, frame)""").encode()
+                await self.gateway.ws_hub.push_to_user(self.actor, frame)
+                self._delta_delivered = True""").encode()
     # The public name is resolved by the dashboard at construction time.
     # Preserve the whole authenticated offer and final delivery path. The
     # opt-in only changes when the delivery joins the ordinary session queue.
@@ -1088,6 +1153,13 @@ class DashboardPowerReceipt(_OriginalPowerReceipt):
         finally:
             if notice is not None:
                 notice.cancel()
+        if (getattr(self, "_delta_delivered", False) and not result.cancelled()
+                and result.exception() is None and result.result() is True
+                and hasattr(self._history_owner, "after_delivery")):
+            try:
+                self._history_owner.after_delivery(self)
+            except Exception as exc:
+                logger.debug("History preparation unavailable (%s)", type(exc).__name__)
 
     async def _progress_if_busy(self):
         # A short uncontended handoff needs only the normal durable receipt.

@@ -167,6 +167,7 @@ def test_delivery_pushes_once_only_after_commit(monkeypatch, tmp_path, case):
             else:
                 await item._deliver(TEXT)
             harness.aappend_messages.assert_awaited_once()
+            assert getattr(item, "_delta_delivered", False) is (case == "ready")
             if case == "ready":
                 gw.ws_hub.push_to_user.assert_awaited_once()
                 actor, frame = gw.ws_hub.push_to_user.await_args.args
