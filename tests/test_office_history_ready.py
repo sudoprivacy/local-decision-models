@@ -949,6 +949,70 @@ def test_pair_cancel_during_second_copy_discards_both(sample, monkeypatch):
     assert fetch(h, base, data) == expected and h.hits == 0
 
 
+@pytest.mark.parametrize("case", ["live", "cleared", "changed", "expired", "detached", "used", "decode_failed"])
+def test_registered_read_can_race_expansion_without_republishing_old_objects(sample, monkeypatch, case):
+    clock = [0.0]
+    enabled = [True]
+    h = history.ReceiptPairHistory("office", clock=lambda: clock[0])
+    h.use_when = lambda: enabled[0]
+    base, data = sample
+    expected = fetch(h, base, data)
+    expanding, release = Event(), Event()
+    unpack = history._unpack_messages
+
+    def hold(raw, packed, available=None):
+        if available is None:
+            if case == "decode_failed":
+                raise ValueError("damaged private copy")
+            return unpack(raw, packed)
+        expanding.set()
+        assert release.wait(3)
+        # Finish even if the live reader consumed the seed in the meantime.
+        return unpack(raw, packed)
+
+    monkeypatch.setattr(history, "_unpack_messages", hold)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        task = pool.submit(h.prepare, idle)
+        try:
+            assert expanding.wait(3)
+            if case == "cleared":
+                h.clear()
+            elif case == "detached":
+                enabled[0] = False
+            elif case == "expired":
+                clock[0] = history.MAX_AGE
+            elif case == "changed":
+                data = data[0], data[1].replace(b"xxxx", b"yyyy")
+                assert base.loads_typed(data) != expected
+            first = fetch(h, base, data)
+            assert first == base.loads_typed(data)
+            first["channel_values"]["messages"].value[-1].content = "local edit"
+            if case == "used":
+                assert fetch(h, base, data) == expected and h.hits == 2
+        finally:
+            release.set()
+        assert task.result(timeout=3)
+    assert fetch(h, base, data) == base.loads_typed(data)
+    assert fetch(h, base, data) == base.loads_typed(data)
+    assert h.hits == {"live": 2, "used": 2, "decode_failed": 1}.get(case, 0)
+
+
+def test_registered_pair_does_not_unpack_on_live_path_when_preparation_finishes(sample, monkeypatch):
+    h = history.ReceiptPairHistory("office")
+    h.use_when = idle
+    expected = fetch(h, *sample)
+    assert h.prepare(idle)
+
+    def unexpected(*args):
+        pytest.fail("finished pair should be usable without another decode")
+
+    monkeypatch.setattr(history, "_unpack_messages", unexpected)
+    first = fetch(h, *sample)
+    first.clear()
+    assert fetch(h, *sample) == expected and h.hits == 2
+    assert fetch(h, *sample) == expected and h.hits == 2
+
+
 @pytest.mark.parametrize("item", ["actor", "agent", "thread", "session", "model"])
 def test_receipt_never_arms_a_different_owner(item):
     from types import SimpleNamespace
@@ -1303,7 +1367,9 @@ def test_registered_stage_pins_files_and_keeps_launcher_untouched(tmp_path, monk
         history.build_history_launcher(updated, digest)
 
 
-@pytest.mark.parametrize("active", [False, True, "query", "scene", "open", "followup", "head", "count", "committed"])
+@pytest.mark.parametrize("active", [
+    False, True, "query", "scene", "open", "followup", "head", "count", "committed", "text",
+])
 @pytest.mark.parametrize("case", ["valid", "stale_marker", "prior_changed", "reader_changed",
                                   "extra_anchor", "old_launcher", "bad_digest"])
 def test_group_upgrade_keeps_previous_host_and_setting(tmp_path, monkeypatch, case, active):
@@ -1318,6 +1384,7 @@ def test_group_upgrade_keeps_previous_host_and_setting(tmp_path, monkeypatch, ca
         False: "REGISTERED", True: "ACTIVE_GROUP", "query": "ACTIVE_QUERY",
         "scene": "ACTIVE_SCENE", "open": "ACTIVE_OPEN", "followup": "ACTIVE_FOLLOWUP",
         "head": "ACTIVE_HEAD", "count": "ACTIVE_COUNT", "committed": "ACTIVE_COMMITTED",
+        "text": "ACTIVE_TEXT",
     }
     helper_pin = pins[active] + "_HELPER_SHA"
     monkeypatch.setattr(history, helper_pin, old_id)
@@ -1726,3 +1793,68 @@ def test_prepare_once_after_an_interactive_query(case, tmp_path, sample):
             owner.close()
 
     asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("case", ["changed_bytes", "expired", "revoked", "clear", "decode_error", "during_decode", "ok"])
+def test_queued_second_read_still_validates_the_current_snapshot(sample, monkeypatch, case):
+    now = [0.0]
+    h = history.ReceiptPairHistory("office", clock=lambda: now[0])
+    base, data = sample
+    original = fetch(h, base, data)
+    h.use_when = idle
+    # The active follow-up gets priority over expansion of a second copy.
+    monkeypatch.setattr(h, "_after_publish", lambda *_: pytest.fail("unexpected eager expansion"))
+    assert h.prepare_queued(idle, h._generation)
+    assert isinstance(h._slot[3][1], history._PackedAppend)
+    cached = fetch(h, base, data)
+    assert cached == original and h.hits == 1
+    cached["channel_values"]["messages"].value[0].additional_kwargs["edited"] = True
+    if case == "changed_bytes":
+        original["channel_values"]["messages"].value[1].content = "updated turn"
+        data = base.dumps_typed(original)
+    elif case == "expired":
+        now[0] = history.MAX_AGE
+    elif case == "revoked":
+        h.use_when = lambda: False
+    elif case == "clear":
+        h.clear()
+    elif case == "during_decode":
+        unpack = history._unpack_messages
+
+        def withdraw(*args):
+            h.use_when = lambda: False
+            return unpack(*args)
+
+        monkeypatch.setattr(history, "_unpack_messages", withdraw)
+    elif case == "decode_error":
+        def broken(*args):
+            raise ValueError("fixture")
+        monkeypatch.setattr(history, "_unpack_messages", broken)
+    assert fetch(h, base, data) == original
+    assert fetch(h, base, data) == original
+    assert h.hits == (2 if case == "ok" else 1)
+
+
+@pytest.mark.parametrize("case", ["nested", "unknown", "non_message", "interrupted", "same_bytes"])
+def test_receipt_packing_accepts_only_the_original_top_level_rows(sample, case):
+    import ormsgpack
+    from langchain_core.messages import AIMessage, HumanMessage
+
+    seed = sample[0].loads_typed(sample[1])["channel_values"]["messages"]
+    values = seed.value
+    if case == "same_bytes":
+        values[0].additional_kwargs.update({"items": [{"text": "test"}]})
+        expected = ormsgpack.packb([
+            [int(type(msg) is AIMessage), msg.__dict__, msg.__pydantic_extra__, list(msg.__pydantic_fields_set__)]
+            for msg in values
+        ])
+        assert history._pack_messages(seed, idle) == expected
+        return
+    if case == "nested":
+        values[0].additional_kwargs["nested"] = HumanMessage(content="not a row")
+    elif case == "unknown":
+        values[0].additional_kwargs["unknown"] = object()
+    elif case == "non_message":
+        values.append({"content": "skip"})
+    with pytest.raises((TypeError, ValueError, InterruptedError)):
+        history._pack_messages(seed, lambda: case != "interrupted")

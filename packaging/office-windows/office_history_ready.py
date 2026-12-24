@@ -226,7 +226,7 @@ class IdleHistory:
     def prepare(self, idle, expected_generation=None):
         return self._prepare_slot(idle, expected_generation, self._prepare)
 
-    def _prepare_slot(self, idle, expected_generation, decode):
+    def _prepare_slot(self, idle, expected_generation, decode, *, expand=True):
         """Do optional work outside the lock. A new read always takes priority."""
         with self._lock:
             if expected_generation is not None and self._generation != expected_generation:
@@ -263,14 +263,19 @@ class IdleHistory:
             with self._lock:
                 if generation != self._generation:
                     return False
-                self._slot = policy, raw, deadline, result
-                return True
+                self._slot = published = policy, raw, deadline, result
+            if expand:
+                self._after_publish(published, available)
+            return True
         except Exception:
             # Only speculative work is optional. Real read errors propagate.
             return False
         finally:
             with self._lock:
                 self._busy = False
+
+    def _after_publish(self, slot, available):
+        pass
 
 
 def _pack_messages(snapshot, available):
@@ -280,17 +285,27 @@ def _pack_messages(snapshot, available):
 
     if type(snapshot.value) is not list or not 0 < len(snapshot.value) <= 4096:
         raise ValueError("unexpected snapshot size")
-    rows = []
-    for message in snapshot.value:
+    # Encode one row at a time. Retaining thousands of temporary row lists
+    # during a follow-up can trigger collections on the foreground path.
+    messages = snapshot.value
+    index = 0
+
+    def row(message):
+        nonlocal index
         if not available():
             raise InterruptedError
-        if type(message) not in (HumanMessage, AIMessage) or message.__pydantic_private__ is not None:
+        if (index >= len(messages) or messages[index] is not message
+                or type(message) not in (HumanMessage, AIMessage) or message.__pydantic_private__ is not None):
             raise ValueError("unsupported message state")
-        rows.append([
+        index += 1
+        return [
             int(type(message) is AIMessage), message.__dict__, message.__pydantic_extra__,
             list(message.__pydantic_fields_set__),
-        ])
-    packed = ormsgpack.packb(rows)
+        ]
+
+    packed = ormsgpack.packb(messages, default=row)
+    if index != len(messages):
+        raise ValueError("unexpected message encoding")
     if len(packed) > MAX_BYTES:
         raise ValueError("oversize message state")
     return packed
@@ -417,6 +432,13 @@ class PackedHistory(IdleHistory):
         return _unpack_messages(raw, packed), slot
 
 
+@dataclass(frozen=True)
+class _PackedAppend:
+    """A second independent copy, serialized until a reader or the idle worker needs it."""
+
+    packed: bytes
+
+
 class ReceiptPairHistory(PackedHistory):
     """Prepare two independent, single-use decodes while awaiting verification.
 
@@ -433,6 +455,10 @@ class ReceiptPairHistory(PackedHistory):
     _start_after = PAIR_DELAY
     _after_ack = PAIR_AFTER_ACK
     use_when = None
+
+    def prepare_queued(self, idle, generation):
+        # Avoid building a second mutable transcript while a query is still live.
+        return self._prepare_slot(idle, generation, self._prepare, expand=False)
 
     def prepare_next(self, idle, generation):
         # The next graph load needs only one seed. No extra pack/unpack and
@@ -493,8 +519,31 @@ class ReceiptPairHistory(PackedHistory):
         packed = _pack_messages(first["channel_values"]["messages"], available)
         if not available():
             raise InterruptedError
+        if self.use_when is not None:
+            return first, _PackedAppend(packed)
         second = _unpack_messages(raw, packed, available)
         return first, second
+
+    def _after_publish(self, slot, available):
+        # An authenticated reader can take the finished pair immediately.
+        # The worker only touches immutable bytes. The first mutable copy
+        # belongs to the reader as soon as it takes the slot.
+        policy, raw, deadline, copies = slot
+        if len(copies) != 2 or type(copies[1]) is not _PackedAppend:
+            return
+        try:
+            if not available():
+                return
+            expanded = _unpack_messages(raw, copies[1].packed, available)
+            if not available() or _policy(policy[0]) != policy:
+                return
+            with self._lock:
+                if self._slot is slot and self._clock() < deadline:
+                    self._slot = policy, raw, deadline, (copies[0], expanded)
+        except Exception:
+            # A packed copy is usable without this optional expansion.
+            # decode() still falls back to the original loader on any miss.
+            return
 
     def _take(self, slot):
         # An interactive query may use a matching copy before the receipt
@@ -502,7 +551,12 @@ class ReceiptPairHistory(PackedHistory):
         if self.use_when is not None and not self.use_when():
             raise ValueError("office history setting changed")
         policy, raw, deadline, copies = slot
-        return copies[0], (policy, raw, deadline, copies[1:] or None)
+        value = copies[0]
+        if type(value) is _PackedAppend:
+            value = _unpack_messages(raw, value.packed)
+            if self.use_when is None or not self.use_when():
+                raise ValueError("office history setting changed")
+        return value, (policy, raw, deadline, copies[1:] or None)
 
 
 def build_checkpoint_overlay(source: bytes) -> bytes:
@@ -995,6 +1049,38 @@ class RegisteredHistory(_MarkedHistory):
             "message_id": receipt.message, "scene": label, "verified_targets": count,
         })
         receipt._mark("scene_progress")
+        self._prepare_queued_scene(receipt)
+
+    def _prepare_queued_scene(self, receipt):
+        """Prepare the two receipt reads only while an authorized follow-up owns the graph."""
+        if not self._waiting_for_followup(receipt):
+            return
+        history = self._history
+        _, previous = history.followup
+        with history._lock:
+            generation = history._generation
+            if (generation <= previous or history._busy or history._slot is None
+                    or history._slot[3] is not None or getattr(receipt, "_queued_stop", None) is not None):
+                return
+        # No database access or acquisition of the session or thread lock. Only the generation already
+        # read by the foreground may be prepared. A writer can still replace it.
+        current = history._foreground
+        deadline = history._clock() + 0.4
+        stop = receipt._queued_stop = Event()
+
+        def available():
+            return (not stop.is_set() and self._history is history and history._foreground is current
+                    and history._generation == generation and history._clock() < deadline)
+
+        def prepare():
+            try:
+                if available() and self._still_registered() and available():
+                    history.prepare_queued(available, generation)
+            except Exception:
+                pass  # The original foreground read still validates the live bytes.
+
+        asyncio.get_running_loop().run_in_executor(None, prepare)
+        history.submissions += 1
 
     def _still_registered(self):
         # This runs off the event loop. Never close or detach the owner here.
@@ -1093,6 +1179,12 @@ class DashboardPowerReceipt(_OriginalPowerReceipt):
     _allow_queries = False
 
     _scene = None
+    _queued_stop = None
+
+    def _mark(self, phase):
+        if phase == "session_lock" and self._queued_stop is not None:
+            self._queued_stop.set()
+        super()._mark(phase)
 
     def offer(self, message, name, goal, result, *, allow_queries=False, scene=None):
         if self.used:
@@ -1153,6 +1245,8 @@ class DashboardPowerReceipt(_OriginalPowerReceipt):
         finally:
             if notice is not None:
                 notice.cancel()
+            if self._queued_stop is not None:
+                self._queued_stop.set()
         if (getattr(self, "_delta_delivered", False) and not result.cancelled()
                 and result.exception() is None and result.result() is True
                 and hasattr(self._history_owner, "after_delivery")):
@@ -1377,8 +1471,14 @@ ACTIVE_COUNT_HELPER_SHA = "c58ed6eaa84026ae0b9ec75509df9f77dc61e78afe44f5f5fe959
 ACTIVE_COMMITTED_LAUNCHER_SHA = "e7ef9d9a3d03c816ee520cea6ceff7269bead3d6f90a60cc13b37bff0a868366"
 ACTIVE_COMMITTED_HELPER_SHA = "82a8d06c0f88d5a1ce250d01629910c4ef1389d78c62556678b4f0172e4e3a6f"
 
+# The text-only message optimization uses the registered history pair unchanged.
+ACTIVE_TEXT_LAUNCHER_SHA = "4c11d713ef0b0ee081cdb754b272a92ee54390ada10986bbbc7b219c973fb105"
+ACTIVE_TEXT_HELPER_SHA = "2b5c9b2d5f060a746f471f3b14a5a15bb233f844d3588f228cdf828bd2fc08ce"
+
 
 def _active_helper(origin):
+    if origin == ACTIVE_TEXT_LAUNCHER_SHA:
+        return ACTIVE_TEXT_HELPER_SHA
     if origin == ACTIVE_COMMITTED_LAUNCHER_SHA:
         return ACTIVE_COMMITTED_HELPER_SHA
     if origin == ACTIVE_COUNT_LAUNCHER_SHA:
@@ -1407,7 +1507,8 @@ def build_group_launcher(source, digest):
     if (not isinstance(digest, str) or len(digest) != 64
             or digest in (REGISTERED_HELPER_SHA, ACTIVE_GROUP_HELPER_SHA, ACTIVE_QUERY_HELPER_SHA,
                           ACTIVE_SCENE_HELPER_SHA, ACTIVE_OPEN_HELPER_SHA, ACTIVE_FOLLOWUP_HELPER_SHA,
-                          ACTIVE_HEAD_HELPER_SHA, ACTIVE_COUNT_HELPER_SHA, ACTIVE_COMMITTED_HELPER_SHA)
+                          ACTIVE_HEAD_HELPER_SHA, ACTIVE_COUNT_HELPER_SHA, ACTIVE_COMMITTED_HELPER_SHA,
+                          ACTIVE_TEXT_HELPER_SHA)
             or any(ch not in "0123456789abcdef" for ch in digest)):
         raise ValueError("invalid group helper digest")
     replacements = [
