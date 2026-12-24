@@ -19,6 +19,159 @@ def idle():
     return True
 
 
+@pytest.mark.parametrize("case", [
+    "ok", "no_snapshot", "no_observation", "cancelled", "error", "interrupted",
+    "tool", "worker_error", "early_stop", "optional_error", "missing_hook",
+])
+def test_observed_answer_only_when_stream_drains(case):
+    import asyncio
+    import os
+    from types import ModuleType, SimpleNamespace
+
+    path = os.environ.get("LDM_OFFICE_GROUP_RECEIPT_SOURCE")
+    if not path:
+        pytest.skip("requires pinned office dashboard source")
+    source = Path(path).with_name("dashboard_read.py").read_bytes()
+    with pytest.raises(ValueError, match="unverified"):
+        history.build_notice_overlay(source + b" ")
+    mod = ModuleType("query_test_reader")
+    exec(history.build_notice_overlay(source), mod.__dict__)
+
+    async def run():
+        seen = []
+
+        def completed(receipt):
+            seen.append(receipt)
+            if case == "optional_error":
+                raise ValueError("optional step failed")
+
+        notice = mod.DashboardReadNotice()
+        notice.enabled = True
+        owner = None if case == "missing_hook" else SimpleNamespace(after_query=completed)
+        notice.power = SimpleNamespace(_history_owner=owner)
+        signal = asyncio.Event()
+        notice._cancel = signal
+        tail = {"error": "error", "interrupted": "hitl_required", "tool": "tool_call_chunk"}.get(case, "token")
+        snapshot = {"type": "state_snapshot", "data": {"messages": []}}
+        chunk = {"type": tail}
+
+        async def source():
+            if case != "no_observation":
+                assert notice._signal()
+            yield chunk
+            if case != "no_snapshot":
+                yield snapshot
+            if case == "cancelled":
+                signal.set()
+            if case == "worker_error":
+                raise ValueError("failed stream")
+
+        received = []
+
+        async def consume():
+            async with notice.stream(source()) as stream:
+                async for item in stream:
+                    assert not seen
+                    received.append(item)
+                    if case == "early_stop":
+                        return
+
+        if case == "worker_error":
+            with pytest.raises(ValueError, match="failed stream"):
+                await consume()
+        else:
+            await consume()
+        assert seen == ([notice.power] if case in ("ok", "optional_error") else [])
+        if case not in ("no_snapshot", "early_stop"):
+            assert received[-1] is snapshot and received[-2] is chunk
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("case", [
+    "ok", "deferred_write", "wrong_thread", "previous_receipt", "superseded", "different_lock", "still_busy",
+    "released", "no_read", "revoked", "disconnected", "other_turn", "new_read", "changed_bytes",
+])
+def test_idle_after_ordinary_query(tmp_path, monkeypatch, sample, case):
+    import asyncio
+    from types import SimpleNamespace as Obj
+
+    async def run():
+        binding, marker = tmp_path / "binding", tmp_path / "flag"
+        binding.write_bytes(b"local")
+        marker.write_bytes(history.receipt_marker(_PILOT_SCOPE, b"local"))
+        owner = history.RegisteredHistory(_PILOT_SCOPE, marker, binding, b"local")
+        saver = Obj(codec=Obj(), _office_history_sha=history.CHECKPOINT_SHA)
+        harness = Obj(_checkpointer_instance=Obj(_checkpointer=saver))
+        lock = asyncio.Lock()
+        locks = {("desk", "office"): lock}
+        manager = Obj(get_agent=lambda _: harness, _thread_execution_locks=locks)
+        receipt = Obj(actor=1, agent="desk", thread="office", session="session", model="model", used=False,
+                      manager=manager, message="first", _session=lambda: True)
+        await lock.acquire()
+        owner.arm(receipt)
+        h = saver.codec.office_history
+        if case != "no_read":
+            first = fetch(h, *sample)
+        if case == "deferred_write":
+            receipt.used = True
+        if case == "wrong_thread":
+            receipt.thread = "another"
+        if case == "previous_receipt":
+            h.wake_receipt = lambda: None
+        if case == "superseded":
+            h._foreground = object()
+        if case == "different_lock":
+            locks[("desk", "office")] = asyncio.Lock()
+        if case == "released":
+            lock.release()
+
+        loop = asyncio.get_running_loop()
+        timers, queue = [], []
+        with monkeypatch.context() as p:
+            p.setattr(loop, "call_later", lambda delay, fn: timers.append((delay, fn)))
+            p.setattr(loop, "run_in_executor", lambda pool, work: queue.append(work))
+            owner.after_query(receipt)
+            if case in ("deferred_write", "wrong_thread", "previous_receipt", "superseded",
+                        "different_lock", "released", "no_read"):
+                assert not timers
+                owner.close()
+                return
+            (delay, start), = timers
+            assert 0 < delay < 1 and not queue
+            if case != "still_busy":
+                lock.release()
+            start()
+            if case == "still_busy":
+                assert not queue
+                owner.close()
+                return
+            task, = queue
+            if case == "revoked":
+                binding.write_bytes(b"other")
+            if case == "disconnected":
+                owner.close()
+            if case == "other_turn":
+                h._foreground = object()
+            if case == "new_read":
+                fetch(h, *sample)
+            task()
+        base, data = sample
+        if case == "changed_bytes":
+            other = base.loads_typed(data)
+            other["channel_values"]["messages"].value[0].content = "y" * history.MIN_BYTES
+            data = base.dumps_typed(other)
+        decoded = fetch(h, base, data)
+        assert decoded == base.loads_typed(data)
+        assert decoded is not first
+        assert h.hits == int(case == "ok")
+        fetch(h, base, data)
+        assert h.hits == int(case == "ok")
+        owner.close()
+
+    asyncio.run(run())
+
+
 def test_unrecognized_source_and_missing_binding():
     with pytest.raises(ValueError, match="unverified"):
         history.build_checkpoint_overlay(b"class CompactSqliteSaver: pass")
@@ -1303,7 +1456,9 @@ def test_registered_stage_pins_files_and_keeps_launcher_untouched(tmp_path, monk
         history.build_history_launcher(updated, digest)
 
 
-@pytest.mark.parametrize("active", [False, True, "query", "scene", "open", "followup", "head", "count", "committed"])
+@pytest.mark.parametrize("active", [
+    False, True, "query", "scene", "open", "followup", "head", "count", "committed", "text",
+])
 @pytest.mark.parametrize("case", ["valid", "stale_marker", "prior_changed", "reader_changed",
                                   "extra_anchor", "old_launcher", "bad_digest"])
 def test_group_upgrade_keeps_previous_host_and_setting(tmp_path, monkeypatch, case, active):
@@ -1317,7 +1472,7 @@ def test_group_upgrade_keeps_previous_host_and_setting(tmp_path, monkeypatch, ca
     pins = {
         False: "REGISTERED", True: "ACTIVE_GROUP", "query": "ACTIVE_QUERY",
         "scene": "ACTIVE_SCENE", "open": "ACTIVE_OPEN", "followup": "ACTIVE_FOLLOWUP",
-        "head": "ACTIVE_HEAD", "count": "ACTIVE_COUNT", "committed": "ACTIVE_COMMITTED",
+        "head": "ACTIVE_HEAD", "count": "ACTIVE_COUNT", "committed": "ACTIVE_COMMITTED", "text": "ACTIVE_TEXT",
     }
     helper_pin = pins[active] + "_HELPER_SHA"
     monkeypatch.setattr(history, helper_pin, old_id)

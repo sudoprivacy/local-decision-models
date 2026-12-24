@@ -930,8 +930,27 @@ class RegisteredHistory(_MarkedHistory):
                 "agent_name": str(name).strip() if isinstance(name, str) and name.strip() else receipt.agent,
                 "text": text, "office_receipt": delta}
 
+    def after_query(self, receipt):
+        """A drained foreground answer without a deferred device receipt."""
+        history = self._history
+        if (getattr(receipt, "used", None) is not False or not self.matches(receipt)
+                or not isinstance(history, ReceiptPairHistory)
+                or getattr(history, "wake_receipt", None) is not None
+                or not getattr(history, "followup", None)):
+            return
+        lock, generation = history.followup
+        locks = receipt.manager._thread_execution_locks
+        if (locks.get((receipt.agent, receipt.thread)) is not lock or not lock.locked()
+                or history._generation <= generation):
+            return
+        self._prepare_next_turn(receipt, releasing=lock)
+
     def after_delivery(self, receipt):
-        """One optional decode after a confirmed, committed dashboard push.
+        """Only a confirmed, committed dashboard push may use this path."""
+        self._prepare_next_turn(receipt)
+
+    def _prepare_next_turn(self, receipt, *, releasing=None):
+        """One optional decode when the foreground turn has finished.
 
         Only use the existing slot. No database access, refill, renewal, or
         follow-up action. The timer never retains the receipt or its session.
@@ -952,6 +971,7 @@ class RegisteredHistory(_MarkedHistory):
         def idle():
             return (self._history is history and history._foreground is turn
                     and history._generation == generation and history._clock() < deadline
+                    and (releasing is None or not releasing.locked())
                     and getattr(self._codec, "office_history", None) is history)
 
         def prepare():
@@ -1190,8 +1210,51 @@ class DashboardPowerReceipt(_OriginalPowerReceipt):
     return body
 
 
+def build_notice_overlay(source: bytes) -> bytes:
+    """Offer the current seed only after a matching, fully consumed dashboard stream."""
+    if hashlib.sha256(source).hexdigest() != GROUP_READ_SHA:
+        raise ValueError("unverified office dashboard reader")
+    text = source.decode("utf-8")
+    changes = (
+        ("        async def events() -> AsyncIterator[Any]:", """
+        async def events() -> AsyncIterator[Any]:
+            observed = finished = failed = False"""),
+        ("                if item is end:\n                    await worker\n                    return", """
+                if item is end:
+                    await worker
+                    if (observed and finished and not failed and self.power is not None
+                            and self._cancel is not None and not self._cancel.is_set()):
+                        try:
+                            owner = getattr(self.power, "_history_owner", None)
+                            if owner is not None:
+                                owner.after_query(self.power)
+                        except Exception as exc:
+                            logger.debug("Next history unavailable (%s)", type(exc).__name__)
+                    return"""),
+        ("""                    yield {
+                        "type": "custom",""", """                    observed = True
+                    yield {
+                        "type": "custom","""),
+        ("                    yield item\n                    advance.set()", """
+                    if isinstance(item, dict):
+                        kind = item.get("type")
+                        if observed and kind == "state_snapshot":
+                            finished = True
+                        if kind in ("error", "hitl_required", "tool_call_chunk", "tool_result"):
+                            failed = True
+                    yield item
+                    advance.set()"""),
+    )
+    for before, after in changes:
+        if text.count(before) != 1:
+            raise ValueError("unexpected dashboard stream layout")
+        text = text.replace(before, after.lstrip("\n"))
+    compile(text, "<office-dashboard-read>", "exec")
+    return text.encode()
+
+
 def pilot_sources(releases, *, group=False):
-    """Rebuild both copies from the versions used by the pinned office launcher."""
+    """Rebuild the copies from the versions used by the pinned office launcher."""
     root = Path(releases)
     inputs = (
         ("moss_memory.storage.backends.sqlite_checkpoint",
@@ -1201,6 +1264,9 @@ def pilot_sources(releases, *, group=False):
          root / (GROUP_HOST if group else "office-projected-read-r2282") / "infra/agents/dashboard_receipt.py",
          build_query_overlay if group else build_receipt_overlay),
     )
+    if group:
+        inputs += (("octop.infra.agents.dashboard_read",
+                    root / GROUP_HOST / "infra/agents/dashboard_read.py", build_notice_overlay),)
     result = {}
     for name, origin, build in inputs:
         if origin.resolve(strict=True) != origin:
@@ -1377,8 +1443,13 @@ ACTIVE_COUNT_HELPER_SHA = "c58ed6eaa84026ae0b9ec75509df9f77dc61e78afe44f5f5fe959
 ACTIVE_COMMITTED_LAUNCHER_SHA = "e7ef9d9a3d03c816ee520cea6ceff7269bead3d6f90a60cc13b37bff0a868366"
 ACTIVE_COMMITTED_HELPER_SHA = "82a8d06c0f88d5a1ce250d01629910c4ef1389d78c62556678b4f0172e4e3a6f"
 
+ACTIVE_TEXT_LAUNCHER_SHA = "4c11d713ef0b0ee081cdb754b272a92ee54390ada10986bbbc7b219c973fb105"
+ACTIVE_TEXT_HELPER_SHA = "2b5c9b2d5f060a746f471f3b14a5a15bb233f844d3588f228cdf828bd2fc08ce"
+
 
 def _active_helper(origin):
+    if origin == ACTIVE_TEXT_LAUNCHER_SHA:
+        return ACTIVE_TEXT_HELPER_SHA
     if origin == ACTIVE_COMMITTED_LAUNCHER_SHA:
         return ACTIVE_COMMITTED_HELPER_SHA
     if origin == ACTIVE_COUNT_LAUNCHER_SHA:
@@ -1407,7 +1478,8 @@ def build_group_launcher(source, digest):
     if (not isinstance(digest, str) or len(digest) != 64
             or digest in (REGISTERED_HELPER_SHA, ACTIVE_GROUP_HELPER_SHA, ACTIVE_QUERY_HELPER_SHA,
                           ACTIVE_SCENE_HELPER_SHA, ACTIVE_OPEN_HELPER_SHA, ACTIVE_FOLLOWUP_HELPER_SHA,
-                          ACTIVE_HEAD_HELPER_SHA, ACTIVE_COUNT_HELPER_SHA, ACTIVE_COMMITTED_HELPER_SHA)
+                          ACTIVE_HEAD_HELPER_SHA, ACTIVE_COUNT_HELPER_SHA, ACTIVE_COMMITTED_HELPER_SHA,
+                          ACTIVE_TEXT_HELPER_SHA)
             or any(ch not in "0123456789abcdef" for ch in digest)):
         raise ValueError("invalid group helper digest")
     replacements = [
