@@ -724,6 +724,53 @@ def _latest_scene_ack(repo, thread, message, followup):
             and repo.head(thread) == end and repo.projection_status(thread) == "ready")
 
 
+def _committed_tail(repo, thread, message, text):
+    """Describe a plain, contiguous journal suffix. Never copy prompts to the notification."""
+    from langchain_core.messages import messages_from_dict
+    from octop.api.routers.chat.serialize import _serialize_history_message
+
+    if repo.projection_status(thread) != "ready":
+        return None
+    rows, _ = repo.page(thread, limit=6)
+    # A preceding durable ID pins the position, including when a question
+    # finishes while the first command is waiting for the gateway.
+    if len(rows) >= 4 and rows[-3].message_id == message:
+        rows = rows[-4:]
+    if len(rows) not in (4, 6) or rows[1].message_id != message:
+        return None
+    anchor, tail = rows[0], rows[1:]
+    if (not anchor.message_id or rows[-1].message_id != f"lamp-readback:{message}"
+            or any(r.seq != anchor.seq + i for i, r in enumerate(tail, 1))
+            or len({r.message_id for r in rows}) != len(rows)):
+        return None
+    if any(len(r.message_json) > 16384 for r in tail):
+        return None
+    messages = messages_from_dict([json.loads(r.message_json) for r in tail])
+    if messages[1].additional_kwargs.get("office_power_ack_for") != message or messages[-1].content != text:
+        return None
+    entries = []
+    for i, (r, m) in enumerate(zip(tail, messages, strict=True)):
+        role = "ai" if i % 2 or i == len(tail) - 1 else "human"
+        if (r.role != role or not r.message_id or m.id != r.message_id
+                or type(m.content) is not str or not 0 < len(m.content) <= 2048):
+            return None
+        # Only the exact text-only representation used by the history API.
+        # Tools, usage, attachments and any future extra fields need a refresh.
+        entry = _serialize_history_message(m)
+        stamp = entry.get("timestamp") if entry else None
+        if type(stamp) is not int or stamp <= 0 or entry != {
+            "role": "assistant" if role == "ai" else "user", "id": m.id, "timestamp": stamp,
+            "content": [{"type": "text", "text": m.content}],
+        }:
+            return None
+        entries.append([m.id, stamp, m.content])
+    if repo.head(thread) != tail[-1].seq or repo.projection_status(thread) != "ready":
+        return None
+    data = json.dumps([anchor.message_id, entries], ensure_ascii=False, separators=(",", ":"))
+    return {"anchor": anchor.message_id, "rows": [r[:2] for r in entries],
+            "sha256": hashlib.sha256(data.encode()).hexdigest()}
+
+
 class RegisteredHistory(_MarkedHistory):
     """Recheck the registration and switch on every turn and while waiting.
 
@@ -844,6 +891,21 @@ class RegisteredHistory(_MarkedHistory):
         return (locks.get((receipt.agent, receipt.thread)) is lock and lock.locked()
                 and self._still_registered() and receipt._session() is not None)
 
+    def committed_push(self, receipt, text):
+        history = self._history
+        if (history is None or not self.matches(receipt)
+                or getattr(receipt, "_history_registration", None) is not history._registration
+                or not self._still_registered()):
+            return None
+        manager = receipt.manager
+        delta = _committed_tail(manager._repos.thread_message_repo, receipt.thread, receipt.message, text)
+        if delta is None or history is not self._history or not self._still_registered():
+            return None
+        name = getattr(manager.get_row(receipt.agent), "name", None)
+        return {"type": "dashboard_push", "agent_id": receipt.agent, "thread_id": receipt.thread,
+                "agent_name": str(name).strip() if isinstance(name, str) and name.strip() else receipt.agent,
+                "text": text, "office_receipt": delta}
+
     async def scene_progress(self, receipt):
         """A transient owner-only measurement. Do not append or refresh chat here."""
         from octop.infra.agents.dashboard_read import _authorized
@@ -929,6 +991,31 @@ def build_receipt_overlay(source: bytes, *, group=False) -> bytes:
 def build_query_overlay(source: bytes) -> bytes:
     """Extend the pinned group-capable host, with legacy delivery by default."""
     body = build_receipt_overlay(source, group=True)
+    commit = "        appended = await harness.aappend_messages("
+    append = "            manager._repos.thread_message_repo.append_if_ready("
+    notify = "            await self.gateway.notify_dashboard_push(session, self.agent, text)"
+    text = body.decode()
+    if any(text.count(line) != 1 for line in (commit, append, notify)):
+        raise ValueError("unexpected dashboard receipt layout")
+    # Extend the existing notification only after both storage calls succeeded.
+    text = text.replace(commit, "        inserted = 0\n" + commit)
+    text = text.replace(append, "            inserted = " + append.lstrip())
+    body = text.replace(notify, """            frame = None
+            if inserted == 1 and not self._group and hasattr(self._history_owner, "committed_push"):
+                try:
+                    frame = await offload(self._history_owner.committed_push, self, text)
+                except Exception as exc:
+                    logger.debug("Dashboard receipt delta unavailable (%s)", type(exc).__name__)
+                if frame is not None and not await offload(
+                    _authorized, manager._repos, self.actor, self.agent, self.thread, self.session, self.model
+                ):
+                    return
+                if self._session() is None:
+                    return
+            if frame is None:
+                await self.gateway.notify_dashboard_push(session, self.agent, text)
+            else:
+                await self.gateway.ws_hub.push_to_user(self.actor, frame)""").encode()
     # The public name is resolved by the dashboard at construction time.
     # Preserve the whole authenticated offer and final delivery path. The
     # opt-in only changes when the delivery joins the ordinary session queue.
