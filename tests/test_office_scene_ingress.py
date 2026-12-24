@@ -84,6 +84,42 @@ def test_title_review_crosses_both_authenticated_http_handlers(tmp_path, monkeyp
             request = SimpleNamespace(model=SimpleNamespace(
                 model_name=provider.MODEL, openai_api_base="http://127.0.0.1:18769/v1", invoke=sdk.invoke))
             ctx = Mock()
+            def select(raw, value):
+                assert raw == title["name"] and value == catalog(policy)
+                seen.append("first")
+                return dict(mode="advice", model=provider.MODEL, executed=False, action="run_scene",
+                            scene_id=scene["id"], revision=value["revision"], inference_ms=10)
+
+            def classify(raw, *, scene_title):
+                assert raw == title["name"] and scene_title is True
+                seen.append("second")
+                return dict(mode="advice", model=provider.MODEL, executed=False, purpose="hold",
+                            operation="hold", inference_ms=9)
+
+            engine.args.reuse_title_purpose = True
+            engine.registered_scene = select
+            engine.request_purpose = classify
+            key = app.office_booking.pending_local_review_key(title["name"], title, policy)
+            assert key is not None
+            calls = Mock(wraps=sdk.invoke)
+            request.model.invoke = calls
+            result = app.initial_scene_vote(request, title["name"], catalog(policy), paired=True, title_key=key)
+            assert "title_checks" not in result and "office_turn" not in result
+            assert app._scene_purpose_vote(request, policy, title["name"], result) == ("hold", "hold")
+            assert app._scene_name_vote(request, policy, title["name"], title, result) is True
+            assert seen == ["first", "second", "purpose"]
+            calls.assert_called_once()
+            for different in (dict(policy, actor="other"), dict(policy, thread="other"),
+                              dict(policy, direct_scene_approvals={})):
+                with pytest.raises(ValueError):
+                    app._scene_name_vote(request, different, title["name"], title, result)
+            with pytest.raises(ValueError):
+                app._scene_purpose_vote(request, policy, title["name"] + "吗", result)
+            with pytest.raises(ValueError):
+                app._scene_purpose_vote(SimpleNamespace(model=Mock()), policy, title["name"], result)
+            assert calls.call_count == 1
+            seen.clear()
+
             def local():
                 return app.local_scene_name_review(request, policy, title["name"], title)
             assert app.office_booking.confirm_scene_now(title["name"], title, ctx, policy, local_review=local)

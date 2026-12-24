@@ -2314,20 +2314,82 @@ class _SceneVote(dict):
         self.turn = turn
 
 
-def initial_scene_vote(request, text, catalog, *, paired=False):
+class _TitleVote(dict):
+    """Keep correlated follow-up scores outside the catalog vote and any signed device plan."""
+
+    def __init__(self, vote, checks, turn, key, request):
+        super().__init__(vote)
+        if (not isinstance(checks, dict) or set(checks) != {"office_turn", "purpose", "name_review"}
+                or checks["office_turn"] != turn):
+            raise ValueError("Wrong scene score correlation")
+        purpose, review = checks["purpose"], checks["name_review"]
+        self.decision = scoped_operation(purpose)
+        if (set(purpose) != {"mode", "model", "executed", "purpose", "operation", "inference_ms"}
+                or not all(self.decision)):
+            raise ValueError("Invalid title purpose")
+        self.turn, self.key, self.model = turn, key, request.model
+        self.purpose_ms = purpose["inference_ms"]
+        self.reviewed, self.review_ms = None, 0
+        if self.decision[0] == "hold":
+            if (not isinstance(review, dict)
+                    or set(review) != {"mode", "model", "executed", "revision", "scene_id", "purpose", "inference_ms"}
+                    or any(review[k] != vote[k] for k in ("mode", "model", "revision", "scene_id"))
+                    or review["executed"] is not False or type(review["inference_ms"]) is not int
+                    or review["inference_ms"] < 0 or review["purpose"] not in ("operate", "unresolved")):
+                raise ValueError("Invalid title review")
+            self.reviewed, self.review_ms = review["purpose"] == "operate", review["inference_ms"]
+        elif review is not None:
+            raise ValueError("Unexpected title review")
+
+    def validate(self, request, policy, text):
+        from .office_scene_plan import catalog
+
+        visible = catalog(policy)
+        entry, = visible["scenes"]
+        if (self.model is not request.model or not registered_model(request, policy)
+                or self["revision"] != visible["revision"] or self["scene_id"] != entry["id"]
+                or self.key != office_booking._review_key(text, entry, policy)):
+            raise ValueError("Scene title context changed")
+
+
+def _scene_purpose_vote(request, policy, text, vote):
+    if isinstance(vote, _TitleVote):
+        vote.validate(request, policy, text)
+        return vote.decision
+    return scoped_operation(_model_purpose(request, text))
+
+
+def _scene_name_vote(request, policy, text, entry, vote):
+    if isinstance(vote, _TitleVote):
+        vote.validate(request, policy, text)
+        if vote.reviewed is None or vote.key != office_booking._review_key(text, entry, policy):
+            raise ValueError("Missing matching scene name review")
+        return vote.reviewed
+    return local_scene_name_review(request, policy, text, entry)
+
+
+def initial_scene_vote(request, text, catalog, *, paired=False, title_key=None):
     """Ask only the catalog question that precedes the resident room decision."""
     turn = uuid.uuid4().hex if paired else None
     if turn is not None:
         catalog = {**catalog, "office_turn": turn}
+    if title_key is not None:
+        if not turn or len(catalog["scenes"]) != 1 or text != catalog["scenes"][0]["name"]:
+            raise ValueError("Expected one correlated title")
+        catalog["office_title_checks"] = "v1"
     frame = "residential.scene.catalog.v1\n" + json.dumps(catalog, ensure_ascii=False)
     try:
         answer = score_advice(request, frame, text)
     except BadRequestError as exc:
-        if isinstance(exc.body, dict) and exc.body.get("message") == "unsupported residential observation schema":
+        if (title_key is None and isinstance(exc.body, dict)
+                and exc.body.get("message") == "unsupported residential observation schema"):
             # Older providers may support only the combined room contract.
             return None
         raise
     vote = json.loads(answer.text)
+    checks = None
+    if title_key is not None and isinstance(vote, dict) and vote.get("action") == "run_scene":
+        checks = vote.pop("title_checks", None)
     if (not isinstance(vote, dict)
             or set(vote) != {"mode", "model", "revision", "action", "scene_id", "executed", "inference_ms"}
             or vote["mode"] != "advice" or vote["model"] != "home-decision-9b" or vote["executed"] is not False
@@ -2337,6 +2399,8 @@ def initial_scene_vote(request, text, catalog, *, paired=False):
     if vote["action"] == "run_scene":
         if vote["scene_id"] not in {item["id"] for item in catalog["scenes"]}:
             raise ValueError("Unregistered scene")
+        if title_key is not None:
+            return _TitleVote(vote, checks, turn, title_key, request)
     elif vote["action"] not in ("delegate", "clarify_scene") or vote["scene_id"] is not None:
         raise ValueError("Unknown scene routing decision")
     return _SceneVote(vote, turn) if turn and vote["action"] == "delegate" else vote
@@ -2600,6 +2664,8 @@ def _score_key(snapshot, text, vote, options):
     # The order of history entries, labels, and options matters to the model.
     # Keep this private to a single authenticated message and control object.
     inputs = json.dumps([snapshot, text, vote, options], ensure_ascii=False, allow_nan=False)
+    if isinstance(vote, _TitleVote):
+        inputs += vote.turn
     return hashlib.sha256(inputs.encode()).digest()
 
 
@@ -2735,7 +2801,7 @@ class _ScenePurpose(Future):
             _, pending = self.name_vote
             try:
                 began = time.perf_counter()
-                result = local_scene_name_review(request, policy, text, entry)
+                result = _scene_name_vote(request, policy, text, entry, vote)
                 pending.set_result((result, began, time.perf_counter()))
                 return result is True
             except BaseException as exc:
@@ -2773,9 +2839,9 @@ class _ScenePurpose(Future):
             if not isinstance(exc, Exception):
                 raise
 
-    def review(self, timings, request, policy, text, entry, snapshot, control):
+    def review(self, timings, request, policy, text, entry, snapshot, control, vote=None):
         if self.name_vote is None:
-            return timed_call(timings, "scene_name_model", local_scene_name_review, request, policy, text, entry)
+            return timed_call(timings, "scene_name_model", _scene_name_vote, request, policy, text, entry, vote)
         key, pending = self.name_vote
         joined = time.perf_counter()
         result, began, finished = pending.result()
@@ -2821,6 +2887,8 @@ def _resolve_scene_purpose(request, policy, text, message, snapshot, vote, optio
                 raise ValueError("Scene purpose no longer active")
             answer = text_purpose.consume(vote)
         if answer is None:
+            if isinstance(vote, _TitleVote):
+                return _scene_purpose_vote(request, policy, text, vote)[0]
             purpose, _ = scoped_operation(timed_call(timings, "scene_request_purpose", scoped_advice,
                                                      request, policy, text, message))
             return purpose
@@ -2969,7 +3037,7 @@ class _EarlyRead:
                 if not eligible():
                     return None
             began = time.perf_counter()
-            decision = scoped_operation(_model_purpose(request, text))
+            decision = _scene_purpose_vote(request, policy, text, vote)
             return decision, began, time.perf_counter()
 
         with self.lock:
@@ -3317,7 +3385,7 @@ class _EarlyRead:
                 purpose = getattr(observed, "scene_purpose", None)
                 prepared_purpose = purpose.consume(vote) if purpose is not None else None
                 if prepared_purpose is None:
-                    decision = scoped_operation(_model_purpose(request, text))
+                    decision = _scene_purpose_vote(request, policy, text, vote)
                 else:
                     decision, began, ended = prepared_purpose
                     outcome.prepared_interval = began, ended
@@ -3571,6 +3639,13 @@ def first_room_read(request, policy, text, timings, server_ms, *, with_history, 
         # Older servers require exactly the original observation fields. Enable
         # paired scoring only on a qualified installation or in a bounded trial.
         extra = {"paired": True} if _history_read_mode(policy, paired_only=True) else {}
+        if (extra and os.environ.get("MOSSWORK_OFFICE_TITLE_CHECKS") == "v1"
+                and _history_read_mode(policy, notice_only=True) and policy.get("scene_booking")
+                and policy.get("room_batch_control") is True and not policy.get("legacy_field_transport")
+                and len(catalog["scenes"]) == 1 and registered_model(request, policy)):
+            key = office_booking.pending_local_review_key(text, catalog["scenes"][0], policy)
+            if key is not None:
+                extra["title_key"] = key
         vote = timed_call(timings, "scene_catalog", initial_scene_vote, request, text, catalog, **extra)
         if on_vote is not None and not pending.done():
             on_vote(request, policy, text, catalog, vote)
@@ -4105,6 +4180,9 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
             # Wall time includes both legs, without double counting the overlap.
             phases["room_read_to_decision_ms"] = round((time.perf_counter() - decision_started) * 1000)
             phases["scene_catalog_inference_ms"] = catalog_vote["inference_ms"]
+            if isinstance(catalog_vote, _TitleVote):
+                phases["title_purpose_inference_ms"] = catalog_vote.purpose_ms
+                phases["title_review_inference_ms"] = catalog_vote.review_ms
         phases["room_model_inference_ms"] = result["inference_ms"]
         target, action = result["target"], result["action"]
         control = getattr(getattr(request, "runtime", None), "control", None)
@@ -4161,10 +4239,11 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
             if conflict:
                 return chat_reply(conflict, history_read=True)
             if purpose == "hold":
-                local_review = (partial(purpose_offer[1].review, timings, request, policy, text, entry, snapshot, control)
+                local_review = (partial(purpose_offer[1].review, timings, request, policy, text, entry, snapshot, control,
+                                        catalog_vote)
                                 if purpose_offer is not None else partial(
                                     timed_call, timings, "scene_name_model",
-                                    local_scene_name_review, request, policy, text, entry))
+                                    _scene_name_vote, request, policy, text, entry, catalog_vote))
                 if not timed_call(timings, "scene_name_resolution", office_booking.confirm_scene_now,
                                   text, entry, booking_context, policy, local_review=local_review):
                     return chat_reply("已保持设备现状。", history_read=True)

@@ -79,6 +79,7 @@ class EarlyReadTests(unittest.IsolatedAsyncioTestCase):
             return dict(revision=directory["revision"], action="delegate", inference_ms=1)
 
         self.read = self.enterContext(patch.object(p, "read_status", side_effect=snapshot))
+        self.initial_vote = p.initial_scene_vote
         self.vote = self.enterContext(patch.object(p, "initial_scene_vote", side_effect=catalog))
         self.score = self.enterContext(patch.object(p, "score_room",
                                                    return_value=dict(action="list_devices", target="room",
@@ -1452,6 +1453,43 @@ class EarlyReadTests(unittest.IsolatedAsyncioTestCase):
         self.policy.update(room_batch_control=True, direct_scene_approvals={"scene": grant},
                            scene_booking={"mentor_model": "review"}, **extra)
         self.binding.write_text(json.dumps(self.policy), encoding="utf8")
+
+    async def test_title_scores_cross_dashboard_once_without_new_authority(self):
+        self.allow_scene_name()
+        self.register_dashboard()
+        self.enterContext(patch.dict(os.environ, MOSSWORK_OFFICE_TITLE_CHECKS="v1"))
+        self.runtime.stream_writer = Mock()
+        self.state["messages"][-1].content = "夜晚"
+        self.vote.side_effect = self.initial_vote
+        seen = []
+
+        def answer(req, frame, text):
+            self.assertEqual(text, "夜晚")
+            schema, raw = frame.split("\n", 1)
+            self.assertEqual(schema, "residential.scene.catalog.v1")
+            packet = json.loads(raw)
+            self.assertEqual(packet["office_title_checks"], "v1")
+            seen.append(packet["office_turn"])
+            common = dict(mode="advice", model="home-decision-9b", executed=False, inference_ms=7)
+            selected = dict(common, revision=packet["revision"], scene_id="scene")
+            checks = dict(office_turn=seen[0], purpose=dict(common, purpose="hold", operation="hold"),
+                          name_review=dict(selected, purpose="unresolved"))
+            return SimpleNamespace(text=json.dumps(dict(selected, action="run_scene", title_checks=checks)))
+
+        self.enterContext(patch.object(self.mod, "score_advice", side_effect=answer))
+        execute = self.enterContext(patch.object(self.mod, "execute_scene"))
+        close = self.start_history_read()
+        self.addCleanup(close)
+        pending = self.mod._early_read.pending
+        self.assertTrue(close.bind_read_notice(Mock(return_value=True)))
+        self.assertTrue(close.arm_read_notice(asyncio.Event(), offer_power=Mock(), recent_ids=lambda: ("earlier",)))
+        await asyncio.wrap_future(pending.future)
+        if pending.ticket.prefetch is not None:
+            await asyncio.wrap_future(pending.ticket.prefetch)
+        await self.hint_reply()
+        self.assertEqual(len(seen), 1)
+        execute.assert_not_called()
+        self.score.assert_not_called()
 
     async def test_early_name_vote_runs_once_and_does_not_grant_permission(self):
         self.allow_scene_name()

@@ -1300,6 +1300,101 @@ def test_parallel_scene_rejects_invalid_votes_before_execution(employee_room, in
 
 
 @pytest.mark.parametrize("employee_room", ["catalog_name"], indirect=True)
+@pytest.mark.parametrize("variant", [
+    "ok", "disabled", "operate", "unresolved", "read", "member_veto", "other_turn", "missing", "foreign",
+    "executed", "bad_time", "another_revision", "unasked", "extra", "missing_review", "booking",
+])
+def test_title_checks_leave_room_steps_and_write_verification_in_place(employee_room, monkeypatch, variant):
+    import hashlib
+
+    import employee_scene_plugin as app
+    from employee_scene_plugin.office_scene_plan import direct_approval_key
+    from langchain_core.messages import AIMessage, HumanMessage
+
+    room = employee_room
+    policy = enable_catalog_overlap(room)
+    entry, = policy["registered_scenes"]
+    policy["direct_scene_approvals"] = {
+        entry["id"]: direct_approval_key(policy, entry["id"], entry["revision"], entry["description"])
+    }
+    room.binding.write_text(json.dumps(policy))
+    digest = hashlib.sha256(json.dumps(policy, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    room.binding.with_name("office-lamp-history-read.txt").write_text("notice-v1 " + digest)
+    if variant != "disabled":
+        monkeypatch.setenv("MOSSWORK_OFFICE_TITLE_CHECKS", "v1")
+    else:
+        monkeypatch.delenv("MOSSWORK_OFFICE_TITLE_CHECKS", raising=False)
+    title = entry["name"]
+    room.bad_vote = variant == "member_veto"
+    original = room.model.invoke.side_effect
+    seen = []
+    purpose = variant if variant in ("operate", "read") else "hold"
+    common = dict(mode="advice", model="home-decision-9b", executed=False, inference_ms=4)
+
+    def invoke(messages, **kwargs):
+        assert messages[1].content == title
+        schema, payload = messages[0].content.split("\n", 1)
+        frame = json.loads(payload)
+        seen.append(schema)
+        if schema == "residential.scene.catalog.v1":
+            assert not room.writes
+            assert "office_turn" in frame
+            if variant == "disabled":
+                assert "office_title_checks" not in frame
+                return catalog_response(entry, title, messages)
+            assert frame["office_title_checks"] == "v1"
+            if variant == "missing":
+                return catalog_response(entry, title, messages)
+            check = dict(common, purpose="operate", scene_id=entry["id"], revision=frame["revision"])
+            second = dict(common, purpose=purpose, operation="hold" if purpose == "hold" else "other")
+            checks = dict(office_turn=frame["office_turn"], purpose=second,
+                          name_review=check if purpose == "hold" else None)
+            if variant == "unresolved":
+                check["purpose"] = "unresolved"
+            if variant == "other_turn":
+                checks["office_turn"] = "foreign"
+            if variant == "foreign":
+                check["scene_id"] = "foreign"
+            if variant == "executed":
+                second["executed"] = True
+            if variant == "bad_time":
+                check["inference_ms"] = True
+            if variant == "another_revision":
+                check["revision"] = "c" * 64
+            if variant == "unasked":
+                second["purpose"] = "read"
+            if variant == "extra":
+                checks["approved"] = True
+            if variant == "missing_review":
+                checks["name_review"] = None
+            return catalog_response(entry, title, messages, title_checks=checks)
+        if variant == "disabled" and schema == "residential.request.purpose.v1":
+            return AIMessage(content=json.dumps(dict(common, purpose="hold", operation="hold")))
+        if variant == "disabled" and schema == "residential.scene.name_review.v1":
+            return AIMessage(content=json.dumps(dict(common, scene_id=entry["id"], purpose="operate",
+                                                    revision=frame["catalog"]["revision"])))
+        assert schema == "residential.scene.steps.v1" and "title_checks" not in payload
+        return original(messages, **kwargs)
+
+    room.model.invoke.side_effect = invoke
+    if variant == "booking":
+        monkeypatch.setattr(app.office_booking, "after_room_score", lambda *a, **kw: app.chat_reply("pending"))
+    ctx = Mock()
+    req = SimpleNamespace(model=room.model, state={"messages": [HumanMessage(content=title, id="title-checks")]})
+    answer = app.route(req, ctx).result[0]
+    assert seen.count("residential.scene.catalog.v1") == 1 and room.read_count >= 1
+    assert not ctx.model_factory.get_chat_model.called and not room.questions
+    if variant in ("ok", "disabled", "operate"):
+        assert len(room.writes) == 12 and answer.response_metadata["office_scene"]["at_goal"] == 15
+        assert len(seen) == (4 if variant == "disabled" else 2)
+        assert seen[-1] == "residential.scene.steps.v1"
+        app.route(req, ctx)
+        assert len(room.writes) == 12
+    else:
+        assert not room.writes and len(seen) == (2 if variant == "member_veto" else 1)
+
+
+@pytest.mark.parametrize("employee_room", ["catalog_name"], indirect=True)
 @pytest.mark.parametrize("change", [
     {}, {"purpose": "unresolved"}, {"purpose": "hold"}, {"scene_id": "foreign"},
     {"revision": "0" * 64}, {"executed": True}, {"model": "other"}, {"inference_ms": True},
