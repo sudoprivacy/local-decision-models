@@ -77,12 +77,14 @@ def room_server(faults, *, refresh="same"):
         for thread in workers:
             thread.start()
 
-        def query(path="/room-property-observation", actor="u"):
+        def query(path="/room-property-observation", actor="u", headers=None):
             conn = http.client.HTTPConnection(*server.server_address, timeout=5)
             try:
                 conn.request("POST", path, json.dumps(dict(actor=actor, thread="t", request_id="b" * 32)),
                              {"Authorization": "Bearer test", "Content-Type": "application/json"})
                 response = conn.getresponse()
+                if headers is not None:
+                    headers.update(response.getheaders())
                 body = response.read()
                 return response.status, json.loads(body) if response.status == 200 else None
             finally:
@@ -96,6 +98,37 @@ def room_server(faults, *, refresh="same"):
                 s.shutdown()
             for thread in workers:
                 thread.join(timeout=2)
+
+
+@pytest.mark.parametrize("interrupted", [(), ("node",), ("topology",), ("node", "topology")])
+def test_observation_times_both_parallel_legs_and_only_actual_retries(interrupted):
+    headers = {}
+    with room_server({(leg, 1): "closed" for leg in interrupted}) as (query, calls, monitor, _):
+        code, body = query(headers=headers)
+        count = 2 if interrupted else 1
+        assert code == 200 and monitor.reader.call_count == count
+        assert calls == {"topology": count, "node": count}
+        assert "timing" not in json.dumps(body)
+        assert set(item.split(";")[0] for item in headers["Server-Timing"].split(", ")) == {"resolve", "observe"}
+        expected = {"node", "topology"}
+        if interrupted:
+            expected.add("renew")
+            expected.update("first_" + leg + ("_interrupted" if leg in interrupted else "")
+                            for leg in ("node", "topology"))
+        pieces = headers["X-Office-Read-Timing"].split(", ")
+        assert len(pieces) == len(expected)
+        values = dict(piece.split(";dur=") for piece in pieces)
+        assert values.keys() == expected
+        assert all(0 <= float(value) < 60_000 for value in values.values())
+
+
+def test_no_attempt_details_on_refusal_or_failure():
+    with room_server({("node", 1): "denied"}) as (query, calls, _, _):
+        for kwargs, code in (({"actor": "other"}, 403), ({}, 503)):
+            headers = {}
+            assert query(headers=headers, **kwargs) == (code, None)
+            assert "X-Office-Read-Timing" not in headers
+        assert calls == {"node": 1, "topology": 1}
 
 
 @pytest.mark.parametrize("fault", ["silent", "closed"])

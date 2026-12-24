@@ -36,9 +36,11 @@ def reader_session(monkeypatch):
         calls.append("probe")
         return True
 
-    def observe(current, source, *, include_backlight, reader):
+    def observe(current, source, *, include_backlight, reader, durations):
         assert current is config and source is monitor and include_backlight
         assert reader.host == gateway.host
+        assert durations == {}
+        durations.update(node=2.5, topology=5.25)
         calls.append("read")
         return {"at_read": state[0]}
 
@@ -60,11 +62,13 @@ def reader_session(monkeypatch):
             thread.join(2)
 
 
-def post(conn, path="/room-property-observation", *, key="Bearer test", nonce="e" * 32, **change):
+def post(conn, path="/room-property-observation", *, key="Bearer test", nonce="e" * 32, headers=None, **change):
     data = {"actor": "actor", "thread": "thread", "request_id": nonce, **change}
     conn.request("POST", path, json.dumps(data), {"Content-Type": "application/json", "Authorization": key})
     with conn.getresponse() as response:
         body = response.read()
+        if headers is not None:
+            headers.update(response.getheaders())
         if response.status == 204:
             assert not body and not response.will_close and response.getheader("X-Room-Request") == nonce
         else:
@@ -73,6 +77,20 @@ def post(conn, path="/room-property-observation", *, key="Bearer test", nonce="e
 
 
 PREPARE = "/prepare-room-identity"
+
+
+def test_prepared_connection_reports_timings_only_when_consumed(monkeypatch):
+    with reader_session(monkeypatch) as r:
+        headers = {}
+        assert post(r.conn, PREPARE, headers=headers) == (204, None)
+        assert "X-Office-Read-Timing" not in headers
+        assert "Server-Timing" not in headers
+        assert r.calls == ["probe"]
+        r.state[0] = True
+        assert post(r.conn, headers=headers) == (200, {"request_id": "e" * 32, "at_read": True})
+        assert headers["X-Office-Read-Timing"] == "node;dur=2.50, topology;dur=5.25"
+        assert "observe;dur=" in headers["Server-Timing"]
+        assert r.calls == ["probe", "read"]
 
 
 def test_preparation_never_reads_state_and_cannot_cross_connections(monkeypatch):
