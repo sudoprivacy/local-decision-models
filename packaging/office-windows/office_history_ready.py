@@ -319,6 +319,25 @@ class PackedHistory(IdleHistory):
     followup = wake_receipt = None
     _start_after = PREPARE_DELAY
     _after_ack = 0.0
+    _committed_generation = None
+
+    def _direct_commit(self, generation):
+        # Called with the history lock held. A read, clear or second write
+        # between reservation and commit invalidates this optional work.
+        return self._generation == generation + 1 == self._committed_generation
+
+    def _prepare_for_wait(self, available, generation):
+        if not available():
+            return False
+        if self.prepare(available, generation):
+            return True
+        # Saving the ACK can replace the seed while the timer, executor or
+        # decoder is pending. Follow that one committed snapshot in this same
+        # worker only. Never retry a failure on the original bytes.
+        with self._lock:
+            if not self._direct_commit(generation):
+                return False
+        return available() and self.prepare(available, generation + 1)
 
     @contextmanager
     def during_readback(self, thread, result, *, timeout, accepted_ns=None):
@@ -360,7 +379,8 @@ class PackedHistory(IdleHistory):
             stop.set()
 
         def available():
-            return not stop.is_set() and self._foreground is foreground and self._clock() < deadline
+            return (not stop.is_set() and self._foreground is foreground
+                    and self._clock() < deadline and not result.done())
 
         def submit():
             nonlocal timer
@@ -375,10 +395,10 @@ class PackedHistory(IdleHistory):
             # A newer checkpoint read can invalidate the captured slot even
             # without a follow-up on this session. Skip queuing a known miss.
             with self._lock:
-                if self._generation != generation:
+                if self._generation != generation and not self._direct_commit(generation):
                     return
             try:
-                loop.run_in_executor(None, self.prepare, available, generation)
+                loop.run_in_executor(None, self._prepare_for_wait, available, generation)
                 self.submissions += 1
             except RuntimeError:
                 # Shutdown can race the reservation. The actual receipt still runs.
@@ -462,6 +482,7 @@ class ReceiptPairHistory(PackedHistory):
         with self._lock:
             if self._generation == generation:
                 self._generation += 1
+                self._committed_generation = self._generation
                 self._slot = policy, raw, self._clock() + MAX_AGE, None
 
     def _prepare(self, base, raw, available):

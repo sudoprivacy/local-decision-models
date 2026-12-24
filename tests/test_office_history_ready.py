@@ -647,6 +647,80 @@ def test_head_snapshot_committed_bytes_make_two_separate_reads(snapshot_store):
     assert saver.get_tuple(BOUND).checkpoint == obj and h.hits == 2
 
 
+@pytest.mark.parametrize("stage", ["timer", "queued", "decoding"])
+@pytest.mark.parametrize("change", [
+    "commit", "reread", "clear", "two_commits", "another_turn", "ended", "revoked",
+])
+def test_pending_preparation_only_follows_one_direct_committed_head(snapshot_store, monkeypatch, stage, change):
+    import asyncio
+
+    async def run():
+        saver, h, obj = snapshot_store
+        saver.put(BOUND, obj, {}, {})
+        loop = asyncio.get_running_loop()
+        result = loop.create_future()
+        queued, timers = [], []
+        first = h._prepare
+
+        def replace():
+            obj["id"] = "02"
+            obj["channel_values"]["messages"].value[0].content = "y" * history.MIN_BYTES
+            if change == "reread":
+                assert saver.get_tuple(BOUND).checkpoint["id"] == "01"
+            if change == "clear":
+                h.clear()
+            saver.put(BOUND, obj, {}, {})
+            if change == "two_commits":
+                obj["id"] = "03"
+                saver.put(BOUND, obj, {}, {})
+            if change == "another_turn":
+                h._foreground = object()
+            if change == "ended":
+                result.set_result(True)
+            if change == "revoked":
+                h.use_when = lambda: False
+
+        def with_commit(base, raw, available):
+            monkeypatch.setattr(h, "_prepare", first)
+            replace()
+            return first(base, raw, available)
+
+        def later(delay, callback):
+            timers.append(callback)
+            return asyncio.Handle(callback, (), loop)
+
+        now = [10.0]
+        with monkeypatch.context() as patch:
+            patch.setattr(loop, "run_in_executor", lambda *args: queued.append(args))
+            patch.setattr(loop, "call_later", later)
+            patch.setattr(history.time, "perf_counter", lambda: now[0])
+            with h.during_readback("office", result, timeout=4):
+                if stage == "timer":
+                    replace()
+                now[0] += history.PAIR_DELAY + 0.001
+                timers.pop()()
+                if stage == "queued":
+                    replace()
+                if stage == "decoding":
+                    patch.setattr(h, "_prepare", with_commit)
+                assert len(queued) <= 1
+                if queued:
+                    _, fn, *args = queued.pop()
+                    fn(*args)
+                assert not timers and not queued
+            if not result.done():
+                result.cancel()
+
+        expected = change == "commit"
+        first_read = saver.get_tuple(BOUND).checkpoint
+        assert first_read == obj and h.hits == int(expected)
+        first_read["channel_values"]["messages"].value[0].content = "mutated"
+        assert saver.get_tuple(BOUND).checkpoint == obj and h.hits == 2 * int(expected)
+        assert saver.get_tuple(BOUND).checkpoint == obj and h.hits == 2 * int(expected)
+
+    asyncio.run(run())
+
+
 def test_head_snapshot_available_to_next_delta_read(snapshot_store):
     saver, h, obj = snapshot_store
     saver.put(BOUND, obj, {}, {})
