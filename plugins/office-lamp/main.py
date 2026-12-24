@@ -2480,8 +2480,8 @@ def _can_prepare(policy, message, *, reading_during=None):
     return conflict is None
 
 
-def _prepare_read(context, actor, thread, message, text, ref, observed, history_policy=None):
-    """Speculate only on the original catalog vote and status read, never a device plan."""
+def _prepare_read(context, actor, thread, message, text, ref, observed, history_policy=None, on_vote=None):
+    """Read and score the original request without preparing any device action."""
     try:
         checked = _checked_request(context, actor, thread, message, ref)
     except (OSError, ValueError, KeyError, TypeError, AttributeError, sqlite3.Error, RuntimeError):
@@ -2501,7 +2501,8 @@ def _prepare_read(context, actor, thread, message, text, ref, observed, history_
         # The authenticated consumer, never this worker, owns the live stream.
         observed.set_result((policy, request.model, text, snapshot, time.perf_counter()))
 
-    pair = first_room_read(request, policy, text, timings, server, with_history=True, on_read=notice)
+    pair = first_room_read(request, policy, text, timings, server, with_history=True, on_read=notice,
+                           on_vote=on_vote)
     return policy, request.model, text, pair, timings, server, started, time.perf_counter()
 
 
@@ -2677,6 +2678,19 @@ class _ScenePurposeStopped(Exception):
     """A dashboard turn stopped after beginning its purpose check."""
 
 
+class _TextPurpose:
+    """Pure original-text score owned by one catalog vote and one dashboard read."""
+
+    def __init__(self, vote, cancel, future):
+        self.vote, self.cancel, self.future = vote, cancel, future
+
+    def consume(self, vote):
+        result = self.future.result()
+        if self.vote is not vote or self.cancel.is_set():
+            raise ValueError("Scene purpose ownership changed")
+        return result
+
+
 class _ScenePurpose(Future):
     """Read-only model results for one authenticated turn. No execution authority."""
 
@@ -2684,6 +2698,8 @@ class _ScenePurpose(Future):
     steps = None
     receiver = None
     room_identity = None
+    prepared_interval = None
+    purpose_cancel = None
 
     def prepare_reader(self, policy, message, snapshot, vote, current):
         from . import office_scene_plan, room_scene
@@ -2781,6 +2797,47 @@ def _purpose_candidate(policy, vote, options, overlap):
     catalog = options.get("catalog")
     return bool(catalog and catalog["revision"] == vote["revision"]
                 and sum(item["id"] == vote["scene_id"] for item in catalog["scenes"]) == 1)
+
+
+def _resolve_scene_purpose(request, policy, text, message, snapshot, vote, options, timings,
+                           purpose_offer, text_purpose):
+    """Join only the score belonging to this message, after normal booking resolution."""
+    joined = time.perf_counter()
+    prepared_interval = None
+    if purpose_offer is not None:
+        offered, outcome = purpose_offer
+        (purpose, _), finished = outcome.result()
+        if outcome.purpose_cancel is not None and outcome.purpose_cancel.is_set():
+            raise ValueError("Scene purpose cancelled")
+        prepared_interval = outcome.prepared_interval
+        began = offered
+    else:
+        # The foreground graph can take the read before a history offer exists.
+        # Only an original-text purpose follows it. No name, device or step decision can.
+        answer = None
+        if text_purpose is not None:
+            if (getattr(request.runtime.control, "drain_requested", False)
+                    or not _purpose_candidate(policy, vote, options, True)):
+                raise ValueError("Scene purpose no longer active")
+            answer = text_purpose.consume(vote)
+        if answer is None:
+            purpose, _ = scoped_operation(timed_call(timings, "scene_request_purpose", scoped_advice,
+                                                     request, policy, text, message))
+            return purpose
+        (purpose, _), began, finished = answer
+        prepared_interval = began, finished
+        offered = joined
+    if (getattr(request.runtime.control, "drain_requested", False)
+            or not registered_model(request, policy) or _load_binding() != policy
+            or not _history_read_mode(policy, notice_only=True) or not room_sample_current(snapshot)):
+        raise ValueError("Scene purpose context changed")
+    if prepared_interval is not None:
+        began, finished = prepared_interval
+        timings["scene_purpose_prepared"] = 1
+        timings["scene_purpose_lead_ms"] = round(1000 * max(0, min(finished, offered) - began))
+    timings["scene_request_purpose"] = round(1000 * (finished - began))
+    timings["scene_purpose_overlap_ms"] = round(1000 * max(0, min(joined, finished) - began))
+    return purpose
 
 
 class _EarlyRead:
@@ -2881,8 +2938,49 @@ class _EarlyRead:
         # on use or repeats the checks itself if the hint missed its window.
         _hint_gateway(policy, message, control)
 
+    def _catalog_ready(self, observed, request, policy, text, catalog, vote):
+        """Use the idle second reader for a text-only purpose while the room is still loading."""
+        if (not vote or vote.get("action") != "run_scene" or observed.done()
+                or policy.get("room_batch_control") is not True or not policy.get("direct_scene_approvals")
+                or len(catalog["scenes"]) != 1 or catalog["scenes"][0]["name"] != text):
+            return
+
+        def eligible():
+            # Under the slot lock. Never enqueue behind an already running history worker.
+            return (pending is not None and self.pending is pending and pending.observed is observed
+                    and pending.overlap and pending.ticket.armed and pending.ticket.signal is not None
+                    and callable(getattr(pending.ticket, "recent_ids", None))
+                    and not pending.ticket.power.cancel.is_set() and not observed.done()
+                    and type(pending.message) is str and 1 <= len(pending.message) <= 200
+                    and not pending.message.startswith("cron:"))
+
+        def ask():
+            with self.lock:
+                if not eligible():
+                    return None
+            try:
+                options = dict(legacy_writer=policy.get("legacy_field_transport") is True, catalog=catalog)
+                if (not _purpose_candidate(policy, vote, options, True) or _load_binding() != policy
+                        or not registered_model(request, policy) or not _can_prepare(policy, pending.message)):
+                    return None
+            except (OSError, ValueError, KeyError, TypeError, RuntimeError, sqlite3.Error):
+                return None
+            with self.lock:
+                if not eligible():
+                    return None
+            began = time.perf_counter()
+            decision = scoped_operation(_model_purpose(request, text))
+            return decision, began, time.perf_counter()
+
+        with self.lock:
+            pending = self.pending
+            if eligible():
+                # This future travels only with the same private read, not the prompt or the vote.
+                observed.scene_purpose = _TextPurpose(
+                    vote, pending.ticket.power.cancel, pending.pool.submit(copy_context().run, ask))
+
     def before_history(self, context, actor, thread, message, text, ref):
-        """Start only the authenticated observation and scene vote, with no history or writer."""
+        """Start only authenticated reads and text scoring, with no history or writer."""
         if context is None or not message or not ref or employee_text(text) != text or not text:
             return None
         policy = _load_binding()
@@ -2899,7 +2997,7 @@ class _EarlyRead:
             try:
                 observed = Future()
                 future = pool.submit(copy_context().run, _prepare_read, context, actor, thread,
-                                     message, text, ref, observed, policy)
+                                     message, text, ref, observed, policy, partial(self._catalog_ready, observed))
                 pending = SimpleNamespace(context=context, actor=actor, thread=thread, message=message,
                                           text=text, ref=ref, pool=pool, future=future, observed=observed,
                                           live=mode in ("live", "overlap"), overlap=mode == "overlap")
@@ -3214,7 +3312,16 @@ class _EarlyRead:
                 self.advice = key, started, overlap, outcome
         try:
             if scene:
-                decision = scoped_operation(_model_purpose(request, text))
+                # This is reached only through the original scene offer checks. Binding, snapshot,
+                # history, vote and actor must still match when the graph consumes the offer.
+                purpose = getattr(observed, "scene_purpose", None)
+                prepared_purpose = purpose.consume(vote) if purpose is not None else None
+                if prepared_purpose is None:
+                    decision = scoped_operation(_model_purpose(request, text))
+                else:
+                    decision, began, ended = prepared_purpose
+                    outcome.prepared_interval = began, ended
+                    outcome.purpose_cancel = purpose.cancel
 
                 def current():
                     with self.lock:
@@ -3423,6 +3530,10 @@ class _EarlyRead:
                 with self.lock:
                     advice[3].receiver = control
             offers.append(advice)
+        elif offers is not None and getattr(observed, "scene_purpose", None) is not None:
+            # The foreground graph won before a history offer could attach. It still owns this
+            # exact observation. Only the text question can follow it, never a plan or a claim.
+            offers.append(observed.scene_purpose)
         return pair
 
 
@@ -3430,7 +3541,7 @@ _early_read = _EarlyRead()
 
 
 def first_room_read(request, policy, text, timings, server_ms, *, with_history, on_read=None,
-                    followup_probe=False):
+                    followup_probe=False, on_vote=None):
     # LangGraph looks up the current graph namespace when publishing an event.
     # A pool worker has no such context. Carry it only for the notification.
     progress_context = copy_context()
@@ -3461,6 +3572,8 @@ def first_room_read(request, policy, text, timings, server_ms, *, with_history, 
         # paired scoring only on a qualified installation or in a bounded trial.
         extra = {"paired": True} if _history_read_mode(policy, paired_only=True) else {}
         vote = timed_call(timings, "scene_catalog", initial_scene_vote, request, text, catalog, **extra)
+        if on_vote is not None and not pending.done():
+            on_vote(request, policy, text, catalog, vote)
         return pending.result(), vote
 
 
@@ -3958,7 +4071,8 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
         context = room_capability_context(policy, text)
         options = _score_options(policy, events, latest, context)
         prepared = None
-        if offers:
+        text_purpose = offers[0] if offers and isinstance(offers[0], _TextPurpose) else None
+        if offers and text_purpose is None:
             key, began, overlap, outcome = offers[0]
             if (_offer_enabled(policy, overlap) and key == _score_key(snapshot, text, catalog_vote, options)
                     and _load_binding() == policy
@@ -4034,19 +4148,8 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
             entry, = (s for s in context["catalog"]["scenes"] if s["id"] == result["scene_id"])
             purpose = None
             if policy.get("scene_booking"):
-                if purpose_offer is None:
-                    purpose, _ = scoped_operation(timed_call(timings, "scene_request_purpose", scoped_advice,
-                                                             request, policy, text, message))
-                else:
-                    began, outcome = purpose_offer
-                    joined = time.perf_counter()
-                    (purpose, _), finished = outcome.result()
-                    if (getattr(request.runtime.control, "drain_requested", False)
-                            or not registered_model(request, policy) or _load_binding() != policy
-                            or not _history_read_mode(policy, notice_only=True) or not room_sample_current(snapshot)):
-                        raise ValueError("Scene purpose context changed")
-                    timings["scene_request_purpose"] = round(1000 * (finished - began))
-                    timings["scene_purpose_overlap_ms"] = round(1000 * (min(joined, finished) - began))
+                purpose = _resolve_scene_purpose(request, policy, text, message, snapshot, catalog_vote,
+                                                 options, timings, purpose_offer, text_purpose)
                 if purpose == "rule":
                     return office_booking.BookingTurn(policy, text, message, history, room=snapshot)
                 if purpose in ("help", "read"):
@@ -4068,7 +4171,7 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
             if not with_history or not groups_enabled or not room_sample_current(snapshot):
                 return chat_reply("当前会话无法核对这套场景的设备和批量控制登记。", history_read=True)
             draining = getattr(control, "drain_requested", False)
-            if purpose_offer is not None and draining:
+            if (purpose_offer is not None or text_purpose is not None) and draining:
                 return chat_reply("本次请求已停止，没有发送设备指令。")
             proposal, selection = room_scene.offer_and_frame(policy, snapshot, result)
             if not lamp_review.interactive():

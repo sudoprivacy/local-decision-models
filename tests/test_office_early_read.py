@@ -1266,6 +1266,165 @@ class EarlyReadTests(unittest.IsolatedAsyncioTestCase):
         self.send.assert_not_called()
         return query
 
+    async def held_scene(self, *, purpose="read", executed=False, arm=True, cancel=False, change=False,
+                         take_first=False, stop_after_score=False):
+        """Hold the room result until the catalog has returned for this exact stream."""
+        self.allow_scene_name()
+        marker = self.register_dashboard()
+        self.runtime.stream_writer = Mock()
+        self.state["messages"][-1].content = "夜晚"
+        snapshot = self.read.side_effect
+        armed, release, asked = threading.Event(), threading.Event(), threading.Event()
+        voting = threading.Event()
+        self.addCleanup(armed.set)
+        self.addCleanup(release.set)
+
+        def observe(*args, **kw):
+            self.assertTrue(release.wait(5))
+            return snapshot(*args, **kw)
+
+        def vote(req, text, directory, *, paired=False):
+            self.assertTrue(paired)
+            voting.set()
+            self.assertTrue(armed.wait(5))
+            return dict(mode="advice", model="home-decision-9b", revision=directory["revision"],
+                        action="run_scene", scene_id="scene", inference_ms=17, executed=False)
+
+        def score(req, frame, text):
+            self.assertEqual((frame, text), ("residential.request.purpose.v1\n{}", "夜晚"))
+            asked.set()
+            return SimpleNamespace(text=json.dumps(dict(mode="advice", model="home-decision-9b",
+                purpose=purpose, operation="other", inference_ms=9, executed=executed)))
+
+        self.vote.side_effect = vote
+        self.read.side_effect = observe
+        query = self.enterContext(patch.object(self.mod, "score_advice", side_effect=score))
+        close = self.start_history_read()
+        self.addCleanup(close)
+        pending = self.mod._early_read.pending
+        signal = Mock(return_value=True)
+        self.assertTrue(close.bind_read_notice(signal))
+        cancelled = asyncio.Event()
+        self.assertTrue(await asyncio.to_thread(voting.wait, 2))
+        if arm:
+            self.assertTrue(close.arm_read_notice(cancelled, offer_power=Mock(), recent_ids=lambda: ("earlier",)))
+        if cancel:
+            cancelled.set()
+        if change:
+            marker.unlink()
+        armed.set()
+        try:
+            earlier = await asyncio.to_thread(asked.wait, 1 if arm and not cancel and not change else .1)
+            self.assertFalse(pending.observed.done())
+            signal.assert_not_called()
+            self.send.assert_not_called()
+            self.score.assert_not_called()
+            if take_first:
+                self.assertTrue(earlier)
+                await self.mw.abefore_agent(self.state, self.runtime)
+                await self.mw.abefore_model(self.state, self.runtime)
+                wait = self.mod.wait
+
+                def release_on_join(futures, **kwargs):
+                    if self.mod._early_read.slot is None:
+                        if stop_after_score:
+                            cancelled.set()
+                        release.set()
+                    return wait(futures, **kwargs)
+
+                with (patch.object(self.mod, "wait", side_effect=release_on_join),
+                      patch.object(self.mod, "execute_scene") as execute):
+                    response = await self.mw.awrap_model_call(self.req, None)
+                execute.assert_not_called()
+                self.send.assert_not_called()
+                query.assert_called_once()
+                return response.result[0].response_metadata["office_room_timing"]
+        finally:
+            release.set()
+        await asyncio.wrap_future(pending.future)
+        await asyncio.sleep(0)
+        return earlier, pending.ticket, query
+
+    async def test_catalog_purpose_runs_before_room_then_joins_exactly_once(self):
+        early, ticket, query = await self.held_scene()
+        self.assertTrue(early)
+        await asyncio.wrap_future(ticket.prefetch)
+        with patch.object(self.mod, "execute_scene") as execute:
+            costs = await self.hint_reply()
+        query.assert_called_once()
+        execute.assert_not_called()
+        self.assertIn("scene_purpose_overlap_ms", costs)
+        self.assertTrue(costs["scene_purpose_prepared"])
+
+    async def test_catalog_purpose_never_runs_for_cancelled_turn(self):
+        early, _, query = await self.held_scene(cancel=True)
+        self.assertFalse(early)
+        query.assert_not_called()
+
+    async def test_catalog_purpose_survives_graph_taking_unfinished_read(self):
+        costs = await self.held_scene(take_first=True)
+        self.assertEqual(costs["scene_purpose_prepared"], 1)
+        self.assertLessEqual(costs["scene_purpose_lead_ms"], costs["scene_request_purpose"])
+
+    async def test_catalog_purpose_cancel_after_score_never_reaches_name_review(self):
+        with patch.object(self.mod, "local_scene_name_review") as review:
+            costs = await self.held_scene(take_first=True, stop_after_score=True, purpose="hold")
+        self.assertNotIn("scene_purpose_prepared", costs)
+        review.assert_not_called()
+
+    async def test_catalog_purpose_cannot_cross_a_different_vote(self):
+        query = self.mod.Future()
+        query.set_result((("hold", "other"), 1.0, 2.0))
+        vote = {"scene_id": "scene"}
+        pending = self.mod._TextPurpose(vote, asyncio.Event(), query)
+        with self.assertRaises(ValueError):
+            pending.consume(dict(vote))
+
+    async def test_catalog_purpose_cancel_after_projection_discards_result(self):
+        early, ticket, query = await self.held_scene()
+        self.assertTrue(early)
+        await asyncio.wrap_future(ticket.prefetch)
+        ticket.power.cancel.set()
+        with patch.object(self.mod, "execute_scene") as execute:
+            costs = await self.hint_reply()
+        self.assertNotIn("scene_purpose_prepared", costs)
+        execute.assert_not_called()
+        query.assert_called_once()
+
+    async def test_catalog_purpose_does_not_preempt_a_pending_booking(self):
+        with patch.object(self.mod, "local_scene_name_review", return_value=False):
+            early, ticket, query = await self.held_scene(purpose="hold")
+            self.assertTrue(early)
+            await asyncio.wrap_future(ticket.prefetch)
+        with (patch.object(self.mod.office_booking, "after_room_score",
+                           return_value=self.mod.chat_reply("pending")) as booking,
+              patch.object(self.mod, "execute_scene") as execute):
+            costs = await self.hint_reply()
+        booking.assert_called_once()
+        execute.assert_not_called()
+        self.assertNotIn("scene_purpose_prepared", costs)
+        query.assert_called_once()
+
+    async def test_catalog_purpose_requires_armed_dashboard(self):
+        early, _, query = await self.held_scene(arm=False)
+        self.assertFalse(early)
+        query.assert_not_called()
+
+    async def test_catalog_purpose_requires_live_registration(self):
+        early, _, query = await self.held_scene(change=True)
+        self.assertFalse(early)
+        query.assert_not_called()
+
+    async def test_catalog_purpose_bad_reply_stops_the_turn(self):
+        early, ticket, query = await self.held_scene(executed=True)
+        self.assertTrue(early)
+        with self.assertRaises(ValueError):
+            await asyncio.wrap_future(ticket.prefetch)
+        with patch.object(self.mod, "execute_scene") as execute:
+            await self.hint_reply()
+        query.assert_called_once()
+        execute.assert_not_called()
+
     async def test_scene_purpose_overlaps_without_claim_or_device_decision(self):
         query = await self.scene_hint()
         query.assert_called_once()
