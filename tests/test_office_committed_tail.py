@@ -52,8 +52,48 @@ def test_payload_reconstructs_only_exact_text_and_contains_no_prompts(followup):
     canonical = json.dumps(["head", triple], separators=(",", ":"), ensure_ascii=False)
     assert out == {"anchor": "head", "sha256": hashlib.sha256(canonical.encode()).hexdigest(),
                    "rows": [r[:2] for r in triple]}
-    repo.page.assert_called_once_with("office", limit=6)
+    repo.page.assert_called_once_with("office", limit=8)
     assert not any(r[2] in json.dumps(out, ensure_ascii=False) for r in triple)
+
+
+@pytest.mark.parametrize("followup", [False, True])
+@pytest.mark.parametrize("case", [
+    "ok", "gap", "duplicate", "role", "rich", "missing_marker", "ack", "malformed", "race",
+])
+def test_reconcile_preceding_plain_read_only(followup, case):
+    pytest.importorskip("octop.api.routers.chat.serialize")
+    from langchain_core.messages import AIMessage, HumanMessage, message_to_dict
+
+    repo, rows, _ = sample(followup)
+    direct = history._committed_tail(repo, "office", REQUEST, TEXT)
+    question = HumanMessage(id="query", content="查一下照度", additional_kwargs={"checkpoint_ts": BASE - 1})
+    answer = AIMessage(id="head", content="当前 21 lx", additional_kwargs={"checkpoint_ts": BASE},
+                       response_metadata={"office_room_timing": {"dashboard_read_notice": 1}})
+    if case == "missing_marker":
+        answer.response_metadata.clear()
+    if case == "ack":
+        answer.additional_kwargs["office_power_ack_for"] = question.id
+    if case == "rich":
+        question.additional_kwargs["speaker_agent_id"] = "extra"
+    rows[:1] = [Obj(seq=7 if case == "gap" else 8, message_id=REQUEST if case == "duplicate" else "prior"),
+                Obj(seq=9, message_id=question.id, role="ai" if case == "role" else "human",
+                    message_json=json.dumps(message_to_dict(question))),
+                Obj(seq=10, message_id=answer.id, role="ai",
+                    message_json="{" if case == "malformed" else json.dumps(message_to_dict(answer)))]
+    if case == "race":
+        repo.head.return_value += 1
+    result = history._committed_tail(repo, "office", REQUEST, TEXT)
+    if case == "race":
+        assert result is None
+        return
+    if case == "ok":
+        triple = [["query", BASE - 1, question.content], ["head", BASE, answer.content]]
+        canonical = json.dumps(["prior", triple], separators=(",", ":"), ensure_ascii=False)
+        assert result.pop("previous") == {
+            "anchor": "prior", "sha256": hashlib.sha256(canonical.encode()).hexdigest(),
+            "rows": [r[:2] for r in triple],
+        }
+    assert result == direct and result is not None
 
 
 @pytest.mark.parametrize("case", [

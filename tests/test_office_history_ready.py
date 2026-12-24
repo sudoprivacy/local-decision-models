@@ -1457,7 +1457,7 @@ def test_registered_stage_pins_files_and_keeps_launcher_untouched(tmp_path, monk
 
 
 @pytest.mark.parametrize("active", [
-    False, True, "query", "scene", "open", "followup", "head", "count", "committed", "text",
+    False, True, "query", "scene", "open", "followup", "head", "count", "committed", "text", "read",
 ])
 @pytest.mark.parametrize("case", ["valid", "stale_marker", "prior_changed", "reader_changed",
                                   "extra_anchor", "old_launcher", "bad_digest"])
@@ -1473,6 +1473,7 @@ def test_group_upgrade_keeps_previous_host_and_setting(tmp_path, monkeypatch, ca
         False: "REGISTERED", True: "ACTIVE_GROUP", "query": "ACTIVE_QUERY",
         "scene": "ACTIVE_SCENE", "open": "ACTIVE_OPEN", "followup": "ACTIVE_FOLLOWUP",
         "head": "ACTIVE_HEAD", "count": "ACTIVE_COUNT", "committed": "ACTIVE_COMMITTED", "text": "ACTIVE_TEXT",
+        "read": "ACTIVE_READ",
     }
     helper_pin = pins[active] + "_HELPER_SHA"
     monkeypatch.setattr(history, helper_pin, old_id)

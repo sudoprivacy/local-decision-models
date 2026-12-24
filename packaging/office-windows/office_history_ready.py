@@ -748,29 +748,22 @@ def _latest_scene_ack(repo, thread, message, followup):
             and repo.head(thread) == end and repo.projection_status(thread) == "ready")
 
 
-def _committed_tail(repo, thread, message, text):
-    """Describe a plain, contiguous journal suffix. Never copy prompts to the notification."""
+def _plain_tail(anchor, tail, *, command=None, text=None):
+    """Encode only the public history representation, with no prompt text on the wire."""
     from langchain_core.messages import messages_from_dict
     from octop.api.routers.chat.serialize import _serialize_history_message
 
-    if repo.projection_status(thread) != "ready":
-        return None
-    rows, _ = repo.page(thread, limit=6)
-    # A preceding durable ID pins the position, including when a question
-    # finishes while the first command is waiting for the gateway.
-    if len(rows) >= 4 and rows[-3].message_id == message:
-        rows = rows[-4:]
-    if len(rows) not in (4, 6) or rows[1].message_id != message:
-        return None
-    anchor, tail = rows[0], rows[1:]
-    if (not anchor.message_id or rows[-1].message_id != f"lamp-readback:{message}"
-            or any(r.seq != anchor.seq + i for i, r in enumerate(tail, 1))
-            or len({r.message_id for r in rows}) != len(rows)):
-        return None
     if any(len(r.message_json) > 16384 for r in tail):
         return None
     messages = messages_from_dict([json.loads(r.message_json) for r in tail])
-    if messages[1].additional_kwargs.get("office_power_ack_for") != message or messages[-1].content != text:
+    if any(m.type != r.role for r, m in zip(tail, messages, strict=True)):
+        return None
+    if command is None:
+        timing = messages[1].response_metadata.get("office_room_timing")
+        if (not isinstance(timing, dict) or timing.get("dashboard_read_notice") != 1
+                or "office_power_ack_for" in messages[1].additional_kwargs):
+            return None
+    elif messages[1].additional_kwargs.get("office_power_ack_for") != command or messages[-1].content != text:
         return None
     entries = []
     for i, (r, m) in enumerate(zip(tail, messages, strict=True)):
@@ -788,11 +781,48 @@ def _committed_tail(repo, thread, message, text):
         }:
             return None
         entries.append([m.id, stamp, m.content])
-    if repo.head(thread) != tail[-1].seq or repo.projection_status(thread) != "ready":
-        return None
     data = json.dumps([anchor.message_id, entries], ensure_ascii=False, separators=(",", ":"))
     return {"anchor": anchor.message_id, "rows": [r[:2] for r in entries],
             "sha256": hashlib.sha256(data.encode()).hexdigest()}
+
+
+def _committed_tail(repo, thread, message, text):
+    """Keep the usual receipt. Optionally reconcile one preceding dashboard read."""
+    if repo.projection_status(thread) != "ready":
+        return None
+    rows, _ = repo.page(thread, limit=8)
+    # The command and ACK may be followed by one question before the result.
+    if len(rows) >= 4 and rows[-3].message_id == message:
+        count = 3
+    elif len(rows) >= 6 and rows[-5].message_id == message:
+        count = 5
+    else:
+        return None
+    anchor, tail = rows[-count - 1], rows[-count:]
+    if (not anchor.message_id or tail[-1].message_id != f"lamp-readback:{message}"
+            or any(r.seq != anchor.seq + i for i, r in enumerate(tail, 1))
+            or len({r.message_id for r in [anchor, *tail]}) != count + 1):
+        return None
+    payload = _plain_tail(anchor, tail, command=message, text=text)
+    if payload is None:
+        return None
+    # A client with optimistic IDs needs an earlier saved anchor. Only an
+    # adjacent plain read from this same page is eligible. Never cross a gap.
+    if len(rows) >= count + 3:
+        prior, question, answer = rows[-count - 3:-count]
+        if (prior.message_id and question.role == "human" and answer.role == "ai"
+                and prior.seq + 1 == question.seq == answer.seq - 1
+                and len({r.message_id for r in rows[-count - 3:]}) == count + 3):
+            try:
+                previous = _plain_tail(prior, [question, answer])
+            except (ValueError, KeyError, TypeError, AttributeError):
+                # A legacy or unreadable optional pair cannot invalidate the receipt.
+                previous = None
+            if previous is not None:
+                payload["previous"] = previous
+    if repo.head(thread) != tail[-1].seq or repo.projection_status(thread) != "ready":
+        return None
+    return payload
 
 
 class RegisteredHistory(_MarkedHistory):
@@ -1447,7 +1477,13 @@ ACTIVE_TEXT_LAUNCHER_SHA = "4c11d713ef0b0ee081cdb754b272a92ee54390ada10986bbbc7b
 ACTIVE_TEXT_HELPER_SHA = "2b5c9b2d5f060a746f471f3b14a5a15bb233f844d3588f228cdf828bd2fc08ce"
 
 
+ACTIVE_READ_LAUNCHER_SHA = "d9153b70a6bb2d4ef4e1304c8dc7460e10a384aadcddfadf3da63c3b302983d1"
+ACTIVE_READ_HELPER_SHA = "80c178deb8fffad8945003011ba030530123df3c902324f1ee0ffcc3a231c9fc"
+
+
 def _active_helper(origin):
+    if origin == ACTIVE_READ_LAUNCHER_SHA:
+        return ACTIVE_READ_HELPER_SHA
     if origin == ACTIVE_TEXT_LAUNCHER_SHA:
         return ACTIVE_TEXT_HELPER_SHA
     if origin == ACTIVE_COMMITTED_LAUNCHER_SHA:
@@ -1479,7 +1515,7 @@ def build_group_launcher(source, digest):
             or digest in (REGISTERED_HELPER_SHA, ACTIVE_GROUP_HELPER_SHA, ACTIVE_QUERY_HELPER_SHA,
                           ACTIVE_SCENE_HELPER_SHA, ACTIVE_OPEN_HELPER_SHA, ACTIVE_FOLLOWUP_HELPER_SHA,
                           ACTIVE_HEAD_HELPER_SHA, ACTIVE_COUNT_HELPER_SHA, ACTIVE_COMMITTED_HELPER_SHA,
-                          ACTIVE_TEXT_HELPER_SHA)
+                          ACTIVE_TEXT_HELPER_SHA, ACTIVE_READ_HELPER_SHA)
             or any(ch not in "0123456789abcdef" for ch in digest)):
         raise ValueError("invalid group helper digest")
     replacements = [
