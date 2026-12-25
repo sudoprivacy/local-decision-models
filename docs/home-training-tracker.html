@@ -194,6 +194,31 @@
 @media(max-width:700px){#round26-results .primary-results :is(th,td){padding:12px 5px;font-size:12px;white-space:normal}#round26-results .primary-results th:first-child{width:27%}}
 #round27-results .primary-results table{min-width:0}
 @media(max-width:700px){#round27-results .primary-results :is(th,td){padding:12px 5px;font-size:12px;white-space:normal}#round27-results .primary-results th:first-child{width:27%}}
+    #decision-design{border:1px solid var(--line);border-radius:var(--radius);padding:clamp(18px,3vw,42px);background:var(--paper);overflow-wrap:anywhere}
+    #decision-design .section-head{margin:0 0 15px;flex-wrap:wrap;gap:6px}
+    #decision-design .section-head h2{font-size:clamp(22px,2.8vw,31px)}
+    #decision-design .dd-intro{font-size:clamp(16px,1.5vw,19px);margin:0;max-width:56em}
+    .dd-links{display:flex;flex-wrap:wrap;gap:6px 20px;margin-top:18px;font-size:14px}
+    #decision-design article{border-top:1px solid var(--line);margin-top:26px;padding-top:24px;scroll-margin-top:24px}
+    #decision-design h3{font-size:clamp(17px,1.65vw,21px);margin:0 0 12px;line-height:1.5}
+    #decision-design article p{margin:12px 0 0;max-width:68em}
+    .dd-branches,.dd-counts{display:grid;gap:12px;margin:20px 0;grid-template-columns:repeat(3,minmax(0,1fr))}
+    .dd-branches>div,.dd-counts{padding:16px 18px;border-radius:10px;background:var(--surface)}
+    #decision-design .dd-branches p{font-size:14px;color:var(--muted);margin:6px 0 0}
+    .dd-branches h4{font-size:15px;color:var(--green);margin:0}
+    .dd-counts{grid-template-columns:repeat(4,minmax(0,1fr));color:var(--muted);font-size:13px}
+    .dd-counts b{display:block;color:var(--ink);font-size:24px;line-height:1.35;font-variant-numeric:tabular-nums}
+    .dd-list{margin:16px 0}
+    .dd-list>div{display:grid;grid-template-columns:minmax(150px,21%) 1fr;gap:14px;padding:12px 0;border-bottom:1px solid var(--line)}
+    .dd-list dt{font-weight:600;color:var(--green)}
+    .dd-list dd{margin:0}
+    .dd-plan{padding-left:1.5em;margin:16px 0}
+    .dd-plan li{margin-top:10px;padding-left:6px}
+    .dd-plan li::marker{color:var(--green);font-weight:600}
+    .dd-review{border-left:3px solid var(--amber);padding:9px 15px;background:var(--amber-bg);border-radius:0 8px 8px 0}
+    @media(max-width:1050px){.dd-branches{grid-template-columns:1fr}}
+    @media(max-width:650px){.dd-counts{grid-template-columns:repeat(2,minmax(0,1fr))}.dd-list>div{grid-template-columns:1fr;gap:4px}.dd-links{gap:8px 15px}}
+    @media print{#decision-design{padding:0;border:none}.dd-counts,.dd-branches>div,.dd-list>div,.dd-review{break-inside:avoid}#decision-design :is(h3,h4){break-after:avoid}}
   </style>
 </head>
 <body data-shareone-layout="document">
@@ -202,17 +227,18 @@
     <div class="brand">LOCAL DECISIONS<span>RESEARCH · BUILD · VERIFY</span></div>
     <p class="side-label">住宅试点 / Pilot 01</p>
     <nav>
-      <a href="#overview" aria-current="true"><small>01</small>当前进度</a>
+      <a href="#decision-design" aria-current="true"><small>专题</small>设计决策</a>
+      <a href="#overview"><small>01</small>当前进度</a>
       <a href="#data"><small>02</small>数据与配方</a>
       <a href="#runs"><small>03</small>实验记录</a>
       <a href="#results"><small>04</small>结果与边界</a>
       <a href="#next"><small>05</small>下一步</a>
       <a href="#evidence"><small>06</small>证据与维护</a>
     </nav>
-    <div class="side-foot"><strong>源文件在 Git · 展示在 ShareOne</strong>每轮保留配置、结果与判断。<br>2026-11-30 · MossWork 原会话已读回现场灯态</div>
+    <div class="side-foot"><strong>源文件在 Git · 展示在 ShareOne</strong>每轮保留配置、结果与判断。<br>2026-12-26 · 住宅 9B 设计决策与初验范围</div>
   </aside>
   <main class="main" id="main">
-    <div class="topline"><span><span class="mobile-brand">LOCAL DECISIONS / </span>项目记录 · 住宅决策模型</span><div class="top-actions"><span>更新于 2026.11.29</span><button class="print" type="button" id="print-page">打印 / PDF</button></div></div>
+    <div class="topline"><span><span class="mobile-brand">LOCAL DECISIONS / </span>项目记录 · 住宅决策模型</span><div class="top-actions"><span>更新于 2026.12.26</span><button class="print" type="button" id="print-page">打印 / PDF</button></div></div>
     <header class="hero">
       <div class="eyebrow">Training journal / 027</div>
       <h1>住宅决策模型<br>训练、结果与下一步。</h1>
@@ -221,6 +247,72 @@
     </header>
 
     <div class="metrics" aria-label="第 27 轮模型诊断与办公室单灯试验"><div class="metric"><strong>496<span>/ 528</span></strong><b>重复旧样本组</b><small>新合成状态 · 四种顺序全对</small></div><div class="metric"><strong>528<span>/ 528</span></strong><b>新增覆盖组</b><small>相同标签数量、采样与训练预算</small></div><div class="metric"><strong>1</strong><b>相对第 21 轮历史退步</b><small>逐个状态检查全部已提供顺序</small></div><div class="metric"><strong>2</strong><b>办公室单灯试验</b><small>人工指定，开灯与恢复各 1 条命令</small></div></div>
+
+    <section id="decision-design" aria-labelledby="decision-design-title">
+      <div class="section-head"><h2 id="decision-design-title"><span>专题</span>住宅 9B 如何做决定</h2><p>2026.12.26 · 办公室初验前 · 开放评议</p></div>
+      <p class="dd-intro"><strong>初验沿用已彩排的 9B。</strong>先让系统分清用户要执行、咨询、预约，还是设计新场景。下一版把场景设计交给老师模型，把已登记场景的日常执行留在本地。先验证这样能消除多少错误，再决定追加训练或增大模型。</p>
+      <div class="dd-links" aria-label="本章索引"><a href="#decision-passes">推理次数</a><a href="#decision-handoff">场景分工</a><a href="#decision-model">训练选择</a><a href="#decision-latency">响应时间</a><a href="#office-demo-screen-r3593">初验范围</a></div>
+
+      <article id="decision-passes">
+        <h3>01　同一句话，为什么有时要问模型几次？</h3>
+        <p>每次评分回答一个范围有限的问题。程序看返回的类别，决定结束、澄清，或带着原话和必要的现场信息问下一个问题。例如，房间判断若已选中列出设备，便可结束。若选中多路面板，还要分清通道和动作。互不依赖的问题可以合批。程序没有让 9B 反复阅读自己的答案，直到它自称有把握。</p>
+        <div class="dd-branches">
+          <div><h4>先问是否运行已有场景</h4><p>当前办公室登记了场景。插件把用户原话和场景目录交给 DGX，同时读取房间。场景不明确时，可以直接请用户澄清。</p></div>
+          <div><h4>命中场景 → 核对计划</h4><p>目录返回 <code>run_scene</code> 就结束初选。后续仍需区分立即运行和预约，核验场景、步骤、登记和当前状态。初选结束不代表可以发令。</p></div>
+          <div><h4>转设备判断 → 选目标和动作</h4><p>目录返回 <code>delegate</code> 时，插件把用户原话、房间快照和有关操作历史交给同一台 DGX。涉及灯组时还可能核对成员和开关方向。若范围无法核准，就请用户说清楚。</p></div>
+        </div>
+        <p><strong>一次用户输入、一次服务请求、一次评分批次和一次模型前向是不同的计量单位。</strong>单个选择题可以用一次前向给多个选项打分。同一批可以装多道题，推理引擎也可能拆批。网关的状态复读另计。</p>
+        <div class="dd-counts" aria-label="R2921 既有只读回放计数">
+          <div><b>231</b>条测试输入</div><div><b>456</b>次模型服务请求</div><div><b>1,106</b>批评分调用</div><div><b>1,430</b>道评分题</div>
+        </div>
+        <p>以上重算自 <a href="#office-direct-pack-r2920">R2921</a> 的对照组，剔除两条预热。8 条关灯输入每条 4 批，24 条双灯输入中 4 条用了 5 批、20 条用了 6 批。记录统计到评分接口，不能由此推出 GPU 的精确前向次数。这是一次历史回放，不代表每个版本的固定开销。</p>
+        <p>在<a href="#office-demo-rehearsal-r3587">最近的员工网页实测</a>中，开筒灯的目录判断和房间判断分别记录了 177 和 226 毫秒的模型耗时。下一版应让同一条消息能查到每步的问题类型、选择结果、批次、实际前向次数和等待时间，分别定位误判与延迟。</p>
+      </article>
+
+      <article id="decision-handoff">
+        <h3>02　谁来设计场景，谁来执行？</h3>
+        <p><strong>当前能力。</strong>办公室已有「下班离场」。老师模型可协助核对场景名称和处理已有场景的预约。自由创建、编辑还没有专门的交接入口。<a href="#office-scene-authoring-probe-r3590">24 条合成创建请求</a>中，8 条被判为未来规则，其中 7 条满足预约分支的入口条件。另有 1 条被建议立即关灯。实验没有调用老师模型或执行器，因此还测不出创建请求被老师接收的比例。</p>
+        <p><strong>拟议分工。</strong>给本地模型提供明确的任务选项。无需每次都串行增加一轮分类，先比较把新选项并入现有判断和另设分类两种方案。</p>
+        <dl class="dd-list">
+          <div><dt>创建或编辑</dt><dd>老师模型接收原始需求和最少必要的设备能力，生成可编辑草案。检查设备、范围、互斥动作和恢复办法，保存版本后再单独发布。创建本身不触发设备。</dd></div>
+          <div><dt>立即执行或预约</dt><dd>9B 选择已发布的场景。即时执行由现场程序核对当前版本和状态。预约交给调度器，到点再核对。模型给出的分数不能代替员工身份和设备权限。</dd></div>
+          <div><dt>咨询、暂缓或歧义</dt><dd>解释、保持现状或只问一个缺失条件。遇到设备范围冲突、老师不可用或没有匹配的已发布计划，保留原状态。</dd></div>
+        </dl>
+        <p>验收时分别记录路由是否正确、老师是否收到、方案是否保存、是否发生意外写入。只有这四项都可追踪，才有依据评价交接成功率。</p>
+      </article>
+
+      <article id="decision-model">
+        <h3>03　先定位误判，再决定是否增大模型</h3>
+        <p><a href="#office-spoken-lamp-scope-r3591">R3591 的 120 条口令</a>中，普通点名单灯答对 37/40，换成强调和简写的另一组为 25/40。点名两灯并保持其余不变为 9/12，排除一盏为 3/8，排除两盏为 1/12。44 条未通过中有 1 条只建议操作两盏中的一盏。其余 43 条也未答对，但没有建议立即开关。这批题刻意覆盖难例，不能换算成日常误判概率。</p>
+        <p>同一模型只改开关方向的提问方式，隔离对照的单灯正确数就从 <a href="#office-numbered-lamp-r2673">64/72 提高到 70/72</a>。复杂灯组仍会漏选。现有证据支持先改任务拆分和输入表达，模型容量是否足够仍待对照。多步判断共享原话和状态，错误可能相关，应直接测整条指令，不能把各步准确率简单相乘。</p>
+        <ol class="dd-plan">
+          <li><strong>固定基线。</strong>冻结在役权重、场景目录和测试集。按表达家族留出未见口语，换设备顺序、初态和房间，逐步标出第一次出错的位置。</li>
+          <li><strong>只改架构。</strong>沿用权重，增加创建与编辑去向，比较一次输出完整目标集合与目前的分步复核。同步检查误执行、漏选、越界和不必要追问。</li>
+          <li><strong>再比训练。</strong>在较好的架构上先做监督微调。以同一检查点、相近计算预算，对比继续监督训练和面向决策校准的强化学习（RLCD）。除任务正确率，还看高置信误判、Brier 分数与校准误差。</li>
+          <li><strong>最后比较规模。</strong>若相同难例在新架构和训练后仍持续出错，用相同输入与验收集对比更大模型，同时记录显存和尾部延迟。只有收益可复现才考虑换型。</li>
+        </ol>
+        <p class="dd-review"><strong>待评议的产品目标</strong>　点名单灯 ≥99%，完整多设备目标集合 ≥95%，创建需求路由召回 ≥99%，高风险反例在验收集中误执行 0 次。以上是建议门槛，尚未达到。每次报告同时给出分母和错例类型。</p>
+      </article>
+
+      <article id="decision-latency">
+        <h3>04　把收令、状态变化与最终显示分开计时</h3>
+        <p><a href="#office-demo-ack-observed-r3592">13 轮办公室彩排</a>共 26 笔完成并恢复的真实操作，跨多个版本。以下各项独立取中位数。实际灯亮灭时刻还需同步光学观测。</p>
+        <dl class="dd-list">
+          <div><dt>720.5 毫秒</dt><dd>回车至网页显示网关已收令。26 笔中有 23 笔在 1 秒内显示。建议初验继续记录第 90 百分位能否低于 1 秒。</dd></div>
+          <div><dt>1,555 毫秒</dt><dd>网关确认至首次读到新值。19 笔在确认至少一秒后发起读取仍得到旧值。等待涵盖设备响应、上报和采样间隔，无法只归因于网络。</dd></div>
+          <div><dt>2,959.5 毫秒</dt><dd>回车至网页显示最终核实结果。第 90 百分位为 3,896 毫秒。只有状态复读匹配，才显示已核实。</dd></div>
+        </dl>
+        <p><strong>保留发令前的现场核对。</strong>当前收到消息就异步查房间，本机内存只复用该消息的读数。发令前核对中位仅 36.5 毫秒。<a href="#office-timed-snapshot-r3516">每 250 毫秒周期预读的短时对照</a>中，准备阶段中位只快约 7 毫秒，读取次数从 32 增至 75。<a href="#office-power-first-r2965">另 28 次对照</a>里推送都晚于主动读回。缓存可以省掉部分初读等待，但写前缓存无法证明写后状态。演示前不启用常驻轮询。</p>
+      </article>
+
+      <article id="office-demo-screen-r3593">
+        <h3>05　初验演示到哪一步</h3>
+        <p><strong>已实控彩排。</strong>沿用员工插件 0.9.87 和现场服务 0.3.136。在办公室本机网页查照度、口语开筒灯，再运行已登记的离场场景。上轮离场前已有 14 项满足条件，发出 1 笔写入后复读 15/15 项到位。它证明场景能按差异执行，尚未证明 15 项同时变化时的表现。</p>
+        <p><strong>R3593 · 演示前只读筛选。</strong>在办公室核对 13 台设备在线，用在役 9B 和原场景目录筛选 24 句。每句跑三次。进入房间判断的请求分别使用原顺序、逆序、轮换顺序，第三轮还在内存中改变非目标灯的初态。目录直接命中的 3 句场景请求只重复检查初选，不受房间排列变化影响。</p>
+        <p>72 次初选流程中，9 次命中场景后停止，63 次追加房间请求。按目标、动作和适用的分组或通道条件核对，70/72 符合预期，23/24 句三次均通过。一句点名两条灯带并要求保留其他灯的说法两次触发澄清，已从备选剔除。本轮没有向员工网页发消息或写硬件。下一轮要用未见说法复测，并单独验收多项确实需要改变的场景。</p>
+        <p class="dd-review"><strong>欢迎评论</strong>　创建和编辑应与执行共用第一步判断吗？哪些多设备请求宁可追问也不能只执行一部分？演示时希望先看到网关收令，还是只看最终核实？</p>
+      </article>
+    </section>
 
     <section id="overview" aria-labelledby="overview-title">
       <div class="update-note" id="training-step-example"><h3>怎样读训练记录里的“80 步”</h3><p>一步指优化器更新一次可训练参数。以灯组实验 <a href="#office-lamp-scope-contrast-training-r280-r281">R281</a> 为例，160 句不同的原话，每句配上正序、反序两份灯具清单，得到 320 条训练样本。每累计 4 条样本更新一次参数，跑完这些样本共更新 80 次。</p><p>把同一句话换个设备顺序再训练，是为了让模型按灯名选灯。这样做没有增加用户说法的种类。另留 120 句只用于测试。比较不同实验时，还要看每步样本量、同一句话重复了几次，以及新说法的测试结果。</p><p><a href="https://github.com/sudoprivacy/local-decision-models/blob/a29adeee480a3bb2eec932acb4eaaae138c054e7/scripts/prepare_lamp_multi_reference.py">样本和步数的计算</a> · <a href="https://github.com/sudoprivacy/local-decision-models/blob/a29adeee480a3bb2eec932acb4eaaae138c054e7/tests/test_lamp_multi_reference.py">样本数与留出集核对</a></p></div>
