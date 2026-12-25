@@ -1,6 +1,7 @@
 """Read one previously identified office lamp on demand through a loopback endpoint."""
 
 import argparse
+import hashlib
 import hmac
 import ipaddress
 import json
@@ -118,7 +119,11 @@ class RegisteredGatewayMonitor:
     """Keep running full discovery windows for one enrolled read service; never store device state."""
 
     def __init__(self, config, *, track_interfaces=False, first_window=None, retry_status_probe=False,
-                 repeat_status_probe=False):
+                 repeat_status_probe=False, room_read_mode="parallel"):
+        if room_read_mode not in ("parallel", "ordered-recovery", "ordered"):
+            raise ValueError("Unsupported room read mode")
+        self.room_read_mode = room_read_mode
+        self.recovery_marker = None
         if repeat_status_probe and not retry_status_probe:
             raise ValueError("Repeated status probe requires directed retries")
         self.repeat_status_probe = repeat_status_probe
@@ -390,9 +395,37 @@ def room_collections(reader):
         return topology.result(), nodes
 
 
+def _ordered_recovery(config, monitor):
+    """Check an optional site setting only on interruption, never on a healthy read."""
+    if getattr(monitor, "room_read_mode", "parallel") in ("ordered", "ordered-recovery"):
+        return True
+    path = getattr(monitor, "recovery_marker", None)
+    if not isinstance(path, Path):
+        return False
+    encoded = json.dumps(config, sort_keys=True, separators=(",", ":")).encode()
+    expected = b"ordered-recovery-v1 " + hashlib.sha256(encoded).hexdigest().encode()
+    try:
+        if path.is_symlink():
+            return False
+        with path.open("rb") as stream:
+            return stream.read(len(expected) + 1) == expected
+    except OSError:
+        return False
+
+
 def model_room_observation(config, monitor, *, include_backlight, reader=None):
     """Discard an interrupted room read. Renew identity and read both halves once more."""
-    def observe(source):
+    def observe(source, *, ordered=False):
+        if ordered:
+            from ldm.yeelight_room import GroupReadbackSession
+
+            # Never retain the stream or one half of a pair between attempts.
+            # poll requires two fresh, matching replies and has no split fallback.
+            with closing(GroupReadbackSession(source)) as session:
+                pair = session.poll(source, 0, source.timeout)
+            if time.monotonic() >= deadline:
+                raise GatewayReadInterrupted("gateway_timeout")
+            return _room_devices(config, *pair, for_model=True, include_backlight=include_backlight)
         return observe_devices(config, for_model=True, include_backlight=include_backlight, reader=source)
 
     if monitor is None:
@@ -401,28 +434,35 @@ def model_room_observation(config, monitor, *, include_backlight, reader=None):
     # Only the initial authenticated read can use this path. It has no access to
     # command submission or to the ledger, and never retries a rejected response.
     deadline = time.monotonic() + reader.timeout
+    mode = getattr(monitor, "room_read_mode", "parallel")
     first = YeelightReader(reader.host, reader.port, timeout=min(0.35, reader.timeout))
     try:
-        result = observe(first)
+        result = observe(first, ordered=mode == "ordered")
     except GatewayReadInterrupted:
         if time.monotonic() >= deadline or not approval_active(config):
             raise
+        ordered = _ordered_recovery(config, monitor)
         fresh = monitor.reader()
         remaining = deadline - time.monotonic()
         if ((fresh.host, fresh.port) != (reader.host, reader.port)
                 or remaining <= 0 or not approval_active(config)):
             raise
-        result = observe(YeelightReader(fresh.host, fresh.port, timeout=min(fresh.timeout, remaining)))
+        retry = YeelightReader(fresh.host, fresh.port, timeout=min(fresh.timeout, remaining))
+        result = observe(retry, ordered=ordered)
     if not approval_active(config):
         raise ValueError("Registration changed during room observation")
     return result
 
 
 def observe_devices(config, *, for_model=False, include_backlight=False, reader=None):
-    allowed = config["read_nodes"]
     if reader is None:
         reader = registered_gateway_reader(config)
     topology, nodes = room_collections(reader)
+    return _room_devices(config, topology, nodes, for_model=for_model, include_backlight=include_backlight)
+
+
+def _room_devices(config, topology, nodes, *, for_model, include_backlight):
+    allowed = config["read_nodes"]
     when = datetime.now(UTC).isoformat(timespec="milliseconds")
     # All references are discarded before returning the observation.
     normalized = build_home_profile({"nodes": nodes}, "0" * 32, when)["collections"]["nodes"]
@@ -605,8 +645,12 @@ class Handler(BaseHTTPRequestHandler):
 
 def status_monitor(config, args):
     """Enable the extra directed query only on the status process, never on an actuator."""
-    return RegisteredGatewayMonitor(config, retry_status_probe=args.retry_status_probe,
-                                    repeat_status_probe=args.retry_status_probe and args.repeat_status_probe)
+    monitor = RegisteredGatewayMonitor(config, retry_status_probe=args.retry_status_probe,
+                                       room_read_mode=args.room_read_mode or "parallel",
+                                       repeat_status_probe=args.retry_status_probe and args.repeat_status_probe)
+    if args.room_read_mode is None:
+        monitor.recovery_marker = args.config.with_name("room-read-recovery.txt")
+    return monitor
 
 
 def status_parser():
@@ -618,6 +662,8 @@ def status_parser():
                         help="On address timeout, try one fresh directed probe before full discovery.")
     parser.add_argument("--repeat-status-probe", action=argparse.BooleanOptionalAction, default=True,
                         help="Repeat a missed directed retry halfway through its existing time budget.")
+    parser.add_argument("--room-read-mode", choices=("parallel", "ordered-recovery", "ordered"),
+                        help="Use one socket for both queries on compatible gateways, on recovery only or on every room read.")
     return parser
 
 
