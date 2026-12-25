@@ -173,12 +173,13 @@ def contact_receipts(write, snapshot, jobs):
 
 
 def run(policy, message, approved, *, raw, read, fresh, score, write, write_lamps=None, selection=None,
-        prepare_identity=None, write_single_power=None, early_score=None):
+        prepare_identity=None, write_single_power=None, early_score=None, power_probe=None):
     """Read and score the complete change set before the first field submission."""
     started = perf_counter_ns()
     report = {"targets": approved["targets"], "verified_writes": 0, "at_goal": None, "complete": False}
     with closing(room_batch.database()) as db:
-        code = room_batch.start_confirmed(db, policy, message, {"scene": approved})
+        extra = {"probe": power_probe} if type(power_probe) is room_batch.SceneProbe and prepare_identity else {}
+        code = room_batch.start_confirmed(db, policy, message, {"scene": approved}, **extra)
         if code is None:
             return previous(db, policy, message, approved) or {**report, "status": "already_claimed"}
         errors = (KeyError, TypeError, ValueError, OSError, sqlite3.Error, http.client.HTTPException, APIError)
@@ -250,12 +251,13 @@ def run(policy, message, approved, *, raw, read, fresh, score, write, write_lamp
                 # The field read is independent of the model. Keep the model on the
                 # calling thread and join the read before validating or dispatching.
                 last_sample = datetime.fromisoformat(selection_frame["observed_at"])
-                # After the scene claim, the child ID is known. Only start the
-                # identity probe here. A changed room still requires a new frame,
-                # and the field can consume a hint only for this exact child.
+                # Only suppress the ordinary hint if the committed child matches.
+                # The field independently checks identity and expires its own probe.
                 if (prepare_identity and selection.power_ordinal is not None
                         and selection_frame["revision"] == approved["plan_revision"]):
-                    prepare_identity(room_batch.child_id(code, selection.power_ordinal))
+                    child = room_batch.child_id(code, selection.power_ordinal)
+                    if not extra or child != power_probe.child:
+                        prepare_identity(child)
                 with ThreadPoolExecutor(max_workers=1) as worker:
                     pending_read = worker.submit(observe, "initial_room_read")
                     if early_score is None:

@@ -160,6 +160,8 @@ def _room_identity_enabled(policy):
 class _RoomIdentity:
     """One use of one local connection. The first POST never requests a room sample."""
 
+    power_probe = None
+
     def __init__(self, policy, message):
         self.message = message
         self.issued = time.monotonic()
@@ -2139,6 +2141,7 @@ def execute_scene(request, policy, message, text, history, proposal, *, selectio
         report = room_scene.run(policy, message, proposal, raw=text, read=read,
                                 fresh=room_sample_current, score=score, write=write, write_lamps=write_lamps,
                                 selection=selection, prepare_identity=prepare_identity if control is not None else None,
+                                power_probe=room_identity.power_probe if room_identity is not None else None,
                                 write_single_power=partial(write, single_power=True) if interactive else None,
                                 early_score=take_steps if interactive and prepared_steps is not None else None)
     # The final room read is already ordered after the field response. Only
@@ -2772,6 +2775,16 @@ class _ScenePurpose(Future):
             future.set_exception(exc)
             if not isinstance(exc, Exception):
                 raise
+            return
+        if (os.environ.get("MOSSWORK_OFFICE_SCENE_POWER_PROBE") == "v1"
+                and self.room_identity is not None and selection.power_ordinal is not None):
+            # This optional check can only schedule a read. The graph still checks
+            # the original answer against the freshly rebuilt plan before writing.
+            try:
+                office_scene_plan.verified_actions(selection.frame, advice)
+            except (KeyError, TypeError, ValueError):
+                return
+            return proposal, selection.power_ordinal
 
     def review(self, timings, request, policy, text, entry, snapshot, control):
         if self.name_vote is None:
@@ -3341,7 +3354,18 @@ class _EarlyRead:
 
                 if outcome.publish(decision, request, policy, text, vote, options, current,
                                    message=message, snapshot=snapshot):
-                    outcome.prepare_steps(request, policy, message, text, vote, options, snapshot, current, attach)
+                    ready = outcome.prepare_steps(request, policy, message, text, vote, options, snapshot, current, attach)
+                    if ready and current():
+                        from .room_batch import SceneProbe
+
+                        probe = SceneProbe(policy, message, *ready)
+                        with self.lock:
+                            if not self._can_finish_scene(slot, pending, outcome):
+                                return
+                            outcome.room_identity.power_probe = probe
+                        # Keep the blocking, identity-only POST off the graph and
+                        # outside its lock. The model result is already available.
+                        _hint_gateway(policy, probe.child, control)
                 return
             result = score_initial_room(request, snapshot, text, vote, **options)
             scored_at = time.perf_counter()

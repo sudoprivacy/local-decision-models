@@ -98,3 +98,31 @@ def test_concurrent_first_use_claims_each_review_only_once(tmp_path, monkeypatch
     with ThreadPoolExecutor(max_workers=4) as pool:
         results = [pool.submit(claim) for _ in range(4)]
         assert sum(future.result(timeout=15) is not None for future in results) == 1
+
+
+def test_scene_probe_can_correlate_only_one_matching_local_batch(tmp_path, monkeypatch):
+    from importlib.util import module_from_spec, spec_from_file_location
+
+    path = Path(__file__).resolve().parents[1] / "plugins" / "office-lamp" / "room_batch.py"
+    spec = spec_from_file_location("group_journal", path)
+    batch = module_from_spec(spec)
+    spec.loader.exec_module(batch)
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    policy = {"actor": "emp", "thread": "room", "site": "a"}
+    scene = {"revision": "approved"}
+    plan = {"scene": scene}
+    for change in ({"actor": "another"}, {"thread": "another"}, {"site": "b"}):
+        probe = batch.SceneProbe(policy, "msg", scene, 2)
+        assert probe.take({**policy, **change}, "msg", plan) is None
+        assert probe.take(policy, "msg", plan) is None
+    for other, data in (("other", plan), ("msg", {"scene": {"revision": "changed"}})):
+        assert batch.SceneProbe(policy, "msg", scene, 2).take(policy, other, data) is None
+    probe = batch.SceneProbe(policy, "msg", scene, 2)
+    with closing(batch.database()) as db:
+        assert db.execute("SELECT COUNT(*) FROM batches").fetchone()[0] == 0
+        code = batch.start_confirmed(db, policy, "msg", plan, probe=probe)
+        assert batch.child_id(code, 2) == probe.child and batch.child_id(code, 3) != probe.child
+        assert probe.take(policy, "msg", plan) is None
+        assert batch.start_confirmed(db, policy, "msg", plan, probe=probe) is None
+        assert batch.start_confirmed(db, policy, "another", plan, probe={"_code": "untrusted"}) != "untrusted"
+        assert db.execute("SELECT COUNT(*) FROM batches").fetchone()[0] == 2

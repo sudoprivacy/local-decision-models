@@ -363,9 +363,31 @@ def database():
     return db
 
 
-def start_confirmed(db, policy, source, plan):
+class SceneProbe:
+    """A local random correlation value only. No ledger entry, approval or device state."""
+
+    def __init__(self, policy, source, proposal, ordinal):
+        self._code = secrets.token_hex(8)
+        self._scope = self._key(policy, source, {"scene": proposal})
+        self.issued = time.monotonic()
+        self.child = child_id(self._code, ordinal)
+
+    @staticmethod
+    def _key(policy, source, plan):
+        return hashlib.sha256(json.dumps([policy, source, plan], sort_keys=True).encode()).digest()
+
+    def take(self, policy, source, plan):
+        code, self._code = self._code, None
+        if self._key(policy, source, plan) == self._scope and 0 <= time.monotonic() - self.issued < .175:
+            return code
+        return None
+
+
+def start_confirmed(db, policy, source, plan, *, probe=None):
     """Only called after the native review or an enrolled repeat is atomically claimed."""
-    code = secrets.token_hex(8)
+    # The code always originates here. No field of an incoming request selects a batch ID.
+    prepared = probe.take(policy, source, plan) if type(probe) is SceneProbe else None
+    code = prepared or secrets.token_hex(8)
     with db:
         n = db.execute("INSERT INTO batches VALUES (?,?,?,?,?,?,?) ON CONFLICT(actor,thread,source) DO NOTHING",
                        (code, policy["actor"], policy["thread"], source, time.time(),

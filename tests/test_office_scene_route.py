@@ -1386,7 +1386,46 @@ def test_scene_room_identity_is_optional_and_never_grants_a_write(employee_room,
     assert len(room.writes) == (2 if case == "multi" else int(case in ("direct", "review")))
 
 
-def exercise_scene_offer(employee_room, monkeypatch, case):
+@pytest.mark.parametrize("employee_room", ["catalog_name"], indirect=True)
+@pytest.mark.parametrize("case", [
+    "direct", "review", "expired_probe", "probe_in_flight", "drain", "pending_booking", "changed_room", "lost_ack",
+    "veto", "query", "hold", "error", "all_done", "multi", "changed_intent", "different_frame",
+])
+def test_scored_scene_may_prepare_gateway_identity_but_never_claim_or_dispatch(employee_room, monkeypatch, case):
+    import employee_scene_plugin as app
+
+    room = employee_room
+    room.probes, room.probe_mode = [], "new"
+    monkeypatch.setattr(app, "_room_identity_enabled", lambda _: True)
+    monkeypatch.setenv("MOSSWORK_OFFICE_SCENE_POWER_PROBE", "v1")
+    early_hints = []
+    in_flight = (Event(), Event()) if case == "probe_in_flight" else None
+    finished = []
+
+    def observe(policy, child, control):
+        assert child.startswith("group-") and not control.drain_requested
+        assert not room.writes and not room.questions and room.read_count == 1
+        assert app._can_prepare(policy, "fixture-turn")
+        early_hints.append(child)
+        if case == "expired_probe":
+            app._early_read.advice[3].room_identity.power_probe.issued -= 1
+        if in_flight:
+            in_flight[0].set()
+            finished.append(in_flight[1].wait(4))
+
+    monkeypatch.setattr(app, "_hint_gateway", observe)
+    exercise_scene_offer(room, monkeypatch, "direct" if case == "expired_probe" or in_flight else case,
+                         early_hints=early_hints, expired=case == "expired_probe", probe_wait=in_flight)
+    if in_flight:
+        assert finished == [True]
+    assert len(early_hints) == int(case not in ("multi", "all_done", "query", "veto", "hold", "error"))
+    if case in ("direct", "review", "lost_ack", "expired_probe", "probe_in_flight"):
+        assert (early_hints[0] == room.observe_power[0][0]) is (case != "expired_probe")
+    elif case != "multi":
+        assert not room.writes
+
+
+def exercise_scene_offer(employee_room, monkeypatch, case, *, early_hints=None, expired=False, probe_wait=None):
     from concurrent.futures import Future
     from time import perf_counter
 
@@ -1548,10 +1587,10 @@ def exercise_scene_offer(employee_room, monkeypatch, case):
                 assert stage.is_set()
             assert "member_score_overlap" not in report["timings_ms"]
         return
-    if racing:
+    if racing or probe_wait:
         worker = Thread(target=early._offer, args=(early.slot, [], True))
         worker.start()
-        assert entered.wait(4)
+        assert (probe_wait[0] if probe_wait else entered).wait(4)
     else:
         if case == "late_graph":
             # A handoff while the read-only plan is being built prevents a
@@ -1592,11 +1631,20 @@ def exercise_scene_offer(employee_room, monkeypatch, case):
     if case == "rule":
         assert not calls and early.advice[3].steps is None
         return
-    result = room.submit(runtime=runtime, booking_context=context)
+    try:
+        result = room.submit(runtime=runtime, booking_context=context)
+    finally:
+        if probe_wait:
+            # The graph must not wait for the optional HTTP response.
+            probe_wait[1].set()
+            worker.join(4)
+            assert not worker.is_alive()
     if racing:
         worker.join(4)
         assert reread.is_set() and not worker.is_alive()
-    if case in ("direct", "review", "in_flight"):
+    if early_hints and not expired:
+        assert not hints
+    elif case in ("direct", "review", "in_flight"):
         assert hints == [(room.observe_power[0][0], .045 if racing else .015)]
     elif case in ("multi", "all_done", "drain", "pending_booking", "hold", "query"):
         assert not hints
