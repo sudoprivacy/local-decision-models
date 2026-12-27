@@ -300,6 +300,72 @@ def pair_goals(model, context, policy, text, snapshot, timings):
     return goals
 
 
+PAIR_FILE = "office-pair-trial.json"
+PAIR_SCHEMA = "office.opposed-power-trial.v1"
+
+
+def pair_digest(profile, text, powers, before):
+    """Pin the operator's reviewed turn, inventory, two transitions and preconditions.
+    This hash is compared after scoring. It supplies neither goals nor model input.
+    """
+    if (profile["mode"] != "review" or len(powers) != 2 or set(powers.values()) != {True, False}
+            or any(type(v) is not bool for v in powers.values())
+            or set(before) != set(profile["targets"]) or not set(powers) <= set(before)
+            or any(type(v) is not bool for v in before.values())):
+        raise ValueError("not a reviewed power pair")
+    for name, power in powers.items():
+        check_scope(profile, name, power, profile["targets"][name]["identity"])
+    return hashlib.sha256(encode([PAIR_SCHEMA, profile, text, powers, before])).hexdigest()
+
+
+def pair_trial(profile, text, powers, before):
+    """A separate, short-lived approval is mandatory. No approval leaves 0.10.8 behaviour."""
+    binding = Path(os.environ.get("MOSSWORK_LAMP_BINDING", str(Path.home() / ".mosswork/office-lamp-binding.json")))
+    path = binding.with_name(PAIR_FILE)
+    if path.is_symlink():
+        raise ValueError("invalid pair approval")
+    try:
+        with path.open("rb") as stream:
+            data = stream.read(2049)
+    except FileNotFoundError:
+        return None
+    if len(data) > 2048:
+        raise ValueError("oversized pair approval")
+    record = json.loads(data, object_pairs_hook=unique)
+    if (type(record) is not dict or set(record) != {"schema", "digest", "mode", "nonce", "until"}
+            or record["schema"] != PAIR_SCHEMA or record["mode"] not in ("preview", "supervised")
+            or type(record["until"]) is not int or not 0 < record["until"] - time.time() <= 600
+            or not isinstance(record["nonce"], str) or not re.fullmatch("[a-f0-9]{32}", record["nonce"])):
+        raise ValueError("invalid pair approval")
+    return record if record["digest"] == pair_digest(profile, text, powers, before) else None
+
+
+def member_vote(raw, name, before):
+    """A 9B vote sees the employee's original words and one real observation, never a proposed goal."""
+    item = json.loads(raw, object_pairs_hook=unique)
+    if (type(item) is not dict or set(item) != {"model", "mode", "executed", "inference_ms",
+                                                 "lamp_name", "power_before", "model_action"}
+            or item["model"] != "home-decision-9b" or item["mode"] != "advice"
+            or item["executed"] is not False or type(item["inference_ms"]) is not int
+            or not 0 <= item["inference_ms"] <= 15000 or item["lamp_name"] != name
+            or type(before) is not bool or item["power_before"] is not before
+            or item["model_action"] not in ("turn_on", "turn_off")):
+        raise ValueError("incomplete lamp vote")
+    return item
+
+
+def verify_transitions(initial, current_sample, powers):
+    """Two full reads must agree on every actuator except the intended power changes."""
+    from copy import deepcopy
+
+    expected = deepcopy(initial)
+    for row in expected["devices"]:
+        name = row.get("display_name")
+        if row["product_type"] == 3 and name in powers:
+            row["state"]["power"] = powers[name]
+    return stable(expected, current_sample)
+
+
 def compare_pair(snapshot, result, goals):
     """Let only an unchanged, fully covered original proposal continue along its own route."""
     labels = {row["display_name"]: row["label"] for row in snapshot["devices"] if row["product_type"] == 3}

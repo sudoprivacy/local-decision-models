@@ -4118,8 +4118,103 @@ def native_review_turn(request, context, policy, text, message, history, snapsho
                            direct=True, reviewed_identity=identity)
 
 
-def _pair_refusal(request, context, policy, text, history, snapshot, result, timings):
-    """Compare two named goals. Never supply a missing field decision or send a command."""
+def _supervised_pair(request, policy, message, text, snapshot, goals, profile, trial, timings):
+    """A supervised pair uses two independent member scores, one signed packet and one journal."""
+    from contextlib import closing
+    from . import native_review as native, room_batch as batch
+
+    attempted = False
+    try:
+        powers = {n: op == "on" for n, (op, _) in goals.items()}
+        before = {n: state[0] for n, state in native.lamps(snapshot).items()}
+        control = getattr(getattr(request, "runtime", None), "control", None)
+        def check(sample):
+            if (getattr(control, "drain_requested", False)
+                    or not policy.get("web_score_key_file") or not registered_model(request, policy)
+                    or not all(policy.get(k) is True for k in ("room_batch_control", "room_named_lamp_control",
+                                                                "room_lamp_control"))
+                    or not all(sample.get(k) is True for k in ("group_lamp_member_goals", "group_lamp_power"))
+                    or not _baseline_enabled(policy) or not _baseline_enabled(policy, group=True)
+                    or _load_binding() != policy or native.active_profile(policy, daily=True) != profile
+                    or not trial or native.pair_trial(profile, text, powers, before) != trial):
+                raise ValueError("pair scope changed")
+            native.current(sample)
+            rows = {r["display_name"]: r for r in sample["devices"] if r["product_type"] == 3}
+            if len({r["label"] for r in rows.values()}) != 4:
+                raise ValueError("ambiguous room")
+            for name, rule in profile["targets"].items():
+                bound = absolute_binding(policy, sample, rows[name])
+                if not bound or bound[0] != rule["identity"] or bound[1]["power"] is not before[name]:
+                    raise ValueError("pair identities changed")
+            return rows
+
+        check(snapshot)
+        votes = {}
+        for index, name in enumerate(powers):
+            observation = dict(lamp_name=name, power=before[name], online=True)
+            frame = "residential.lamp.observation.v1\n" + json.dumps(observation)
+            raw = timed_call(timings, f"pair_vote_{index}_ms", score_advice, request, frame, text)
+            votes[name] = native.member_vote(raw.text, name, before[name])
+        selected = {name: vote["model_action"] == "turn_on" for name, vote in votes.items()}
+        if selected != powers:
+            raise ValueError("member scores disagree with full plan")
+        fresh = timed_call(timings, "pair_preflight_ms", read_status, policy, room=True, room_properties=True)
+        if not native.stable(snapshot, fresh):
+            raise ValueError("changed room")
+        rows = check(fresh)
+        descriptions = [name + ("打开" if goal else "关闭") for name, goal in selected.items()]
+        summary = "，".join(descriptions)
+        if trial["mode"] == "preview":
+            return chat_reply(f"双灯彩排通过，{summary}。逐灯判断与复读一致，未发送设备指令。", history_read=True)
+        changes = sum(before[n] is not goal for n, goal in selected.items())
+        if not changes:
+            return chat_reply(f"{summary}。两盏灯已到位，未发送设备指令。", history_read=True)
+        plan = dict(action="set_member_power", decision_source="opposed_pair", text=text,
+                    members=[dict(label=rows[n]["label"], name=n, goal=g) for n, g in selected.items()])
+        with closing(batch.database()) as db:
+            code = batch.start_confirmed(db, policy, message, plan)
+            if code is None:
+                return chat_reply("这条双灯请求已受理，请查看原回执。")
+            members = [dict(name=n, before=before[n], goal=g, message=batch.child_id(code, i),
+                            handle=fresh["lamp_bindings"][n].get("target_handle"))
+                       for i, (n, g) in enumerate(selected.items())]
+            with db:
+                db.execute("CREATE TABLE IF NOT EXISTS pair_claims(nonce TEXT PRIMARY KEY, code TEXT UNIQUE)")
+                if db.execute("INSERT OR IGNORE INTO pair_claims VALUES (?,?)", (trial["nonce"], code)).rowcount != 1:
+                    db.execute("UPDATE batches SET state='held' WHERE code=?", (code,))
+                    return chat_reply("这次双灯验收已受理，没有重复发送。")
+                db.executemany("INSERT INTO batch_items VALUES (?,?,?)", [
+                    (code, i, json.dumps(dict(message=m["message"], status="started"))) for i, m in enumerate(members)])
+            check(fresh)
+            # No score from the teacher or from the room abstention is signed.
+            score = dict(mode="advice", model="home-decision-9b", executed=False, action="set_member_power",
+                         inference_ms=sum(v["inference_ms"] for v in votes.values()))
+            attempted = True
+            receipts = timed_call(timings, "pair_submit_ms", dispatch_lamp_group, policy, code, text, members, score)
+            for i, receipt in enumerate(receipts):
+                batch.record(db, code, i, receipt)
+            matched = len(receipts) == 2 and all(
+                item.get("environment") == "office" and item.get("power_after") is member["goal"]
+                and (item["status"] == "power_observed" and item.get("gateway_ack") is True
+                     if member["before"] != member["goal"] else item["status"] == "already_at_state")
+                for item, member in zip(receipts, members))
+            after = timed_call(timings, "pair_readback_ms", read_status, policy, room=True, room_properties=True)
+            if not matched or not native.verify_transitions(fresh, after, selected):
+                batch.finish(db, code, "requires_review")
+                return chat_reply("双灯操作已提交，回执或全房复读未完全匹配，请核对现场。请勿重复发送。")
+            batch.finish(db, code, "complete")
+        reply = chat_reply(f"{summary}。网关确认 {changes} 项变化，复读两盏灯均到位，其他执行器状态未变。")
+        reply.result[0].response_metadata["office_pair_readback"] = dict(
+            targets=2, at_goal=2, verified_writes=changes, status="verified", observed_at=after["observed_at"])
+        return reply
+    except Exception:
+        if attempted:
+            return chat_reply("双灯操作已提交，结果尚未核实，请勿重复发送。")
+        return chat_reply("逐灯判断、读数或登记未能同时核实，本次没有发送设备指令。", history_read=True)
+
+
+def _pair_review(request, context, policy, text, history, snapshot, result, timings, *, supervised_message=None):
+    """Compare two goals. Only a separately approved pair can enter independent scoring."""
     from . import native_review as native
     from .room_batch import lamp_reference
 
@@ -4162,6 +4257,15 @@ def _pair_refusal(request, context, policy, text, history, snapshot, result, tim
             if operation in ("on", "off"):
                 native.check_scope(profile, name, operation == "on", pinned[name])
         note = native.compare_pair(snapshot, result, goals)
+        if (supervised_message and profile["mode"] == "review" and result["action"] == "clarify"
+                and result["target"] == "clarify" and {op for op, _ in goals.values()} == {"on", "off"}
+                and not any(k in result for k in ("room_brightness", "room_kelvin", "same_lamp_open", "members",
+                                                 "room_backlight", "room_contact", "curtain_position"))):
+            before = {name: state[0] for name, state in native.lamps(snapshot).items()}
+            trial = native.pair_trial(profile, text, {n: op == "on" for n, (op, _) in goals.items()}, before)
+            if trial:
+                return _supervised_pair(request, policy, supervised_message, text, snapshot,
+                                        goals, profile, trial, timings)
         if note is None and profile["mode"] == "review":
             return None
         return chat_reply(note or "两盏灯的目标一致。当前只供预览，没有发送设备指令。", history_read=True)
@@ -4405,7 +4509,10 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
         if (with_history and not message.startswith("cron:") and action not in (
                 "help_request", "text_request", "hold", "future_rule", "review_restore",
                 "list_devices", "read_lux", "read_motion", "question", "unavailable")):
-            pair_note = _pair_refusal(request, booking_context, policy, text, history, snapshot, result, timings)
+            supervised = (message if groups_enabled and not independent_request and catalog_vote is not None
+                          and catalog_vote.get("action") == "delegate" else None)
+            pair_note = _pair_review(request, booking_context, policy, text, history, snapshot, result, timings,
+                                     supervised_message=supervised)
             if pair_note is not None:
                 return pair_note
         if target is None and action == "help_request":

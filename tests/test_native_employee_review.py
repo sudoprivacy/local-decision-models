@@ -464,6 +464,169 @@ class NativeReviewTests(unittest.TestCase):
         self.post.assert_called_once()
         self.dispatch.assert_not_called()
 
+    def supervised_fixture(self):
+        from employee_test import room_batch
+        from configure_opposed_power_trial import reviewed_pair
+        run = self.pair_fixture()
+        self.file = self.folder / ".mosswork/office-lamp-binding.json"
+        self.file.parent.mkdir()
+        self.file.write_text(json.dumps(self.policy))
+        self.profile = self.file.with_name(self.native.DAILY_FILE)
+        self.profile.write_bytes(self.native.encode(self.daily))
+        self.enterContext(patch.dict(os.environ, {"LOCALAPPDATA":str(self.folder),
+                                                 "MOSSWORK_LAMP_BINDING":str(self.file)}))
+        for snapshot in (self.before, self.after):
+            snapshot.update(group_lamp_power=True, group_lamp_member_goals=True)
+            snapshot["devices"][1]["state"]["power"] = True
+        self.m.first_room_read.return_value = self.before, dict(action="delegate", inference_ms=21)
+        self.m.absolute_binding.side_effect = lambda policy, sample, row: (
+            sample["lamp_bindings"][row["display_name"]]["target_handle"], dict(power=row["state"]["power"]))
+        self.expected = {"壁灯":True, "吊灯":False}
+        self.final = deepcopy(self.after)
+        self.final["observed_at"] = (datetime.now(timezone.utc)+timedelta(milliseconds=50)).isoformat()
+        for row in self.final["devices"][:2]:
+            row["state"]["power"] = self.expected[row["display_name"]]
+        def vote(request, frame, text):
+            self.assertEqual(text, self.text)
+            head, obs = frame.split("\n")
+            self.assertEqual(head, "residential.lamp.observation.v1")
+            obs = json.loads(obs)
+            self.assertEqual(set(obs), {"lamp_name","online","power"})
+            name = obs["lamp_name"]
+            self.assertIs(obs["power"], not self.expected[name])
+            return NS(text=json.dumps(dict(lamp_name=name, power_before=obs["power"],
+                model_action="turn_on" if self.expected[name] else "turn_off",
+                mode="advice", model="home-decision-9b", executed=False, inference_ms=17)))
+        self.voter = self.enterContext(patch.object(self.m, "score_advice", side_effect=vote))
+        def send(policy, code, text, members, score):
+            self.assertEqual(score,dict(mode="advice", model="home-decision-9b", executed=False,
+                                        action="set_member_power", inference_ms=34))
+            self.assertEqual(text, self.text)
+            self.assertEqual({m["name"]:m["goal"] for m in members}, self.expected)
+            self.assertEqual([m["message"] for m in members], [room_batch.child_id(code,i) for i in range(2)])
+            return [dict(status="power_observed", requested_power=m["goal"], gateway_ack=True, executed=True,
+                         power_after=m["goal"], environment="office") for m in members]
+        self.send_packet = self.enterContext(patch.object(self.m,"dispatch_lamp_group",side_effect=send))
+        self.run_pair = lambda: run(dict(action="clarify",target="clarify"))
+        self.arm_pair = lambda mode: reviewed_pair(self.folder, self.native, self.policy, self.before, self.text,
+                                                   self.expected, mode=mode)
+        return run
+
+    def test_pair_approval_allows_only_two_independent_member_votes_and_one_packet(self):
+        self.supervised_fixture()
+        with self.arm_pair("preview"):
+            self.assertIn("双灯彩排通过", self.run_pair())
+        self.send_packet.assert_not_called()
+        with self.arm_pair("supervised"):
+            self.m.read_status.side_effect = [self.after,self.final,self.after]
+            self.assertIn("确认 2 项变化", self.run_pair())
+            self.assertIn("已受理", self.run_pair())
+        self.send_packet.assert_called_once()
+        self.assertEqual(self.voter.call_count,6)
+        self.assertFalse(self.file.with_name(self.native.PAIR_FILE).exists())
+        self.dispatch.assert_not_called()
+
+    def test_pair_no_approval_on_a_different_request_or_a_contradictory_room_decision(self):
+        run = self.supervised_fixture()
+        with self.arm_pair("supervised"):
+            self.assertIn("均未操作",run(self.group))
+            self.assertIn("均未操作",run(dict(target="l0",action="read")))
+            self.text += "！"
+            self.assertIn("均未操作",self.run_pair())
+        self.voter.assert_not_called()
+        self.send_packet.assert_not_called()
+
+    def test_pair_invalid_member_score_or_change_during_preflight_stops_the_packet(self):
+        self.supervised_fixture()
+        vote = self.voter.side_effect
+        with self.arm_pair("supervised"):
+            for edit in (dict(model_action="keep"),dict(model_action="turn_off"),dict(executed=True),
+                         dict(power_before=1),dict(lamp_name="吊灯"),dict(inference_ms=True)):
+                self.voter.side_effect = lambda *a: NS(text=json.dumps(json.loads(vote(*a).text) | edit))
+                self.assertIn("没有发送",self.run_pair())
+            self.voter.side_effect = vote
+            self.after["devices"][3]["state"]["power"] = True
+            self.assertIn("没有发送", self.run_pair())
+            self.after["devices"][3]["state"]["power"] = False
+            self.after["group_lamp_member_goals"] = False
+            self.assertIn("没有发送", self.run_pair())
+        self.send_packet.assert_not_called()
+
+    def test_pair_timeout_is_uncertain_and_never_a_retry(self):
+        self.supervised_fixture()
+        self.send_packet.side_effect = TimeoutError("no response")
+        with self.arm_pair("supervised"):
+            self.assertIn("尚未核实", self.run_pair())
+            self.assertIn("已受理", self.run_pair())
+        self.send_packet.assert_called_once()
+
+    def test_pair_acknowledgements_do_not_replace_full_room_readback(self):
+        self.supervised_fixture()
+        self.final["devices"][2]["state"]["brightness_percent"] -= 1
+        self.m.read_status.side_effect = [self.after,self.final]
+        with self.arm_pair("supervised"):
+            self.assertIn("未完全匹配", self.run_pair())
+        self.send_packet.assert_called_once()
+
+    def test_pair_expired_or_replaced_approval_is_not_a_grant(self):
+        self.supervised_fixture()
+        marker = self.file.with_name(self.native.PAIR_FILE)
+        with self.arm_pair("supervised"):
+            raw = marker.read_bytes()
+            try:
+                for edit in (dict(until=int(time.time())-1), dict(digest="f"*64), dict(until=True),
+                             dict(mode="allow"),dict(nonce="x")):
+                    marker.write_bytes(self.native.encode(json.loads(raw) | edit))
+                    self.run_pair()
+            finally:
+                marker.write_bytes(raw)
+        self.voter.assert_not_called()
+        self.send_packet.assert_not_called()
+
+    def test_pair_nonce_cannot_be_spent_twice_with_distinct_messages(self):
+        self.supervised_fixture()
+        self.m.read_status.side_effect = [self.after,self.final,self.after]
+        with self.arm_pair("supervised"):
+            def run(key):
+                return self.m._pair_review(self.request, NS(), self.policy, self.text, [], self.before,
+                        self.result | dict(target="clarify",action="clarify"), {}, supervised_message=key)
+            self.assertIn("确认 2 项变化", run("one").result[0].content)
+            self.assertIn("没有重复发送", run("two").result[0].content)
+        self.send_packet.assert_called_once()
+
+    def test_pair_signed_packet_validates_both_member_receipts_in_order(self):
+        from employee_test import lamp_score_receipt as wire
+        self.setup_daily()
+        policy = self.policy | dict(host="127.0.0.1",port=1,service_key="fake")
+        members = [dict(message="group-"+k*64, name=name, handle=handle, before=not goal, goal=goal)
+                   for k,name,handle,goal in [("a","壁灯",None,True),("b","吊灯","c"*64,False)]]
+        score = dict(action="set_member_power",mode="advice",model="home-decision-9b",executed=False,inference_ms=30)
+        with patch.object(self.m.http.client,"HTTPConnection") as conn:
+            response = conn.return_value.getresponse.return_value
+            response.status = 200
+            receipts = [dict(status="power_observed",message=m["message"],environment="office",lamp_name=m["name"],
+                             target_handle=m["handle"],requested_power=m["goal"],power_after=m["goal"],
+                             gateway_ack=True,executed=True,model_action="turn_on" if m["goal"] else "turn_off")
+                        for m in members]
+            for items in (receipts,receipts[::-1]):
+                response.read.return_value = json.dumps(dict(message="msg",status="verified",members=items,
+                                                              packet_acknowledged=True)).encode()
+                def send():
+                    return self.m.dispatch_lamp_group(policy,"msg",self.text,members,score)
+                if items is receipts:
+                    self.assertEqual(send(),receipts)
+                else:
+                    with self.assertRaises(ValueError):
+                        send()
+            method, path, data, _ = conn.return_value.request.call_args.args
+            self.assertEqual((method,path),("POST","/absolute-lamp-group"))
+            advice = json.loads(data)["advice"]
+            context = wire.request_digest(policy["actor"],policy["thread"],"msg",self.text)
+            self.assertEqual(wire.verify_lamp_group(policy["web_score_key_file"],advice,context)["members"],members)
+            advice["members"][0]["goal"] = False
+            with self.assertRaises(ValueError):
+                wire.verify_lamp_group(policy["web_score_key_file"],advice,context)
+
     def test_blind_veto_or_wrong_mode_never_retries_a_different_route(self):
         self.single_target()
         self.post.side_effect = self.independent
