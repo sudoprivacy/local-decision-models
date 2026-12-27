@@ -4029,7 +4029,7 @@ def native_review_turn(request, context, policy, text, message, history, snapsho
         proposal = native.plan(request.model, context, policy, text, snapshot, window, timings)
         if proposal is None:
             return chat_reply("整句未通过单灯复核，没有发送设备指令。", history_read=True)
-        name, goal, preserve = proposal
+        name, goal, preserve, named_review = proposal
         row, = (d for d in snapshot["devices"] if d.get("display_name") == name)
         if not absolute_binding(policy, snapshot, row):
             raise ValueError("missing binding")
@@ -4042,7 +4042,11 @@ def native_review_turn(request, context, policy, text, message, history, snapsho
             raise ValueError("not a single power reference")
         abstained = (result["action"] == "clarify" and result["target"] in (None, "clarify")
                      and not result.get("request_purpose"))
-        if not abstained and (result["action"] != action or result["target"] != row["label"]):
+        # A named but incomplete room decision may be studied in a dry run only.
+        # A corroborating per-lamp vote never expands live execution eligibility.
+        study = (window["mode"] == "preview" and named_review and result["action"] == "clarify"
+                 and result["target"] == row["label"] and not result.get("request_purpose"))
+        if not (abstained or study) and (result["action"] != action or result["target"] != row["label"]):
             return chat_reply("房间模型与单灯计划不一致，没有发送设备指令。", history_read=True)
         again = read_status(policy, room=True, room_properties=True)
         if (not native.stable(snapshot, again) or native.window(policy) != window
@@ -4051,8 +4055,8 @@ def native_review_turn(request, context, policy, text, message, history, snapsho
             raise ValueError("room changed")
         # The reviewed observation may already be older than the signed
         # baseline's two-second limit. Never attach a new time to an old score.
-        # Only an abstention permits a canonical confirmation of the proposal.
-        confirm = (("打开" if goal else "关闭") + name) if abstained else text
+        # Live requests still require a complete abstention for a canonical confirmation.
+        confirm = (("打开" if goal else "关闭") + name) if abstained or study else text
         check = {k: v for k, v in options.items() if k != "catalog"}
         fresh = timed_call(timings, "native_confirmation_ms", score_room, request, again, confirm, **check)
         current_row, = (d for d in again["devices"] if d["label"] == row["label"])
@@ -4070,6 +4074,9 @@ def native_review_turn(request, context, policy, text, message, history, snapsho
             signed = sign_named_room_power(policy, message, text, named, fresh)
             bind_observation(policy["web_score_key_file"], again, signed)
             keep = "，保持" + "、".join(preserve) + "不变" if preserve else ""
+            if study:
+                return chat_reply("逐灯复核与新读数上的计划一致，建议" + ("打开" if goal else "关闭")
+                                  + name + keep + "。仅供对照，未发送设备指令。", history_read=True)
             return chat_reply("单灯彩排通过，计划" + ("打开" if goal else "关闭") + name + keep
                               + "。复读一致，未发送设备指令。", history_read=True)
     except Exception:

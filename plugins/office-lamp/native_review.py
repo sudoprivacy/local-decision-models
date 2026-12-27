@@ -140,12 +140,19 @@ def plan(model, context, policy, text, snapshot, record, timings):
             or evidence["路径"] not in ("本地 9B", "本地 9B → 本地 30B 对照")):
         raise ValueError("incomplete proposal")
     first = evidence["9B"]
+    named_review = False
     if first["动作"] == "clarify" and first["候选"] is None:
         if evidence["路径"] == "本地 9B":
             raise ValueError("missing role review")
+        if "待确认目标" in first or "逐灯复核" in first:
+            required = {lamp: "keep" for lamp in preserve}
+            required[name] = "turn_on" if power else "turn_off"
+            if first.get("待确认目标") != name or first.get("逐灯复核") != required:
+                raise ValueError("incomplete role review")
+            named_review = True
     elif (first["动作"] != ("turn_on" if power else "turn_off")
           or first["候选"] != {"步骤": [step], "保持原状": []}):
         raise ValueError("conflicting proposal")
     if preserve and evidence["路径"] == "本地 9B":
         raise ValueError("missing preservation check")
-    return name, power, preserve
+    return name, power, preserve, named_review

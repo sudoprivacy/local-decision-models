@@ -135,7 +135,7 @@ class PowerDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.req.model = SimpleNamespace()
         self.enterContext(patch.object(p, "registered_model", return_value=True))
         self.enterContext(patch.object(native_review, "window", return_value={"mode": "supervised"}))
-        self.enterContext(patch.object(native_review, "plan", return_value=("吊灯", True, [])))
+        self.enterContext(patch.object(native_review, "plan", return_value=("吊灯", True, [], False)))
 
         def decision(req, policy, text, message, history, _enabled, timings, *_args, **kwargs):
             rows = [

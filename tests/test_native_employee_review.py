@@ -48,6 +48,7 @@ class NativeReviewTests(unittest.TestCase):
         self.request = NS(model=NS(model_name="home-decision-9b", openai_api_base="http://127.0.0.1:18769/v1"))
         self.text = "请点亮壁灯，吊灯维持原样"
         self.edits = {}
+        self.named_votes = {}
         self.post = self.enterContext(patch.object(self.native, "post", side_effect=self.answer))
         self.dispatch = self.enterContext(patch.object(self.m, "room_power_turn", return_value="dispatch"))
         named = dict(name="壁灯", power=False, bound=True, target_handle="c"*64)
@@ -63,6 +64,7 @@ class NativeReviewTests(unittest.TestCase):
         step = {"设备":"壁灯", "动作":"on", "值":None}
         evidence = {"实物写入":False, "云端调用":False, "路径":"本地 9B → 本地 30B 对照",
                     "计划":{"步骤":[step], "保持原状":["吊灯"]}, "9B":{"候选":None, "动作":"clarify"}}
+        evidence["9B"].update(self.named_votes)
         result = {k:data[k] for k in ("schema","request_id","observed_at")}
         return result | dict(evidence=evidence, review={"target":"壁灯","power":True},
                              binding=hashlib.sha256(body).hexdigest(), executed=False, elapsed_ms=128) | self.edits
@@ -93,6 +95,46 @@ class NativeReviewTests(unittest.TestCase):
         self.score.assert_called_once_with(self.request, self.after, self.text)
         self.assertIs(args.args[8], True)
         self.assertTrue(args.kwargs["direct"])
+
+    def test_named_abstention_is_a_comparison_only_even_with_matching_fresh_score(self):
+        self.result["action"] = "clarify"
+        self.named_votes = {"待确认目标": "壁灯", "逐灯复核": {"壁灯": "turn_on", "吊灯": "keep"}}
+        self.enable()
+        reply = self.invoke().result[0].content
+        self.assertIn("仅供对照", reply)
+        self.assertIn("保持吊灯不变", reply)
+        self.assertNotIn("彩排通过", reply)
+        self.score.assert_called_once_with(self.request, self.after, "打开壁灯")
+        self.enable(mode="supervised")
+        self.assertIn("没有发送", self.invoke().result[0].content)
+        self.assertEqual(self.score.call_count, 1)
+        self.dispatch.assert_not_called()
+
+    def test_partial_or_conflicting_named_votes_never_qualify(self):
+        self.enable()
+        self.result["action"] = "clarify"
+        for change in ({}, {"壁灯":"turn_on"}, {"壁灯":"turn_on","吊灯":"turn_off"},
+                       {"壁灯":"turn_on","吊灯":"keep","台灯":"keep"}):
+            self.named_votes = {"待确认目标":"壁灯", "逐灯复核":change}
+            self.assertNotIn("仅供对照", self.invoke().result[0].content)
+        self.named_votes = {"待确认目标":"壁灯", "逐灯复核":{"壁灯":"turn_on","吊灯":"keep"}}
+        for change in (dict(action="hold"), dict(target="l1"), dict(request_purpose="rule")):
+            original = self.result
+            self.result = original | change
+            self.assertNotIn("仅供对照", self.invoke().result[0].content)
+            self.result = original
+        self.score.assert_not_called()
+        self.dispatch.assert_not_called()
+
+    def test_named_preview_requires_fresh_identity_and_action(self):
+        self.enable()
+        self.result["action"] = "clarify"
+        self.named_votes = {"待确认目标":"壁灯", "逐灯复核":{"壁灯":"turn_on","吊灯":"keep"}}
+        for change in (dict(action="turn_off"), dict(target="l1"), dict(observed_at=self.before["observed_at"])):
+            self.score.return_value = self.fresh | change
+            self.assertNotIn("仅供对照", self.invoke().result[0].content)
+        self.assertEqual(self.score.call_count, 3)
+        self.dispatch.assert_not_called()
 
     def test_rejects_wrong_or_old_confirmation(self):
         self.enable(mode="supervised")
