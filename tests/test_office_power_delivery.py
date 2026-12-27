@@ -125,6 +125,42 @@ class PowerDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(future.done())
         return future
 
+    async def test_supervised_review_preserves_two_stage_delivery(self):
+        """Exercise the reviewed path with a real HTTP ACK and a held-back body."""
+        from delivery_plugin import native_review
+
+        p = self.mod
+        self.policy["room_lamp_control"] = True
+        Path(os.environ["MOSSWORK_LAMP_BINDING"]).write_text(json.dumps(self.policy), encoding="utf8")
+        self.req.model = SimpleNamespace()
+        self.enterContext(patch.object(p, "registered_model", return_value=True))
+        self.enterContext(patch.object(native_review, "window", return_value={"mode": "supervised"}))
+        self.enterContext(patch.object(native_review, "plan", return_value=("吊灯", True, [])))
+
+        def decision(req, policy, text, message, history, _enabled, timings, *_args, **kwargs):
+            rows = [
+                dict(product_type=3, label=f"l{i}", display_name=name, online=True,
+                     state=dict(power=False, brightness_percent=60, color_temperature_kelvin=4000))
+                for i, name in enumerate(("吊灯", "壁灯", "台灯", "射灯"))
+            ]
+            now = datetime.now(timezone.utc)
+            before = dict(absolute_lamp_power=True, observed_at=datetime.fromtimestamp(
+                now.timestamp() - 3, timezone.utc).isoformat(), devices=rows,
+                lamp_bindings={"吊灯": dict(bound=True, target_handle="c" * 64)})
+            after = dict(before, observed_at=now.isoformat())
+            score = dict(mode="advice", model="home-decision-9b", target="l0", action="turn_on",
+                         executed=False, inference_ms=23, observed_at=before["observed_at"])
+            with patch.object(p, "read_status", return_value=after), patch.object(
+                p, "score_room", return_value=dict(score, observed_at=after["observed_at"])
+            ):
+                return p.native_review_turn(req, None, policy, text, message, history, before, score, {}, timings)
+
+        p._route_room.side_effect = decision
+        future = await self.provisional()
+        self.release.set()
+        self.assertTrue(await asyncio.wait_for(future, 2))
+        self.assertEqual(self.posts, [("/absolute-lamp-turn", "1", "m")])
+
     async def test_ack_snapshots_only_numeric_timings_before_settlement(self):
         p = self.mod
         turn = p.power_delivery.PowerTurn(self.identity, self.offer, self.cancel)
