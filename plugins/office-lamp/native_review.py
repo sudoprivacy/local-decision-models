@@ -193,12 +193,43 @@ def exact_room_power(text, snapshot, result):
     return name, result["action"] == "turn_on"
 
 
-def plan(model, context, policy, text, snapshot, timings, *, exact=None):
+class Declined(ValueError):
+    """A validated refusal for display only. Never a proposal or retry."""
+
+
+def _refusal(text, snapshot, evidence):
+    from unicodedata import normalize
+
+    if evidence == {"source": "independent_review", "reason": "unknown_location"}:
+        return "无法确认你说的位置是否属于当前房间。请核对房间和设备名。本次没有发送设备指令。"
+    if (type(evidence) is not dict or set(evidence) != {"source", "reason", "span"}
+            or evidence["source"] != "independent_review" or evidence["reason"] != "additional_device"):
+        return None
+    span = evidence["span"]
+    if (type(span) is not list or len(span) != 2 or not all(type(i) is int for i in span)
+            or not 0 <= span[0] < span[1] <= len(text)):
+        return None
+    # Only quote a short literal from this turn. The reviewer knows lamps,
+    # not the whole room. Check aliases and numbered families here.
+    name = text[span[0]:span[1]]
+    if not re.fullmatch(r"[一-鿿]{2,12}[0-9]{0,2}", name) or text.count(name) != 1:
+        return None
+    literal = normalize("NFKC", name)
+    for row in snapshot["devices"]:
+        for value in (row["label"], row.get("display_name")):
+            if value:
+                alias = normalize("NFKC", value)
+                if literal in alias or alias in literal:
+                    return "这句话涉及多台设备，当前方案没有覆盖完整请求。本次没有发送设备指令，请分开说。"
+    return f"本房间的登记名称中没有匹配到「{name}」。请核对设备名或房间。整条指令都没有执行。"
+
+
+def _request(model, context, policy, text, snapshot, timings, *, independent):
     current(snapshot)
     states = lamps(snapshot)
     request = dict(schema=SCHEMA, text=text, request_id=uuid.uuid4().hex,
                    observed_at=snapshot["observed_at"], lamps=states)
-    if exact is not None:
+    if independent:
         # Do not transmit the room's answer, allowed lamps or direction to the reviewer.
         request["review_only"] = True
     body = encode(request)
@@ -212,10 +243,30 @@ def plan(model, context, policy, text, snapshot, timings, *, exact=None):
             or type(reply["elapsed_ms"]) is not int or not 0 <= reply["elapsed_ms"] <= 15000):
         raise ValueError("mismatched response")
     timings["native_dgx_ms"] = reply["elapsed_ms"]
+    if independent and reply["evidence"] != {"source": "independent_review"}:
+        if reply["review"] is None:
+            note = _refusal(text, snapshot, reply["evidence"])
+            if note:
+                raise Declined(note)
+        raise ValueError("wrong reviewer mode")
+    return reply, states
+
+
+def review_scope(model, context, policy, text, snapshot, timings, *, group=None):
+    """Only a veto. A positive vote cannot resolve an abstention or create a group."""
+    reply, _ = _request(model, context, policy, text, snapshot, timings, independent=True)
+    if group is None:
+        return
+    name, goal = group
+    vote = reply["review"]
+    if (type(vote) is not dict or vote.get("power") is not goal or vote != {"target": name, "power": goal}):
+        raise Declined("当前方案只包含一盏灯，无法核实整句要求。本次没有发送设备指令，请分开说。")
+
+
+def plan(model, context, policy, text, snapshot, timings, *, exact=None):
+    reply, states = _request(model, context, policy, text, snapshot, timings, independent=exact is not None)
     vote = reply["review"]
     if exact is not None:
-        if reply["evidence"] != {"source": "independent_review"}:
-            raise ValueError("wrong reviewer mode")
         name, goal = exact
         if (type(vote) is not dict or vote.get("power") is not goal
                 or vote != {"target": name, "power": goal}):

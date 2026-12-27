@@ -4108,12 +4108,46 @@ def native_review_turn(request, context, policy, text, message, history, snapsho
                                   + name + keep + "。仅供对照，未发送设备指令。", history_read=True)
             return chat_reply("单灯彩排通过，计划" + ("打开" if goal else "关闭") + name + keep
                               + "。复读一致，未发送设备指令。", history_read=True)
+    except native.Declined as refusal:
+        return chat_reply(str(refusal), history_read=True)
     except Exception:
         return chat_reply("无法核实本次单灯计划，未发送设备指令。", history_read=True)
     # The original employee message, authenticated room score and field
     # binding are retained. Do not retry a failed or uncertain field write.
     return room_power_turn(request, policy, message, text, history, again, current_row, fresh, goal, timings,
                            direct=True, reviewed_identity=identity)
+
+
+def _scope_refusal(request, context, policy, text, message, history, snapshot, result, timings, *, group=None):
+    """Explain a room abstention or veto a one-member group. Never choose an operation."""
+    from . import native_review as native
+
+    try:
+        profile = native.active_profile(policy, daily=True)
+        if profile is None or message.startswith("cron:"):
+            return None
+        named = [name for name in profile["targets"] if name in text]
+        if not named:
+            return None
+        if (len(named) != 1 or (group and group[0] != named[0])
+                or result.get("request_purpose") or result.get("observed_at") != snapshot["observed_at"]
+                or result.get("mode") != "advice" or result.get("executed") is not False
+                or result.get("model") != "home-decision-9b" or not _baseline_enabled(policy)
+                or not registered_model(request, policy) or _load_binding() != policy
+                or office_booking.pending_reply(history) or policy.get("legacy_field_transport")
+                or set(native.lamps(snapshot)) != set(profile["targets"])
+                or getattr(getattr(getattr(request, "runtime", None), "control", None), "drain_requested", False)):
+            raise ValueError("scope cannot be checked")
+        native.review_scope(request.model, context, policy, text, snapshot, timings, group=group)
+        if group and (not room_sample_current(snapshot) or native.active_profile(policy, daily=True) != profile
+                      or _load_binding() != policy or not registered_model(request, policy)):
+            raise ValueError("scope changed during review")
+    except native.Declined as refusal:
+        return chat_reply(str(refusal), history_read=True)
+    except Exception:
+        if group:
+            return chat_reply("无法核实整条指令的设备范围，本次没有发送设备指令。", history_read=True)
+    return None
 
 
 def _route_room(request, policy, text, message, history, with_history, timings, phases, started, booking_context,
@@ -4339,6 +4373,10 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
             }
             return chat_reply(replies[action], history_read=True)
         if target is None and action in ("question", "clarify", "unavailable"):
+            if with_history and action == "clarify" and not independent_request:
+                note = _scope_refusal(request, booking_context, policy, text, message, history, snapshot, result, timings)
+                if note is not None:
+                    return note
             return chat_reply("本次没有匹配到需要立即执行的操作。如果要恢复设备，请指定有已完成回执的操作。", history_read=True)
         if with_history and action == "review_restore":
             current, current_latest = current_room_history(policy, snapshot, message, history)
@@ -4362,6 +4400,12 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
                     return chat_reply(issue, history_read=True)
             except (KeyError, TypeError, ValueError):
                 return chat_reply("这组设备的授权、成员或在线状态尚未全部核实，未发送批量指令。")
+            if (with_history and not independent_request and len(targets) == 1
+                    and action in ("turn_on", "turn_off")):
+                note = _scope_refusal(request, booking_context, policy, text, message, history, snapshot, result,
+                                      timings, group=(targets[0]["name"], action == "turn_on"))
+                if note is not None:
+                    return note
             plan = {"group": result["group"], "action": action, "members": targets, "text": text}
             if not lamp_review.interactive():
                 heading, names = batch.describe(plan)
@@ -4433,6 +4477,10 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
             if contact_request:
                 return scoped_contact_turn(request, policy, text, message, snapshot)
         if target in special and action == target:
+            if with_history and target == "clarify" and not independent_request:
+                note = _scope_refusal(request, booking_context, policy, text, message, history, snapshot, result, timings)
+                if note is not None:
+                    return note
             return chat_reply(special[target], history_read=True)
         row, = (r for r in snapshot["devices"] if r["label"] == target)
         if action in ("read", "read_lux", "read_motion"):

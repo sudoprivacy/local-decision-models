@@ -276,6 +276,67 @@ class NativeReviewTests(unittest.TestCase):
         self.assertNotIn("reviewed_identity", self.dispatch.call_args.kwargs)
         self.assertEqual(self.post.call_count, 2)
 
+    def test_decline_uses_only_an_exact_span_and_checks_the_room_aliases(self):
+        self.setup_daily()
+        self.text = "请开壁灯和排风机"
+        reason = dict(source="independent_review", reason="additional_device", span=[5, 8])
+        self.edits = dict(review=None, evidence=reason)
+        self.assertIn("没有匹配到「排风机」", self.regular().result[0].content)
+        self.before["devices"].append(dict(label="换气设备1", display_name="排风机1", product_type=7, online=True))
+        self.assertIn("多台设备", self.regular().result[0].content)
+        for span in (None, [], [5, 9], [-1, 1], [True, 3], [2, 2], [2, 3]):
+            self.edits = dict(review=None, evidence=reason | {"span":span})
+            self.assertIn("未发送", self.regular().result[0].content)
+        self.edits = dict(evidence=reason)
+        self.assertIn("未发送", self.regular().result[0].content)
+        self.edits = dict(review=None, evidence=dict(source="independent_review", reason="unknown_location"))
+        self.assertIn("位置", self.regular().result[0].content)
+        self.edits["binding"] = "stale"
+        self.assertNotIn("位置", self.regular().result[0].content)
+        self.score.assert_not_called()
+        self.dispatch.assert_not_called()
+
+    def test_explanation_cannot_resolve_an_abstention_or_offer_a_partial_group(self):
+        from employee_test import lamp_review
+        self.policy.update(room_batch_control=True, room_named_lamp_control=True)
+        self.file.write_text(json.dumps(self.policy))
+        self.gate["binding"] = hashlib.sha256(self.native.encode(self.policy)).hexdigest()
+        self.setup_daily()
+        self.text = "打开壁灯和烘干机"
+        m = self.m
+        for obj, attr, value in (
+            (m, "first_room_read", (self.before, None)), (m, "current_room_history", ({}, None)),
+            (m, "room_capability_context", {}), (m, "_score_options", {}), (m, "_schedule_identity", None),
+            (m.office_booking, "after_room_score", None), (lamp_review, "interactive", False),
+        ):
+            self.enterContext(patch.object(obj, attr, return_value=value))
+        lookup = self.enterContext(patch.object(lamp_review, "lookup", return_value=None))
+        def run(result, message="user"):
+            with patch.object(m, "score_initial_room", return_value=self.result | result):
+                return m._route_room(self.request, self.policy, self.text, message, [], True, {}, {},
+                                     time.perf_counter(), NS()).result[0].content
+        group = dict(target="group", group="全部壁灯", members=["l0"])
+        self.edits = dict(review=None, evidence=dict(source="independent_review", reason="additional_device", span=[5,8]))
+        for row in (dict(action="clarify", target=None), dict(action="clarify", target="clarify"), group):
+            self.assertIn("没有匹配到「烘干机」", run(row))
+        self.assertEqual(self.post.call_count, 3)
+        self.edits = {"review":None}
+        self.assertIn("只包含一盏灯", run(group))
+        self.edits = {}
+        self.assertIn("请说明", run(dict(action="clarify", target="clarify")))
+        self.assertIn("批量预览", run(group))
+        self.post.side_effect = TimeoutError()
+        self.assertIn("没有发送", run(group))
+        self.assertIn("请说明", run(dict(action="clarify", target="clarify")))
+        self.post.reset_mock()
+        self.assertIn("请说明", run(dict(action="clarify", target="clarify"), "cron:test"))
+        self.text = "请开热水器"
+        self.assertIn("请说明", run(dict(action="clarify", target="clarify")))
+        self.post.assert_not_called()
+        self.assertTrue(all("offer" not in call.kwargs for call in lookup.call_args_list))
+        self.dispatch.assert_not_called()
+        self.score.assert_not_called()
+
     def test_blind_veto_or_wrong_mode_never_retries_a_different_route(self):
         self.single_target()
         self.post.side_effect = self.independent
