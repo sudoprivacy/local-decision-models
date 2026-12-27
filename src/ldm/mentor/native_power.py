@@ -15,7 +15,8 @@ from time import perf_counter
 from . import local_teacher, nine_wire
 from .power_review import power_check
 from .power_selection import review_single
-from .preview import preview
+from .preview import _bound_values, preview
+from .privacy import Plan, Step
 from .trial_wire import observed_room, observed_runner
 
 SCHEMA = "residential.review_power.v1"
@@ -161,6 +162,43 @@ def checked_reply(data, reply, *, allowed):
     return step, teacher, preserve
 
 
+def review_only(data, *, blind=_blind):
+    """An independent vote only. The employee retains both full-room 9B scores."""
+    start = perf_counter()
+    if type(data) is not dict or data.get("review_only") is not True:
+        raise ValueError("missing_review_mode")
+    request = {k: v for k, v in data.items() if k != "review_only"}
+    frame = _validate(request)
+    text = frame["text"]
+    names = [name for name in nine_wire.LAMPS if name in text]
+    if len(names) != 1:
+        raise ValueError("not_one_named_lamp")
+    name = names[0]
+    vote = blind(text)
+    if vote is not None:
+        if (
+            type(vote) is not dict
+            or set(vote) != {"target", "power"}
+            or vote["target"] != name
+            or type(vote["power"]) is not bool
+        ):
+            raise ValueError("invalid_independent_vote")
+        step = Step(nine_wire.LAMPS[name], "on" if vote["power"] else "off")
+        if not _bound_values(text, Plan((step,))):
+            vote = None
+    _validate(request)
+    return {
+        "schema": SCHEMA,
+        "request_id": data["request_id"],
+        "binding": _binding(data),
+        "observed_at": frame["observed_at"],
+        "executed": False,
+        "evidence": {"source": "independent_review"},
+        "review": vote,
+        "elapsed_ms": round(1000 * (perf_counter() - start)),
+    }
+
+
 def serve(source, sink):
     """One trusted, size-bounded stream. No listener, logs, retry or persistent state."""
     for raw in iter(lambda: source.readline(16385), b""):
@@ -168,7 +206,7 @@ def serve(source, sink):
             return
         try:
             data = json.loads(raw.decode("utf8"), object_pairs_hook=local_teacher.unique)
-            response = propose(data)
+            response = review_only(data) if "review_only" in data else propose(data)
         except Exception:
             response = {"error": "unavailable"}
         sink.write(json.dumps(response).encode("ascii") + b"\n")

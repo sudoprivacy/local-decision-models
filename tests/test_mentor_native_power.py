@@ -55,6 +55,69 @@ def propose(request, **overrides):
     return rpc.propose(request, **({"nine": nine, "roles": roles, "blind": blind} | overrides))
 
 
+def test_blind_vote_is_bound_to_its_mode_and_never_a_full_proposal(monkeypatch):
+    req = packet("关闭筒灯") | {"review_only": True}
+    req["lamps"]["灯带1"][0] = req["lamps"]["筒灯"][0] = True
+    seen = []
+
+    def independent(text, names, complete):
+        seen.append(text)
+        return {"target": "筒灯", "power": False}
+
+    monkeypatch.setattr(rpc, "power_check", independent)
+    monkeypatch.setattr(rpc.nine_wire, "run", lambda *_: pytest.fail("unexpected second room decision"))
+    sink = io.BytesIO()
+    rpc.serve(io.BytesIO(json.dumps(req).encode() + b"\n"), sink)
+    vote = json.loads(sink.getvalue())
+    assert seen == ["关闭筒灯"]
+    assert vote["review"] == {"target": "筒灯", "power": False}
+    assert vote["evidence"] == {"source": "independent_review"}
+    assert vote["executed"] is False and vote["binding"] == rpc._binding(req)
+    del req["review_only"]
+    assert vote["binding"] != rpc._binding(req)
+    with pytest.raises(ValueError):
+        rpc.checked_reply(req, vote, allowed=SCOPE)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"review_only": 1},
+        {"review_only": False},
+        {"text": "打开筒灯，保留射灯"},
+        {"text": "打开灯"},
+        {"expected": "筒灯"},
+        {"room_score": {"action": "turn_on"}},
+        {"observed_at": "2000-01-01T00:00:00+00:00"},
+    ],
+)
+def test_vote_must_not_take_hints_or_ambiguous_inputs(change):
+    req = packet("打开筒灯") | {"review_only": True} | change
+    with pytest.raises(ValueError):
+        rpc.review_only(req, blind=lambda _: pytest.fail("bad input"))
+
+
+@pytest.mark.parametrize("raw", ["20秒后打开筒灯", "筒灯打开到50%", "把筒灯调到3000K"])
+def test_blind_vote_cannot_discard_parameters_even_when_model_says_yes(raw):
+    req = packet(raw) | {"review_only": True}
+    assert rpc.review_only(req, blind=lambda _: {"target": "筒灯", "power": True})["review"] is None
+
+
+def test_blind_vote_rechecks_freshness_and_refuses_malformed_output():
+    req = packet("打开筒灯") | {"review_only": True}
+    assert rpc.review_only(req, blind=lambda _: None)["review"] is None
+    for vote in ({"target": "筒灯", "power": 1}, {"target": "射灯", "power": True}, {}, []):
+        with pytest.raises(ValueError):
+            rpc.review_only(req, blind=lambda _, v=vote: v)
+
+    def late(_):
+        req["lamps"]["筒灯"][0] = 0
+        return {"target": "筒灯", "power": True}
+
+    with pytest.raises(ValueError):
+        rpc.review_only(req, blind=late)
+
+
 @pytest.mark.parametrize("overlap", [True, False])
 @pytest.mark.parametrize("first", [nine, partial(nine, action="clarify", name=None)])
 def test_plan_keeps_both_roles_and_independent_review(first, overlap):
