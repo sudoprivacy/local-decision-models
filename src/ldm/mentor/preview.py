@@ -83,9 +83,15 @@ def preview(text, *, probe, private=False, use_local_teacher=True):
     ctx = Context("synthetic", "offline", "v1", LAMPS, True, private)
     trace = {"实物写入": False, "云端调用": False}
     targets = {label for name, label in LAMPS.items() if name in text}
+    paired = None
+    answer = None
 
     def infer(raw):
-        response = probe("nine", raw)
+        nonlocal answer
+        if paired is None:
+            response = probe("nine", raw)
+        else:
+            response, answer = probe.paired(raw, paired.payload(ctx))
         plan = local_candidate(response)
         trace["9B"] = {
             "动作": response["result"]["action"],
@@ -103,30 +109,48 @@ def preview(text, *, probe, private=False, use_local_teacher=True):
             return False
         action = trace["9B"]["动作"]
         if action in {"help_request", "text_request"} and plan.steps:
+            trace["冲突"] = "non_action"
             return False
         if action == "future_rule" and any(
             s.action not in {"delay_on", "delay_off", "read"} for s in plan.steps
         ):
+            trace["冲突"] = "future_vs_now"
             return False
         return _bound_values(text, plan)
 
     start = perf_counter()
+    if len(targets) > 1 and not private and use_local_teacher and callable(getattr(probe, "paired", None)):
+        try:
+            paired = _LocalReview(text, ctx, ttl=60)
+        except Rejected:
+            # The raw instruction still goes to 9B. The ordinary policy checks
+            # below must precede any attempt to ask a second model.
+            pass
     result = advise(text, context=lambda: ctx, nine=infer, verify=covers)
     route, reason, proposal = result.route, result.reason, result.proposal
+    if paired is not None and reason != "teacher_unavailable":
+        paired.close()
     if use_local_teacher and reason == "teacher_unavailable":
         try:
-            review = _LocalReview(text, ctx, ttl=60)
+            review = paired or _LocalReview(text, ctx, ttl=60)
             try:
                 payload = review.payload(ctx)
                 # The display and application logs must not echo residual local text.
                 trace["本地30B代号"] = {k: payload[k] for k in ("targets", "values")}
-                raw = probe("teacher", dict(payload, local_review=True))
+                if paired is not None:
+                    raw = answer
+                    if not isinstance(raw, str):
+                        raise ValueError("missing_review")
+                else:
+                    raw = probe("teacher", dict(payload, local_review=True))
                 proposal = review.consume(raw, ctx, covers)
                 route = "teacher"
             finally:
                 review.close()
         except Rejected as exc:
             reason = str(exc)
+            if reason == "unverified_plan" and "冲突" in trace:
+                reason = trace["冲突"]
         except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError):
             reason = "local_review_failed"
     return trace | {

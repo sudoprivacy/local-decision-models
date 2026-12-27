@@ -69,6 +69,30 @@ class ProtectedLab:
         self._completed = 0
         self.receipt = None
 
+    def supports(self, payload):
+        """Check a public synthetic shape with the pinned SudoCode binary, offline."""
+        _, env = _args(self.manifest)
+        result = subprocess.run(
+            [env["MENTOR_ADAPTER"], "--projected"],
+            input=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            env=env,
+            capture_output=True,
+            timeout=8,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if result.returncode == 1 and result.stderr.strip() == b'Error: "unknown synthetic projection"':
+            return False
+        if result.returncode != 0 or len(result.stdout) > 512:
+            raise OSError("preflight_failed")
+        reply = json.loads(result.stdout, object_pairs_hook=_unique_object)
+        if (
+            reply != {"configured": "claude-opus-5-5", "examples": 1, "sent": False}
+            or reply["sent"] is not False
+            or type(reply["examples"]) is not int
+        ):
+            raise OSError("invalid_preflight")
+        return True
+
     def _reader(self, stream):
         try:
             while True:

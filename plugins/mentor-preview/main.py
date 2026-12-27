@@ -35,6 +35,8 @@ def reply(text):
 class PreviewOnly(AgentMiddleware):
     """Enable only on the dedicated lab agent and refuse all other turns there."""
 
+    binding = staticmethod(binding)
+
     def __init__(self):
         self.lock = threading.Lock()
         self.stack = ExitStack()
@@ -51,9 +53,18 @@ class PreviewOnly(AgentMiddleware):
                 self._close()
                 self.timer = None
 
-    def _invoke(self, raw, expected):
+    def _plan(self, raw, expected, turn, handshake_ms):
+        result = preview(raw, probe=self.session)
+        if result["结果"] in ("local_failed", "local_review_failed"):
+            self._close()
+        return render(result, handshake_ms=handshake_ms)
+
+    def _prepare(self):
+        """Optional local initialization, before the first DGX handshake."""
+
+    def _invoke(self, raw, expected, turn):
         with self.lock:
-            if binding() != expected:
+            if self.binding() != expected:
                 raise ValueError("binding_changed")
             if self.timer:
                 self.timer.cancel()
@@ -62,18 +73,18 @@ class PreviewOnly(AgentMiddleware):
                 if self.session is None or not self.session.connected():
                     self._close()
                     start = perf_counter()
+                    self._prepare()
                     try:
                         self.session = connect(self.stack)
                     except OSError:
+                        self._close()
                         return "合成房间 · 仅预览\n\n未连上 DGX。指令未提交，未操作设备，未创建预约。"
                     handshake_ms = round(1000 * (perf_counter() - start))
                 self.session.samples.clear()
-                result = preview(raw, probe=self.session)
-                if binding() != expected:
+                result = self._plan(raw, expected, turn, handshake_ms)
+                if self.binding() != expected:
                     raise ValueError("binding_changed")
-                if result["结果"] in ("local_failed", "local_review_failed"):
-                    self._close()
-                return render(result, handshake_ms=handshake_ms)
+                return result
             except Exception:
                 self._close()
                 raise
@@ -85,7 +96,7 @@ class PreviewOnly(AgentMiddleware):
     async def awrap_model_call(self, request, handler):
         try:
             cfg = runtime_config(request).get("configurable") or {}
-            policy = binding()
+            policy = self.binding()
             if not (
                 str(cfg.get("user")) == policy["actor"]
                 and cfg.get("thread_id") == policy["thread"]
@@ -104,7 +115,7 @@ class PreviewOnly(AgentMiddleware):
                 or last.additional_kwargs.get("mosswork_cron_occurrence")
             ):
                 return reply("本对话只预览一条简短文字指令。未操作设备。")
-            return reply(await asyncio.to_thread(self._invoke, last.content, policy))
+            return reply(await asyncio.to_thread(self._invoke, last.content, policy, last.id))
         except Exception:
             return reply("本次没有取得有效的方案回执。未操作设备，未创建预约。")
 

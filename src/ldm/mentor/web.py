@@ -6,6 +6,10 @@ from .preview import NAMES
 def render(result, *, handshake_ms=0):
     if result["实物写入"] is not False or result["云端调用"] is not False:
         raise ValueError("invalid_lab_receipt")
+    return format_plan(result, handshake_ms)
+
+
+def format_plan(result, handshake_ms):
     plan = result["计划"]
     if plan is None:
         body = {
@@ -13,6 +17,8 @@ def render(result, *, handshake_ms=0):
             "unsupported_projection": "暂时无法可靠区分目标和参数。",
             "no_explicit_target": "请明确指定合成房间里的灯。",
             "unverified_plan": "动作、时间或目标未通过复核，已停止。",
+            "future_vs_now": "9B 判断为以后执行，本地复核却给出了立即操作的步骤。时间要求不一致，已停止。",
+            "non_action": "9B 判断为咨询或文字请求，本地复核却给出了操作步骤。意图不一致，已停止。",
             "local_failed": "暂时无法取得本地 9B 的回复。",
             "local_review_failed": "本地复核没有返回有效结果。",
         }.get(result["结果"], "未取得完整且可核对的计划。")

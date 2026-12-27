@@ -19,12 +19,22 @@ def worker():
         "\n".join(sources)
         + """
 import sys
+def pair(data):
+    # Preserve ordering and model independence, eliminate only the WAN round trip.
+    nine = run(data["text"])
+    then = perf_counter()
+    try:
+        review = suggest(data["review"])
+    except Exception:
+        review = None
+    return {"nine":nine,"review":review,"review_ms":round((perf_counter()-then)*1000)}
+
 print('{"ready":true}')
 for line in sys.stdin:
     try:
         request = json.loads(line)
         started = perf_counter()
-        fn = {"nine": run, "teacher": suggest}[request["kind"]]
+        fn = {"nine": run, "teacher": suggest, "pair":pair}[request["kind"]]
         result = fn(request["input"])
         print(json.dumps({"out": result, "ms": round((perf_counter()-started)*1000)}))
     except Exception:
@@ -91,18 +101,25 @@ class Session:
     def connected(self):
         return self._proc is not None and self._proc.poll() is None
 
+    def paired(self, text, review):
+        result = self("pair", {"text": text, "review": dict(review, local_review=True)})
+        if type(result) is not dict or set(result) != {"nine", "review", "review_ms"}:
+            raise ValueError("invalid_pair")
+        self.samples[-1]["复核毫秒"] = result["review_ms"]
+        return result["nine"], result["review"]
+
     def __call__(self, kind, data):
         if self._proc is None:
             raise OSError("session_not_started")
         start = perf_counter()
         self._proc.stdin.write(json.dumps({"kind": kind, "input": data}).encode() + b"\n")
         self._proc.stdin.flush()
-        response = self._next(60 if kind == "nine" else 30)
+        response = self._next({"nine": 60, "teacher": 30, "pair": 90}[kind])
         if "out" not in response:
             raise ValueError("probe_failed")
         self.samples.append(
             {
-                "模型": "9B" if kind == "nine" else "30B",
+                "模型": {"nine": "9B", "teacher": "30B", "pair": "9B + 30B"}[kind],
                 "DGX毫秒": response["ms"],
                 "含传输毫秒": round((perf_counter() - start) * 1000),
             }

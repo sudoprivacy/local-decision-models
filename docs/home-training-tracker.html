@@ -194,6 +194,7 @@
 @media(max-width:700px){#round26-results .primary-results :is(th,td){padding:12px 5px;font-size:12px;white-space:normal}#round26-results .primary-results th:first-child{width:27%}}
 #round27-results .primary-results table{min-width:0}
 @media(max-width:700px){#round27-results .primary-results :is(th,td){padding:12px 5px;font-size:12px;white-space:normal}#round27-results .primary-results th:first-child{width:27%}}
+    #overview .update-note{overflow-wrap:anywhere}
     #decision-design{border:1px solid var(--line);border-radius:var(--radius);padding:clamp(18px,3vw,42px);background:var(--paper);overflow-wrap:anywhere}
     #decision-design .section-head{margin:0 0 15px;flex-wrap:wrap;gap:6px}
     #decision-design .section-head h2{font-size:clamp(22px,2.8vw,31px)}
@@ -238,7 +239,7 @@
     <div class="side-foot"><strong>源文件在 Git · 展示在 ShareOne</strong>每轮保留配置、结果与判断。<br>2026-12-27 · 住宅 9B 与老师模型对照</div>
   </aside>
   <main class="main" id="main">
-    <div class="topline"><span><span class="mobile-brand">LOCAL DECISIONS / </span>项目记录 · 住宅决策模型</span><div class="top-actions"><span>更新于 2026.12.27</span><button class="print" type="button" id="print-page">打印 / PDF</button></div></div>
+    <div class="topline"><span><span class="mobile-brand">LOCAL DECISIONS / </span>项目记录 · 住宅决策模型</span><div class="top-actions"><span>更新于 2026.12.28</span><button class="print" type="button" id="print-page">打印 / PDF</button></div></div>
     <header class="hero">
       <div class="eyebrow">Training journal / 027</div>
       <h1>住宅决策模型<br>训练、结果与下一步。</h1>
@@ -362,6 +363,26 @@
 
       <article id="decision-mentor-1227">
         <h3>08　老师补全计划后，9B 能否独立做好更多事？</h3>
+          <p><strong>12 月 28 日 · 两个试用入口已在维护 Windows 上验过。</strong>桌面「住宅方案试用」只用 DGX 上的模型。「住宅方案外部对照」另请真实外部老师独立规划，可能计费。两者都在独立的 MossWork 测试实例里，每次从相同的四灯合成房间开始。只显示计划，不操作设备或建立预约。办公室版本未变。</p>
+          <div class="dd-branches">
+            <div><h4>网页验收 7 + 8 次</h4><p>本地版 7 次、对照版 8 次都显示预期结果，包含两次拦下同一条有冲突的双灯指令。另测两个未登记的对话，均拒绝提交。这里验的是网页行为，不能当成 15 道题全答对。</p></div>
+            <div><h4>外部对照 2 次</h4><p>双灯分工和延时开灯各一次。恢复代号后，两份计划都与本地复核一致。另 6 次没有外部调用。仍只允许经过审阅的 69 种合成句型，尚不能让老师接管任意困难请求。</p></div>
+            <div><h4>两次往返合为一次</h4><p>12 组交替对照中，计划和停止结果全部一致。规划中位用时由 2.89 秒降到 1.72 秒，9 组更快。两种方式在 DGX 内部都约 1.18 秒。此处不含首次建连和网页显示。</p></div>
+          </div>
+          <p><strong>新题首测 · 20 / 24 完整匹配。</strong>测试前另行冻结了 24 条合成指令。5 条由 9B 单独完成，15 条经本地 30B 复核。另有 4 条停止，包括 2 条改写请求和 2 条双灯亮度调整。没有发现错误写提案。13 条确实要求操作的指令中，9B 独立完成 3 条，加入本地老师后合计完成 11 条。样本量小，且刻意集中在难题上。</p>
+          <details><summary>试用范围、响应时间与停止原因</summary>
+            <p>MossWork 0.0.11 分别加载本地插件 0.1.6 和外部对照插件 0.2.3。两个普通员工对话各自只启用一个插件。逐文件核对已安装包，再从浏览器输入并发送。仓库测试通过 255 项。没有更换在役权重。</p>
+            <p>9B 先看原话。双灯复核时，同一次 SSH 请求让 DGX 依次做两次独立判断。外部对照只在本地已得到可核对的操作计划后启动。外部模型只看经过审查的合成指令投影，不看本地答案。设备和数值在本机还原并逐项核对。若两边不一致，停止并说明原因。</p>
+            <p>从点击发送到答案出现，本地版首条 17.42 秒，其中建连 14.27 秒，随后 6 条中位 6.99 秒。对照版首条 8.29 秒，随后 7 条中位 7.60 秒，包含 2 次外部推理。最慢一条共 44.05 秒，其中外部模型计时 5.19 秒。这两轮同时运行，输入不同，不能拿两组中位数推算调用老师的成本。</p>
+            <p>同一就绪接口另测 7 次，办公室机器本机取得 7 次有效响应，维护电脑经转发取得 4 次。就绪检查不含模型或设备。跨网耗时有明显波动，无法用这次检查给某条慢请求归因。</p>
+            <p>24 条新题使用另一条已建立的连接，只调用本地模型。规划中位用时 1.55 秒，DGX 内部中位用时 0.63 秒。按每条请求分别扣除 DGX 内部计时，剩余耗时的中位数为 0.85 秒，最大 5.22 秒。这部分包括往返传输和客户端处理。</p>
+          </details>
+          <details><summary>语义回归、失败案例和独立完成率</summary>
+            <p>冻结的 96 题沿用在役 9B 原始回执，重跑本地复核后仍是 87 份完整匹配、8 份已满足而保持、1 份被拦截。另 24 个新说法首测 23 个正确，纠正目标时误把两盏灯都保留。第一次调整未改善，改用对照示例后回归 24 个正确。另测 15 个纠正与否定表达，14 个目标分工正确，1 个未得到有效计划。</p>
+            <p>原来的双灯亮度失败项在 9B 的第一步被判为现在操作，选中设备后又被判为未来规则。教程问题也出现过这一组合。只采信第一步会有误操作风险。现保留拦截，并在页面说明时间或意图冲突。</p>
+            <p>长期比较固定题集上 9B 独立完成的比例，同时检查整套系统的错误写提案。转交、超时或拒绝都留在应操作题的分母里。老师答对的题不能算作 9B 独立完成。还须在受控实机测试中单列错误操作率。</p>
+          </details>
+          <details><summary>首版 0.1.2 与之前的训练记录</summary>
           <p><strong>12 月 28 日 · 已能从 MossWork 自由输入并查看计划。</strong>在配好的维护 Windows 上打开「住宅方案试用」。每句都从同一个四灯合成房间开始。可以试着指定两盏灯做不同的事，再加一句「另一盏别动」。本轮使用独立的普通员工对话、真实 DGX 9B 和本地 30B。办公室实例未更新，未调用外部老师、写入设备或创建预约。</p>
           <div class="dd-branches">
             <div><h4>网页 13 次提交</h4><p>12 种说法，其中一句重复测试。最终版本 13 次都显示了预期计划或停止说明。另用同一账号切到未登记的对话，请求被拒绝。样本专门挑选了已发现的问题，不能外推日常正确率。</p></div>
@@ -422,7 +443,8 @@
         </details>
           </details>
           </details>
-          <p><strong>下一步</strong>　缩短冷启动和跨网等待。用未参与调试的成对请求验证在错误写提案不增加时，9B 独立完成的比例能否提高。外部老师仍只对冻结的合成示例开放。接入办公室前需单独通过执行校验、真实网关确认和状态读回。</p>
+          </details>
+          <p><strong>下一步</strong>　区分改写请求与设备操作，修复双灯亮度被当成预约的问题。用新的对照题确认不会把教程当成操作。在办公室验收前需独立核对执行权限、真实网关确认及状态读回。</p>
       </article>
     </section>
 
