@@ -1,4 +1,4 @@
-"""Build the dependency-free, read-only DGX single-lamp advice worker."""
+"""Build the dependency-free, read-only DGX lamp advice worker."""
 
 import argparse
 import hashlib
@@ -10,6 +10,7 @@ FILES = (
     "local_teacher",
     "native_power",
     "nine_wire",
+    "pair_review",
     "power_review",
     "power_selection",
     "preview",

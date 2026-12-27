@@ -218,6 +218,29 @@ def review_only(data, *, blind=None):
     }
 
 
+def pair_opinion(data):
+    """Pair diagnostics never carry an executable vote, even when both roles agree."""
+    from .pair_review import evaluate
+
+    start = perf_counter()
+    if type(data) is not dict or data.get("pair_only") is not True:
+        raise ValueError("missing_pair_mode")
+    request = {k: v for k, v in data.items() if k != "pair_only"}
+    frame = _validate(request)
+    evidence = evaluate(frame["text"])
+    _validate(request)
+    return {
+        "schema": SCHEMA,
+        "request_id": data["request_id"],
+        "binding": _binding(data),
+        "observed_at": frame["observed_at"],
+        "executed": False,
+        "evidence": evidence,
+        "review": None,
+        "elapsed_ms": round(1000 * (perf_counter() - start)),
+    }
+
+
 def serve(source, sink):
     """One trusted, size-bounded stream. No listener, logs, retry or persistent state."""
     for raw in iter(lambda: source.readline(16385), b""):
@@ -225,7 +248,10 @@ def serve(source, sink):
             return
         try:
             data = json.loads(raw.decode("utf8"), object_pairs_hook=local_teacher.unique)
-            response = review_only(data) if "review_only" in data else propose(data)
+            if "pair_only" in data:
+                response = pair_opinion(data)
+            else:
+                response = review_only(data) if "review_only" in data else propose(data)
         except Exception:
             response = {"error": "unavailable"}
         sink.write(json.dumps(response).encode("ascii") + b"\n")
