@@ -386,6 +386,24 @@ class NativeReviewTests(unittest.TestCase):
         self.dispatch.assert_not_called()
         self.score.assert_not_called()
 
+    def test_pair_read_can_show_a_disagreement_but_cannot_write(self):
+        run = self.pair_fixture()
+        self.text = "壁灯调到35%，吊灯关掉"
+        self.goals["壁灯"] = dict(op="bright", value=35)
+        read = dict(action="read",target="l0")
+        self.assertIn("壁灯亮度调到 35%，吊灯关闭", run(read))
+        self.assertIn("均未操作", run(read))
+        self.text = "壁灯和吊灯开着吗"
+        self.edits = dict(evidence=dict(source="independent_pair", reason="not_immediate"))
+        self.assertIn("网关读取时间", run(read))
+        self.assertIn("没有发送", run(self.group))
+        self.assertEqual(self.post.call_count, 4)
+        self.assertIn("网关读取时间", run(read | dict(target="l2")))
+        self.assertIn("网关读取时间", run(read | dict(request_purpose="read")))
+        self.assertEqual(self.post.call_count, 4)
+        self.dispatch.assert_not_called()
+        self.score.assert_not_called()
+
     def test_pair_rechecks_binding_scope_before_allowing_an_unchanged_batch(self):
         run = self.pair_fixture()
         self.text = "同时打开壁灯和吊灯"

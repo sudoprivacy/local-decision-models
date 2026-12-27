@@ -4127,6 +4127,10 @@ def _pair_refusal(request, context, policy, text, history, snapshot, result, tim
         names = {r.get("display_name") for r in snapshot["devices"] if r.get("product_type") == 3}
         if sum(bool(n) and n in text for n in names) != 2:
             return None
+        if result["action"] == "read" and (result.get("request_purpose") or not any(
+                r["label"] == result["target"] and r.get("product_type") == 3
+                and r.get("display_name") and r["display_name"] in text for r in snapshot["devices"])):
+            return None
         profile = native.active_profile(policy, daily=True)
         if profile is None:
             return None
@@ -4161,6 +4165,10 @@ def _pair_refusal(request, context, policy, text, history, snapshot, result, tim
         if note is None and profile["mode"] == "review":
             return None
         return chat_reply(note or "两盏灯的目标一致。当前只供预览，没有发送设备指令。", history_read=True)
+    except native.NotImmediate as refusal:
+        if result.get("action") == "read":
+            return None
+        return chat_reply(str(refusal), history_read=True)
     except native.Declined as refusal:
         return chat_reply(str(refusal), history_read=True)
     except Exception:
@@ -4396,7 +4404,7 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
             return finish_review(request, policy, message, text, history, saved, selection=selection)
         if (with_history and not message.startswith("cron:") and action not in (
                 "help_request", "text_request", "hold", "future_rule", "review_restore",
-                "list_devices", "read", "read_lux", "read_motion", "question", "unavailable")):
+                "list_devices", "read_lux", "read_motion", "question", "unavailable")):
             pair_note = _pair_refusal(request, booking_context, policy, text, history, snapshot, result, timings)
             if pair_note is not None:
                 return pair_note

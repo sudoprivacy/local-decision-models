@@ -197,6 +197,10 @@ class Declined(ValueError):
     """A validated refusal for display only. Never a proposal or retry."""
 
 
+class NotImmediate(Declined):
+    """A purpose check found no immediate operation. Keep a read-only room decision."""
+
+
 def _refusal(text, snapshot, evidence):
     from unicodedata import normalize
 
@@ -272,7 +276,8 @@ def pair_goals(model, context, policy, text, snapshot, timings):
             "not_immediate": "无法确认是否要立即调整这两盏灯。",
             "incomplete": "没有核实两盏灯各自的完整目标。请分别说明要如何调整。",
         }
-        raise Declined(messages[proof["reason"]] + "本次没有发送设备指令。")
+        error = NotImmediate if proof["reason"] == "not_immediate" else Declined
+        raise error(messages[proof["reason"]] + "本次没有发送设备指令。")
     if set(proof) != {"source", "goals"} or type(proof["goals"]) is not dict or set(proof["goals"]) != names:
         raise ValueError("incomplete pair")
     goals = {}
