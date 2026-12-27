@@ -60,7 +60,8 @@ def test_blind_vote_is_bound_to_its_mode_and_never_a_full_proposal(monkeypatch):
     req["lamps"]["灯带1"][0] = req["lamps"]["筒灯"][0] = True
     seen = []
 
-    def independent(text, names, complete):
+    def independent(text, names, complete, *, explain):
+        assert explain is True
         seen.append(text)
         return {"target": "筒灯", "power": False}
 
@@ -116,6 +117,33 @@ def test_blind_vote_rechecks_freshness_and_refuses_malformed_output():
 
     with pytest.raises(ValueError):
         rpc.review_only(req, blind=late)
+
+
+def test_decline_explains_only_verbatim_offsets_without_rescoring(monkeypatch):
+    from ldm.mentor.power_review import SCOPE_REVIEW
+
+    for extra, kind, place, expected in (
+        ("排风机", "多项操作", "默认", {"reason": "additional_device", "span": [5, 8]}),
+        ("排风机", "其他请求", "待核实", {"reason": "unknown_location"}),
+        ("排风机", "立即单灯开关", "默认", {}),
+        ("编造", "其他请求", "默认", {}),
+        ("<x>", "其他请求", "默认", {}),
+    ):
+        seen = []
+
+        def complete(system, *_):
+            seen.append(system == SCOPE_REVIEW)
+            if system == SCOPE_REVIEW:
+                return json.dumps({"地点": place})
+            return json.dumps({"涉及设备": ["筒灯", extra], "请求类型": kind, "决定": "不执行"})
+
+        monkeypatch.setattr(rpc.local_teacher, "_complete", complete)
+        req = packet("打开筒灯和排风机<x>") | {"review_only": True}
+        reply = rpc.review_only(req)
+        assert sorted(seen) == [False, True]
+        assert reply["evidence"] == {"source": "independent_review", **expected}
+        assert reply["review"] is None and reply["executed"] is False
+        assert "排风机" not in json.dumps(reply, ensure_ascii=False)
 
 
 @pytest.mark.parametrize("overlap", [True, False])

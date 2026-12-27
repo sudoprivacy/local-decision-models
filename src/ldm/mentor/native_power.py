@@ -162,7 +162,7 @@ def checked_reply(data, reply, *, allowed):
     return step, teacher, preserve
 
 
-def review_only(data, *, blind=_blind):
+def review_only(data, *, blind=None):
     """An independent vote only. The employee retains both full-room 9B scores."""
     start = perf_counter()
     if type(data) is not dict or data.get("review_only") is not True:
@@ -174,7 +174,26 @@ def review_only(data, *, blind=_blind):
     if len(names) != 1:
         raise ValueError("not_one_named_lamp")
     name = names[0]
-    vote = blind(text)
+    vote = (
+        power_check(text, nine_wire.LAMPS, local_teacher._complete, explain=True)
+        if blind is None
+        else blind(text)
+    )
+    evidence = {"source": "independent_review"}
+    if vote == {"reason": "unknown_location"}:
+        evidence["reason"] = "unknown_location"
+        vote = None
+    elif type(vote) is dict and set(vote) == {"reason", "span"} and vote["reason"] == "additional_device":
+        span = vote["span"]
+        if (
+            type(span) is not list
+            or len(span) != 2
+            or not all(type(i) is int for i in span)
+            or not 0 <= span[0] < span[1] <= len(text)
+        ):
+            raise ValueError("invalid_mention")
+        evidence.update(vote)
+        vote = None
     if vote is not None:
         if (
             type(vote) is not dict
@@ -193,7 +212,7 @@ def review_only(data, *, blind=_blind):
         "binding": _binding(data),
         "observed_at": frame["observed_at"],
         "executed": False,
-        "evidence": {"source": "independent_review"},
+        "evidence": evidence,
         "review": vote,
         "elapsed_ms": round(1000 * (perf_counter() - start)),
     }
