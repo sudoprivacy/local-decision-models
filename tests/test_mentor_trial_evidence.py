@@ -9,7 +9,7 @@ import pytest
 from ldm.mentor.nine_wire import LAMPS, run, synthetic_room
 from ldm.mentor.power_trial import ObservedSession, Snapshot
 from ldm.mentor.session import worker
-from ldm.mentor.trial_operator import verified_cycle
+from ldm.mentor.trial_operator import verified_cycle, verified_native_cycles
 from ldm.mentor.trial_wire import observed_runner
 
 
@@ -80,6 +80,67 @@ def test_partial_evidence_is_not_a_completed_trial(bad):
     report = cycle()
     report["records"][1].update(bad)
     assert not passes(report)
+
+
+def native_events():
+    events = []
+    for i, name in enumerate(("灯带1", "射灯")):
+        report = cycle()
+        review = dict(
+            native_review_ms=700, native_dgx_ms=600, native_confirmation_ms=150, native_reused_room=1
+        )
+        report.update(
+            lamp=name, seq=17 + i * 6, costs=[review, {}, review.copy(), {}], raw_matches=[True, True]
+        )
+        events.extend(
+            [dict(stage="cycle", result=report), dict(verified=True, independent=dict.fromkeys(LAMPS, "off"))]
+        )
+    end = dict(
+        stage="done", seq=23, completed=2, window_closed=True, restored=True, records=[], hardware_writes=0
+    )
+    return [*events, dict(stage="report", result=end), dict(final=dict.fromkeys(LAMPS, "off"))]
+
+
+def test_window_must_match_the_declared_lamps_and_consecutive_turns():
+    events = native_events()
+    names = ("灯带1", "射灯")
+    assert verified_native_cycles(events, prior_seq=11, targets=names)
+    for targets in ((), names[::-1], names[:1], ("射灯", "射灯"), ("灯带1", "空调"), ([],)):
+        assert not verified_native_cycles(events, prior_seq=11, targets=targets)
+    for index in range(len(events)):
+        assert not verified_native_cycles(events[:index] + events[index + 1 :], prior_seq=11, targets=names)
+    assert not verified_native_cycles(events, prior_seq=12, targets=names)
+
+
+@pytest.mark.parametrize(
+    "path,value",
+    [
+        ((0, "result", "raw_matches", 1), 1),
+        ((0, "result", "records", 1, "only_target"), False),
+        ((0, "result", "costs", 0, "native_reused_room"), True),
+        ((0, "result", "costs", 2, "native_confirmation_ms"), -1),
+        ((0, "result", "costs", 2, "native_review_ms"), float("nan")),
+        ((0, "result", "costs", 1), {"native_dgx_ms": 15}),
+        ((1, "independent", "筒灯"), "on"),
+        ((2, "result", "seq"), 24),
+        ((2, "result", "lamp"), "灯带1"),
+        ((3, "verified"), False),
+        ((4, "result", "window_closed"), False),
+        ((4, "result", "hardware_writes"), 1),
+        ((4, "result", "hardware_writes"), False),
+        ((4, "result", "records"), [{"ack": True}]),
+        ((4, "result", "completed"), 1),
+        ((4, "result", "error"), "unknown"),
+        ((5, "final"), {"灯带1": "off", "射灯": "off"}),
+    ],
+)
+def test_window_rejects_missing_or_misattributed_evidence(path, value):
+    events = native_events()
+    obj = events
+    for key in path[:-1]:
+        obj = obj[key]
+    obj[path[-1]] = value
+    assert not verified_native_cycles(events, prior_seq=11, targets=("灯带1", "射灯"))
 
 
 def frame():

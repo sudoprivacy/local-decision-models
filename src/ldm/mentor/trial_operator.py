@@ -11,6 +11,7 @@ from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 
+from .nine_wire import LAMPS
 from .power_trial import FreeInput, PowerScope, PowerTrial, ReviewedGoal
 
 
@@ -69,6 +70,80 @@ def verified_cycle(report, *, prior_seq: int, power: bool) -> bool:
         and len(rows) == 2
         and _verified_step(rows[0], power)
         and _verified_step(rows[1], not power)
+    )
+
+
+def _review_receipts(costs):
+    """Two independently reviewed commands. Only their ACKs carry model timings."""
+    if type(costs) is not list or len(costs) != 4 or not all(type(item) is dict for item in costs):
+        return False
+    for ack, final in zip(costs[::2], costs[1::2], strict=True):
+        if any(key.startswith("native_") for key in final if isinstance(key, str)):
+            return False
+        if type(ack.get("native_reused_room")) is not int or ack["native_reused_room"] != 1:
+            return False
+        for key in ("native_review_ms", "native_dgx_ms", "native_confirmation_ms"):
+            if type(ack.get(key)) is not int or not 0 <= ack[key] <= 120000:
+                return False
+    return True
+
+
+def verified_native_cycles(events, *, prior_seq: int, targets: tuple[str, ...]) -> bool:
+    """Verify one supervised window starting with all lights off, in predeclared order.
+
+    The operator supplies trusted receipts and independent observations, never chat
+    output. Each pair must finish and return to baseline before the next begins.
+    This is an evidence check only. It cannot grant permission or initiate a retry.
+    """
+    if (
+        type(prior_seq) is not int
+        or prior_seq < 0
+        or type(targets) is not tuple
+        or not targets
+        or not all(type(n) is str and n in LAMPS for n in targets)
+        or len(set(targets)) != len(targets)
+        or type(events) is not list
+        or len(events) != 2 * len(targets) + 2
+        or not all(type(e) is dict and "error" not in e for e in events)
+    ):
+        return False
+    baseline = dict.fromkeys(LAMPS, "off")
+    for index, name in enumerate(targets):
+        packet, witness = events[2 * index : 2 * index + 2]
+        cycle = packet.get("result")
+        if packet.get("stage") != "cycle" or not verified_cycle(cycle, prior_seq=prior_seq, power=True):
+            return False
+        matches = cycle.get("raw_matches")
+        if (
+            cycle.get("lamp") != name
+            or type(matches) is not list
+            or len(matches) != 2
+            or not all(item is True for item in matches)
+            or not _review_receipts(cycle.get("costs"))
+            or witness.get("verified") is not True
+            or witness.get("independent") != baseline
+        ):
+            return False
+        prior_seq = cycle["seq"]
+    close, independent = events[-2:]
+    summary = close.get("result")
+    return (
+        close.get("stage") == "report"
+        and type(summary) is dict
+        and "error" not in summary
+        and "logout_issue" not in summary
+        and summary.get("stage") == "done"
+        and summary.get("restored") is True
+        and summary.get("window_closed") is True
+        # The closing event is separate from the per-lamp write receipts.
+        and summary.get("records") == []
+        and type(summary.get("hardware_writes")) is int
+        and summary["hardware_writes"] == 0
+        and type(summary.get("seq")) is int
+        and summary["seq"] == prior_seq
+        and type(summary.get("completed")) is int
+        and summary["completed"] == len(targets)
+        and independent.get("final") == baseline
     )
 
 
