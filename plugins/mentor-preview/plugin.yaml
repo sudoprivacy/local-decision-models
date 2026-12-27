@@ -1,5 +1,5 @@
 id: mentor-preview
-version: 0.1.9
+version: 0.1.12
 name: 住宅方案试用
 description: 独立测试对话，使用合成房间和 DGX 模型，只展示提案。
 kind: hook

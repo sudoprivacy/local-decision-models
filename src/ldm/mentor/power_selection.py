@@ -27,6 +27,11 @@ def checked_step(result, target, power, preserve):
     if first["动作"] == "clarify":
         if not teacher or first["候选"] is not None:
             raise ValueError("unresolved_intent")
+        if "待确认目标" in first or "逐灯复核" in first:
+            required = {name: "keep" for name in preserve}
+            required[target] = "turn_on" if power else "turn_off"
+            if first.get("待确认目标") != target or first.get("逐灯复核") != required:
+                raise ValueError("unconfirmed_roles")
     elif first["动作"] != ("turn_on" if power else "turn_off") or first["候选"] != {
         "步骤": [step],
         "保持原状": [],

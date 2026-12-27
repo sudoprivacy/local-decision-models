@@ -98,6 +98,12 @@ def preview(text, *, probe, private=False, use_local_teacher=True):
             "候选": display(plan),
             "DGX耗时毫秒": response["elapsed_ms"],
         }
+        if trace["9B"]["动作"] == "clarify" and response["result"].get("target") not in (None, "clarify"):
+            trace["9B"]["待确认目标"] = NAMES.get(response["result"]["target"])
+            if response.get("named_review"):
+                trace["9B"]["逐灯复核"] = response["named_review"]
+            if "unchanged_power" in response:
+                trace["9B"]["保持时灯态"] = response["unchanged_power"]
         # A group prediction can cover two lamps while silently extending an
         # action to a target the user asked to leave alone. Check each role.
         return plan if len(targets) == 1 else None

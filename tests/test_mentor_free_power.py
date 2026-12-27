@@ -66,10 +66,14 @@ def test_target_is_not_filled_in_from_the_first_granted_device():
 
 def test_preservation_is_explicit_and_reviewer_gets_the_original():
     class Pair(Probe):
+        named_review = None
+
         def paired(self, text, review):
             assert text == self.text
             other, lamp = review["targets"]
-            return self("nine", text), json.dumps(
+            first = self("nine", text)
+            first["named_review"] = self.named_review
+            return first, json.dumps(
                 dict(
                     request_id=review["request_id"],
                     steps=[dict(action="on", value=None, target=lamp)],
@@ -77,7 +81,12 @@ def test_preservation_is_explicit_and_reviewer_gets_the_original():
                 )
             )
 
-    goal = offer(Pair("保持射灯不变，开一下筒灯", "筒灯", "clarify", {"power": True, "target": "筒灯"}))
+    pair = Pair("保持射灯不变，开一下筒灯", "筒灯", "clarify", {"power": True, "target": "筒灯"})
+    with pytest.raises(ValueError, match="unconfirmed_roles"):
+        offer(pair)
+    assert pair.reviews == 0
+    pair.named_review = {"射灯": "keep", "筒灯": "turn_on"}
+    goal = offer(pair)
     assert goal.teacher and goal.independently_reviewed
     assert goal.preserve == {"射灯"} and goal.command == "打开筒灯"
 

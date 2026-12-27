@@ -1,5 +1,5 @@
 id: mentor-projected
-version: 0.2.6
+version: 0.2.9
 name: 住宅方案外部对照
 description: 独立合成房间，仅预览。经 Nexus 发送已审核的合成代号，可能产生费用。
 kind: hook

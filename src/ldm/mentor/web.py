@@ -3,7 +3,21 @@
 from time import perf_counter
 
 from .power_selection import review_single
-from .preview import NAMES, preview
+from .preview import LAMPS, NAMES, preview
+
+
+def _unchanged(result, text, step):
+    # "keep" can explain a rejection in the lab. It must never produce a step.
+    first = result["9B"]
+    name = step["设备"]
+    power = step["动作"] == "on"
+    if (
+        first.get("保持时灯态") is power
+        and first["待确认目标"] == name
+        and first["逐灯复核"] == {lamp: "keep" for lamp in LAMPS if lamp in text}
+    ):
+        return name, power
+    return None
 
 
 def guarded_preview(text, *, probe):
@@ -22,12 +36,30 @@ def guarded_preview(text, *, probe):
         return reply
 
     try:
-        review_single(result, text, check)
+        try:
+            review_single(result, text, check)
+        except ValueError as exc:
+            if str(exc) != "unconfirmed_roles":
+                raise
+            unchanged = _unchanged(result, text, plan["步骤"][0])
+            if not unchanged:
+                raise
+            name, power = unchanged
+            vote = check(text)
+            if (
+                type(vote) is not dict
+                or vote.get("power") is not power
+                or vote != {"target": name, "power": power}
+            ):
+                raise ValueError("independent_disagreement") from exc
+            result["计划"] = None
+            result["结果"] = "already_on" if power else "already_off"
     except ValueError as exc:
         result["计划"] = None
         result["结果"] = {
             "independent_disagreement": "power_scope",
             "unknown_location": "unknown_location",
+            "unconfirmed_roles": "unconfirmed_roles",
         }.get(str(exc), "local_review_failed" if result.get("单灯复核") else "power_conflict")
     except (OSError, KeyError, TypeError):
         result["计划"] = None
@@ -57,6 +89,9 @@ def format_plan(result, handshake_ms):
             "power_conflict": "本地模型对动作或目标的判断不一致，未生成单灯操作计划。",
             "power_scope": "无法确认一次开关能满足整句话，已停止。请核对是否还有其他设备、步骤或时间条件。",
             "unknown_location": "无法确认你指的是当前房间的灯。请说明是哪间房、哪盏灯。",
+            "unconfirmed_roles": "未能逐一确认哪些灯要开关、哪些要保持不动。请说明每盏灯的操作。",
+            "already_on": "合成房间里这盏灯已经开启，无需重复开灯。",
+            "already_off": "合成房间里这盏灯已经关闭，无需重复关灯。",
         }.get(result["结果"], "未取得完整且可核对的计划。")
     else:
         parts = []
@@ -82,5 +117,8 @@ def format_plan(result, handshake_ms):
         body = "，".join(parts) + "。"
     elapsed = result["总耗时毫秒"] / 1000
     setup = f"建连 {handshake_ms / 1000:.2f} 秒 · " if handshake_ms else ""
-    review = " · 30B 单灯复核" if result.get("单灯复核") else ""
+    named = result.get("逐灯复核") or "逐灯复核" in result.get("9B", {})
+    review = " · 9B 逐灯复核" if named else ""
+    if result.get("单灯复核"):
+        review += " · 30B 单灯复核"
     return f"**合成房间 · 仅预览**\n\n{body}\n\n{result['路径']}{review} · {setup}规划用时 {elapsed:.2f} 秒 · 未操作设备，未创建预约。"

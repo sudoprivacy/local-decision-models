@@ -64,6 +64,68 @@ def _score(schema, observation, text):
     return answer
 
 
+def named_review(text, room, initial, score):
+    """Ask 9B about purpose and *each* named lamp, never about a proposed answer."""
+    if (
+        initial.get("action") != "clarify"
+        or initial.get("observed_at") != room["observed_at"]
+        or initial.get("request_purpose")
+        or any(k in initial for k in ("members", "room_kelvin", "room_brightness", "same_lamp_open"))
+    ):
+        return None
+    names = [name for name in LAMPS if name in text]
+    if not 1 <= len(names) <= 2 or initial.get("target") not in [LAMPS[n] for n in names]:
+        return None
+    states = {}
+    for name in names:
+        label = LAMPS[name]
+        rows = [
+            row for row in room["devices"] if row.get("label") == label or row.get("display_name") == name
+        ]
+        if len(rows) != 1:
+            return None
+        row = rows[0]
+        power = row["state"].get("power")
+        if (
+            row.get("label") != label
+            or row.get("display_name") != name
+            or row.get("online") is not True
+            or row.get("product_type") != 3
+            or type(power) is not bool
+        ):
+            return None
+        states[name] = power
+
+    def ask(schema, data):
+        reply = score(schema, data, text)
+        if (
+            reply.get("model") != MODEL
+            or reply.get("mode") != "advice"
+            or reply.get("executed") is not False
+            or type(reply.get("inference_ms")) is not int
+            or reply["inference_ms"] < 0
+        ):
+            raise ValueError("invalid_named_review")
+        return reply
+
+    purpose = ask("request.purpose", {})
+    if (purpose.get("purpose"), purpose.get("operation")) != ("operate", "named_power"):
+        return None
+    decisions = {}
+    for name, power in states.items():
+        a = ask("lamp.observation", {"lamp_name": name, "online": True, "power": power})
+        if a.get("lamp_name") != name or a.get("power_before") is not power:
+            raise ValueError("mismatched_named_review")
+        decision = a.get("model_action")
+        if LAMPS[name] == initial["target"]:
+            if decision not in ("keep", "turn_off" if power else "turn_on"):
+                return None
+        elif decision != "keep":
+            return None
+        decisions[name] = decision
+    return decisions
+
+
 def run(text, score=_score, *, room_factory=synthetic_room):
     if not isinstance(text, str) or not text.strip() or len(text) > 300:
         raise ValueError("invalid_input")
@@ -76,11 +138,18 @@ def run(text, score=_score, *, room_factory=synthetic_room):
     }
     result = score("scene.catalog", catalog, text)
     entry = result["action"]
+    extra = {}
     if entry == "delegate":
         room = room_factory(text)
         result = score("room.lamp_goals", dict(room, office_turn=turn), text)
         if result.get("observed_at") != room["observed_at"]:
             raise ValueError("unmatched_frame")
+        if result["action"] == "clarify" and result.get("target") not in (None, "clarify"):
+            votes = named_review(text, room, result, score)
+            extra["named_review"] = votes
+            if votes and all(v == "keep" for v in votes.values()):
+                (row,) = (d for d in room["devices"] if d["label"] == result["target"])
+                extra["unchanged_power"] = row["state"]["power"]
     fields = ("action", "target", "members", "room_brightness", "inference_ms")
     return {
         "entry": entry,
@@ -88,4 +157,5 @@ def run(text, score=_score, *, room_factory=synthetic_room):
         "model": MODEL,
         "elapsed_ms": round(1000 * (perf_counter() - start)),
         "executed": False,
+        **extra,
     }
