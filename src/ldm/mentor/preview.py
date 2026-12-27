@@ -4,14 +4,52 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import subprocess
+from time import perf_counter
 
 from .nine_wire import LAMPS
-from .privacy import Context, Plan, Step
+from .privacy import Context, Exchange, Plan, Rejected, Step, _project
 from .routing import advise
 from .session import Session
 
 NAMES = {v: k for k, v in LAMPS.items()}
+_AMOUNTS = re.compile(r"(?<![.\d+-])([1-9][0-9]{0,4})(%|％|秒|分钟)")
+
+
+class _LocalReview(Exchange):
+    """The local Unix socket accepts language that the outbound gate cannot export."""
+
+    @staticmethod
+    def _prepare(text, ctx):
+        if re.search(r"爸妈|父母|家人|孩子|妈妈|爸爸|睡觉|回家|指纹|住户", text):
+            raise Rejected("local_only")
+        return _project(text, ctx, local=True)
+
+
+def _bound_values(text, plan):
+    """Check complete numeric literals. Never let a timed request become immediate."""
+    residual = text
+    for name in LAMPS:
+        residual = residual.replace(name, " ")
+    if re.search(r"[\d%％]", _AMOUNTS.sub("", residual)):
+        return False
+    requested = set()
+    for digits, unit in _AMOUNTS.findall(text):
+        value = int(digits) * (60 if unit == "分钟" else 1)
+        kind = "bright" if unit in ("%", "％") else "delay"
+        if value > (100 if kind == "bright" else 86400):
+            return False
+        requested.add((kind, value))
+    used = set()
+    for step in plan.steps:
+        if step.action in ("bright", "delay_on", "delay_off"):
+            if type(step.value) is not int:
+                return False
+            used.add(("bright" if step.action == "bright" else "delay", step.value))
+        elif step.action not in ("on", "off", "read", "keep") or step.value is not None:
+            return False
+    return not plan.steps or used == requested
 
 
 def local_candidate(raw):
@@ -54,45 +92,48 @@ def preview(text, *, probe, private=False, use_local_teacher=True):
             "候选": display(plan),
             "DGX耗时毫秒": response["elapsed_ms"],
         }
-        return plan
-
-    def compare(payload):
-        trace["本地30B输入"] = {k: v for k, v in payload.items() if k != "request_id"}
-        return probe("teacher", payload)
+        # A group prediction can cover two lamps while silently extending an
+        # action to a target the user asked to leave alone. Check each role.
+        return plan if len(targets) == 1 else None
 
     def covers(plan):
         # Presence checks, independent of the reference answers and the generated intent.
         ids = [s.target for s in plan.steps] + list(plan.preserve)
         if not targets or len(ids) != len(targets) or set(ids) != targets:
             return False
-        for step in plan.steps:
-            if step.action == "bright":
-                if type(step.value) is not int or not 1 <= step.value <= 100:
-                    return False
-                if f"{step.value}%" not in text.replace("％", "%"):
-                    return False
-            elif step.action in ("delay_on", "delay_off"):
-                if type(step.value) is not int or not 1 <= step.value <= 86400:
-                    return False
-            elif step.action not in ("on", "off", "read", "keep") or step.value is not None:
-                return False
-        return True
+        action = trace["9B"]["动作"]
+        if action in {"help_request", "text_request"} and plan.steps:
+            return False
+        if action == "future_rule" and any(
+            s.action not in {"delay_on", "delay_off", "read"} for s in plan.steps
+        ):
+            return False
+        return _bound_values(text, plan)
 
-    result = advise(
-        text,
-        context=lambda: ctx,
-        nine=infer,
-        verify=covers,
-        teacher=compare if use_local_teacher else None,
-        # Simulation is hard-wired to the DGX local Unix socket. No network egress mount.
-        outbound_ready=lambda: True,
-        ttl=60,
-    )
+    start = perf_counter()
+    result = advise(text, context=lambda: ctx, nine=infer, verify=covers)
+    route, reason, proposal = result.route, result.reason, result.proposal
+    if use_local_teacher and reason == "teacher_unavailable":
+        try:
+            review = _LocalReview(text, ctx, ttl=60)
+            try:
+                payload = review.payload(ctx)
+                # The display and application logs must not echo residual local text.
+                trace["本地30B代号"] = {k: payload[k] for k in ("targets", "values")}
+                raw = probe("teacher", dict(payload, local_review=True))
+                proposal = review.consume(raw, ctx, covers)
+                route = "teacher"
+            finally:
+                review.close()
+        except Rejected as exc:
+            reason = str(exc)
+        except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError):
+            reason = "local_review_failed"
     return trace | {
-        "路径": {"stop": "停止", "local": "本地 9B", "teacher": "本地 9B → 本地 30B 对照"}[result.route],
-        "结果": "仅检查范围与格式，语义待核对" if result.proposal else result.reason,
-        "计划": display(result.proposal),
-        "总耗时毫秒": round(result.elapsed_ms["total"]),
+        "路径": {"stop": "停止", "local": "本地 9B", "teacher": "本地 9B → 本地 30B 对照"}[route],
+        "结果": "仅检查范围与格式，语义待核对" if proposal else reason,
+        "计划": display(proposal),
+        "总耗时毫秒": round((perf_counter() - start) * 1000),
     }
 
 

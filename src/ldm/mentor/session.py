@@ -67,6 +67,8 @@ class Session:
                 "-o",
                 "StrictHostKeyChecking=yes",
                 "-o",
+                "Compression=yes",
+                "-o",
                 "ConnectTimeout=10",
                 "-o",
                 "ServerAliveInterval=15",
@@ -85,6 +87,9 @@ class Session:
             self.close()
             raise OSError("invalid_hello")
         self.setup_ms = round((perf_counter() - start) * 1000)
+
+    def connected(self):
+        return self._proc is not None and self._proc.poll() is None
 
     def __call__(self, kind, data):
         if self._proc is None:
@@ -124,3 +129,11 @@ class Session:
 
     def __exit__(self, *_):
         self.close()
+
+
+def connect(stack, factory=Session):
+    """Only retry the initial handshake, before submitting any turn."""
+    try:
+        return stack.enter_context(factory())
+    except OSError:
+        return stack.enter_context(factory())

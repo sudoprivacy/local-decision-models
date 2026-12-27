@@ -1,0 +1,152 @@
+"""Contract tests for the synthetic-room employee preview. No model or gateway calls."""
+
+import importlib.util
+import io
+import json
+from pathlib import Path
+from zipfile import ZipFile
+
+import pytest
+
+from ldm.mentor import local_teacher as teacher
+from ldm.mentor.nine_wire import MODEL
+from ldm.mentor.preview import preview
+from ldm.mentor.privacy import Context, Rejected, project
+from ldm.mentor.web import render
+
+
+def receipt(action, **fields):
+    return dict(model=MODEL, executed=False, result=dict(action=action, **fields), elapsed_ms=5)
+
+
+def test_group_coverage_alone_cannot_override_a_preserved_target(monkeypatch):
+    calls = []
+
+    def probe(kind, data):
+        calls.append(kind)
+        if kind == "nine":
+            return receipt("turn_off", target="group", members=["色温灯4", "色温灯1"])
+        a, b = "灯A", "灯B"
+        assert data["local_review"] is True
+        monkeypatch.setattr(teacher, "_complete", lambda *_: json.dumps({a: "立即关闭", b: "保持不变"}))
+        return teacher.suggest(data)
+
+    result = preview("关掉射灯，灯带1保持原样", probe=probe)
+    assert calls == ["nine", "teacher"]
+    assert result["计划"] == {"步骤": [{"设备": "射灯", "动作": "off", "值": None}], "保持原状": ["灯带1"]}
+    assert "灯带1保持不变" in render(result)
+
+
+@pytest.mark.parametrize(
+    "role,expected", [("保持不变", "保持不变"), ("延时开启", "20 秒后打开"), ("立即开启", "停止")]
+)
+def test_delay_uses_roles_and_never_becomes_immediate(monkeypatch, role, expected):
+    def probe(kind, data):
+        if kind == "nine":
+            return receipt("future_rule")
+
+        def completion(system, text, schema, limit):
+            assert "秒" in text and "20" not in text and "射灯" not in text
+            return json.dumps({"灯A": role})
+
+        monkeypatch.setattr(teacher, "_complete", completion)
+        return teacher.suggest(data)
+
+    r = preview(("别在" if role == "保持不变" else "") + "20秒后开射灯", probe=probe)
+    message = render(r)
+    assert expected in message and "未操作设备，未创建预约" in message
+    assert r["实物写入"] is r["云端调用"] is False
+
+
+@pytest.mark.parametrize("bad", ["0%", "150%", "-3%", "70.5%", "8:30", "5小时", "1万秒"])
+def test_broken_or_unsupported_values_cannot_be_dropped(bad):
+    r = preview(
+        "打开灯带1" + bad, probe=lambda *_: receipt("turn_on", target="色温灯1"), use_local_teacher=False
+    )
+    assert r["计划"] is None
+
+
+def test_more_than_one_scalar_requires_agreement_on_each_action(monkeypatch):
+    payload = dict(
+        targets=["灯D", "灯B"],
+        values=["亮度值J", "亮度值T"],
+        instruction="灯D调到亮度值J，灯B调到亮度值T",
+        request_id="abc",
+        local_review=True,
+    )
+    monkeypatch.setattr(teacher, "_complete", lambda *_: json.dumps({"灯A": "设亮度", "灯B": "设亮度"}))
+    monkeypatch.setattr(
+        teacher,
+        "_full_plan",
+        lambda _p: json.dumps({"steps": [{"target": "灯A", "action": "bright"}], "preserve": ["灯B"]}),
+    )
+    with pytest.raises(ValueError, match="conflicting_roles"):
+        teacher.suggest(payload)
+
+
+def test_swapped_one_use_tags_round_trip_without_cascading_replacements(monkeypatch):
+    payload = dict(
+        targets=["灯B", "灯A"],
+        values=["亮度值Y", "亮度值X"],
+        instruction="灯B调到亮度值Y，灯A调到亮度值X",
+        request_id="abc",
+    )
+
+    def respond(p):
+        assert p["instruction"] == "灯A调到亮度值X，灯B调到亮度值Y"
+        return json.dumps(
+            dict(
+                request_id=p["request_id"],
+                steps=[
+                    dict(target=t, action="bright", value=v)
+                    for t, v in zip(p["targets"], p["values"], strict=True)
+                ],
+                preserve=[],
+            )
+        )
+
+    monkeypatch.setattr(teacher, "_decide_roles", respond)
+    plan = json.loads(teacher.review_targets(payload))
+    assert [(s["target"], s["value"]) for s in plan["steps"]] == [("灯B", "亮度值Y"), ("灯A", "亮度值X")]
+
+
+def test_outbound_vocabulary_does_not_inherit_local_free_input():
+    ctx = Context("actor", "thread", "room", {"射灯": "q"}, True, False)
+    with pytest.raises(Rejected, match="unsupported_projection"):
+        project("假如要打开射灯该怎么说", ctx)
+
+
+def test_web_renderer_rejects_out_of_scope_receipts():
+    for key in ("实物写入", "云端调用"):
+        data = {"实物写入": False, "云端调用": False}
+        data[key] = True
+        with pytest.raises(ValueError, match="invalid_lab_receipt"):
+            render(data)
+
+
+def test_reproducible_archive_contains_no_external_or_device_entrypoints():
+    builder = Path(__file__).resolve().parents[1] / "scripts/build_mentor_preview.py"
+    spec = importlib.util.spec_from_file_location("mentor_build", builder)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    a, b = io.BytesIO(), io.BytesIO()
+    mod.build(a)
+    mod.build(b)
+    assert a.getvalue() == b.getvalue()
+    with ZipFile(a) as bundle:
+        assert set(bundle.namelist()) == {"main.py", "plugin.yaml"} | {
+            f"mentor/{name}.py"
+            for name in (
+                "__init__",
+                "local_teacher",
+                "nine_wire",
+                "privacy",
+                "session",
+                "routing",
+                "preview",
+                "web",
+            )
+        }
+        for name in bundle.namelist():
+            if name.endswith(".py"):
+                compile(bundle.read(name), name, "exec")

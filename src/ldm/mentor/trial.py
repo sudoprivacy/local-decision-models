@@ -11,7 +11,7 @@ from .preview import display, local_candidate
 from .privacy import Context, Exchange, Rejected
 from .protected import ProtectedLab
 from .routing import advise
-from .session import Session
+from .session import connect as _connect
 
 EXAMPLES = (
     "帮我打开灯带1",
@@ -77,16 +77,6 @@ def compare(index, probe, bridge):
     trace["计划"] = display(out.proposal)
     trace["耗时毫秒"] = {k: round(v) for k, v in out.elapsed_ms.items()}
     return trace
-
-
-def _connect(stack, factory=Session):
-    # Retry only the initial handshake. Neither a user turn nor a provider call
-    # may be repeated after a timeout.
-    try:
-        return stack.enter_context(factory())
-    except OSError:
-        print("DGX 首次连接未成功，正在重新连接。尚未提交指令。", flush=True)
-        return stack.enter_context(factory())
 
 
 def main():

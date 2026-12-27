@@ -80,6 +80,10 @@ class Projection:
 
 def project(text: str, ctx: Context) -> Projection:
     """Fail closed outside the reviewed subset. Local inference has already seen the original."""
+    return _project(text, ctx, local=False)
+
+
+def _project(text: str, ctx: Context, *, local: bool) -> Projection:
     if ctx.permit_teacher is not True or ctx.private is not False or _LOCAL_CONTEXT.search(text):
         raise Rejected("local_only")
     if (
@@ -139,6 +143,12 @@ def project(text: str, ctx: Context) -> Projection:
             None,
         )
         if word is None:
+            # Local-only review can see residual Chinese words. Never use this
+            # representation for provider traffic, logs, or shared diagnostics.
+            if local and "\u4e00" <= text[pos] <= "\u9fff":
+                pieces.append(text[pos])
+                pos += 1
+                continue
             raise Rejected("unsupported_projection")
         pieces.append(word)
         pos += len(word)
@@ -204,12 +214,16 @@ def _restore(value: dict, projection: Projection) -> Plan:
 class Exchange:
     """A synchronous call owns its map. Nothing needs a shared or persistent alias store."""
 
+    @staticmethod
+    def _prepare(text, ctx):
+        return project(text, ctx)
+
     def __init__(self, text: str, ctx: Context, *, ttl: float = 30.0, now=time.monotonic):
         if not 0 < ttl <= 120 or not all((ctx.actor, ctx.session, ctx.room_version)):
             raise Rejected("invalid_context")
         self._now = now
         self._deadline = now() + ttl
-        self._projection = project(text, ctx)
+        self._projection = self._prepare(text, ctx)
         self._scope = (ctx.actor, ctx.session, ctx.room_version, dict(ctx.lamps))
         self._id = secrets.token_hex(12)
         self._lock = Lock()

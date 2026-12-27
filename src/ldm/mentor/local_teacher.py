@@ -1,6 +1,7 @@
 """Local 30B comparison arm on DGX. This transport never calls a cloud service."""
 
 import json
+import re
 import socket
 from contextlib import closing
 from http.client import HTTPConnection
@@ -19,22 +20,17 @@ class _LocalSocket(HTTPConnection):
 
 
 def suggest(payload):
+    if payload.get("local_review") is True:
+        return review_targets(payload)
+    return _full_plan(payload)
+
+
+def _full_plan(payload):
     # Correlation is in the one-shot RPC, outside model-generated text.
     spec = {k: payload[k] for k in ("instruction", "targets", "values")}
     text = json.dumps(spec, ensure_ascii=False)
     if "<|" in text or len(text) > 1100:
         raise ValueError("unsupported_input")
-    key = (
-        dict(line.split("=", 1) for line in (BASE / "provider.env").read_text().splitlines() if "=" in line)[
-            "VLLM_API_KEY"
-        ]
-        .strip()
-        .strip('"')
-    )
-    prompt = (
-        f"<|im_start|>system\n{PROMPT}<|im_end|>\n<|im_start|>user\n{text}<|im_end|>\n"
-        "<|im_start|>assistant\n<think>\n\n</think>\n\n"
-    )
     target = {"type": "string", "enum": spec["targets"]}
     step = {
         "type": "object",
@@ -56,13 +52,30 @@ def suggest(payload):
             "preserve": {"type": "array", "maxItems": 4, "items": target},
         },
     }
+    return _review_answer(_complete(PROMPT, text, schema, 256), payload["request_id"])
+
+
+def _complete(system, text, schema, limit):
+    if "<|" in text or len(text) > 1100:
+        raise ValueError("unsupported_input")
+    key = (
+        dict(line.split("=", 1) for line in (BASE / "provider.env").read_text().splitlines() if "=" in line)[
+            "VLLM_API_KEY"
+        ]
+        .strip()
+        .strip('"')
+    )
+    prompt = (
+        f"<|im_start|>system\n{system}<|im_end|>\n<|im_start|>user\n{text}<|im_end|>\n"
+        "<|im_start|>assistant\n<think>\n\n</think>\n\n"
+    )
     body = dict(
         structured_outputs={"json": schema},
         model="scene-mentor",
         stream=False,
         prompt=prompt,
         temperature=0,
-        max_tokens=256,
+        max_tokens=limit,
         stop=["<|im_end|>"],
     )
     with closing(_LocalSocket("localhost", timeout=20)) as con:
@@ -79,15 +92,17 @@ def suggest(payload):
     result = data["choices"][0]
     if result["finish_reason"] != "stop":
         raise ValueError("incomplete_answer")
-    return _review_answer(result["text"], payload["request_id"])
+    return result["text"]
+
+
+def unique(items):
+    obj = dict(items)
+    if len(obj) != len(items):
+        raise ValueError("duplicate_field")
+    return obj
 
 
 def _review_answer(text, request_id):
-    def unique(items):
-        obj = dict(items)
-        if len(obj) != len(items):
-            raise ValueError("duplicate_field")
-        return obj
 
     data = json.loads(text, object_pairs_hook=unique)
     if (
@@ -110,3 +125,92 @@ def _review_answer(text, request_id):
         raise ValueError("conflicting_reference")
     # The one-use exchange still checks scope, every value binding and request identity.
     return json.dumps({"request_id": request_id, **data}, ensure_ascii=False)
+
+
+# Local-only adjudication. No candidate answer or reference label enters the prompt.
+ROLE_PROMPT = """逐一理解用户对每个目标的真实要求，输出一个对象。每个目标只能选一个含义。保持不变表示未被要求实操、禁止实操、已撤销、教程、翻译、说明、举例。尤其注意否定词的作用域，否定预约也选保持不变。查询状态只用于询问实际设备状态。只有用户明确要求执行时，才可选开关、定时或设亮度。不得把定时操作改成立即操作。多个目标分别判断。
+示例（用不同对象）：
+“不要过一会儿熄灭台灯”→台灯保持不变。
+“过一会儿熄灭台灯，床头灯不要动”→台灯延时关闭，床头灯保持不变。
+“教我怎么关闭台灯”→台灯保持不变。
+“床头灯别动，我就问问台灯亮没亮”→床头灯保持不变，台灯查询状态。
+“不是叫你开台灯，我要开壁灯”→台灯保持不变，壁灯立即开启。
+“把壁灯灭了吧，台灯也点亮吧”→壁灯立即关闭，台灯立即开启。祈使句末尾的“吧”通常表达委婉请求。
+“壁灯已经灭了吧，查一下”→壁灯查询状态。注意区分要求变更和确认已有状态。
+用户也可能在询问表达方式、造句或打比方。这些都没有要求操作，所有灯选保持不变。代号“时长X秒”是一个明确的延迟，动作必须保留延迟，除非整条要求被否定。请只回答最后的输入。"""
+ROLES = {
+    "立即开启": "on",
+    "立即关闭": "off",
+    "查询状态": "read",
+    "保持不变": "preserve",
+    "延时开启": "delay_on",
+    "延时关闭": "delay_off",
+    "设亮度": "bright",
+}
+
+
+def review_targets(payload):
+    """Stabilize local model inputs without changing the per-turn random map."""
+    targets, values = payload["targets"], payload["values"]
+    if not 1 <= len(targets) <= 4 or len(values) > 4:
+        raise ValueError("unsupported_scope")
+    names = {t: "灯" + "ABCD"[i] for i, t in enumerate(targets)}
+    names.update(
+        {v: ("时长" if v.startswith("时长") else "亮度值") + "XYZW"[i] for i, v in enumerate(values)}
+    )
+    reverse = {v: k for k, v in names.items()}
+    if len(reverse) != len(targets) + len(values):
+        raise ValueError("invalid_mapping")
+    # Simultaneous substitution also handles A/B swaps and alias collisions.
+    text = re.sub("|".join(map(re.escape, names)), lambda m: names[m[0]], payload["instruction"])
+    canonical = dict(
+        payload, instruction=text, targets=[names[t] for t in targets], values=[names[v] for v in values]
+    )
+    plan = json.loads(_decide_roles(canonical))
+    for step in plan["steps"]:
+        step["target"] = reverse[step["target"]]
+        if step["value"] is not None:
+            step["value"] = reverse[step["value"]]
+    plan["preserve"] = [reverse[k] for k in plan["preserve"]]
+    return json.dumps(plan, ensure_ascii=False)
+
+
+def _decide_roles(payload):
+    """Constrain the model to give each named device exactly one role."""
+    targets, values = payload["targets"], payload["values"]
+    text = payload["instruction"]
+    for tag in values:
+        text = text.replace(tag, tag + ("秒" if tag.startswith("时长") else "%"))
+    schema = dict(
+        type="object",
+        additionalProperties=False,
+        required=targets,
+        properties={k: dict(type="string", enum=list(ROLES)) for k in targets},
+    )
+    answer = json.loads(_complete(ROLE_PROMPT, text, schema, 100), object_pairs_hook=unique)
+    if type(answer) is not dict or set(answer) != set(targets):
+        raise ValueError("invalid_roles")
+    roles = {k: ROLES[answer[k]] for k in targets}
+    if len(values) > 1:
+        # Only a full independent plan can pair multiple literals with devices.
+        response = _full_plan(payload)
+        plan = json.loads(response)
+        from_plan = {s["target"]: s["action"] for s in plan["steps"]}
+        from_plan.update({name: "preserve" for name in plan["preserve"]})
+        if from_plan != roles:
+            raise ValueError("conflicting_roles")
+        return response
+    steps, preserve = [], []
+    for target, action in roles.items():
+        if action == "preserve":
+            preserve.append(target)
+            continue
+        parameter = None
+        if action in ("delay_on", "delay_off", "bright"):
+            if len(values) != 1:
+                raise ValueError("missing_literal")
+            parameter = values[0]
+        steps.append(dict(target=target, action=action, value=parameter))
+    return json.dumps(
+        dict(request_id=payload["request_id"], steps=steps, preserve=preserve), ensure_ascii=False
+    )
