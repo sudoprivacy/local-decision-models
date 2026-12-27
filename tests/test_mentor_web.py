@@ -12,11 +12,59 @@ from ldm.mentor import local_teacher as teacher
 from ldm.mentor.nine_wire import MODEL
 from ldm.mentor.preview import preview
 from ldm.mentor.privacy import Context, Rejected, project
-from ldm.mentor.web import render
+from ldm.mentor.web import guarded_preview, render
 
 
 def receipt(action, **fields):
     return dict(model=MODEL, executed=False, result=dict(action=action, **fields), elapsed_ms=5)
+
+
+@pytest.mark.parametrize(
+    "review,accepted",
+    [(None, False), ({"target": "灯带1", "power": False}, False), ({"target": "灯带1", "power": True}, True)],
+)
+def test_synthetic_web_screens_before_external_comparison(review, accepted):
+    from ldm.mentor.comparison import compare_turn, render_comparison
+    from ldm.mentor.nine_wire import LAMPS
+
+    text = "打开灯带1" if accepted else "打开灯带1，顺便开风扇"
+    calls = []
+
+    def probe(kind, data):
+        assert data == text
+        calls.append(kind)
+        if kind == "nine":
+            return receipt("turn_on", target="色温灯1")
+        assert kind == "power_check"
+        return review
+
+    def disallow():
+        pytest.fail("must not egress")
+
+    ctx = Context("actor", "session", "lab", LAMPS, True, False)
+    out = compare_turn(
+        text, probe=probe, context=lambda: ctx, adapter=None, start_gate=disallow, plan_local=guarded_preview
+    )
+    assert calls == ["nine", "power_check"]
+    assert (out["plan"] is not None) == accepted
+    display = render_comparison(out)
+    assert ("打开灯带1" in display) == accepted
+    assert ("无法确认一次开关" in display) == (not accepted)
+    assert "30B 单灯复核" in display
+
+
+def test_no_power_vote_for_a_read_and_no_automatic_fallback_if_review_fails():
+    def probe(kind, data):
+        if kind == "nine":
+            return receipt("read" if data == "查筒灯" else "turn_on", target="色温灯2")
+        assert kind == "power_check" and data == "开筒灯"
+        raise OSError("test only")
+
+    reading = guarded_preview("查筒灯", probe=probe)
+    assert "查看筒灯" in render(reading) and "单灯复核" not in render(reading)
+    failed = guarded_preview("开筒灯", probe=probe)
+    assert failed["计划"] is None and failed["结果"] == "local_review_failed"
+    assert "test only" not in render(failed)
 
 
 def test_group_coverage_alone_cannot_override_a_preserved_target(monkeypatch):
@@ -144,6 +192,8 @@ def test_reproducible_archive_contains_no_external_or_device_entrypoints():
                 "session",
                 "routing",
                 "preview",
+                "power_review",
+                "power_selection",
                 "web",
             )
         }

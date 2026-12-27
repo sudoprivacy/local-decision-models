@@ -5,7 +5,18 @@ from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 ROOT = Path(__file__).resolve().parents[1]
-MODULES = ("__init__", "nine_wire", "local_teacher", "session", "privacy", "preview", "routing", "web")
+MODULES = (
+    "__init__",
+    "nine_wire",
+    "local_teacher",
+    "session",
+    "privacy",
+    "preview",
+    "routing",
+    "web",
+    "power_review",
+    "power_selection",
+)
 
 
 def build(destination, *, projected=False, trial=False):

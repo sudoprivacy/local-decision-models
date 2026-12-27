@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 from threading import Lock
 
 from .nine_wire import LAMPS
+from .power_selection import checked_step, review_single
 from .preview import preview
 from .session import Session, worker
 
@@ -87,6 +88,49 @@ class _FrameProbe:
     def paired(self, raw, review):
         return self.session.paired(self._packet(raw), review)
 
+    def review_power(self, raw):
+        self.frame.check(time.time())
+        return self.session("power_check", raw)
+
+
+@dataclass(frozen=True, repr=False)
+class PowerScope:
+    """Site-supplied trial bounds. Never parse this from a chat message.
+
+    Each allowed initial change includes the obligation to restore the
+    previous state. Both requests still require independent site approval.
+    """
+
+    changes: frozenset[tuple[str, bool]]
+
+    def __post_init__(self):
+        if (
+            type(self.changes) is not frozenset
+            or not self.changes
+            or any(
+                type(pair) is not tuple or len(pair) != 2 or pair[0] not in LAMPS or type(pair[1]) is not bool
+                for pair in self.changes
+            )
+        ):
+            raise ValueError("invalid_scope")
+
+
+@dataclass(frozen=True, repr=False)
+class FreeInput:
+    """An untrusted utterance, with no expected action and no answer key."""
+
+    utterance: str
+    scope: PowerScope
+
+    def __post_init__(self):
+        if (
+            type(self.utterance) is not str
+            or not self.utterance.strip()
+            or len(self.utterance) > 300
+            or type(self.scope) is not PowerScope
+        ):
+            raise ValueError("invalid_turn")
+
 
 @dataclass(frozen=True, repr=False)
 class ReviewedGoal:
@@ -115,46 +159,18 @@ class Handoff:
     command: str
     restore: str
     teacher: bool
-
-
-def _checked_step(result, goal):
-    plan = result.get("计划")
-    if (
-        result.get("实物写入") is not False
-        or result.get("云端调用") is not False
-        or result.get("路径") not in ("本地 9B", "本地 9B → 本地 30B 对照")
-        or "冲突" in result
-        or not isinstance(plan, dict)
-        or set(plan) != {"步骤", "保持原状"}
-        or plan["保持原状"] != sorted(goal.preserve)
-        or type(plan["步骤"]) is not list
-        or len(plan["步骤"]) != 1
-    ):
-        raise ValueError("incomplete_plan")
-    step = plan["步骤"][0]
-    if step != {"设备": goal.target, "动作": "on" if goal.power else "off", "值": None}:
-        raise ValueError("different_goal")
-    first = result["9B"]
-    teacher = result["路径"] == "本地 9B → 本地 30B 对照"
-    # Clarification is allowed only when a second local model supplies a complete,
-    # independently reviewed plan. Never override a contradictory positive action.
-    if first["动作"] == "clarify":
-        if not teacher or first["候选"] is not None:
-            raise ValueError("unresolved_intent")
-    elif first["动作"] != ("turn_on" if goal.power else "turn_off") or first["候选"] != {
-        "步骤": [step],
-        "保持原状": [],
-    }:
-        raise ValueError("conflicting_intent")
-    if goal.preserve and not teacher:
-        raise ValueError("missing_review")
-    return step, teacher
+    target: str
+    power: bool
+    preserve: frozenset[str]
+    independently_reviewed: bool
 
 
 class PowerTrial:
     """One attempt per runner. A transport must additionally guard durable replay."""
 
-    def __init__(self, goal: ReviewedGoal, *, check_invitation=None):
+    def __init__(self, goal: ReviewedGoal | FreeInput, *, check_invitation=None):
+        if type(goal) not in (ReviewedGoal, FreeInput):
+            raise ValueError("invalid_turn")
         self._goal = goal
         self._check_invitation = check_invitation
         self._used = False
@@ -170,11 +186,23 @@ class PowerTrial:
             self._check_invitation()
         initial = read()
         initial.check(clock())
-        index = tuple(LAMPS).index(goal.target)
-        if initial.lamps[index][0] is goal.power:
+        reviewed = type(goal) is ReviewedGoal
+        if reviewed and initial.lamps[tuple(LAMPS).index(goal.target)][0] is goal.power:
             raise ValueError("already_at_goal")
-        result = preview(goal.utterance, probe=probe_for_frame(initial))
-        step, teacher = _checked_step(result, goal)
+        probe = probe_for_frame(initial)
+        result = preview(goal.utterance, probe=probe)
+        if reviewed:
+            preserve = goal.preserve
+            step, teacher = checked_step(result, goal.target, goal.power, preserve)
+        else:
+            step, teacher, preserve = review_single(
+                result, goal.utterance, probe.review_power, allowed=goal.scope.changes
+            )
+        name = step["设备"]
+        index = tuple(LAMPS).index(name)
+        power = step["动作"] == "on"
+        if initial.lamps[index][0] is power:
+            raise ValueError("already_at_goal")
         fresh = read()
         now = clock()
         fresh.check(now)
@@ -187,11 +215,14 @@ class PowerTrial:
             or fresh.lamps != initial.lamps
         ):
             raise ValueError("room_changed")
-        name = step["设备"]
         if self._check_invitation:
             self._check_invitation()
         return Handoff(
             command={"on": "打开", "off": "关闭"}[step["动作"]] + name,
             restore=("打开" if initial.lamps[index][0] else "关闭") + name,
             teacher=teacher,
+            target=name,
+            power=power,
+            preserve=preserve,
+            independently_reviewed=not reviewed,
         )

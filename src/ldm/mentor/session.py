@@ -9,16 +9,20 @@ from pathlib import Path
 from time import perf_counter
 
 
-def worker(*, observed=False):
+def worker(*, observed=False, review=False):
     """Only reviewed modules go into the command. Input arrives separately on stdin."""
     sources = [
         Path(__file__).with_name(name + ".py").read_text(encoding="utf8")
         for name in ("nine_wire", "local_teacher")
     ]
+    extension = ""
     if observed:
         # Only the separate operator distribution contains this adapter.
         sources.append(Path(__file__).with_name("trial_wire.py").read_text(encoding="utf8"))
         sources.append("run = observed_runner(run, synthetic_room, LAMPS)")
+    if observed or review:
+        sources.append(Path(__file__).with_name("power_review.py").read_text(encoding="utf8"))
+        extension = 'methods["power_check"] = lambda text: power_check(text, LAMPS, _complete)'
     return (
         "\n".join(sources)
         + """
@@ -33,12 +37,16 @@ def pair(data):
         review = None
     return {"nine":nine,"review":review,"review_ms":round((perf_counter()-then)*1000)}
 
+methods = {"nine":run, "teacher":suggest, "pair":pair}
+"""
+        + extension
+        + """
 print('{"ready":true}')
 for line in sys.stdin:
     try:
         request = json.loads(line)
         started = perf_counter()
-        fn = {"nine": run, "teacher": suggest, "pair":pair}[request["kind"]]
+        fn = methods[request["kind"]]
         result = fn(request["input"])
         print(json.dumps({"out": result, "ms": round((perf_counter()-started)*1000)}))
     except Exception:
@@ -122,12 +130,12 @@ class Session:
         start = perf_counter()
         self._proc.stdin.write(json.dumps({"kind": kind, "input": data}).encode() + b"\n")
         self._proc.stdin.flush()
-        response = self._next({"nine": 60, "teacher": 30, "pair": 90}[kind])
+        response = self._next({"nine": 60, "teacher": 30, "pair": 90, "power_check": 30}[kind])
         if "out" not in response:
             raise ValueError("probe_failed")
         self.samples.append(
             {
-                "模型": {"nine": "9B", "teacher": "30B", "pair": "9B + 30B"}[kind],
+                "模型": {"nine": "9B", "teacher": "30B", "pair": "9B + 30B", "power_check": "30B 复审"}[kind],
                 "DGX毫秒": response["ms"],
                 "含传输毫秒": round((perf_counter() - start) * 1000),
             }
@@ -154,6 +162,14 @@ class Session:
 
     def __exit__(self, *_):
         self.close()
+
+
+class PreviewSession(Session):
+    """Synthetic inventory plus local review, with no office snapshot reader."""
+
+    @staticmethod
+    def _program():
+        return worker(review=True)
 
 
 def connect(stack, factory=Session):

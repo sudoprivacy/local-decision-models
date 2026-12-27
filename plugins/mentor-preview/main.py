@@ -13,9 +13,8 @@ from langchain_core.messages import AIMessage, HumanMessage
 from moss_harness.middleware.runtime import runtime_config
 from moss_harness.plugins import AgentMiddleware
 
-from .mentor.preview import preview
-from .mentor.session import connect
-from .mentor.web import render
+from .mentor.session import PreviewSession, connect
+from .mentor.web import guarded_preview, render
 
 
 def binding():
@@ -54,7 +53,7 @@ class PreviewOnly(AgentMiddleware):
                 self.timer = None
 
     def _plan(self, raw, expected, turn, handshake_ms):
-        result = preview(raw, probe=self.session)
+        result = guarded_preview(raw, probe=self.session)
         if result["结果"] in ("local_failed", "local_review_failed"):
             self._close()
         return render(result, handshake_ms=handshake_ms)
@@ -75,7 +74,7 @@ class PreviewOnly(AgentMiddleware):
                     start = perf_counter()
                     self._prepare()
                     try:
-                        self.session = connect(self.stack)
+                        self.session = connect(self.stack, PreviewSession)
                     except OSError:
                         self._close()
                         return "合成房间 · 仅预览\n\n未连上 DGX。指令未提交，未操作设备，未创建预约。"

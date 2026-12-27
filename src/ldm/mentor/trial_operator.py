@@ -11,7 +11,7 @@ from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from .power_trial import PowerTrial, ReviewedGoal
+from .power_trial import FreeInput, PowerScope, PowerTrial, ReviewedGoal
 
 
 @dataclass(frozen=True, repr=False)
@@ -80,7 +80,9 @@ class Invitation:
         self._expires = expires
         self._message = None
 
-    def claim(self, approved: ReviewedGoal) -> PowerTrial | None:
+    def claim(self, approved: ReviewedGoal | PowerScope) -> PowerTrial | None:
+        if type(approved) not in (PowerScope, ReviewedGoal):
+            raise ValueError("invalid_scope")
         if self._message is not None:
             raise ValueError("already_claimed")
         actor = self._employee
@@ -95,9 +97,13 @@ class Invitation:
         if message is None:
             return None
         self._message = message
-        # Bind this supervised trial to an operator-reviewed utterance. Actual
-        # inference receives the full employee message. No fixture answer goes in.
-        if type(message) is not str or not message or text != approved.utterance:
+        # The original fixture mode stays exact. A site-supplied scope has no
+        # reference utterance and requires a second local judgment of the raw text.
+        if (
+            type(message) is not str
+            or not message
+            or (type(approved) is ReviewedGoal and text != approved.utterance)
+        ):
             self.finish("这次输入与预先核准的试验不同。未提交设备请求。")
             raise ValueError("unreviewed_input")
 
@@ -122,7 +128,10 @@ class Invitation:
             if not current:
                 raise ValueError("invalid_invitation")
 
-        return PowerTrial(replace(approved, utterance=text), check_invitation=still_current)
+        turn = (
+            FreeInput(text, approved) if type(approved) is PowerScope else replace(approved, utterance=text)
+        )
+        return PowerTrial(turn, check_invitation=still_current)
 
     def finish(self, answer):
         if not self._message or type(answer) is not str or not 0 < len(answer) <= 320:

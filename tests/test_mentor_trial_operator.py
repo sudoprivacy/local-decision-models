@@ -6,7 +6,7 @@ from zipfile import ZipFile
 
 import pytest
 
-from ldm.mentor.power_trial import ReviewedGoal
+from ldm.mentor.power_trial import PowerScope, ReviewedGoal, Snapshot
 from ldm.mentor.trial_operator import Employee, invitation
 
 SPEC = spec_from_file_location("trial_bridge", Path(__file__).parents[1] / "plugins/mentor-trial/bridge.py")
@@ -103,6 +103,47 @@ def test_unreviewed_text_cannot_get_a_plan(tmp_path):
             claim(gate)
         assert "未提交" in job.result()
         assert ask(path) == bridge.CLOSED
+
+
+def test_scoped_invitation_claims_raw_text_without_an_answer_key(tmp_path):
+    from ldm.mentor.nine_wire import MODEL
+
+    raw = "现在请把筒灯点亮吧"
+    seen = []
+
+    class Probe:
+        def __call__(self, kind, text):
+            seen.append((kind, text))
+            return {
+                "model": MODEL,
+                "executed": False,
+                "elapsed_ms": 5,
+                "result": {"target": "色温灯2", "action": "turn_on"},
+            }
+
+        def review_power(self, text):
+            seen.append(("verify", text))
+            return {"power": True, "target": "筒灯"}
+
+    scope = PowerScope(frozenset({("筒灯", True), ("灯带2", True)}))
+    frames = iter(
+        Snapshot("session", str(t), t, ((False, 90, 3000),) * 4, "digest", True) for t in (1.0, 2.0)
+    )
+    path = tmp_path / "test.sqlite"
+    with invitation(path, bridge.TABLE, OWNER) as gate, ThreadPoolExecutor(1) as pool:
+        job = pool.submit(ask, path, text=raw)
+        for _ in range(100):
+            trial = gate.claim(scope)
+            if trial:
+                break
+            time.sleep(0.01)
+        assert trial is not None
+        offer = trial.prepare(read=lambda: next(frames), probe_for_frame=lambda _: Probe(), clock=lambda: 2.1)
+        assert seen == [("nine", raw), ("verify", raw)]
+        assert offer.command == "打开筒灯" and offer.independently_reviewed
+        gate.finish("dry")
+        assert job.result() == "dry"
+        assert ask(path, msg="another") == bridge.CLOSED
 
 
 def test_invitation_is_not_recreated_or_extended_on_timeout(tmp_path):

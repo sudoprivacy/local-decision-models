@@ -1,6 +1,37 @@
 """Presentation of validated, non-executing lab proposals for MossWork."""
 
-from .preview import NAMES
+from time import perf_counter
+
+from .power_selection import review_single
+from .preview import NAMES, preview
+
+
+def guarded_preview(text, *, probe):
+    """Screen a proposed single power change before display or external comparison."""
+    start = perf_counter()
+    result = preview(text, probe=probe)
+    plan = result["计划"]
+    if plan is None or len(plan["步骤"]) != 1 or plan["步骤"][0]["动作"] not in ("on", "off"):
+        return result
+
+    def check(raw):
+        result["单灯复核"] = True
+        return probe("power_check", raw)
+
+    try:
+        review_single(result, text, check)
+    except ValueError as exc:
+        result["计划"] = None
+        result["结果"] = (
+            "power_scope"
+            if str(exc) == "independent_disagreement"
+            else ("local_review_failed" if result.get("单灯复核") else "power_conflict")
+        )
+    except (OSError, KeyError, TypeError):
+        result["计划"] = None
+        result["结果"] = "local_review_failed"
+    result["总耗时毫秒"] = round((perf_counter() - start) * 1000)
+    return result
 
 
 def render(result, *, handshake_ms=0):
@@ -21,6 +52,8 @@ def format_plan(result, handshake_ms):
             "non_action": "9B 判断为咨询或文字请求，本地复核却给出了操作步骤。意图不一致，已停止。",
             "local_failed": "暂时无法取得本地 9B 的回复。",
             "local_review_failed": "本地复核没有返回有效结果。",
+            "power_conflict": "本地模型对动作或目标的判断不一致，未生成单灯操作计划。",
+            "power_scope": "无法确认一次开关能满足整句话，已停止。请核对是否还有其他设备、步骤或时间条件。",
         }.get(result["结果"], "未取得完整且可核对的计划。")
     else:
         parts = []
@@ -46,4 +79,5 @@ def format_plan(result, handshake_ms):
         body = "，".join(parts) + "。"
     elapsed = result["总耗时毫秒"] / 1000
     setup = f"建连 {handshake_ms / 1000:.2f} 秒 · " if handshake_ms else ""
-    return f"**合成房间 · 仅预览**\n\n{body}\n\n{result['路径']} · {setup}规划用时 {elapsed:.2f} 秒 · 未操作设备，未创建预约。"
+    review = " · 30B 单灯复核" if result.get("单灯复核") else ""
+    return f"**合成房间 · 仅预览**\n\n{body}\n\n{result['路径']}{review} · {setup}规划用时 {elapsed:.2f} 秒 · 未操作设备，未创建预约。"

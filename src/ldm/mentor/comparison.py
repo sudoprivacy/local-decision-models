@@ -9,13 +9,13 @@ from .privacy import Exchange, Rejected
 from .web import format_plan
 
 
-def compare_turn(text, *, probe, context, adapter, start_gate):
+def compare_turn(text, *, probe, context, adapter, start_gate, plan_local=preview):
     """Local opinions precede egress. Never include either opinion in the external prompt."""
     started = perf_counter()
     ctx = context()
     if not ctx.actor or not ctx.session or not ctx.room_version or not ctx.permit_teacher or ctx.private:
         raise ValueError("unbound")
-    result = preview(text, probe=probe)
+    result = plan_local(text, probe=probe)
     if context() != ctx:
         raise ValueError("stale_context")
     plan = result["计划"]
@@ -26,6 +26,7 @@ def compare_turn(text, *, probe, context, adapter, start_gate):
             "state": state,
             "note": note,
             "route": result["路径"],
+            "power_review": result.get("单灯复核", False),
             "plan": plan if accepted else None,
             "reason": result["结果"],
             "elapsed_ms": round(1000 * (perf_counter() - started)),
@@ -95,6 +96,7 @@ def render_comparison(out, *, handshake_ms=0):
             "计划": out["plan"],
             "结果": out["reason"],
             "路径": route,
+            "单灯复核": out.get("power_review", False),
             "总耗时毫秒": out["elapsed_ms"],
         },
         handshake_ms,

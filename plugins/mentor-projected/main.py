@@ -10,6 +10,7 @@ from .mentor.comparison import compare_turn, render_comparison
 from .mentor.nine_wire import LAMPS
 from .mentor.privacy import Context, _unique_object
 from .mentor.protected import ProtectedLab
+from .mentor.web import guarded_preview
 
 
 def binding():
@@ -58,7 +59,12 @@ class Projected(PreviewOnly):
             return Context(current["actor"], current["thread"], "synthetic-v1", LAMPS, True, False)
 
         out = compare_turn(
-            raw, probe=self.session, context=context, adapter=self.gate, start_gate=self.pending.result
+            raw,
+            probe=self.session,
+            context=context,
+            adapter=self.gate,
+            start_gate=self.pending.result,
+            plan_local=guarded_preview,
         )
         if out["state"] == "failed" or out["reason"] in ("local_failed", "local_review_failed"):
             self._close()
