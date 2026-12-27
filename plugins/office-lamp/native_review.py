@@ -1,4 +1,4 @@
-"""Opt-in local planner for a supervised turn on the existing employee thread."""
+"""Local second opinions for a supervised trial or already eligible named lamp turns."""
 
 import hashlib
 import http.client
@@ -13,6 +13,8 @@ from pathlib import Path
 
 SCHEMA = "residential.review_power.v1"
 ORIGIN = "http://127.0.0.1:18769"
+DAILY_FILE = "office-named-power-review.json"
+DAILY_SCHEMA = "office.named-power-review.v1"
 
 
 def unique(pairs):
@@ -32,7 +34,10 @@ def _valid_scope(record):
         return isinstance(record["lamp"], str) and bool(record["lamp"])
     if set(record) != common | {"targets"}:
         return False
-    targets = record["targets"]
+    return _valid_targets(record["targets"])
+
+
+def _valid_targets(targets):
     if type(targets) is not dict or not 1 <= len(targets) <= 4:
         return False
     identities = set()
@@ -65,6 +70,38 @@ def window(policy):
             or not re.fullmatch("[a-f0-9]{32}", record["nonce"])):
         raise ValueError("inactive trial")
     return record
+
+
+def daily_profile(policy):
+    """Optional extra checks, never a grant. A changed registration cannot silently fall back."""
+    binding = Path(os.environ.get("MOSSWORK_LAMP_BINDING", str(Path.home() / ".mosswork/office-lamp-binding.json")))
+    path = binding.with_name(DAILY_FILE)
+    if path.is_symlink():
+        raise ValueError("invalid review profile")
+    try:
+        with path.open("rb") as stream:
+            data = stream.read(8193)
+    except FileNotFoundError:
+        return None
+    if len(data) > 8192:
+        raise ValueError("oversized review profile")
+    record = json.loads(data, object_pairs_hook=unique)
+    if (type(record) is not dict or set(record) != {"schema", "binding", "mode", "nonce", "targets"}
+            or record["schema"] != DAILY_SCHEMA or record["mode"] not in ("preview", "review")
+            or record["binding"] != hashlib.sha256(encode(policy)).hexdigest()
+            or not isinstance(record["nonce"], str) or not re.fullmatch("[0-9a-f]{32}", record["nonce"])
+            or not _valid_targets(record["targets"]) or len(record["targets"]) != 4):
+        raise ValueError("invalid review profile")
+    return record
+
+
+def active_profile(policy, *, daily):
+    trial = window(policy)
+    if trial is None:
+        return daily_profile(policy) if daily else None
+    if daily or daily_profile(policy) is not None:
+        raise ValueError("overlapping review profiles")
+    return trial
 
 
 def check_scope(record, name, goal, identity):

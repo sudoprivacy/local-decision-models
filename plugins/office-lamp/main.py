@@ -4013,14 +4013,30 @@ def _registered_room(request, policy, text, message, history, power_control, tim
     return reply
 
 
-def native_review_turn(request, context, policy, text, message, history, snapshot, result, options, timings):
-    """One supervised employee window. Existing site permissions still apply."""
+def native_review_turn(request, context, policy, text, message, history, snapshot, result, options, timings,
+                       *, daily=False):
+    """Daily mode may only veto a named power turn already selected by the ordinary route."""
     from . import native_review as native
 
     try:
-        window = native.window(policy)
+        window = native.active_profile(policy, daily=daily)
         if window is None:
             return None
+        if daily:
+            if (message.startswith("cron:") or result.get("action") not in ("turn_on", "turn_off")
+                    or result.get("request_purpose") or not _baseline_enabled(policy)):
+                raise ValueError("not an eligible direct power turn")
+            names = set(native.lamps(snapshot))
+            if names != set(window["targets"]):
+                raise ValueError("changed lamp roster")
+            # An unnamed request (e.g. the demo alias) stays on its established path.
+            # A named request must get an independent match or stop here.
+            mentioned = {n for n in names if n in text}
+            if not mentioned:
+                return None
+            selected, = (d for d in snapshot["devices"] if d["label"] == result["target"])
+            if selected.get("display_name") not in mentioned:
+                raise ValueError("not the selected lamp")
         if (not policy.get("web_score_key_file") or not policy.get("room_lamp_control")
                 or not registered_model(request, policy) or _load_binding() != policy
                 or policy.get("legacy_field_transport") or office_booking.pending_reply(history)):
@@ -4029,6 +4045,8 @@ def native_review_turn(request, context, policy, text, message, history, snapsho
         if getattr(control, "drain_requested", False):
             return chat_reply("本次请求已停止，没有发送设备指令。", history_read=True)
         exact = native.exact_room_power(text, snapshot, result) if "targets" in window else None
+        if daily and len(mentioned) == 1 and exact is None:
+            raise ValueError("missing exact single-lamp score")
         proposal = native.plan(request.model, context, policy, text, snapshot, timings, exact=exact)
         if proposal is None:
             return chat_reply("整句未通过单灯复核，没有发送设备指令。", history_read=True)
@@ -4039,6 +4057,8 @@ def native_review_turn(request, context, policy, text, message, history, snapsho
             raise ValueError("missing binding")
         identity, _ = bound
         native.check_scope(window, name, goal, identity)
+        if daily and (row != selected or goal is not (result["action"] == "turn_on") or named_review):
+            raise ValueError("inconclusive or changed target")
         if row["state"]["power"] is goal:
             return chat_reply("目标灯已处于请求的状态。", history_read=True)
         action = "turn_on" if goal else "turn_off"
@@ -4055,7 +4075,7 @@ def native_review_turn(request, context, policy, text, message, history, snapsho
         if not (abstained or study) and (result["action"] != action or result["target"] != row["label"]):
             return chat_reply("房间模型与单灯计划不一致，没有发送设备指令。", history_read=True)
         again = read_status(policy, room=True, room_properties=True)
-        if (not native.stable(snapshot, again) or native.window(policy) != window
+        if (not native.stable(snapshot, again) or native.active_profile(policy, daily=daily) != window
                 or _load_binding() != policy or not registered_model(request, policy)
                 or getattr(control, "drain_requested", False)):
             raise ValueError("room changed")
@@ -4070,7 +4090,8 @@ def native_review_turn(request, context, policy, text, message, history, snapsho
                 or fresh.get("action") != action or fresh.get("executed") is not False
                 or fresh.get("mode") != "advice" or fresh.get("model") != "home-decision-9b"
                 or any(k in fresh for k in ("room_kelvin", "room_brightness", "same_lamp_open", "members"))
-                or native.window(policy) != window or _load_binding() != policy
+                or native.active_profile(policy, daily=daily) != window or _load_binding() != policy
+                or (daily and (fresh.get("request_purpose") or not _baseline_enabled(policy)))
                 or not registered_model(request, policy) or getattr(control, "drain_requested", False)):
             return chat_reply("最新房间评分未确认这次开关，没有发送设备指令。", history_read=True)
         if window["mode"] == "preview":
@@ -4510,6 +4531,11 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
         if policy.get("legacy_field_transport") and row["product_type"] == 3 and action in ("turn_on", "turn_off"):
             return legacy_lamp_turn(request, policy, message, text, history, snapshot, row, result, timings)
         if with_history and row["product_type"] == 3 and action in ("turn_on", "turn_off") and snapshot.get("absolute_lamp_power") is True:
+            if not message.startswith("cron:"):
+                reviewed = native_review_turn(request, booking_context, policy, text, message, history, snapshot,
+                                              result, options, timings, daily=True)
+                if reviewed is not None:
+                    return reviewed
             return room_power_turn(request, policy, message, text, history, snapshot, row, result, action == "turn_on", timings, direct=True)
         demo_open = action == "turn_on" and text.strip() in DEMO_OPEN_REQUESTS
         if demo_open:

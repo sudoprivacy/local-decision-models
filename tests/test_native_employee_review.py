@@ -154,6 +154,128 @@ class NativeReviewTests(unittest.TestCase):
         self.assertIn("没有发送", self.invoke().result[0].content)
         self.dispatch.assert_called_once()
 
+    def setup_daily(self, mode="review"):
+        self.text = "开壁灯"
+        self.result["inference_ms"] = 11
+        self.profile = self.folder / self.native.DAILY_FILE
+        targets = {n: dict(identity=str(i + 1) * 64, powers=[True, False]) for i, n in enumerate(self.names)}
+        for snapshot in (self.before, self.after):
+            for name, pin in targets.items():
+                snapshot["lamp_bindings"][name]["target_handle"] = pin["identity"]
+        self.daily = dict(schema=self.native.DAILY_SCHEMA, binding=self.gate["binding"], mode=mode,
+                          nonce="b"*32, targets=targets)
+        self.profile.write_bytes(self.native.encode(self.daily))
+        self.m.absolute_binding.return_value = ("1"*64, dict(name="壁灯", power=False, target_handle="1"*64))
+        self.baseline = self.enterContext(patch.object(self.m, "_baseline_enabled", return_value=True))
+        self.post.side_effect = self.independent
+
+    def regular(self):
+        return self.m.native_review_turn(self.request, NS(), self.policy, self.text, "msg", [],
+                                         self.before, self.result, {}, {}, daily=True)
+
+    def test_daily_only_runs_after_the_regular_device_route_has_selected_a_named_turn(self):
+        self.setup_daily()
+        self.assertIsNone(self.invoke())
+        self.post.assert_not_called()
+        self.assertEqual(self.regular(), "dispatch")
+        self.dispatch.assert_called_once()
+        self.assertEqual(self.dispatch.call_args.kwargs["reviewed_identity"], "1"*64)
+        self.score.assert_called_once_with(self.request, self.after, self.text)
+        self.text = "打开演示灯"
+        self.assertIsNone(self.regular())
+        self.profile.unlink()
+        self.text = "开壁灯"
+        self.assertIsNone(self.regular())
+        self.post.assert_called_once()
+        self.dispatch.assert_called_once()
+
+    def test_daily_preview_never_dispatches(self):
+        self.setup_daily("preview")
+        self.assertIn("彩排通过", self.regular().result[0].content)
+        self.score.assert_called_once()
+        for snapshot in (self.before, self.after):
+            snapshot["lamp_bindings"]["壁灯"]["target_handle"] = "c"*64
+        self.assertIn("未发送", self.regular().result[0].content)
+        self.dispatch.assert_not_called()
+
+    def test_daily_is_not_a_trial_extension_or_a_grant(self):
+        self.setup_daily()
+        for change in (dict(mode="supervised"), dict(until=1), dict(binding="c"*64), dict(schema="other"),
+                       dict(targets={}), dict(nonce=None), dict(grant_mode="repeatable")):
+            self.profile.write_bytes(self.native.encode(self.daily | change))
+            self.assertIn("未发送", self.regular().result[0].content)
+        self.profile.write_bytes(self.native.encode(self.daily))
+        self.enable(mode="supervised")
+        self.assertIn("未发送", self.regular().result[0].content)
+        self.assertIn("未发送", self.invoke().result[0].content)
+        self.marker.unlink()
+        self.baseline.return_value = False
+        self.assertIn("未发送", self.regular().result[0].content)
+        self.baseline.return_value = True
+        self.policy["room_lamp_control"] = False
+        self.assertIn("未发送", self.regular().result[0].content)
+        self.post.assert_not_called()
+        self.dispatch.assert_not_called()
+
+    def test_daily_requires_a_full_room_decision_before_and_after_the_review(self):
+        self.setup_daily()
+        for change in (dict(action="clarify"), dict(target="l1"), dict(action="run_scene"),
+                       dict(request_purpose="rule"), dict(members=[]), dict(observed_at="yesterday")):
+            with patch.dict(self.result, change):
+                self.assertIsNotNone(self.regular())
+        self.post.assert_not_called()
+        for change in (dict(request_purpose="rule"), dict(action="turn_off"), dict(target="l1")):
+            with patch.dict(self.fresh, change):
+                self.assertIsNotNone(self.regular())
+        self.m.absolute_binding.return_value = ("2"*64, {})
+        self.assertIsNotNone(self.regular())
+        self.dispatch.assert_not_called()
+
+    def test_daily_stops_on_failure_or_revocation_in_flight_without_fallthrough(self):
+        self.setup_daily()
+        self.post.side_effect = TimeoutError()
+        self.assertIsNotNone(self.regular())
+        self.post.side_effect = self.independent
+        self.edits = {"review": None}
+        self.assertIsNotNone(self.regular())
+        self.score.assert_not_called()
+        self.edits = {}
+        def revoked(*args):
+            self.profile.unlink()
+            return self.fresh
+        self.score.side_effect = revoked
+        self.assertIn("没有发送", self.regular().result[0].content)
+        self.dispatch.assert_not_called()
+
+    def test_daily_routing_mixed_employee_turns(self):
+        from employee_test import lamp_review
+        self.setup_daily()
+        m = self.m
+        for obj, attr, value in (
+            (lamp_review, "lookup", None), (m, "first_room_read", (self.before, None)),
+            (m, "current_room_history", ({}, None)), (m, "room_capability_context", {}),
+            (m, "_score_options", {}), (m, "_schedule_identity", None),
+            (m.office_booking, "after_room_score", None),
+        ):
+            self.enterContext(patch.object(obj, attr, return_value=value))
+        legacy = self.enterContext(patch.object(m, "room_inventory_reply", return_value="inventory"))
+        def run(result, text=None, message="user"):
+            with patch.object(m, "score_initial_room", return_value=self.result | result):
+                return m._route_room(self.request, self.policy, text or self.text, message, [], True, {}, {},
+                                     time.perf_counter(), NS())
+        self.assertEqual(run(dict(action="list_devices", target="room"), "现在有哪些设备"), "inventory")
+        legacy.assert_called_once()
+        self.assertIn("保持", run(dict(action="keep")).result[0].content)
+        self.post.assert_not_called()
+        self.assertEqual(run({}), "dispatch")
+        self.post.assert_called_once()
+        self.edits = {"review": None}
+        self.assertIn("未通过", run({}).result[0].content)
+        self.dispatch.assert_called_once()
+        self.assertEqual(run({}, message="cron:emulated"), "dispatch")
+        self.assertNotIn("reviewed_identity", self.dispatch.call_args.kwargs)
+        self.assertEqual(self.post.call_count, 2)
+
     def test_blind_veto_or_wrong_mode_never_retries_a_different_route(self):
         self.single_target()
         self.post.side_effect = self.independent
