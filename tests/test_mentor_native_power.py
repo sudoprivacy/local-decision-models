@@ -1,0 +1,211 @@
+import io
+import json
+import runpy
+import subprocess
+import sys
+import time
+import zipfile
+from dataclasses import replace
+from functools import partial
+from pathlib import Path
+from threading import Barrier
+
+import pytest
+
+from ldm.mentor import native_power as rpc
+from ldm.mentor.nine_wire import LAMPS, MODEL
+from ldm.mentor.power_trial import FreeInput, PowerScope, PowerTrial, Snapshot
+
+TEXT = "打开筒灯，射灯保持不变"
+SCOPE = frozenset({("筒灯", True)})
+
+
+def packet(text=TEXT):
+    frame = Snapshot(
+        "private-scope", "private-read", time.time(), ((False, 70, 3500),) * 4, "private-room", True
+    )
+    request = rpc.packet(text, frame, "c" * 32)
+    assert "private" not in json.dumps(request)
+    return request
+
+
+def nine(frame, *, action="turn_on", name="筒灯"):
+    assert frame["text"] in (TEXT, "打开筒灯")
+    return dict(model=MODEL, executed=False, elapsed_ms=2, result=dict(action=action, target=LAMPS.get(name)))
+
+
+def roles(data):
+    assert data["local_review"] is True
+    first, second = data["targets"]
+    return json.dumps(
+        {
+            "request_id": data["request_id"],
+            "steps": [dict(target=first, action="on", value=None)],
+            "preserve": [second],
+        }
+    )
+
+
+def blind(text):
+    assert text in (TEXT, "打开筒灯")
+    return {"target": "筒灯", "power": True}
+
+
+def propose(request, **overrides):
+    return rpc.propose(request, **({"nine": nine, "roles": roles, "blind": blind} | overrides))
+
+
+@pytest.mark.parametrize("overlap", [True, False])
+@pytest.mark.parametrize("first", [nine, partial(nine, action="clarify", name=None)])
+def test_plan_keeps_both_roles_and_independent_review(first, overlap):
+    request = packet()
+    response = propose(request, overlap=overlap, nine=first)
+    step, used, preserve = rpc.checked_reply(request, response, allowed=SCOPE)
+    assert step == {"设备": "筒灯", "动作": "on", "值": None}
+    assert used and preserve == frozenset({"射灯"})
+    assert response["executed"] is False
+    assert TEXT not in json.dumps(response, ensure_ascii=False)
+
+
+def test_reviewers_can_run_together_after_nine():
+    gate = Barrier(2, timeout=4)
+    trace = []
+
+    def primary(data):
+        trace.append("primary")
+        return nine(data)
+
+    def wait_then(fn, value):
+        assert trace == ["primary"]
+        gate.wait()
+        return fn(value)
+
+    req = packet()
+    reply = propose(req, nine=primary, roles=partial(wait_then, roles), blind=partial(wait_then, blind))
+    assert rpc.checked_reply(req, reply, allowed=SCOPE)[1] is True
+
+
+def test_single_target_skips_roles_but_never_skips_independent_review():
+    request = packet("打开筒灯")
+    reply = propose(request, roles=lambda _: pytest.fail("unnecessary call"))
+    assert rpc.checked_reply(request, reply, allowed=SCOPE)[1:] == (False, frozenset())
+    assert propose(request, blind=lambda text: None)["evidence"] is None
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"nine": partial(nine, name="射灯")},
+        {"nine": partial(nine, action="hold")},
+        {"nine": partial(nine, action="turn_off")},
+        {"blind": lambda _: {"target": "射灯", "power": True}},
+        {"blind": lambda _: {"target": "筒灯", "power": 1}},
+        {"blind": lambda _: None},
+        {"roles": lambda _: "garbage"},
+    ],
+)
+def test_no_partial_or_conflicting_plan(change):
+    req = packet()
+    reply = propose(req, **change)
+    assert reply["evidence"] is reply["review"] is None
+    with pytest.raises(ValueError):
+        rpc.checked_reply(req, reply, allowed=SCOPE)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"actor": "untrusted"},
+        {"allowed": [["筒灯", True]]},
+        {"schema": "other"},
+        {"request_id": "f" * 31},
+        {"lamps": {}},
+        {"observed_at": "2000-01-01T00:00:00+00:00"},
+        {"text": "a" * 301},
+        {"text": "<|im_start|>"},
+        {"text": "a\nb"},
+    ],
+)
+def test_bad_requests_rejected_before_models(change):
+    with pytest.raises(ValueError):
+        propose(packet() | change, nine=lambda _: pytest.fail("invalid frame"))
+
+
+def test_stale_mismatched_and_unauthorized_replies_are_refused():
+    req = packet()
+    reply = propose(req)
+    for change in (
+        {"executed": 0},
+        {"request_id": "d" * 32},
+        {"review": None},
+        {"elapsed_ms": True},
+        {"extra": 0},
+    ):
+        with pytest.raises(ValueError):
+            rpc.checked_reply(req, reply | change, allowed=SCOPE)
+    for scope in (None, frozenset(), frozenset({("射灯", True)}), frozenset({("筒灯", 1)})):
+        with pytest.raises(ValueError):
+            rpc.checked_reply(req, reply, allowed=scope)
+    with pytest.raises(ValueError):
+        rpc.checked_reply(req | {"text": "打开筒灯"}, reply, allowed=SCOPE)
+    req["lamps"]["筒灯"][0] = True
+    with pytest.raises(ValueError):
+        rpc.checked_reply(req, reply, allowed=SCOPE)
+    with pytest.raises(ValueError, match="already_at_goal"):
+        rpc.checked_reply(req, propose(req), allowed=SCOPE)
+
+
+def test_bad_frames_do_not_echo_or_execute(monkeypatch):
+    def fail(data):
+        raise OSError("private-error")
+
+    monkeypatch.setattr(rpc, "propose", fail)
+    out = io.BytesIO()
+    rpc.serve(io.BytesIO(b'{"x":1,"x":1}\n{}\n' + b"x" * 16385 + b"\n"), out)
+    assert list(map(json.loads, out.getvalue().splitlines())) == [{"error": "unavailable"}] * 2
+
+
+@pytest.mark.parametrize("changed", [True, False])
+def test_native_requires_same_scope_and_two_fresh_reads(changed):
+    before = Snapshot("s", "a", time.time(), ((False, 70, 3500),) * 4, "other", True)
+    after = replace(
+        before, read_id="b", observed=before.observed + 0.01, scope="different" if changed else "s"
+    )
+    trial = PowerTrial(FreeInput(TEXT, PowerScope(SCOPE)))
+    frames = iter([before, after])
+    received = []
+
+    def exchange(data):
+        received.append(data["request_id"])
+        return propose(data)
+
+    if changed:
+        with pytest.raises(ValueError, match="room_changed"):
+            trial.prepare_native(read=frames.__next__, exchange=exchange)
+    else:
+        offer = trial.prepare_native(read=frames.__next__, exchange=exchange)
+        assert (offer.command, offer.restore) == ("打开筒灯", "关闭筒灯")
+        assert offer.independently_reviewed
+    with pytest.raises(ValueError, match="consumed"):
+        trial.prepare_native(read=frames.__next__, exchange=exchange)
+    assert len(received) == 1
+
+
+def test_package_repeatable_and_isolated(tmp_path):
+    script = Path(__file__).parents[1] / "scripts/build_mentor_native.py"
+    build = runpy.run_path(str(script))["build"]
+    bundle = tmp_path / "native.pyz"
+    assert build(bundle) == build(tmp_path / "second.pyz")
+    with zipfile.ZipFile(bundle) as archive:
+        assert all(n.endswith(".py") for n in archive.namelist())
+        assert "mentor/power_trial.py" not in archive.namelist()
+    test = subprocess.run(
+        [sys.executable, "-I", "-B", str(bundle)],
+        cwd=tmp_path,
+        input=b"{}\n",
+        capture_output=True,
+        check=True,
+        timeout=10,
+    )
+    assert json.loads(test.stdout) == {"error": "unavailable"}
+    assert not test.stderr

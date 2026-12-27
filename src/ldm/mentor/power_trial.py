@@ -8,6 +8,7 @@ The employee service must authorize and score each resulting request again.
 from __future__ import annotations
 
 import time
+import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from threading import Lock
@@ -176,7 +177,16 @@ class PowerTrial:
         self._used = False
         self._lock = Lock()
 
+    def prepare_native(self, *, read, exchange, clock=time.time):
+        """One authenticated DGX exchange. Never retry via the other path."""
+        if type(self._goal) is not FreeInput or not callable(exchange):
+            raise ValueError("native_requires_free_input")
+        return self._prepare(read, None, exchange, clock)
+
     def prepare(self, *, read, probe_for_frame, clock=time.time):
+        return self._prepare(read, probe_for_frame, None, clock)
+
+    def _prepare(self, read, probe_for_frame, exchange, clock):
         with self._lock:
             if self._used:
                 raise ValueError("consumed")
@@ -189,15 +199,26 @@ class PowerTrial:
         reviewed = type(goal) is ReviewedGoal
         if reviewed and initial.lamps[tuple(LAMPS).index(goal.target)][0] is goal.power:
             raise ValueError("already_at_goal")
-        probe = probe_for_frame(initial)
-        result = preview(goal.utterance, probe=probe)
-        if reviewed:
-            preserve = goal.preserve
-            step, teacher = checked_step(result, goal.target, goal.power, preserve)
-        else:
-            step, teacher, preserve = review_single(
-                result, goal.utterance, probe.review_power, allowed=goal.scope.changes
+        if exchange is not None:
+            from .native_power import checked_reply, packet
+
+            ref = uuid.uuid4().hex
+            response = exchange(packet(goal.utterance, initial, ref))
+            # Reconstruct from immutable input rather than trusting a mutable
+            # request dictionary after a transport call.
+            step, teacher, preserve = checked_reply(
+                packet(goal.utterance, initial, ref), response, allowed=goal.scope.changes
             )
+        else:
+            probe = probe_for_frame(initial)
+            result = preview(goal.utterance, probe=probe)
+            if reviewed:
+                preserve = goal.preserve
+                step, teacher = checked_step(result, goal.target, goal.power, preserve)
+            else:
+                step, teacher, preserve = review_single(
+                    result, goal.utterance, probe.review_power, allowed=goal.scope.changes
+                )
         name = step["设备"]
         index = tuple(LAMPS).index(name)
         power = step["动作"] == "on"
