@@ -152,8 +152,12 @@ def acknowledge(policy, message, name, binding, goal, *, timings=None):
                 "score_key_ms", "score_binding_stat_ms", "score_binding_read_ms", "score_binding_decode_ms",
                 "score_model_check_ms", "score_binding_cpu_ms",
                 "scene_inference_ms", "device_inference_ms", "control_connect", "lamp_to_submit",
+                "native_review_ms", "native_dgx_ms", "native_confirmation_ms",
             ) if type(timings.get(k)) is int and 0 <= timings[k] <= 120000
         }
+        # Only a completed independent vote can set this marker. Never copy the request or the plan.
+        if type(timings.get("native_reused_room")) is int and timings["native_reused_room"] == 1:
+            turn.costs["native_reused_room"] = 1
     try:
         turn.loop.call_soon_threadsafe(turn.signal, name, goal)
     except RuntimeError:

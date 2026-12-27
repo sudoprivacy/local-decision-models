@@ -190,7 +190,9 @@ class PowerDeliveryTests(unittest.IsolatedAsyncioTestCase):
                "score_handoff_ms": 7, "score_context_hidden_ms": 30,
                "score_key_ms": 1, "score_binding_stat_ms": 0, "score_binding_read_ms": 3,
                "score_binding_decode_ms": 1, "score_model_check_ms": 0, "score_binding_cpu_ms": 2}
-        timing = {**gap, "score_before_graph": 1, "room_model": 420, "early_history_score": True,
+        review = {"native_review_ms": 875, "native_dgx_ms": 800, "native_confirmation_ms": 140,
+                  "native_reused_room": 1}
+        timing = {**gap, **review, "score_before_graph": 1, "room_model": 420, "early_history_score": True,
                   "graph_identity_lead_ms": 113, "control_to_ack": -2, "content": "private", "room_read": 300000}
         def signal(*args):
             ms = {"probe": 6.01, "observe": 35, "renew": 0, "node": True, "discovery": float("nan"),
@@ -200,9 +202,10 @@ class PowerDeliveryTests(unittest.IsolatedAsyncioTestCase):
             p.power_delivery.remember_read(self.policy, "other", ms)
             p.power_delivery.acknowledge(self.policy, "m", "吊灯", "bound", True, timings=timing)
         turn.run(signal, None, None)
-        timing.update(room_model=12345)
+        timing.update(room_model=12345, native_review_ms=12000, native_reused_room=0)
         self.assertEqual(turn.room_read, {"probe": 6.01, "observe": 35, "renew": 0})
-        self.assertEqual(turn.costs, {**gap, "score_before_graph": 1, "room_model": 420, "graph_identity_lead_ms": 113})
+        self.assertEqual(turn.costs, {**gap, **review, "score_before_graph": 1, "room_model": 420,
+                                      "graph_identity_lead_ms": 113})
         task = await self.start()
         msg = (await task).result[0]
         costs = msg.response_metadata["office_room_timing"]
@@ -212,6 +215,17 @@ class PowerDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("office_room_timing", msg.content)
         self.release.set()
         await self.mw.power.wait()
+
+    async def test_invalid_review_metrics_do_not_reach_the_dashboard(self):
+        p = self.mod
+        turn = p.power_delivery.PowerTurn(self.identity, self.offer, self.cancel)
+        def signal(*args):
+            p.power_delivery.acknowledge(self.policy, "m", "吊灯", "bound", True, timings={
+                "native_reused_room": 2, "native_dgx_ms": True, "native_review_ms": 120001,
+                "native_confirmation_ms": -1, "native_text": "private", "room_model": 10,
+            })
+        turn.run(signal, None, None)
+        self.assertEqual(turn.costs, {"room_model": 10})
 
     async def test_no_split_when_only_the_total_is_known(self):
         self.model_costs = {"inference_ms": 5}
