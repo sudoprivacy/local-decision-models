@@ -126,6 +126,27 @@ class PowerDeliveryTests(unittest.IsolatedAsyncioTestCase):
         return future
 
     async def test_supervised_review_preserves_two_stage_delivery(self):
+        await self._reviewed_delivery({"mode": "supervised", "lamp": "吊灯"})
+
+    async def test_select_one_of_four_preserves_two_stage_delivery(self):
+        pins = {name: {"identity": c*64, "powers":[True, False]}
+                for c, name in zip("cabd", ("吊灯", "壁灯", "台灯", "射灯"))}
+        await self._reviewed_delivery({"mode": "supervised", "targets": pins})
+
+    async def test_rebinding_before_final_dispatch_cannot_change_the_target(self):
+        p = self.mod
+        row = dict(product_type=3, display_name="吊灯", online=True,
+                   state=dict(power=False, brightness_percent=60, color_temperature_kelvin=4000))
+        snapshot = dict(absolute_lamp_power=True, observed_at=datetime.now(timezone.utc).isoformat(),
+                        devices=[row], lamp_bindings={"吊灯": dict(bound=True, target_handle="c" * 64)})
+        with patch.object(p, "request_lamp") as send:
+            reply = p.room_power_turn(self.req, self.policy, "m", "开吊灯", [], snapshot, row, {},
+                                      True, {}, direct=True, reviewed_identity="a"*64)
+            self.assertIn("绑定已变化", reply.result[0].content)
+            send.assert_not_called()
+            self.assertFalse(self.posts)
+
+    async def _reviewed_delivery(self, window):
         """Exercise the reviewed path with a real HTTP ACK and a held-back body."""
         from delivery_plugin import native_review
 
@@ -134,7 +155,7 @@ class PowerDeliveryTests(unittest.IsolatedAsyncioTestCase):
         Path(os.environ["MOSSWORK_LAMP_BINDING"]).write_text(json.dumps(self.policy), encoding="utf8")
         self.req.model = SimpleNamespace()
         self.enterContext(patch.object(p, "registered_model", return_value=True))
-        self.enterContext(patch.object(native_review, "window", return_value={"mode": "supervised"}))
+        self.enterContext(patch.object(native_review, "window", return_value=window))
         self.enterContext(patch.object(native_review, "plan", return_value=("吊灯", True, [], False)))
 
         def decision(req, policy, text, message, history, _enabled, timings, *_args, **kwargs):

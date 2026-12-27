@@ -76,6 +76,110 @@ class NativeReviewTests(unittest.TestCase):
     def enable(self, **kwargs):
         self.marker.write_text(json.dumps(self.gate | kwargs))
 
+    def scope(self, targets, mode="preview"):
+        record = {k:v for k,v in self.gate.items() if k != "lamp"}
+        self.marker.write_bytes(self.native.encode(record | dict(targets=targets, mode=mode)))
+
+    def test_scope_can_hold_four_lamps_but_the_models_do_not_see_the_allowlist(self):
+        names = list(self.names)
+        targets = {n: dict(identity=str(i+1)*64, powers=[True, False]) for i,n in enumerate(names)}
+        self.scope(targets, "supervised")
+        self.m.absolute_binding.return_value = ("1"*64, {})
+        self.assertEqual(self.invoke(), "dispatch")
+        self.assertEqual(self.dispatch.call_args.kwargs["reviewed_identity"], "1"*64)
+        body = json.loads(self.post.call_args.args[-1])
+        self.assertEqual(set(body), {"text", "schema", "request_id", "observed_at", "lamps"})
+        self.assertEqual(set(body["lamps"]), set(names))
+        self.dispatch.assert_called_once()
+        self.score.assert_called_once()
+
+    def test_scope_cannot_substitute_target_direction_or_identity(self):
+        self.m.absolute_binding.return_value = ("1"*64, {})
+        for allowed in ({"吊灯":dict(identity="1"*64, powers=[True])},
+                        {"壁灯":dict(identity="1"*64, powers=[False])},
+                        {"壁灯":dict(identity="2"*64, powers=[True])}):
+            self.scope(allowed, "supervised")
+            self.assertIn("未发送", self.invoke().result[0].content)
+        self.enable(lamp="吊灯", mode="supervised")
+        self.assertIn("未发送", self.invoke().result[0].content)
+        self.dispatch.assert_not_called()
+        self.score.assert_not_called()
+
+    def test_scope_rejects_unpinned_conflicting_or_malformed_targets_before_scoring(self):
+        valid = dict(identity="1"*64, powers=[True])
+        for invalid in ({}, [], {"壁灯":True}, {"灯":valid," 灯":valid},
+                        {"灯":valid, "吊灯":valid},
+                        {str(n):dict(identity=str(n)*64,powers=[True]) for n in range(5)},
+                        *({"壁灯":valid | {"powers":p}} for p in ([], [1], [False,False], [None], "all")),
+                        {"壁灯":valid | {"identity":None}},
+                        {"壁灯":valid | {"extra":True}}):
+            self.scope(invalid, "supervised")
+            self.assertIn("未发送", self.invoke().result[0].content)
+        self.enable(targets={"壁灯":valid},mode="supervised")
+        self.assertIn("未发送", self.invoke().result[0].content)
+        self.post.assert_not_called()
+        self.dispatch.assert_not_called()
+
+    def test_disallow_identity_change_during_final_validation(self):
+        self.scope({"壁灯":dict(identity="primary:"+"b"*64, powers=[True])})
+        self.m.absolute_binding.side_effect = [("primary:"+"b"*64, {}), ("primary:"+"d"*64, {})]
+        self.assertIn("未发送", self.invoke().result[0].content)
+        self.score.assert_called_once()
+        self.dispatch.assert_not_called()
+
+    def single_target(self):
+        self.text = "开壁灯"
+        self.result["inference_ms"] = 11
+        self.scope({"壁灯":dict(identity="1"*64, powers=[True])}, "supervised")
+        self.m.absolute_binding.return_value = ("1"*64, {})
+
+    def independent(self, model, context, policy, body):
+        data = json.loads(body)
+        self.assertEqual(set(data), {"schema","request_id","text","observed_at","lamps","review_only"})
+        self.assertIs(data["review_only"], True)
+        self.assertEqual(data["text"], self.text)
+        answer = {k:data[k] for k in ("schema","request_id","observed_at")}
+        return answer | dict(binding=hashlib.sha256(body).hexdigest(), executed=False, elapsed_ms=30,
+                             evidence={"source":"independent_review"}, review={"target":"壁灯","power":True}) | self.edits
+
+    def test_exact_room_target_and_blind_agreement_still_need_a_fresh_confirmation(self):
+        self.single_target()
+        self.post.side_effect = self.independent
+        self.assertEqual(self.invoke(), "dispatch")
+        self.post.assert_called_once()
+        self.score.assert_called_once_with(self.request, self.after, self.text)
+        self.assertIs(self.dispatch.call_args.args[7], self.fresh)
+        self.assertEqual(self.dispatch.call_args.args[9]["native_reused_room"], 1)
+        self.fresh["target"] = "l1"
+        self.assertIn("没有发送", self.invoke().result[0].content)
+        self.dispatch.assert_called_once()
+
+    def test_blind_veto_or_wrong_mode_never_retries_a_different_route(self):
+        self.single_target()
+        self.post.side_effect = self.independent
+        for i, changes in enumerate((
+            {"review":None}, {"review":{"target":"吊灯","power":True}},
+            {"review":{"target":"壁灯","power":False}}, {"review":{"target":"壁灯","power":1}},
+            {"evidence":None}, {"evidence":{"source":"other"}}, {"binding":"old"}, {"executed":True},
+        ), 1):
+            self.edits = changes
+            self.invoke()
+            self.assertEqual(self.post.call_count, i)
+        self.score.assert_not_called()
+        self.dispatch.assert_not_called()
+
+    def test_blind_vote_only_applies_to_an_exact_observation_and_one_named_lamp(self):
+        self.single_target()
+        exact = self.native.exact_room_power
+        self.assertEqual(exact(self.text, self.before, self.result), ("壁灯", True))
+        for raw in ("开壁灯，吊灯别动", "开灯", "打开吊灯"):
+            self.assertIsNone(exact(raw, self.before, self.result))
+        for change in (dict(action="keep"), dict(action="clarify"), dict(target="l3"), dict(members=[]),
+                       dict(request_purpose="rule"), dict(room_kelvin={}), dict(room_brightness={}),
+                       dict(same_lamp_open=True), dict(observed_at="old"), dict(model="other"),
+                       dict(executed=True), dict(mode="other"), dict(inference_ms=True)):
+            self.assertIsNone(exact(self.text, self.before, self.result | change))
+
     def test_disabled_and_preview_never_execute(self):
         self.assertIsNone(self.invoke())
         self.post.assert_not_called()

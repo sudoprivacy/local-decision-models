@@ -26,6 +26,29 @@ def encode(data):
     return json.dumps(data, sort_keys=True, separators=(",", ":")).encode("ascii")
 
 
+def _valid_scope(record):
+    common = {"binding", "mode", "until", "nonce"}
+    if set(record) == common | {"lamp"}:
+        return isinstance(record["lamp"], str) and bool(record["lamp"])
+    if set(record) != common | {"targets"}:
+        return False
+    targets = record["targets"]
+    if type(targets) is not dict or not 1 <= len(targets) <= 4:
+        return False
+    identities = set()
+    for name, rule in targets.items():
+        if (not name or name.strip() != name or type(rule) is not dict
+                or set(rule) != {"identity", "powers"}):
+            return False
+        identity, powers = rule["identity"], rule["powers"]
+        if (not isinstance(identity, str) or not re.fullmatch(r"(?:primary:)?[0-9a-f]{64}", identity)
+                or identity in identities or type(powers) is not list or not 1 <= len(powers) <= 2
+                or not all(type(p) is bool for p in powers) or len(set(powers)) != len(powers)):
+            return False
+        identities.add(identity)
+    return True
+
+
 def window(policy):
     # This file can only narrow the site's existing rights. It carries no secret.
     binding = Path(os.environ.get("MOSSWORK_LAMP_BINDING", str(Path.home() / ".mosswork/office-lamp-binding.json")))
@@ -35,14 +58,23 @@ def window(policy):
     except FileNotFoundError:
         return None
     record = json.loads(raw, object_pairs_hook=unique)
-    if (type(record) is not dict or set(record) != {"binding", "mode", "lamp", "until", "nonce"}
+    if (type(record) is not dict or not _valid_scope(record)
             or record["binding"] != hashlib.sha256(encode(policy)).hexdigest()
             or record["mode"] not in ("preview", "supervised")
             or type(record["until"]) is not int or not 0 < record["until"] - time.time() <= 1800
-            or not re.fullmatch("[a-f0-9]{32}", record["nonce"])
-            or not isinstance(record["lamp"], str) or not record["lamp"]):
+            or not re.fullmatch("[a-f0-9]{32}", record["nonce"])):
         raise ValueError("inactive trial")
     return record
+
+
+def check_scope(record, name, goal, identity):
+    """Check the reviewed target against local rights without hinting it to either model."""
+    if "targets" in record:
+        rule = record["targets"].get(name)
+        if not rule or rule["identity"] != identity or goal not in rule["powers"]:
+            raise ValueError("unregistered lamp or direction")
+    elif record["lamp"] != name:
+        raise ValueError("wrong trial lamp")
 
 
 def provider(model, name, path):
@@ -107,11 +139,31 @@ def stable(before, after):
     return actuators(before) == actuators(after)
 
 
-def plan(model, context, policy, text, snapshot, record, timings):
+def exact_room_power(text, snapshot, result):
+    """A definite single-lamp result needs only a blind vote and fresh full-room confirmation."""
+    names = [name for name in lamps(snapshot) if name in text]
+    if (len(names) != 1 or result.get("action") not in ("turn_on", "turn_off")
+            or result.get("observed_at") != snapshot["observed_at"] or result.get("mode") != "advice"
+            or result.get("model") != "home-decision-9b" or result.get("executed") is not False
+            or type(result.get("inference_ms")) is not int or result["inference_ms"] < 0
+            or result.get("request_purpose")
+            or any(k in result for k in ("members", "room_kelvin", "room_brightness", "same_lamp_open"))):
+        return None
+    name, = names
+    row, = (r for r in snapshot["devices"] if r.get("display_name") == name)
+    if result.get("target") != row["label"]:
+        return None
+    return name, result["action"] == "turn_on"
+
+
+def plan(model, context, policy, text, snapshot, timings, *, exact=None):
     current(snapshot)
     states = lamps(snapshot)
     request = dict(schema=SCHEMA, text=text, request_id=uuid.uuid4().hex,
                    observed_at=snapshot["observed_at"], lamps=states)
+    if exact is not None:
+        # Do not transmit the room's answer, allowed lamps or direction to the reviewer.
+        request["review_only"] = True
     body = encode(request)
     started = time.monotonic()
     reply = post(model, context, policy, body)
@@ -124,11 +176,22 @@ def plan(model, context, policy, text, snapshot, record, timings):
         raise ValueError("mismatched response")
     timings["native_dgx_ms"] = reply["elapsed_ms"]
     vote = reply["review"]
+    if exact is not None:
+        if reply["evidence"] != {"source": "independent_review"}:
+            raise ValueError("wrong reviewer mode")
+        name, goal = exact
+        if (type(vote) is not dict or vote.get("power") is not goal
+                or vote != {"target": name, "power": goal}):
+            return None
+        timings["native_reused_room"] = 1
+        return name, goal, [], False
     if vote is None and reply["evidence"] is None:
         return None
-    name = record["lamp"]
     if (type(vote) is not dict or set(vote) != {"power", "target"} or type(vote["power"]) is not bool
-            or vote["target"] != name or name not in states or name not in text):
+            or type(vote["target"]) is not str):
+        raise ValueError("invalid independent review")
+    name = vote["target"]
+    if name not in states or name not in text:
         raise ValueError("out of scope")
     power = vote["power"]
     step = {"设备": name, "动作": "on" if power else "off", "值": None}

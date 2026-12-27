@@ -1234,11 +1234,13 @@ def open_scored_compound(request, policy, message, text, history, opening, snaps
 
 
 def room_power_turn(request, policy, message, text, history, snapshot, row, result, goal, timings, *, restoring=False,
-                    receipt_out=None, single_scene_power=False, direct=False, on_power_sample=None):
+                    receipt_out=None, single_scene_power=False, direct=False, on_power_sample=None, reviewed_identity=None):
     bound = absolute_binding(policy, snapshot, row)
     if not bound or not room_sample_current(snapshot):
         return chat_reply("未取得目标灯的有效绑定及新鲜读数。", history_read=True)
     identity, named = bound
+    if reviewed_identity is not None and identity != reviewed_identity:
+        return chat_reply("目标灯的绑定已变化，未发送设备指令。", history_read=True)
     if named["power"] is goal:
         return chat_reply("目标灯已处于请求的状态。", history_read=True)
     signed = sign_named_room_power(policy, message, text, named, result, action="turn_on" if goal else "turn_off")
@@ -4026,13 +4028,17 @@ def native_review_turn(request, context, policy, text, message, history, snapsho
         control = getattr(getattr(request, "runtime", None), "control", None)
         if getattr(control, "drain_requested", False):
             return chat_reply("本次请求已停止，没有发送设备指令。", history_read=True)
-        proposal = native.plan(request.model, context, policy, text, snapshot, window, timings)
+        exact = native.exact_room_power(text, snapshot, result) if "targets" in window else None
+        proposal = native.plan(request.model, context, policy, text, snapshot, timings, exact=exact)
         if proposal is None:
             return chat_reply("整句未通过单灯复核，没有发送设备指令。", history_read=True)
         name, goal, preserve, named_review = proposal
         row, = (d for d in snapshot["devices"] if d.get("display_name") == name)
-        if not absolute_binding(policy, snapshot, row):
+        bound = absolute_binding(policy, snapshot, row)
+        if not bound:
             raise ValueError("missing binding")
+        identity, _ = bound
+        native.check_scope(window, name, goal, identity)
         if row["state"]["power"] is goal:
             return chat_reply("目标灯已处于请求的状态。", history_read=True)
         action = "turn_on" if goal else "turn_off"
@@ -4070,7 +4076,9 @@ def native_review_turn(request, context, policy, text, message, history, snapsho
         if window["mode"] == "preview":
             from .lamp_score_receipt import bind_observation
 
-            _, named = absolute_binding(policy, again, current_row)
+            current_identity, named = absolute_binding(policy, again, current_row)
+            if current_identity != identity:
+                raise ValueError("changed lamp registration")
             signed = sign_named_room_power(policy, message, text, named, fresh)
             bind_observation(policy["web_score_key_file"], again, signed)
             keep = "，保持" + "、".join(preserve) + "不变" if preserve else ""
@@ -4083,7 +4091,8 @@ def native_review_turn(request, context, policy, text, message, history, snapsho
         return chat_reply("无法核实本次单灯计划，未发送设备指令。", history_read=True)
     # The original employee message, authenticated room score and field
     # binding are retained. Do not retry a failed or uncertain field write.
-    return room_power_turn(request, policy, message, text, history, again, current_row, fresh, goal, timings, direct=True)
+    return room_power_turn(request, policy, message, text, history, again, current_row, fresh, goal, timings,
+                           direct=True, reviewed_identity=identity)
 
 
 def _route_room(request, policy, text, message, history, with_history, timings, phases, started, booking_context,
