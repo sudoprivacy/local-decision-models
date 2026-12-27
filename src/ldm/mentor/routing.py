@@ -50,10 +50,13 @@ def advise(
     except Exception:
         return result("stop", "local_failed")
     spans["local"] = (perf_counter_ns() - start) / 1e6
+    verification_start = perf_counter_ns()
     try:
         valid = local is not None and verify(local) is True
     except Exception:
         return result("stop", "verifier_failed")
+    if local is not None:
+        spans["verify_local"] = (perf_counter_ns() - verification_start) / 1e6
     if valid:
         if context() != ctx:
             return result("stop", "stale_context")
