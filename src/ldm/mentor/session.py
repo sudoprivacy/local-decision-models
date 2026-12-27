@@ -9,12 +9,16 @@ from pathlib import Path
 from time import perf_counter
 
 
-def worker():
+def worker(*, observed=False):
     """Only reviewed modules go into the command. Input arrives separately on stdin."""
     sources = [
         Path(__file__).with_name(name + ".py").read_text(encoding="utf8")
         for name in ("nine_wire", "local_teacher")
     ]
+    if observed:
+        # Only the separate operator distribution contains this adapter.
+        sources.append(Path(__file__).with_name("trial_wire.py").read_text(encoding="utf8"))
+        sources.append("run = observed_runner(run, synthetic_room, LAMPS)")
     return (
         "\n".join(sources)
         + """
@@ -44,6 +48,10 @@ for line in sys.stdin:
 
 
 class Session:
+    @staticmethod
+    def _program():
+        return worker()
+
     def __init__(self):
         self._proc = None
         self._responses = queue.Queue()
@@ -67,7 +75,7 @@ class Session:
 
     def _start(self):
         start = perf_counter()
-        remote = "python3 -I -B -u -c " + shlex.quote(worker())
+        remote = "python3 -I -B -u -c " + shlex.quote(self._program())
         self._proc = subprocess.Popen(
             [
                 "ssh",

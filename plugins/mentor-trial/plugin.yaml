@@ -1,0 +1,6 @@
+id: mentor-trial
+version: 0.1.0
+name: 住宅实灯验收
+description: 独立验收对话。维护人员启动一次测试后，已核准的实灯操作会执行并恢复。
+kind: hook
+entry: main.py

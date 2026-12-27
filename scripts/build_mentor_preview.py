@@ -1,4 +1,4 @@
-"""Build a local-only preview or a separate, opt-in synthetic comparison plugin."""
+"""Build one of the isolated MossWork planning and acceptance plugins."""
 
 import argparse
 from pathlib import Path
@@ -8,7 +8,14 @@ ROOT = Path(__file__).resolve().parents[1]
 MODULES = ("__init__", "nine_wire", "local_teacher", "session", "privacy", "preview", "routing", "web")
 
 
-def build(destination, *, projected=False):
+def build(destination, *, projected=False, trial=False):
+    if trial and projected:
+        raise ValueError("incompatible_plugins")
+    if trial:
+        files = {
+            name: ROOT / "plugins/mentor-trial" / name for name in ("main.py", "plugin.yaml", "bridge.py")
+        }
+        return _archive(destination, files)
     plugin = "mentor-projected" if projected else "mentor-preview"
     files = {name: ROOT / "plugins" / plugin / name for name in ("main.py", "plugin.yaml")}
     if projected:
@@ -16,6 +23,10 @@ def build(destination, *, projected=False):
     for module in MODULES + (("protected", "comparison") if projected else ()):
         name = f"mentor/{module}.py"
         files[name] = ROOT / "src/ldm" / name
+    _archive(destination, files)
+
+
+def _archive(destination, files):
     with ZipFile(destination, mode="x") as archive:
         for name, path in sorted(files.items()):
             data = path.read_bytes().replace(b"\r\n", b"\n")
@@ -25,8 +36,10 @@ def build(destination, *, projected=False):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("destination", type=Path)
-    parser.add_argument(
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument(
         "--projected", action="store_true", help="Build the separate synthetic-only comparison plugin"
     )
+    modes.add_argument("--trial", action="store_true", help="Build just the supervised one-turn interface")
     args = parser.parse_args()
-    build(args.destination, projected=args.projected)
+    build(args.destination, projected=args.projected, trial=args.trial)

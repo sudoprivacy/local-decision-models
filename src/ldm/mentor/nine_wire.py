@@ -64,7 +64,7 @@ def _score(schema, observation, text):
     return answer
 
 
-def run(text, score=_score):
+def run(text, score=_score, *, room_factory=synthetic_room):
     if not isinstance(text, str) or not text.strip() or len(text) > 300:
         raise ValueError("invalid_input")
     start = perf_counter()
@@ -77,7 +77,7 @@ def run(text, score=_score):
     result = score("scene.catalog", catalog, text)
     entry = result["action"]
     if entry == "delegate":
-        room = synthetic_room(text)
+        room = room_factory(text)
         result = score("room.lamp_goals", dict(room, office_turn=turn), text)
         if result.get("observed_at") != room["observed_at"]:
             raise ValueError("unmatched_frame")
