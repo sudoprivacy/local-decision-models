@@ -594,6 +594,149 @@ class NativeReviewTests(unittest.TestCase):
             self.assertIn("没有重复发送", run("two").result[0].content)
         self.send_packet.assert_called_once()
 
+    def standing_fixture(self, *, direct=True):
+        from configure_opposed_power import configure_pairs
+        self.supervised_fixture()
+        self.registration = self.file.with_name(self.native.PAIR_DAILY_FILE)
+        self.configure = lambda mode, prior=None, pairs=(("壁灯","吊灯"),), apply=True: configure_pairs(
+            self.folder, self.native, self.m, self.policy, self.before, pairs, mode, expected=prior, apply=apply)
+        self.preview_hash = self.configure("preview")
+        if direct:
+            self.direct_hash = self.configure("direct", self.preview_hash)
+
+    def test_standing_profile_cannot_skip_preview_or_add_lamps(self):
+        self.standing_fixture(direct=False)
+        self.assertIn("双灯彩排通过", self.run_pair())
+        self.send_packet.assert_not_called()
+        for digest, pairs in (("b"*64, [["壁灯","吊灯"]]), (self.preview_hash,[["壁灯","射灯"]]),
+                              (self.preview_hash,[["壁灯","台灯"],["壁灯","吊灯"]]),
+                              (self.preview_hash,[["壁灯","壁灯"]]), (self.preview_hash,[])):
+            with self.assertRaises(ValueError):
+                self.configure("direct",digest,pairs)
+        self.configure("disable", self.preview_hash)
+        with self.assertRaises(ValueError):
+            self.configure("direct")
+        self.assertFalse(self.registration.exists())
+        self.assertIn("均未操作", self.run_pair())
+
+    def test_standing_profile_checks_snapshot_bindings_and_direction_grants(self):
+        self.standing_fixture(direct=False)
+        self.assertEqual(self.configure("direct",self.preview_hash,apply=False),self.preview_hash)
+        self.before["group_lamp_member_goals"] = False
+        with self.assertRaises(ValueError):
+            self.configure("direct", self.preview_hash)
+        self.before["group_lamp_member_goals"] = True
+        self.before["lamp_bindings"]["壁灯"]["target_handle"] = "d"*64
+        with self.assertRaises(ValueError):
+            self.configure("direct", self.preview_hash)
+        self.daily["targets"]["壁灯"]["powers"] = [True]
+        with self.assertRaises(ValueError):
+            self.native.validate_pairs(self.daily, [["吊灯","壁灯"]])
+        self.assertFalse(self.send_packet.called)
+
+    def test_standing_profile_does_not_store_text_or_provide_an_answer(self):
+        self.standing_fixture()
+        registration = json.loads(self.registration.read_bytes())
+        self.assertEqual(set(registration), {"schema","profile","mode","pairs","nonce"})
+        self.assertEqual(registration["pairs"],[["吊灯","壁灯"]])
+        self.text = "关一下吊灯，同时开壁灯，谢谢"
+        self.m.read_status.side_effect = [self.after,self.final,self.after]
+        self.assertIn("确认 2 项变化", self.run_pair())
+        self.assertIn("已受理", self.run_pair())
+        self.send_packet.assert_called_once()
+        self.assertEqual(self.send_packet.call_args.args[2], self.text)
+        self.assertEqual(self.registration.read_bytes(), self.native.encode(registration))
+        self.configure("disable",self.direct_hash)
+        self.assertIn("均未操作", self.run_pair())
+
+    def test_standing_profile_for_other_pair_or_stale_grant_makes_no_packet(self):
+        self.standing_fixture()
+        old = json.loads(self.registration.read_bytes())
+        for edit in ({"profile":"0"*64},{"pairs":[["台灯","射灯"]]},{"pairs":[["壁灯","吊灯"]]},
+                     {"mode":"execute"},{"text":self.text},{"nonce":None}):
+            self.registration.write_bytes(self.native.encode(old|edit))
+            self.run_pair()
+        self.registration.write_bytes(b"null")
+        self.run_pair()
+        self.registration.write_bytes(self.native.encode(old))
+        self.file.with_name(self.native.PAIR_FILE).write_bytes(b"{}")
+        self.run_pair()
+        self.voter.assert_not_called()
+        self.send_packet.assert_not_called()
+
+    def test_standing_revocation_during_vote_prevents_dispatch(self):
+        self.standing_fixture()
+        previous = self.voter.side_effect
+        def disable(*args):
+            if self.registration.exists():
+                self.configure("disable",self.direct_hash)
+            return previous(*args)
+        self.voter.side_effect = disable
+        self.assertIn("没有发送",self.run_pair())
+        self.send_packet.assert_not_called()
+
+    def test_standing_accepts_only_pure_abstention_not_hold_or_partial_target(self):
+        from configure_opposed_power import configure_pairs
+        run = self.supervised_fixture()
+        configure_pairs(self.folder, self.native, self.m, self.policy, self.before,
+                        [["吊灯","壁灯"]],"preview",apply=True)
+        for extra in (dict(target="l0"), dict(request_purpose="help"), dict(target_power=True),
+                      dict(action="hold"), dict(action="turn_off",target="l0"), dict(action="read",target="l1")):
+            run(dict(action="clarify",target=None) | extra)
+        self.voter.assert_not_called()
+        self.assertIn("双灯彩排通过",run(dict(action="clarify",target=None)))
+        self.send_packet.assert_not_called()
+
+    def test_standing_after_uncertain_reply_blocks_distinct_new_message(self):
+        self.standing_fixture()
+        self.send_packet.side_effect = TimeoutError()
+        self.assertIn("尚未核实",self.run_pair())
+        reply = self.m._pair_review(self.request, NS(), self.policy, self.text, [], self.before,
+            self.result | dict(target="clarify",action="clarify"), {}, supervised_message="new")
+        self.assertIn("没有重复发送",reply.result[0].content)
+        self.send_packet.assert_called_once()
+
+    def test_standing_pair_requires_newer_preflight_and_accepts_distinct_new_message(self):
+        self.standing_fixture()
+        self.m.read_status.side_effect = [self.after,self.final,self.after]
+        self.assertIn("确认 2 项变化",self.run_pair())
+        def submit(key):
+            return self.m._pair_review(self.request, NS(), self.policy, self.text, [], self.before,
+                self.result | dict(target="clarify",action="clarify"), {}, supervised_message=key).result[0].content
+        self.assertIn("没有重复发送",submit("stale"))
+        self.text = "吊灯关闭，壁灯打开"
+        for index, frame in enumerate((self.before,self.after,self.final), start=1):
+            frame["observed_at"] = (datetime.now(timezone.utc)+timedelta(milliseconds=100*index)).isoformat()
+        self.assertIn("无法核实", submit("old-score"))
+        self.result["observed_at"] = self.before["observed_at"]
+        self.m.read_status.side_effect = [self.after,self.final]
+        self.assertIn("确认 2 项变化",submit("next"))
+        self.assertEqual(self.send_packet.call_count,2)
+
+    def test_standing_keep_can_only_preserve_a_verified_goal(self):
+        self.standing_fixture()
+        old = self.voter.side_effect
+        def keep(request,frame,text):
+            obs = json.loads(frame.split("\n")[1])
+            if obs["lamp_name"] != "吊灯":
+                return old(request,frame,text)
+            return NS(text=json.dumps(dict(lamp_name="吊灯", power_before=obs["power"], model_action="keep",
+                      mode="advice", model="home-decision-9b", executed=False, inference_ms=17)))
+        self.voter.side_effect = keep
+        self.assertIn("没有发送",self.run_pair())
+        self.send_packet.assert_not_called()
+        for frame in (self.before,self.after):
+            frame["devices"][1]["state"]["power"] = False
+        send = self.send_packet.side_effect
+        def only_one(*args):
+            first, second = send(*args)
+            self.assertIs(args[3][1]["before"],args[3][1]["goal"])
+            return [first,second | dict(status="already_at_state",executed=False,gateway_ack=False)]
+        self.send_packet.side_effect = only_one
+        self.m.read_status.side_effect = [self.after,self.final]
+        self.assertIn("确认 1 项变化",self.run_pair())
+        self.send_packet.assert_called_once()
+
     def test_pair_signed_packet_validates_both_member_receipts_in_order(self):
         from employee_test import lamp_score_receipt as wire
         self.setup_daily()

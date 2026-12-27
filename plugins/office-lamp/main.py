@@ -4118,8 +4118,8 @@ def native_review_turn(request, context, policy, text, message, history, snapsho
                            direct=True, reviewed_identity=identity)
 
 
-def _supervised_pair(request, policy, message, text, snapshot, goals, profile, trial, timings):
-    """A supervised pair uses two independent member scores, one signed packet and one journal."""
+def _approved_pair(request, policy, message, text, snapshot, goals, profile, trial, timings):
+    """An approved pair uses two independent member scores, one signed packet and one journal."""
     from contextlib import closing
     from . import native_review as native, room_batch as batch
 
@@ -4136,7 +4136,7 @@ def _supervised_pair(request, policy, message, text, snapshot, goals, profile, t
                     or not all(sample.get(k) is True for k in ("group_lamp_member_goals", "group_lamp_power"))
                     or not _baseline_enabled(policy) or not _baseline_enabled(policy, group=True)
                     or _load_binding() != policy or native.active_profile(policy, daily=True) != profile
-                    or not trial or native.pair_trial(profile, text, powers, before) != trial):
+                    or not trial or native.pair_access(profile, text, powers, before) != trial):
                 raise ValueError("pair scope changed")
             native.current(sample)
             rows = {r["display_name"]: r for r in sample["devices"] if r["product_type"] == 3}
@@ -4155,7 +4155,10 @@ def _supervised_pair(request, policy, message, text, snapshot, goals, profile, t
             frame = "residential.lamp.observation.v1\n" + json.dumps(observation)
             raw = timed_call(timings, f"pair_vote_{index}_ms", score_advice, request, frame, text)
             votes[name] = native.member_vote(raw.text, name, before[name])
-        selected = {name: vote["model_action"] == "turn_on" for name, vote in votes.items()}
+        # A keep vote is never a write. The original and alias plans must
+        # independently agree with the observed state for that member.
+        selected = {name: before[name] if vote["model_action"] == "keep" else vote["model_action"] == "turn_on"
+                    for name, vote in votes.items()}
         if selected != powers:
             raise ValueError("member scores disagree with full plan")
         fresh = timed_call(timings, "pair_preflight_ms", read_status, policy, room=True, room_properties=True)
@@ -4179,13 +4182,15 @@ def _supervised_pair(request, policy, message, text, snapshot, goals, profile, t
                             handle=fresh["lamp_bindings"][n].get("target_handle"))
                        for i, (n, g) in enumerate(selected.items())]
             with db:
-                db.execute("CREATE TABLE IF NOT EXISTS pair_claims(nonce TEXT PRIMARY KEY, code TEXT UNIQUE)")
-                if db.execute("INSERT OR IGNORE INTO pair_claims VALUES (?,?)", (trial["nonce"], code)).rowcount != 1:
+                db.execute("BEGIN IMMEDIATE")
+                if not native.claim_pair(db, trial, policy, message, code, fresh):
                     db.execute("UPDATE batches SET state='held' WHERE code=?", (code,))
-                    return chat_reply("这次双灯验收已受理，没有重复发送。")
+                    return chat_reply("请先核对上一条双灯指令的回执。没有重复发送。")
                 db.executemany("INSERT INTO batch_items VALUES (?,?,?)", [
                     (code, i, json.dumps(dict(message=m["message"], status="started"))) for i, m in enumerate(members)])
-            check(fresh)
+                # A revoked profile before dispatch rolls back this claim. A
+                # timeout after dispatch leaves the claim unresolved instead.
+                check(fresh)
             # No score from the teacher or from the room abstention is signed.
             score = dict(mode="advice", model="home-decision-9b", executed=False, action="set_member_power",
                          inference_ms=sum(v["inference_ms"] for v in votes.values()))
@@ -4202,7 +4207,9 @@ def _supervised_pair(request, policy, message, text, snapshot, goals, profile, t
             if not matched or not native.verify_transitions(fresh, after, selected):
                 batch.finish(db, code, "requires_review")
                 return chat_reply("双灯操作已提交，回执或全房复读未完全匹配，请核对现场。请勿重复发送。")
-            batch.finish(db, code, "complete")
+            with db:
+                db.execute("INSERT INTO pair_completions VALUES (?,?)", (code, native.current(after).timestamp()))
+                db.execute("UPDATE batches SET state='complete' WHERE code=? AND state='running'", (code,))
         reply = chat_reply(f"{summary}。网关确认 {changes} 项变化，复读两盏灯均到位，其他执行器状态未变。")
         reply.result[0].response_metadata["office_pair_readback"] = dict(
             targets=2, at_goal=2, verified_writes=changes, status="verified", observed_at=after["observed_at"])
@@ -4257,14 +4264,17 @@ def _pair_review(request, context, policy, text, history, snapshot, result, timi
             if operation in ("on", "off"):
                 native.check_scope(profile, name, operation == "on", pinned[name])
         note = native.compare_pair(snapshot, result, goals)
+        abstained = result["target"] == "clarify" or (
+            result["target"] is None and set(result) == {
+                "mode", "model", "executed", "target", "action", "observed_at", "inference_ms"})
         if (supervised_message and profile["mode"] == "review" and result["action"] == "clarify"
-                and result["target"] == "clarify" and {op for op, _ in goals.values()} == {"on", "off"}
+                and abstained and {op for op, _ in goals.values()} == {"on", "off"}
                 and not any(k in result for k in ("room_brightness", "room_kelvin", "same_lamp_open", "members",
                                                  "room_backlight", "room_contact", "curtain_position"))):
             before = {name: state[0] for name, state in native.lamps(snapshot).items()}
-            trial = native.pair_trial(profile, text, {n: op == "on" for n, (op, _) in goals.items()}, before)
+            trial = native.pair_access(profile, text, {n: op == "on" for n, (op, _) in goals.items()}, before)
             if trial:
-                return _supervised_pair(request, policy, supervised_message, text, snapshot,
+                return _approved_pair(request, policy, supervised_message, text, snapshot,
                                         goals, profile, trial, timings)
         if note is None and profile["mode"] == "review":
             return None

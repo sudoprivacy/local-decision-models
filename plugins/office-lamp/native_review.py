@@ -302,12 +302,11 @@ def pair_goals(model, context, policy, text, snapshot, timings):
 
 PAIR_FILE = "office-pair-trial.json"
 PAIR_SCHEMA = "office.opposed-power-trial.v1"
+PAIR_DAILY_FILE = "office-opposed-power.json"
+PAIR_DAILY_SCHEMA = "office.opposed-power.v1"
 
 
-def pair_digest(profile, text, powers, before):
-    """Pin the operator's reviewed turn, inventory, two transitions and preconditions.
-    This hash is compared after scoring. It supplies neither goals nor model input.
-    """
+def _pair_scope(profile, powers, before):
     if (profile["mode"] != "review" or len(powers) != 2 or set(powers.values()) != {True, False}
             or any(type(v) is not bool for v in powers.values())
             or set(before) != set(profile["targets"]) or not set(powers) <= set(before)
@@ -315,13 +314,17 @@ def pair_digest(profile, text, powers, before):
         raise ValueError("not a reviewed power pair")
     for name, power in powers.items():
         check_scope(profile, name, power, profile["targets"][name]["identity"])
+
+
+def pair_digest(profile, text, powers, before):
+    """Pin one reviewed turn without supplying the model with an answer."""
+    _pair_scope(profile, powers, before)
     return hashlib.sha256(encode([PAIR_SCHEMA, profile, text, powers, before])).hexdigest()
 
 
-def pair_trial(profile, text, powers, before):
-    """A separate, short-lived approval is mandatory. No approval leaves 0.10.8 behaviour."""
+def _pair_file(filename):
     binding = Path(os.environ.get("MOSSWORK_LAMP_BINDING", str(Path.home() / ".mosswork/office-lamp-binding.json")))
-    path = binding.with_name(PAIR_FILE)
+    path = binding.with_name(filename)
     if path.is_symlink():
         raise ValueError("invalid pair approval")
     try:
@@ -332,12 +335,77 @@ def pair_trial(profile, text, powers, before):
     if len(data) > 2048:
         raise ValueError("oversized pair approval")
     record = json.loads(data, object_pairs_hook=unique)
+    if type(record) is not dict:
+        raise ValueError("invalid pair file")
+    return record
+
+
+def pair_trial(profile, text, powers, before):
+    """Operator review is for one exact turn. It cannot overlap a standing registration."""
+    record = _pair_file(PAIR_FILE)
+    if record is None:
+        return None
+    if _pair_file(PAIR_DAILY_FILE) is not None:
+        raise ValueError("overlapping pair registrations")
     if (type(record) is not dict or set(record) != {"schema", "digest", "mode", "nonce", "until"}
             or record["schema"] != PAIR_SCHEMA or record["mode"] not in ("preview", "supervised")
             or type(record["until"]) is not int or not 0 < record["until"] - time.time() <= 600
             or not isinstance(record["nonce"], str) or not re.fullmatch("[a-f0-9]{32}", record["nonce"])):
         raise ValueError("invalid pair approval")
     return record if record["digest"] == pair_digest(profile, text, powers, before) else None
+
+
+def standing_pair(profile):
+    """Bind to preapproved device pairs and the current employee review, never to wording."""
+    record = _pair_file(PAIR_DAILY_FILE)
+    if record is None:
+        return None
+    if (type(record) is not dict or set(record) != {"schema", "profile", "pairs", "mode", "nonce"}
+            or record["schema"] != PAIR_DAILY_SCHEMA or record["mode"] not in ("preview", "direct")
+            or not isinstance(record["nonce"], str) or not re.fullmatch("[0-9a-f]{32}", record["nonce"])
+            or profile["mode"] != "review" or record["profile"] != hashlib.sha256(encode(profile)).hexdigest()
+            or _pair_file(PAIR_FILE) is not None):
+        raise ValueError("invalid pair registration")
+    validate_pairs(profile, record["pairs"])
+    return record
+
+
+def validate_pairs(profile, pairs):
+    if (type(pairs) is not list or not 1 <= len(pairs) <= 6
+            or any(type(pair) is not list or len(pair) != 2
+                   or not all(isinstance(n, str) and n in profile["targets"] for n in pair)
+                   or pair[0] >= pair[1] for pair in pairs)
+            or sorted({tuple(pair) for pair in pairs}) != list(map(tuple, pairs))):
+        raise ValueError("expected distinct registered lamp pairs")
+    for pair in pairs:
+        for n in pair:
+            for direction in (True, False):
+                check_scope(profile, n, direction, profile["targets"][n]["identity"])
+
+
+def pair_access(profile, text, powers, before):
+    _pair_scope(profile, powers, before)
+    record = standing_pair(profile)
+    if record is None:
+        return pair_trial(profile, text, powers, before)
+    return record if sorted(powers) in record["pairs"] else None
+
+
+def claim_pair(db, registration, policy, message, code, sample):
+    """Run under the journal's write lock. An uncertain dispatch freezes later pairs."""
+    db.execute("CREATE TABLE IF NOT EXISTS pair_claims(nonce TEXT PRIMARY KEY, code TEXT UNIQUE)")
+    nonce = registration["nonce"]
+    if registration["schema"] == PAIR_DAILY_SCHEMA:
+        nonce = hashlib.sha256(encode([nonce, message])).hexdigest()
+    # Serialize distinct messages as well as duplicate submissions. A room sample
+    # taken while another write was in flight cannot start a second packet.
+    db.execute("CREATE TABLE IF NOT EXISTS pair_completions(code TEXT PRIMARY KEY, observed REAL NOT NULL)")
+    if db.execute(
+            "SELECT 1 FROM pair_claims c JOIN batches b USING(code) LEFT JOIN pair_completions p USING(code) "
+            "WHERE b.actor=? AND b.thread=? AND (b.state!='complete' OR p.observed>=?) LIMIT 1",
+            (policy["actor"], policy["thread"], current(sample).timestamp())).fetchone():
+        return False
+    return db.execute("INSERT OR IGNORE INTO pair_claims VALUES (?,?)", (nonce, code)).rowcount == 1
 
 
 def member_vote(raw, name, before):
@@ -349,7 +417,7 @@ def member_vote(raw, name, before):
             or item["executed"] is not False or type(item["inference_ms"]) is not int
             or not 0 <= item["inference_ms"] <= 15000 or item["lamp_name"] != name
             or type(before) is not bool or item["power_before"] is not before
-            or item["model_action"] not in ("turn_on", "turn_off")):
+            or item["model_action"] not in ("turn_on", "turn_off", "keep")):
         raise ValueError("incomplete lamp vote")
     return item
 
