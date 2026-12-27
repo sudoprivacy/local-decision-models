@@ -235,10 +235,10 @@
       <a href="#next"><small>05</small>下一步</a>
       <a href="#evidence"><small>06</small>证据与维护</a>
     </nav>
-    <div class="side-foot"><strong>源文件在 Git · 展示在 ShareOne</strong>每轮保留配置、结果与判断。<br>2026-12-26 · 住宅 9B 设计决策与初验范围</div>
+    <div class="side-foot"><strong>源文件在 Git · 展示在 ShareOne</strong>每轮保留配置、结果与判断。<br>2026-12-27 · 住宅 9B 与老师模型对照</div>
   </aside>
   <main class="main" id="main">
-    <div class="topline"><span><span class="mobile-brand">LOCAL DECISIONS / </span>项目记录 · 住宅决策模型</span><div class="top-actions"><span>更新于 2026.12.26</span><button class="print" type="button" id="print-page">打印 / PDF</button></div></div>
+    <div class="topline"><span><span class="mobile-brand">LOCAL DECISIONS / </span>项目记录 · 住宅决策模型</span><div class="top-actions"><span>更新于 2026.12.27</span><button class="print" type="button" id="print-page">打印 / PDF</button></div></div>
     <header class="hero">
       <div class="eyebrow">Training journal / 027</div>
       <h1>住宅决策模型<br>训练、结果与下一步。</h1>
@@ -249,9 +249,9 @@
     <div class="metrics" aria-label="第 27 轮模型诊断与办公室单灯试验"><div class="metric"><strong>496<span>/ 528</span></strong><b>重复旧样本组</b><small>新合成状态 · 四种顺序全对</small></div><div class="metric"><strong>528<span>/ 528</span></strong><b>新增覆盖组</b><small>相同标签数量、采样与训练预算</small></div><div class="metric"><strong>1</strong><b>相对第 21 轮历史退步</b><small>逐个状态检查全部已提供顺序</small></div><div class="metric"><strong>2</strong><b>办公室单灯试验</b><small>人工指定，开灯与恢复各 1 条命令</small></div></div>
 
     <section id="decision-design" aria-labelledby="decision-design-title">
-      <div class="section-head"><h2 id="decision-design-title"><span>专题</span>住宅 9B 如何做决定</h2><p>2026.12.26 · 新增双模型对照 · 开放评议</p></div>
+      <div class="section-head"><h2 id="decision-design-title"><span>专题</span>住宅 9B 如何做决定</h2><p>2026.12.27 · 新增离线试用与训练对照 · 开放评议</p></div>
       <p class="dd-intro"><strong>初验沿用已彩排的 9B。</strong>先让系统分清用户要执行、咨询、预约，还是设计新场景。下一版把场景设计交给老师模型，把已登记场景的日常执行留在本地。先验证这样能消除多少错误，再决定追加训练或增大模型。</p>
-      <div class="dd-links" aria-label="本章索引"><a href="#decision-privacy-1226">新增 · 隐私与代号</a><a href="#decision-routing-1226">双模型对照</a><a href="#decision-passes">推理次数</a><a href="#decision-handoff">场景分工</a><a href="#decision-model">训练选择</a><a href="#decision-latency">响应时间</a><a href="#office-demo-screen-r3593">初验范围</a></div>
+      <div class="dd-links" aria-label="本章索引"><a href="#decision-mentor-1227">新增 · 老师与训练</a><a href="#decision-privacy-1226">隐私与代号</a><a href="#decision-routing-1226">双模型对照</a><a href="#decision-passes">推理次数</a><a href="#decision-handoff">场景分工</a><a href="#decision-model">训练选择</a><a href="#decision-latency">响应时间</a><a href="#office-demo-screen-r3593">初验范围</a></div>
 
       <article id="decision-passes">
         <h3>01　同一句话，为什么有时要问模型几次？</h3>
@@ -358,6 +358,33 @@
         <p><strong>失败比总分更重要。</strong>第一组有 3 份计划同时写明要执行的动作和保持不动的对象，当前严格格式不接收这种组合。第二组唯一错误把延时动作给了不应动的设备，又对目标设备提议立即执行。两套评分程序已独立复核。首次分析时误用前一组代号表，修正后使用各自的映射重算了同一批输出。</p>
         <p><strong>证据边界。</strong>日期 2026.12.26。使用本地 9B 与上一节相同的 30B 短答配置，温度 0，限制 JSON 字段。代号由测试程序按题生成，可重复以便审计。未测试真实口语中敏感信息的自动识别，也未证明无法通过上下文推断家庭习惯。全程没有外部模型调用和设备操作。</p>
         <p><strong>下一步。</strong>把临时代号限定在单一请求，测试跨请求复用、未知人名与地点、语义泄漏和未指定设备。新方案先做无写入回放，再对比不同老师。相同的用户需求只需一份可核验的计划，有疑义才交回本地评估。</p>
+      </article>
+
+      <article id="decision-mentor-1227">
+        <h3>08　老师补全计划后，9B 能否独立做好更多事？</h3>
+        <p><strong>2026.12.27 · 首版可在合成房间试用，保留在役权重。</strong>本轮 34 步训练改变了权重，64 题的选择全部和训练前相同。交换排列能发现一部分错误，但两次都选错时仍可能把写说明或问教程当成要操作设备。本轮没有任何硬件写入。</p>
+        <div class="dd-branches">
+          <div><h4>原权重与训练后</h4><p>逐台并行选动作，两版整份计划都答对 58/64，独立完成 47/48 道应操作题。全部 64 题中有 4 题提出错误写入。按此结果不替换线上版本。</p></div>
+          <div><h4>要求两种排列一致</h4><p>两版均正确 55/64，独立完成 45/48，错误写提案降至 2/64。5 题因两种排列结果不一致而停下。漏答和转交都保留在独立完成率的分母内。</p></div>
+          <div><h4>把分歧交给老师</h4><p>把上述 5 题与代号组已存的老师回复配对重算，整体正确 60/64，独立完成仍为 45/48，仍有 2 个错误写提案。这是离线组合估算，未实测线上路由。</p></div>
+        </div>
+        <details><summary>试用入口和响应时间</summary>
+          <p>在已配置 DGX 维护连接的 Windows 上运行 <code>scripts/try-mentor.cmd</code>。9B 先看原话，漏目标或无法给出覆盖完整的计划时，合适的请求再交给本地 30B。家庭敏感内容留在本地。每句从同一合成灯态出发。<a href="https://github.com/sudoprivacy/local-decision-models/blob/main/docs/mentor-preview.md">查看运行说明和四条试用指令</a>。这里只展示候选，未连接员工网页、预约器和网关。</p>
+          <p>首次实现每次请求重连，双灯单次 19.67 秒。复用 SSH 后首次连接 5.84 秒，后续同一条双灯 1.81 秒，单灯 0.71 秒，延时提案 0.99 秒。均为单次观察，含维护机到 DGX 的通信。试用使用在役接口，下面的并行评分在隔离容器中运行。</p>
+        </details>
+        <details><summary>训练配置与计分口径</summary>
+          <p>通过 SudoCode 的模型接口给老师 12 项虚构任务，获得并审阅了 48 句改写。每个点名设备独立出题，两个排列共 136 行。先生成候选，再按已审阅目标标注。重新生成的数据与实际训练文件摘要相同。9B 使用相同的父适配器、四位 NF4、LoRA 秩 8、学习率 0.00002、种子 18，每次累积 4 行，训练约 165 秒。原权重、训练、重载复测分别在断网容器完成。</p>
+          <p>64 句合成测试中有 48 句历史对照、16 句新增，均不与训练原句重复。涉及相近意图和表达，不能据此外推真实家庭准确率。两种设备及选项排列一起打分，中位耗时训练前 360 毫秒、训练后 367 毫秒。只比较一至两盏点名灯的独立动作，要求目标、参数、时间及保留对象完整一致。错误写提案按题去重，包括误加动作、写错设备和错误参数。没有执行的证据。</p>
+        </details>
+        <details><summary>外部老师的原文与代号对照</summary>
+          <p>经 SudoCode 接口调用标识为 <code>claude-opus-5-5</code> 的模型，固定公开合成题，不含工作区说明或真实房间信息。每批 8 题，两组各 8 批。原文和代号分别通过 56/64，各有一批因额外文字无法严格解析，失败批次不同。每批耗时中位数为 6.85 和 6.88 秒，代号组最长 26.21 秒。代号生成和成功还原的本机耗时中位数分别约 0.05 和 0.03 毫秒。不能把批耗时当作单条实时延迟。</p>
+          <p>逐条重测两批涉及的同一组 16 题，原文通过 15 题，代号通过 11 题。原文有一次格式失败，代号有四次格式失败和一次未取得有效响应。强制指定返回工具的首个请求收到 HTTP 400。随后提供一个仅提交计划的工具，由模型自行选择，客户端只接收一个合法提案，没有执行器。同一组 16 题再次逐条交错测试，原文和代号都完整通过 16/16。单条中位耗时分别为 4.03 秒和 3.95 秒。中途本地构建监控在编译进程退出后报错，修复后续跑未提交的 8 对。这是针对性复测，输入格式和提示也有变化，无法推断总体准确率或证明脱敏无损。</p>
+        </details>
+        <details><summary>隐私链路、失败记录与上线条件</summary>
+          <p>本地用单次映射替换设备、亮度与时长，核对会话、房间版本、作用域、时限和重复回复。首次分词误把灯带名称的一部分并入动词，影响 5 题。修正后 64 题均可生成代号。词表为窄范围试验，不能据此声称任意隐私内容均可识别。</p>
+          <p>独立 Nexus 会话接入模拟上游。初次测试缺少用户总线环境，第二次检查本地 JSON 记录时没有处理转义。修正测试环境和逐字比较方式后，代号请求正常通过，模拟凭据被改写。拒绝、识别不可用和异常返回三种情况下，上游请求数均为 0。办公室正式出站策略保持原状。外部老师合成题实验与 Nexus 测试分开进行。</p>
+          <p><strong>下一步</strong>　另留未见的教程、否定和跨设备指令，验证选择性转交能否抓到稳定的错误。正式外发前还需验证同一条受保护的真实老师通道，并独立核对计划语义。只有在错误写提案不增加的前提下，才以独立完成率提升作为晋级证据。</p>
+        </details>
       </article>
     </section>
 
