@@ -4011,6 +4011,60 @@ def _registered_room(request, policy, text, message, history, power_control, tim
     return reply
 
 
+def native_review_turn(request, context, policy, text, message, history, snapshot, result, options, timings):
+    """One supervised employee window. Existing site permissions still apply."""
+    from . import native_review as native
+
+    try:
+        window = native.window(policy)
+        if window is None:
+            return None
+        if (not policy.get("web_score_key_file") or not policy.get("room_lamp_control")
+                or not registered_model(request, policy) or _load_binding() != policy
+                or policy.get("legacy_field_transport") or office_booking.pending_reply(history)):
+            return chat_reply("当前对话不适合单灯验收，未发送指令。", history_read=True)
+        control = getattr(getattr(request, "runtime", None), "control", None)
+        if getattr(control, "drain_requested", False):
+            return chat_reply("本次请求已停止，没有发送设备指令。", history_read=True)
+        proposal = native.plan(request.model, context, policy, text, snapshot, window, timings)
+        if proposal is None:
+            return chat_reply("整句未通过单灯复核，没有发送设备指令。", history_read=True)
+        name, goal, preserve = proposal
+        row, = (d for d in snapshot["devices"] if d.get("display_name") == name)
+        if not absolute_binding(policy, snapshot, row):
+            raise ValueError("missing binding")
+        if row["state"]["power"] is goal:
+            return chat_reply("目标灯已处于请求的状态。", history_read=True)
+        action = "turn_on" if goal else "turn_off"
+        if (result.get("observed_at") != snapshot["observed_at"] or result.get("mode") != "advice"
+                or result.get("model") != "home-decision-9b" or result.get("executed") is not False
+                or any(k in result for k in ("room_kelvin", "room_brightness", "same_lamp_open", "members"))):
+            raise ValueError("not a single power reference")
+        if result["action"] == "clarify" and result["target"] in (None, "clarify") and not result.get("request_purpose"):
+            # Never sign a teacher suggestion as a 9B decision. When the room
+            # scorer abstains, require an actual second score for the proposal.
+            confirm = ("打开" if goal else "关闭") + name
+            check = {k: v for k, v in options.items() if k != "catalog"}
+            result = timed_call(timings, "native_confirmation_ms", score_room, request, snapshot, confirm, **check)
+        if (result["action"] != action or result["target"] != row["label"]
+                or result.get("observed_at") != snapshot["observed_at"]):
+            return chat_reply("房间模型与单灯计划不一致，没有发送设备指令。", history_read=True)
+        again = read_status(policy, room=True, room_properties=True)
+        if (not native.stable(snapshot, again) or native.window(policy) != window
+                or _load_binding() != policy or not registered_model(request, policy)
+                or getattr(control, "drain_requested", False)):
+            raise ValueError("room changed")
+        if window["mode"] == "preview":
+            keep = "，保持" + "、".join(preserve) + "不变" if preserve else ""
+            return chat_reply("单灯彩排通过，计划" + ("打开" if goal else "关闭") + name + keep
+                              + "。复读一致，未发送设备指令。", history_read=True)
+    except Exception:
+        return chat_reply("无法核实本次单灯计划，未发送设备指令。", history_read=True)
+    # The original employee message, authenticated room score and field
+    # binding are retained. Do not retry a failed or uncertain field write.
+    return room_power_turn(request, policy, message, text, history, snapshot, row, result, goal, timings, direct=True)
+
+
 def _route_room(request, policy, text, message, history, with_history, timings, phases, started, booking_context,
                 *, independent_request=False, connection=None):
     from . import lamp_review
@@ -4110,6 +4164,11 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
         control = getattr(getattr(request, "runtime", None), "control", None)
         if purpose_offer is not None and getattr(control, "drain_requested", False):
             return chat_reply("本次请求已停止，没有发送设备指令。")
+        if with_history and not independent_request and not message.startswith("cron:"):
+            reviewed = native_review_turn(request, booking_context, policy, text, message, history, snapshot,
+                                          result, options, timings)
+            if reviewed is not None:
+                return reviewed
         if policy.get("scene_booking") and not independent_request:
             booking = office_booking.after_room_score(policy, text, message, history, result, booking_context)
             if booking is office_booking.INDEPENDENT_REQUEST:
