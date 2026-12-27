@@ -22,7 +22,7 @@ def worker(*, observed=False, review=False):
         sources.append("run = observed_runner(run, synthetic_room, LAMPS)")
     if observed or review:
         sources.append(Path(__file__).with_name("power_review.py").read_text(encoding="utf8"))
-        extension = 'methods["power_check"] = lambda text: power_check(text, LAMPS, _complete)'
+        extension = f'methods["power_check"] = lambda text: power_check(text, LAMPS, _complete, explain={not observed})'
     return (
         "\n".join(sources)
         + """

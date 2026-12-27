@@ -2,11 +2,12 @@
 
 import json
 from dataclasses import replace
+from threading import Barrier
 
 import pytest
 
 from ldm.mentor.nine_wire import LAMPS, MODEL
-from ldm.mentor.power_review import power_check
+from ldm.mentor.power_review import SCOPE_REVIEW, _action_check, power_check
 from ldm.mentor.power_trial import FreeInput, PowerScope, PowerTrial, Snapshot
 from ldm.mentor.session import worker
 
@@ -119,7 +120,14 @@ def test_power_window_comes_only_from_a_bounded_site_scope(scope):
 
 
 def test_judge_sees_full_catalog_and_raw_text_only():
+    gate = Barrier(2, timeout=5)
+
     def answer(system, data, schema, limit):
+        gate.wait()
+        if system == SCOPE_REVIEW:
+            assert json.loads(data) == {"登记设备名": list(LAMPS), "原话": "帮我开筒灯"}
+            assert schema["additionalProperties"] is False and schema["required"] == ["地点"]
+            return '{"地点":"默认"}'
         assert json.loads(data) == {"登记灯具": list(LAMPS), "原话": "帮我开筒灯"}
         assert schema["additionalProperties"] is False
         assert len(schema["properties"]["决定"]["enum"]) == 2 * len(LAMPS) + 1
@@ -139,7 +147,12 @@ def test_judge_sees_full_catalog_and_raw_text_only():
     ],
 )
 def test_reviewer_cannot_upgrade_non_immediate_requests(raw):
-    assert power_check("开筒灯再关", LAMPS, lambda *_: raw) is None
+    assert (
+        power_check(
+            "开筒灯再关", LAMPS, lambda system, *_: '{"地点":"默认"}' if system == SCOPE_REVIEW else raw
+        )
+        is None
+    )
 
 
 @pytest.mark.parametrize(
@@ -156,7 +169,7 @@ def test_reviewer_cannot_upgrade_non_immediate_requests(raw):
 )
 def test_bad_local_vote_does_not_produce_a_goal(bad):
     with pytest.raises(ValueError):
-        power_check("开筒灯", LAMPS, lambda *_: bad)
+        _action_check("开筒灯", LAMPS, lambda *_: bad)
 
 
 @pytest.mark.parametrize(
@@ -171,4 +184,35 @@ def test_bad_local_vote_does_not_produce_a_goal(bad):
 )
 def test_unknown_extra_missing_or_repeated_device_blocks_the_step(utterance, names):
     answer = json.dumps({"涉及设备": names, "请求类型": "立即单灯开关", "决定": "立即开启筒灯"})
-    assert power_check(utterance, LAMPS, lambda *_: answer) is None
+    assert (
+        power_check(
+            utterance, LAMPS, lambda system, *_: '{"地点":"默认"}' if system == SCOPE_REVIEW else answer
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize("scope", ["默认", "本间", "待核实"])
+def test_same_device_name_is_not_location_evidence(scope):
+    def answer(system, data, *_):
+        assert json.loads(data)["原话"] == "开筒灯"
+        if system == SCOPE_REVIEW:
+            return json.dumps({"地点": scope})
+        return '{"涉及设备":["筒灯"],"请求类型":"立即单灯开关","决定":"立即开启筒灯"}'
+
+    expected = None if scope == "待核实" else {"target": "筒灯", "power": True}
+    assert power_check("开筒灯", LAMPS, answer) == expected
+    assert power_check("开筒灯", LAMPS, answer, explain=True) == (expected or {"reason": "unknown_location"})
+
+
+@pytest.mark.parametrize(
+    "bad", ['{"地点":"默认","地点":"本间"}', '[["地点","默认"]]', '{"地点":true}', "{}", '{"地点":"别处"}']
+)
+def test_location_must_be_a_single_known_decision(bad):
+    def answer(system, *_):
+        if system == SCOPE_REVIEW:
+            return bad
+        return '{"涉及设备":["筒灯"],"请求类型":"立即单灯开关","决定":"立即开启筒灯"}'
+
+    with pytest.raises(ValueError):
+        power_check("开筒灯", LAMPS, answer)

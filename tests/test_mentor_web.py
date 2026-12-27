@@ -53,6 +53,30 @@ def test_synthetic_web_screens_before_external_comparison(review, accepted):
     assert "30B 单灯复核" in display
 
 
+def test_other_room_never_uses_local_namesake_or_external_fallback():
+    from ldm.mentor.comparison import compare_turn, render_comparison
+    from ldm.mentor.nine_wire import LAMPS
+
+    def probe(kind, _):
+        if kind == "nine":
+            return receipt("turn_on", target="色温灯1")
+        assert kind == "power_check"
+        return {"reason": "unknown_location"}
+
+    ctx = Context("actor", "session", "lab", LAMPS, True, False)
+    result = compare_turn(
+        "给另一间的灯带1通电",
+        probe=probe,
+        context=lambda: ctx,
+        adapter=None,
+        start_gate=lambda: pytest.fail("must not egress"),
+        plan_local=guarded_preview,
+    )
+    assert result["plan"] is None and result["reason"] == "unknown_location"
+    answer = render_comparison(result)
+    assert "无法确认你指的是当前房间的灯" in answer and "打开灯带1" not in answer
+
+
 def test_no_power_vote_for_a_read_and_no_automatic_fallback_if_review_fails():
     def probe(kind, data):
         if kind == "nine":

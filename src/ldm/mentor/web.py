@@ -16,17 +16,19 @@ def guarded_preview(text, *, probe):
 
     def check(raw):
         result["单灯复核"] = True
-        return probe("power_check", raw)
+        reply = probe("power_check", raw)
+        if reply == {"reason": "unknown_location"}:
+            raise ValueError("unknown_location")
+        return reply
 
     try:
         review_single(result, text, check)
     except ValueError as exc:
         result["计划"] = None
-        result["结果"] = (
-            "power_scope"
-            if str(exc) == "independent_disagreement"
-            else ("local_review_failed" if result.get("单灯复核") else "power_conflict")
-        )
+        result["结果"] = {
+            "independent_disagreement": "power_scope",
+            "unknown_location": "unknown_location",
+        }.get(str(exc), "local_review_failed" if result.get("单灯复核") else "power_conflict")
     except (OSError, KeyError, TypeError):
         result["计划"] = None
         result["结果"] = "local_review_failed"
@@ -54,6 +56,7 @@ def format_plan(result, handshake_ms):
             "local_review_failed": "本地复核没有返回有效结果。",
             "power_conflict": "本地模型对动作或目标的判断不一致，未生成单灯操作计划。",
             "power_scope": "无法确认一次开关能满足整句话，已停止。请核对是否还有其他设备、步骤或时间条件。",
+            "unknown_location": "无法确认你指的是当前房间的灯。请说明是哪间房、哪盏灯。",
         }.get(result["结果"], "未取得完整且可核对的计划。")
     else:
         parts = []
