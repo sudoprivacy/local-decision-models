@@ -4118,6 +4118,55 @@ def native_review_turn(request, context, policy, text, message, history, snapsho
                            direct=True, reviewed_identity=identity)
 
 
+def _pair_refusal(request, context, policy, text, history, snapshot, result, timings):
+    """Compare two named goals. Never supply a missing field decision or send a command."""
+    from . import native_review as native
+    from .room_batch import lamp_reference
+
+    try:
+        names = {r.get("display_name") for r in snapshot["devices"] if r.get("product_type") == 3}
+        if sum(bool(n) and n in text for n in names) != 2:
+            return None
+        profile = native.active_profile(policy, daily=True)
+        if profile is None:
+            return None
+        control = getattr(getattr(request, "runtime", None), "control", None)
+        if (result.get("request_purpose") or result.get("observed_at") != snapshot["observed_at"]
+                or result.get("mode") != "advice" or result.get("executed") is not False
+                or result.get("model") != "home-decision-9b" or not _baseline_enabled(policy)
+                or not registered_model(request, policy) or _load_binding() != policy
+                or office_booking.pending_reply(history) or policy.get("legacy_field_transport")
+                or set(native.lamps(snapshot)) != set(profile["targets"])
+                or getattr(control, "drain_requested", False)):
+            raise ValueError("ineligible pair")
+        # The primary lamp's reader intentionally omits a target_handle.
+        # Resolve it through the same local registration as normal batches.
+        def identities():
+            return {r["display_name"]: lamp_reference(r, snapshot["lamp_bindings"][r["display_name"]], policy)
+                    for r in snapshot["devices"] if r["product_type"] == 3}
+        pinned = identities()
+        if (len(set(pinned.values())) != 4
+                or pinned != {name: rule["identity"] for name, rule in profile["targets"].items()}):
+            raise ValueError("changed lamp binding")
+        goals = native.pair_goals(request.model, context, policy, text, snapshot, timings)
+        if (not room_sample_current(snapshot) or native.active_profile(policy, daily=True) != profile
+                or _load_binding() != policy or not registered_model(request, policy)
+                or not _baseline_enabled(policy) or getattr(control, "drain_requested", False)
+                or identities() != pinned):
+            raise ValueError("pair changed during review")
+        for name, (operation, _) in goals.items():
+            if operation in ("on", "off"):
+                native.check_scope(profile, name, operation == "on", pinned[name])
+        note = native.compare_pair(snapshot, result, goals)
+        if note is None and profile["mode"] == "review":
+            return None
+        return chat_reply(note or "两盏灯的目标一致。当前只供预览，没有发送设备指令。", history_read=True)
+    except native.Declined as refusal:
+        return chat_reply(str(refusal), history_read=True)
+    except Exception:
+        return chat_reply("无法核实两盏灯的完整方案，本次没有发送设备指令。", history_read=True)
+
+
 def _scope_refusal(request, context, policy, text, message, history, snapshot, result, timings, *, group=None):
     """Explain a room abstention or veto a one-member group. Never choose an operation."""
     from . import native_review as native
@@ -4345,6 +4394,12 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
                 offer["direct_scene"] = True
             saved = lamp_review.lookup(policy, message, offer=offer)
             return finish_review(request, policy, message, text, history, saved, selection=selection)
+        if (with_history and not message.startswith("cron:") and action not in (
+                "help_request", "text_request", "hold", "future_rule", "review_restore",
+                "list_devices", "read", "read_lux", "read_motion", "question", "unavailable")):
+            pair_note = _pair_refusal(request, booking_context, policy, text, history, snapshot, result, timings)
+            if pair_note is not None:
+                return pair_note
         if target is None and action == "help_request":
             if result["topic"] == "other" and context.get("catalog"):
                 from .room_scene import explain_registered_scene

@@ -337,6 +337,115 @@ class NativeReviewTests(unittest.TestCase):
         self.dispatch.assert_not_called()
         self.score.assert_not_called()
 
+    def pair_fixture(self, mode="review"):
+        from employee_test import lamp_review
+        self.policy.update(room_batch_control=True, room_named_lamp_control=True)
+        self.file.write_text(json.dumps(self.policy))
+        self.gate["binding"] = hashlib.sha256(self.native.encode(self.policy)).hexdigest()
+        self.setup_daily(mode)
+        self.text = "开壁灯，关吊灯"
+        self.goals = {"壁灯":dict(op="on", value=None), "吊灯":dict(op="off", value=None)}
+        self.proof = dict(source="independent_pair", goals=self.goals)
+        def answer(model, ctx, policy, body):
+            data = json.loads(body)
+            self.assertEqual(data["text"], self.text)
+            self.assertIs(data["pair_only"], True)
+            self.assertEqual(set(data), {"schema","text","request_id","observed_at","lamps","pair_only"})
+            result = {k:data[k] for k in ("schema","request_id","observed_at")}
+            return result | dict(binding=hashlib.sha256(body).hexdigest(), executed=False, elapsed_ms=30,
+                                 evidence=self.proof, review=None) | self.edits
+        self.post.side_effect = answer
+        m = self.m
+        for obj, attr, value in (
+            (m, "first_room_read", (self.before, None)), (m, "current_room_history", ({}, None)),
+            (m, "room_capability_context", {}), (m, "_score_options", {}), (m, "_schedule_identity", None),
+            (m.office_booking, "after_room_score", None), (lamp_review, "interactive", False),
+        ):
+            self.enterContext(patch.object(obj, attr, return_value=value))
+        self.lookup = self.enterContext(patch.object(lamp_review, "lookup", return_value=None))
+        inventory = [(r["label"],r["display_name"]) for r in self.before["devices"]]
+        fingerprint = hashlib.sha256(json.dumps(inventory, ensure_ascii=False, separators=(",",":")).encode()).hexdigest()[:24]
+        self.group = dict(target="group", group=f"选定灯具/{fingerprint}/3", members=["l0","l1"])
+        def run(row):
+            with patch.object(m, "score_initial_room", return_value=self.result | row):
+                return m._route_room(self.request, self.policy, self.text, "user", [], True, {}, {},
+                                     time.perf_counter(), NS()).result[0].content
+        return run
+
+    def test_pair_cannot_turn_mixed_directions_into_a_uniform_or_partial_command(self):
+        run = self.pair_fixture()
+        for proposal in (self.group, self.group | dict(action="turn_off"), {}, dict(target="clarify", action="clarify")):
+            reply = run(proposal)
+            self.assertIn("壁灯打开，吊灯关闭", reply)
+            self.assertIn("均未操作", reply)
+        self.text = "吊灯关闭，把壁灯亮度调到40%"
+        self.goals["壁灯"] = dict(op="bright", value=40)
+        self.assertIn("吊灯关闭，壁灯亮度调到 40%", run(dict(action="dim", room_brightness={})))
+        self.assertTrue(all("offer" not in call.kwargs for call in self.lookup.call_args_list))
+        self.assertEqual(self.post.call_count, 5)
+        self.dispatch.assert_not_called()
+        self.score.assert_not_called()
+
+    def test_pair_rechecks_binding_scope_before_allowing_an_unchanged_batch(self):
+        run = self.pair_fixture()
+        self.text = "同时打开壁灯和吊灯"
+        self.goals["吊灯"]["op"] = "on"
+        self.assertIn("批量预览", run(self.group))
+        self.assertIn("均未操作", run(self.group | dict(members=["l0","l2"])))
+        answer = self.post.side_effect
+        def revoke(*args):
+            reply = answer(*args)
+            self.profile.unlink()
+            return reply
+        self.post.side_effect = revoke
+        self.assertIn("没有发送", run(self.group))
+        self.assertEqual(self.post.call_count, 3)
+        self.dispatch.assert_not_called()
+
+    def test_pair_malformed_or_abstained_opinion_does_not_allow_prior_suggestion(self):
+        run = self.pair_fixture()
+        for edit in (dict(executed=True), dict(binding="wrong"), dict(review={"target":"壁灯","power":True}),
+                     dict(evidence={"source":"independent_review"}),
+                     dict(evidence=self.proof | dict(goals={"壁灯":self.goals["壁灯"]})),
+                     dict(evidence=self.proof | dict(goals=self.goals | {"吊灯":dict(op="bright",value=50)}))):
+            self.edits = edit
+            self.assertIn("没有发送", run(self.group))
+        self.edits = dict(evidence=dict(source="independent_pair", reason="order"))
+        self.assertIn("顺序", run(self.group))
+        self.post.side_effect = TimeoutError()
+        self.assertIn("没有发送", run(self.group))
+        self.post.reset_mock()
+        self.before["lamp_bindings"]["吊灯"]["target_handle"] = "0"*64
+        self.assertIn("没有发送", run(self.group))
+        self.post.assert_not_called()
+        self.dispatch.assert_not_called()
+
+    def test_pair_uses_the_primary_reader_identity_and_rechecks_it(self):
+        from employee_test import room_batch
+        run = self.pair_fixture()
+        self.before["devices"][0]["demo_lamp"] = True
+        del self.before["lamp_bindings"]["壁灯"]["target_handle"]
+        self.text = "打开壁灯和吊灯"
+        self.goals["吊灯"]["op"] = "on"
+        def reference(row, pin, policy):
+            return pin["target_handle"] if "target_handle" in pin else next(primary)
+        with patch.object(room_batch, "lamp_reference", side_effect=reference):
+            primary = iter(["1"*64, "1"*64])
+            self.assertIn("批量预览", run(self.group))
+            primary = iter(["1"*64, "0"*64])
+            self.assertIn("没有发送", run(self.group))
+        self.assertEqual(self.post.call_count, 2)
+
+    def test_pair_preview_or_pending_booking_cannot_offer_a_write(self):
+        run = self.pair_fixture(mode="preview")
+        self.text = "打开壁灯和吊灯"
+        self.goals["吊灯"]["op"] = "on"
+        self.assertIn("只供预览", run(self.group))
+        with patch.object(self.m.office_booking, "pending_reply", return_value=True):
+            self.assertIn("没有发送", run(self.group))
+        self.post.assert_called_once()
+        self.dispatch.assert_not_called()
+
     def test_blind_veto_or_wrong_mode_never_retries_a_different_route(self):
         self.single_target()
         self.post.side_effect = self.independent

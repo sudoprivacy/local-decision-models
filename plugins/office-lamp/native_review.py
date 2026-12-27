@@ -224,12 +224,16 @@ def _refusal(text, snapshot, evidence):
     return f"本房间的登记名称中没有匹配到「{name}」。请核对设备名或房间。整条指令都没有执行。"
 
 
-def _request(model, context, policy, text, snapshot, timings, *, independent):
+def _request(model, context, policy, text, snapshot, timings, *, independent, pair=False):
     current(snapshot)
     states = lamps(snapshot)
     request = dict(schema=SCHEMA, text=text, request_id=uuid.uuid4().hex,
                    observed_at=snapshot["observed_at"], lamps=states)
-    if independent:
+    if pair:
+        if independent:
+            raise ValueError("conflicting review modes")
+        request["pair_only"] = True
+    elif independent:
         # Do not transmit the room's answer, allowed lamps or direction to the reviewer.
         request["review_only"] = True
     body = encode(request)
@@ -250,6 +254,66 @@ def _request(model, context, policy, text, snapshot, timings, *, independent):
                 raise Declined(note)
         raise ValueError("wrong reviewer mode")
     return reply, states
+
+
+def pair_goals(model, context, policy, text, snapshot, timings):
+    """Validate a non-executing pair opinion. Never synthesize a field score."""
+    reply, states = _request(model, context, policy, text, snapshot, timings, independent=False, pair=True)
+    proof = reply["evidence"]
+    names = {name for name in states if name in text}
+    if (reply["review"] is not None or type(proof) is not dict or proof.get("source") != "independent_pair"
+            or len(names) != 2):
+        raise ValueError("not a pair opinion")
+    if set(proof) == {"source", "reason"}:
+        messages = {
+            "scope": "整条请求涉及的设备与这两盏灯不一致。请核对设备范围。",
+            "location": "无法确认你说的位置是否属于当前房间。请核对房间和灯名。",
+            "order": "这条请求对时间或先后顺序有要求，不能把两项同时执行。",
+            "not_immediate": "无法确认是否要立即调整这两盏灯。",
+            "incomplete": "没有核实两盏灯各自的完整目标。请分别说明要如何调整。",
+        }
+        raise Declined(messages[proof["reason"]] + "本次没有发送设备指令。")
+    if set(proof) != {"source", "goals"} or type(proof["goals"]) is not dict or set(proof["goals"]) != names:
+        raise ValueError("incomplete pair")
+    goals = {}
+    for name in sorted(names, key=text.index):
+        item = proof["goals"][name]
+        if type(item) is not dict or set(item) != {"op", "value"}:
+            raise ValueError("malformed pair role")
+        op, value = item["op"], item["value"]
+        if op == "bright":
+            if (type(value) is not int or not 1 <= value <= 100
+                    or not re.search(r"(?<![\d.+-])" + str(value) + "[%％]", text)):
+                raise ValueError("unbound brightness")
+        elif op not in ("on", "off", "preserve") or value is not None:
+            raise ValueError("unsupported pair role")
+        goals[name] = (op, value)
+    if sum(op == "bright" for op, _ in goals.values()) > 1:
+        raise ValueError("multiple brightness bindings")
+    if all(op == "preserve" for op, _ in goals.values()):
+        raise ValueError("empty pair")
+    return goals
+
+
+def compare_pair(snapshot, result, goals):
+    """Let only an unchanged, fully covered original proposal continue along its own route."""
+    labels = {row["display_name"]: row["label"] for row in snapshot["devices"] if row["product_type"] == 3}
+    action = {"turn_on": "on", "turn_off": "off"}.get(result["action"])
+    want = {labels[name]: op for name, (op, _) in goals.items() if op != "preserve"}
+    if action and not any(k in result for k in ("room_brightness", "room_kelvin", "same_lamp_open",
+                                                 "room_contact", "room_backlight", "curtain_position")):
+        if result["target"] == "group":
+            members = result["members"]
+            if (type(members) is list and len(members) == len(want) == 2
+                    and {label: action for label in members} == want):
+                return None
+        elif want == {result["target"]: action}:
+            return None
+    parts = []
+    for name, (op, value) in goals.items():
+        change = {"on": "打开", "off": "关闭", "preserve": "保持不变", "bright": f"亮度调到 {value}%"}[op]
+        parts.append(name + change)
+    return "待核对的方案是" + "，".join(parts) + "。整组执行条件尚未满足，两盏灯均未操作。"
 
 
 def review_scope(model, context, policy, text, snapshot, timings, *, group=None):
