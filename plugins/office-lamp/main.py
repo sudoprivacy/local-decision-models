@@ -4040,21 +4040,35 @@ def native_review_turn(request, context, policy, text, message, history, snapsho
                 or result.get("model") != "home-decision-9b" or result.get("executed") is not False
                 or any(k in result for k in ("room_kelvin", "room_brightness", "same_lamp_open", "members"))):
             raise ValueError("not a single power reference")
-        if result["action"] == "clarify" and result["target"] in (None, "clarify") and not result.get("request_purpose"):
-            # Never sign a teacher suggestion as a 9B decision. When the room
-            # scorer abstains, require an actual second score for the proposal.
-            confirm = ("打开" if goal else "关闭") + name
-            check = {k: v for k, v in options.items() if k != "catalog"}
-            result = timed_call(timings, "native_confirmation_ms", score_room, request, snapshot, confirm, **check)
-        if (result["action"] != action or result["target"] != row["label"]
-                or result.get("observed_at") != snapshot["observed_at"]):
+        abstained = (result["action"] == "clarify" and result["target"] in (None, "clarify")
+                     and not result.get("request_purpose"))
+        if not abstained and (result["action"] != action or result["target"] != row["label"]):
             return chat_reply("房间模型与单灯计划不一致，没有发送设备指令。", history_read=True)
         again = read_status(policy, room=True, room_properties=True)
         if (not native.stable(snapshot, again) or native.window(policy) != window
                 or _load_binding() != policy or not registered_model(request, policy)
                 or getattr(control, "drain_requested", False)):
             raise ValueError("room changed")
+        # The reviewed observation may already be older than the signed
+        # baseline's two-second limit. Never attach a new time to an old score.
+        # Only an abstention permits a canonical confirmation of the proposal.
+        confirm = (("打开" if goal else "关闭") + name) if abstained else text
+        check = {k: v for k, v in options.items() if k != "catalog"}
+        fresh = timed_call(timings, "native_confirmation_ms", score_room, request, again, confirm, **check)
+        current_row, = (d for d in again["devices"] if d["label"] == row["label"])
+        if (fresh.get("observed_at") != again["observed_at"] or fresh.get("target") != current_row["label"]
+                or fresh.get("action") != action or fresh.get("executed") is not False
+                or fresh.get("mode") != "advice" or fresh.get("model") != "home-decision-9b"
+                or any(k in fresh for k in ("room_kelvin", "room_brightness", "same_lamp_open", "members"))
+                or native.window(policy) != window or _load_binding() != policy
+                or not registered_model(request, policy) or getattr(control, "drain_requested", False)):
+            return chat_reply("最新房间评分未确认这次开关，没有发送设备指令。", history_read=True)
         if window["mode"] == "preview":
+            from .lamp_score_receipt import bind_observation
+
+            _, named = absolute_binding(policy, again, current_row)
+            signed = sign_named_room_power(policy, message, text, named, fresh)
+            bind_observation(policy["web_score_key_file"], again, signed)
             keep = "，保持" + "、".join(preserve) + "不变" if preserve else ""
             return chat_reply("单灯彩排通过，计划" + ("打开" if goal else "关闭") + name + keep
                               + "。复读一致，未发送设备指令。", history_read=True)
@@ -4062,7 +4076,7 @@ def native_review_turn(request, context, policy, text, message, history, snapsho
         return chat_reply("无法核实本次单灯计划，未发送设备指令。", history_read=True)
     # The original employee message, authenticated room score and field
     # binding are retained. Do not retry a failed or uncertain field write.
-    return room_power_turn(request, policy, message, text, history, snapshot, row, result, goal, timings, direct=True)
+    return room_power_turn(request, policy, message, text, history, again, current_row, fresh, goal, timings, direct=True)
 
 
 def _route_room(request, policy, text, message, history, with_history, timings, phases, started, booking_context,

@@ -27,20 +27,22 @@ class NativeReviewTests(unittest.TestCase):
         self.folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.file = self.folder / "binding.json"
         self.enterContext(patch.dict(os.environ, {"MOSSWORK_LAMP_BINDING": str(self.file)}))
-        self.policy = dict(actor="a", thread="t", room_lamp_control=True, web_score_key_file="test",
+        key = self.folder / "score.key"
+        key.write_bytes(b"test-only-score" * 4)
+        self.policy = dict(actor="a", thread="t", room_lamp_control=True, web_score_key_file=str(key),
                            scene_booking={"mentor_model": "test"})
         self.file.write_text(json.dumps(self.policy))
         self.gate = dict(binding=hashlib.sha256(self.native.encode(self.policy)).hexdigest(), lamp="壁灯",
                          nonce="a" * 32, until=int(time.time()) + 240, mode="preview")
         self.marker = self.folder / "office-native-review.json"
         self.names = ("壁灯", "吊灯", "台灯", "射灯")
-        self.before = dict(absolute_lamp_power=True, observed_at=datetime.now(timezone.utc).isoformat(),
-                           lamp_bindings={k: {"bound":True} for k in self.names},
+        self.before = dict(absolute_lamp_power=True, observed_at=(datetime.now(timezone.utc)-timedelta(seconds=4)).isoformat(),
+                           lamp_bindings={k: {"bound":True, "target_handle":"c"*64} for k in self.names},
                            devices=[dict(label="l"+str(i), display_name=n, product_type=3, online=True,
                                          state=dict(power=False, brightness_percent=70, color_temperature_kelvin=3000))
                                     for i,n in enumerate(self.names)])
         self.after = deepcopy(self.before)
-        self.after["observed_at"] = (datetime.now(timezone.utc)+timedelta(milliseconds=1)).isoformat()
+        self.after["observed_at"] = datetime.now(timezone.utc).isoformat()
         self.result = dict(target="l0", action="turn_on", model="home-decision-9b", mode="advice",
                            executed=False, observed_at=self.before["observed_at"])
         self.request = NS(model=NS(model_name="home-decision-9b", openai_api_base="http://127.0.0.1:18769/v1"))
@@ -48,7 +50,10 @@ class NativeReviewTests(unittest.TestCase):
         self.edits = {}
         self.post = self.enterContext(patch.object(self.native, "post", side_effect=self.answer))
         self.dispatch = self.enterContext(patch.object(self.m, "room_power_turn", return_value="dispatch"))
-        self.enterContext(patch.object(self.m, "absolute_binding", return_value=True))
+        named = dict(name="壁灯", power=False, bound=True, target_handle="c"*64)
+        self.enterContext(patch.object(self.m, "absolute_binding", return_value=("identity", named)))
+        self.fresh = self.result | dict(observed_at=self.after["observed_at"], inference_ms=20)
+        self.score = self.enterContext(patch.object(self.m, "score_room", return_value=self.fresh))
         self.enterContext(patch.object(self.m, "read_status", return_value=self.after))
 
     def answer(self, model, ctx, policy, body):
@@ -83,9 +88,26 @@ class NativeReviewTests(unittest.TestCase):
         self.assertEqual(self.invoke(), "dispatch")
         args = self.dispatch.call_args
         self.assertEqual(args.args[2:4], ("msg", self.text))
-        self.assertIs(args.args[7], self.result)
+        self.assertIs(args.args[5], self.after)
+        self.assertIs(args.args[7], self.fresh)
+        self.score.assert_called_once_with(self.request, self.after, self.text)
         self.assertIs(args.args[8], True)
         self.assertTrue(args.kwargs["direct"])
+
+    def test_rejects_wrong_or_old_confirmation(self):
+        self.enable(mode="supervised")
+        for change in ({"action":"turn_off"}, {"target":"l1"}, {"observed_at":self.before["observed_at"]}):
+            self.score.return_value = self.fresh | change
+            self.invoke()
+        self.dispatch.assert_not_called()
+
+    def test_preview_also_requires_a_signable_sample(self):
+        self.enable()
+        stamp = (datetime.now(timezone.utc) - timedelta(seconds=3)).isoformat()
+        self.after["observed_at"] = self.fresh["observed_at"] = stamp
+        self.assertNotIn("彩排通过", self.invoke().result[0].content)
+        self.score.assert_called_once()
+        self.dispatch.assert_not_called()
 
     def test_changed_frame_changed_gate_or_cancel_stops(self):
         self.enable(mode="supervised")
