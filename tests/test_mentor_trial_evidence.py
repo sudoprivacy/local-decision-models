@@ -9,7 +9,7 @@ import pytest
 from ldm.mentor.nine_wire import LAMPS, run, synthetic_room
 from ldm.mentor.power_trial import ObservedSession, Snapshot
 from ldm.mentor.session import worker
-from ldm.mentor.trial_operator import verified_cycle, verified_native_cycles
+from ldm.mentor.trial_operator import verified_cycle, verified_daily_cycles, verified_native_cycles
 from ldm.mentor.trial_wire import observed_runner
 
 
@@ -110,6 +110,38 @@ def test_window_must_match_the_declared_lamps_and_consecutive_turns():
     for index in range(len(events)):
         assert not verified_native_cycles(events[:index] + events[index + 1 :], prior_seq=11, targets=names)
     assert not verified_native_cycles(events, prior_seq=12, targets=names)
+
+
+def test_ordinary_employee_rollout_requires_independent_inspections_and_no_trial():
+    entries = native_events()
+    start = dict(stage="inspect", mode="review", match=True, seq=11, baseline=True, online=13, all_off=True)
+    finish = start | {"seq": 23}
+    names = ("灯带1", "射灯")
+
+    def valid(before=start, after=finish):
+        return verified_daily_cycles(entries, before=before, after=after, targets=names)
+
+    assert not valid()
+    report = entries[-2]["result"]
+    report["profile_unchanged"] = True
+    assert not valid()
+    del report["window_closed"]
+    assert valid()
+    assert not verified_native_cycles(entries, prior_seq=11, targets=names)
+    for change in (
+        dict(mode="preview"),
+        dict(stage="configure"),
+        dict(match=False),
+        dict(baseline=False),
+        dict(online=12),
+        dict(all_off=False),
+        dict(seq=24),
+        dict(error="changed"),
+    ):
+        assert not valid(before=start | change)
+        assert not valid(after=finish | change)
+    entries[0]["result"]["costs"][0]["native_reused_room"] = 0
+    assert not valid()
 
 
 @pytest.mark.parametrize(

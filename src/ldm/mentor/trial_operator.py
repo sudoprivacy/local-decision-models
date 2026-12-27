@@ -95,6 +95,33 @@ def verified_native_cycles(events, *, prior_seq: int, targets: tuple[str, ...]) 
     output. Each pair must finish and return to baseline before the next begins.
     This is an evidence check only. It cannot grant permission or initiate a retry.
     """
+    return _cycles(events, prior_seq, targets, daily=False)
+
+
+def verified_daily_cycles(events, *, before, after, targets: tuple[str, ...]) -> bool:
+    """Check the same pinned review profile before and after normal employee turns.
+
+    The trusted operator checks the profile digest and absence of a trial file
+    on both inspections. No credential or device identity leaves the site.
+    """
+    for sample in (before, after):
+        if (
+            type(sample) is not dict
+            or "error" in sample
+            or sample.get("stage") != "inspect"
+            or sample.get("mode") != "review"
+            or sample.get("match") is not True
+            or sample.get("baseline") is not True
+            or sample.get("all_off") is not True
+            or type(sample.get("online")) is not int
+            or sample["online"] != 13
+            or type(sample.get("seq")) is not int
+        ):
+            return False
+    return _cycles(events, before["seq"], targets, daily=True) and after["seq"] == events[-2]["result"]["seq"]
+
+
+def _cycles(events, prior_seq, targets, *, daily):
     if (
         type(prior_seq) is not int
         or prior_seq < 0
@@ -134,7 +161,8 @@ def verified_native_cycles(events, *, prior_seq: int, targets: tuple[str, ...]) 
         and "logout_issue" not in summary
         and summary.get("stage") == "done"
         and summary.get("restored") is True
-        and summary.get("window_closed") is True
+        and summary.get("profile_unchanged" if daily else "window_closed") is True
+        and ("window_closed" if daily else "profile_unchanged") not in summary
         # The closing event is separate from the per-lamp write receipts.
         and summary.get("records") == []
         and type(summary.get("hardware_writes")) is int
