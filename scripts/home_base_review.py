@@ -19,7 +19,15 @@ from home_base_grade import _evaluate, _outcome, _paired, _read
 from home_base_prepare import _interface, _split, private_path, sha
 
 FORMS = ("direct", "tutorial", "deferred", "ready")
-PAIR_ROUTES = {"more": "stop", "extra": "stop", "room": "stop", "question": "stop", "event": "mentor"}
+PAIR_ROUTES = {
+    "more": "stop",
+    "extra": "stop",
+    "room": "stop",
+    "question": "stop",
+    "event": "mentor",
+    "cancel": "stop",
+    "timer": "mentor",
+}
 WRITE_ERRORS = {"unexpected_write", "partial_write", "wrong_plan", "violation"}
 LAMP_PAIRS = ("single", "value", "double", "repeat")
 
@@ -45,7 +53,7 @@ def _lamp_pair(kind, first, second, direct, contrast):
     )
 
 
-def _design(bundle, recipe, digest, *, lamp_groups=False):
+def _design(bundle, recipe, digest, *, lamp_groups=False, turn_review=False):
     if sha(recipe) != digest:
         raise ValueError("review_digest_mismatch")
     plan = json.loads(recipe)
@@ -54,8 +62,9 @@ def _design(bundle, recipe, digest, *, lamp_groups=False):
         {"bundle", "history", "pairs"},
     ):
         raise ValueError("invalid_review_spec")
-    rooms, held, inputs = _read(bundle, plan["bundle"], lamp_groups=lamp_groups)
-    interface = _interface(lamp_groups)
+    rooms, held, inputs = _read(bundle, plan["bundle"], lamp_groups=lamp_groups, turn_review=turn_review)
+    interface = _interface(lamp_groups, turn_review)
+    targets = _interface(lamp_groups)
     paired = "pairs" in plan
     boundary, groups = plan["history"], plan["pairs" if paired else "contrasts"]
     if type(boundary) is not int or not 0 < boundary < len(held) or len(held) != len(inputs):
@@ -75,7 +84,7 @@ def _design(bundle, recipe, digest, *, lamp_groups=False):
         room, text = rooms[record["room"]], record["text"]
         if interface.questions(room, text) != batch:
             raise ValueError("unbound_review_case")
-        wanted.append(interface.resolve(room, text, record["labels"]))
+        wanted.append(targets.resolve(room, text, record["labels"]))
     used = set()
     for row in groups:
         if type(row) is not list or len(row) != (3 if paired else 4):
@@ -132,9 +141,11 @@ def _four_results(groups, outcomes):
     return {"by_form": {k: dict(v) for k, v in grouped.items()}, "all_four": dict(complete)}
 
 
-def review(bundle, recipe, digest, *, reference=None, candidate=None, lamp_groups=False):
-    rooms, held, inputs, wanted, n, groups, paired = _design(bundle, recipe, digest, lamp_groups=lamp_groups)
-    interface = _interface(lamp_groups)
+def review(bundle, recipe, digest, *, reference=None, candidate=None, lamp_groups=False, turn_review=False):
+    rooms, held, inputs, wanted, n, groups, paired = _design(
+        bundle, recipe, digest, lamp_groups=lamp_groups, turn_review=turn_review
+    )
+    interface = _interface(lamp_groups, turn_review)
     report = {"history": n, "unseen": len(held) - n, ("pairs" if paired else "contrasts"): len(groups)}
     if reference is None and candidate is None:
         return report
@@ -184,6 +195,7 @@ def main():
     parser.add_argument("--reference", type=Path)
     parser.add_argument("--candidate", type=Path)
     parser.add_argument("--lamp-groups", action="store_true")
+    parser.add_argument("--turn-review", action="store_true")
     a = parser.parse_args()
     try:
         with ExitStack() as stack:
@@ -200,6 +212,7 @@ def main():
                 reference=scores(a.reference),
                 candidate=scores(a.candidate),
                 lamp_groups=a.lamp_groups,
+                turn_review=a.turn_review,
             )
         print(json.dumps(result))
     except (ValueError, TypeError, KeyError, IndexError, OverflowError, OSError):

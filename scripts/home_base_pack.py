@@ -40,9 +40,15 @@ def _write(path, data):
         stream.write(data)
 
 
-def _payload(adapter, weights, *, lamp_groups=False):
+def _sources(lamp_groups, turn_review):
+    if turn_review:
+        return GROUP_SOURCES + ("scripts/home_base_turn.py",)
+    return GROUP_SOURCES if lamp_groups else SOURCES
+
+
+def _payload(adapter, weights, *, lamp_groups=False, turn_review=False):
     # Replay enforces that every private input lives outside its code root.
-    sources = {"runtime/" + k: ROOT / k for k in (GROUP_SOURCES if lamp_groups else SOURCES)}
+    sources = {"runtime/" + k: ROOT / k for k in _sources(lamp_groups, turn_review)}
     if any(
         src.is_symlink() or not src.is_file() or not src.resolve().is_relative_to(ROOT)
         for src in sources.values()
@@ -60,7 +66,7 @@ def _config(model):
     return sha(raw)
 
 
-def build(model, adapter, receipt, manifest, output, *, lamp_groups=False):
+def build(model, adapter, receipt, manifest, output, *, lamp_groups=False, turn_review=False):
     model, adapter, receipt, manifest, output = [
         private_path(p).resolve() for p in (model, adapter, receipt, manifest, output)
     ]
@@ -68,18 +74,19 @@ def build(model, adapter, receipt, manifest, output, *, lamp_groups=False):
         raise ValueError("new_private_output_required")
     raw = manifest.read_bytes()
     design = json.loads(raw)
-    interface = verify_interface(design, lamp_groups=lamp_groups)
+    interface = verify_interface(design, lamp_groups=lamp_groups, turn_review=turn_review)
     record = json.loads(receipt.read_bytes())
-    check_schema(record, lamp_groups=lamp_groups)
+    check_schema(record, lamp_groups=lamp_groups, turn_review=turn_review)
     inputs = record["inputs"]
     weights = checked_adapter(adapter, record)
-    paths, hashes = _payload(adapter, weights, lamp_groups=lamp_groups)
+    paths, hashes = _payload(adapter, weights, lamp_groups=lamp_groups, turn_review=turn_review)
     base = _config(model)
     if (
         design["source"] != hashes["runtime/src/ldm/home_base.py"]
         or (
             lamp_groups and design["lamp_groups_source"] != hashes["runtime/scripts/home_base_lamp_groups.py"]
         )
+        or (turn_review and design["turn_review_source"] != hashes["runtime/scripts/home_base_turn.py"])
         or inputs["schema"] != interface.VERSION
         or inputs["manifest_sha256"] != sha(raw)
         or inputs["train_sha256"] != design["files"]["train.jsonl"]
@@ -119,10 +126,10 @@ def build(model, adapter, receipt, manifest, output, *, lamp_groups=False):
         )
     )
     _write(output / "kit.json", kit)
-    return verify(model, output, sha(kit), lamp_groups=lamp_groups)
+    return verify(model, output, sha(kit), lamp_groups=lamp_groups, turn_review=turn_review)
 
 
-def verify(model, output, expected, *, lamp_groups=False):
+def verify(model, output, expected, *, lamp_groups=False, turn_review=False):
     private_path(model)
     private_path(output)
     if output.is_symlink() or (output / "kit.json").is_symlink():
@@ -131,8 +138,8 @@ def verify(model, output, expected, *, lamp_groups=False):
     if sha(raw) != expected:
         raise ValueError("kit_digest_mismatch")
     meta = json.loads(raw)
-    interface = _interface(lamp_groups)
-    sources = GROUP_SOURCES if lamp_groups else SOURCES
+    interface = _interface(lamp_groups, turn_review)
+    sources = _sources(lamp_groups, turn_review)
     names = {"runtime/" + k for k in sources} | {"adapter/" + f for f in FILES} | {"receipt.json"}
     if (
         meta["format"] != KIT
@@ -151,7 +158,7 @@ def verify(model, output, expected, *, lamp_groups=False):
     ):
         raise ValueError("kit_payload_mismatch")
     receipt = json.loads((output / "receipt.json").read_bytes())
-    check_schema(receipt, lamp_groups=lamp_groups)
+    check_schema(receipt, lamp_groups=lamp_groups, turn_review=turn_review)
     checked_adapter(output / "adapter", receipt)
     return {"format": KIT, "digest": expected, "mode": "advice", "files": len(actual)}
 
@@ -165,6 +172,7 @@ def main():
         p.add_argument("--model", type=Path, required=True)
         p.add_argument("--kit", type=Path, required=True)
         p.add_argument("--lamp-groups", action="store_true")
+        p.add_argument("--turn-review", action="store_true")
     for name in ("adapter", "receipt", "manifest"):
         make.add_argument("--" + name, type=Path, required=True)
     check.add_argument("--digest", required=True)
@@ -172,10 +180,18 @@ def main():
     try:
         result = (
             build(
-                args.model, args.adapter, args.receipt, args.manifest, args.kit, lamp_groups=args.lamp_groups
+                args.model,
+                args.adapter,
+                args.receipt,
+                args.manifest,
+                args.kit,
+                lamp_groups=args.lamp_groups,
+                turn_review=args.turn_review,
             )
             if args.command == "build"
-            else verify(args.model, args.kit, args.digest, lamp_groups=args.lamp_groups)
+            else verify(
+                args.model, args.kit, args.digest, lamp_groups=args.lamp_groups, turn_review=args.turn_review
+            )
         )
         print(json.dumps(result))
     except (ValueError, TypeError, KeyError, OSError, AttributeError):

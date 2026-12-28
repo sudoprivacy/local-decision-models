@@ -53,27 +53,29 @@ def runtime(model, adapter, receipt):
     return score
 
 
-def _vocabulary(lamp_groups):
-    if lamp_groups is False:
+def _vocabulary(lamp_groups, turn_review=False):
+    if lamp_groups is False and turn_review is False:
         return None
+    if lamp_groups is not True or type(turn_review) is not bool:
+        raise ValueError("invalid_scope_mode")
     # The original lightweight kit intentionally omits the experimental modules.
     from home_base_prepare import _interface
 
-    return _interface(lamp_groups)
+    return _interface(lamp_groups, turn_review)
 
 
-def check_schema(receipt, *, lamp_groups=False):
+def check_schema(receipt, *, lamp_groups=False, turn_review=False):
     # Old minimal kits have no schema field. They always use the original vocabulary.
     if type(receipt) is not dict or type(receipt.get("inputs", {})) is not dict:
         raise ValueError("invalid_training_receipt")
-    group = _vocabulary(lamp_groups)
+    group = _vocabulary(lamp_groups, turn_review)
     expected = group.VERSION if group else VERSION
     saved = receipt.get("inputs", {}).get("schema", receipt.get("schema", VERSION))
     if saved != expected or receipt.get("schema", saved) != saved:
         raise ValueError("adapter_schema_mismatch")
 
 
-def replay(record, score, *, lamp_groups=False):
+def replay(record, score, *, lamp_groups=False, turn_review=False):
     if type(record) is not dict or not {"room", "snapshot", "text"} <= record.keys() <= {
         "room",
         "snapshot",
@@ -89,7 +91,7 @@ def replay(record, score, *, lamp_groups=False):
     names = record.get("registered_rooms", [])
     if type(names) is not list or ("registered_rooms" in record and not names):
         raise ValueError("invalid_site_rooms")
-    group = _vocabulary(lamp_groups)
+    group = _vocabulary(lamp_groups, turn_review)
     text = record["text"]
     if group:
         result, cost = group.infer(room, text, score)
@@ -100,6 +102,7 @@ def replay(record, score, *, lamp_groups=False):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--lamp-groups", action="store_true", help="Require a lamp exception adapter")
+    p.add_argument("--turn-review", action="store_true", help="Require a parallel whole-request adapter")
     for name in ("model", "adapter", "receipt", "input", "output"):
         p.add_argument("--" + name, required=True, type=Path)
     args = p.parse_args()
@@ -110,7 +113,7 @@ def main():
     os.environ["HF_HUB_OFFLINE"] = "1"
     os.environ["TRANSFORMERS_OFFLINE"] = "1"
     receipt = json.loads(args.receipt.read_bytes())
-    check_schema(receipt, lamp_groups=args.lamp_groups)
+    check_schema(receipt, lamp_groups=args.lamp_groups, turn_review=args.turn_review)
     score = runtime(args.model, args.adapter, receipt)
     n = 0
     with (
@@ -118,7 +121,9 @@ def main():
         open(args.output, "x", encoding="utf-8", opener=lambda p, f: os.open(p, f, 0o600)) as dst,
     ):
         for line in src:
-            result = replay(json.loads(line), score, lamp_groups=args.lamp_groups)
+            result = replay(
+                json.loads(line), score, lamp_groups=args.lamp_groups, turn_review=args.turn_review
+            )
             print(json.dumps(result, ensure_ascii=False), file=dst, flush=True)
             n += 1
     print(json.dumps({"proposals": n, "device_commands": 0}))

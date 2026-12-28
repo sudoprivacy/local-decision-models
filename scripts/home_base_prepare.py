@@ -60,9 +60,13 @@ def catalog(records):
     return rooms
 
 
-def _interface(lamp_groups):
-    if type(lamp_groups) is not bool:
+def _interface(lamp_groups, turn_review=False):
+    if type(lamp_groups) is not bool or type(turn_review) is not bool or (turn_review and not lamp_groups):
         raise ValueError("invalid_scope_mode")
+    if turn_review:
+        import home_base_turn
+
+        return home_base_turn
     if lamp_groups:
         import home_base_lamp_groups
 
@@ -70,13 +74,18 @@ def _interface(lamp_groups):
     return h
 
 
-def verify_interface(manifest, *, lamp_groups=False):
-    interface = _interface(lamp_groups)
+def verify_interface(manifest, *, lamp_groups=False, turn_review=False):
+    interface = _interface(lamp_groups, turn_review)
     if (
         manifest["version"] != interface.VERSION
         or manifest["source"] != sha(Path(h.__file__).read_bytes())
         or ("lamp_groups_source" in manifest) != lamp_groups
-        or (lamp_groups and manifest["lamp_groups_source"] != sha(Path(interface.__file__).read_bytes()))
+        or (
+            lamp_groups
+            and manifest["lamp_groups_source"] != sha(Path(_interface(True).__file__).read_bytes())
+        )
+        or ("turn_review_source" in manifest) != turn_review
+        or (turn_review and manifest["turn_review_source"] != sha(Path(interface.__file__).read_bytes()))
     ):
         raise ValueError("decision_code_changed")
     return interface
@@ -108,9 +117,9 @@ def _split(rooms, records, *, test=False, interface=h):
     return names, devices, texts
 
 
-def prepare(data, seed, *, deferred_supervision="all", lamp_groups=False):
-    interface = _interface(lamp_groups)
-    if deferred_supervision not in ("all", "route-only"):
+def prepare(data, seed, *, deferred_supervision="all", lamp_groups=False, turn_review=False):
+    interface = _interface(lamp_groups, turn_review)
+    if deferred_supervision not in ("all", "route-only") or (turn_review and deferred_supervision != "all"):
         raise ValueError("unknown_deferred_supervision")
     if type(data) is not dict or set(data) != {"rooms", "train", "held"} or type(seed) is not int:
         raise ValueError("invalid_experiment")
@@ -150,14 +159,22 @@ def prepare(data, seed, *, deferred_supervision="all", lamp_groups=False):
         files={name: sha(content) for name, content in files.items()},
     )
     if lamp_groups:
-        design["lamp_groups_source"] = sha(Path(interface.__file__).read_bytes())
+        design["lamp_groups_source"] = sha(Path(_interface(True).__file__).read_bytes())
+    if turn_review:
+        design["turn_review_source"] = sha(Path(interface.__file__).read_bytes())
     if deferred_supervision != "all":
         design.update(deferred_supervision=deferred_supervision, replaced_device_rows=replaced)
     return files, design
 
 
-def write_bundle(data, dest, seed, *, deferred_supervision="all", lamp_groups=False):
-    files, design = prepare(data, seed, deferred_supervision=deferred_supervision, lamp_groups=lamp_groups)
+def write_bundle(data, dest, seed, *, deferred_supervision="all", lamp_groups=False, turn_review=False):
+    files, design = prepare(
+        data,
+        seed,
+        deferred_supervision=deferred_supervision,
+        lamp_groups=lamp_groups,
+        turn_review=turn_review,
+    )
     private_path(dest).mkdir(mode=0o700)
     # The manifest is the completion marker. Never reuse an interrupted directory.
     for name, raw in [*files.items(), ("manifest.json", encoded(design))]:
@@ -172,6 +189,11 @@ def main():
     p.add_argument("--out", required=True, type=Path)
     p.add_argument("--seed", required=True, type=int)
     p.add_argument("--lamp-groups", action="store_true", help="Use the isolated lamp exception vocabulary")
+    p.add_argument(
+        "--turn-review",
+        action="store_true",
+        help="Train only the parallel intent and scope question (requires --lamp-groups)",
+    )
     p.add_argument("--deferred-supervision", choices=("all", "route-only"), default="all")
     args = p.parse_args()
     try:
@@ -184,6 +206,7 @@ def main():
                     args.seed,
                     deferred_supervision=args.deferred_supervision,
                     lamp_groups=args.lamp_groups,
+                    turn_review=args.turn_review,
                 )
             )
         )

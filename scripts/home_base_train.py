@@ -25,11 +25,11 @@ TIMEOUT_SECONDS = 1200
 PLUGIN = Path(__file__).with_name("home_swift_plugin.py").resolve()
 
 
-def training_data(manifest, manifest_sha, train, *, lamp_groups=False):
+def training_data(manifest, manifest_sha, train, *, lamp_groups=False, turn_review=False):
     if sha(manifest) != manifest_sha:
         raise ValueError("incorrect_manifest")
     m = json.loads(manifest)
-    verify_interface(m, lamp_groups=lamp_groups)
+    interface = verify_interface(m, lamp_groups=lamp_groups, turn_review=turn_review)
     if m["no_overlap"] is not True or m["files"]["train.jsonl"] != sha(train):
         raise ValueError("incorrect_training_input")
     rows = train.splitlines()
@@ -54,6 +54,10 @@ def training_data(manifest, manifest_sha, train, *, lamp_groups=False):
             or not 0 <= q["gold"] < len(q["options"])
         ):
             raise ValueError("incorrect_training_label")
+        if turn_review and (
+            "指定对象" in state or q != interface.review_question(state)["question"] | {"gold": q["gold"]}
+        ):
+            raise ValueError("incorrect_review_training_row")
     return len(rows) // ACCUMULATION
 
 
@@ -248,7 +252,13 @@ def run(args):
         setattr(args, key, private_path(getattr(args, key)).resolve())
     data = args.train.read_bytes()
     manifest = args.manifest.read_bytes()
-    steps = training_data(manifest, args.digest, data, lamp_groups=getattr(args, "lamp_groups", False))
+    steps = training_data(
+        manifest,
+        args.digest,
+        data,
+        lamp_groups=getattr(args, "lamp_groups", False),
+        turn_review=getattr(args, "turn_review", False),
+    )
     if json.loads((args.model / "config.json").read_bytes()).get("model_type") != "qwen3_5":
         raise ValueError("base_model_type")
     parent = checked_adapter(args.adapter, json.loads(args.receipt.read_bytes()))
@@ -302,6 +312,7 @@ def main():
     p.add_argument("--digest", required=True)
     p.add_argument("--check-only", action="store_true")
     p.add_argument("--lamp-groups", action="store_true")
+    p.add_argument("--turn-review", action="store_true")
     args = p.parse_args()
     try:
         print(json.dumps(run(args)))

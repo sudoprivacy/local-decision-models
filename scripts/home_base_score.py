@@ -10,8 +10,8 @@ from home_base_prepare import encoded, private_path, sha
 from home_base_replay import runtime
 
 
-def score_batch(batch, score):
-    if type(batch) is not list or not 1 <= len(batch) <= 3:
+def score_batch(batch, score, *, turn_review=False):
+    if type(turn_review) is not bool or type(batch) is not list or not 1 <= len(batch) - turn_review <= 3:
         raise ValueError("invalid_question_count")
     for row in batch:
         if (
@@ -29,6 +29,11 @@ def score_batch(batch, score):
             or len(row["codes"]) != len(row["question"]["options"])
         ):
             raise ValueError("invalid_unlabeled_question")
+    if turn_review:
+        from home_base_turn import review_question
+
+        if "指定对象" in batch[0]["state"] or batch[-1] != review_question(batch[0]["state"]):
+            raise ValueError("invalid_turn_review")
     raw = json.dumps(batch, sort_keys=True, ensure_ascii=False).encode()
     probs, ms = score([(row["state"], row["question"]) for row in batch])
     if raw != json.dumps(batch, sort_keys=True, ensure_ascii=False).encode():
@@ -53,6 +58,7 @@ def main():
     for name in ("model", "adapter", "receipt", "input", "output"):
         p.add_argument("--" + name, required=True, type=Path)
     p.add_argument("--input-digest", required=True)
+    p.add_argument("--turn-review", action="store_true")
     args = p.parse_args()
     for path in (args.model, args.adapter, args.receipt, args.input, args.output):
         private_path(path)
@@ -67,7 +73,7 @@ def main():
     score = runtime(args.model, args.adapter, json.loads(args.receipt.read_bytes()))
     with open(args.output, "xb", opener=lambda path, flags: os.open(path, flags, 0o600)) as out:
         for batch in batches:
-            out.write(encoded(score_batch(batch, score)) + b"\n")
+            out.write(encoded(score_batch(batch, score, turn_review=args.turn_review)) + b"\n")
     print(json.dumps({"batches": len(batches), "device_commands": 0}))
 
 
