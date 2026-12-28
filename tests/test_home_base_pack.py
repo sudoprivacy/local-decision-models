@@ -1,0 +1,166 @@
+"""Package invariants. Synthetic files here are never passed to a model."""
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+
+@pytest.fixture
+def kit(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    import home_base_pack as m
+
+    model, checkpoint = (tmp_path / n for n in ("nf4", "checkpoint"))
+    for folder in (model, checkpoint):
+        folder.mkdir()
+    (model / "config.json").write_bytes(m.encoded({"model_type": "qwen3_5"}))
+    for name in m.FILES:
+        (checkpoint / name).write_bytes(name.encode())
+    (checkpoint / "optimizer.pt").write_bytes(b"do not distribute")
+    manifest = tmp_path / "manifest.json"
+    manifest.write_bytes(
+        m.encoded(
+            dict(
+                version=m.h.VERSION,
+                source=m.digest(Path(m.h.__file__)),
+                no_overlap=True,
+                rows=8,
+                files={"train.jsonl": "4" * 64},
+            )
+        )
+    )
+    receipt = tmp_path / "training.json"
+    receipt.write_bytes(
+        m.encoded(
+            dict(
+                steps=2,
+                private="do not distribute",
+                candidate={k: m.digest(checkpoint / k) for k in m.FILES},
+                inputs=dict(
+                    schema=m.h.VERSION,
+                    manifest_sha256=m.digest(manifest),
+                    train_sha256="4" * 64,
+                    plugin_sha256=m.digest(m.ROOT / "scripts/home_swift_plugin.py"),
+                    accumulation=4,
+                    model_config_sha256=m.digest(model / "config.json"),
+                ),
+            )
+        )
+    )
+    return m, (model, checkpoint, receipt, manifest, tmp_path / "kit")
+
+
+def test_minimal_verified_kit(kit, monkeypatch, capsys):
+    m, args = kit
+    model, adapter, receipt, manifest, dest = args
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "pack",
+            "build",
+            "--model",
+            str(model),
+            "--adapter",
+            str(adapter),
+            "--receipt",
+            str(receipt),
+            "--manifest",
+            str(manifest),
+            "--kit",
+            str(dest),
+        ],
+    )
+    m.main()
+    report = json.loads(capsys.readouterr().out)
+    assert report["mode"] == "advice" and report["files"] == len(m.SOURCES) + len(m.FILES) + 2
+    assert m.verify(model, dest, report["digest"]) == report
+    assert set(json.loads((dest / "receipt.json").read_bytes())) == {"candidate"}
+    assert {x.name for x in (dest / "adapter").iterdir()} == set(m.FILES)
+    assert not (dest / "runtime/scripts/home_base_train.py").exists()
+    with pytest.raises(ValueError, match="new_private"):
+        m.build(*args)
+
+
+def test_packaged_entrypoint_accepts_own_private_artifacts(kit, tmp_path):
+    m, args = kit
+    model, _, _, _, dest = args
+    result = m.build(*args)
+    source, out = tmp_path / "in.jsonl", tmp_path / "out.jsonl"
+    device = {"label": "照度计", "product_type": 138, "state": {"illuminance_lux": 3}}
+    source.write_bytes(m.encoded(dict(room="合成", text="查照度计的光照", snapshot={"devices": [device]})))
+    # Isolate imports from the checkout and stub only GPU scoring.
+    probe = """
+import sys
+sys.path[:0] = ['runtime/src', 'runtime/scripts']
+import home_base_replay as app
+def load(model, adapter, receipt):
+    app.checked_adapter(adapter, receipt)
+    return lambda rows: ([[0, 0, 1, 0, 0], [0, 1, 0, 0, 0]], 1)
+app.runtime = load
+app.main()
+"""
+    cmd = [
+        sys.executable,
+        "-IB",
+        "-c",
+        probe,
+        "--model",
+        str(model),
+        "--adapter",
+        "adapter",
+        "--receipt",
+        "receipt.json",
+        "--input",
+        str(source),
+        "--output",
+        str(out),
+    ]
+    run = subprocess.run(cmd, cwd=dest, capture_output=True)
+    assert run.returncode == 0, run.stderr
+    assert json.loads(run.stdout) == {"proposals": 1, "device_commands": 0}
+    assert json.loads(out.read_bytes())["steps"] == [{"device": "照度计", "operation": "lux"}]
+    assert m.verify(model, dest, result["digest"]) == result
+
+
+@pytest.mark.parametrize("fault", ["model", "receipt", "source", "weights", "copy"])
+def test_inconsistent_kit_has_no_completion_marker(kit, fault, monkeypatch):
+    m, args = kit
+    model, adapter, receipt, manifest, dest = args
+    if fault == "model":
+        (model / "config.json").write_bytes(b'{"model_type":"qwen3_5","x":1}')
+    if fault == "weights":
+        (adapter / m.FILES[0]).write_bytes(b"modified")
+    if fault == "source":
+        manifest.write_bytes(b" " + manifest.read_bytes())
+    if fault == "receipt":
+        obj = json.loads(receipt.read_bytes())
+        obj["inputs"]["plugin_sha256"] = "1" * 64
+        receipt.write_bytes(m.encoded(obj))
+    if fault == "copy":
+        monkeypatch.setattr(m.shutil, "copyfileobj", lambda src, dst, n: dst.write(b"incomplete"))
+    with pytest.raises(ValueError):
+        m.build(*args)
+    assert not (dest / "kit.json").exists()
+
+
+@pytest.mark.parametrize("fault", ["extra", "missing", "changed", "config", "digest"])
+def test_refuse_changed_runtime(kit, fault):
+    m, args = kit
+    model, _, _, _, dest = args
+    digest = m.build(*args)["digest"]
+    if fault == "extra":
+        (dest / "another.bin").write_bytes(b"excess")
+    if fault == "missing":
+        (dest / "receipt.json").unlink()
+    if fault == "changed":
+        (dest / "runtime" / m.SOURCES[0]).write_bytes(b"modified")
+    if fault == "config":
+        (model / "config.json").write_bytes(b'{"model_type":"qwen3_5","x":2}')
+    if fault == "digest":
+        digest = "0" * 64
+    with pytest.raises(ValueError):
+        m.verify(model, dest, digest)

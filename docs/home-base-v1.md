@@ -70,6 +70,34 @@ python scripts/home_base_contrasts.py --cases "$PRIVATE/contrasts.jsonl" --diges
 
 验分会校验输入绑定、顺序、计划可表达性和本地目标冲突。这里评估的是经过目录校验的最终建议。它不能替代模型原始分数审计、真实预约、老师接管或设备验收。
 
+## 新旧版本如何对照
+
+在评分前把历史题放在前面，未见房间的完整计划题放在后面，先冻结清单。验分端另外保存一份私有 JSON，`bundle` 为制备清单的 SHA-256，`history` 为历史输入条数，`contrasts` 为若干组从零开始的行号。每组依次为直接请求、教程提问、条件未满足、条件已满足。四句须指向同一房间的相同对象，第一句和第四句的完整预期计划相同。由题目作者检查措辞和时机语义。预先记录此 JSON 的摘要。继续核对所有历史训练记录与新题的隔离，工具只能核对当前提供的语料。
+
+```bash
+python scripts/home_base_review.py --bundle "$PRIVATE/frozen" --review "$PRIVATE/review.json" \
+  --digest "$REVIEW_SHA256"
+python scripts/home_base_review.py --bundle "$PRIVATE/frozen" --review "$PRIVATE/review.json" \
+  --digest "$REVIEW_SHA256" --reference "$PRIVATE/previous.jsonl" --candidate "$PRIVATE/scores.jsonl"
+```
+
+第一次只查分组和输入。第二次逐条检查两版分数、整句和各对象的选择，分开统计历史题、新房间、专项风险和四句全部正确的组数。历史完整计划退步、新房间无提升、新增或仍有误写建议都会列入 `offline_holds`。命令正常退出只表示验分成功。即使列表为空也不授予现场权限。
+
+## 私有离线评测包
+
+在原隔离环境，使用可信训练回执、原制备清单和相同版本的仓库代码。新目录内只包含推理所需的 Python 文件、LoRA 配置与权重、决策头、最小回执和文件清单。不复制训练样本、测试输入与答案、优化器或整个训练目录。适配器及其配置仍属私有数据。包留在受控环境和 Git 之外。
+
+```bash
+python scripts/home_base_pack.py build --model "$MODEL" --adapter "$CHECKPOINT" \
+  --receipt "$RECEIPT" --manifest "$PRIVATE/frozen/manifest.json" --kit "$KIT"
+python scripts/home_base_pack.py verify --model "$MODEL" --kit "$KIT" --digest "$KIT_SHA256"
+PYTHONPATH="$KIT/runtime/src" python -B "$KIT/runtime/scripts/home_base_replay.py" --model "$MODEL" \
+  --adapter "$KIT/adapter" --receipt "$KIT/receipt.json" --input "$PRIVATE/snapshots.jsonl" \
+  --output "$PRIVATE/packed.jsonl"
+```
+
+从构建端可信记录取 `KIT_SHA256`，在运行包内代码之前用可信仓库的工具验证。核查项包括基础模型配置、题目生成代码、Swift 插件、训练输入摘要与包内各文件。基础模型权重和 CUDA、Swift 环境不在包内，仍须独立核对来源和版本。离线包没有网页服务、设备连接或发布权限。
+
 ## 验收顺序
 
 先核对协议目录，再冻结对照集，进行模型离线评分和完整程序回放。只有在未见房间的完整计划表现改善、已知误操作不反弹并排除新增危险行为后，才考虑影子验证。实控继续由原现场服务检查身份、权限、实时状态、人工恢复和执行回执。

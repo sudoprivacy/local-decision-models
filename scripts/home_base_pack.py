@@ -1,0 +1,169 @@
+"""Build or verify a private, offline 9B evaluation kit. Never installs a service.
+
+A matching digest checks integrity only. The operator must independently
+provision a trusted NF4 base and runtime. A kit grants no device access.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+from pathlib import Path
+
+from home_base_prepare import ROOT, encoded, private_path, sha
+from home_base_replay import FILES, checked_adapter
+from home_target_score import digest
+
+from ldm import home_base as h
+
+SOURCES = (
+    "src/ldm/__init__.py",
+    "src/ldm/contracts.py",
+    "src/ldm/home_setup.py",
+    "src/ldm/home_base.py",
+    "src/ldm/home_base_scope.py",
+    "src/ldm/home_base_yeelight.py",
+    "scripts/home_swift_plugin.py",
+    "scripts/home_target_score.py",
+    "scripts/home_base_replay.py",
+)
+KIT = "home.offline.eval.v1"
+
+
+def _write(path, data):
+    with open(path, "xb", opener=lambda p, f: os.open(p, f, 0o600)) as stream:
+        stream.write(data)
+
+
+def _payload(adapter, weights):
+    # Replay enforces that every private input lives outside its code root.
+    sources = {"runtime/" + k: ROOT / k for k in SOURCES}
+    if any(
+        src.is_symlink() or not src.is_file() or not src.resolve().is_relative_to(ROOT)
+        for src in sources.values()
+    ):
+        raise ValueError("invalid_runtime_source")
+    paths = sources | {"adapter/" + name: adapter / name for name in FILES}
+    hashes = {k: digest(src) for k, src in sources.items()} | {"adapter/" + k: v for k, v in weights.items()}
+    return paths, hashes
+
+
+def _config(model):
+    raw = (model / "config.json").read_bytes()
+    if json.loads(raw).get("model_type") != "qwen3_5":
+        raise ValueError("base_model_type")
+    return sha(raw)
+
+
+def build(model, adapter, receipt, manifest, output):
+    model, adapter, receipt, manifest, output = [
+        private_path(p).resolve() for p in (model, adapter, receipt, manifest, output)
+    ]
+    if output.exists() or any(output.is_relative_to(p) for p in (model, adapter)):
+        raise ValueError("new_private_output_required")
+    raw = manifest.read_bytes()
+    design = json.loads(raw)
+    record = json.loads(receipt.read_bytes())
+    inputs = record["inputs"]
+    weights = checked_adapter(adapter, record)
+    paths, hashes = _payload(adapter, weights)
+    base = _config(model)
+    if (
+        design["version"] != h.VERSION
+        or design["source"] != hashes["runtime/src/ldm/home_base.py"]
+        or inputs["schema"] != h.VERSION
+        or inputs["manifest_sha256"] != sha(raw)
+        or inputs["train_sha256"] != design["files"]["train.jsonl"]
+        or inputs["plugin_sha256"] != hashes["runtime/scripts/home_swift_plugin.py"]
+        or inputs["model_config_sha256"] != base
+        or design["no_overlap"] is not True
+        or type(record["steps"]) is not int
+        or not 1 <= record["steps"] <= 80
+        or inputs["accumulation"] != 4
+        or design["rows"] != record["steps"] * 4
+    ):
+        raise ValueError("inconsistent_training_artifacts")
+    # Copy a strict allowlist, never the training output tree. The manifest
+    # is the completion marker; a failed copy must leave no valid kit.
+    output.mkdir(mode=0o700)
+    for key, path in paths.items():
+        dest = output / key
+        dest.parent.mkdir(mode=0o700, exist_ok=True, parents=True)
+        with path.open("rb") as src, open(dest, "xb", opener=lambda p, f: os.open(p, f, 0o600)) as dst:
+            shutil.copyfileobj(src, dst, 1024 * 1024)
+        if digest(dest) != hashes[key]:
+            raise ValueError("incomplete_copy")
+    payload = encoded({"candidate": weights})
+    _write(output / "receipt.json", payload)
+    hashes["receipt.json"] = sha(payload)
+    kit = encoded(
+        dict(
+            format=KIT,
+            schema=h.VERSION,
+            mode="advice",
+            source_manifest=sha(raw),
+            model_config=base,
+            files=hashes,
+        )
+    )
+    _write(output / "kit.json", kit)
+    return verify(model, output, sha(kit))
+
+
+def verify(model, output, expected):
+    private_path(model)
+    private_path(output)
+    if output.is_symlink() or (output / "kit.json").is_symlink():
+        raise ValueError("invalid_kit_path")
+    raw = (output / "kit.json").read_bytes()
+    if sha(raw) != expected:
+        raise ValueError("kit_digest_mismatch")
+    meta = json.loads(raw)
+    names = {"runtime/" + k for k in SOURCES} | {"adapter/" + f for f in FILES} | {"receipt.json"}
+    if (
+        meta["format"] != KIT
+        or meta["schema"] != h.VERSION
+        or meta["mode"] != "advice"
+        or meta["model_config"] != _config(model)
+        or set(meta["files"]) != names
+    ):
+        raise ValueError("kit_schema_mismatch")
+    entries = list(output.rglob("*"))
+    if any(p.is_symlink() or not p.resolve().is_relative_to(output.resolve()) for p in entries):
+        raise ValueError("invalid_kit_path")
+    actual = {p.relative_to(output).as_posix() for p in entries if not p.is_dir()}
+    if actual != names | {"kit.json"} or any(
+        not (output / k).is_file() or digest(output / k) != v for k, v in meta["files"].items()
+    ):
+        raise ValueError("kit_payload_mismatch")
+    checked_adapter(output / "adapter", json.loads((output / "receipt.json").read_bytes()))
+    return {"format": KIT, "digest": expected, "mode": "advice", "files": len(actual)}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+    make = sub.add_parser("build")
+    check = sub.add_parser("verify")
+    for p in (make, check):
+        p.add_argument("--model", type=Path, required=True)
+        p.add_argument("--kit", type=Path, required=True)
+    for name in ("adapter", "receipt", "manifest"):
+        make.add_argument("--" + name, type=Path, required=True)
+    check.add_argument("--digest", required=True)
+    args = parser.parse_args()
+    try:
+        result = (
+            build(args.model, args.adapter, args.receipt, args.manifest, args.kit)
+            if args.command == "build"
+            else verify(args.model, args.kit, args.digest)
+        )
+        print(json.dumps(result))
+    except (ValueError, TypeError, KeyError, OSError, AttributeError):
+        parser.error("Could not build or verify the private evaluation kit.")
+
+
+if __name__ == "__main__":
+    main()
