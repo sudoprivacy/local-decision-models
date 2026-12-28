@@ -51,6 +51,40 @@ def test_padding_and_batch_order_do_not_change_scores(m):
         model.predict(rows)
 
 
+def test_numeric_roles_are_distinct_without_rebinding_devices(m):
+    import home_base_role_numbers as numbers
+
+    def text(n):
+        return f"关顶灯10，开顶灯1，撤销第{n}项"
+
+    old = m.roles.encode(ROOM, text("1"))
+    assert old == m.roles.encode(ROOM, text("2"))
+    first = numbers.encode(ROOM, text("1"))
+    second = numbers.encode(ROOM, text("2"))
+    assert first != second
+    assert first == numbers.encode(ROOM, text("１")) == numbers.encode(ROOM, text("一"))
+    assert second == numbers.encode(ROOM, text("２")) == numbers.encode(ROOM, text("二"))
+    assert old.sequence.offsets == first.sequence.offsets == second.sequence.offsets
+    for i, name in ((first.first, "顶灯10"), (first.second, "顶灯1")):
+        lo, hi = first.sequence.offsets[i]
+        assert text("1")[lo:hi] == name
+        assert first.sequence.symbols[i] == old.sequence.symbols[i]
+    model = m.roles.RoleHead(("一", "二")).eval()
+    assert len(numbers.predict(model, [first, second])) == 2
+    with pytest.raises(ValueError, match="unrepresented_numeric_role"):
+        numbers.predict(m.roles.RoleHead(("一",)).eval(), [first, second])
+
+
+def test_multidigit_values_are_not_rewritten_or_reinterpreted(m):
+    import home_base_role_numbers as numbers
+
+    text = "把顶灯1调到４０%，顶灯10保持"
+    row = numbers.encode(ROOM, text)
+    i = row.sequence.offsets.index((text.index("４"), text.index("４") + 1))
+    assert row.sequence.symbols[i : i + 2] == ("四", "零")
+    assert "".join(text[lo:hi] for lo, hi in row.sequence.offsets) == text
+
+
 @pytest.mark.parametrize(
     "bad", [(1, 0, 0), (0, 0, 0, True), (float("nan"), 0, 0, 0), (0.9, 0.3, 0, 0), (-0.1, 0.6, 0.1, 0.4)]
 )
