@@ -452,7 +452,21 @@ def compare_pair(snapshot, result, goals):
     for name, (op, value) in goals.items():
         change = {"on": "打开", "off": "关闭", "preserve": "保持不变", "bright": f"亮度调到 {value}%"}[op]
         parts.append(name + change)
-    return "待核对的方案是" + "，".join(parts) + "。整组执行条件尚未满足，两盏灯均未操作。"
+    summary = "待核对的方案是" + "，".join(parts) + "。两盏灯均未操作。"
+    operations = {op for op, _ in goals.values()}
+    if len(goals) == 2 and "bright" in operations and operations & {"on", "off"}:
+        name = next(n for n, (op, _) in goals.items() if op == "bright")
+        row, = (d for d in snapshot["devices"] if d["product_type"] == 3 and d["display_name"] == name)
+        note = "目前不能把调亮度和另一盏灯的开关一起执行，请分开发送。"
+        if row.get("online") is True and row["state"].get("power") is False:
+            note += f"刚才读到{name}关着，调亮度前需要先开灯。"
+        return summary + note
+    if (operations == {"on", "preserve"} and result.get("action") == "clarify"
+            and result.get("power_confirmation_required") is True):
+        name = next(n for n, (op, _) in goals.items() if op == "on")
+        if result.get("target") == labels[name]:
+            return summary + f"未能确认现在要打开{name}。如果只想开这盏灯，请单独发送「打开{name}」。"
+    return summary + "整组执行条件尚未满足。"
 
 
 def review_scope(model, context, policy, text, snapshot, timings, *, group=None, unchanged=None):

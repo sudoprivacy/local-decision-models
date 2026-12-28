@@ -189,6 +189,17 @@ class NativeReviewTests(unittest.TestCase):
         self.post.assert_called_once()
         self.dispatch.assert_called_once()
 
+    def test_daily_second_score_reuses_the_validated_schema_but_not_the_reading(self):
+        self.setup_daily()
+        self.result["room_model_format"] = "lamp_goals"
+        self.fresh["room_model_format"] = "lamp_goals"
+        self.assertEqual(self.regular(), "dispatch")
+        self.score.assert_called_once_with(self.request, self.after, self.text, reviewed_format="lamp_goals")
+        for fmt in ("v4", None, "scenes/lamp_goals"):
+            self.fresh["room_model_format"] = fmt
+            self.assertIn("没有发送", self.regular().result[0].content)
+        self.dispatch.assert_called_once()
+
     def test_daily_preview_never_dispatches(self):
         self.setup_daily("preview")
         self.assertIn("彩排通过", self.regular().result[0].content)
@@ -470,6 +481,32 @@ class NativeReviewTests(unittest.TestCase):
         self.assertEqual(self.post.call_count, 5)
         self.dispatch.assert_not_called()
         self.score.assert_not_called()
+
+    def test_mixed_brightness_reports_both_unexecuted_and_distinguishes_a_dark_lamp(self):
+        run = self.pair_fixture()
+        self.text = "把壁灯调到40%，关吊灯"
+        self.goals["壁灯"] = dict(op="bright", value=40)
+        for power in (False, True):
+            self.before["devices"][0]["state"]["power"] = power
+            reply = run(dict(action="dim"))
+            self.assertIn("壁灯亮度调到 40%，吊灯关闭", reply)
+            self.assertIn("两盏灯均未操作", reply)
+            self.assertIn("请分开发送", reply)
+            self.assertEqual("壁灯关着" in reply, not power)
+        self.dispatch.assert_not_called()
+
+    def test_named_confirmation_message_cannot_change_the_reviewed_goal(self):
+        run = self.pair_fixture()
+        self.text = "点亮壁灯，吊灯不用动"
+        self.goals["吊灯"] = dict(op="preserve", value=None)
+        clarify = dict(action="clarify", power_confirmation_required=True)
+        result = run(clarify)
+        self.assertIn("两盏灯均未操作", result)
+        self.assertIn("单独发送「打开壁灯」", result)
+        self.assertNotIn("单独发送", run(clarify | dict(target="l1")))
+        self.assertNotIn("单独发送", run(dict(action="clarify")))
+        self.score.assert_not_called()
+        self.dispatch.assert_not_called()
 
     def test_pair_read_can_show_a_disagreement_but_cannot_write(self):
         run = self.pair_fixture()

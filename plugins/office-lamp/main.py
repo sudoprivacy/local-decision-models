@@ -4084,11 +4084,16 @@ def native_review_turn(request, context, policy, text, message, history, snapsho
         # Live requests still require a complete abstention for a canonical confirmation.
         confirm = (("打开" if goal else "关闭") + name) if abstained or study else text
         check = {k: v for k, v in options.items() if k != "catalog"}
+        # The first device-only vote already established this provider's schema.
+        # Re-read and re-score, but do not negotiate another protocol or reuse a scene turn.
+        if daily and result.get("room_model_format") == "lamp_goals":
+            check["reviewed_format"] = "lamp_goals"
         fresh = timed_call(timings, "native_confirmation_ms", score_room, request, again, confirm, **check)
         current_row, = (d for d in again["devices"] if d["label"] == row["label"])
         if (fresh.get("observed_at") != again["observed_at"] or fresh.get("target") != current_row["label"]
                 or fresh.get("action") != action or fresh.get("executed") is not False
                 or fresh.get("mode") != "advice" or fresh.get("model") != "home-decision-9b"
+                or ("reviewed_format" in check and fresh.get("room_model_format") != check["reviewed_format"])
                 or any(k in fresh for k in ("room_kelvin", "room_brightness", "same_lamp_open", "members"))
                 or native.active_profile(policy, daily=daily) != window or _load_binding() != policy
                 or (daily and (fresh.get("request_purpose") or not _baseline_enabled(policy)))
