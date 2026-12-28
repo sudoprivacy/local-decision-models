@@ -455,14 +455,18 @@ def compare_pair(snapshot, result, goals):
     return "待核对的方案是" + "，".join(parts) + "。整组执行条件尚未满足，两盏灯均未操作。"
 
 
-def review_scope(model, context, policy, text, snapshot, timings, *, group=None):
-    """Only a veto. A positive vote cannot resolve an abstention or create a group."""
+def review_scope(model, context, policy, text, snapshot, timings, *, group=None, unchanged=None):
+    """Veto only. Never turn an abstention or a state observation into a write."""
+    if unchanged is not None and group is not None:
+        raise ValueError("conflicting scope checks")
     reply, _ = _request(model, context, policy, text, snapshot, timings, independent=True)
-    if group is None:
+    if group is None and unchanged is None:
         return
-    name, goal = group
+    name, goal = unchanged if unchanged is not None else group
     vote = reply["review"]
     if (type(vote) is not dict or vote.get("power") is not goal or vote != {"target": name, "power": goal}):
+        if unchanged is not None:
+            raise Declined("未能核实你说的灯和目标状态。请说明房间、灯名和要做的操作。本次没有发送设备指令，也没有创建预约。")
         raise Declined("当前方案只包含一盏灯，无法核实整句要求。本次没有发送设备指令，请分开说。")
 
 

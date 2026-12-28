@@ -4289,8 +4289,9 @@ def _pair_review(request, context, policy, text, history, snapshot, result, timi
         return chat_reply("无法核实两盏灯的完整方案，本次没有发送设备指令。", history_read=True)
 
 
-def _scope_refusal(request, context, policy, text, message, history, snapshot, result, timings, *, group=None):
-    """Explain a room abstention or veto a one-member group. Never choose an operation."""
+def _scope_refusal(request, context, policy, text, message, history, snapshot, result, timings, *,
+                   group=None, unchanged=None):
+    """Check the scope before claiming a local match, even if no write is needed."""
     from . import native_review as native
 
     try:
@@ -4298,9 +4299,10 @@ def _scope_refusal(request, context, policy, text, message, history, snapshot, r
         if profile is None or message.startswith("cron:"):
             return None
         named = [name for name in profile["targets"] if name in text]
-        if not named:
+        if not named and unchanged is None:
             return None
         if (len(named) != 1 or (group and group[0] != named[0])
+                or (unchanged is not None and unchanged[0] != named[0])
                 or result.get("request_purpose") or result.get("observed_at") != snapshot["observed_at"]
                 or result.get("mode") != "advice" or result.get("executed") is not False
                 or result.get("model") != "home-decision-9b" or not _baseline_enabled(policy)
@@ -4309,16 +4311,28 @@ def _scope_refusal(request, context, policy, text, message, history, snapshot, r
                 or set(native.lamps(snapshot)) != set(profile["targets"])
                 or getattr(getattr(getattr(request, "runtime", None), "control", None), "drain_requested", False)):
             raise ValueError("scope cannot be checked")
-        native.review_scope(request.model, context, policy, text, snapshot, timings, group=group)
-        if group and (not room_sample_current(snapshot) or native.active_profile(policy, daily=True) != profile
-                      or _load_binding() != policy or not registered_model(request, policy)):
+        native.review_scope(request.model, context, policy, text, snapshot, timings, group=group, unchanged=unchanged)
+        if (group or unchanged is not None) and (
+                not room_sample_current(snapshot) or native.active_profile(policy, daily=True) != profile
+                or _load_binding() != policy or not registered_model(request, policy)):
             raise ValueError("scope changed during review")
     except native.Declined as refusal:
         return chat_reply(str(refusal), history_read=True)
     except Exception:
+        if unchanged is not None:
+            return chat_reply("无法核实房间和灯具，暂不能确认灯的状态。本次没有发送设备指令，也没有创建预约。", history_read=True)
         if group:
             return chat_reply("无法核实整条指令的设备范围，本次没有发送设备指令。", history_read=True)
     return None
+
+
+def _hold_reply(policy, snapshot, text):
+    note = "本次保持设备现状，没有发送设备指令，也没有创建预约。"
+    if policy.get("scene_booking") and any(
+            row.get("product_type") == 3 and row.get("display_name") and row["display_name"] in text
+            for row in snapshot["devices"]):
+        note += "当前只能预约已登记的场景，暂不支持单灯倒计时。"
+    return chat_reply(note, history_read=True)
 
 
 def _route_room(request, policy, text, message, history, with_history, timings, phases, started, booking_context,
@@ -4364,7 +4378,7 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
         except (APIError, http.client.HTTPException, KeyError, TypeError, ValueError, OSError):
             return chat_reply(snapshot)
         if purpose == ("hold", "hold"):
-            return chat_reply("已收到暂缓请求，本次没有发送设备指令。", history_read=True)
+            return chat_reply(snapshot + "本次操作已暂缓，没有发送设备指令，也没有创建预约。", history_read=True)
         if purpose == ("help", "help"):
             return chat_reply("可以询问设备状态，或点名设备并说明希望的变化。" + snapshot, history_read=True)
         if purpose == ("text", "text"):
@@ -4546,9 +4560,10 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
             if (action == "hold" and not independent_request and policy.get("scene_booking")
                     and office_booking.pending_reply(history)):
                 return chat_reply("这笔待补时间的预约已暂缓，已有定时任务保持原样。", history_read=True)
+            if action == "hold":
+                return _hold_reply(policy, snapshot, text)
             replies = {
                 "text_request": "我理解你在处理文字。这个设备助手支持查询和控制，本次没有改动设备。",
-                "hold": "已保持设备现状。",
                 "future_rule": "你要求设置以后的自动操作。当前助手尚未支持创建这条规则。",
             }
             return chat_reply(replies[action], history_read=True)
@@ -4694,7 +4709,7 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
         if row["product_type"] == 6 and action == "unavailable":
             return chat_reply("请先核对窗帘是否在线、已校准并停止移动。", history_read=True)
         if action == "hold":
-            return chat_reply(f"已暂缓本次对{row.get('display_name') or target}的调整。", history_read=True)
+            return _hold_reply(policy, snapshot, text)
         if action == "explain":
             return chat_reply(adjustment_help(row, result.get("about_action")), history_read=True)
         if (action == "clarify" and result.get("power_confirmation_required") is True
@@ -4720,6 +4735,11 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
             name = row.get("display_name") or target
             power = row["state"].get("power")
             observed = snapshot["observed_at"]
+            if with_history and not message.startswith("cron:"):
+                note = _scope_refusal(request, booking_context, policy, text, message, history, snapshot, result,
+                                      timings, unchanged=(name, power))
+                if note is not None:
+                    return note
             if row["online"] is not True or type(power) is not bool or not room_sample_current(snapshot):
                 return chat_reply(f"住宅模型选择保持{name}的状态。当前开关状态未核实，本次没有写入。"
                                   f"网关采样时间 {observed}。", history_read=True)

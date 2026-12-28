@@ -265,8 +265,14 @@ class NativeReviewTests(unittest.TestCase):
                                      time.perf_counter(), NS())
         self.assertEqual(run(dict(action="list_devices", target="room"), "现在有哪些设备"), "inventory")
         legacy.assert_called_once()
-        self.assertIn("保持", run(dict(action="keep")).result[0].content)
         self.post.assert_not_called()
+        # Room says keep while the independent goal is on and the sensor says off.
+        note = run(dict(action="keep")).result[0].content
+        self.assertIn("未能核实", note)
+        self.assertNotIn("当前关闭", note)
+        self.post.assert_called_once()
+        self.dispatch.assert_not_called()
+        self.post.reset_mock()
         self.assertEqual(run({}), "dispatch")
         self.post.assert_called_once()
         self.edits = {"review": None}
@@ -296,13 +302,12 @@ class NativeReviewTests(unittest.TestCase):
         self.score.assert_not_called()
         self.dispatch.assert_not_called()
 
-    def test_explanation_cannot_resolve_an_abstention_or_offer_a_partial_group(self):
+    def room_without_writes(self):
         from employee_test import lamp_review
         self.policy.update(room_batch_control=True, room_named_lamp_control=True)
         self.file.write_text(json.dumps(self.policy))
         self.gate["binding"] = hashlib.sha256(self.native.encode(self.policy)).hexdigest()
         self.setup_daily()
-        self.text = "打开壁灯和烘干机"
         m = self.m
         for obj, attr, value in (
             (m, "first_room_read", (self.before, None)), (m, "current_room_history", ({}, None)),
@@ -315,6 +320,86 @@ class NativeReviewTests(unittest.TestCase):
             with patch.object(m, "score_initial_room", return_value=self.result | result):
                 return m._route_room(self.request, self.policy, self.text, message, [], True, {}, {},
                                      time.perf_counter(), NS()).result[0].content
+        return run, lookup
+
+    def test_keep_only_reports_the_matching_room_lamp_and_verified_power(self):
+        run, lookup = self.room_without_writes()
+        keep = dict(action="keep")
+        self.text = "关闭隔壁那间的壁灯"
+        self.edits = dict(review=None, evidence=dict(source="independent_review", reason="unknown_location"))
+        note = run(keep)
+        self.assertIn("位置", note)
+        self.assertNotIn("当前关闭", note)
+        self.text = "请把壁灯关了吧"
+        self.edits = dict(review=dict(target="壁灯", power=False))
+        self.assertIn("壁灯当前关闭", run(keep))
+        self.before["devices"][0]["state"]["power"] = True
+        self.text = "打开壁灯"
+        self.edits = {}
+        self.assertIn("壁灯当前开启", run(keep))
+        for edit in (dict(review=None), dict(review=dict(target="壁灯",power=1)),
+                     dict(review=dict(target="吊灯",power=True)), dict(review=dict(target="壁灯",power=False)),
+                     dict(binding="old"), dict(executed=True), dict(observed_at="old")):
+            self.edits = edit
+            content = run(keep)
+            self.assertIn("没有发送设备指令", content)
+            self.assertNotIn("网关读到", content)
+        self.post.side_effect = TimeoutError()
+        self.assertIn("无法核实", run(keep))
+        self.post.reset_mock()
+        for text in ("打开吊灯", "两盏都开"):
+            self.text = text
+            self.assertIn("无法核实", run(keep))
+        self.post.assert_not_called()
+        self.text = "打开壁灯和吊灯"
+        self.assertIn("无法核实", run(keep))
+        self.post.assert_called_once()
+        self.assertIs(json.loads(self.post.call_args.args[-1])["pair_only"], True)
+        self.assertTrue(all("offer" not in call.kwargs for call in lookup.call_args_list))
+        self.dispatch.assert_not_called()
+
+    def test_keep_rechecks_profile_after_the_vote(self):
+        run, _ = self.room_without_writes()
+        self.text = "关闭壁灯"
+        self.edits = dict(review=dict(target="壁灯", power=False))
+        def removed(*args):
+            self.profile.unlink()
+            return self.independent(*args)
+        self.post.side_effect = removed
+        self.assertIn("无法核实", run(dict(action="keep")))
+        self.post.assert_called_once()
+        self.dispatch.assert_not_called()
+
+    def test_unbooked_hold_reports_no_timer_for_targeted_and_untargeted_results(self):
+        run, lookup = self.room_without_writes()
+        self.text = "等20秒帮我开射灯"
+        for target in (None, "l3"):
+            content = run(dict(action="hold", target=target))
+            self.assertIn("没有创建预约", content)
+            self.assertIn("暂不支持单灯倒计时", content)
+        self.text = "先别操作了"
+        self.assertNotIn("单灯倒计时", run(dict(action="hold", target=None)))
+        self.assertTrue(all("offer" not in call.kwargs for call in lookup.call_args_list))
+        self.post.assert_not_called()
+        self.dispatch.assert_not_called()
+
+    def test_hold_without_room_observation_reports_read_failure_and_no_booking(self):
+        run, _ = self.room_without_writes()
+        self.text = "等20秒帮我开射灯"
+        self.m.first_room_read.return_value = ("当前灯态未知。", None)
+        hold = dict(mode="advice", model="home-decision-9b", executed=False, inference_ms=9,
+                    purpose="hold", operation="hold")
+        with patch.object(self.m, "scoped_advice", return_value=hold):
+            note = run({})
+        self.assertIn("当前灯态未知", note)
+        self.assertIn("没有创建预约", note)
+        self.assertNotIn("已收到暂缓", note)
+        self.post.assert_not_called()
+        self.dispatch.assert_not_called()
+
+    def test_explanation_cannot_resolve_an_abstention_or_offer_a_partial_group(self):
+        run, lookup = self.room_without_writes()
+        self.text = "打开壁灯和烘干机"
         group = dict(target="group", group="全部壁灯", members=["l0"])
         self.edits = dict(review=None, evidence=dict(source="independent_review", reason="additional_device", span=[5,8]))
         for row in (dict(action="clarify", target=None), dict(action="clarify", target="clarify"), group):
