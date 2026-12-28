@@ -29,6 +29,7 @@ def test_office_zip_cli_selects_only_the_browser_client(tmp_path):
     with ZipFile(path) as bundle:
         assert sorted(bundle.namelist()) == ["main.py", "plugin.yaml", "protocol.py"]
         assert bundle.read("plugin.yaml").startswith(b"id: mentor-office-preview\n")
+        assert "version: 0.1.1" in bundle.read("plugin.yaml").decode()
         for name in bundle.namelist():
             assert bundle.read(name) == (PLUGIN / name).read_text(encoding="utf8").encode()
 
@@ -179,6 +180,10 @@ def test_browser_protocol_roundtrip_is_text_only(monkeypatch, client, change):
     else:
         text = client.preview(nine, ctx, "mentor", REQUEST["text"])
         assert "打开灯带1" in text and "未操作设备，未创建预约" in text
+        assert text.startswith("**合成房间 · 仅预览**")
+        assert text.count("办公室设备助手") == 1
+        assert text.endswith("每次试用都从同一组模拟灯态开始。要控制实物，请在左侧选择「办公室设备助手」。")
+        assert "http" not in text
     assert seen == ["nine", "power_check"]
 
 

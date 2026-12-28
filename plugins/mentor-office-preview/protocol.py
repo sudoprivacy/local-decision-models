@@ -79,4 +79,8 @@ def preview(model, context, mentor_ref, text):
         or not answer["message"].endswith("未操作设备，未创建预约。")
     ):
         raise ValueError("wrong preview receipt")
-    return answer["message"]
+    # Keep the original receipt and the distinction visible in the employee UI.
+    # Never forward a trial message to the separate control conversation.
+    return (
+        answer["message"] + "\n\n每次试用都从同一组模拟灯态开始。要控制实物，请在左侧选择「办公室设备助手」。"
+    )

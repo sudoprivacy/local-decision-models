@@ -1,6 +1,6 @@
 id: mentor-office-preview
-version: 0.1.0
+version: 0.1.1
 name: 住宅方案试用
-description: 合成房间中的本地模型方案预览。不会操作设备或创建预约。
+description: 仅预览模拟房间的灯光方案。要控制实物，请选「办公室设备助手」。
 kind: hook
 entry: main.py
