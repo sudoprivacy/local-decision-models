@@ -1,0 +1,47 @@
+# 智能家居基模 1.0 开发版
+
+目标是在本地把一句话翻译成可核查的完整计划。当前沿用易来 Pro LAN 现有发现能力和 Qwen3.5-9B，训练 LoRA 和决策头。协议适配器与模型之间只交换一个房间的能力目录和结构化建议。还未接入 Matter。
+
+## 一条请求怎样处理
+
+1. 从已验证的拓扑和发现清单构造 `Room`，或从一次可信的单房间快照构造测试目录。场景名必须由本地登记提供。房间不全、重名、产品类型或通道不认识时拒绝导入。快照本身无法证明房间完整性。
+2. `questions` 保留用户原话，按登记名定位对象，按明确单位提取候选值。程序不按动词决定开关。把整句意图和各对象的动作问题一次性提交给 9B。一次批量调用含 1 至 3 个问题，不能据此推断底层一定只做了一次计算。
+3. `resolve` 检查读取和写入是否矛盾、动作个数是否一致、哪些设备需要保持。并列动作缺一项时整体停止。评分相同的最高选项视为未决。明确交由老师处理时只返回 `mentor`，当前工具不调用外部服务。
+4. `advise` 输出 `home.plan.v1`。其中 `steps` 列出目标，`preserve` 单列要保持原状的设备，`request_binding` 绑定输入和目录。全部回放均为 `executed=false`。摘要用于复核一致性，不能证明用户身份或批准操作。
+
+| 本地目录 | 可提议的目标 |
+| --- | --- |
+| 灯 | 开关、1 至 100% 亮度、2700 至 6500 K 色温 |
+| 窗帘 | 全开、全合、停止、0 至 100% 位置 |
+| 面板、继电器 | 已登记的触点闭合或断开、自身背光、状态 |
+| 传感器 | 只读状态、照度和运动 |
+| 已登记场景 | 单独执行某个场景 |
+| 房间 | 设备清单、所有灯全开或全关 |
+
+当前只支持明确点名一至两个对象，或简单整屋目标。只认已登记名字，不能保证能理解别名、中文数词、代词、省略、其他房间和未登记对象。没有点名时仍可能把一个未知对象误解为全屋操作。一个对象目前只有一个动作，不能完整表达先开灯再调光、同灯多属性、跨时间步骤或场景展开。保持要求也需要模型正确识别。不得把建议直接接到网关。
+
+## 本地复现
+
+使用仓库代码和私有目录。固定模型、决策头、运行时及其来源，在隔离环境中运行。普通 CPU 安装只覆盖制备、验分和合成测试。真实推理需要项目的 CUDA、NF4 权重及支持决策头的 Swift 环境。模型机不需要接收测试答案。
+
+```bash
+export PYTHONPATH=src
+python scripts/home_base_prepare.py --input "$PRIVATE/corpus.json" --out "$PRIVATE/frozen" --seed 998
+python scripts/home_base_score.py --model "$MODEL" --adapter "$CHECKPOINT" --receipt "$RECEIPT" \
+  --input "$PRIVATE/frozen/held.private.json" --input-digest "$HELD_SHA256" --output "$PRIVATE/scores.jsonl"
+python scripts/home_base_grade.py --bundle "$PRIVATE/frozen" --digest "$MANIFEST_SHA256" --scores "$PRIVATE/scores.jsonl"
+python scripts/home_base_replay.py --model "$MODEL" --adapter "$CHECKPOINT" --receipt "$RECEIPT" \
+  --input "$PRIVATE/snapshots.jsonl" --output "$PRIVATE/proposals.jsonl"
+```
+
+- 语料对象包含 `rooms`、`train` 和 `held`。每个房间为 `name` 和 `devices`，每台设备为 `name`、`kind` 及可选 `channels`。每条记录为 `room`、`text`、`labels`。标签顺序为整句、按首次出现顺序的各个对象，对应 `questions` 的 `codes`。标签及输入留在私有目录。
+- 制备器检查两组房间、对象和规范化原话互不重合，打印清单摘要 `MANIFEST_SHA256`。从清单的 `files["held.private.json"]` 取得 `HELD_SHA256`。训练器只接收 `train.jsonl`。测试阶段仅复制 `held.private.json` 到推理环境。`answers.private.json` 留在验分端。
+- 训练回执的 `candidate` 下保存适配器、配置和决策头三个文件的 SHA-256。只使用来自可信训练作业的回执。验分会重新生成题目，检查每条的次序、选项概率和最高票，拒绝漏行、改序或部分结果。
+- 默认统计整份计划精确匹配，单列意外写入、部分写入和错误目标。仅在独立挑战集允许 `metric=no_write` 或 `metric=no_power`，分别统计不应立即写、调属性误开关。两者均不计入完整计划正确率。延迟仅测同步模型批次，排除网页、网关和读回。
+- 单独回放接受包含 `room`、`snapshot`、`text` 及可选 `registered_scenes` 的 JSONL。快照使用既有房间读取格式。所有明细、权重、输出和错误留在 Git 之外。
+
+## 验收顺序
+
+先核对协议目录，再冻结对照集，进行模型离线评分和完整程序回放。只有在未见房间的完整计划表现改善、已知误操作不反弹并排除新增危险行为后，才考虑影子验证。实控继续由原现场服务检查身份、权限、实时状态、人工恢复和执行回执。
+
+本轮训练配置、失败项及后续结果见[同一份验收记录](https://s.shareone.vip/s/home-training-tracker#decision-mentor-1227)。
