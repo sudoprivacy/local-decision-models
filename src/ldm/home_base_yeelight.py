@@ -4,7 +4,8 @@ The model gets only one logical room. Bindings, gateway credentials, raw reading
 and decisions about writes remain at the existing site authority.
 """
 
-from .home_base import VERSION, Device, Room, digest, infer
+from .home_base import VERSION, Decision, Device, Room, digest, infer
+from .home_base_scope import target_conflict
 from .home_setup import room_setup
 
 _PRODUCT = {3: "lamp", 6: "curtain", 7: "relay", 13: "panel", 138: "sensor"}
@@ -89,9 +90,19 @@ def _step(name, choice):
     return fields
 
 
-def advise(room, text, score_rows):
+def advise_profile(profile, topology, room_id, text, score_rows, *, registered_scenes=()):
+    """Keep other room names on the site, outside the model request."""
+    room = from_profile(profile, topology, room_id, registered_scenes=registered_scenes)
+    names = tuple(row["name"] for row in profile["collections"]["rooms"])
+    return advise(room, text, score_rows, registered_rooms=names)
+
+
+def advise(room, text, score_rows, *, registered_rooms=()):
     """No write credentials or dispatch callback. 'write' means requested intent only."""
     result, cost = infer(room, text, score_rows)
+    reason = target_conflict(room, text, result, registered_rooms)
+    if reason:
+        result = Decision("stop")
     return dict(
         schema=VERSION,
         mode="advice",
@@ -101,4 +112,5 @@ def advise(room, text, score_rows):
         steps=[_step(*step) for step in result.steps],
         preserve=list(result.preserve),
         inference_ms=cost,
+        **({"abstained": reason} if reason else {}),
     )

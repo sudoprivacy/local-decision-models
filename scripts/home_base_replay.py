@@ -1,6 +1,6 @@
 """Run a private, local smart-home candidate against stored room observations.
 
-Read JSONL records {room, snapshot, text[, registered_scenes]}. The file is
+Read JSONL records {room, snapshot, text[, registered_scenes, registered_rooms]}. The file is
 an offline export, never a gateway endpoint. Output contains private proposals.
 Use PYTHONPATH=src in the pinned 9B runtime. No networking or write transport.
 """
@@ -58,13 +58,17 @@ def replay(record, score):
         "snapshot",
         "text",
         "registered_scenes",
+        "registered_rooms",
     }:
         raise ValueError("invalid_private_input")
     scenes = record.get("registered_scenes", [])
     if type(scenes) is not list:
         raise ValueError("invalid_scene_registry")
     room = from_snapshot(record["room"], record["snapshot"], registered_scenes=tuple(scenes))
-    return advise(room, record["text"], score)
+    names = record.get("registered_rooms", [])
+    if type(names) is not list or ("registered_rooms" in record and not names):
+        raise ValueError("invalid_site_rooms")
+    return advise(room, record["text"], score, registered_rooms=tuple(names))
 
 
 def main():
