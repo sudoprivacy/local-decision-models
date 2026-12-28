@@ -42,15 +42,15 @@ def _study_source(src, field, text):
     return src.replace(original, replacement, 1)
 
 
-def build(destination, *, pair_study=False, stability_study=False):
-    if pair_study and stability_study:
+def build(destination, *, pair_study=False, stability_study=False, state_study=False):
+    if sum((pair_study, stability_study, state_study)) > 1:
         raise ValueError("multiple_studies")
     changes = {}
     if pair_study:
         changes["PROMPT"] = (
             Path(__file__).with_name("mentor_pair_study.txt").read_text(encoding="utf8").strip()
         )
-    if stability_study:
+    if stability_study or state_study:
         changes = tomllib.loads(
             Path(__file__).with_name("mentor_pair_stability.toml").read_text(encoding="utf8")
         )
@@ -58,8 +58,15 @@ def build(destination, *, pair_study=False, stability_study=False):
             raise ValueError("invalid_study_fields")
     base = Path(__file__).resolve().parents[1] / "src" / "ldm" / "mentor"
     files = {"__main__.py": ENTRY}
+    if state_study:
+        files["mentor/pair_state.py"] = (base / "pair_state.py").read_text(encoding="utf8").encode("utf8")
     for name in FILES:
         src = (base / f"{name}.py").read_text(encoding="utf8")
+        if state_study and name == "native_power":
+            original = "from .pair_review import evaluate_complete"
+            if src.count(original) != 1:
+                raise ValueError("missing_pair_entry")
+            src = src.replace(original, "from .pair_state import evaluate_complete")
         if name == "pair_coverage":
             for field, text in changes.items():
                 src = _study_source(src, field, text)
@@ -87,5 +94,10 @@ if __name__ == "__main__":
         action="store_true",
         help="Compare effect, speech and companion reviews in isolation",
     )
+    study.add_argument(
+        "--state-study",
+        action="store_true",
+        help="Also require an independent check of explicit requests to leave a lamp alone",
+    )
     args = parser.parse_args()
-    print(build(args.destination, pair_study=args.pair_study, stability_study=args.stability_study))
+    print(build(**vars(args)))
