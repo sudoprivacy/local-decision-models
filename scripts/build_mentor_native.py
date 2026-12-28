@@ -42,8 +42,16 @@ def _study_source(src, field, text):
     return src.replace(original, replacement, 1)
 
 
-def build(destination, *, pair_study=False, stability_study=False, state_study=False, office_preview=False):
-    if sum((pair_study, stability_study, state_study, office_preview)) > 1:
+def build(
+    destination,
+    *,
+    pair_study=False,
+    stability_study=False,
+    state_study=False,
+    office_preview=False,
+    preview_state_study=False,
+):
+    if sum((pair_study, stability_study, state_study, office_preview, preview_state_study)) > 1:
         raise ValueError("multiple_studies")
     changes = {}
     if pair_study:
@@ -58,11 +66,21 @@ def build(destination, *, pair_study=False, stability_study=False, state_study=F
             raise ValueError("invalid_study_fields")
     base = Path(__file__).resolve().parents[1] / "src" / "ldm" / "mentor"
     files = {"__main__.py": ENTRY}
-    if office_preview:
+    if office_preview or preview_state_study:
         files["__main__.py"] = ENTRY.replace(b"mentor.native_power", b"mentor.office_preview")
         for module in ("office_preview", "web"):
             source = (base / f"{module}.py").read_text(encoding="utf8")
+            if preview_state_study and module == "office_preview":
+                anchor = "    message = web.render"
+                if source.count(anchor) != 1:
+                    raise ValueError("missing_preview_entry")
+                hook = '    from .preview_state import wrap\n    probe = wrap(request["text"], probe)\n'
+                source = source.replace(anchor, hook + anchor)
             files[f"mentor/{module}.py"] = source.encode("utf8")
+    if preview_state_study:
+        files["mentor/preview_state.py"] = (
+            (base / "preview_state.py").read_text(encoding="utf8").encode("utf8")
+        )
     if state_study:
         files["mentor/pair_state.py"] = (base / "pair_state.py").read_text(encoding="utf8").encode("utf8")
     for name in FILES:
@@ -89,6 +107,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("destination", type=Path)
     study = parser.add_mutually_exclusive_group()
+    study.add_argument(
+        "--preview-state-study",
+        action="store_true",
+        help="Offline comparison of final states, device aliases and the requested effects in synthetic previews",
+    )
     study.add_argument(
         "--office-preview",
         action="store_true",

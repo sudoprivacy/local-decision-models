@@ -26,6 +26,12 @@
 
 构建时分别运行 `python scripts/build_mentor_preview.py --office client.zip` 和 `python scripts/build_mentor_native.py --office-preview worker.pyz`。客户端归档只含 main.py、protocol.py、plugin.yaml，核对清单中的插件名再上传。使用现有员工和 9B 模型创建专用助手与对话，在 MossWork 运行目录单独保存 `mentor-office-preview.private.json`，其中 mode 为 `synthetic-only`，actor、agent、thread 为本次登记的用户、助手和对话标识，mentor 为已登记的本地 30B 模型引用。凭据保留在原模型服务设置。先关闭试用助手的设备插件，再用插件管理给该助手启用预览，给原助手关闭预览。核对两个助手各自实际启用的插件。所有真实登记资料留在现场。
 
+### 预览中区分最终灯态与保持要求
+
+双灯口语仍可能漏掉动作、房间或附带要求。在 DGX 隔离运行办公室试用包，逐条核对预览文字，31 条有意选取的操作难题只完整答对 14 条。五条网页试例用于验证入口和具体行为，不能据此推算日常正确率。
+
+可用 `python scripts/build_mentor_native.py --preview-state-study study.pyz` 构建离线对照包。只送模拟请求。9B 先看原话，两盏灯的预览再分别按原名和代号提取要求，同时检查是否还能满足其他效果。保留原有单灯复核。指定最终亮灭的 8 条从 2 条提升到 7 条，另留的 13 条操作却从 7 条降到 6 条，耗时也上升了。该实验还没有验证双灯查询，不能用于发布。完整对照见[训练追踪页](home-training-tracker.html#decision-mentor-1227)。
+
 ### 此前的实控复核
 
 此前 DGX 启用复核包 `3cb3fb60`。隔离服务的 16 个测试通过。上线后从办公室机器加载在用插件，调用 `native_review.pair_goals`，每次使用新鲜灯态，经原模型入口取得答复。
