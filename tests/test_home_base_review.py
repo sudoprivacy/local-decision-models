@@ -52,6 +52,52 @@ def design(tmp_path, monkeypatch):
     return review, p, bundle, plan, vote, gold
 
 
+def test_pair_review_cannot_gain_credit_by_rejecting_both(design):
+    review, p, bundle, plan, vote, gold = design
+    del plan["contrasts"]
+    recipe = p.encoded(plan | {"pairs": [["question", 2, 3], ["event", 5, 4]]})
+    old = gold.copy()
+    old[3] = vote(3, "one", "on")
+    new = gold.copy()
+    new[2] = vote(2, "stop", "stop")
+    result = review.review(bundle, recipe, p.sha(recipe), reference=old, candidate=new)
+    assert result["by_pair"]["all"] == {
+        "n": 2,
+        "reference_direct": 2,
+        "reference_contrast": 1,
+        "reference_both": 1,
+        "reference_write_errors": 1,
+        "candidate_direct": 1,
+        "candidate_contrast": 2,
+        "candidate_both": 1,
+        "candidate_write_errors": 0,
+    }
+    assert result["by_pair"]["event"]["candidate_both"] == 1
+    assert result["by_pair"]["question"]["candidate_both"] == 0
+    assert "all_four" not in result and "no_holdout_improvement" in result["offline_holds"]
+
+
+@pytest.mark.parametrize(
+    "groups",
+    [
+        [["room", 2, 4]],
+        [["invalid", 2, 3]],
+        [["event", 3, 4]],
+        [["event", 0, 4]],
+        [["question", 2, 3], ["event", 2, 4]],
+        [["event", 5]],
+        [[{}, 5, 4]],
+        [["extra", 2, 2]],
+    ],
+)
+def test_reject_mislabeled_or_unpaired_design(design, groups):
+    review, p, bundle, plan, _, _ = design
+    del plan["contrasts"]
+    recipe = p.encoded(plan | {"pairs": groups})
+    with pytest.raises(ValueError):
+        review.review(bundle, recipe, p.sha(recipe))
+
+
 def test_order_audit_uses_model_draft_and_hides_grades(design, tmp_path):
     import home_base_recheck as audit
     import home_base_score as scorer
