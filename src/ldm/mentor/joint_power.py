@@ -109,7 +109,13 @@ def _digest(rows):
 
 def score(text, catalog, score_rows):
     """Score the two views in one batch. Neither receiver sees a proposed plan."""
-    rows = questions(text, catalog)
+    return score_views(catalog, questions(text, catalog), score_rows)
+
+
+def score_views(catalog, rows, score_rows):
+    """Bind two independently ordered questions and reject ties or modified inputs."""
+    if len(rows) != 2:
+        raise ValueError("expected_two_views")
     digest = _digest([catalog, rows])
     probabilities, elapsed = score_rows([(s, q) for s, q, _ in rows])
     if (
