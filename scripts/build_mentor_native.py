@@ -42,8 +42,8 @@ def _study_source(src, field, text):
     return src.replace(original, replacement, 1)
 
 
-def build(destination, *, pair_study=False, stability_study=False, state_study=False):
-    if sum((pair_study, stability_study, state_study)) > 1:
+def build(destination, *, pair_study=False, stability_study=False, state_study=False, office_preview=False):
+    if sum((pair_study, stability_study, state_study, office_preview)) > 1:
         raise ValueError("multiple_studies")
     changes = {}
     if pair_study:
@@ -58,6 +58,11 @@ def build(destination, *, pair_study=False, stability_study=False, state_study=F
             raise ValueError("invalid_study_fields")
     base = Path(__file__).resolve().parents[1] / "src" / "ldm" / "mentor"
     files = {"__main__.py": ENTRY}
+    if office_preview:
+        files["__main__.py"] = ENTRY.replace(b"mentor.native_power", b"mentor.office_preview")
+        for module in ("office_preview", "web"):
+            source = (base / f"{module}.py").read_text(encoding="utf8")
+            files[f"mentor/{module}.py"] = source.encode("utf8")
     if state_study:
         files["mentor/pair_state.py"] = (base / "pair_state.py").read_text(encoding="utf8").encode("utf8")
     for name in FILES:
@@ -84,6 +89,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("destination", type=Path)
     study = parser.add_mutually_exclusive_group()
+    study.add_argument(
+        "--office-preview",
+        action="store_true",
+        help="Serve the synthetic preview alongside the unchanged office model checks",
+    )
     study.add_argument(
         "--pair-study",
         action="store_true",

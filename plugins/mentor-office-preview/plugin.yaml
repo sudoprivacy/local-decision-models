@@ -1,0 +1,6 @@
+id: mentor-office-preview
+version: 0.1.0
+name: 住宅方案试用
+description: 合成房间中的本地模型方案预览。不会操作设备或创建预约。
+kind: hook
+entry: main.py

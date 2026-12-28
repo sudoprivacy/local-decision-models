@@ -19,9 +19,12 @@ MODULES = (
 )
 
 
-def build(destination, *, projected=False, trial=False):
-    if trial and projected:
+def build(destination, *, projected=False, trial=False, office=False):
+    if sum((trial, projected, office)) > 1:
         raise ValueError("incompatible_plugins")
+    if office:
+        directory = ROOT / "plugins/mentor-office-preview"
+        return _archive(destination, {n: directory / n for n in ("main.py", "plugin.yaml", "protocol.py")})
     if trial:
         files = {
             name: ROOT / "plugins/mentor-trial" / name for name in ("main.py", "plugin.yaml", "bridge.py")
@@ -52,5 +55,6 @@ if __name__ == "__main__":
         "--projected", action="store_true", help="Build the separate synthetic-only comparison plugin"
     )
     modes.add_argument("--trial", action="store_true", help="Build just the supervised one-turn interface")
+    modes.add_argument("--office", action="store_true", help="Build the office synthetic-room client only")
     args = parser.parse_args()
-    build(args.destination, projected=args.projected, trial=args.trial)
+    build(**vars(args))
