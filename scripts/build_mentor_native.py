@@ -51,6 +51,7 @@ def build(
     office_preview=False,
     preview_state_study=False,
     preview_level_study=False,
+    office_joint_preview=False,
 ):
     variants = (
         pair_study,
@@ -59,6 +60,7 @@ def build(
         office_preview,
         preview_state_study,
         preview_level_study,
+        office_joint_preview,
     )
     if sum(variants) > 1:
         raise ValueError("multiple_studies")
@@ -73,7 +75,8 @@ def build(
         if set(changes) != {"PROMPT", "SPEECH", "OTHER_LAMP"}:
             raise ValueError("invalid_study_fields")
     files = {"__main__.py": ENTRY}
-    if office_preview or preview_state_study or preview_level_study:
+    level_preview = preview_level_study or office_joint_preview
+    if office_preview or preview_state_study or level_preview:
         files["__main__.py"] = ENTRY.replace(b"mentor.native_power", b"mentor.office_preview")
         files["mentor/pair_prompts.toml"] = (base / "pair_prompts.toml").read_text(encoding="utf8").encode()
         for module in ("office_preview", "web", "preview_checks", "pair_state"):
@@ -84,7 +87,7 @@ def build(
                     raise ValueError("missing_preview_entry")
                 hook = '    from .preview_state import wrap\n    probe = wrap(request["text"], probe)\n'
                 source = source.replace(anchor, hook + anchor)
-            if preview_level_study and module == "office_preview":
+            if level_preview and module == "office_preview":
                 anchor = '    message = web.render(_verified(request["text"], probe))'
                 if source.count(anchor) != 1:
                     raise ValueError("missing_level_entry")
@@ -96,8 +99,20 @@ def build(
                 )
                 source = source.replace(anchor, hook)
             files[f"mentor/{module}.py"] = source.encode("utf8")
-    if preview_level_study:
-        files["mentor/preview_levels.py"] = (base / "preview_levels.py").read_text(encoding="utf8").encode()
+    if level_preview:
+        source = (base / "preview_levels.py").read_text(encoding="utf8")
+        if office_joint_preview:
+            # Keep the comparison arm byte-identical. Only the planner behind the
+            # synthetic scene and purpose checks changes in the joint worker.
+            anchor = 'result["计划"] = _plan(text, exchange, ctx, complete, roles)'
+            if source.count(anchor) != 1:
+                raise ValueError("missing_joint_entry")
+            hook = (
+                "from .preview_joint import plan\n"
+                '                result["计划"] = plan(text, exchange, ctx, complete, roles)'
+            )
+            source = source.replace(anchor, hook)
+        files["mentor/preview_levels.py"] = source.encode("utf8")
     if preview_state_study:
         files["mentor/preview_state.py"] = (
             (base / "preview_state.py").read_text(encoding="utf8").encode("utf8")
@@ -115,6 +130,8 @@ def build(
             for field, text in changes.items():
                 src = _study_source(src, field, text)
         files[f"mentor/{name}.py"] = src.encode("utf8")
+    if office_joint_preview:
+        files["mentor/preview_joint.py"] = (base / "preview_joint.py").read_text(encoding="utf8").encode()
     with ZipFile(destination, "x") as bundle:
         for name, content in files.items():
             item = ZipInfo(name)
@@ -128,6 +145,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("destination", type=Path)
     study = parser.add_mutually_exclusive_group()
+    study.add_argument(
+        "--office-joint-preview",
+        action="store_true",
+        help="Office synthetic preview with joint brightness plans and independent checks",
+    )
     study.add_argument(
         "--preview-level-study",
         action="store_true",
