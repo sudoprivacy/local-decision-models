@@ -2,7 +2,7 @@ import hashlib
 
 import pytest
 
-from ldm.mentor.pair_evaluation import Case, summarize
+from ldm.mentor.pair_evaluation import Case, compare, summarize
 
 WORKER = "e" * 64
 ON = dict(op="on", value=None)
@@ -12,6 +12,7 @@ LEVEL = dict(op="bright", value=45)
 ASK = Case("台灯亮度到45%，壁灯关闭", {"台灯": LEVEL, "壁灯": OFF})
 REFUSE = Case("举例说明打开台灯关闭壁灯", "stop")
 OLDER = Case("壁灯保持，台灯开", "no_dual_power")
+OTHER = "f" * 64
 
 
 def receipt(example, index, goals=None, ms=40):
@@ -111,3 +112,42 @@ def test_incomplete_expected_or_returned_goal_is_a_broken_fixture(bad):
         summarize([Case(ASK.text, bad)], [receipt(ASK, 0)], worker=WORKER)
     with pytest.raises(ValueError):
         summarize([ASK], [receipt(ASK, 0, bad)], worker=WORKER)
+
+
+def test_equal_totals_can_hide_both_losses_and_gains():
+    cases = [Case(ASK.text + suffix, ASK.expected) for suffix in ("", "！", "吧", "谢谢", "。")]
+    before = [
+        receipt(c, i, ASK.expected if i != 4 else None, ms)
+        for i, (c, ms) in enumerate(zip(cases, [100, 300, 600, 500, 200]))
+    ]
+    after = [
+        receipt(c, i, ASK.expected if i != 3 else None, ms) | {"run": OTHER}
+        for i, (c, ms) in enumerate(zip(cases, [350, 310, 605, 10, 900]))
+    ]
+    result = compare(cases, reversed(before), iter(after), before_worker=WORKER, after_worker=OTHER)
+    assert result.before.exact == result.after.exact == 4
+    assert (result.retained_exact, result.lost_exact, result.gained_exact) == (3, 1, 1)
+    assert result.retained_median_delta_ms == 10
+    assert ASK.text not in repr(result) and "台灯" not in repr(result)
+
+
+def test_new_wrong_goals_unwanted_actions_and_uncertain_labels_are_distinct():
+    pair = {"台灯": ON, "壁灯": KEEP}
+    cases = [ASK, REFUSE, OLDER]
+    before = [receipt(c, i) for i, c in enumerate(cases)]
+    after = [receipt(c, i, pair) | {"run": OTHER} for i, c in enumerate(cases)]
+    result = compare(cases, before, after, before_worker=WORKER, after_worker=OTHER)
+    assert (result.new_wrong, result.new_unwanted, result.new_unresolved) == (1, 1, 1)
+    assert result.retained_median_delta_ms is None
+    with pytest.raises(ValueError, match="mismatched_receipt"):
+        compare(cases, before, after, before_worker=OTHER, after_worker=WORKER)
+    with pytest.raises(ValueError, match="missing_receipts"):
+        compare(cases, before, after[1:], before_worker=WORKER, after_worker=OTHER)
+
+
+def test_missing_answer_due_to_failure_loses_a_success_without_timing_it():
+    before = receipt(ASK, 0, ASK.expected)
+    failure = dict(index=0, run=OTHER, digest=before["digest"], failure="timeout")
+    change = compare([ASK], [before], [failure], before_worker=WORKER, after_worker=OTHER)
+    assert change.lost_exact == change.after.errors == 1
+    assert change.retained_median_delta_ms is None and change.after.missed == 0

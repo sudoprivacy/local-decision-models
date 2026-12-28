@@ -301,3 +301,28 @@ def test_package_repeatable_and_isolated(tmp_path):
     )
     assert json.loads(test.stdout) == {"error": "unavailable"}
     assert not test.stderr
+
+
+def test_pair_study_is_opt_in_reproducible_and_changes_one_constant(tmp_path):
+    import ast
+
+    script = Path(__file__).parents[1] / "scripts/build_mentor_native.py"
+    build = runpy.run_path(str(script))["build"]
+    before, study, after = (tmp_path / name for name in ("a.pyz", "study.pyz", "b.pyz"))
+    original = build(before)
+    trial = build(study, pair_study=True)
+    assert trial != original and build(after) == original
+    assert build(tmp_path / "again.pyz", pair_study=True) == trial
+    module = "mentor/pair_coverage.py"
+    with zipfile.ZipFile(before) as baseline, zipfile.ZipFile(study) as candidate:
+        assert candidate.namelist() == baseline.namelist()
+        assert [n for n in baseline.namelist() if candidate.read(n) != baseline.read(n)] == [module]
+        raw = baseline.read(module).decode("utf8")
+        tested = candidate.read(module).decode("utf8")
+        target = script.with_name("mentor_pair_study.txt").read_text(encoding="utf8").strip()
+        assert raw == (script.parents[1] / "src/ldm" / module).read_text(encoding="utf8")
+        tree = ast.parse(raw)
+        for node in tree.body:
+            if isinstance(node, ast.Assign) and node.targets[0].id == "PROMPT":
+                node.value = ast.Constant(target)
+        assert ast.dump(tree) == ast.dump(ast.parse(tested))
