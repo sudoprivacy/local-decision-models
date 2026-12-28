@@ -110,6 +110,9 @@ def format_plan(result, handshake_ms):
         body = {
             "local_only": "这条请求需要留在本地，未交给其他模型。",
             "unsupported_projection": "暂时无法可靠区分目标和参数。",
+            "invalid_amount": "未能核对时长或亮度值。请用一个明确的时长或百分比重试。",
+            "duration_unsupported": "当前预览只支持等一段时间再开关灯，暂不支持分时操作或到时自动恢复。",
+            "unverified_timing": "未能确认整句话是否要求在同一个时间点操作。本次已停止。",
             "no_explicit_target": "请明确指定合成房间里的灯。",
             "unverified_plan": "动作、时间或目标未通过复核，已停止。",
             "future_vs_now": "9B 判断为以后执行，本地复核却给出了立即操作的步骤。时间要求不一致，已停止。",
@@ -121,7 +124,7 @@ def format_plan(result, handshake_ms):
             "unknown_location": "无法确认你指的是当前房间的灯。请说明是哪间房、哪盏灯。",
             "extra_effect": "只列出灯的开关或亮度可能会漏掉其他要求。请说明还要控制什么设备、效果或时间条件。",
             "uncertain_keep": "另一盏灯要保持原样，还是要它最后亮着或关着？请明确它的目标状态。",
-            "unconfirmed_roles": "未能逐一确认哪些灯要开关、哪些要保持不动。请说明每盏灯的操作。",
+            "unconfirmed_roles": "模型没能逐盏核对开关和保持要求，本次没有生成计划。",
             "unverified_lamp_scope": "只列这两盏灯可能会漏掉其他灯。请说明其余灯要打开、关闭还是保持原样。",
             "already_on": "合成房间里这盏灯已经开启，无需重复开灯。",
             "already_off": "合成房间里这盏灯已经关闭，无需重复关灯。",

@@ -15,6 +15,40 @@ from .session import Session
 
 NAMES = {v: k for k, v in LAMPS.items()}
 _AMOUNTS = re.compile(r"(?<![.\d+-])([1-9][0-9]{0,4})(%|％|秒|分钟)")
+_HAN_TIME = re.compile(r"([零〇一二两三四五六七八九十百千万半几多点负]+)(秒|分钟)")
+_DIGITS = "一二三四五六七八九"
+_SMALL = {n: i for i, n in enumerate(_DIGITS, 1)} | {"两": 2}
+_SMALL.update(
+    {
+        ("" if tens == 1 else _DIGITS[tens - 1]) + "十" + ones: tens * 10 + i
+        for tens in range(1, 10)
+        for i, ones in enumerate(("", *_DIGITS))
+    }
+)
+
+
+def _local_amount_text(text):
+    """Bind one unambiguous Han duration to the same local value as its digit form.
+
+    Never rewrite the original model request or expand the outbound vocabulary.
+    The model still decides whether this is a request, a cancellation or a delay.
+    """
+    match = _HAN_TIME.search(text)
+    if not match:
+        return text
+    before, after = text[: match.start()], text[match.end() :]
+    number, unit = match.groups()
+    if (
+        re.search(r"[\d.+\-−分时第约]\s*$", before)
+        or re.match(r"\s*钟?(?:半|多|余|左右)", after)
+        or re.search(r"秒|分钟|小时", before + after)
+    ):
+        raise Rejected("invalid_amount")
+    if number == "半" and unit == "分钟":
+        return before + "30秒" + after
+    if number not in _SMALL:
+        raise Rejected("invalid_amount")
+    return before + str(_SMALL[number]) + unit + after
 
 
 class _LocalReview(Exchange):
@@ -24,18 +58,21 @@ class _LocalReview(Exchange):
     def _prepare(text, ctx):
         if re.search(r"爸妈|父母|家人|孩子|妈妈|爸爸|睡觉|回家|指纹|住户", text):
             raise Rejected("local_only")
-        return _project(text, ctx, local=True)
+        return _project(_local_amount_text(text), ctx, local=True)
 
 
 def _bound_values(text, plan):
     """Check complete numeric literals. Never let a timed request become immediate."""
-    residual = text
+    try:
+        residual = _local_amount_text(text)
+    except Rejected:
+        return False
     for name in LAMPS:
         residual = residual.replace(name, " ")
-    if re.search(r"[\d%％]", _AMOUNTS.sub("", residual)):
+    if re.search(r"[\d%％]|秒|分钟", _AMOUNTS.sub("", residual)):
         return False
     requested = set()
-    for digits, unit in _AMOUNTS.findall(text):
+    for digits, unit in _AMOUNTS.findall(residual):
         value = int(digits) * (60 if unit == "分钟" else 1)
         kind = "bright" if unit in ("%", "％") else "delay"
         if value > (100 if kind == "bright" else 86400):
@@ -157,7 +194,13 @@ def preview(text, *, probe, private=False, use_local_teacher=True):
             reason = str(exc)
             if reason == "unverified_plan" and "冲突" in trace:
                 reason = trace["冲突"]
-        except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError):
+        except ValueError as exc:
+            reason = (
+                str(exc)
+                if str(exc) in ("duration_unsupported", "unverified_timing")
+                else "local_review_failed"
+            )
+        except (OSError, KeyError, TypeError, subprocess.SubprocessError):
             reason = "local_review_failed"
     return trace | {
         "路径": {"stop": "停止", "local": "本地 9B", "teacher": "本地 9B → 本地 30B 对照"}[route],

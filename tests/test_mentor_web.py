@@ -119,7 +119,8 @@ def test_delay_uses_roles_and_never_becomes_immediate(monkeypatch, role, expecte
 
         def completion(system, text, schema, limit):
             assert "秒" in text and "20" not in text and "射灯" not in text
-            return json.dumps({"灯A": role})
+            timing = _cancelled() if role == "保持不变" else _delayed()
+            return json.dumps(timing | {"灯A": role})
 
         monkeypatch.setattr(teacher, "_complete", completion)
         return teacher.suggest(data)
@@ -224,3 +225,205 @@ def test_reproducible_archive_contains_no_external_or_device_entrypoints():
         for name in bundle.namelist():
             if name.endswith(".py"):
                 compile(bundle.read(name), name, "exec")
+
+
+@pytest.mark.parametrize(
+    "duration,seconds",
+    [
+        ("一秒", 1),
+        ("两分钟", 120),
+        ("十秒", 10),
+        ("十一秒", 11),
+        ("二十秒", 20),
+        ("九十九分钟", 5940),
+        ("半分钟", 30),
+    ],
+)
+def test_spoken_duration_stays_local_and_stays_bound(monkeypatch, duration, seconds):
+    raw = f"等{duration}再开灯带1，灯带2不用调"
+
+    def probe(kind, data):
+        if kind == "nine":
+            assert data == raw
+            return receipt("future_rule")
+        assert kind == "teacher" and data["local_review"] is True
+        assert len(data["values"]) == 1 and data["values"][0].startswith("时长")
+        assert duration not in data["instruction"] and "灯带" not in data["instruction"]
+        return teacher.suggest(data)
+
+    def complete(system, text, schema, limit):
+        assert "时长X秒" in text and duration not in text
+        return json.dumps(_delayed() | {"灯A": "延时开启", "灯B": "保持不变"})
+
+    monkeypatch.setattr(teacher, "_complete", complete)
+    out = guarded_preview(raw, probe=probe)
+    assert out["计划"] == {
+        "步骤": [{"设备": "灯带1", "动作": "delay_on", "值": seconds}],
+        "保持原状": ["灯带2"],
+    }
+    message = render(out)
+    assert f"{seconds} 秒后打开灯带1" in message and "未操作设备，未创建预约" in message
+    public = Context("actor", "thread", "room", {"灯带1": "a", "灯带2": "b"}, True, False)
+    with pytest.raises(Rejected, match="unsupported_projection"):
+        project(raw, public)
+
+
+@pytest.mark.parametrize("text", ["二十秒后打开筒灯", "打开筒灯，等半分钟再做", "两分钟后打开筒灯"])
+def test_spoken_time_prevents_a_premature_power_proposal(text):
+    from ldm.mentor.preview import _bound_values
+    from ldm.mentor.privacy import Plan, Step
+
+    def immediate(kind, data):
+        assert kind == "nine" and data == text
+        return receipt("turn_on", target="色温灯2")
+
+    assert preview(text, probe=immediate, use_local_teacher=False)["计划"] is None
+    assert not _bound_values(text, Plan((Step("色温灯2", "delay_on", 999),)))
+
+
+@pytest.mark.parametrize(
+    "amount",
+    [
+        "一二秒",
+        "一分二十秒",
+        "二点五秒",
+        "零秒",
+        "负二十秒",
+        "两三分钟",
+        "几秒",
+        "一百秒",
+        "一分半分钟",
+        "十秒半",
+        "二十秒左右",
+        "两分钟又二十秒",
+        "20秒和十秒",
+        "半秒",
+    ],
+)
+def test_spoken_time_does_not_bind_a_partial_or_ambiguous_amount(amount):
+    text = f"等{amount}再打开射灯"
+    ctx = Context("actor", "thread", "room", {"射灯": "d"}, True, False)
+    from ldm.mentor.preview import _LocalReview
+
+    with pytest.raises(Rejected, match="invalid_amount"):
+        _LocalReview(text, ctx)
+    assert (
+        preview(text, probe=lambda *_: receipt("turn_on", target="色温灯4"), use_local_teacher=False)["计划"]
+        is None
+    )
+
+
+def test_spoken_time_is_not_an_instruction_to_act(monkeypatch):
+    def probe(kind, data):
+        if kind == "nine":
+            return receipt("future_rule")
+        return teacher.suggest(data)
+
+    for answer in ("保持不变", "立即开启"):
+        monkeypatch.setattr(teacher, "_complete", lambda *_: json.dumps(_cancelled() | {"灯A": answer}))
+        result = preview("别在二十秒后开射灯", probe=probe)
+        assert result["计划"] is None or not result["计划"]["步骤"]
+
+
+@pytest.mark.parametrize(
+    "reason,phrase",
+    [("invalid_amount", "时长或亮度值"), ("unconfirmed_roles", "没有生成计划")],
+)
+def test_preview_explains_why_a_missing_plan_is_different_from_a_preview(reason, phrase):
+    failed = {
+        "结果": reason,
+        "实物写入": False,
+        "云端调用": False,
+        "路径": "停止",
+        "计划": None,
+        "总耗时毫秒": 1,
+    }
+    message = render(failed)
+    assert phrase in message and "请说明每盏灯的操作" not in message
+    assert message.startswith("**合成房间 · 仅预览**") and message.endswith("未操作设备，未创建预约。")
+
+
+@pytest.mark.parametrize(
+    "timing,role,expected",
+    [
+        ("维持一段时间", "延时开启", "暂不支持"),
+        ("维持一段时间", "保持不变", "暂不支持"),
+        ("不操作", "延时开启", "停止"),
+        ("不确定", "延时开启", "停止"),
+        ("等待后执行", "立即开启", "停止"),
+        (None, "延时开启", "停止"),
+        ("未知", "延时开启", "停止"),
+    ],
+)
+def test_duration_may_veto_but_never_authorize_a_delay(monkeypatch, timing, role, expected):
+    calls = []
+
+    def complete(prompt, text, schema, limit):
+        assert "时长用途" in prompt and "时长用途" in schema["required"]
+        assert "灯带1" not in text and "二十" not in text and "20" not in text
+        calls.append(1)
+        reply = {"最终要求": "仍需执行", "执行时点": "仅一次未来动作", "灯A": role}
+        if timing is not None:
+            reply["时长用途"] = timing
+        return json.dumps(reply)
+
+    monkeypatch.setattr(teacher, "_complete", complete)
+
+    def probe(kind, data):
+        if kind == "nine":
+            return receipt("turn_on", target="色温灯1")
+        assert kind == "teacher"
+        return teacher.suggest(data)
+
+    result = guarded_preview("把灯带1开二十秒", probe=probe)
+    assert calls == [1] and result["计划"] is None
+    assert expected in render(result)
+
+
+def test_no_time_question_for_an_untimed_request(monkeypatch):
+    def normal(prompt, text, schema, limit):
+        assert "时长用途" not in prompt and schema["required"] == ["灯A"]
+        return json.dumps({"灯A": "立即开启"})
+
+    monkeypatch.setattr(teacher, "_complete", normal)
+    result = teacher.review_targets(
+        dict(targets=["灯Q"], values=[], instruction="打开灯Q", request_id="trial")
+    )
+    assert json.loads(result)["steps"] == [dict(target="灯Q", action="on", value=None)]
+
+
+def _delayed():
+    return {"最终要求": "仍需执行", "执行时点": "仅一次未来动作", "时长用途": "等待后执行"}
+
+
+def _cancelled():
+    return {"最终要求": "已经撤回", "执行时点": "无", "时长用途": "不操作"}
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"最终要求": "已经撤回"},
+        {"最终要求": "不明确"},
+        {"最终要求": "只讨论"},
+        {"执行时点": "多个时点"},
+        {"执行时点": "无"},
+        {"执行时点": "其他"},
+        {"灯B": "立即开启"},
+        {"灯B": "设亮度"},
+    ],
+)
+def test_timed_role_disagreement_never_becomes_partial_plan(monkeypatch, change):
+    def complete(prompt, text, schema, limit):
+        return json.dumps(_delayed() | {"灯A": "延时开启", "灯B": "保持不变"} | change)
+
+    monkeypatch.setattr(teacher, "_complete", complete)
+    with pytest.raises(ValueError, match="duration_unsupported|unverified_timing"):
+        teacher.review_targets(
+            dict(
+                targets=["灯A", "灯B"],
+                values=["时长K"],
+                instruction="时长K后打开灯A，灯B不动",
+                request_id="trial",
+            )
+        )
