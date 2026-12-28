@@ -99,7 +99,7 @@ def proposal(text, catalog, votes):
 @dataclass(frozen=True, repr=False)
 class Ballot:
     digest: str
-    votes: tuple[str | None, str | None]
+    votes: tuple[str | None, ...]
     elapsed_ms: int
 
 
@@ -116,6 +116,11 @@ def score_views(catalog, rows, score_rows):
     """Bind two independently ordered questions and reject ties or modified inputs."""
     if len(rows) != 2:
         raise ValueError("expected_two_views")
+    return score_batch(catalog, rows, score_rows)
+
+
+def score_batch(catalog, rows, score_rows):
+    """Bind every row of a fixed task, including any independent direction question."""
     digest = _digest([catalog, rows])
     probabilities, elapsed = score_rows([(s, q) for s, q, _ in rows])
     if (
@@ -133,7 +138,7 @@ def score_views(catalog, rows, score_rows):
             raise ValueError("invalid_scores")
         winners = [k for k, v in zip(codes, values, strict=True) if v == max(values)]
         votes.append(winners[0] if len(winners) == 1 else None)
-    return Ballot(digest, (votes[0], votes[1]), round(elapsed))
+    return Ballot(digest, tuple(votes), round(elapsed))
 
 
 def compare(text, catalog, ballot, independent):
