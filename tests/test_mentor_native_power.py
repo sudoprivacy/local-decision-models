@@ -303,26 +303,42 @@ def test_package_repeatable_and_isolated(tmp_path):
     assert not test.stderr
 
 
-def test_pair_study_is_opt_in_reproducible_and_changes_one_constant(tmp_path):
+@pytest.mark.parametrize("option", ["pair_study", "stability_study"])
+def test_pair_studies_are_isolated_reproducible_and_only_change_declared_prompts(tmp_path, option):
     import ast
+    import tomllib
 
     script = Path(__file__).parents[1] / "scripts/build_mentor_native.py"
     build = runpy.run_path(str(script))["build"]
     before, study, after = (tmp_path / name for name in ("a.pyz", "study.pyz", "b.pyz"))
     original = build(before)
-    trial = build(study, pair_study=True)
+    trial = build(study, **{option: True})
     assert trial != original and build(after) == original
-    assert build(tmp_path / "again.pyz", pair_study=True) == trial
+    assert build(tmp_path / "again.pyz", **{option: True}) == trial
     module = "mentor/pair_coverage.py"
     with zipfile.ZipFile(before) as baseline, zipfile.ZipFile(study) as candidate:
         assert candidate.namelist() == baseline.namelist()
         assert [n for n in baseline.namelist() if candidate.read(n) != baseline.read(n)] == [module]
         raw = baseline.read(module).decode("utf8")
         tested = candidate.read(module).decode("utf8")
-        target = script.with_name("mentor_pair_study.txt").read_text(encoding="utf8").strip()
+        if option == "pair_study":
+            changes = {"PROMPT": script.with_name("mentor_pair_study.txt").read_text(encoding="utf8").strip()}
+        else:
+            changes = tomllib.loads(script.with_name("mentor_pair_stability.toml").read_text(encoding="utf8"))
+            assert set(changes) == {"PROMPT", "SPEECH", "OTHER_LAMP"}
         assert raw == (script.parents[1] / "src/ldm" / module).read_text(encoding="utf8")
         tree = ast.parse(raw)
         for node in tree.body:
-            if isinstance(node, ast.Assign) and node.targets[0].id == "PROMPT":
+            if isinstance(node, ast.Assign) and node.targets[0].id in changes:
+                target = changes.pop(node.targets[0].id)
+                assert node.value.value != target
                 node.value = ast.Constant(target)
+        assert not changes
         assert ast.dump(tree) == ast.dump(ast.parse(tested))
+
+
+def test_pair_study_cannot_mix_experiments(tmp_path):
+    build = runpy.run_path(str(Path(__file__).parents[1] / "scripts/build_mentor_native.py"))["build"]
+    with pytest.raises(ValueError, match="multiple_studies"):
+        build(tmp_path / "mixed.pyz", pair_study=True, stability_study=True)
+    assert not (tmp_path / "mixed.pyz").exists()

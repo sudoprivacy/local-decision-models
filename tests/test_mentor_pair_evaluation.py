@@ -2,7 +2,7 @@ import hashlib
 
 import pytest
 
-from ldm.mentor.pair_evaluation import Case, compare, summarize
+from ldm.mentor.pair_evaluation import Case, compare, repeatability, summarize
 
 WORKER = "e" * 64
 ON = dict(op="on", value=None)
@@ -50,6 +50,31 @@ def test_whole_plan_binding_and_older_negative_labels():
     ]
     totals = summarize(cases, rows, worker=WORKER)
     assert (totals.exact, totals.wrong, totals.unwanted, totals.unresolved) == (0, 1, 2, 0)
+
+
+def test_repeated_rounds_preserve_one_off_failures_even_when_last_round_passes():
+    exact = receipt(ASK, 0, ASK.expected)
+    stop = receipt(REFUSE, 1)
+    unclear = receipt(OLDER, 2, {"壁灯": KEEP, "台灯": ON})
+    fail = {k: exact[k] for k in ("index", "run", "digest")} | {"failure": "timeout"}
+    first = [fail, receipt(REFUSE, 1, {"壁灯": OFF, "台灯": ON}), unclear]
+    second = [stop, receipt(ASK, 0, {"台灯": ON, "壁灯": OFF}), receipt(OLDER, 2)]
+    last = [exact, stop, receipt(OLDER, 2)]
+    stats = repeatability(iter([ASK, REFUSE, OLDER]), [first, second, last], worker=WORKER)
+    assert (stats.rounds, stats.inputs, stats.changed_outcome) == (3, 3, 3)
+    assert stats.always_exact == stats.always_stopped == 0
+    assert stats.any_wrong == stats.any_unwanted == stats.any_unresolved == stats.any_error == 1
+    assert ASK.text not in repr(stats)
+
+
+def test_repeated_grades_ignore_timing_and_order_but_require_complete_matching_receipts():
+    rows = [receipt(ASK, 0, ASK.expected), receipt(REFUSE, 1)]
+    other = [rows[1] | {"ms": 70, "evidence": dict(source="independent_pair", reason="order")}, rows[0]]
+    stats = repeatability([ASK, REFUSE], [rows, other], worker=WORKER)
+    assert (stats.always_exact, stats.always_stopped, stats.changed_outcome) == (1, 1, 0)
+    for rounds in ([], [rows], [rows, rows[:1]], [rows, [rows[0] | {"run": OTHER}, rows[1]]]):
+        with pytest.raises(ValueError):
+            repeatability([ASK, REFUSE], rounds, worker=WORKER)
 
 
 def test_missing_a_step_or_reversing_a_target_is_not_an_exact_result():

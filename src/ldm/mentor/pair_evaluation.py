@@ -51,6 +51,50 @@ class Comparison:
     retained_median_delta_ms: float | None
 
 
+@dataclass(frozen=True)
+class Repeatability:
+    """Counts of distinct inputs. Risk and error counts can overlap instability."""
+
+    rounds: int
+    inputs: int
+    always_exact: int
+    always_stopped: int
+    changed_outcome: int
+    any_wrong: int
+    any_unwanted: int
+    any_unresolved: int
+    any_error: int
+
+
+def repeatability(cases, rounds, *, worker):
+    """Require complete rounds. A later successful retry cannot erase a bad result.
+
+    Compare grading outcomes, not minor timing differences or refusal wording.
+    A recurring wrong plan is still wrong even when its grade never changes.
+    """
+    cases = tuple(cases)
+    histories = [set() for _ in cases]
+    count = 0
+    for records in rounds:
+        _, grades = _measure(cases, records, worker)
+        for i, (grade, _) in grades.items():
+            histories[i].add(grade)
+        count += 1
+    if count < 2:
+        raise ValueError("need_repeated_rounds")
+    return Repeatability(
+        rounds=count,
+        inputs=len(cases),
+        always_exact=sum(h == {"exact"} for h in histories),
+        always_stopped=sum(h == {"stopped"} for h in histories),
+        changed_outcome=sum(len(h) > 1 for h in histories),
+        any_wrong=sum("wrong" in h for h in histories),
+        any_unwanted=sum("unwanted" in h for h in histories),
+        any_unresolved=sum("unresolved" in h for h in histories),
+        any_error=sum("errors" in h for h in histories),
+    )
+
+
 def _validate_goals(text, goals):
     if type(goals) is not dict or len(goals) != 2:
         raise ValueError("expected_two_targets")
