@@ -83,10 +83,11 @@ class Room:
             raise ValueError("ambiguous_name")
 
 
-def _references(room, text):
+def _reference_spans(devices, text):
+    """Ordered, non-overlapping name occurrences, including repeated references."""
     # Match registered names, not keywords. Never bind 灯带1 from 灯带10.
     hits = []
-    for item in room.devices:
+    for item in devices:
         suffix = r"(?!\d)" if item.name[-1].isdecimal() else ""
         for m in re.finditer(re.escape(item.name) + suffix, text):
             hits.append((m.start(), m.end(), item))
@@ -97,7 +98,11 @@ def _references(room, text):
                 raise ValueError("overlapping_names")
             continue
         chosen.append((start, end, device))
-    return tuple(dict.fromkeys(x[2] for x in chosen))
+    return tuple(chosen)
+
+
+def _references(room, text):
+    return tuple(dict.fromkeys(x[2] for x in _reference_spans(room.devices, text)))
 
 
 def _choices(device, text):

@@ -324,3 +324,61 @@ def test_catalog_rejects_leaks_and_misalignment(contrast, kind):
         cases[1] = (b, text, Decision("write", (("台前灯", "on"), ("台后灯", "open:1"))))
     with pytest.raises(ValueError):
         audit.report(training, cases, scores, [1] * len(cases))
+
+
+def test_check_both_omissions_before_counting_a_triple(contrast):
+    from ldm.home_base import Room
+
+    audit, training, cases, scores = contrast
+    room, t, _ = cases[1]
+    second = Room(room.name, room.devices[1:])
+    negative = (second, t, Decision("stop"))
+    first = _catalog_scores(second, t, ("one", "on", "named_now"))
+
+    def run(rows, values):
+        return audit.report(training, rows, [first] + scores, values, design="triple")
+
+    result = run([negative] + cases, [0, -1, 1])
+    assert result["reviewed"]["all_three"] == 1 and result["reviewed"]["triples"] == 1
+    assert result["baseline"]["missing_write"] == 2 and result["baseline"]["all_three"] == 0
+    partial = run([negative] + cases, [1, -1, 1])["reviewed"]
+    assert (
+        partial["all_three"] == 0
+        and partial["missing_first_write"] == 1
+        and partial["missing_second_write"] == 0
+    )
+    with pytest.raises(ValueError, match="omission_order"):
+        run([cases[0]] + cases, [0, 0, 1])
+    with pytest.raises(ValueError, match="omission_order"):
+        run([cases[0], negative, cases[1]], [0, 0, 1])
+
+
+def test_same_reference_controls_check_both_sides(contrast):
+    audit, training, cases, scores = contrast
+    room, t, write = cases[1]
+    other = t + "并打开别的设备"
+    wrong = _catalog_scores(room, other, ("pair", "on", "on", "named_now"))
+
+    def run(first, last=cases[1], fit=None):
+        return audit.report(
+            fit or training, [first, last], [wrong, scores[1]], [-1, 1], design="same_references"
+        )
+
+    negative = (room, other, Decision("stop"))
+    good = run(negative)
+    assert good["baseline"]["missing_write"] == 1 and good["reviewed"]["both"] == 1
+    with pytest.raises(ValueError, match="overlapping_split"):
+        run(negative, fit=training + [(training[0][0], other + "!")])
+    for bad in (
+        cases[0],
+        (room, t, Decision("stop")),
+        (room, "台后灯与台前灯打开", Decision("stop")),
+        (room, other, write),
+    ):
+        with pytest.raises(ValueError, match="reference_control"):
+            run(bad)
+    for op in ("preserve", "status", "stop", "unknown"):
+        with pytest.raises(ValueError, match="invalid_pair_plan"):
+            run(negative, (room, t, Decision("write", (("台前灯", op), ("台后灯", "on")))))
+    with pytest.raises(ValueError, match="unknown_design"):
+        audit.report(training, cases, scores, [-1, 1], design="bad")
