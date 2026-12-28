@@ -41,6 +41,56 @@ def _companion(text, name, action, complete):
     return pair_state._judge(text, name, complete) == "原样"
 
 
+def at_goal(frame, name, power, other):
+    """Use only the synthetic observation passed to this turn's 9B request."""
+    if type(frame) is not dict or type(frame.get("devices")) is not list or type(power) is not bool:
+        return False
+    for lamp in (name, other):
+        if lamp not in nine_wire.LAMPS or name == other:
+            return False
+        label = nine_wire.LAMPS[lamp]
+        rows = [
+            d
+            for d in frame["devices"]
+            if type(d) is dict and (d.get("label") == label or d.get("display_name") == lamp)
+        ]
+        if len(rows) != 1:
+            return False
+        row = rows[0]
+        if (
+            row.get("label") != label
+            or row.get("display_name") != lamp
+            or row.get("online") is not True
+            or row.get("product_type") != 3
+            or type(row.get("state")) is not dict
+            or type(row["state"].get("power")) is not bool
+            or (lamp == name and row["state"]["power"] is not power)
+        ):
+            return False
+    return True
+
+
+def check_unchanged(text, name, power, other, *, complete):
+    """A current state alone cannot distinguish a desired state from a prohibition."""
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        subject = pool.submit(pair_state._judge, text, name, complete)
+        companion = pool.submit(pair_state._judge, text, other, complete)
+        speech = pool.submit(pair_coverage.direct_speech, text, complete)
+        category = pool.submit(
+            pair_coverage._category,
+            text,
+            complete,
+            PROMPTS["PROMPT"],
+            [pair_coverage.POWER, pair_coverage.KEEP, pair_coverage.LEVEL, pair_coverage.OTHER],
+        )
+        return (
+            subject.result() == ("要开" if power else "要关")
+            and companion.result() == "原样"
+            and speech.result() is True
+            and category.result() == pair_coverage.KEEP
+        )
+
+
 def check(text, plan, location_checked, *, complete):
     """Only recheck an effect if the proposal claims two immediate lamp goals.
 

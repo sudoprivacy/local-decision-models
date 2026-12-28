@@ -20,6 +20,26 @@ def _unchanged(result, text, step):
     return None
 
 
+def _kept_pair(result, text, step):
+    """Preserve the disputed goal for display checks, never as a plan."""
+    name = step["设备"]
+    other = [lamp for lamp in LAMPS if lamp != name and lamp in text]
+    first = result["9B"]
+    if (
+        result["路径"] == "本地 9B → 本地 30B 对照"
+        and "冲突" not in result
+        and name in LAMPS
+        and name in text
+        and len(other) == 1
+        and result["计划"]["保持原状"] == other
+        and step["值"] is None
+        and first["动作"] == "keep"
+        and first["候选"] == {"步骤": [{"设备": name, "动作": "keep", "值": None}], "保持原状": []}
+    ):
+        return name, step["动作"] == "on", other[0]
+    return None
+
+
 def guarded_preview(text, *, probe):
     """Screen a proposed single power change before display or external comparison."""
     start = perf_counter()
@@ -55,6 +75,10 @@ def guarded_preview(text, *, probe):
             result["计划"] = None
             result["结果"] = "already_on" if power else "already_off"
     except ValueError as exc:
+        if str(exc) == "conflicting_intent":
+            kept = _kept_pair(result, text, plan["步骤"][0])
+            if kept:
+                result["待核实灯态"] = kept
         result["计划"] = None
         result["结果"] = {
             "independent_disagreement": "power_scope",
@@ -94,7 +118,13 @@ def format_plan(result, handshake_ms):
             "unconfirmed_roles": "未能逐一确认哪些灯要开关、哪些要保持不动。请说明每盏灯的操作。",
             "already_on": "合成房间里这盏灯已经开启，无需重复开灯。",
             "already_off": "合成房间里这盏灯已经关闭，无需重复关灯。",
+            "no_action_identified": "未识别出可以确认的操作。如果想调整灯光，请说明每盏灯要达到的状态。",
         }.get(result["结果"], "未取得完整且可核对的计划。")
+        if result["结果"] == "verified_unchanged":
+            name, power, other = result["已核实灯态"]
+            if name not in LAMPS or other not in LAMPS or name == other or type(power) is not bool:
+                raise ValueError("invalid_unchanged")
+            body = f"合成房间里，{name}已{'开启' if power else '关闭'}，无需重复操作。{other}保持原样。"
     else:
         parts = []
         for step in plan["步骤"]:

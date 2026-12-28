@@ -15,7 +15,11 @@ from .power_review import power_check
 
 def _probe(kind, data):
     if kind == "nine":
-        return nine_wire.run(data)
+        room = nine_wire.synthetic_room(data)
+        reply = nine_wire.run(data, room_factory=lambda _: room)
+        if reply["entry"] == "delegate" and reply["result"]["action"] == "keep":
+            reply["synthetic_frame"] = room
+        return reply
     if kind == "teacher":
         return local_teacher.suggest(data)
     if kind == "power_check":
@@ -23,14 +27,63 @@ def _probe(kind, data):
     if kind == "preview_check":
         text, plan, checked = data
         return preview_checks.check(text, plan, checked, complete=local_teacher._complete)
+    if kind == "keep_check":
+        return preview_checks.check_unchanged(*data, complete=local_teacher._complete)
     raise ValueError("unknown_preview_step")
+
+
+def _explain_keep(text, result, frame, probe):
+    goal = result.pop("待核实灯态")
+    if not preview_checks.at_goal(frame, *goal):
+        return
+    name, power, _ = goal
+    result["单灯复核"] = True
+    try:
+        vote = probe("power_check", text)
+        if vote == {"reason": "unknown_location"}:
+            result["结果"] = "unknown_location"
+            return
+        if (
+            type(vote) is not dict
+            or vote.get("power") is not power
+            or vote != {"target": name, "power": power}
+        ):
+            result["结果"] = "power_scope"
+            return
+        result["路径"] += " · 30B 范围复核"
+        if probe("keep_check", (text, *goal)) is not True:
+            result["结果"] = "unconfirmed_roles"
+            return
+    except (ValueError, OSError, KeyError, TypeError):
+        result["结果"] = "local_review_failed"
+        return
+    result["已核实灯态"] = goal
+    result["结果"] = "verified_unchanged"
 
 
 def _verified(text, probe):
     start = perf_counter()
-    result = web.guarded_preview(text, probe=probe)
+    frame = None
+
+    def observe(kind, data):
+        nonlocal frame
+        reply = probe(kind, data)
+        if kind == "nine" and type(reply) is dict:
+            frame = reply.get("synthetic_frame")
+        return reply
+
+    result = web.guarded_preview(text, probe=observe)
     plan = result["计划"]
-    if not plan or not plan["步骤"]:
+    if not plan:
+        if "待核实灯态" in result:
+            _explain_keep(text, result, frame, probe)
+            result["总耗时毫秒"] = round((perf_counter() - start) * 1000)
+        return result
+    if not plan["步骤"] and len(plan["保持原状"]) > 1:
+        result["结果"] = "no_action_identified"
+        result["计划"] = None
+        return result
+    if not plan["步骤"]:
         return result
     checked = result.get("单灯复核") is True
     if checked and not plan["保持原状"]:
