@@ -277,3 +277,78 @@ def test_reject_gold_and_repo_paths(data, tools):
     batch[0]["question"]["gold"] = 0
     with pytest.raises(ValueError):
         s.score_batch(batch, lambda rows: pytest.fail("sent answers to scorer"))
+
+
+def test_group_protocol_pin_from_training_through_grading(tools, data, tmp_path):
+    from home_base_train import training_data
+
+    p, s, g = tools
+    data["rooms"][0]["devices"].append({"name": "D灯", "kind": "lamp"})
+    data["rooms"][1]["devices"].append({"name": "E灯", "kind": "lamp"})
+    data["train"].append({"room": "甲屋", "text": "A灯别动，其余都开", "labels": ["others/on", "preserve"]})
+    data["held"] = [
+        {"room": "乙屋", "text": "除了B灯，其余全关", "labels": ["others/off", "preserve"]},
+        {"room": "乙屋", "text": "B灯别动，C灯和其他灯都开", "labels": ["others/on", "preserve", "on"]},
+    ]
+    with pytest.raises(ValueError):
+        p.prepare(data, 5)
+    with pytest.raises(ValueError, match="invalid_scope_mode"):
+        p.prepare(data, 5, lamp_groups=1)
+    dest = tmp_path / "lamp_trial"
+    key = p.write_bundle(data, dest, 5, lamp_groups=True)["digest"]
+    raw = (dest / "manifest.json").read_bytes()
+    train = (dest / "train.jsonl").read_bytes()
+    assert training_data(raw, key, train, lamp_groups=True) == 1
+    with pytest.raises(ValueError, match="decision_code_changed"):
+        training_data(raw, key, train)
+    for field in ("source", "version", "lamp_groups_source"):
+        changed = p.encoded(json.loads(raw) | {field: "0" * 64})
+        with pytest.raises(ValueError, match="decision_code_changed"):
+            training_data(changed, p.sha(changed), train, lamp_groups=True)
+    _, held, batches = g._read(dest, key, lamp_groups=True)
+    assert "gold" not in str(batches) and "labels" not in str(batches)
+    assert all(case["text"].encode() not in train for case in held)
+
+    def score(batch, labels):
+        def predict(rows):
+            assert all("gold" not in q and "codes" not in q for _, q in rows)
+            return [[int(v == w) for v in q["codes"]] for q, w in zip(batch, labels, strict=True)], 8
+
+        return s.score_batch(batch, predict)
+
+    correct = [score(q, case["labels"]) for q, case in zip(batches, held, strict=True)]
+    partial = [correct[0], score(batches[1], ["one", "preserve", "on"])]
+    with pytest.raises(ValueError, match="decision_code_changed"):
+        g.evaluate(dest, key, correct)
+    result = g.evaluate(dest, key, partial, reference=correct, lamp_groups=True)
+    assert result["plans"] == {"n": 2, "exact": 1, "partial_write": 1}
+    assert result["lamp_scope"] == {
+        "others": {"n": 2, "exact": 1, "incorrect_writes": 1, "omitted_targets": 1}
+    }
+    wrong = [score(batches[0], ["one", "on"]), score(batches[1], ["others/on", "on", "preserve"])]
+    reviewed = g.evaluate(dest, key, wrong, lamp_groups=True)
+    assert reviewed["lamp_scope"]["others"] == {
+        "n": 2,
+        "incorrect_writes": 2,
+        "omitted_targets": 2,
+        "additional_targets": 2,
+        "changed_preserved": 2,
+        "preservation_mismatch": 2,
+    }
+    wrong[1] = score(batches[1], ["others/off", "preserve", "off"])
+    assert g.evaluate(dest, key, wrong, lamp_groups=True)["lamp_scope"]["others"]["different_action"] == 1
+    assert result["paired"]["exact"]["new_write_errors"] == 1
+    assert result["lost_write_plans"]["whole_turn_only"] == 1
+
+
+def test_old_manifest_never_implicitly_enables_groups(tools, data):
+    p, _, _ = tools
+    default = p.prepare(data, 17)
+    assert p.prepare(data, 17, lamp_groups=False) == default
+    manifest = default[1]
+    assert "lamp_groups_source" not in manifest
+    assert p.verify_interface(manifest) is p.h
+    with pytest.raises(ValueError, match="decision_code_changed"):
+        p.verify_interface(manifest, lamp_groups=True)
+    with pytest.raises(ValueError, match="decision_code_changed"):
+        p.verify_interface(manifest | {"lamp_groups_source": None})

@@ -15,11 +15,9 @@ import sys
 import time
 from pathlib import Path
 
-from home_base_prepare import encoded, private_path, sha
+from home_base_prepare import encoded, private_path, sha, verify_interface
 from home_base_replay import FILES, checked_adapter
 from home_target_score import digest
-
-from ldm import home_base as h
 
 ACCUMULATION = 4
 MAX_STEPS = 80
@@ -27,16 +25,12 @@ TIMEOUT_SECONDS = 1200
 PLUGIN = Path(__file__).with_name("home_swift_plugin.py").resolve()
 
 
-def training_data(manifest, manifest_sha, train):
+def training_data(manifest, manifest_sha, train, *, lamp_groups=False):
     if sha(manifest) != manifest_sha:
         raise ValueError("incorrect_manifest")
     m = json.loads(manifest)
-    if (
-        m["version"] != h.VERSION
-        or m["source"] != digest(Path(h.__file__))
-        or m["no_overlap"] is not True
-        or m["files"]["train.jsonl"] != sha(train)
-    ):
+    verify_interface(m, lamp_groups=lamp_groups)
+    if m["no_overlap"] is not True or m["files"]["train.jsonl"] != sha(train):
         raise ValueError("incorrect_training_input")
     rows = train.splitlines()
     if not 0 < len(rows) <= ACCUMULATION * MAX_STEPS or len(rows) != m["rows"] or len(rows) % ACCUMULATION:
@@ -253,7 +247,8 @@ def run(args):
     for key in ("model", "adapter", "receipt", "manifest", "train", "out"):
         setattr(args, key, private_path(getattr(args, key)).resolve())
     data = args.train.read_bytes()
-    steps = training_data(args.manifest.read_bytes(), args.digest, data)
+    manifest = args.manifest.read_bytes()
+    steps = training_data(manifest, args.digest, data, lamp_groups=getattr(args, "lamp_groups", False))
     if json.loads((args.model / "config.json").read_bytes()).get("model_type") != "qwen3_5":
         raise ValueError("base_model_type")
     parent = checked_adapter(args.adapter, json.loads(args.receipt.read_bytes()))
@@ -273,7 +268,7 @@ def run(args):
     for split in ("test", "validation"):
         (job / "data" / (split + ".jsonl")).touch(exist_ok=False)
     inputs = dict(
-        schema=h.VERSION,
+        schema=json.loads(manifest)["version"],
         manifest_sha256=args.digest,
         train_sha256=sha(data),
         plugin_sha256=digest(PLUGIN),
@@ -306,6 +301,7 @@ def main():
         p.add_argument("--" + name, required=True, type=Path)
     p.add_argument("--digest", required=True)
     p.add_argument("--check-only", action="store_true")
+    p.add_argument("--lamp-groups", action="store_true")
     args = p.parse_args()
     try:
         print(json.dumps(run(args)))

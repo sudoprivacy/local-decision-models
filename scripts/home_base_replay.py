@@ -12,7 +12,8 @@ from pathlib import Path
 
 from home_target_score import digest, load_engine, option_probabilities, score_option_rows
 
-from ldm.home_base_yeelight import advise, from_snapshot
+from ldm.home_base import VERSION
+from ldm.home_base_yeelight import _proposal, advise, from_snapshot
 
 FILES = ("adapter_config.json", "adapter_model.safetensors", "scoring_head.safetensors")
 
@@ -52,7 +53,27 @@ def runtime(model, adapter, receipt):
     return score
 
 
-def replay(record, score):
+def _vocabulary(lamp_groups):
+    if lamp_groups is False:
+        return None
+    # The original lightweight kit intentionally omits the experimental modules.
+    from home_base_prepare import _interface
+
+    return _interface(lamp_groups)
+
+
+def check_schema(receipt, *, lamp_groups=False):
+    # Old minimal kits have no schema field. They always use the original vocabulary.
+    if type(receipt) is not dict or type(receipt.get("inputs", {})) is not dict:
+        raise ValueError("invalid_training_receipt")
+    group = _vocabulary(lamp_groups)
+    expected = group.VERSION if group else VERSION
+    saved = receipt.get("inputs", {}).get("schema", receipt.get("schema", VERSION))
+    if saved != expected or receipt.get("schema", saved) != saved:
+        raise ValueError("adapter_schema_mismatch")
+
+
+def replay(record, score, *, lamp_groups=False):
     if type(record) is not dict or not {"room", "snapshot", "text"} <= record.keys() <= {
         "room",
         "snapshot",
@@ -68,20 +89,28 @@ def replay(record, score):
     names = record.get("registered_rooms", [])
     if type(names) is not list or ("registered_rooms" in record and not names):
         raise ValueError("invalid_site_rooms")
-    return advise(room, record["text"], score, registered_rooms=tuple(names))
+    group = _vocabulary(lamp_groups)
+    text = record["text"]
+    if group:
+        result, cost = group.infer(room, text, score)
+        return _proposal(room, text, result, cost, tuple(names), group.VERSION, group.binding(room, text))
+    return advise(room, text, score, registered_rooms=tuple(names))
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--lamp-groups", action="store_true", help="Require a lamp exception adapter")
     for name in ("model", "adapter", "receipt", "input", "output"):
         p.add_argument("--" + name, required=True, type=Path)
     args = p.parse_args()
     root = Path(__file__).resolve().parents[1]
-    if any(path.resolve().is_relative_to(root) for path in vars(args).values()):
+    paths = (args.model, args.adapter, args.receipt, args.input, args.output)
+    if any(path.resolve().is_relative_to(root) for path in paths):
         p.error("Keep all data, weights and private receipts outside the repository")
     os.environ["HF_HUB_OFFLINE"] = "1"
     os.environ["TRANSFORMERS_OFFLINE"] = "1"
     receipt = json.loads(args.receipt.read_bytes())
+    check_schema(receipt, lamp_groups=args.lamp_groups)
     score = runtime(args.model, args.adapter, receipt)
     n = 0
     with (
@@ -89,7 +118,7 @@ def main():
         open(args.output, "x", encoding="utf-8", opener=lambda p, f: os.open(p, f, 0o600)) as dst,
     ):
         for line in src:
-            result = replay(json.loads(line), score)
+            result = replay(json.loads(line), score, lamp_groups=args.lamp_groups)
             print(json.dumps(result, ensure_ascii=False), file=dst, flush=True)
             n += 1
     print(json.dumps({"proposals": n, "device_commands": 0}))

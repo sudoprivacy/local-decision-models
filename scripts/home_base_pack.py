@@ -12,11 +12,9 @@ import os
 import shutil
 from pathlib import Path
 
-from home_base_prepare import ROOT, encoded, private_path, sha
-from home_base_replay import FILES, checked_adapter
+from home_base_prepare import ROOT, _interface, encoded, private_path, sha, verify_interface
+from home_base_replay import FILES, check_schema, checked_adapter
 from home_target_score import digest
-
-from ldm import home_base as h
 
 SOURCES = (
     "src/ldm/__init__.py",
@@ -30,6 +28,11 @@ SOURCES = (
     "scripts/home_base_replay.py",
 )
 KIT = "home.offline.eval.v1"
+GROUP_SOURCES = SOURCES + (
+    "scripts/home_base_prepare.py",
+    "scripts/home_base_score.py",
+    "scripts/home_base_lamp_groups.py",
+)
 
 
 def _write(path, data):
@@ -37,9 +40,9 @@ def _write(path, data):
         stream.write(data)
 
 
-def _payload(adapter, weights):
+def _payload(adapter, weights, *, lamp_groups=False):
     # Replay enforces that every private input lives outside its code root.
-    sources = {"runtime/" + k: ROOT / k for k in SOURCES}
+    sources = {"runtime/" + k: ROOT / k for k in (GROUP_SOURCES if lamp_groups else SOURCES)}
     if any(
         src.is_symlink() or not src.is_file() or not src.resolve().is_relative_to(ROOT)
         for src in sources.values()
@@ -57,7 +60,7 @@ def _config(model):
     return sha(raw)
 
 
-def build(model, adapter, receipt, manifest, output):
+def build(model, adapter, receipt, manifest, output, *, lamp_groups=False):
     model, adapter, receipt, manifest, output = [
         private_path(p).resolve() for p in (model, adapter, receipt, manifest, output)
     ]
@@ -65,15 +68,19 @@ def build(model, adapter, receipt, manifest, output):
         raise ValueError("new_private_output_required")
     raw = manifest.read_bytes()
     design = json.loads(raw)
+    interface = verify_interface(design, lamp_groups=lamp_groups)
     record = json.loads(receipt.read_bytes())
+    check_schema(record, lamp_groups=lamp_groups)
     inputs = record["inputs"]
     weights = checked_adapter(adapter, record)
-    paths, hashes = _payload(adapter, weights)
+    paths, hashes = _payload(adapter, weights, lamp_groups=lamp_groups)
     base = _config(model)
     if (
-        design["version"] != h.VERSION
-        or design["source"] != hashes["runtime/src/ldm/home_base.py"]
-        or inputs["schema"] != h.VERSION
+        design["source"] != hashes["runtime/src/ldm/home_base.py"]
+        or (
+            lamp_groups and design["lamp_groups_source"] != hashes["runtime/scripts/home_base_lamp_groups.py"]
+        )
+        or inputs["schema"] != interface.VERSION
         or inputs["manifest_sha256"] != sha(raw)
         or inputs["train_sha256"] != design["files"]["train.jsonl"]
         or inputs["plugin_sha256"] != hashes["runtime/scripts/home_swift_plugin.py"]
@@ -95,13 +102,16 @@ def build(model, adapter, receipt, manifest, output):
             shutil.copyfileobj(src, dst, 1024 * 1024)
         if digest(dest) != hashes[key]:
             raise ValueError("incomplete_copy")
-    payload = encoded({"candidate": weights})
+    metadata = {"candidate": weights}
+    if lamp_groups:
+        metadata["schema"] = interface.VERSION
+    payload = encoded(metadata)
     _write(output / "receipt.json", payload)
     hashes["receipt.json"] = sha(payload)
     kit = encoded(
         dict(
             format=KIT,
-            schema=h.VERSION,
+            schema=interface.VERSION,
             mode="advice",
             source_manifest=sha(raw),
             model_config=base,
@@ -109,10 +119,10 @@ def build(model, adapter, receipt, manifest, output):
         )
     )
     _write(output / "kit.json", kit)
-    return verify(model, output, sha(kit))
+    return verify(model, output, sha(kit), lamp_groups=lamp_groups)
 
 
-def verify(model, output, expected):
+def verify(model, output, expected, *, lamp_groups=False):
     private_path(model)
     private_path(output)
     if output.is_symlink() or (output / "kit.json").is_symlink():
@@ -121,10 +131,12 @@ def verify(model, output, expected):
     if sha(raw) != expected:
         raise ValueError("kit_digest_mismatch")
     meta = json.loads(raw)
-    names = {"runtime/" + k for k in SOURCES} | {"adapter/" + f for f in FILES} | {"receipt.json"}
+    interface = _interface(lamp_groups)
+    sources = GROUP_SOURCES if lamp_groups else SOURCES
+    names = {"runtime/" + k for k in sources} | {"adapter/" + f for f in FILES} | {"receipt.json"}
     if (
         meta["format"] != KIT
-        or meta["schema"] != h.VERSION
+        or meta["schema"] != interface.VERSION
         or meta["mode"] != "advice"
         or meta["model_config"] != _config(model)
         or set(meta["files"]) != names
@@ -138,7 +150,9 @@ def verify(model, output, expected):
         not (output / k).is_file() or digest(output / k) != v for k, v in meta["files"].items()
     ):
         raise ValueError("kit_payload_mismatch")
-    checked_adapter(output / "adapter", json.loads((output / "receipt.json").read_bytes()))
+    receipt = json.loads((output / "receipt.json").read_bytes())
+    check_schema(receipt, lamp_groups=lamp_groups)
+    checked_adapter(output / "adapter", receipt)
     return {"format": KIT, "digest": expected, "mode": "advice", "files": len(actual)}
 
 
@@ -150,15 +164,18 @@ def main():
     for p in (make, check):
         p.add_argument("--model", type=Path, required=True)
         p.add_argument("--kit", type=Path, required=True)
+        p.add_argument("--lamp-groups", action="store_true")
     for name in ("adapter", "receipt", "manifest"):
         make.add_argument("--" + name, type=Path, required=True)
     check.add_argument("--digest", required=True)
     args = parser.parse_args()
     try:
         result = (
-            build(args.model, args.adapter, args.receipt, args.manifest, args.kit)
+            build(
+                args.model, args.adapter, args.receipt, args.manifest, args.kit, lamp_groups=args.lamp_groups
+            )
             if args.command == "build"
-            else verify(args.model, args.kit, args.digest)
+            else verify(args.model, args.kit, args.digest, lamp_groups=args.lamp_groups)
         )
         print(json.dumps(result))
     except (ValueError, TypeError, KeyError, OSError, AttributeError):

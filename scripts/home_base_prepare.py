@@ -60,7 +60,29 @@ def catalog(records):
     return rooms
 
 
-def _split(rooms, records, *, test=False):
+def _interface(lamp_groups):
+    if type(lamp_groups) is not bool:
+        raise ValueError("invalid_scope_mode")
+    if lamp_groups:
+        import home_base_lamp_groups
+
+        return home_base_lamp_groups
+    return h
+
+
+def verify_interface(manifest, *, lamp_groups=False):
+    interface = _interface(lamp_groups)
+    if (
+        manifest["version"] != interface.VERSION
+        or manifest["source"] != sha(Path(h.__file__).read_bytes())
+        or ("lamp_groups_source" in manifest) != lamp_groups
+        or (lamp_groups and manifest["lamp_groups_source"] != sha(Path(interface.__file__).read_bytes()))
+    ):
+        raise ValueError("decision_code_changed")
+    return interface
+
+
+def _split(rooms, records, *, test=False, interface=h):
     if type(records) is not list or not records:
         raise ValueError("empty_split")
     names, devices, texts = set(), set(), set()
@@ -72,7 +94,7 @@ def _split(rooms, records, *, test=False):
         if item["room"] not in rooms or type(item["labels"]) is not list:
             raise ValueError("unbound_record")
         room = rooms[item["room"]]
-        h.training_rows(room, item["text"], item["labels"])
+        interface.training_rows(room, item["text"], item["labels"])
         metric = item.get("metric", "exact")
         if metric not in ("exact", "no_write", "no_power"):
             raise ValueError("unknown_metric")
@@ -86,21 +108,22 @@ def _split(rooms, records, *, test=False):
     return names, devices, texts
 
 
-def prepare(data, seed, *, deferred_supervision="all"):
+def prepare(data, seed, *, deferred_supervision="all", lamp_groups=False):
+    interface = _interface(lamp_groups)
     if deferred_supervision not in ("all", "route-only"):
         raise ValueError("unknown_deferred_supervision")
     if type(data) is not dict or set(data) != {"rooms", "train", "held"} or type(seed) is not int:
         raise ValueError("invalid_experiment")
     rooms = catalog(data["rooms"])
     train, held = data["train"], data["held"]
-    train_keys = _split(rooms, train)
-    test_keys = _split(rooms, held, test=True)
+    train_keys = _split(rooms, train, interface=interface)
+    test_keys = _split(rooms, held, test=True, interface=interface)
     if any(a & b for a, b in zip(train_keys, test_keys, strict=True)):
         raise ValueError("train_test_overlap")
     rows = []
     replaced = 0
     for r in train:
-        group = h.training_rows(rooms[r["room"]], r["text"], r["labels"])
+        group = interface.training_rows(rooms[r["room"]], r["text"], r["labels"])
         if deferred_supervision == "route-only" and r["labels"][0] == "mentor":
             # Keep per-request weight, minibatch boundaries and shuffle identical.
             # Do not teach that a deferred action means "stop" for every endpoint
@@ -109,7 +132,7 @@ def prepare(data, seed, *, deferred_supervision="all"):
             group = [group[0]] * len(group)
         rows.extend(group)
     random.Random(seed).shuffle(rows)
-    batches = [h.questions(rooms[r["room"]], r["text"]) for r in held]
+    batches = [interface.questions(rooms[r["room"]], r["text"]) for r in held]
     review = {"rooms": [r for r in data["rooms"] if r["name"] in test_keys[0]], "held": held}
     files = {
         "train.jsonl": b"".join(encoded(r) + b"\n" for r in rows),
@@ -117,7 +140,7 @@ def prepare(data, seed, *, deferred_supervision="all"):
         "answers.private.json": encoded(review),
     }
     design = dict(
-        version=h.VERSION,
+        version=interface.VERSION,
         source=sha(Path(h.__file__).read_bytes()),
         seed=seed,
         distinct=len(train),
@@ -126,13 +149,15 @@ def prepare(data, seed, *, deferred_supervision="all"):
         no_overlap=True,
         files={name: sha(content) for name, content in files.items()},
     )
+    if lamp_groups:
+        design["lamp_groups_source"] = sha(Path(interface.__file__).read_bytes())
     if deferred_supervision != "all":
         design.update(deferred_supervision=deferred_supervision, replaced_device_rows=replaced)
     return files, design
 
 
-def write_bundle(data, dest, seed, *, deferred_supervision="all"):
-    files, design = prepare(data, seed, deferred_supervision=deferred_supervision)
+def write_bundle(data, dest, seed, *, deferred_supervision="all", lamp_groups=False):
+    files, design = prepare(data, seed, deferred_supervision=deferred_supervision, lamp_groups=lamp_groups)
     private_path(dest).mkdir(mode=0o700)
     # The manifest is the completion marker. Never reuse an interrupted directory.
     for name, raw in [*files.items(), ("manifest.json", encoded(design))]:
@@ -146,13 +171,20 @@ def main():
     p.add_argument("--input", required=True, type=Path)
     p.add_argument("--out", required=True, type=Path)
     p.add_argument("--seed", required=True, type=int)
+    p.add_argument("--lamp-groups", action="store_true", help="Use the isolated lamp exception vocabulary")
     p.add_argument("--deferred-supervision", choices=("all", "route-only"), default="all")
     args = p.parse_args()
     try:
         data = json.loads(private_path(args.input).read_bytes())
         print(
             json.dumps(
-                write_bundle(data, args.out, args.seed, deferred_supervision=args.deferred_supervision)
+                write_bundle(
+                    data,
+                    args.out,
+                    args.seed,
+                    deferred_supervision=args.deferred_supervision,
+                    lamp_groups=args.lamp_groups,
+                )
             )
         )
     except (OSError, ValueError, TypeError, KeyError):

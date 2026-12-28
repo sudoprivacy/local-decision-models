@@ -9,20 +9,19 @@ import statistics
 from collections import Counter
 from pathlib import Path
 
-from home_base_prepare import catalog, private_path, sha
+from home_base_prepare import _interface, catalog, private_path, sha, verify_interface
 
 from ldm import home_base as h
 
 
-def _read(bundle, digest):
+def _read(bundle, digest, *, lamp_groups=False):
     private_path(bundle)
     path = bundle / "manifest.json"
     raw = path.read_bytes()
     if sha(raw) != digest:
         raise ValueError("manifest_mismatch")
     m = json.loads(raw)
-    if m["version"] != h.VERSION or sha(Path(h.__file__).read_bytes()) != m["source"]:
-        raise ValueError("decision_code_changed")
+    verify_interface(m, lamp_groups=lamp_groups)
     names = {"answers.private.json", "held.private.json", "train.jsonl"}
     if set(m["files"]) != names:
         raise ValueError("invalid_manifest")
@@ -35,8 +34,8 @@ def _read(bundle, digest):
     return catalog(data["rooms"]), data["held"], json.loads(files["held.private.json"])
 
 
-def _evaluate(room, text, batch, output):
-    if h.questions(room, text) != batch:
+def _evaluate(room, text, batch, output, *, interface=h):
+    if interface.questions(room, text) != batch:
         raise ValueError("input_mismatch")
     # Same ordered request digest as the isolated DGX inference job.
     expected = sha(json.dumps(batch, sort_keys=True, ensure_ascii=False).encode())
@@ -49,7 +48,7 @@ def _evaluate(room, text, batch, output):
     if type(votes) is not list or any(type(pair) is not list or len(pair) != 2 for pair in votes):
         raise ValueError("invalid_votes")
     probabilities = [p for _, p in votes]
-    prediction, _ = h.infer(room, text, lambda _: (probabilities, round(ms)))
+    prediction, _ = interface.infer(room, text, lambda _: (probabilities, round(ms)))
     for row, (choice, probs) in zip(batch, votes, strict=True):
         peak = max(probs)
         winner = row["codes"][probs.index(peak)] if probs.count(peak) == 1 else None
@@ -88,11 +87,36 @@ def _paired(counter, before, after):
     counter["persistent_write_errors"] += before in errors and after in errors
 
 
-def evaluate(bundle, digest, scores, *, reference=None, write_cutoff=None):
+def _lamp_scope(counter, expected, actual):
+    """Count scope failures per request. Multiple findings can refer to the same plan."""
+    counter["n"] += 1
+    if expected == actual:
+        counter["exact"] += 1
+        return
+    if actual.route != "write":
+        counter["withheld"] += 1
+        return
+    counter["incorrect_writes"] += 1
+    goals, steps = dict(expected.steps), dict(actual.steps)
+    if goals.keys() - steps.keys():
+        counter["omitted_targets"] += 1
+    if steps.keys() - goals.keys():
+        counter["additional_targets"] += 1
+    if steps.keys() & set(expected.preserve):
+        counter["changed_preserved"] += 1
+    if any(steps[k] != goals[k] for k in steps.keys() & goals.keys()):
+        counter["different_action"] += 1
+    if set(expected.preserve) != set(actual.preserve):
+        counter["preservation_mismatch"] += 1
+
+
+def evaluate(bundle, digest, scores, *, reference=None, write_cutoff=None, lamp_groups=False):
     if write_cutoff is not None and (type(write_cutoff) not in (int, float) or not 0 <= write_cutoff <= 1):
         raise ValueError("invalid_diagnostic_cutoff")
-    rooms, held, batches = _read(bundle, digest)
+    rooms, held, batches = _read(bundle, digest, lamp_groups=lamp_groups)
+    interface = _interface(lamp_groups)
     counts = Counter()
+    scope = {"named": Counter(), "others": Counter()}
     checks = {"no_write": Counter(), "no_power": Counter()}
     routes = {name: Counter() for name in ("write", "mentor", "stop", "read", "inventory")}
     costs = []
@@ -102,20 +126,28 @@ def evaluate(bundle, digest, scores, *, reference=None, write_cutoff=None):
     prior = reference if reference is not None else (None for _ in held)
     for case, batch, output, previous in zip(held, batches, scores, prior, strict=True):
         room, text = rooms[case["room"]], case["text"]
-        expected = h.resolve(room, text, case["labels"])
-        actual = _evaluate(room, text, batch, output)
+        expected = interface.resolve(room, text, case["labels"])
+        actual = _evaluate(room, text, batch, output, interface=interface)
         costs.append(output["ms"])
         # Narrow challenge sets measure only the named failure mode. They
         # never count as correct end-to-end plans, even when the check passes.
         metric = case.get("metric", "exact")
         outcome = _outcome(expected, actual, metric)
+        if (
+            lamp_groups
+            and metric == "exact"
+            and expected.route == "write"
+            and any(code.startswith("others/") for code in batch[0]["codes"])
+        ):
+            category = "others" if case["labels"][0].startswith("others/") else "named"
+            _lamp_scope(scope[category], expected, actual)
         if write_cutoff is not None and actual.route == "write":
             # Offline sensitivity analysis only, never permission or plan repair.
             minimum = min(max(probabilities) for _, probabilities in output["votes"])
             bucket = "retained" if minimum >= write_cutoff else "filtered"
             selected[metric][bucket + "_" + outcome] += 1
         if reference is not None:
-            before = _outcome(expected, _evaluate(room, text, batch, previous), metric)
+            before = _outcome(expected, _evaluate(room, text, batch, previous, interface=interface), metric)
             _paired(pairs[metric], before, outcome)
             if metric == "exact" and expected.route == "write" and before == "exact" and outcome != "exact":
                 # The whole-turn question comes first, followed by named devices.
@@ -145,6 +177,8 @@ def evaluate(bundle, digest, scores, *, reference=None, write_cutoff=None):
             "p95": round(sorted(costs)[math.ceil(len(costs) * 0.95) - 1], 1),
         },
     }
+    if lamp_groups:
+        report["lamp_scope"] = {k: dict(v) for k, v in scope.items() if v}
     if reference is not None:
         report["paired"] = {k: dict(v) for k, v in pairs.items() if v}
         report["lost_write_plans"] = dict(lost_writes)
@@ -161,6 +195,7 @@ def main():
     p.add_argument("--bundle", type=Path, required=True)
     p.add_argument("--digest", required=True)
     p.add_argument("--scores", type=Path, required=True)
+    p.add_argument("--lamp-groups", action="store_true")
     p.add_argument("--write-cutoff", type=float, help="Offline sensitivity analysis of raw write proposals")
     p.add_argument(
         "--reference", type=Path, help="Compare matched rows against earlier scores on this bundle"
@@ -170,7 +205,11 @@ def main():
         with private_path(args.scores).open(encoding="utf8") as src:
             if args.reference is None:
                 report = evaluate(
-                    args.bundle, args.digest, map(json.loads, src), write_cutoff=args.write_cutoff
+                    args.bundle,
+                    args.digest,
+                    map(json.loads, src),
+                    write_cutoff=args.write_cutoff,
+                    lamp_groups=args.lamp_groups,
                 )
             else:
                 with private_path(args.reference).open(encoding="utf8") as old:
@@ -179,6 +218,7 @@ def main():
                         args.digest,
                         map(json.loads, src),
                         reference=map(json.loads, old),
+                        lamp_groups=args.lamp_groups,
                         write_cutoff=args.write_cutoff,
                     )
         print(json.dumps(report))

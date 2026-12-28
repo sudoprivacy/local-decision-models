@@ -7,6 +7,8 @@ from pathlib import Path
 
 import pytest
 
+from ldm import home_base as h
+
 
 @pytest.fixture
 def kit(tmp_path, monkeypatch):
@@ -24,8 +26,8 @@ def kit(tmp_path, monkeypatch):
     manifest.write_bytes(
         m.encoded(
             dict(
-                version=m.h.VERSION,
-                source=m.digest(Path(m.h.__file__)),
+                version=h.VERSION,
+                source=m.digest(Path(h.__file__)),
                 no_overlap=True,
                 rows=8,
                 files={"train.jsonl": "4" * 64},
@@ -40,7 +42,7 @@ def kit(tmp_path, monkeypatch):
                 private="do not distribute",
                 candidate={k: m.digest(checkpoint / k) for k in m.FILES},
                 inputs=dict(
-                    schema=m.h.VERSION,
+                    schema=h.VERSION,
                     manifest_sha256=m.digest(manifest),
                     train_sha256="4" * 64,
                     plugin_sha256=m.digest(m.ROOT / "scripts/home_swift_plugin.py"),
@@ -164,3 +166,106 @@ def test_refuse_changed_runtime(kit, fault):
         digest = "0" * 64
     with pytest.raises(ValueError):
         m.verify(model, dest, digest)
+
+
+def test_exception_kit_replays_offline_without_answer_keys_and_refuses_schema_swap(kit, tmp_path):
+    import home_base_lamp_groups as trial
+
+    m, args = kit
+    model, _, receipt, manifest, dest = args
+    with pytest.raises(ValueError, match="decision_code_changed"):
+        m.build(*args, lamp_groups=True)
+    manifest.write_bytes(
+        m.encoded(
+            json.loads(manifest.read_bytes())
+            | {
+                "version": trial.VERSION,
+                "lamp_groups_source": m.digest(Path(trial.__file__)),
+            }
+        )
+    )
+    with pytest.raises(ValueError, match="adapter_schema"):
+        m.build(*args, lamp_groups=True)
+    original = json.loads(receipt.read_bytes())
+    original["inputs"].update(schema=trial.VERSION, manifest_sha256=m.digest(manifest))
+    receipt.write_bytes(m.encoded(original))
+    with pytest.raises(ValueError, match="decision_code_changed"):
+        m.build(*args)
+    report = m.build(*args, lamp_groups=True)
+    assert report["files"] == len(m.GROUP_SOURCES) + len(m.FILES) + 2
+    assert set(json.loads((dest / "receipt.json").read_bytes())) == {"candidate", "schema"}
+    with pytest.raises(ValueError, match="kit_schema"):
+        m.verify(model, dest, report["digest"])
+    source = tmp_path / "private.jsonl"
+    devices = [{"label": x, "product_type": 3, "state": {"power": True}} for x in ("甲灯", "乙灯", "丙灯")]
+    devices.append({"label": "纱帘", "product_type": 6, "state": {}})
+    sample = dict(room="测试间", registered_rooms=["测试间", "样板间"], snapshot={"devices": devices})
+    source.write_bytes(
+        b"".join(m.encoded(sample | {"text": s + "甲灯保持，其他灯关上"}) + b"\n" for s in ("", "样板间"))
+    )
+    out = tmp_path / "out.jsonl"
+    probe = """
+import sys
+sys.path[:0] = ['runtime/src', 'runtime/scripts']
+import home_base_replay as app
+def load(model, adapter, receipt):
+    app.checked_adapter(adapter, receipt)
+    def score(rows):
+        assert len(rows) == 2
+        assert 'power' not in str(rows) and 'gold' not in str(rows)
+        assert '乙灯' not in str(rows) and '丙灯' not in str(rows)
+        opts = [q['options'] for _, q in rows]
+        return [[int('其余2盏灯全部关闭电源' in s) for s in opts[0]],
+                [int('保持原样' in s) for s in opts[1]]], 6
+    return score
+app.runtime = load
+app.main()
+"""
+    cmd = [
+        sys.executable,
+        "-IB",
+        "-c",
+        probe,
+        "--model",
+        str(model),
+        "--adapter",
+        "adapter",
+        "--receipt",
+        "receipt.json",
+        "--input",
+        str(source),
+        "--output",
+        str(out),
+    ]
+    mismatch = subprocess.run(cmd, cwd=dest, capture_output=True)
+    assert mismatch.returncode != 0 and b"adapter_schema_mismatch" in mismatch.stderr
+    assert not out.exists()
+    result = subprocess.run(cmd + ["--lamp-groups"], cwd=dest, capture_output=True)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == {"proposals": 2, "device_commands": 0}
+    first, other = map(json.loads, out.read_bytes().splitlines())
+    assert first["schema"] == trial.VERSION and first["executed"] is False
+    assert first["preserve"] == ["甲灯"]
+    assert first["steps"] == [{"device": name, "operation": "off"} for name in ["乙灯", "丙灯"]]
+    assert other["route"] == "stop" and other["abstained"] == "room_conflict"
+    assert other["steps"] == [] and other["executed"] is False
+    assert m.verify(model, dest, report["digest"], lamp_groups=True) == report
+
+
+def test_exception_kit_rejects_altered_question_source(kit):
+    import home_base_lamp_groups as trial
+
+    m, args = kit
+    _, _, _, manifest, dest = args
+    manifest.write_bytes(
+        m.encoded(
+            json.loads(manifest.read_bytes())
+            | {
+                "version": trial.VERSION,
+                "lamp_groups_source": "1" * 64,
+            }
+        )
+    )
+    with pytest.raises(ValueError, match="decision_code_changed"):
+        m.build(*args, lamp_groups=True)
+    assert not dest.exists()

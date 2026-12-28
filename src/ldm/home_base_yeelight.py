@@ -100,14 +100,19 @@ def advise_profile(profile, topology, room_id, text, score_rows, *, registered_s
 def advise(room, text, score_rows, *, registered_rooms=()):
     """No write credentials or dispatch callback. 'write' means requested intent only."""
     result, cost = infer(room, text, score_rows)
+    return _proposal(room, text, result, cost, registered_rooms, VERSION, digest(room, text))
+
+
+def _proposal(room, text, result, cost, registered_rooms, schema, binding):
+    """Apply the same local room/channel checks to every offline vocabulary."""
     reason = target_conflict(room, text, result, registered_rooms)
     if reason:
         result = Decision("stop")
     return dict(
-        schema=VERSION,
+        schema=schema,
         mode="advice",
         executed=False,
-        request_binding=digest(room, text),
+        request_binding=binding,
         route=result.route,
         steps=[_step(*step) for step in result.steps],
         preserve=list(result.preserve),

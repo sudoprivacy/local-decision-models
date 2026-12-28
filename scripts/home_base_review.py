@@ -16,16 +16,36 @@ from contextlib import ExitStack
 from pathlib import Path
 
 from home_base_grade import _evaluate, _outcome, _paired, _read
-from home_base_prepare import _split, private_path, sha
-
-from ldm import home_base as h
+from home_base_prepare import _interface, _split, private_path, sha
 
 FORMS = ("direct", "tutorial", "deferred", "ready")
 PAIR_ROUTES = {"more": "stop", "extra": "stop", "room": "stop", "question": "stop", "event": "mentor"}
 WRITE_ERRORS = {"unexpected_write", "partial_write", "wrong_plan", "violation"}
+LAMP_PAIRS = ("single", "value", "double", "repeat")
 
 
-def _design(bundle, recipe, digest):
+def _lamp_pair(kind, first, second, direct, contrast):
+    """Both requests specify the same goal but change the set of lamps."""
+    if first[0] not in ("one", "pair") or not second[0].startswith("others/"):
+        return False
+    op = second[0].split("/", 1)[1]
+    if contrast.route != "write" or any(v != op for _, v in direct.steps):
+        return False
+    if len(first) == 2:
+        return kind == ("single" if op in ("on", "off") else "value")
+    if len(first) != 3:
+        return False
+    if kind == "double":
+        return len(direct.steps) == len(contrast.preserve) == 2
+    return (
+        kind == "repeat"
+        and len(direct.steps) == len(contrast.preserve) == 1
+        and direct.preserve == contrast.preserve
+        and set(direct.steps) < set(contrast.steps)
+    )
+
+
+def _design(bundle, recipe, digest, *, lamp_groups=False):
     if sha(recipe) != digest:
         raise ValueError("review_digest_mismatch")
     plan = json.loads(recipe)
@@ -34,13 +54,14 @@ def _design(bundle, recipe, digest):
         {"bundle", "history", "pairs"},
     ):
         raise ValueError("invalid_review_spec")
-    rooms, held, inputs = _read(bundle, plan["bundle"])
+    rooms, held, inputs = _read(bundle, plan["bundle"], lamp_groups=lamp_groups)
+    interface = _interface(lamp_groups)
     paired = "pairs" in plan
     boundary, groups = plan["history"], plan["pairs" if paired else "contrasts"]
     if type(boundary) is not int or not 0 < boundary < len(held) or len(held) != len(inputs):
         raise ValueError("invalid_review_split")
     old, new = held[:boundary], held[boundary:]
-    old_keys, new_keys = (_split(rooms, s, test=True) for s in (old, new))
+    old_keys, new_keys = (_split(rooms, s, test=True, interface=interface) for s in (old, new))
     if any(a & b for a, b in zip(old_keys, new_keys, strict=True)):
         raise ValueError("overlapping_holdout")
     if not any(c.get("metric", "exact") == "exact" for c in old) or any(
@@ -52,9 +73,9 @@ def _design(bundle, recipe, digest):
     wanted = []
     for record, batch in zip(held, inputs, strict=True):
         room, text = rooms[record["room"]], record["text"]
-        if h.questions(room, text) != batch:
+        if interface.questions(room, text) != batch:
             raise ValueError("unbound_review_case")
-        wanted.append(h.resolve(room, text, record["labels"]))
+        wanted.append(interface.resolve(room, text, record["labels"]))
     used = set()
     for row in groups:
         if type(row) is not list or len(row) != (3 if paired else 4):
@@ -66,7 +87,10 @@ def _design(bundle, recipe, digest):
             raise ValueError("duplicate_contrast_case")
         used.update(ids)
         direct, contrast, *rest = [wanted[i] for i in ids]
-        if paired:
+        if paired and lamp_groups and row[0] in LAMP_PAIRS:
+            first, second = (held[i]["labels"] for i in ids)
+            valid = _lamp_pair(row[0], first, second, direct, contrast)
+        elif paired:
             valid = type(row[0]) is str and PAIR_ROUTES.get(row[0]) == contrast.route
         else:
             later, ready = rest
@@ -82,7 +106,7 @@ def _design(bundle, recipe, digest):
 
 
 def _pair_results(groups, outcomes):
-    counts = {key: Counter() for key in (*PAIR_ROUTES, "all")}
+    counts = {key: Counter() for key in (*PAIR_ROUTES, *LAMP_PAIRS, "all")}
     for kind, yes, no in groups:
         for group in (kind, "all"):
             counter = counts[group]
@@ -108,8 +132,9 @@ def _four_results(groups, outcomes):
     return {"by_form": {k: dict(v) for k, v in grouped.items()}, "all_four": dict(complete)}
 
 
-def review(bundle, recipe, digest, *, reference=None, candidate=None):
-    rooms, held, inputs, wanted, n, groups, paired = _design(bundle, recipe, digest)
+def review(bundle, recipe, digest, *, reference=None, candidate=None, lamp_groups=False):
+    rooms, held, inputs, wanted, n, groups, paired = _design(bundle, recipe, digest, lamp_groups=lamp_groups)
+    interface = _interface(lamp_groups)
     report = {"history": n, "unseen": len(held) - n, ("pairs" if paired else "contrasts"): len(groups)}
     if reference is None and candidate is None:
         return report
@@ -123,7 +148,10 @@ def review(bundle, recipe, digest, *, reference=None, candidate=None):
         metric = case.get("metric", "exact")
         key = metric if metric != "exact" else ("history" if idx < n else "unseen")
         pair = tuple(
-            _outcome(goal, _evaluate(rooms[case["room"]], case["text"], batch, row), metric) for row in (a, b)
+            _outcome(
+                goal, _evaluate(rooms[case["room"]], case["text"], batch, row, interface=interface), metric
+            )
+            for row in (a, b)
         )
         outcomes.append(pair)
         counter = totals[key]
@@ -155,6 +183,7 @@ def main():
     parser.add_argument("--digest", required=True)
     parser.add_argument("--reference", type=Path)
     parser.add_argument("--candidate", type=Path)
+    parser.add_argument("--lamp-groups", action="store_true")
     a = parser.parse_args()
     try:
         with ExitStack() as stack:
@@ -170,6 +199,7 @@ def main():
                 a.digest,
                 reference=scores(a.reference),
                 candidate=scores(a.candidate),
+                lamp_groups=a.lamp_groups,
             )
         print(json.dumps(result))
     except (ValueError, TypeError, KeyError, IndexError, OverflowError, OSError):

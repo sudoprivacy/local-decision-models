@@ -258,3 +258,68 @@ def test_cli_reviews_both_private_files_or_neither(design, monkeypatch, capsys):
     with pytest.raises(SystemExit):
         r.main()
     assert capsys.readouterr().out == ""
+
+
+def test_paired_lamp_scopes_cover_same_targets_with_a_different_extent(design, tmp_path):
+    import home_base_score as scorer
+
+    review, p, _, _, _, _ = design
+    rooms = [
+        {"name": name, "devices": [{"name": s + "灯", "kind": "lamp"} for s in names]}
+        for name, names in [("训练间", "甲"), ("旧间", "乙"), ("新间", "丙丁戊")]
+    ]
+
+    def case(room, text, *labels):
+        return {"room": room, "text": text, "labels": list(labels)}
+
+    data = dict(
+        rooms=rooms,
+        train=[case("训练间", "关甲灯", "one", "off")],
+        held=[
+            case("旧间", "打开乙灯", "one", "on"),
+            case("新间", "开丙灯", "one", "on"),
+            case("新间", "丙灯之外都开", "others/on", "preserve"),
+            case("新间", "丙灯调到55%", "one", "brightness:55"),
+            case("新间", "除了丙灯都调到55%", "others/brightness:55", "preserve"),
+            case("新间", "丙灯和丁灯关掉", "pair", "off", "off"),
+            case("新间", "丙灯和丁灯别动其他灯关掉", "others/off", "preserve", "preserve"),
+            case("新间", "丁灯不变，关丙灯", "one", "preserve", "off"),
+            case("新间", "关丙灯和其余灯，丁灯不变", "others/off", "off", "preserve"),
+            case("新间", "关丁灯和其余灯，丙灯不变", "others/off", "off", "preserve"),
+        ],
+    )
+    dest = tmp_path / "scopes"
+    bundle = p.write_bundle(data, dest, 99, lamp_groups=True)["digest"]
+    pairs = [["single", 1, 2], ["value", 3, 4], ["double", 5, 6], ["repeat", 7, 8]]
+
+    def audit(rows, **kwargs):
+        recipe = p.encoded(dict(bundle=bundle, history=1, pairs=rows))
+        return review.review(dest, recipe, p.sha(recipe), lamp_groups=True, **kwargs)
+
+    assert audit(pairs) == {"history": 1, "unseen": 9, "pairs": 4}
+    for bad in (
+        ["value", 1, 2],
+        ["single", 3, 4],
+        ["double", 7, 8],
+        ["repeat", 7, 9],
+        ["repeat", 5, 6],
+        ["repeat", 8, 7],
+        ["repeat", 7, 6],
+        ["double", 5, 8],
+    ):
+        with pytest.raises(ValueError, match="invalid_contrast_goals"):
+            audit([bad])
+    batches = json.loads((dest / "held.private.json").read_bytes())
+
+    def vote(i, labels):
+        batch = batches[i]
+        probs = [[int(c == label) for c in row["codes"]] for row, label in zip(batch, labels, strict=True)]
+        return scorer.score_batch(batch, lambda _: (probs, 7))
+
+    gold = [vote(i, row["labels"]) for i, row in enumerate(data["held"])]
+    bad = gold.copy()
+    bad[8] = vote(8, ["one", "off", "preserve"])
+    report = audit(pairs, reference=gold, candidate=bad)
+    assert report["by_pair"]["all"]["candidate_both"] == 3
+    assert report["by_pair"]["repeat"]["candidate_write_errors"] == 1
+    assert "new_write_errors" in report["offline_holds"]
