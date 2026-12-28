@@ -52,6 +52,64 @@ def design(tmp_path, monkeypatch):
     return review, p, bundle, plan, vote, gold
 
 
+def test_order_audit_uses_model_draft_and_hides_grades(design, tmp_path):
+    import home_base_recheck as audit
+    import home_base_score as scorer
+
+    _, p, bundle, plan, vote, scores = design
+    scores[0] = vote(0, "one", "on")
+    scores[1] = vote(1, "one", "on")
+    items = audit.proposals(bundle, plan["bundle"], scores)
+    assert [k for k, _ in items] == ["error", "error", "correct", "correct", "correct"]
+    path = tmp_path / "unlabeled.json"
+    assert audit.export(items, path) == {"requests": 5, "input_sha256": p.sha(path.read_bytes())}
+    raw = json.loads(path.read_bytes())
+    assert raw == [rows for _, rows in items]
+    assert "打开电源" in raw[0][0]["question"]["question"]
+    assert "关闭电源" not in raw[0][0]["question"]["question"]
+    assert raw[0][0]["state"]["用户原话"] == "关丙灯"
+    assert raw[0][1]["codes"] == raw[0][0]["codes"][::-1]
+    assert raw[0][1]["question"]["options"] == raw[0][0]["question"]["options"][::-1]
+    with pytest.raises(FileExistsError):
+        audit.export(items, path)
+    rechecks = [scorer.score_batch(rows, lambda _: ([[1, 0, 0, 0, 0], [1, 0, 0, 0, 0]], 34)) for rows in raw]
+    assert audit.grade(items, rechecks) == {
+        "correct": {"n": 3, "forward": 3, "reverse": 0, "both": 0, "disagree": 3},
+        "error": {"n": 2, "forward": 2, "reverse": 0, "both": 0, "disagree": 2},
+    }
+    with pytest.raises(ValueError):
+        audit.grade(items, rechecks[:-1])
+
+
+@pytest.mark.parametrize("fault", ["digest", "votes", "order", "count", "nan", "bool"])
+def test_recheck_preserves_binding_and_narrow_metrics(design, fault):
+    import home_base_recheck as audit
+    import home_base_score as scorer
+
+    _, _, bundle, plan, vote, scores = design
+    items = audit.proposals(bundle, plan["bundle"], scores)
+    checks = [
+        scorer.score_batch(rows, lambda _: ([[1, 0, 0, 0, 0], [0, 0, 0, 0, 1]], 5)) for _, rows in items
+    ]
+    assert audit.grade([("ungraded", items[0][1])], [checks[0]]) == {
+        "ungraded": {"n": 1, "forward": 1, "reverse": 1, "both": 1, "disagree": 0}
+    }
+    if fault == "digest":
+        checks[0]["h"] = "0" * 64
+    if fault == "votes":
+        checks[0]["votes"][0][0] = "scope"
+    if fault == "order":
+        checks.reverse()
+    if fault == "count":
+        checks.append(checks[0])
+    if fault == "nan":
+        checks[0]["votes"][0][1][0] = float("nan")
+    if fault == "bool":
+        checks[0]["ms"] = True
+    with pytest.raises(ValueError):
+        audit.grade(items, checks)
+
+
 def test_contrast_improvement_never_cancels_a_new_write_error(design):
     review, p, bundle, plan, vote, gold = design
     spec = p.encoded(plan)

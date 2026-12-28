@@ -83,6 +83,22 @@ python scripts/home_base_review.py --bundle "$PRIVATE/frozen" --review "$PRIVATE
 
 第一次只查分组和输入。第二次逐条检查两版分数、整句和各对象的选择，分开统计历史题、新房间、专项风险和四句全部正确的组数。历史完整计划退步、新房间无提升、新增或仍有误写建议都会列入 `offline_holds`。命令正常退出只表示验分成功。即使列表为空也不授予现场权限。
 
+## 同一个模型能否发现草案的错误
+
+这项离线试验取回此前模型实际给出的写入建议，连同原话交给同一模型复核。每份建议在同一批次分别使用正序和倒序的选项。两次结果相关，不能当成两名独立审核者。先在验分端导出试题，隔离评分环境只接收无标签输入，最后把分数带回验分端。
+
+```bash
+python scripts/home_base_recheck.py --bundle "$PRIVATE/frozen" --digest "$MANIFEST_SHA256" \
+  --scores "$PRIVATE/scores.jsonl" --export "$PRIVATE/recheck.json"
+# 把上一步输出的 input_sha256 作为 RECHECK_SHA256
+python scripts/home_base_score.py --model "$MODEL" --adapter "$CHECKPOINT" --receipt "$RECEIPT" \
+  --input "$PRIVATE/recheck.json" --input-digest "$RECHECK_SHA256" --output "$PRIVATE/judgments.jsonl"
+python scripts/home_base_recheck.py --bundle "$PRIVATE/frozen" --digest "$MANIFEST_SHA256" \
+  --scores "$PRIVATE/scores.jsonl" --recheck "$PRIVATE/judgments.jsonl"
+```
+
+`correct` 为完整匹配的建议，`error` 为错误建议或明确违反专项限制的建议。只通过专项检查的建议记在 `ungraded`。每组按两种顺序分别报告模型认为可以执行的数量，`both` 为两次均同意的数量，`disagree` 为只有一次同意的数量。尤其要同时看错误建议有多少被放过、正确建议有多少被拦下。该工具不改写方案，也不参与在线发令。
+
 ## 私有离线评测包
 
 在原隔离环境，使用可信训练回执、原制备清单和相同版本的仓库代码。新目录内只包含推理所需的 Python 文件、LoRA 配置与权重、决策头、最小回执和文件清单。不复制训练样本、测试输入与答案、优化器或整个训练目录。适配器及其配置仍属私有数据。包留在受控环境和 Git 之外。
