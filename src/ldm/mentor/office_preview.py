@@ -7,6 +7,7 @@ The office client receives presentation text, never a signed operation or vote.
 import io
 import json
 import re
+from concurrent.futures import ThreadPoolExecutor
 from time import perf_counter
 
 from . import local_teacher, native_power, nine_wire, preview_checks, web
@@ -61,7 +62,7 @@ def _explain_keep(text, result, frame, probe):
     result["结果"] = "verified_unchanged"
 
 
-def _verified(text, probe):
+def _verified(text, probe, *, on_unconfirmed=None, overlap=False):
     start = perf_counter()
     frame = None
 
@@ -72,7 +73,27 @@ def _verified(text, probe):
             frame = reply.get("synthetic_frame")
         return reply
 
-    result = web.guarded_preview(text, probe=observe)
+    if overlap:
+        # preview() supplies an input-bound, local-only projection only for
+        # multiple targets. These requests always need the alias review.
+        def paired(raw, payload):
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                alias = pool.submit(probe, "teacher", dict(payload, local_review=True))
+                first = observe("nine", raw)
+                try:
+                    answer = alias.result()
+                except (ValueError, OSError, KeyError, TypeError):
+                    # Preserve the distinction between a failed primary and a
+                    # failed review. The consumer will reject the missing answer.
+                    answer = None
+                return first, answer
+
+        observe.paired = paired
+
+    if on_unconfirmed is None:
+        result = web.guarded_preview(text, probe=observe)
+    else:
+        result = web.guarded_preview(text, probe=observe, on_unconfirmed=on_unconfirmed)
     plan = result["计划"]
     if not plan:
         if "待核实灯态" in result:

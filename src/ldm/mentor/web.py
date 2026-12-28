@@ -40,7 +40,7 @@ def _kept_pair(result, text, step):
     return None
 
 
-def guarded_preview(text, *, probe):
+def guarded_preview(text, *, probe, on_unconfirmed=None):
     """Screen a proposed single power change before display or external comparison."""
     start = perf_counter()
     result = preview(text, probe=probe)
@@ -63,6 +63,12 @@ def guarded_preview(text, *, probe):
                 raise
             unchanged = _unchanged(result, text, plan["步骤"][0])
             if not unchanged:
+                if on_unconfirmed is not None:
+                    # Offline comparisons can inspect the validated local proposal.
+                    # The observer cannot change the refusal or its displayed result.
+                    from copy import deepcopy
+
+                    on_unconfirmed(deepcopy(plan))
                 raise
             name, power = unchanged
             vote = check(text)

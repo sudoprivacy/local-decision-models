@@ -53,6 +53,7 @@ def build(
     preview_level_study=False,
     office_joint_preview=False,
     office_context_preview=False,
+    office_overlap_preview=False,
 ):
     variants = (
         pair_study,
@@ -63,6 +64,7 @@ def build(
         preview_level_study,
         office_joint_preview,
         office_context_preview,
+        office_overlap_preview,
     )
     if sum(variants) > 1:
         raise ValueError("multiple_studies")
@@ -77,7 +79,8 @@ def build(
         if set(changes) != {"PROMPT", "SPEECH", "OTHER_LAMP"}:
             raise ValueError("invalid_study_fields")
     files = {"__main__.py": ENTRY}
-    joint_preview = office_joint_preview or office_context_preview
+    context_preview = office_context_preview or office_overlap_preview
+    joint_preview = office_joint_preview or context_preview
     level_preview = preview_level_study or joint_preview
     if office_preview or preview_state_study or level_preview:
         files["__main__.py"] = ENTRY.replace(b"mentor.native_power", b"mentor.office_preview")
@@ -100,7 +103,9 @@ def build(
                     "    result = preview_levels.evaluate(text) if preview_levels.fits(text) else _verified(text, probe)\n"
                     "    message = web.render(result)"
                 )
-                if office_context_preview:
+                if office_overlap_preview:
+                    hook = hook.replace("_verified(text, probe)", "_verified(text, probe, overlap=True)")
+                if context_preview:
                     hook = hook.replace(
                         "    message = web.render(result)",
                         "    from .preview_context import check\n    message = web.render(check(text, result))",
@@ -138,7 +143,7 @@ def build(
             for field, text in changes.items():
                 src = _study_source(src, field, text)
         files[f"mentor/{name}.py"] = src.encode("utf8")
-    if office_context_preview:
+    if context_preview:
         files["mentor/preview_context.py"] = (base / "preview_context.py").read_text(encoding="utf8").encode()
     if joint_preview:
         files["mentor/preview_joint.py"] = (base / "preview_joint.py").read_text(encoding="utf8").encode()
@@ -155,6 +160,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("destination", type=Path)
     study = parser.add_mutually_exclusive_group()
+    study.add_argument(
+        "--office-overlap-preview",
+        action="store_true",
+        help="Overlap local alias review with the primary decision for synthetic multi-lamp previews",
+    )
     study.add_argument(
         "--office-context-preview",
         action="store_true",
