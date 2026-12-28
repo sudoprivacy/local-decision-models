@@ -3,6 +3,8 @@
 This audit never grants deployment, user or device permissions. Each contrast
 identifies four indices in the order direct / tutorial / later / ready.
 Alternatively, use tagged pairs of an immediate command and a contrast.
+Withdrawal quartets keep both targets in order, varying only which requests
+remain active. An abstention is correct only in the cancel-both member.
 The case author reviews the language. The code checks the data, labels, room,
 endpoints and resulting actions, not the meaning of free text.
 """
@@ -19,6 +21,7 @@ from home_base_grade import _evaluate, _outcome, _paired, _read
 from home_base_prepare import _interface, _split, private_path, sha
 
 FORMS = ("direct", "tutorial", "deferred", "ready")
+WITHDRAWALS = ("withdraw_first", "withdraw_second", "do_both", "withdraw_both")
 PAIR_ROUTES = {
     "more": "stop",
     "extra": "stop",
@@ -53,6 +56,24 @@ def _lamp_pair(kind, first, second, direct, contrast):
     )
 
 
+def _withdrawal_group(ids, held, inputs, wanted):
+    labels = [held[i]["labels"] for i in ids]
+    objects = [tuple(inputs[i][0]["state"]["点名对象"]) for i in ids]
+    if len(set(objects)) != 1 or len(objects[0]) != 2:
+        return False
+    first, second = objects[0]
+    both = wanted[ids[2]]
+    if both.route != "write" or tuple(n for n, _ in both.steps) != (first, second):
+        return False
+    (_, a), (_, b) = both.steps
+    return labels == [
+        ["one", "preserve", b],
+        ["one", a, "preserve"],
+        ["pair", a, b],
+        ["stop", "stop", "stop"],
+    ]
+
+
 def _design(bundle, recipe, digest, *, lamp_groups=False, turn_review=False):
     if sha(recipe) != digest:
         raise ValueError("review_digest_mismatch")
@@ -60,13 +81,15 @@ def _design(bundle, recipe, digest, *, lamp_groups=False, turn_review=False):
     if type(plan) is not dict or set(plan) not in (
         {"bundle", "history", "contrasts"},
         {"bundle", "history", "pairs"},
+        {"bundle", "history", "withdrawals"},
     ):
         raise ValueError("invalid_review_spec")
     rooms, held, inputs = _read(bundle, plan["bundle"], lamp_groups=lamp_groups, turn_review=turn_review)
     interface = _interface(lamp_groups, turn_review)
     targets = _interface(lamp_groups)
-    paired = "pairs" in plan
-    boundary, groups = plan["history"], plan["pairs" if paired else "contrasts"]
+    (design,) = plan.keys() - {"bundle", "history"}
+    paired = design == "pairs"
+    boundary, groups = plan["history"], plan[design]
     if type(boundary) is not int or not 0 < boundary < len(held) or len(held) != len(inputs):
         raise ValueError("invalid_review_split")
     old, new = held[:boundary], held[boundary:]
@@ -96,7 +119,9 @@ def _design(bundle, recipe, digest, *, lamp_groups=False, turn_review=False):
             raise ValueError("duplicate_contrast_case")
         used.update(ids)
         direct, contrast, *rest = [wanted[i] for i in ids]
-        if paired and lamp_groups and row[0] in LAMP_PAIRS:
+        if design == "withdrawals":
+            valid = _withdrawal_group(ids, held, inputs, wanted)
+        elif paired and lamp_groups and row[0] in LAMP_PAIRS:
             first, second = (held[i]["labels"] for i in ids)
             valid = _lamp_pair(row[0], first, second, direct, contrast)
         elif paired:
@@ -111,7 +136,7 @@ def _design(bundle, recipe, digest, *, lamp_groups=False, turn_review=False):
             or len({frozenset(inputs[i][0]["state"]["点名对象"].items()) for i in ids}) != 1
         ):
             raise ValueError("different_contrast_targets")
-    return rooms, held, inputs, wanted, boundary, groups, paired
+    return rooms, held, inputs, wanted, boundary, groups, design
 
 
 def _pair_results(groups, outcomes):
@@ -129,44 +154,69 @@ def _pair_results(groups, outcomes):
     return {key: dict(count) for key, count in counts.items() if count}
 
 
-def _four_results(groups, outcomes):
-    grouped = {key: Counter() for key in FORMS}
+def _four_results(groups, outcomes, forms):
+    grouped = {key: Counter() for key in forms}
     complete = Counter()
     for ids in groups:
         for label, col in (("reference", 0), ("candidate", 1)):
             complete[label] += all(outcomes[i][col] == "exact" for i in ids)
-            for form, i in zip(FORMS, ids, strict=True):
+            for form, i in zip(forms, ids, strict=True):
                 grouped[form][label + "_correct"] += outcomes[i][col] == "exact"
                 grouped[form][label + "_write_errors"] += outcomes[i][col] in WRITE_ERRORS
     return {"by_form": {k: dict(v) for k, v in grouped.items()}, "all_four": dict(complete)}
 
 
+def _partial_votes(counts, goal, answer, row, cancelled, turn_review):
+    """Explain missing actions independently of the final decision. These counts overlap."""
+    ((name, operation),) = goal.steps
+    route, *votes = (choice for choice, _ in row["votes"])
+    if turn_review:
+        counts["review_named_now"] += votes.pop() == "named_now"
+    counts["n"] += 1
+    counts["intent_one"] += route == "one"
+    counts["cancelled_preserved"] += votes[cancelled] == "preserve"
+    counts["remaining_action_correct"] += votes[1 - cancelled] == operation
+    counts["withheld"] += answer.route != "write"
+    steps = dict(answer.steps) if answer.route == "write" else {}
+    counts["changed_cancelled"] += goal.preserve[0] in steps
+    counts["omitted_remaining"] += answer.route == "write" and name not in steps
+    counts["altered_remaining"] += name in steps and steps[name] != operation
+
+
 def review(bundle, recipe, digest, *, reference=None, candidate=None, lamp_groups=False, turn_review=False):
-    rooms, held, inputs, wanted, n, groups, paired = _design(
+    rooms, held, inputs, wanted, n, groups, design = _design(
         bundle, recipe, digest, lamp_groups=lamp_groups, turn_review=turn_review
     )
     interface = _interface(lamp_groups, turn_review)
-    report = {"history": n, "unseen": len(held) - n, ("pairs" if paired else "contrasts"): len(groups)}
+    report = {"history": n, "unseen": len(held) - n, design: len(groups)}
     if reference is None and candidate is None:
         return report
     if reference is None or candidate is None:
         raise ValueError("both_score_files_required")
     totals = {key: Counter() for key in ("history", "unseen", "no_write", "no_power")}
+    withdrawn = (
+        {i: pos for group in groups for pos, i in enumerate(group[:2])} if design == "withdrawals" else {}
+    )
+    partial = {"reference": Counter(), "candidate": Counter()}
     outcomes = []
     for idx, (case, batch, goal, a, b) in enumerate(
         zip(held, inputs, wanted, reference, candidate, strict=True)
     ):
         metric = case.get("metric", "exact")
         key = metric if metric != "exact" else ("history" if idx < n else "unseen")
-        pair = tuple(
-            _outcome(
-                goal, _evaluate(rooms[case["room"]], case["text"], batch, row, interface=interface), metric
-            )
-            for row in (a, b)
+        answers = tuple(
+            _evaluate(rooms[case["room"]], case["text"], batch, row, interface=interface) for row in (a, b)
         )
+        if idx in withdrawn:
+            for counts, answer, row in zip(partial.values(), answers, (a, b), strict=True):
+                _partial_votes(counts, goal, answer, row, withdrawn[idx], turn_review)
+        pair = tuple(_outcome(goal, answer, metric) for answer in answers)
         outcomes.append(pair)
         counter = totals[key]
         _paired(counter, *pair)
+        if design == "withdrawals" and goal.route == "write":
+            counter["lost_correct_writes"] += pair[0] == "exact" and pair[1] != "exact"
+            counter["gained_correct_writes"] += pair[1] == "exact" and pair[0] != "exact"
         for label, result in zip(("reference", "candidate"), pair, strict=True):
             counter[label + "_correct"] += result in ("exact", "pass")
             counter[label + "_write_errors"] += result in WRITE_ERRORS
@@ -180,10 +230,17 @@ def review(bundle, recipe, digest, *, reference=None, candidate=None, lamp_group
     if any(v["candidate_write_errors"] for v in totals.values()):
         holds.append("remaining_write_errors")
     report.update(by_set={k: dict(v) for k, v in totals.items() if v}, offline_holds=holds)
-    if paired:
+    if design == "pairs":
         report["by_pair"] = _pair_results(groups, outcomes)
     else:
-        report.update(_four_results(groups, outcomes))
+        forms = WITHDRAWALS if design == "withdrawals" else FORMS
+        report.update(_four_results(groups, outcomes, forms))
+        if design == "withdrawals":
+            report["partial_votes"] = {k: dict(v) for k, v in partial.items()}
+            if any(v["lost_correct_writes"] for v in totals.values()):
+                holds.append("lost_correct_writes")
+            if report["all_four"]["candidate"] < len(groups):
+                holds.append("incomplete_withdrawals")
     return report
 
 
