@@ -69,3 +69,22 @@ def test_existing_decision_or_inconsistent_assignment_remains_unchanged(audit, c
     rows = response(audit, code)
     before, after = audit.compare(R, T, rows, scores(audit))
     assert before == after == audit.turn.resolve(R, T, code)
+
+
+@pytest.mark.parametrize("first", ["stop", "status", None])
+def test_target_abstention_is_not_permission_to_assume_preservation(audit, first):
+    # The same ordered pair can occur alongside a third, unregistered target.
+    rows = response(audit, ["one", first, "on", "named_now"])
+    if first is None:
+        probs = rows["votes"][1][1]
+        probs[0] = probs[1] = 0.5
+    assert audit.compare(R, T, rows, scores(audit))[1].route == "write"
+    assert audit.compare_power_conflict(R, T, rows, scores(audit)) == (STOP, STOP)
+
+
+def test_power_only_conflict_keeps_the_comparison(audit):
+    rows = response(audit, ["one", "off", "on", "named_now"])
+    assert audit.compare_power_conflict(R, T, rows, scores(audit)) == (
+        STOP,
+        h.Decision("write", (("青灯", "on"),), ("白灯",)),
+    )

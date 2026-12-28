@@ -32,3 +32,16 @@ def compare(room, text, response, scores):
         if assignment != "preserve" and vote != assignment:
             return before, before
     return before, alternative
+
+
+def compare_power_conflict(room, text, response, scores):
+    """Narrow the counterfactual to a conflict of one versus two power votes.
+
+    A target-level stop, tie or non-power vote is never permission to infer
+    preservation. Keeping the broad comparison separate makes its regressions
+    reproducible. Neither diagnostic can establish catalog completeness.
+    """
+    before, candidate = compare(room, text, response, scores)
+    if any(vote not in ("on", "off") for vote, _ in response["votes"][1:-1]):
+        return before, before
+    return before, candidate
