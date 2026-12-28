@@ -36,9 +36,73 @@ def data():
     }
 
 
+def test_route_only_reweights_mentor_without_changing_the_split_or_batch_order(tools, data, tmp_path):
+    p, _, _ = tools
+    data["rooms"][0]["devices"].append({"name": "D灯", "kind": "lamp"})
+    data["train"].extend(
+        [
+            {"room": "甲屋", "text": "等客人到了开A灯，D灯不动", "labels": ["mentor", "stop", "stop"]},
+            {"room": "甲屋", "text": "明早开D灯", "labels": ["mentor", "stop"]},
+            {"room": "甲屋", "text": "每天早上叫我", "labels": ["mentor"]},
+            {"room": "甲屋", "text": "怎么开D灯", "labels": ["stop", "stop"]},
+            {"room": "甲屋", "text": "打开D灯，A灯不变", "labels": ["one", "on", "preserve"]},
+        ]
+    )
+    a, before = p.prepare(data, 5)
+    assert (a, before) == p.prepare(data, 5, deferred_supervision="all")
+    b, after = p.prepare(data, 5, deferred_supervision="route-only")
+    assert before["rows"] == after["rows"] == 13
+    assert "deferred_supervision" not in before
+    assert after["deferred_supervision"] == "route-only" and after["replaced_device_rows"] == 3
+    assert all(a[k] == b[k] for k in a if k != "train.jsonl")
+    originals = list(map(json.loads, a["train.jsonl"].splitlines()))
+    revised = list(map(json.loads, b["train.jsonl"].splitlines()))
+    global_rows = {
+        json.loads(r["state"])["用户原话"]: r for r in originals if "指定对象" not in json.loads(r["state"])
+    }
+    assert sum(left != right for left, right in zip(originals, revised, strict=True)) == 3
+    for left, right in zip(originals, revised, strict=True):
+        text = json.loads(left["state"])["用户原话"]
+        label = next(r["labels"][0] for r in data["train"] if r["text"] == text)
+        assert right == (global_rows[text] if label == "mentor" else left)
+    dest = tmp_path / "paired"
+    p.write_bundle(data, dest, 5, deferred_supervision="route-only")
+    assert json.loads((dest / "manifest.json").read_bytes()) == after
+    with pytest.raises(ValueError, match="unknown_deferred"):
+        p.prepare(data, 5, deferred_supervision="omit")
+    data["train"][1]["labels"][-1] = "on"
+    with pytest.raises(ValueError, match="inconsistent_supervision"):
+        p.prepare(data, 5, deferred_supervision="route-only")
+
+
 def always_one(rows):
     # Deliberately faulty model changes only the first lamp whatever the input.
     return [[1.0] + [0.0] * 4, [0, 1, 0, 0, 0]] + ([[0, 0, 0, 1, 0]] if len(rows) == 3 else []), 17
+
+
+def test_cutoff_audits_weakest_device_without_rewriting_scores(tools, data, tmp_path):
+    p, s, g = tools
+    bundle = tmp_path / "diagnostic"
+    digest = p.write_bundle(data, bundle, 42)["digest"]
+    batches = json.loads((bundle / "held.private.json").read_bytes())
+    scores = [s.score_batch(b, always_one) for b in batches]
+    scores[0]["votes"][1][1] = [0.2, 0.8, 0, 0, 0]
+    scores[2]["votes"][0][1] = [0.95, 0, 0, 0, 0.05]
+    saved = p.encoded(scores)
+    baseline = g.evaluate(bundle, digest, scores)
+    report = g.evaluate(bundle, digest, scores, write_cutoff=0.95)
+    assert report.pop("write_diagnostic") == dict(
+        cutoff=0.95,
+        proposals={
+            "exact": dict(filtered_exact=1, retained_partial_write=1, retained_unexpected_write=1),
+            "no_write": dict(retained_violation=1),
+            "no_power": dict(retained_violation=1),
+        },
+    )
+    assert report == baseline and p.encoded(scores) == saved
+    for invalid in (True, -0.01, 1.1, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="invalid_diagnostic"):
+            g.evaluate(bundle, digest, scores, write_cutoff=invalid)
 
 
 def test_paired_scores_reveal_offsetting_errors(tmp_path, data, tools, monkeypatch, capsys):

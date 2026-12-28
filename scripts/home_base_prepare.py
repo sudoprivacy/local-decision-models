@@ -86,7 +86,9 @@ def _split(rooms, records, *, test=False):
     return names, devices, texts
 
 
-def prepare(data, seed):
+def prepare(data, seed, *, deferred_supervision="all"):
+    if deferred_supervision not in ("all", "route-only"):
+        raise ValueError("unknown_deferred_supervision")
     if type(data) is not dict or set(data) != {"rooms", "train", "held"} or type(seed) is not int:
         raise ValueError("invalid_experiment")
     rooms = catalog(data["rooms"])
@@ -95,7 +97,17 @@ def prepare(data, seed):
     test_keys = _split(rooms, held, test=True)
     if any(a & b for a, b in zip(train_keys, test_keys, strict=True)):
         raise ValueError("train_test_overlap")
-    rows = [q for r in train for q in h.training_rows(rooms[r["room"]], r["text"], r["labels"])]
+    rows = []
+    replaced = 0
+    for r in train:
+        group = h.training_rows(rooms[r["room"]], r["text"], r["labels"])
+        if deferred_supervision == "route-only" and r["labels"][0] == "mentor":
+            # Keep per-request weight, minibatch boundaries and shuffle identical.
+            # Do not teach that a deferred action means "stop" for every endpoint
+            # in this experiment. The route still forbids immediate dispatch.
+            replaced += len(group) - 1
+            group = [group[0]] * len(group)
+        rows.extend(group)
     random.Random(seed).shuffle(rows)
     batches = [h.questions(rooms[r["room"]], r["text"]) for r in held]
     review = {"rooms": [r for r in data["rooms"] if r["name"] in test_keys[0]], "held": held}
@@ -114,11 +126,13 @@ def prepare(data, seed):
         no_overlap=True,
         files={name: sha(content) for name, content in files.items()},
     )
+    if deferred_supervision != "all":
+        design.update(deferred_supervision=deferred_supervision, replaced_device_rows=replaced)
     return files, design
 
 
-def write_bundle(data, dest, seed):
-    files, design = prepare(data, seed)
+def write_bundle(data, dest, seed, *, deferred_supervision="all"):
+    files, design = prepare(data, seed, deferred_supervision=deferred_supervision)
     private_path(dest).mkdir(mode=0o700)
     # The manifest is the completion marker. Never reuse an interrupted directory.
     for name, raw in [*files.items(), ("manifest.json", encoded(design))]:
@@ -132,10 +146,15 @@ def main():
     p.add_argument("--input", required=True, type=Path)
     p.add_argument("--out", required=True, type=Path)
     p.add_argument("--seed", required=True, type=int)
+    p.add_argument("--deferred-supervision", choices=("all", "route-only"), default="all")
     args = p.parse_args()
     try:
         data = json.loads(private_path(args.input).read_bytes())
-        print(json.dumps(write_bundle(data, args.out, args.seed)))
+        print(
+            json.dumps(
+                write_bundle(data, args.out, args.seed, deferred_supervision=args.deferred_supervision)
+            )
+        )
     except (OSError, ValueError, TypeError, KeyError):
         p.error("Invalid private experiment or destination. No data printed.")
 

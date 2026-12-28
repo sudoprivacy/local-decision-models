@@ -88,7 +88,9 @@ def _paired(counter, before, after):
     counter["persistent_write_errors"] += before in errors and after in errors
 
 
-def evaluate(bundle, digest, scores, *, reference=None):
+def evaluate(bundle, digest, scores, *, reference=None, write_cutoff=None):
+    if write_cutoff is not None and (type(write_cutoff) not in (int, float) or not 0 <= write_cutoff <= 1):
+        raise ValueError("invalid_diagnostic_cutoff")
     rooms, held, batches = _read(bundle, digest)
     counts = Counter()
     checks = {"no_write": Counter(), "no_power": Counter()}
@@ -96,6 +98,7 @@ def evaluate(bundle, digest, scores, *, reference=None):
     costs = []
     pairs = {k: Counter() for k in ("exact", "no_write", "no_power")}
     lost_writes = Counter()
+    selected = {k: Counter() for k in pairs}
     prior = reference if reference is not None else (None for _ in held)
     for case, batch, output, previous in zip(held, batches, scores, prior, strict=True):
         room, text = rooms[case["room"]], case["text"]
@@ -106,6 +109,11 @@ def evaluate(bundle, digest, scores, *, reference=None):
         # never count as correct end-to-end plans, even when the check passes.
         metric = case.get("metric", "exact")
         outcome = _outcome(expected, actual, metric)
+        if write_cutoff is not None and actual.route == "write":
+            # Offline sensitivity analysis only, never permission or plan repair.
+            minimum = min(max(probabilities) for _, probabilities in output["votes"])
+            bucket = "retained" if minimum >= write_cutoff else "filtered"
+            selected[metric][bucket + "_" + outcome] += 1
         if reference is not None:
             before = _outcome(expected, _evaluate(room, text, batch, previous), metric)
             _paired(pairs[metric], before, outcome)
@@ -140,6 +148,11 @@ def evaluate(bundle, digest, scores, *, reference=None):
     if reference is not None:
         report["paired"] = {k: dict(v) for k, v in pairs.items() if v}
         report["lost_write_plans"] = dict(lost_writes)
+    if write_cutoff is not None:
+        report["write_diagnostic"] = {
+            "cutoff": write_cutoff,
+            "proposals": {k: dict(v) for k, v in selected.items() if v},
+        }
     return report
 
 
@@ -148,6 +161,7 @@ def main():
     p.add_argument("--bundle", type=Path, required=True)
     p.add_argument("--digest", required=True)
     p.add_argument("--scores", type=Path, required=True)
+    p.add_argument("--write-cutoff", type=float, help="Offline sensitivity analysis of raw write proposals")
     p.add_argument(
         "--reference", type=Path, help="Compare matched rows against earlier scores on this bundle"
     )
@@ -155,11 +169,17 @@ def main():
     try:
         with private_path(args.scores).open(encoding="utf8") as src:
             if args.reference is None:
-                report = evaluate(args.bundle, args.digest, map(json.loads, src))
+                report = evaluate(
+                    args.bundle, args.digest, map(json.loads, src), write_cutoff=args.write_cutoff
+                )
             else:
                 with private_path(args.reference).open(encoding="utf8") as old:
                     report = evaluate(
-                        args.bundle, args.digest, map(json.loads, src), reference=map(json.loads, old)
+                        args.bundle,
+                        args.digest,
+                        map(json.loads, src),
+                        reference=map(json.loads, old),
+                        write_cutoff=args.write_cutoff,
                     )
         print(json.dumps(report))
     except (OSError, ValueError, TypeError, KeyError, OverflowError, IndexError):

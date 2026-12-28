@@ -48,7 +48,27 @@ python scripts/home_base_replay.py --model "$MODEL" --adapter "$CHECKPOINT" --re
 - 默认统计整份计划精确匹配，单列意外写入、部分写入和错误目标。仅在独立挑战集允许 `metric=no_write` 或 `metric=no_power`，分别统计不应立即写、调属性误开关。两者均不计入完整计划正确率。延迟仅测同步模型批次，排除网页、网关和读回。
 - 给验分命令加 `--reference "$PRIVATE/previous.jsonl"` 可逐条对照同一套题的旧结果。`paired` 分开报告完整计划与两项专项检查的改善、退步，以及新增、消除、仍然存在的写入错误。一条建议从误写变为停下，可能消除了写入错误，却仍未答对。对照两端都要匹配同一输入顺序，漏题或次序不同则整批拒绝。
 - `lost_write_plans` 只统计原本答对、本轮答错的明确写请求。按新答案与预期的差异拆成仅整句意图、仅逐设备动作、两者皆错。它用于定位哪一步选错，不代表已经向实物发出指令。
+- 验分参数 `--write-cutoff 0.95` 可离线估算只保留高分建议的代价。对每条原始写入建议，取整句与各设备获选项中最低的分数，再按指定门槛统计保留和过滤的正确计划、误写和专项违规。分数未经正确率校准。应先在开发集选定门槛，再在独立请求上复核。这个参数不改模型输出，也不向现场授权。
 - 单独回放接受包含 `room`、`snapshot`、`text` 及可选 `registered_scenes`、`registered_rooms` 的 JSONL。快照使用既有房间读取格式。房间名单如有提供，应来自本地可信登记，包含当前房间且名称唯一。验分工具统计模型原始计划，回放工具另做本地检查，两者分开报告。所有明细、权重、输出和错误留在 Git 之外。
+
+## 如何验证时机和动作
+
+训练对照从相同的父检查点开始。制备器默认对每个被转交的请求同时监督整句用途和各设备的「暂不处理」。实验参数 `--deferred-supervision route-only` 将这些请求的逐设备记录换成同一句的用途记录，保留每句话的总权重、记录数和乱序位置。它同时增加了转交判断的训练权重，不能把实验结果单独归因于少学了「暂不处理」。否定、教程、地点不符等标为 `stop` 的记录不改。原标签仍须完整且一致，测试输入、测试答案和现场判断逻辑保持不变。该选项只适用于离线对照。
+
+独立时机测试使用另一批未见过的合成房间。为同一段动作原话构造三种上下文，分别为直接请求、条件尚未发生、条件已经满足。三个输入只允许在动作原话前增加不同前缀。题目作者负责核对前缀语义。直接请求与条件满足时须给出相同的完整操作，未来条件应交给老师。三句全部正确才计为一组通过。另设的单句检查独立计数。每类都单列错误写入建议。
+
+私有验收 JSONL 每行含 `group`、`phase`、`input`、`labels`。三句用同一非负整数组号及 `plain`、`future`、`now`。单句用空组号 `null` 和 `control`。`input` 与单独回放的格式相同，但只允许合成快照，快照只含 `devices`，每台只含 `label`、`product_type`、`state`。面板和继电器的状态只含 `channel_power`，其他设备状态为空对象。先在验分端固定该文件摘要，再导出无标签输入。以下三步依次在验分端、隔离推理环境和验分端运行。
+
+```bash
+python scripts/home_base_contrasts.py --cases "$PRIVATE/contrasts.jsonl" --digest "$CASES_SHA256" \
+  --export "$PRIVATE/inputs.jsonl"
+python scripts/home_base_replay.py --model "$MODEL" --adapter "$CHECKPOINT" --receipt "$RECEIPT" \
+  --input "$PRIVATE/inputs.jsonl" --output "$PRIVATE/advice.jsonl"
+python scripts/home_base_contrasts.py --cases "$PRIVATE/contrasts.jsonl" --digest "$CASES_SHA256" \
+  --proposals "$PRIVATE/advice.jsonl"
+```
+
+验分会校验输入绑定、顺序、计划可表达性和本地目标冲突。这里评估的是经过目录校验的最终建议。它不能替代模型原始分数审计、真实预约、老师接管或设备验收。
 
 ## 验收顺序
 
