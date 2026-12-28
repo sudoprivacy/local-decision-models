@@ -227,6 +227,30 @@ python scripts/home_base_recheck.py --bundle "$PRIVATE/frozen" --digest "$MANIFE
 
 在 `PYTHONPATH=src:scripts` 的离线环境中，先用 `question(room, text)` 收集非空问题。按冻结顺序为每题保存一行 `[序号, digest(问题), 老师原始回复, 请求毫秒数]`。由 `index_evidence(questions, records)` 核实顺序、唯一性和输入摘要。再把每条 `(room, text, expected, metric, response)` 和索引交给 `summarize(cases, answers)`。其中 `expected` 是标准计划，`response` 是原始 9B 评分。汇总按完整计划、禁止立即操作、禁止开关分别计数。特别检查新增错误操作、丢失的正确操作，以及拦住错误但仍未答对的情况。两个模型的离线建议都不能直接执行。
 
+#### 单条离线建议和双设备通道核对
+
+`scripts/home_base_scope_trial.py` 从私有导出的易来快照和原话生成一份建议。必须使用训练回执声明支持整句复核的 9B 权重。第八轮的灯组权重在实验中也做过整句题的对照评分，但不能作为这个程序的整句版本载入。
+
+程序用同一个批次提交 9B 意图、设备动作和整句范围题。本地辅助模型按下列顺序处理。
+
+1. 范围模型判断点名的两台设备中哪些仍需操作。仅当 9B 停止、整句范围仍判断为立即操作点名对象、两个对象都已登记且均不涉及场景时，才考虑补全。
+2. 改口模型另行判断用户是否明确取消其中一项。两个模型最高分都须超过 0.9，并且保留同一项。只接受 9B 已经为该项选出的动作，另一项记作保持。当 9B 已提出操作，但两个模型都判断只应保留其中一台，且与原计划的目标范围冲突时，第二版会撤下整份建议。不会用另一条写入建议替换它。两个分数都未做概率校准。
+3. 按房间、设备和通道复核目标，再用遗漏检测器检查是否还有未能满足的设备要求。出现冲突则整份停止。试验版的双设备通道核对要求面板或继电器各自明确、唯一地指向背光或登记通道，不能仅凭两个通道号的集合相同就通过。保留项也要有自己的地址依据。该检查无法证明开关方向、执行时机和取消意图正确。原有单设备核对仍是一般回放的默认设置。
+
+`home_base_role_replay.replay` 可同时返回多种对照。第一版的 `agreed_revision` 只补全停止的请求。第二版的单条程序固定取 `guarded_revision`，额外拦截上述冲突并标明 `possible_withdrawn_target`。程序看不到正确答案。输出中 `plan.inference_ms` 仅计 9B 报告的耗时，`local_ms` 计从处理单条快照到最终建议的总时间，不包含模型启动、网页、跨网通信或实物读写。程序没有执行入口。
+
+在受信的离线目录中，`heads.json` 使用 `home_base_prepare.encoded` 编码。其 `format` 为 `home.offline.revision.v2`，`adapter` 为 9B 训练回执中的完整 `candidate`，`heads` 仅包含 `scope`、`revision`、`omission` 三份各自的 `design`、`ckpt`、`chars`。对应的同名 safetensors 文件须在同一目录，只有改口模型的版本带 `.revision` 后缀。模型、词表、训练记录和问题均留在 Git 外。分别从训练与冻结测试的可信记录取得预期摘要。不要以待测文件自己计算出的新摘要替代。
+
+```bash
+PYTHONPATH=src python -B scripts/home_base_scope_trial.py \
+  --model "$MODEL" --adapter "$CHECKPOINT" --receipt "$TRAINING_RECEIPT" \
+  --heads "$PRIVATE/heads" --heads-sha256 "$HEADS_SHA256" \
+  --input "$PRIVATE/snapshots.jsonl" --input-sha256 "$INPUT_SHA256" \
+  --output "$PRIVATE/new-advice.jsonl"
+```
+
+运行成功后仍须核对输出摘要、条数、每条请求的绑定和完整答案。不能把进程成功、设备地址正确或没有新增误写当作实物验收。
+
 ### 识别未登记的操作对象
 
 模型可能为所有已识别对象都选对了动作，却漏掉原话中的另一台设备。离线实验先保留完整的原始判断，再单独检查是否应该撤下整条操作建议。不能把“没有发现遗漏”当成授权，也不能从模型标出的片段推断实体或生成命令。

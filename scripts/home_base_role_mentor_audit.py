@@ -89,6 +89,16 @@ def compare(room, text, response, row):
             raise ValueError("unexpected_mentor_record")
         return Trial(base, base, base)
     scope = evidence(query, row)
+    return compare_scope(room, text, batch, base, response, scope)
+
+
+def compare_scope(room, text, batch, base, response, scope):
+    """Compare a separately scored role after validating the original 9B batch."""
+    if type(scope) is not int or scope not in range(4):
+        raise ValueError("invalid_scope")
+    names = tuple(d.name for d in h._references(room, text))
+    if len(names) != 2:
+        raise ValueError("two_named_targets_required")
     labels = [pair[0] for pair in response["votes"]]
     if labels[-1] != "named_now":
         return Trial(base, base, base, scope)
@@ -96,7 +106,6 @@ def compare(room, text, response, row):
         proposal = _retain(room, text, batch, labels, scope)
         return Trial(base, proposal or base, base, scope, check_stop=True)
     if base.route == "write":
-        names = query[1]
         changed = {name for name, _ in base.steps}
         if not changed or changed - set(names):
             raise ValueError("invalid_named_write")

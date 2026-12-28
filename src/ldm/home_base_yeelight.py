@@ -103,9 +103,9 @@ def advise(room, text, score_rows, *, registered_rooms=()):
     return _proposal(room, text, result, cost, registered_rooms, VERSION, digest(room, text))
 
 
-def _proposal(room, text, result, cost, registered_rooms, schema, binding):
+def _proposal(room, text, result, cost, registered_rooms, schema, binding, *, paired_channels=False):
     """Apply the same local room/channel checks to every offline vocabulary."""
-    reason = target_conflict(room, text, result, registered_rooms)
+    reason = target_conflict(room, text, result, registered_rooms, paired_channels=paired_channels)
     if reason:
         result = Decision("stop")
     return dict(

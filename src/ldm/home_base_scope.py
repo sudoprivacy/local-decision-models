@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 import unicodedata
 
-from .home_base import Decision, Room, _references
+from .home_base import Decision, Room, _reference_spans, _references
 
 # A numeric reference is evidence of the requested channel, not of the
 # operation. Capture out-of-range values too so 12 can never turn into 2.
@@ -28,12 +28,69 @@ def _channels(text, room):
     return [_ONE_TO_SIX.get(a or b, a or b) for a, b in _CHANNEL.findall(text)]
 
 
-def target_conflict(room: Room, text: str, plan: Decision, registered_rooms: tuple[str, ...]):
+def _paired_channels(room, text, plan):
+    """Require an explicit, local selector for each of two distinct endpoints.
+
+    This checks address consistency only, with no inference of action verbs or
+    cancellation. A preserved endpoint still needs its own unambiguous mention.
+    """
+    mentions = _reference_spans(room.devices, text)
+    if len(mentions) != 2 or any(d.kind not in ("panel", "relay") for _, _, d in mentions):
+        return False
+    devices = {d.name for _, _, d in mentions}
+    changed = dict(plan.steps)
+    if (
+        len(devices) != 2
+        or len(plan.steps) + len(plan.preserve) != 2
+        or not changed
+        or set(changed) | set(plan.preserve) != devices
+    ):
+        return False
+    # Mask names before counting channel numbers or backlights. Work on the
+    # original offsets, normalizing only the text between registered names.
+    start, end, _ = mentions[0]
+    next_start, next_end, _ = mentions[1]
+    parts = [_norm(text[:start]), _norm(text[end:next_start]), _norm(text[next_end:])]
+    selectors = [m for chunk in parts for m in _CHANNEL.finditer(chunk)]
+    if len(selectors) + sum(p.count("背光") for p in parts) != 2:
+        return False
+    if not selectors or not re.search(r"[，,。;；、]|和|以及|再|同时|另外|并", parts[1]):
+        return False
+    for (_, _, device), part in zip(mentions, parts[1:], strict=True):
+        local = part.lstrip().removeprefix("的").lstrip()
+        op = changed.get(device.name)
+        if local.startswith("背光"):
+            if op is not None and op not in ("backlight_on", "backlight_off"):
+                return False
+            continue
+        token = _CHANNEL.match(local)
+        if not token:
+            return False
+        raw = token[1] or token[2]
+        n = _ONE_TO_SIX.get(raw, raw)
+        if n not in {str(c) for c in device.channels}:
+            return False
+        if op is not None and op not in ("open:" + n, "close:" + n):
+            return False
+        # Exclude malformed suffixes and abbreviated lists such as 通道1/2.
+        rest = local[token.end() :].lstrip()
+        # A separate clause counting tasks does not enumerate channels.
+        count = re.match(r"[,;。]\s*(?:第\s*)?(?:\d+|[一二两三四五六]+)\s*[件项]", rest)
+        if not count and re.match(r"(?:[.,、和及至到/+-]\s*)?(?:第\s*)?" + _NUMBER, rest):
+            return False
+    return True
+
+
+def target_conflict(
+    room: Room, text: str, plan: Decision, registered_rooms: tuple[str, ...], *, paired_channels=False
+):
     """Return a reason for abstention, never a replacement device or operation.
 
     Empty room metadata means only a single-room observation was available.
     The caller must not treat absence of a conflict as a grant.
     """
+    if type(paired_channels) is not bool:
+        raise ValueError("invalid_channel_mode")
     if type(registered_rooms) is not tuple or any(
         type(n) is not str or not n.strip() or n != n.strip() or len(n) > 40 or not n.isprintable()
         for n in registered_rooms
@@ -53,9 +110,9 @@ def target_conflict(room: Room, text: str, plan: Decision, registered_rooms: tup
     selectors = _channels(raw, room)
     contacts = [(name, op.split(":")[1]) for name, op in plan.steps if op.startswith(("open:", "close:"))]
     if selectors or contacts:
-        # Avoid a misleading set comparison when two endpoint/channel pairings
-        # matter. This interface cannot prove the correspondence for both.
         endpoints = [d for d in _references(room, text) if d.kind in ("panel", "relay")]
+        if paired_channels and len(endpoints) == 2:
+            return None if _paired_channels(room, text, plan) else "channel_conflict"
         if len(contacts) != 1 or len(endpoints) != 1:
             return "channel_conflict"
         name, number = contacts[0]
