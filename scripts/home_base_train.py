@@ -25,16 +25,61 @@ TIMEOUT_SECONDS = 1200
 PLUGIN = Path(__file__).with_name("home_swift_plugin.py").resolve()
 
 
-def training_data(manifest, manifest_sha, train, *, lamp_groups=False, turn_review=False):
+def _check_joint(rows, interface, distinct):
+    """Require a complete, unambiguous set of training roles per request after shuffle."""
+    grouped = {}
+    for state, question in rows:
+        state = state.copy()
+        if "指定对象" in state and (
+            type(state["指定对象"]) is not str or state["指定对象"] not in state["点名对象"]
+        ):
+            raise ValueError("unknown_joint_device")
+        device = state.pop("指定对象", None)
+        key = json.dumps(state, ensure_ascii=False, sort_keys=True)
+        roles = grouped.setdefault(key, {})
+        role = ("device", device) if device is not None else ("route",)
+        prompt = interface.review_question(state)["question"]
+        if question["question"] == prompt["question"]:
+            if device is not None or question != prompt | {"gold": question["gold"]}:
+                raise ValueError("incorrect_review_training_row")
+            role = ("review",)
+        if role in roles:
+            raise ValueError("duplicate_joint_role")
+        roles[role] = question
+    if type(distinct) is not int or len(grouped) != distinct:
+        raise ValueError("incorrect_joint_count")
+    for key, roles in grouped.items():
+        state = json.loads(key)
+        review = interface.review_question(state)
+        if ("review",) not in roles:
+            raise ValueError("missing_joint_review")
+        category = review["codes"][roles[("review",)]["gold"]]
+        expected = {("review",), ("route",)}
+        if category not in ("hold", "defer"):
+            expected.update(("device", name) for name in state["点名对象"])
+        if set(roles) != expected:
+            raise ValueError("incorrect_joint_roles")
+
+
+def training_data(
+    manifest, manifest_sha, train, *, lamp_groups=False, turn_review=False, joint_supervision=False
+):
     if sha(manifest) != manifest_sha:
         raise ValueError("incorrect_manifest")
     m = json.loads(manifest)
     interface = verify_interface(m, lamp_groups=lamp_groups, turn_review=turn_review)
+    if (
+        type(joint_supervision) is not bool
+        or (joint_supervision and not turn_review)
+        or m.get("joint_supervision", False) is not joint_supervision
+    ):
+        raise ValueError("invalid_joint_supervision")
     if m["no_overlap"] is not True or m["files"]["train.jsonl"] != sha(train):
         raise ValueError("incorrect_training_input")
     rows = train.splitlines()
     if not 0 < len(rows) <= ACCUMULATION * MAX_STEPS or len(rows) != m["rows"] or len(rows) % ACCUMULATION:
         raise ValueError("expected_whole_optimizer_updates")
+    joint_rows = []
     for line in rows:
         r = json.loads(line)
         if set(r) != {"state", "questions"} or type(r["state"]) is not str:
@@ -54,10 +99,14 @@ def training_data(manifest, manifest_sha, train, *, lamp_groups=False, turn_revi
             or not 0 <= q["gold"] < len(q["options"])
         ):
             raise ValueError("incorrect_training_label")
-        if turn_review and (
+        if joint_supervision:
+            joint_rows.append((state, q))
+        elif turn_review and (
             "指定对象" in state or q != interface.review_question(state)["question"] | {"gold": q["gold"]}
         ):
             raise ValueError("incorrect_review_training_row")
+    if joint_supervision:
+        _check_joint(joint_rows, interface, m["distinct"])
     return len(rows) // ACCUMULATION
 
 
@@ -258,6 +307,7 @@ def run(args):
         data,
         lamp_groups=getattr(args, "lamp_groups", False),
         turn_review=getattr(args, "turn_review", False),
+        joint_supervision=getattr(args, "joint_supervision", False),
     )
     if json.loads((args.model / "config.json").read_bytes()).get("model_type") != "qwen3_5":
         raise ValueError("base_model_type")
@@ -313,6 +363,7 @@ def main():
     p.add_argument("--check-only", action="store_true")
     p.add_argument("--lamp-groups", action="store_true")
     p.add_argument("--turn-review", action="store_true")
+    p.add_argument("--joint-supervision", action="store_true")
     args = p.parse_args()
     try:
         print(json.dumps(run(args)))

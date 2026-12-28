@@ -117,8 +117,12 @@ def _split(rooms, records, *, test=False, interface=h):
     return names, devices, texts
 
 
-def prepare(data, seed, *, deferred_supervision="all", lamp_groups=False, turn_review=False):
+def prepare(
+    data, seed, *, deferred_supervision="all", lamp_groups=False, turn_review=False, joint_supervision=False
+):
     interface = _interface(lamp_groups, turn_review)
+    if type(joint_supervision) is not bool or (joint_supervision and not turn_review):
+        raise ValueError("joint_supervision_requires_review")
     if deferred_supervision not in ("all", "route-only") or (turn_review and deferred_supervision != "all"):
         raise ValueError("unknown_deferred_supervision")
     if type(data) is not dict or set(data) != {"rooms", "train", "held"} or type(seed) is not int:
@@ -133,6 +137,11 @@ def prepare(data, seed, *, deferred_supervision="all", lamp_groups=False, turn_r
     replaced = 0
     for r in train:
         group = interface.training_rows(rooms[r["room"]], r["text"], r["labels"])
+        if joint_supervision:
+            # Teach when and what together. A future or negated operation
+            # has no per-device goal for the current turn.
+            original = _interface(True).training_rows(rooms[r["room"]], r["text"], r["labels"])
+            group.extend(original[:1] if r["labels"][0] in ("mentor", "stop") else original)
         if deferred_supervision == "route-only" and r["labels"][0] == "mentor":
             # Keep per-request weight, minibatch boundaries and shuffle identical.
             # Do not teach that a deferred action means "stop" for every endpoint
@@ -162,18 +171,30 @@ def prepare(data, seed, *, deferred_supervision="all", lamp_groups=False, turn_r
         design["lamp_groups_source"] = sha(Path(_interface(True).__file__).read_bytes())
     if turn_review:
         design["turn_review_source"] = sha(Path(interface.__file__).read_bytes())
+    if joint_supervision:
+        design["joint_supervision"] = True
     if deferred_supervision != "all":
         design.update(deferred_supervision=deferred_supervision, replaced_device_rows=replaced)
     return files, design
 
 
-def write_bundle(data, dest, seed, *, deferred_supervision="all", lamp_groups=False, turn_review=False):
+def write_bundle(
+    data,
+    dest,
+    seed,
+    *,
+    deferred_supervision="all",
+    lamp_groups=False,
+    turn_review=False,
+    joint_supervision=False,
+):
     files, design = prepare(
         data,
         seed,
         deferred_supervision=deferred_supervision,
         lamp_groups=lamp_groups,
         turn_review=turn_review,
+        joint_supervision=joint_supervision,
     )
     private_path(dest).mkdir(mode=0o700)
     # The manifest is the completion marker. Never reuse an interrupted directory.
@@ -192,7 +213,12 @@ def main():
     p.add_argument(
         "--turn-review",
         action="store_true",
-        help="Train only the parallel intent and scope question (requires --lamp-groups)",
+        help="Include the parallel intent and scope question (requires --lamp-groups)",
+    )
+    p.add_argument(
+        "--joint-supervision",
+        action="store_true",
+        help="Retain route and applicable device supervision with --turn-review",
     )
     p.add_argument("--deferred-supervision", choices=("all", "route-only"), default="all")
     args = p.parse_args()
@@ -207,6 +233,7 @@ def main():
                     deferred_supervision=args.deferred_supervision,
                     lamp_groups=args.lamp_groups,
                     turn_review=args.turn_review,
+                    joint_supervision=args.joint_supervision,
                 )
             )
         )

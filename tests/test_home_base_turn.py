@@ -193,3 +193,102 @@ def test_trainer_and_grade_require_exact_schema(turn, tmp_path):
     assert report["by_pair"]["all"]["candidate_both"] == 2
     assert report["by_pair"]["all"]["reference_both"] == 0
     assert report["offline_holds"] == []
+
+
+@pytest.fixture
+def joint_data():
+    return dict(
+        rooms=[
+            dict(name="甲室", devices=[dict(name=n, kind="lamp") for n in ("甲灯", "乙灯", "丙灯")]),
+            dict(name="丁室", devices=[dict(name="丁灯", kind="lamp")]),
+        ],
+        train=[
+            dict(room="甲室", text="甲灯打开，乙灯保持", labels=["one", "on", "preserve"]),
+            dict(room="甲室", text="先别开乙灯", labels=["stop", "stop"]),
+            dict(room="甲室", text="等一会再开甲灯", labels=["mentor", "stop"]),
+            dict(room="甲室", text="丙灯开了吗", labels=["read", "status"]),
+            dict(room="甲室", text="关掉丙灯", labels=["one", "off"]),
+            dict(room="甲室", text="全部灯都关上", labels=["all_off"]),
+        ],
+        held=[dict(room="丁室", text="打开丁灯", labels=["one", "on"])],
+    )
+
+
+def test_joint_keeps_only_applicable_targets(turn, joint_data, tmp_path):
+    import home_base_prepare as prep
+    import home_base_train as training
+
+    flags = dict(lamp_groups=True, turn_review=True)
+    opts = dict(**flags, joint_supervision=True)
+    original, base = prep.prepare(joint_data, 21, **flags)
+    dest = tmp_path / "joint"
+    signature = prep.write_bundle(joint_data, dest, 21, **opts)["digest"]
+    raw = (dest / "manifest.json").read_bytes()
+    data = (dest / "train.jsonl").read_bytes()
+    manifest = json.loads(raw)
+    assert "joint_supervision" not in base and manifest["joint_supervision"] is True
+    for filename in ("held.private.json", "answers.private.json"):
+        assert (dest / filename).read_bytes() == original[filename]
+    assert manifest["rows"] == 16 and manifest["distinct"] == 6
+    room = prep.catalog(joint_data["rooms"])["甲室"]
+    expected = []
+    for case in joint_data["train"]:
+        text, labels = case["text"], case["labels"]
+        expected.extend(turn.training_rows(room, text, labels))
+        roles = turn.groups.training_rows(room, text, labels)
+        expected.extend(roles[:1] if labels[0] in ("stop", "mentor") else roles)
+    assert sorted(data.splitlines()) == sorted(prep.encoded(r) for r in expected)
+    assert training.training_data(raw, signature, data, **opts) == 4
+    with pytest.raises(ValueError, match="invalid_joint_supervision"):
+        training.training_data(raw, signature, data, **flags)
+    with pytest.raises(ValueError, match="invalid_joint_supervision"):
+        training.training_data(
+            prep.encoded(base), prep.sha(prep.encoded(base)), original["train.jsonl"], **opts
+        )
+    for bad in (
+        dict(joint_supervision=True),
+        dict(**flags, joint_supervision=1),
+        dict(**opts, deferred_supervision="route-only"),
+    ):
+        with pytest.raises(ValueError):
+            prep.prepare(joint_data, 21, **bad)
+
+
+def test_joint_checks_roles_even_with_matching_hashes(turn, joint_data):
+    import home_base_prepare as prep
+    import home_base_train as training
+
+    flags = dict(lamp_groups=True, turn_review=True, joint_supervision=True)
+    files, manifest = prep.prepare(joint_data, 44, **flags)
+    rows = list(map(json.loads, files["train.jsonl"].splitlines()))
+
+    def invalid(changed, reason, **updates):
+        m = deepcopy(manifest) | updates
+        data = b"".join(prep.encoded(r) + b"\n" for r in changed)
+        m["files"]["train.jsonl"] = prep.sha(data)
+        raw = prep.encoded(m)
+        with pytest.raises(ValueError, match=reason):
+            training.training_data(raw, prep.sha(raw), data, **flags)
+
+    invalid(rows, "incorrect_joint_count", distinct=7)
+    target = next(r for r in rows if "指定对象" in json.loads(r["state"]))
+    changed = deepcopy(target)
+    changed["state"] = json.dumps(json.loads(changed["state"]) | {"指定对象": "陌生灯"})
+    invalid([changed if row is target else row for row in rows], "unknown_joint_device")
+    duplicate = rows.copy()
+    duplicate[duplicate.index(target) - 1] = target
+    invalid(duplicate, "duplicate_joint_role")
+    review = next(
+        r
+        for r in rows
+        if r["questions"][0]["question"] == turn.review_question({})["question"]["question"]
+        and set(json.loads(r["state"])["点名对象"]) == {"甲灯", "乙灯"}
+    )
+    bad = deepcopy(review)
+    bad["questions"][0]["options"].reverse()
+    invalid([bad if r is review else r for r in rows], "incorrect_review_training_row")
+    bad = deepcopy(review)
+    bad["questions"][0]["gold"] = turn.review_question({})["codes"].index("hold")
+    invalid([bad if r is review else r for r in rows], "incorrect_joint_roles")
+    rest = [r for r in rows if r is not review and json.loads(r["state"])["用户原话"] != "关掉丙灯"]
+    invalid(rest, "missing_joint_review", distinct=5, rows=12)
