@@ -202,3 +202,45 @@ def test_reject_wrong_or_incomplete_coverage_files(audit_case):
         bad[0][k] = value
         with pytest.raises(ValueError):
             run(bad)
+
+
+def test_missing_subject_experiment_sees_the_known_subset_but_no_actions_or_answers(cov):
+    import home_base_missing as missing
+
+    text, names = "让窗帘合上，关闭风扇", ["窗帘"]
+    _, source, schema, limit = missing.request(text, names)
+    assert json.loads(source) == {"已识别": names, "原话": text}
+    assert schema["required"] == ["遗漏"] and limit == 80
+    assert missing.extract(text, names, '{"遗漏":["风扇"]}') == {"风扇"}
+    assert missing.extract(text, names, '{"遗漏":[]}') == frozenset()
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "null",
+        '{"遗漏":[],"遗漏":["台灯"]}',
+        '{"遗漏":[],"步骤":[]}',
+        '{"遗漏":"风扇"}',
+        '{"遗漏":[false]}',
+        '{"遗漏":[""]}',
+        '{"遗漏":["风扇","风扇"]}',
+        '{"遗漏":["吊灯"]}',
+        '{"遗漏":["前台面板"]}',
+        '{"遗漏":["前台面板的背光"]}',
+        '{"遗漏":["面板"]}',
+    ],
+)
+def test_invalid_missing_subject_answer_does_not_prove_an_extra_device(cov, bad):
+    import home_base_missing as missing
+
+    with pytest.raises(ValueError):
+        missing.extract("关掉前台面板的背光和风扇", ["前台面板"], bad)
+
+
+@pytest.mark.parametrize("names", [["台灯"], ["风扇", "风扇"], "风扇", [None], [""]])
+def test_only_grounded_known_names_reach_missing_subject_question(cov, names):
+    import home_base_missing as missing
+
+    with pytest.raises(ValueError):
+        missing.request("帮我关闭风扇", names)
