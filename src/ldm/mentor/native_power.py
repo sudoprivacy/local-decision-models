@@ -220,14 +220,14 @@ def review_only(data, *, blind=None):
 
 def pair_opinion(data):
     """Pair diagnostics never carry an executable vote, even when both roles agree."""
-    from .pair_review import evaluate
+    from .pair_review import evaluate_complete
 
     start = perf_counter()
     if type(data) is not dict or data.get("pair_only") is not True:
         raise ValueError("missing_pair_mode")
     request = {k: v for k, v in data.items() if k != "pair_only"}
     frame = _validate(request)
-    evidence = evaluate(frame["text"])
+    evidence = evaluate_complete(frame["text"])
     _validate(request)
     return {
         "schema": SCHEMA,

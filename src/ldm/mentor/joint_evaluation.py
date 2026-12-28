@@ -5,10 +5,7 @@ import math
 from dataclasses import dataclass
 
 from . import joint_power as joint
-
-PAIR_CLARIFICATION = """
-请根据两个条件判断“形式”。整句的目的必须是要求现在操作，且不需要等待、排定先后、改变其他设备或设置规则。只有都满足时才选“立即调整”。不同灯具的开关状态彼此独立。即使一盏打开、一盏关闭，也能同时调整。并列短句可以省略连接词和礼貌用语。说出两项的次序不等于规定执行次序。
-表达希望某灯亮着或灭着是在指定目标状态，明确要求保持原样或不要动才算保持。陈述现状、转述、学习、假设和问答都不能据此推断成操作。"""
+from .pair_coverage import PAIR_CLARIFICATION
 
 
 def parallel_review(text, *, complete, roles, score):

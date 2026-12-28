@@ -3,7 +3,7 @@
 import json
 from concurrent.futures import ThreadPoolExecutor
 
-from . import local_teacher, nine_wire
+from . import local_teacher, nine_wire, pair_coverage
 from .power_review import place_check
 from .preview import _bound_values, _LocalReview
 from .privacy import Context, Rejected
@@ -36,7 +36,7 @@ def _parallel(text, complete):
     return value == {"时序判断": choices[0]}
 
 
-def _original(text, complete):
+def _original(text, complete, prompt):
     """Collect every mention before asking for the role of each catalog entry."""
     names = list(nine_wire.LAMPS)
     props = {
@@ -48,7 +48,7 @@ def _original(text, complete):
     )
     schema = dict(type="object", properties=props, required=list(props), additionalProperties=False)
     source = json.dumps({"登记灯具": names, "原话": text}, ensure_ascii=False)
-    value = json.loads(complete(PROMPT, source, schema, 148), object_pairs_hook=local_teacher.unique)
+    value = json.loads(complete(prompt, source, schema, 148), object_pairs_hook=local_teacher.unique)
     if (
         type(value) is not dict
         or set(value) != set(props)
@@ -75,7 +75,18 @@ def _purpose(text, score):
 
 
 def evaluate(text, *, score=nine_wire._score, complete=local_teacher._complete, roles=local_teacher.suggest):
-    """Only compare plans. The input carries no proposed action or scope grant."""
+    """Original independent review, retained for the offline comparison."""
+    return _evaluate(text, score, complete, roles, check_coverage=False)
+
+
+def evaluate_complete(
+    text, *, score=nine_wire._score, complete=local_teacher._complete, roles=local_teacher.suggest
+):
+    """Independently check that the requested effects are covered, including trailing clauses."""
+    return _evaluate(text, score, complete, roles, check_coverage=True)
+
+
+def _evaluate(text, score, complete, roles, *, check_coverage):
     names = [k for k in nine_wire.LAMPS if k in text]
     if len(names) != 2:
         raise ValueError("expected_named_pair")
@@ -89,15 +100,19 @@ def evaluate(text, *, score=nine_wire._score, complete=local_teacher._complete, 
         # The original employee sentence and independent alias view never see
         # each other's votes. Order must be assessed before collapsing the
         # instruction into a dictionary (which cannot represent a sequence).
-        with ThreadPoolExecutor(max_workers=4) as pool:
+        with ThreadPoolExecutor(max_workers=6 if check_coverage else 4) as pool:
             purpose = pool.submit(_purpose, text, score)
+            direct = pool.submit(pair_coverage.direct_speech, text, complete) if check_coverage else None
             place = pool.submit(place_check, text, nine_wire.LAMPS, complete)
             parallel = pool.submit(_parallel, text, complete)
             alias = pool.submit(roles, dict(exchange.payload(ctx), local_review=True))
-            raw = _original(text, complete)
+            effects = pool.submit(pair_coverage.classify, text, complete) if check_coverage else None
+            raw = _original(
+                text, complete, PROMPT + pair_coverage.PAIR_CLARIFICATION if check_coverage else PROMPT
+            )
             if not place.result():
                 return {"source": SOURCE, "reason": "location"}
-            if not purpose.result():
+            if not purpose.result() or (direct is not None and not direct.result()):
                 return {"source": SOURCE, "reason": "not_immediate"}
             if len(raw["涉及设备"]) != 2 or set(raw["涉及设备"]) != set(names):
                 return {"source": SOURCE, "reason": "scope"}
@@ -110,6 +125,10 @@ def evaluate(text, *, score=nine_wire._score, complete=local_teacher._complete, 
             # The original view independently checks roles but not two
             # distinct numeric bindings. Do not guess which value goes where.
             if sum(raw[n] == "设亮度" for n in names) > 1:
+                return refused
+            if effects is not None and not pair_coverage.matches(
+                effects.result(), (ROLES[raw[n]] for n in names)
+            ):
                 return refused
             try:
                 suggestion = alias.result()
@@ -130,6 +149,9 @@ def evaluate(text, *, score=nine_wire._score, complete=local_teacher._complete, 
         for name in names:
             op, value = actions[nine_wire.LAMPS[name]]
             goals[name] = {"op": op, "value": value}
+        if check_coverage and any(op == "bright" for op, _ in actions.values()):
+            if not pair_coverage.level_companion(text, (op for op, _ in actions.values()), complete):
+                return refused
         return {"source": SOURCE, "goals": goals}
     except Rejected:
         return refused

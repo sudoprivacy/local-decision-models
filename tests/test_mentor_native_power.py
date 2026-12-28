@@ -289,6 +289,7 @@ def test_package_repeatable_and_isolated(tmp_path):
     assert build(bundle) == build(tmp_path / "second.pyz")
     with zipfile.ZipFile(bundle) as archive:
         assert all(n.endswith(".py") for n in archive.namelist())
+        assert "mentor/pair_coverage.py" in archive.namelist()
         assert "mentor/power_trial.py" not in archive.namelist()
     test = subprocess.run(
         [sys.executable, "-I", "-B", str(bundle)],

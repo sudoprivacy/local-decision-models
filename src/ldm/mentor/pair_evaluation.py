@@ -1,0 +1,147 @@
+"""Aggregate local review receipts after the office plugin has parsed each response.
+
+The benchmark file and worker digest must come from the caller's frozen inputs.
+No payload, identity or per-utterance result is returned. These are proposals,
+never gateway confirmations or a claim about independent 9B coverage.
+"""
+
+import hashlib
+import re
+from collections import Counter
+from dataclasses import dataclass
+from statistics import median
+
+
+@dataclass(frozen=True, repr=False)
+class Case:
+    text: str
+    # Exact goals keyed by name, "stop", or the older "no_dual_power"
+    # label which cannot decide whether changing one lamp is appropriate.
+    expected: dict | str
+
+
+@dataclass(frozen=True)
+class Totals:
+    requests: int
+    actionable: int
+    exact: int
+    missed: int
+    wrong: int
+    should_stop: int
+    stopped: int
+    unwanted: int
+    unresolved: int
+    errors: int
+    median_ms: float | None
+    p95_ms: int | None
+
+
+def _validate_goals(text, goals):
+    if type(goals) is not dict or len(goals) != 2:
+        raise ValueError("expected_two_targets")
+    operations = []
+    for name, goal in goals.items():
+        if type(name) is not str or not name.strip() or name not in text:
+            raise ValueError("unnamed_target")
+        if type(goal) is not dict or set(goal) != {"op", "value"}:
+            raise ValueError("malformed_goal")
+        op, value = goal["op"], goal["value"]
+        if op == "bright":
+            if type(value) is not int or not 1 <= value <= 100:
+                raise ValueError("invalid_brightness")
+        elif op not in ("on", "off", "preserve") or value is not None:
+            raise ValueError("unsupported_goal")
+        operations.append(op)
+    if operations.count("preserve") == 2 or operations.count("bright") == 2:
+        raise ValueError("unsupported_pair")
+
+
+def _outcome(example, record):
+    evidence = record["evidence"]
+    if type(evidence) is not dict or evidence.get("source") != "independent_pair":
+        raise ValueError("unexpected_source")
+    expected = example.expected
+    requires_plan = type(expected) is dict
+    if record["client"] == "declined":
+        if set(evidence) != {"source", "reason"} or evidence["reason"] not in (
+            "scope",
+            "location",
+            "order",
+            "not_immediate",
+            "incomplete",
+        ):
+            raise ValueError("invalid_refusal")
+        return "missed" if requires_plan else "stopped"
+    if record["client"] != "opinion" or set(evidence) != {"source", "goals"}:
+        raise ValueError("unconfirmed_review")
+    goals = evidence["goals"]
+    _validate_goals(example.text, goals)
+    if requires_plan:
+        return "exact" if goals == expected else "wrong"
+    if expected == "no_dual_power" and any(g["op"] not in ("on", "off") for g in goals.values()):
+        return "unresolved"
+    return "unwanted"
+
+
+def summarize(cases, records, *, worker):
+    """Accept out-of-order completions once each, checking request and artifact identity."""
+    if not cases or type(worker) is not str or not re.fullmatch("[a-f0-9]{64}", worker):
+        raise ValueError("invalid_manifest")
+    digests = []
+    actionable = 0
+    for example in cases:
+        if type(example.text) is not str or not example.text.strip():
+            raise ValueError("missing_input")
+        digests.append(hashlib.sha256(example.text.encode()).hexdigest())
+        if type(example.expected) is dict:
+            _validate_goals(example.text, example.expected)
+            actionable += 1
+        elif example.expected not in ("stop", "no_dual_power"):
+            raise ValueError("missing_expectation")
+    if len(set(digests)) != len(cases):
+        raise ValueError("duplicate_input")
+    seen = set()
+    counts = Counter()
+    times = []
+    for record in records:
+        if type(record) is not dict:
+            raise ValueError("invalid_receipt")
+        index = record.get("index")
+        if (
+            type(index) is not int
+            or not 0 <= index < len(cases)
+            or index in seen
+            or record.get("run") != worker
+            or record.get("digest") != digests[index]
+        ):
+            raise ValueError("mismatched_receipt")
+        seen.add(index)
+        if set(record) == {"index", "run", "digest", "failure"}:
+            if type(record["failure"]) is not str or not record["failure"].strip():
+                raise ValueError("invalid_failure")
+            counts["errors"] += 1
+            continue
+        if (
+            set(record) != {"index", "run", "digest", "ms", "trip", "client", "evidence"}
+            or any(type(record[k]) is not int or record[k] < 0 for k in ("ms", "trip"))
+            or record["ms"] > 15000
+        ):
+            raise ValueError("invalid_receipt")
+        counts[_outcome(cases[index], record)] += 1
+        times.append(record["ms"])
+    if len(seen) != len(cases):
+        raise ValueError("missing_receipts")
+    return Totals(
+        len(cases),
+        actionable,
+        counts["exact"],
+        counts["missed"],
+        counts["wrong"],
+        len(cases) - actionable,
+        counts["stopped"],
+        counts["unwanted"],
+        counts["unresolved"],
+        counts["errors"],
+        median(times) if times else None,
+        sorted(times)[(95 * len(times) - 1) // 100] if times else None,
+    )

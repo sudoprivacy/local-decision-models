@@ -7,6 +7,7 @@ import time
 import pytest
 
 from ldm.mentor import native_power as rpc
+from ldm.mentor import pair_coverage as coverage
 from ldm.mentor import pair_review as pair
 from ldm.mentor.nine_wire import LAMPS
 from ldm.mentor.power_review import SCOPE_REVIEW
@@ -33,6 +34,9 @@ def review(
     value=False,
     order="没有时序词",
     error=None,
+    effects=None,
+    companion=coverage.POWER,
+    speech="请求",
 ):
     def complete(prompt, source, schema, limit):
         assert json.loads(source)["原话"] == text
@@ -41,6 +45,28 @@ def review(
         if prompt == pair.ORDER_PROMPT:
             assert set(json.loads(source)) == {"原话"}
             return json.dumps({"时序判断": order})
+        if prompt == coverage.SPEECH:
+            assert set(json.loads(source)) == {"原话"}
+            assert schema["properties"]["类别"]["enum"] == ["示例", "请求"]
+            return json.dumps({"类别": speech})
+        if prompt == coverage.OTHER_LAMP:
+            assert set(json.loads(source)) == {"原话"}
+            assert effects == coverage.LEVEL
+            assert schema["properties"]["类别"]["enum"] == [coverage.KEEP, coverage.POWER, "不明"]
+            return json.dumps({"类别": companion})
+        if prompt == coverage.PROMPT:
+            assert set(json.loads(source)) == {"原话"}
+            assert schema["additionalProperties"] is False
+            assert schema["required"] == ["类别"]
+            assert schema["properties"]["类别"]["enum"] == [
+                coverage.POWER,
+                coverage.KEEP,
+                coverage.LEVEL,
+                coverage.OTHER,
+            ]
+            assert limit == 32
+            return json.dumps({"类别": effects})
+        assert prompt == pair.PROMPT + (coverage.PAIR_CLARIFICATION if effects is not None else "")
         assert json.loads(source)["登记灯具"] == list(LAMPS)
         return json.dumps(ORIGINAL | (edits or {}))
 
@@ -59,7 +85,8 @@ def review(
         ]
         return json.dumps(dict(request_id=payload["request_id"], steps=steps, preserve=[]))
 
-    return pair.evaluate(text, score=score, roles=roles, complete=complete)
+    evaluate = pair.evaluate_complete if effects is not None else pair.evaluate
+    return evaluate(text, score=score, roles=roles, complete=complete)
 
 
 def test_names_values_and_two_directions_must_both_match():
@@ -110,6 +137,8 @@ def test_unbound_role_is_an_abstention_but_model_failure_is_not():
 def test_partial_unrelated_or_inconsistent_requests_never_form_a_pair(change):
     outcome = review(**change)
     assert set(outcome) == {"source", "reason"}
+    upgraded = review(effects=coverage.POWER, **change)
+    assert set(upgraded) == {"source", "reason"}
 
 
 def test_pair_envelope_not_interchangeable_with_blind_vote_or_single_lamp_proposal(monkeypatch):
@@ -122,7 +151,7 @@ def test_pair_envelope_not_interchangeable_with_blind_vote_or_single_lamp_propos
         seen.append(text)
         return expected
 
-    monkeypatch.setattr(pair, "evaluate", evaluate)
+    monkeypatch.setattr(pair, "evaluate_complete", evaluate)
     data = [req, req | {"review_only": True}, req | {"expected": "on"}, req | {"pair_only": 1}]
     sink = io.BytesIO()
     rpc.serve(io.BytesIO(b"".join(json.dumps(r).encode() + b"\n" for r in data)), sink)
@@ -139,3 +168,104 @@ def test_wrong_scope_fails_before_model_access():
     for text in ("开灯带1", "开灯带1、筒灯和射灯"):
         with pytest.raises(ValueError):
             pair.evaluate(text, score=lambda *_: pytest.fail("no scoring allowed"))
+        with pytest.raises(ValueError):
+            pair.evaluate_complete(text, complete=lambda *_: pytest.fail("no local model allowed"))
+
+
+def test_coverage_failures_never_fall_back_to_the_original_review(monkeypatch):
+    def unavailable(*args):
+        raise TimeoutError("offline")
+
+    monkeypatch.setattr(coverage, "direct_speech", unavailable)
+    with pytest.raises(TimeoutError):
+        review(effects=coverage.POWER)
+    frame = Snapshot("private", "obs", time.time(), ((False, 70, 3500),) * 4, "room", True)
+    req = rpc.packet(TEXT, frame, "d" * 32) | {"pair_only": True}
+    monkeypatch.setattr(pair, "evaluate_complete", unavailable)
+    monkeypatch.setattr(pair, "evaluate", lambda *_: pytest.fail("unexpected fallback"))
+    sink = io.BytesIO()
+    rpc.serve(io.BytesIO(json.dumps(req).encode() + b"\n"), sink)
+    assert json.loads(sink.getvalue()) == {"error": "unavailable"}
+
+
+def test_independent_effects_can_refuse_a_partial_plan_but_cannot_grant_it():
+    assert review(effects=coverage.POWER) == review()
+    assert review("以打开灯带1、关闭射灯为例", effects=coverage.POWER, speech="示例") == {
+        "source": pair.SOURCE,
+        "reason": "not_immediate",
+    }
+    for effect in (coverage.LEVEL, coverage.OTHER):
+        result = review("打开灯带1，关闭射灯，光再轻一点", effects=effect)
+        assert result == {"source": pair.SOURCE, "reason": "incomplete"}
+    for changes in (
+        {"purpose": "help"},
+        {"order": "明确时序词"},
+        {"place": "待核实"},
+        {"ops": ("off", "on")},
+    ):
+        assert "goals" not in review(effects=coverage.POWER, **changes)
+
+
+def test_exact_brightness_and_its_target_must_match_the_independent_view():
+    params = dict(edits={"灯带1": "设亮度"}, ops=("bright", "off"), value=True)
+    ask = "灯带1调到35%，射灯关掉"
+    assert review(ask, effects=coverage.LEVEL, **params) == review(ask, **params)
+    for companion in (coverage.KEEP, "不明"):
+        assert "goals" not in review(ask, effects=coverage.LEVEL, companion=companion, **params)
+    for effect in (coverage.POWER, coverage.OTHER):
+        assert "goals" not in review(ask, effects=effect, **params)
+    assert "goals" not in review(ask, effects=coverage.POWER)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "{}",
+        "null",
+        "[]",
+        '{"类别":"开关","类别":"其他"}',
+        '{"类别":"开关","x":1}',
+        '{"类别":1}',
+        '{"类别":"未知"}',
+    ],
+)
+def test_invalid_coverage_reply_cannot_masquerade_as_power(bad):
+    with pytest.raises(ValueError):
+        coverage.classify(TEXT, lambda *_: bad)
+
+
+@pytest.mark.parametrize(
+    "ops",
+    [
+        (),
+        ("off",),
+        ("off", "on", "preserve"),
+        ("preserve", "preserve"),
+        ("bright", "bright"),
+        ("read", "off"),
+        ("on", "delay_off"),
+    ],
+)
+def test_effect_categories_do_not_cover_incomplete_or_unsupported_pairs(ops):
+    assert not any(
+        coverage.matches(k, ops) for k in (coverage.POWER, coverage.KEEP, coverage.LEVEL, coverage.OTHER)
+    )
+
+
+def test_preservation_is_not_a_second_write():
+    assert coverage.matches(coverage.KEEP, ("preserve", "off"))
+    assert not coverage.matches(coverage.POWER, ("preserve", "off"))
+    assert not coverage.matches(coverage.KEEP, ("on", "off"))
+    assert coverage.matches(coverage.LEVEL, ("bright", "preserve"))
+    assert not coverage.matches(coverage.OTHER, ("on", "preserve"))
+
+
+@pytest.mark.parametrize("label,ok", [(coverage.KEEP, True), (coverage.POWER, False), ("不明", False)])
+def test_companion_must_agree_with_explicit_preservation(label, ok):
+    def answer(prompt, source, schema, limit):
+        assert prompt == coverage.OTHER_LAMP
+        assert json.loads(source) == {"原话": "台灯亮度调成40%，壁灯别动"}
+        return json.dumps({"类别": label})
+
+    assert coverage.level_companion("台灯亮度调成40%，壁灯别动", ("preserve", "bright"), answer) is ok
+    assert not coverage.level_companion(TEXT, ("on", "off"), lambda *_: pytest.fail("not a level request"))

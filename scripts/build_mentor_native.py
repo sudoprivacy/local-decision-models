@@ -10,6 +10,7 @@ FILES = (
     "local_teacher",
     "native_power",
     "nine_wire",
+    "pair_coverage",
     "pair_review",
     "power_review",
     "power_selection",
