@@ -1,0 +1,294 @@
+"""Only local, synthetic receipts. No live gateways, plugins or model credentials."""
+
+import json
+from copy import deepcopy
+from pathlib import Path
+
+import pytest
+
+from ldm import home_base as h
+from ldm.contracts import DomainError
+from ldm.home_base_yeelight import _proposal
+from ldm.mentor import native_power, nine_wire
+from ldm.yeelight import exchange
+
+
+@pytest.fixture
+def m(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    import home_base_lamp_rehearsal
+
+    return home_base_lamp_rehearsal
+
+
+def sample(
+    text="把射灯调到60%，筒灯关掉", steps=(("射灯", "brightness:60"), ("筒灯", "off")), keep=(), route="write"
+):
+    import home_base_turn as turn
+
+    room = h.Room("试验厅", tuple(h.Device(n, "lamp") for n in reversed(nine_wire.LAMPS)))
+    plan = _proposal(
+        room, text, h.Decision(route, steps, keep), 9, (), turn.VERSION, turn.binding(room, text)
+    )
+    frame = nine_wire.synthetic_room("")
+    states = {
+        r["display_name"]: [
+            r["state"][k] for k in ("power", "brightness_percent", "color_temperature_kelvin")
+        ]
+        for r in frame["devices"]
+    }
+    req = dict(
+        schema=native_power.SCHEMA,
+        text=text,
+        lamps=states,
+        observed_at="2026-01-01T00:00:00+00:00",
+        request_id="a" * 32,
+        pair_only=True,
+    )
+    goals = {name: dict(op="preserve", value=None) for name in keep}
+    for name, op in steps:
+        goals[name] = dict(op="bright", value=int(op.split(":")[1])) if ":" in op else dict(op=op, value=None)
+    rep = {k: req[k] for k in ("request_id", "schema", "observed_at")}
+    rep.update(
+        binding=native_power._binding(req),
+        evidence={"source": "independent_pair", "goals": goals},
+        executed=False,
+        review=None,
+        elapsed_ms=80,
+    )
+    return room, text, plan, req, rep
+
+
+def test_level_and_power_use_one_mock_packet_then_restore(m):
+    args = sample()
+    copy = deepcopy(args)
+    result = m.rehearse(*args)
+    assert result.comparison.shape == "level_power" and result.comparison.agreement == "equal"
+    assert result.status == "mock_changed" and result.changed == 2
+    assert result.mock_packets == 2 and result.physical_commands_sent == 0 and result.restored
+    assert result.after == {**args[3]["lamps"], "射灯": [True, 60, 4000], "筒灯": [False, 85, 4000]}
+    assert args == copy
+
+
+@pytest.mark.parametrize(
+    ("text", "steps", "keep", "shape", "changed"),
+    [
+        ("开灯带1，灯带2别动", (("灯带1", "on"),), ("灯带2",), "power_keep", 1),
+        ("开筒灯，射灯不动", (("筒灯", "on"),), ("射灯",), "power_keep", 0),
+        ("打开灯带2，同时关闭筒灯", (("灯带2", "on"), ("筒灯", "off")), (), "opposed_power", 2),
+        ("射灯和筒灯都关", (("射灯", "off"), ("筒灯", "off")), (), "parallel_power", 2),
+        ("射灯调到45%，筒灯别动", (("射灯", "brightness:45"),), ("筒灯",), "level_keep", 1),
+    ],
+)
+def test_preserve_or_two_explicit_goals(m, text, steps, keep, shape, changed):
+    args = sample(text, steps, keep)
+    result = m.rehearse(*args)
+    assert result.comparison.shape == shape and result.changed == changed
+    assert result.status == ("mock_changed" if changed else "already_at_goal")
+    assert result.mock_packets == (2 if changed else 0) and result.restored
+    expected = deepcopy(args[3]["lamps"])
+    for name, op in steps:
+        if ":" in op:
+            expected[name][1] = 45
+        else:
+            expected[name][0] = op == "on"
+    assert result.after == expected
+
+
+def test_dark_level_never_turns_on_or_partially_executes(m):
+    args = sample("把灯带1调到45%，关闭射灯", (("灯带1", "brightness:45"), ("射灯", "off")))
+    result = m.rehearse(*args)
+    assert result.status == "level_requires_power" and result.mock_packets == 0
+    assert result.after == args[3]["lamps"] and result.restored
+
+
+@pytest.mark.parametrize("route", ["mentor", "stop"])
+def test_other_vote_cannot_supply_missing_action(m, route):
+    r, t, _, req, reply = sample()
+    proposal = sample(t, (), (), route)[2]
+    result = m.rehearse(r, t, proposal, req, reply)
+    assert result.status == "withheld" and result.comparison.agreement == "review_only"
+    assert result.mock_packets == 0
+    reply["evidence"] = {"source": "independent_pair", "reason": "order"}
+    result = m.rehearse(r, t, proposal, req, reply)
+    assert result.comparison.agreement == "no_proposal" and result.mock_packets == 0
+
+
+@pytest.mark.parametrize("field", ["power", "brightness", "keep", "declined"])
+def test_disagreement_is_a_whole_plan_veto(m, field):
+    args = sample()
+    reply = args[4]
+    proof = reply["evidence"]
+    if field == "declined":
+        reply["evidence"] = {"source": "independent_pair", "reason": "not_immediate"}
+    elif field == "brightness":
+        proof["goals"]["射灯"]["value"] = 61
+    elif field == "keep":
+        proof["goals"]["筒灯"]["op"] = "preserve"
+    else:
+        proof["goals"]["筒灯"]["op"] = "on"
+    result = m.rehearse(*args)
+    assert result.comparison.agreement == ("review_declined" if field == "declined" else "different")
+    assert result.status == "withheld" and result.mock_packets == 0 and result.after == args[3]["lamps"]
+
+
+@pytest.mark.parametrize(
+    ("part", "key", "value"),
+    [
+        (2, "request_binding", "0" * 64),
+        (2, "steps", []),
+        (2, "preserve", ["筒灯"]),
+        (2, "route", "mentor"),
+        (2, "inference_ms", False),
+        (2, "mode", "execute"),
+        (2, "executed", 0),
+        (2, "abstained", "stop"),
+        (2, "token", "x"),
+        (3, "pair_only", 1),
+        (3, "text", "开灯"),
+        (3, "lamps", {}),
+        (3, "observed_at", ""),
+        (3, "request_id", "e" * 31),
+        (4, "executed", 0),
+        (4, "review", {}),
+        (4, "request_id", "b" * 32),
+        (4, "observed_at", "other"),
+        (4, "binding", "0" * 64),
+        (4, "evidence", {"source": "independent_pair", "goals": {}}),
+        (4, "evidence", {"source": "independent_pair", "reason": "other"}),
+        (4, "elapsed_ms", True),
+        (4, "elapsed_ms", 15001),
+    ],
+)
+def test_malformed_and_unrelated_evidence_never_opens_a_socket(m, monkeypatch, part, key, value):
+    args = sample()
+    args[part][key] = value
+    monkeypatch.setattr(m, "_FourLamps", lambda: pytest.fail("invalid case reached mock"))
+    with pytest.raises(ValueError):
+        m.rehearse(*args)
+
+
+@pytest.mark.parametrize("value", [True, 0, 1.0, 61, 101, "60", None])
+def test_unbound_or_invalid_literal(m, value):
+    args = sample()
+    args[2]["steps"][0]["value"] = value
+    with pytest.raises(ValueError):
+        m.rehearse(*args)
+
+
+def test_dropped_delay_location_and_unrelated_snapshot(m):
+    steps = (("灯带1", "on"),)
+    keep = ("筒灯",)
+    with pytest.raises(ValueError, match="unbound"):
+        m.rehearse(*sample("等20秒打开灯带1，筒灯别动", steps, keep))
+    with pytest.raises(ValueError, match="conflicting_room"):
+        m.rehearse(*sample("打开二号厅的灯带1，筒灯不变", steps, keep), registered_rooms=("试验厅", "二号厅"))
+    args = sample()
+    args[3]["lamps"]["筒灯"][0] = False
+    args[4]["binding"] = native_power._binding(args[3])
+    with pytest.raises(ValueError, match="not_the_synthetic_baseline"):
+        m.rehearse(*args)
+
+
+def test_no_duplicate_or_partial_mock_change_on_invalid_second_target(m):
+    with m._FourLamps() as gateway:
+        before = m._read(gateway)
+        first = dict(id=before["射灯"]["id"], nt=2, set={"p": False})
+        for second in [first, {**first, "id": 1000}, {**first, "id": before["灯带1"]["id"], "set": {"l": 5}}]:
+            with pytest.raises(DomainError, match="gateway_request_rejected"):
+                exchange(*gateway.address, dict(id=11, method="gateway_set.prop", nodes=[first, second]))
+            assert gateway.mock_commands_sent == 0 and m._read(gateway) == before
+
+
+def test_ack_alone_cannot_mask_collateral_change_or_trigger_retry(m, monkeypatch):
+    real = m._FourLamps.respond
+    count = []
+
+    def collateral(self, packet):
+        result = real(self, packet)
+        if packet["method"] == "gateway_set.prop":
+            count.append(packet["id"])
+            self.nodes[0]["params"]["p"] = True
+        return result
+
+    monkeypatch.setattr(m._FourLamps, "respond", collateral)
+    with pytest.raises(DomainError, match="mock_room_readback_mismatch"):
+        m.rehearse(*sample())
+    assert count == [2]
+
+
+@pytest.mark.parametrize("change", ["rename", "integer_power", "no_level", "reassign", "offline"])
+def test_readback_requires_original_bindings_and_typed_state(m, change):
+    with m._FourLamps() as gateway:
+        a, b = gateway.nodes[:2]
+        if change == "rename":
+            a["n"] = "别的灯"
+        if change == "integer_power":
+            a["params"]["p"] = 0
+        if change == "no_level":
+            del a["params"]["l"]
+        if change == "reassign":
+            a["id"], b["id"] = b["id"], a["id"]
+        if change == "offline":
+            b["o"] = False
+        with pytest.raises(DomainError, match="changed_mock_catalog"):
+            m._read(gateway)
+
+
+def files(m, root):
+    from home_base_scope_trial import VERSION
+
+    room, t, plan, req, reply = sample()
+    snapshot = {"devices": [dict(label=d.name, product_type=3, state={}) for d in room.devices]}
+    docs = [
+        dict(room=room.name, snapshot=snapshot, text=t),
+        dict(trial=VERSION, plan=plan),
+        dict(request=req, reply=reply),
+    ]
+    streams = []
+    for i, doc in enumerate(docs):
+        path = root / str(i)
+        data = json.dumps(doc, ensure_ascii=False).encode() + b"\n"
+        path.write_bytes(data)
+        streams.append((path, m.sha(data)))
+    return streams
+
+
+def test_batch_has_no_private_response_fields(m, tmp_path):
+    result = m.run_batch(*files(m, tmp_path))
+    assert result == {
+        "evidence": "synthetic_gateway_protocol",
+        "cases": 1,
+        "counts": {
+            "mock_changed": 1,
+            "equal": 1,
+            "mock_packets": 2,
+            "changed_lamps": 2,
+            "restored_or_unchanged": 1,
+        },
+        "physical_commands_sent": 0,
+    }
+
+
+@pytest.mark.parametrize("fault", ["sha", "duplicate", "short", "key", "text", "version", "empty_registry"])
+def test_batch_requires_pinned_one_to_one_review(m, tmp_path, fault):
+    parts = files(m, tmp_path)
+    for i, (path, digest) in enumerate(parts):
+        b = path.read_bytes()
+        if fault == "sha" and i == 2:
+            parts[i] = (path, "0" * 64)
+            continue
+        if fault == "duplicate" or (fault == "short" and i == 0):
+            b += b
+        if fault == "key" and i == 0:
+            b = b'{"room":"other",' + b[1:]
+        if fault == "text" and i == 0:
+            b = b.replace("60%".encode(), b"65%")
+        if fault == "version" and i == 1:
+            b = b.replace(b"revision.v2", b"revision.v1")
+        if fault == "empty_registry" and i == 0:
+            b = b'{"registered_rooms":[],' + b[1:]
+        path.write_bytes(b)
+        parts[i] = (path, m.sha(b))
+    with pytest.raises(ValueError):
+        m.run_batch(*parts)

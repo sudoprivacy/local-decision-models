@@ -1,0 +1,260 @@
+"""Rehearse archived local lamp plans on a disposable, fixed loopback fixture.
+
+No listener, field identity or target address may be supplied by the caller.
+The atomic batch behavior is a test assumption, not a property of the real LAN.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from collections import Counter
+from copy import deepcopy
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from home_base_lamp_bridge import Comparison, compare
+from home_base_prepare import private_path, sha
+
+from ldm.contracts import DomainError
+from ldm.home_base_yeelight import from_snapshot
+from ldm.home_mock import MockGateway
+from ldm.mentor.nine_wire import LAMPS, synthetic_room
+from ldm.yeelight import exchange
+
+
+@dataclass(frozen=True)
+class Rehearsal:
+    comparison: Comparison
+    status: str
+    mock_packets: int
+    changed: int
+    restored: bool
+    after: dict = field(repr=False)
+    physical_commands_sent: int = field(default=0, init=False)
+
+
+class _FourLamps(MockGateway):
+    """Synthetic four-lamp Pro LAN fixture, with at most two distinct changes per packet."""
+
+    def __init__(self):
+        super().__init__()
+        self.nodes = []
+        for i, row in enumerate(synthetic_room("")["devices"], 1):
+            state = row["state"]
+            self.nodes.append(
+                dict(
+                    id=200 + i,
+                    nt=2,
+                    n=row["display_name"],
+                    pt=3,
+                    o=True,
+                    params={
+                        "p": state["power"],
+                        "l": state["brightness_percent"],
+                        "ct": state["color_temperature_kelvin"],
+                    },
+                )
+            )
+
+    def respond(self, request):
+        if type(request) is not dict or request.get("method") != "gateway_set.prop":
+            return super().respond(request)
+        rejected = {"id": request.get("id"), "error": "invalid_mock_batch"}
+        packet = request.get("nodes")
+        if set(request) != {"id", "method", "nodes"} or type(packet) is not list or len(packet) not in (1, 2):
+            return rejected
+        with self.lock:
+            targets = {node["id"]: node for node in self.nodes}
+            pending = {}
+            for item in packet:
+                if (
+                    type(item) is not dict
+                    or set(item) != {"id", "nt", "set"}
+                    or type(item["nt"]) is not int
+                    or item["nt"] != 2
+                    or type(item["id"]) is not int
+                    or item["id"] not in targets
+                    or item["id"] in pending
+                ):
+                    return rejected
+                node = targets[item["id"]]
+                changes = item["set"]
+                if not self.online or node["o"] is not True or type(changes) is not dict:
+                    return rejected
+                power = set(changes) == {"p"} and type(changes["p"]) is bool
+                level = (
+                    set(changes) == {"l"}
+                    and type(changes["l"]) is int
+                    and 1 <= changes["l"] <= 100
+                    and node["params"]["p"] is True
+                )
+                if not (power or level):
+                    return rejected
+                pending[node["id"]] = changes
+            for key, changes in pending.items():
+                targets[key]["params"].update(changes)
+            self.mock_commands_sent += 1
+        return {"id": request["id"], "result": "ok"}
+
+
+def _read(gateway):
+    nodes = gateway.reader().query("gateway_get.node")
+    registered = {name: 200 + i for i, name in enumerate(LAMPS, 1)}
+    for row in nodes:
+        state = row.get("params")
+        if (
+            type(row.get("n")) is not str
+            or type(row.get("id")) is not int
+            or registered.get(row["n"]) != row["id"]
+            or row.get("o") is not True
+            or type(row.get("nt")) is not int
+            or row["nt"] != 2
+            or type(row.get("pt")) is not int
+            or row["pt"] != 3
+            or type(state) is not dict
+            or set(state) != {"p", "l", "ct"}
+            or type(state["p"]) is not bool
+            or type(state["l"]) is not int
+            or not 1 <= state["l"] <= 100
+            or type(state["ct"]) is not int
+            or not 2700 <= state["ct"] <= 6500
+        ):
+            raise DomainError("changed_mock_catalog")
+    if len(nodes) != 4 or {row["n"] for row in nodes} != LAMPS.keys():
+        raise DomainError("changed_mock_catalog")
+    return {r["n"]: r for r in nodes}
+
+
+def _transition(gateway, before, after, index):
+    packet = []
+    for name, row in before.items():
+        desired = after[name]["params"]
+        changes = {k: v for k, v in desired.items() if row["params"][k] != v}
+        if changes:
+            packet.append(dict(id=row["id"], nt=row["nt"], set=changes))
+    if packet:
+        reply = exchange(*gateway.address, dict(id=index, method="gateway_set.prop", nodes=packet))
+        if reply.get("result") != "ok":
+            raise DomainError("missing_mock_ack")
+    observed = _read(gateway)
+    if observed != after:
+        raise DomainError("mock_room_readback_mismatch")
+    return observed, len(packet)
+
+
+def _frame(rows):
+    return {name: [r["params"][k] for k in ("p", "l", "ct")] for name, r in rows.items()}
+
+
+def rehearse(room, text, proposal, request, reply, *, registered_rooms=()):
+    """Apply only exact pair matches to our fixture. Verify both readbacks, including preserved lamps."""
+    proposal, request, reply = deepcopy((proposal, request, reply))
+    result = compare(room, text, proposal, request, reply, registered_rooms=registered_rooms)
+    with _FourLamps() as gateway:
+        before = _read(gateway)
+        if _frame(before) != request["lamps"]:
+            raise ValueError("not_the_synthetic_baseline")
+        desired = deepcopy(before)
+        if result.agreement != "equal":
+            status = "withheld"
+        elif result.dark_level_target:
+            status = "level_requires_power"
+        else:
+            for step in proposal["steps"]:
+                props = desired[step["device"]]["params"]
+                if step["operation"] == "brightness":
+                    props["l"] = step["value"]
+                else:
+                    props["p"] = {"on": True, "off": False}[step["operation"]]
+            status = "already_at_goal" if desired == before else "mock_changed"
+        observed, count = _transition(gateway, before, desired, 2)
+        final, _ = _transition(gateway, observed, before, 3)
+        return Rehearsal(result, status, gateway.mock_commands_sent, count, final == before, _frame(observed))
+
+
+def _unique(pairs):
+    value = dict(pairs)
+    if len(pairs) != len(value):
+        raise ValueError("duplicate_key")
+    return value
+
+
+def _rows(path, expected):
+    path = private_path(Path(path))
+    if path.is_symlink() or not path.is_file() or not 0 < path.stat().st_size <= 32 * 1024 * 1024:
+        raise ValueError("invalid_private_fixture")
+    data = path.read_bytes()
+    if sha(data) != expected:
+        raise ValueError("wrong_private_fixture")
+    rows = data.splitlines()
+    if not 1 <= len(rows) <= 4096:
+        raise ValueError("invalid_batch_size")
+    return [json.loads(line, object_pairs_hook=_unique) for line in rows]
+
+
+def run_batch(inputs, proposals, reviews):
+    """Each argument is a (private path, expected sha256) pair. Never export per-row data."""
+    from home_base_scope_trial import VERSION
+
+    streams = [_rows(*spec) for spec in (inputs, proposals, reviews)]
+    if len({len(rows) for rows in streams}) != 1:
+        raise ValueError("incomplete_batch")
+    counts = Counter()
+    seen = set()
+    for source, trial, peer in zip(*streams, strict=True):
+        fields = {"room", "snapshot", "text"}
+        if (
+            type(source) is not dict
+            or not fields <= set(source) <= fields | {"registered_rooms", "registered_scenes"}
+            or type(source.get("registered_scenes", [])) is not list
+            or (
+                "registered_rooms" in source
+                and (type(source["registered_rooms"]) is not list or not source["registered_rooms"])
+            )
+            or type(trial) is not dict
+            or trial.get("trial") != VERSION
+            or "plan" not in trial
+            or type(peer) is not dict
+            or set(peer) != {"request", "reply"}
+        ):
+            raise ValueError("invalid_batch_row")
+        room = from_snapshot(
+            source["room"], source["snapshot"], registered_scenes=tuple(source.get("registered_scenes", ()))
+        )
+        req = peer["request"]
+        if type(req) is not dict or type(req.get("request_id")) is not str or req["request_id"] in seen:
+            raise ValueError("invalid_or_repeated_review")
+        seen.add(req["request_id"])
+        observation = rehearse(
+            room,
+            source["text"],
+            trial["plan"],
+            req,
+            peer["reply"],
+            registered_rooms=tuple(source.get("registered_rooms", ())),
+        )
+        counts[observation.status] += 1
+        counts[observation.comparison.agreement] += 1
+        counts["restored_or_unchanged"] += observation.restored
+        counts["mock_packets"] += observation.mock_packets
+        counts["changed_lamps"] += observation.changed
+    return {
+        "evidence": "synthetic_gateway_protocol",
+        "cases": len(seen),
+        "counts": dict(counts),
+        "physical_commands_sent": 0,
+    }
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    names = ("inputs", "proposals", "reviews")
+    for name in names:
+        p.add_argument("--" + name, required=True, nargs=2, metavar=("PRIVATE_JSONL", "EXPECTED_SHA256"))
+    args = p.parse_args()
+    print(json.dumps(run_batch(*(getattr(args, n) for n in names)), sort_keys=True))
+
+
+if __name__ == "__main__":
+    main()
