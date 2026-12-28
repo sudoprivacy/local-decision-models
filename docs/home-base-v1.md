@@ -28,6 +28,11 @@
 ```bash
 export PYTHONPATH=src
 python scripts/home_base_prepare.py --input "$PRIVATE/corpus.json" --out "$PRIVATE/frozen" --seed 998
+python scripts/home_base_train.py --model "$MODEL" --adapter "$PARENT" --receipt "$PARENT_RECEIPT" \
+  --manifest "$PRIVATE/frozen/manifest.json" --digest "$MANIFEST_SHA256" \
+  --train "$PRIVATE/frozen/train.jsonl" --out "$PRIVATE/run"
+export RECEIPT="$PRIVATE/run/training.json"
+export CHECKPOINT="$PRIVATE/run/$(python -c 'import json,sys;print(json.load(open(sys.argv[1]))["checkpoint"])' "$RECEIPT")"
 python scripts/home_base_score.py --model "$MODEL" --adapter "$CHECKPOINT" --receipt "$RECEIPT" \
   --input "$PRIVATE/frozen/held.private.json" --input-digest "$HELD_SHA256" --output "$PRIVATE/scores.jsonl"
 python scripts/home_base_grade.py --bundle "$PRIVATE/frozen" --digest "$MANIFEST_SHA256" --scores "$PRIVATE/scores.jsonl"
@@ -36,7 +41,9 @@ python scripts/home_base_replay.py --model "$MODEL" --adapter "$CHECKPOINT" --re
 ```
 
 - 语料对象包含 `rooms`、`train` 和 `held`。每个房间为 `name` 和 `devices`，每台设备为 `name`、`kind` 及可选 `channels`。每条记录为 `room`、`text`、`labels`。标签顺序为整句、按首次出现顺序的各个对象，对应 `questions` 的 `codes`。标签及输入留在私有目录。
-- 制备器检查两组房间、对象和规范化原话互不重合，打印清单摘要 `MANIFEST_SHA256`。从清单的 `files["held.private.json"]` 取得 `HELD_SHA256`。训练器只接收 `train.jsonl`。测试阶段仅复制 `held.private.json` 到推理环境。`answers.private.json` 留在验分端。
+- 制备器检查两组房间、对象和规范化原话互不重合，打印清单摘要 `MANIFEST_SHA256`。从清单的 `files["held.private.json"]` 取得 `HELD_SHA256`。训练环境只需清单与 `train.jsonl`。测试阶段仅复制 `held.private.json` 到推理环境。`answers.private.json` 留在验分端。多轮续训还要核对历次训练集与本轮测试集的交集。
+- 续训使用隔离、断网的 Linux GPU 容器，只读挂载已核对的 NF4 基座、父检查点和回执。设置 cgroup v2 上限为 1 个 CPU 和 24 GiB 内存，训练程序单线程、低优先级、限时 1200 秒。`--check-only` 仅校验输入和父检查点文件摘要，不检查 GPU 或容器配额，不创建输出。正式运行要求全新的私有输出目录。
+- 每 4 条单题记录更新一次，限定整批 1 至 80 步。一次用户请求可能生成多条记录。训练种子 18、数据种子 42、学习率 0.00002。完成后检查实际步数、张量形状、数值有限、LoRA 与决策头均有变化、输入文件与父检查点未变，才生成 `training.json`。训练进程失败时，查看私有目录内的 `train.private.log`。该命令不修改在役模型。
 - 训练回执的 `candidate` 下保存适配器、配置和决策头三个文件的 SHA-256。只使用来自可信训练作业的回执。验分会重新生成题目，检查每条的次序、选项概率和最高票，拒绝漏行、改序或部分结果。
 - 默认统计整份计划精确匹配，单列意外写入、部分写入和错误目标。仅在独立挑战集允许 `metric=no_write` 或 `metric=no_power`，分别统计不应立即写、调属性误开关。两者均不计入完整计划正确率。延迟仅测同步模型批次，排除网页、网关和读回。
 - 单独回放接受包含 `room`、`snapshot`、`text` 及可选 `registered_scenes`、`registered_rooms` 的 JSONL。快照使用既有房间读取格式。房间名单如有提供，应来自本地可信登记，包含当前房间且名称唯一。验分工具统计模型原始计划，回放工具另做本地检查，两者分开报告。所有明细、权重、输出和错误留在 Git 之外。
