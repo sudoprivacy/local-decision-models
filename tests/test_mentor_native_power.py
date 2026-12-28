@@ -324,7 +324,9 @@ def test_pair_studies_are_isolated_reproducible_and_only_change_declared_prompts
         if option == "pair_study":
             changes = {"PROMPT": script.with_name("mentor_pair_study.txt").read_text(encoding="utf8").strip()}
         else:
-            changes = tomllib.loads(script.with_name("mentor_pair_stability.toml").read_text(encoding="utf8"))
+            changes = tomllib.loads(
+                (script.parents[1] / "src/ldm/mentor/pair_prompts.toml").read_text(encoding="utf8")
+            )
             assert set(changes) == {"PROMPT", "SPEECH", "OTHER_LAMP"}
         assert raw == (script.parents[1] / "src/ldm" / module).read_text(encoding="utf8")
         tree = ast.parse(raw)

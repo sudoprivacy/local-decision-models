@@ -53,22 +53,21 @@ def build(
 ):
     if sum((pair_study, stability_study, state_study, office_preview, preview_state_study)) > 1:
         raise ValueError("multiple_studies")
+    base = Path(__file__).resolve().parents[1] / "src" / "ldm" / "mentor"
     changes = {}
     if pair_study:
         changes["PROMPT"] = (
             Path(__file__).with_name("mentor_pair_study.txt").read_text(encoding="utf8").strip()
         )
     if stability_study or state_study:
-        changes = tomllib.loads(
-            Path(__file__).with_name("mentor_pair_stability.toml").read_text(encoding="utf8")
-        )
+        changes = tomllib.loads((base / "pair_prompts.toml").read_text(encoding="utf8"))
         if set(changes) != {"PROMPT", "SPEECH", "OTHER_LAMP"}:
             raise ValueError("invalid_study_fields")
-    base = Path(__file__).resolve().parents[1] / "src" / "ldm" / "mentor"
     files = {"__main__.py": ENTRY}
     if office_preview or preview_state_study:
         files["__main__.py"] = ENTRY.replace(b"mentor.native_power", b"mentor.office_preview")
-        for module in ("office_preview", "web"):
+        files["mentor/pair_prompts.toml"] = (base / "pair_prompts.toml").read_text(encoding="utf8").encode()
+        for module in ("office_preview", "web", "preview_checks", "pair_state"):
             source = (base / f"{module}.py").read_text(encoding="utf8")
             if preview_state_study and module == "office_preview":
                 anchor = "    message = web.render"

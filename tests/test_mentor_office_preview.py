@@ -39,12 +39,29 @@ def test_office_worker_preserves_existing_modules_and_dispatches_only_synthetic_
     build("build_mentor_native.py", default)
     build("build_mentor_native.py", trial, "--office-preview")
     with ZipFile(default) as old, ZipFile(trial) as new:
-        assert set(new.namelist()) == set(old.namelist()) | {"mentor/web.py", "mentor/office_preview.py"}
+        extra = {
+            "mentor/web.py",
+            "mentor/office_preview.py",
+            "mentor/preview_checks.py",
+            "mentor/pair_state.py",
+            "mentor/pair_prompts.toml",
+        }
+        assert set(new.namelist()) == set(old.namelist()) | extra
+        for path in extra:
+            assert new.read(path) == (ROOT / "src/ldm" / path).read_text(encoding="utf8").encode()
         for path in old.namelist():
             expected = old.read(path)
             if path == "__main__.py":
                 expected = expected.replace(b"mentor.native_power", b"mentor.office_preview")
             assert new.read(path) == expected
+    # Import through zipimport and load all prompt resources before deployment.
+    run = subprocess.run(
+        [sys.executable, "-I", "-B", str(trial)],
+        input=b'{"synthetic_preview":true}\n',
+        capture_output=True,
+        check=True,
+    )
+    assert json.loads(run.stdout) == {"error": "unavailable"}
 
 
 @pytest.mark.parametrize(

@@ -7,8 +7,9 @@ The office client receives presentation text, never a signed operation or vote.
 import io
 import json
 import re
+from time import perf_counter
 
-from . import local_teacher, native_power, nine_wire, web
+from . import local_teacher, native_power, nine_wire, preview_checks, web
 from .power_review import power_check
 
 
@@ -19,7 +20,35 @@ def _probe(kind, data):
         return local_teacher.suggest(data)
     if kind == "power_check":
         return power_check(data, nine_wire.LAMPS, local_teacher._complete, explain=True)
+    if kind == "preview_check":
+        text, plan, checked = data
+        return preview_checks.check(text, plan, checked, complete=local_teacher._complete)
     raise ValueError("unknown_preview_step")
+
+
+def _verified(text, probe):
+    start = perf_counter()
+    result = web.guarded_preview(text, probe=probe)
+    plan = result["计划"]
+    if not plan or not plan["步骤"]:
+        return result
+    checked = result.get("单灯复核") is True
+    if checked and not plan["保持原状"]:
+        return result
+    try:
+        reason = probe("preview_check", (text, plan, checked))
+    except (ValueError, OSError, KeyError, TypeError):
+        reason = "local_review_failed"
+    if reason != "verified":
+        result["计划"] = None
+        result["结果"] = (
+            reason
+            if reason in ("unknown_location", "extra_effect", "uncertain_keep")
+            else "local_review_failed"
+        )
+    result["路径"] += " · 30B 范围复核"
+    result["总耗时毫秒"] = round((perf_counter() - start) * 1000)
+    return result
 
 
 def synthetic_response(request, *, probe=_probe):
@@ -37,7 +66,7 @@ def synthetic_response(request, *, probe=_probe):
         or any(ord(c) < 32 for c in request["text"])
     ):
         raise ValueError("invalid_synthetic_request")
-    message = web.render(web.guarded_preview(request["text"], probe=probe))
+    message = web.render(_verified(request["text"], probe))
     return {
         "schema": native_power.SCHEMA,
         "request_id": request["request_id"],
