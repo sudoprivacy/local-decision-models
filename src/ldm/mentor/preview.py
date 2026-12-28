@@ -27,23 +27,31 @@ _SMALL.update(
 )
 
 
-def _local_amount_text(text):
+def _local_amount_text(text, lamps=LAMPS):
     """Bind one unambiguous Han duration to the same local value as its digit form.
 
     Never rewrite the original model request or expand the outbound vocabulary.
     The model still decides whether this is a request, a cancellation or a delay.
     """
+    numbered = tuple(name for name in lamps if name and name[-1].isdecimal())
+    # A continuous digit run has no reliable device/value boundary. Do not
+    # turn an unknown lamp number into a known lamp plus a smaller duration.
+    if any(re.search(re.escape(name) + r"\d", text) for name in numbered):
+        raise Rejected("invalid_amount")
     match = _HAN_TIME.search(text)
     if not match:
         return text
     before, after = text[: match.start()], text[match.end() :]
     number, unit = match.groups()
     if (
-        re.search(r"[\d.+\-−分时第约]\s*$", before)
+        (not before.rstrip().endswith(numbered) and re.search(r"[\d.+\-−分时第约]\s*$", before))
         or re.match(r"\s*钟?(?:半|多|余|左右)", after)
         or re.search(r"秒|分钟|小时", before + after)
     ):
         raise Rejected("invalid_amount")
+    # Keep the original script boundary after conversion, including when
+    # normalization would otherwise create a device name absent from the text.
+    before += " "
     if number == "半" and unit == "分钟":
         return before + "30秒" + after
     if number not in _SMALL:
@@ -58,7 +66,7 @@ class _LocalReview(Exchange):
     def _prepare(text, ctx):
         if re.search(r"爸妈|父母|家人|孩子|妈妈|爸爸|睡觉|回家|指纹|住户", text):
             raise Rejected("local_only")
-        return _project(_local_amount_text(text), ctx, local=True)
+        return _project(_local_amount_text(text, ctx.lamps), ctx, local=True)
 
 
 def _bound_values(text, plan):

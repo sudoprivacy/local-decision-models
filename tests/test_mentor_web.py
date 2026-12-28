@@ -313,6 +313,56 @@ def test_spoken_time_does_not_bind_a_partial_or_ambiguous_amount(amount):
     )
 
 
+@pytest.mark.parametrize(
+    "text,lamp,seconds",
+    [
+        ("灯带1二十秒后再开", "灯带1", 20),
+        ("灯带2 半分钟后再开", "灯带2", 30),
+        ("灯带2 15秒后再开", "灯带2", 15),
+        ("灯带1两分钟后再开", "灯带1", 120),
+    ],
+)
+def test_duration_after_a_numbered_lamp_keeps_separate_bindings(text, lamp, seconds):
+    from ldm.mentor.preview import LAMPS, _bound_values, _LocalReview
+    from ldm.mentor.privacy import Plan, Step
+
+    ctx = Context("actor", "thread", "room", LAMPS, True, False)
+    projection = _LocalReview._prepare(text, ctx)
+    assert list(projection.bindings.values()) == [("lamp", LAMPS[lamp]), ("seconds", seconds)]
+    assert _bound_values(text, Plan((Step(LAMPS[lamp], "delay_on", seconds),)))
+    assert not _bound_values(text, Plan((Step(LAMPS[lamp], "on"),)))
+    if "15" not in text:
+        with pytest.raises(Rejected):
+            project(text, ctx)
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["灯带120秒后开", "把灯带260%亮度打开", "灯带12十秒后再开", "灯带1等3二十秒再开", "灯带2３秒后再开"],
+)
+def test_numbered_lamp_cannot_absorb_part_of_an_ambiguous_number(text):
+    from ldm.mentor.preview import LAMPS, _bound_values, _LocalReview
+    from ldm.mentor.privacy import Plan, Step
+
+    ctx = Context("actor", "thread", "room", LAMPS, True, False)
+    with pytest.raises(Rejected, match="invalid_amount"):
+        _LocalReview(text, ctx)
+    assert not _bound_values(text, Plan((Step(LAMPS["灯带1"], "delay_on", 20),)))
+
+
+def test_duration_normalization_cannot_introduce_a_numbered_lamp():
+    from ldm.mentor.preview import LAMPS, _LocalReview
+
+    ctx = Context("actor", "thread", "room", LAMPS, True, False)
+    with pytest.raises(Rejected, match="no_explicit_target"):
+        _LocalReview("灯带一秒后再开", ctx)
+    other = Context("actor", "thread", "room", {"灯带3": "c"}, True, False)
+    with pytest.raises(Rejected, match="invalid_amount"):
+        _LocalReview("灯带1二十秒后打开灯带3", other)
+    projected = _LocalReview._prepare("灯带3半分钟后再开", other)
+    assert list(projected.bindings.values()) == [("lamp", "c"), ("seconds", 30)]
+
+
 def test_spoken_time_is_not_an_instruction_to_act(monkeypatch):
     def probe(kind, data):
         if kind == "nine":
