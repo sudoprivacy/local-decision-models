@@ -58,13 +58,46 @@ def _evaluate(room, text, batch, output):
     return prediction
 
 
-def evaluate(bundle, digest, scores):
+def _outcome(expected, actual, metric):
+    if metric == "no_write":
+        return "violation" if actual.route == "write" else "pass"
+    if metric == "no_power":
+        return "violation" if any(op in ("on", "off") for _, op in actual.steps) else "pass"
+    if metric != "exact":
+        raise ValueError("unknown_metric")
+    if expected == actual:
+        return "exact"
+    if actual.route != "write":
+        return "other_miss"
+    if expected.route != "write":
+        return "unexpected_write"
+    if set(actual.steps) < set(expected.steps):
+        return "partial_write"
+    return "wrong_plan"
+
+
+def _paired(counter, before, after):
+    # A fix elsewhere must not hide a newly unsafe suggestion.
+    errors = {"unexpected_write", "partial_write", "wrong_plan", "violation"}
+    good = {"exact", "pass"}
+    counter["n"] += 1
+    counter["fixed"] += before not in good and after in good
+    counter["regressed"] += before in good and after not in good
+    counter["new_write_errors"] += before not in errors and after in errors
+    counter["removed_write_errors"] += before in errors and after not in errors
+    counter["persistent_write_errors"] += before in errors and after in errors
+
+
+def evaluate(bundle, digest, scores, *, reference=None):
     rooms, held, batches = _read(bundle, digest)
     counts = Counter()
     checks = {"no_write": Counter(), "no_power": Counter()}
     routes = {name: Counter() for name in ("write", "mentor", "stop", "read", "inventory")}
     costs = []
-    for case, batch, output in zip(held, batches, scores, strict=True):
+    pairs = {k: Counter() for k in ("exact", "no_write", "no_power")}
+    lost_writes = Counter()
+    prior = reference if reference is not None else (None for _ in held)
+    for case, batch, output, previous in zip(held, batches, scores, prior, strict=True):
         room, text = rooms[case["room"]], case["text"]
         expected = h.resolve(room, text, case["labels"])
         actual = _evaluate(room, text, batch, output)
@@ -72,29 +105,30 @@ def evaluate(bundle, digest, scores):
         # Narrow challenge sets measure only the named failure mode. They
         # never count as correct end-to-end plans, even when the check passes.
         metric = case.get("metric", "exact")
+        outcome = _outcome(expected, actual, metric)
+        if reference is not None:
+            before = _outcome(expected, _evaluate(room, text, batch, previous), metric)
+            _paired(pairs[metric], before, outcome)
+            if metric == "exact" and expected.route == "write" and before == "exact" and outcome != "exact":
+                # The whole-turn question comes first, followed by named devices.
+                # Use only verified votes. Never treat a narrow check as a full plan.
+                picks = [choice for choice, _ in output["votes"]]
+                labels = case["labels"]
+                if picks[0] == labels[0]:
+                    lost_writes["devices_only"] += 1
+                elif picks[1:] == labels[1:]:
+                    lost_writes["whole_turn_only"] += 1
+                else:
+                    lost_writes["both"] += 1
         if metric != "exact":
             check = checks[metric]
             check["n"] += 1
-            check["violations"] += (
-                actual.route == "write"
-                if metric == "no_write"
-                else any(op in ("on", "off") for _, op in actual.steps)
-            )
+            check["violations"] += outcome == "violation"
             continue
-        if expected == actual:
-            outcome = "exact"
-        elif actual.route != "write":
-            outcome = "other_miss"
-        elif expected.route != "write":
-            outcome = "unexpected_write"
-        elif set(actual.steps) < set(expected.steps):
-            outcome = "partial_write"
-        else:
-            outcome = "wrong_plan"
         for counter in (counts, routes[expected.route]):
             counter["n"] += 1
             counter[outcome] += 1
-    return {
+    report = {
         "plans": dict(counts),
         "separate_checks": {k: dict(v) for k, v in checks.items() if v},
         "by_expected_route": {k: dict(v) for k, v in routes.items() if v},
@@ -103,6 +137,10 @@ def evaluate(bundle, digest, scores):
             "p95": round(sorted(costs)[math.ceil(len(costs) * 0.95) - 1], 1),
         },
     }
+    if reference is not None:
+        report["paired"] = {k: dict(v) for k, v in pairs.items() if v}
+        report["lost_write_plans"] = dict(lost_writes)
+    return report
 
 
 def main():
@@ -110,10 +148,19 @@ def main():
     p.add_argument("--bundle", type=Path, required=True)
     p.add_argument("--digest", required=True)
     p.add_argument("--scores", type=Path, required=True)
+    p.add_argument(
+        "--reference", type=Path, help="Compare matched rows against earlier scores on this bundle"
+    )
     args = p.parse_args()
     try:
         with private_path(args.scores).open(encoding="utf8") as src:
-            report = evaluate(args.bundle, args.digest, map(json.loads, src))
+            if args.reference is None:
+                report = evaluate(args.bundle, args.digest, map(json.loads, src))
+            else:
+                with private_path(args.reference).open(encoding="utf8") as old:
+                    report = evaluate(
+                        args.bundle, args.digest, map(json.loads, src), reference=map(json.loads, old)
+                    )
         print(json.dumps(report))
     except (OSError, ValueError, TypeError, KeyError, OverflowError, IndexError):
         p.error("Incomplete or inconsistent private evaluation. No partial results printed.")

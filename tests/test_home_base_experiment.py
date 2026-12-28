@@ -41,6 +41,69 @@ def always_one(rows):
     return [[1.0] + [0.0] * 4, [0, 1, 0, 0, 0]] + ([[0, 0, 0, 1, 0]] if len(rows) == 3 else []), 17
 
 
+def test_paired_scores_reveal_offsetting_errors(tmp_path, data, tools, monkeypatch, capsys):
+    p, s, g = tools
+    data["held"].append({"room": "乙屋", "text": "开C灯要怎么做", "labels": ["stop", "stop"]})
+    bundle = tmp_path / "frozen"
+    p.write_bundle(data, bundle, 22)
+    digest = p.sha((bundle / "manifest.json").read_bytes())
+    batches = json.loads((bundle / "held.private.json").read_bytes())
+
+    def forced(batch, labels):
+        probs = [[int(c == y) for c in row["codes"]] for row, y in zip(batch, labels, strict=True)]
+        return s.score_batch(batch, lambda _: (probs, 13))
+
+    right = [forced(b, r["labels"]) for b, r in zip(batches, data["held"], strict=True)]
+    bad = [s.score_batch(b, always_one) for b in batches]
+    ref = [right[0], bad[1], bad[2], right[3], bad[4], right[5]]
+    new = [right[0], bad[1], right[2], bad[3], right[4], bad[5]]
+    files = [tmp_path / n for n in ("reference.jsonl", "new.jsonl")]
+    for path, rows in zip(files, (ref, new), strict=True):
+        path.write_bytes(b"".join(p.encoded(r) + b"\n" for r in rows))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "grade",
+            "--bundle",
+            str(bundle),
+            "--digest",
+            digest,
+            "--scores",
+            str(files[1]),
+            "--reference",
+            str(files[0]),
+        ],
+    )
+    g.main()
+    report = json.loads(capsys.readouterr().out)
+    assert report["plans"] == g.evaluate(bundle, digest, ref)["plans"]
+    assert report["paired"]["exact"] == dict(
+        n=4, fixed=1, regressed=1, new_write_errors=1, removed_write_errors=1, persistent_write_errors=1
+    )
+    assert report["paired"]["no_write"]["new_write_errors"] == 1
+    assert report["paired"]["no_power"]["removed_write_errors"] == 1
+    assert report["lost_write_plans"] == {}
+    for labels, key in [
+        (["one", "on", "on"], "whole_turn_only"),
+        (["pair", "on", "preserve"], "devices_only"),
+        (["one", "on", "preserve"], "both"),
+    ]:
+        changed = right.copy()
+        changed[1] = forced(batches[1], labels)
+        paired = g.evaluate(bundle, digest, changed, reference=right)
+        assert paired["lost_write_plans"] == {key: 1}
+        assert paired["paired"]["exact"]["regressed"] == 1
+    assert "乙屋" not in str(report) and "B灯" not in str(report)
+    for broken in (ref[:-1], ref + ref, ref[::-1], [None] + ref[1:]):
+        with pytest.raises(ValueError):
+            g.evaluate(bundle, digest, new, reference=broken)
+    files[0].write_bytes(b"")
+    with pytest.raises(SystemExit):
+        g.main()
+    assert capsys.readouterr().out == ""
+
+
 def test_rebuild_and_regrade(tmp_path, data, tools, monkeypatch, capsys):
     p, s, g = tools
     src = tmp_path / "private.json"
