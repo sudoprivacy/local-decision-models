@@ -50,8 +50,17 @@ def build(
     state_study=False,
     office_preview=False,
     preview_state_study=False,
+    preview_level_study=False,
 ):
-    if sum((pair_study, stability_study, state_study, office_preview, preview_state_study)) > 1:
+    variants = (
+        pair_study,
+        stability_study,
+        state_study,
+        office_preview,
+        preview_state_study,
+        preview_level_study,
+    )
+    if sum(variants) > 1:
         raise ValueError("multiple_studies")
     base = Path(__file__).resolve().parents[1] / "src" / "ldm" / "mentor"
     changes = {}
@@ -64,7 +73,7 @@ def build(
         if set(changes) != {"PROMPT", "SPEECH", "OTHER_LAMP"}:
             raise ValueError("invalid_study_fields")
     files = {"__main__.py": ENTRY}
-    if office_preview or preview_state_study:
+    if office_preview or preview_state_study or preview_level_study:
         files["__main__.py"] = ENTRY.replace(b"mentor.native_power", b"mentor.office_preview")
         files["mentor/pair_prompts.toml"] = (base / "pair_prompts.toml").read_text(encoding="utf8").encode()
         for module in ("office_preview", "web", "preview_checks", "pair_state"):
@@ -75,7 +84,20 @@ def build(
                     raise ValueError("missing_preview_entry")
                 hook = '    from .preview_state import wrap\n    probe = wrap(request["text"], probe)\n'
                 source = source.replace(anchor, hook + anchor)
+            if preview_level_study and module == "office_preview":
+                anchor = '    message = web.render(_verified(request["text"], probe))'
+                if source.count(anchor) != 1:
+                    raise ValueError("missing_level_entry")
+                hook = (
+                    "    from . import preview_levels\n"
+                    '    text = request["text"]\n'
+                    "    result = preview_levels.evaluate(text) if preview_levels.fits(text) else _verified(text, probe)\n"
+                    "    message = web.render(result)"
+                )
+                source = source.replace(anchor, hook)
             files[f"mentor/{module}.py"] = source.encode("utf8")
+    if preview_level_study:
+        files["mentor/preview_levels.py"] = (base / "preview_levels.py").read_text(encoding="utf8").encode()
     if preview_state_study:
         files["mentor/preview_state.py"] = (
             (base / "preview_state.py").read_text(encoding="utf8").encode("utf8")
@@ -106,6 +128,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("destination", type=Path)
     study = parser.add_mutually_exclusive_group()
+    study.add_argument(
+        "--preview-level-study",
+        action="store_true",
+        help="Compare purpose and full two-lamp brightness plans in synthetic requests only",
+    )
     study.add_argument(
         "--preview-state-study",
         action="store_true",
