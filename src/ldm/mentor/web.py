@@ -122,6 +122,7 @@ def format_plan(result, handshake_ms):
             "extra_effect": "只列出灯的开关或亮度可能会漏掉其他要求。请说明还要控制什么设备、效果或时间条件。",
             "uncertain_keep": "另一盏灯要保持原样，还是要它最后亮着或关着？请明确它的目标状态。",
             "unconfirmed_roles": "未能逐一确认哪些灯要开关、哪些要保持不动。请说明每盏灯的操作。",
+            "unverified_lamp_scope": "只列这两盏灯可能会漏掉其他灯。请说明其余灯要打开、关闭还是保持原样。",
             "already_on": "合成房间里这盏灯已经开启，无需重复开灯。",
             "already_off": "合成房间里这盏灯已经关闭，无需重复关灯。",
             "no_action_identified": "未识别出可以确认的操作。如果想调整灯光，请说明每盏灯要达到的状态。",

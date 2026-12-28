@@ -54,6 +54,7 @@ def build(
     office_joint_preview=False,
     office_context_preview=False,
     office_overlap_preview=False,
+    office_extent_preview=False,
 ):
     variants = (
         pair_study,
@@ -65,6 +66,7 @@ def build(
         office_joint_preview,
         office_context_preview,
         office_overlap_preview,
+        office_extent_preview,
     )
     if sum(variants) > 1:
         raise ValueError("multiple_studies")
@@ -79,7 +81,7 @@ def build(
         if set(changes) != {"PROMPT", "SPEECH", "OTHER_LAMP"}:
             raise ValueError("invalid_study_fields")
     files = {"__main__.py": ENTRY}
-    context_preview = office_context_preview or office_overlap_preview
+    context_preview = office_context_preview or office_overlap_preview or office_extent_preview
     joint_preview = office_joint_preview or context_preview
     level_preview = preview_level_study or joint_preview
     if office_preview or preview_state_study or level_preview:
@@ -109,6 +111,12 @@ def build(
                     hook = hook.replace(
                         "    message = web.render(result)",
                         "    from .preview_context import check\n    message = web.render(check(text, result))",
+                    )
+                if office_extent_preview:
+                    hook = hook.replace(
+                        "    message = web.render(check(text, result))",
+                        "    from . import preview_extent\n"
+                        "    message = web.render(preview_extent.check(text, check(text, result)))",
                     )
                 source = source.replace(anchor, hook)
             files[f"mentor/{module}.py"] = source.encode("utf8")
@@ -145,6 +153,9 @@ def build(
         files[f"mentor/{name}.py"] = src.encode("utf8")
     if context_preview:
         files["mentor/preview_context.py"] = (base / "preview_context.py").read_text(encoding="utf8").encode()
+    if office_extent_preview:
+        files["mentor/preview_extent.py"] = (base / "preview_extent.py").read_text(encoding="utf8").encode()
+        files["mentor/preview_source.py"] = (base / "preview_source.py").read_text(encoding="utf8").encode()
     if joint_preview:
         files["mentor/preview_joint.py"] = (base / "preview_joint.py").read_text(encoding="utf8").encode()
     with ZipFile(destination, "x") as bundle:
@@ -160,6 +171,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("destination", type=Path)
     study = parser.add_mutually_exclusive_group()
+    study.add_argument(
+        "--office-extent-preview",
+        action="store_true",
+        help="Check for unmentioned lamps after the synthetic plan and timing checks",
+    )
     study.add_argument(
         "--office-overlap-preview",
         action="store_true",
