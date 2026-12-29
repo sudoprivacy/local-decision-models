@@ -346,6 +346,20 @@ python -B scripts/home_base_scope_compare.py \
 
 分别检查逐设备草案、整句复核和离线试用程序的最终建议。三个阶段复用同一份分数，最后一阶段还会运行各版本绑定的本地检查。重点看每对题是否两句都答对、原本正确的操作丢了几条、新增几条错误操作建议。只跑新题时设 `holdout_only=true`，报告明确保留 `history_not_scored`。对照程序不补齐缺失的评分、不访问网关，也不批准上线。
 
+### 两个对象的四种操作范围
+
+为同一房间和同一对对象准备四条不同原话。保持首次提及顺序一致。按只动第二项、只动第一项、两项都动、两项都不动的顺序登记题号。对单项请求，另一项须明确保留。两项都动时分别沿用前两条的动作和值。第四条整句停止。把时机、讲解、额外设备等独立对照题逐条列入 `controls`。编号从零开始，所有题目只能出现一次，都按完整计划判分。
+
+新旧模型各用上一节的私有评分目录。证据清单只含 `reference`、`candidate` 和 `design`。其中 `design.bundle` 为冻结题库的清单摘要，`design.quartets` 是每组四个题号的列表，`design.controls` 是对照题号列表。分组、动作与对照题在查看模型结果前确定，题号和答案只供本地验分使用。
+
+```bash
+python -B scripts/home_base_quartets.py \
+  --bundle "$PRIVATE/frozen" --reference "$PRIVATE/old" --candidate "$PRIVATE/new" \
+  --evidence "$PRIVATE/quartets.json" --digest "$EVIDENCE_SHA256"
+```
+
+先看 `groups.final.all_four` 和各阶段误动保留项的数量，再用 `votes` 对照整句选择和每台设备的动作。即使模型逐台答对，也可能选错要操作的总数。完整计划必须与标注逐项一致。两项都不动时只要求整句停下，不要求模型另选两个设备动作。工具只打印汇总，始终保留 `separate_regression_required`，还要用历史题独立核查新增错误及丢失的正确操作。
+
 ### 区分说出命令和要求执行命令
 
 离线试验冻结 9B 和原有试用程序。复用 `home_base_features.observe` 在整句问题上取得的同一份向量。每两条训练记录组成一对，房间和提及的设备相同，一条要现在操作，另一条只要求转述、讲解、改写或暂缓操作。按独立标注传入相邻的 1 和 0，顺序任意。不要从当前模型的判断反推标签。
