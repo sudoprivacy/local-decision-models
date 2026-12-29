@@ -126,6 +126,61 @@ def test_repeated_tenths_must_match_own_percentage(m, spoken):
     assert not m.covered(ROOM, "灯甲四成，30%，灯乙关", action)
 
 
+@pytest.mark.parametrize(
+    "spoken,digits",
+    [
+        ("零", 0),
+        ("五", 5),
+        ("十", 10),
+        ("十九", 19),
+        ("二十", 20),
+        ("六十", 60),
+        ("九十九", 99),
+        ("一百", 100),
+    ],
+)
+def test_restatement_must_match_local_literal_and_plan(m, spoken, digits):
+    request = f"帘甲开到百分之{spoken}，也就是{digits}%"
+    assert m.covered(ROOM, request, h.Decision("write", (("帘甲", f"position:{digits}"),)))
+    assert not m.covered(ROOM, request, h.Decision("write", (("帘甲", "fully_open"),)))
+    assert not m.covered(ROOM, request.split("，")[0], h.Decision("write", (("帘甲", "fully_open"),)))
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "灯甲百分之六十一，也就是60%",
+        "灯甲百分之六十点五，60%",
+        "灯甲百分之六十多，60%",
+        "灯甲百分之六十半，60%",
+        "灯甲百分之六十万，60%",
+        "灯甲百分之六十6，60%",
+        "灯甲百分之六十％，60%",
+        "灯甲百分之负六十，60%",
+        "灯甲百分之六十，百分之五十，60%",
+        "灯甲百分之六十，60%，70%",
+        "灯甲百分之六十，灯乙60%",
+        "灯甲百分之六十，灯甲60%",
+        "灯甲百分之六十，改成160%",
+        "灯甲百分之六十，60K",
+        "灯甲先亮到60%，再调到百分之六十点",
+        "灯甲60%，帘甲百分之六十",
+    ],
+)
+def test_ambiguous_or_unbound_restatement_is_still_withheld(m, text):
+    assert not m.covered(ROOM, text, h.Decision("write", (("灯甲", "brightness:60"),)))
+
+
+def test_restatement_does_not_create_another_choice_or_transfer_values(m):
+    req = "灯甲改为60％（百分之六十），帘甲到百分之二十即20%"
+    plan = h.Decision("write", (("灯甲", "brightness:60"), ("帘甲", "position:20")))
+    assert m.covered(ROOM, req, plan)
+    assert not m.covered(ROOM, req, h.Decision("write", (("灯甲", "brightness:20"), ("帘甲", "position:60"))))
+    assert not m.covered(ROOM, req, h.Decision("write", (("灯甲", "brightness:60"), ("帘甲", "halt"))))
+    room = h.Room("比例室", (h.Device("百分之六十亮", "scene"),))
+    assert m.covered(room, "执行百分之六十亮", h.Decision("write", (("百分之六十亮", "run"),)))
+
+
 def test_end_to_end_withholds_the_entire_incomplete_proposal(m):
     import home_base_scope_trial as runner
 

@@ -11,7 +11,7 @@ from ldm import home_base as h
 _UNIT_END = re.compile(r"[%％]|(?<=\d)\s*(?:[kKKＫｋ]|开尔文)")
 # Spoken ratios are not yet typed choices. Never let a plain on/off vote
 # silently replace the requested magnitude. Device names are excluded below.
-_UNSUPPORTED_RATIO = re.compile(r"百分之|一半|半亮|半开")
+_UNSUPPORTED_RATIO = re.compile(r"一半|半亮|半开")
 _TENTHS = re.compile(r"([零〇一二两三四五六七八九十半点.．\d]+)\s*成([半零〇一二两三四五六七八九十\d]*)")
 _PERCENT = (
     {str(i): 10 * i for i in range(1, 11)}
@@ -19,6 +19,28 @@ _PERCENT = (
     | {"两": 20}
 )
 _VALUE_KIND = {"brightness": ("lamp", "%"), "kelvin": ("lamp", "K"), "position": ("curtain", "%")}
+_HAN = "零一二三四五六七八九"
+_PERCENT_WORDS = (
+    {i: word for i, word in enumerate(_HAN)}
+    | {
+        tens * 10 + ones: ("" if tens == 1 else _HAN[tens]) + "十" + (_HAN[ones] if ones else "")
+        for tens in range(1, 10)
+        for ones in range(10)
+    }
+    | {100: "一百"}
+)
+
+
+def _restated_percent(part, literals):
+    """Compare with the digits already present in this mention, never supply a new value."""
+    if part.count("百分之") != 1 or len(literals) != 1 or literals[0][2] not in ("%", "％"):
+        return False
+    word = _PERCENT_WORDS.get(int(literals[0][1]))
+    if word is None:
+        return False
+    # A prefix must not validate a longer number, a fraction or an approximate value.
+    after = part.partition("百分之")[2].lstrip()
+    return re.match(rf"{word}(?=$|[，,。；;、！!？?（）()即])", after) is not None
 
 
 def _sources(room, text):
@@ -32,6 +54,8 @@ def _sources(room, text):
         if _UNSUPPORTED_RATIO.search(part):
             return None
         literals = list(h._UNIT.finditer(part))
+        if "百分之" in part and not _restated_percent(part, literals):
+            return None
         # Only accept a repeated ratio when the SAME target also carries
         # the equivalent, representable percent. Never add a numeric choice.
         for match in _TENTHS.finditer(part):
