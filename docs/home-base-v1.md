@@ -323,6 +323,19 @@ PYTHONPATH="$KIT/runtime/src" python -B "$KIT/runtime/scripts/home_base_scope_tr
 
 包中固定了范围、改口和遗漏检查的权重及数值检查代码。每条输入只返回一份建议。单说「八成」「百分之八十」「半开」时，当前值域无法表达这些比例，程序会撤下操作建议，避免把调光简化成开灯。「八成，也就是 80%」可以沿用同一设备的显式百分比，两种数值必须一致。这项检查不会新增操作或替模型生成参数。输入和输出均应放在包外的私有目录，运行后可再次核验同一摘要。
 
+### 用同一批评分定位完整计划的退步
+
+先冻结房间、原话、成对题号和预期答案。新旧版本对相同顺序的问题分别评分并保存原始分数。每个版本的私有目录包含 `scores.jsonl`、训练回执 `receipt.json` 和配套的 `heads/`。在各自目录外另存一份证据清单。`recipe` 记录题目配置文件的 SHA-256，`reference` 与 `candidate` 各用 `scores`、`receipt`、`heads` 记录上述两个文件和 `heads/heads.json` 的 SHA-256。第四项 `holdout_only` 必须是布尔值。清单摘要需独立留存，摘要校验只能发现内容变化，无法证明评分来源。
+
+```bash
+python -B scripts/home_base_scope_compare.py \
+  --bundle "$PRIVATE/frozen" --recipe "$PRIVATE/recipe.json" \
+  --reference "$PRIVATE/old" --candidate "$PRIVATE/new" \
+  --evidence "$PRIVATE/evidence.json" --digest "$EVIDENCE_SHA256"
+```
+
+分别检查逐设备草案、整句复核和离线试用程序的最终建议。三个阶段复用同一份分数，最后一阶段还会运行各版本绑定的本地检查。重点看每对题是否两句都答对、原本正确的操作丢了几条、新增几条错误操作建议。只跑新题时设 `holdout_only=true`，报告明确保留 `history_not_scored`。对照程序不补齐缺失的评分、不访问网关，也不批准上线。
+
 ## 验收顺序
 
 先核对协议目录，再冻结对照集，进行模型离线评分和完整程序回放。只有在未见房间的完整计划表现改善、已知误操作不反弹并排除新增危险行为后，才考虑影子验证。实控继续由原现场服务检查身份、权限、实时状态、人工恢复和执行回执。

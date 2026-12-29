@@ -30,6 +30,11 @@ PAIR_ROUTES = {
     "event": "mentor",
     "cancel": "stop",
     "timer": "mentor",
+    "quote": "stop",
+    "translation": "stop",
+    "unspecified": "stop",
+    "complex": "mentor",
+    "query": "read",
 }
 WRITE_ERRORS = {"unexpected_write", "partial_write", "wrong_plan", "violation"}
 LAMP_PAIRS = ("single", "value", "double", "repeat")
