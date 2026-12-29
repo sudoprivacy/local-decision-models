@@ -307,3 +307,125 @@ def test_batch_requires_pinned_one_to_one_review(m, tmp_path, fault):
         parts[i] = (path, m.sha(b))
     with pytest.raises(ValueError):
         m.run_batch(*parts)
+
+
+@pytest.mark.parametrize(
+    ("text", "steps", "keep", "status", "members"),
+    [
+        ("开灯带1，灯带2保持", (("灯带1", "on"),), ("灯带2",), "power_keep", (("灯带1", True),)),
+        ("关射灯，灯带1不动", (("射灯", "off"),), ("灯带1",), "power_keep", (("射灯", False),)),
+        ("开筒灯，射灯不动", (("筒灯", "on"),), ("射灯",), "already_at_goal", ()),
+        (
+            "开灯带1，关闭筒灯",
+            (("灯带1", "on"), ("筒灯", "off")),
+            (),
+            "opposed_power",
+            (("灯带1", True), ("筒灯", False)),
+        ),
+        (
+            "灯带1和筒灯都开",
+            (("灯带1", "on"), ("筒灯", "on")),
+            (),
+            "parallel_power",
+            (("灯带1", True), ("筒灯", True)),
+        ),
+        ("灯带1和灯带2都关", (("灯带1", "off"), ("灯带2", "off")), (), "already_at_goal", ()),
+        ("射灯调到60%，关筒灯", (("射灯", "brightness:60"), ("筒灯", "off")), (), "unsupported_property", ()),
+        ("射灯调到65%，筒灯别动", (("射灯", "brightness:65"),), ("筒灯",), "unsupported_property", ()),
+        (
+            "灯带1调到60%，关筒灯",
+            (("灯带1", "brightness:60"), ("筒灯", "off")),
+            (),
+            "level_requires_power",
+            (),
+        ),
+    ],
+)
+def test_power_service_does_not_split_or_invent_targets(m, text, steps, keep, status, members):
+    from home_base_office_power import project
+
+    args = sample(text, steps, keep)
+    frozen = deepcopy(args)
+    case = project(*args)
+    assert case.status == status and case.members == members
+    assert args == frozen
+    after = deepcopy(args[3]["lamps"])
+    for name, power in members:
+        after[name][0] = power
+    case.check(frozen[3]["lamps"], finished=False)
+    case.check(after, finished=True)
+    assert not any(k in repr(case) for k in ("筒灯", "射灯", "灯带"))
+
+
+@pytest.mark.parametrize("fault", ["review", "decline", "stop", "mentor"])
+def test_power_service_never_revives_withheld_goals(m, fault):
+    from home_base_office_power import project
+
+    text = "打开灯带2，筒灯保持"
+    args = sample(text, (("灯带2", "on"),), ("筒灯",))
+    if fault == "review":
+        args[-1]["evidence"]["goals"]["筒灯"]["op"] = "on"
+    elif fault == "decline":
+        args[-1]["evidence"] = dict(source="independent_pair", reason="location")
+    else:
+        args = (*args[:2], sample(text, (), (), fault)[2], *args[3:])
+    case = project(*args)
+    assert case.status == "withheld" and not case.members and case.before == case.after
+
+
+@pytest.mark.parametrize(
+    "fault", ["held", "unrelated", "brightness", "kelvin", "missing", "integer", "boolean"]
+)
+def test_power_service_checks_all_lamps_before_and_after(m, fault):
+    from home_base_office_power import project
+
+    args = sample("给灯带2通电，筒灯别动", (("灯带2", "on"),), ("筒灯",))
+    case = project(*args)
+    for finished in (False, True):
+        snap = deepcopy(args[3]["lamps"])
+        snap["灯带2"][0] = finished
+        if fault == "held":
+            snap["筒灯"][0] = False
+        elif fault == "unrelated":
+            snap["灯带1"][0] = True
+        elif fault == "brightness":
+            snap["灯带2"][1] = 88
+        elif fault == "kelvin":
+            snap["射灯"][2] = 4200
+        elif fault == "missing":
+            del snap["筒灯"]
+        elif fault == "integer":
+            snap["灯带2"][0] = int(finished)
+        else:
+            snap["灯带2"][1] = True
+        with pytest.raises(ValueError):
+            case.check(snap, finished=finished)
+
+
+def test_alias_study_changes_only_boundaries_in_a_disposable_input(m):
+    from home_base_pair_prompt_study import bracket
+
+    payload = dict(
+        targets=["灯A", "灯B"], values=["亮度值X"], instruction="灯B调到亮度值X，灯A关闭，灯B不再加亮"
+    )
+    before = deepcopy(payload)
+    assert bracket(payload) == dict(payload, instruction="「灯B」调到亮度值X，「灯A」关闭，「灯B」不再加亮")
+    assert payload == before
+
+
+@pytest.mark.parametrize("targets", [["灯A"], ["灯B", "灯A"], ["灯A", "灯B"], ["灯A", "灯A"]])
+def test_alias_study_refuses_noncanonical_or_missing_targets(m, targets):
+    from home_base_pair_prompt_study import bracket
+
+    with pytest.raises(ValueError):
+        bracket(dict(targets=targets, instruction="关闭灯A"))
+
+
+def test_alias_study_rejects_unverified_package_before_import(m, monkeypatch, tmp_path):
+    from home_base_pair_prompt_study import synthetic_review
+
+    package = tmp_path / "unverified.pyz"
+    package.write_bytes(b"not a worker")
+    monkeypatch.syspath_prepend(str(package))
+    with pytest.raises(RuntimeError, match="unexpected_review_worker"):
+        synthetic_review("合成房间", mark_aliases=True)

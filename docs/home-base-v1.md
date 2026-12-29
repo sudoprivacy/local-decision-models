@@ -274,6 +274,32 @@ PYTHONPATH=src python -B scripts/home_base_lamp_rehearsal.py \
 
 命令只打印汇总。`equal` 统计两种判断一致的操作，包含初态已满足和关灯调光受阻的请求。`mock_changed` 统计真的改变过模拟灯的请求。`mock_packets` 包括恢复包。`restored_or_unchanged` 统计最终恢复或全程未变的房间。一致性和执行正确性仍要分开验证，不能用两边意见相同代替对预期计划的独立验分。
 
+#### 用原版插件和执行程序复测开关
+
+上面的模拟网关可以在同一包里接受调光和关灯。办公室 0.3.135 的电源批量接口只接收开关。要确认计划能否经这个接口执行，在单独进程中运行 `tests/office_power_native.py`。它默认不参加常规测试。只复用已发行的源码和固定合成夹具，不能连接办公室。不能据此推断当前办公室安装了哪个版本。
+
+1. 用独立干净的执行程序检出目录 `FIELD`（`7fa1e7d8`）和插件检出目录 `LDM_PLUGIN_ROOT`（`fd3cab84`，0.10.14）。`BASE` 为本仓库当前检出目录。使用绝对路径。`LDM_WEB_PYTHON` 指向安装了 MossWork 的 Python，`BASE_PYTHON` 用于运行测试。设置 `LDM_NAMED_FIELD_ARCHIVE` 为单独交付的现场程序 ZIP，夹具会核对发行摘要。请勿复制真实凭据或房间登记。
+2. 将上文三份文件的路径依次设为 `LDM_REPLAY_INPUTS`、`LDM_REPLAY_PROPOSALS`、`LDM_REPLAY_REVIEWS`，每个变量另设同名加 `_SHA256` 的摘要变量。以下为 PowerShell 示例，所有 `LDM_` 变量使用进程环境变量。将本版评分脚本放在前面，执行程序和模拟网关用发行版。
+3. 测试先验证全批输入的绑定关系，逐条从相同四灯初态开始。只发送两份意见完全一致且需要改变电源的计划。保持不动的灯不入写入列表。调光、关灯时要求调亮度、范围不一致均不执行，也不单独提取其中的开关动作。
+
+```powershell
+$env:PYTHONPATH = "$BASE/scripts;$FIELD/src;$FIELD/scripts;$FIELD/plugins/office-lamp;$FIELD/packaging/office-windows;$FIELD/tests"
+Push-Location -LiteralPath $FIELD
+try {
+    & $BASE_PYTHON -B -m pytest --noconftest -p no:cacheprovider -x -s --tb=no -q "$BASE/tests/office_power_native.py"
+} finally {
+    Pop-Location
+}
+```
+
+实际调用插件的单灯签名、单灯或批量请求函数，走回环 HTTP、现场处理程序、临时账本和模拟 Pro LAN。每笔变更和每笔恢复都重复提交一次，回执必须相同，模拟网关只能收到首次的写包。逐次核对身份、四灯开关、亮度、色温及写包内容。恢复目标取自初态，由测试程序提供。只有全批通过并且出现 `offline_native_field_fixture` 汇总时才计数。`verified` 包括按预期没有动作的样本，`verified_replays` 包括恢复的重放。此处使用合成身份和夹具密钥，没有验证员工网页、线上审批或实物到位。
+
+#### 分开验证原话和代号的判断
+
+`scripts/home_base_pair_prompt_study.py` 用于隔离的 DGX 诊断进程，只处理合成双灯输入。以本地已核验的复核包作为 `sys.path[0]`，用 `synthetic_review(text, mark_aliases=False)` 获取基线，用 `True` 测试在代号外加引号。包摘要固定，四灯状态来自 `synthetic_room`。只改变代号输入中的分界符，原名分支、随机映射、结构化选项和原始请求绑定不变。一次只运行一条，禁止在常驻服务中调用。返回的复核记录必须没有执行权限，仅可用于上述离线比对。
+
+比较两种表示时，应另存原话、请求和原始回执，打乱同组先后次序，分别统计完整计划、漏答、错误动作和不应立即操作时仍然提出操作的数量。对照中只检查没有立即操作，无法证明预约已创建或条件会被执行。换过提示或看过结果后复用同一批只能算回归，不能计作新的盲测。
+
 ### 识别未登记的操作对象
 
 模型可能为所有已识别对象都选对了动作，却漏掉原话中的另一台设备。离线实验先保留完整的原始判断，再单独检查是否应该撤下整条操作建议。不能把“没有发现遗漏”当成授权，也不能从模型标出的片段推断实体或生成命令。

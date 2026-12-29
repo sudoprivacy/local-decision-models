@@ -193,14 +193,13 @@ def _rows(path, expected):
     return [json.loads(line, object_pairs_hook=_unique) for line in rows]
 
 
-def run_batch(inputs, proposals, reviews):
-    """Each argument is a (private path, expected sha256) pair. Never export per-row data."""
+def paired_rows(inputs, proposals, reviews):
+    """Load the three pinned streams together, rejecting missing and duplicate review records."""
     from home_base_scope_trial import TRIAL, VERSION
 
     streams = [_rows(*spec) for spec in (inputs, proposals, reviews)]
     if len({len(rows) for rows in streams}) != 1:
         raise ValueError("incomplete_batch")
-    counts = Counter()
     seen = set()
     for source, trial, peer in zip(*streams, strict=True):
         fields = {"room", "snapshot", "text"}
@@ -226,14 +225,23 @@ def run_batch(inputs, proposals, reviews):
         if type(req) is not dict or type(req.get("request_id")) is not str or req["request_id"] in seen:
             raise ValueError("invalid_or_repeated_review")
         seen.add(req["request_id"])
-        observation = rehearse(
+        yield (
             room,
             source["text"],
             trial["plan"],
             req,
             peer["reply"],
-            registered_rooms=tuple(source.get("registered_rooms", ())),
+            tuple(source.get("registered_rooms", ())),
         )
+
+
+def run_batch(inputs, proposals, reviews):
+    """Each argument is a (private path, expected sha256) pair. Never export per-row data."""
+    counts = Counter()
+    cases = 0
+    for room, text, plan, req, reply, names in paired_rows(inputs, proposals, reviews):
+        cases += 1
+        observation = rehearse(room, text, plan, req, reply, registered_rooms=names)
         counts[observation.status] += 1
         counts[observation.comparison.agreement] += 1
         counts["restored_or_unchanged"] += observation.restored
@@ -241,7 +249,7 @@ def run_batch(inputs, proposals, reviews):
         counts["changed_lamps"] += observation.changed
     return {
         "evidence": "synthetic_gateway_protocol",
-        "cases": len(seen),
+        "cases": cases,
         "counts": dict(counts),
         "physical_commands_sent": 0,
     }
