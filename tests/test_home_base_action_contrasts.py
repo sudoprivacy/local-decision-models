@@ -189,3 +189,68 @@ def test_paired_fit_is_bounded_and_reproducible(module, group):
                 module.fit([group], **(kwargs | opts))
     finally:
         torch.set_num_threads(n)
+
+
+def test_offline_chain_checks_binding_and_clears_entire_plan(module, monkeypatch):
+    from copy import deepcopy
+
+    import home_base_contrast_preview as chain
+
+    digits = tuple(sorted("零一二三四五六七八九"))
+    a, b = [module.roles.RoleHead(digits).eval() for _ in range(2)]
+    record = dict(
+        room="试验室",
+        text="侧帘开到35%，壁灯亮度调成70%。",
+        registered_rooms=["试验室"],
+        snapshot={
+            "devices": [
+                {"label": "侧帘", "product_type": 6, "state": {}},
+                {"label": "壁灯", "product_type": 3, "state": {}},
+            ]
+        },
+    )
+    room = chain.place.channel._input(record)
+    prior = dict(
+        trial=chain.place.VERSION,
+        record=chain.sha(chain.encoded(record)),
+        plan=dict(
+            mode="advice",
+            executed=False,
+            request_binding=module.turn.binding(room, record["text"]),
+            route="write",
+            steps=[dict(device="壁灯", operation="brightness", value=70)],
+            preserve=["侧帘"],
+        ),
+    )
+    original = deepcopy(prior)
+    seen = []
+
+    def submit(source, *_):
+        seen.append(source)
+        return prior
+
+    monkeypatch.setattr(chain.place, "submit", submit)
+    for net in (a, b):
+        monkeypatch.setattr(net, "predict", lambda rows: [(0, 0, 0, 1.0)] * len(rows))
+
+    def make(x, y):
+        return chain.build(None, None, None, None, matched=x, mixed=y)
+
+    with pytest.raises(ValueError, match="repeated"):
+        make(a, deepcopy(a))
+    with pytest.raises(ValueError, match="frozen"):
+        make(deepcopy(a).train(), b)
+    run = make(a, b)
+    out = run(record)
+    assert seen == [record] and prior == original
+    assert out["scope_withheld"] and out["plan"]["abstained"] == "scope_disagreement"
+    assert out["trial"] == chain.VERSION and out["plan"]["executed"] is False
+    assert out["plan"]["route"] == "stop" and out["plan"]["steps"] == out["plan"]["preserve"] == []
+    for key, value in (("request_binding", ""), ("executed", True), ("mode", "control")):
+        prior["plan"] = original["plan"] | {key: value}
+        with pytest.raises(ValueError, match="mismatched"):
+            run(record)
+    prior["plan"] = original["plan"]
+    prior["record"] = "0" * 64
+    with pytest.raises(ValueError, match="mismatched"):
+        run(record)
