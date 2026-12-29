@@ -22,6 +22,7 @@ from ldm import home_base as h
 from ldm.home_base_scope import _channels, _norm
 
 VERSION = "home.offline.paired-contact-preview.v1"
+SCOPE_VERSION = "home.offline.paired-contact-preview.v2"
 
 
 def eligible(room, text):
@@ -33,7 +34,7 @@ def eligible(room, text):
     )
 
 
-def build(score, models, *, omission, paired_place, contact_effects):
+def build(score, models, *, omission, paired_place, contact_effects, contact_scope=None):
     """Take verified local models. Keep the lamp and contact weights separate."""
     if type(omission) is not spans.Tagger or omission.training:
         raise ValueError("expected_frozen_span_model")
@@ -45,9 +46,13 @@ def build(score, models, *, omission, paired_place, contact_effects):
     ):
         raise ValueError("expected_distinct_contact_model")
     original = base.build(score, **models)
-    specialized = base.build(
-        score, **(models | dict(heads=models["heads"] | dict(omission=omission), paired_place=paired_place))
-    )
+    options = models | dict(heads=models["heads"] | dict(omission=omission), paired_place=paired_place)
+    if contact_scope is not None:
+        if type(contact_scope) is not tuple or len(contact_scope) != 2:
+            raise ValueError("expected_contact_scope_pair")
+        # Retain the broad reviewer and the original three-vote rule.
+        options["scope"] = (models["scope"][0], *contact_scope)
+    specialized = base.build(score, **options)
 
     def preview(record):
         start = monotonic_ns()
@@ -79,7 +84,7 @@ def build(score, models, *, omission, paired_place, contact_effects):
         elapsed = (before - start + monotonic_ns() - after) / 1e6
         return dict(
             result,
-            trial=VERSION,
+            trial=VERSION if contact_scope is None else SCOPE_VERSION,
             plan=plan,
             review_ms=result["review_ms"] + elapsed,
             paired_contacts=paired,

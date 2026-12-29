@@ -49,13 +49,13 @@ def _binding(receipt):
     return torch.tensor(list(bytes.fromhex(sha(encoded(record)))), dtype=torch.uint8)
 
 
-def _unpack(tensors, receipt):
+def _decode(tensors, classes, binding):
     bound = tensors.pop("binding", None)
-    if bound is None or bound.dtype != torch.uint8 or not torch.equal(bound, _binding(receipt)):
+    if bound is None or bound.dtype != torch.uint8 or not torch.equal(bound, binding):
         raise ValueError("unmatched_review_weights")
     models = {}
     with torch.random.fork_rng(devices=[]):
-        for name, cls in _TYPES.items():
+        for name, cls in classes.items():
             prefix = name + "."
             chars = tensors.pop(prefix + "vocab", None)
             if (
@@ -83,6 +83,10 @@ def _unpack(tensors, receipt):
             models[name] = model.eval()
     if tensors:
         raise ValueError("unexpected_review_layer")
+    return models
+
+
+def _options(models):
     options = dict(
         heads={name: models[name] for name in _HEADS},
         referee=models["referee"],
@@ -93,8 +97,11 @@ def _unpack(tensors, receipt):
     return options
 
 
-def pack(receipt, *, heads, referee, power, **panels):
-    """Bundle only verified, frozen training outputs for the declared adapter."""
+def _unpack(tensors, receipt):
+    return _options(_decode(tensors, _TYPES, _binding(receipt)))
+
+
+def _inventory(*, heads, referee, power, **panels):
     if (
         type(heads) is not dict
         or set(heads) != set(_HEADS)
@@ -104,8 +111,14 @@ def pack(receipt, *, heads, referee, power, **panels):
         raise ValueError("invalid_review_inventory")
     models = dict(**heads, referee=referee, power=power)
     models.update({f"{k}_{i}": net for k, p in panels.items() for i, net in enumerate(p)})
-    tensors = {"binding": _binding(receipt)}
-    for name, cls in _TYPES.items():
+    return models
+
+
+def _encode(models, classes, binding):
+    if set(models) != set(classes):
+        raise ValueError("invalid_review_inventory")
+    tensors = {"binding": binding}
+    for name, cls in classes.items():
         model = models[name]
         if (
             type(model) is not cls
@@ -117,11 +130,22 @@ def pack(receipt, *, heads, referee, power, **panels):
         tensors[name + ".vocab"] = torch.tensor(list(map(ord, model.lookup)), dtype=torch.int32)
         for key, value in model.state_dict().items():
             tensors[name + "." + key] = value.detach().cpu().contiguous().clone()
-    _unpack(tensors.copy(), receipt)
+    return tensors
+
+
+def _serialize(tensors):
     raw = save(tensors)
     if len(raw) > _LIMIT:
         raise ValueError("oversize_review_weights")
     return raw
+
+
+def pack(receipt, *, heads, referee, power, **panels):
+    """Bundle only verified, frozen training outputs for the declared adapter."""
+    models = _inventory(heads=heads, referee=referee, power=power, **panels)
+    tensors = _encode(models, _TYPES, _binding(receipt))
+    _unpack(tensors.copy(), receipt)
+    return _serialize(tensors)
 
 
 def restore(raw, digest, receipt):
