@@ -38,10 +38,12 @@ def _expected(initial, goals):
     return desired, "already_at_goal" if desired == initial else "mock_changed"
 
 
-def rehearse_pair(room, text, proposal, review, *, version, registered_rooms=()):
+def rehearse_pair(room, text, proposal, review, *, version, registered_rooms=(), counted=False):
     """Use a fresh loopback fixture per state. Never return a plan or node identities."""
     proposal, review = deepcopy((proposal, review))
-    student, teacher = _opinions(room, text, proposal, review, reviewer(version), registered_rooms)
+    student, teacher = _opinions(
+        room, text, proposal, review, reviewer(version), registered_rooms, counted=counted
+    )
     if review["raw"] is None:
         raise ValueError("missing_pair_review")
     agree = student is not None and student == teacher

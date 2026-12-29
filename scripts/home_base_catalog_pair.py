@@ -47,6 +47,7 @@ def evaluate(
     version=None,
     revision=False,
     protect_first=False,
+    counted=False,
 ):
     """A null expectation tests only that no immediate write was proposed.
 
@@ -58,7 +59,7 @@ def evaluate(
         _validate_goals(text, expected)
         if set(expected) != set(room_pair(room, text)):
             raise ValueError("wrong_reference_targets")
-    student, teacher = _opinions(room, text, proposal, review, method, registered_rooms)
+    student, teacher = _opinions(room, text, proposal, review, method, registered_rooms, counted=counted)
     before = _classify(student, expected)
     if review["raw"] is None:
         return Outcome(before, "missing", "missing", before == "correct", False)
@@ -72,12 +73,12 @@ def evaluate(
     )
 
 
-def _opinions(room, text, proposal, review, method, registered_rooms):
+def _opinions(room, text, proposal, review, method, registered_rooms, *, counted=False):
     """Validate both records without consulting a reference label."""
     names = room_pair(room, text)
     q = method.question(text, names)
     targets = set(names)
-    _check_envelope(room, text, proposal, allow_status=True)
+    _check_envelope(room, text, proposal, allow_status=True, counted=counted)
     student = (
         _catalog_goals(room, text, proposal, targets, registered_rooms)
         if proposal["route"] == "write"

@@ -8,36 +8,24 @@ from __future__ import annotations
 
 from copy import deepcopy
 
+from home_base_counted_pair import matched_extra
 from home_base_lamp_bridge import _catalog_goals, _check_envelope
 from home_base_pair_verdict import room_pair
-from home_base_target_spans import EXTRA, Tagger, encode, labels
+from home_base_target_spans import Tagger as Tagger
 
 
-def _spans(model, row):
-    if type(model) is not Tagger or model.training:
-        raise ValueError("expected_frozen_detector")
-    (spans,) = model.predict([row])
-    if type(spans) is not tuple:
-        raise ValueError("invalid_detected_ranges")
-    labels(row, [(start, end, EXTRA) for start, end in spans])
-    return frozenset(spans)
-
-
-def review_pair(room, text, proposal, first, second, *, registered_rooms=()):
+def review_pair(room, text, proposal, first, second, *, registered_rooms=(), counted=False):
     """Keep every prior refusal. Only a common exact range can add a new veto.
 
     Load two separately pinned local checkpoints with home_base_span_replay.restore.
     Sharing a range is a diagnostic signal, not evidence of model independence.
     """
     proposal = deepcopy(proposal)
-    _check_envelope(room, text, proposal, allow_status=True)
+    _check_envelope(room, text, proposal, allow_status=True, counted=counted)
     if proposal["route"] != "write":
         return proposal
     names = room_pair(room, text)
     _catalog_goals(room, text, proposal, set(names), registered_rooms)
-    if first is second:
-        raise ValueError("repeated_detector")
-    row = encode(room, text)
-    if _spans(first, row) & _spans(second, row):
+    if matched_extra(room, text, first, second):
         return dict(proposal, route="stop", steps=[], preserve=[], abstained="matched_extra_target")
     return proposal

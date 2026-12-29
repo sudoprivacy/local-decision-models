@@ -42,6 +42,11 @@ SCOPE_SOURCES = (
     "scripts/home_base_values.py",
     "scripts/home_base_scope_trial.py",
 )
+COUNTED_SOURCES = (
+    "scripts/home_base_scope_prompt_study.py",
+    "scripts/home_base_scope_prompt_replay.py",
+    "scripts/home_base_counted_pair.py",
+)
 GROUP_SOURCES = SOURCES + (
     "scripts/home_base_prepare.py",
     "scripts/home_base_score.py",
@@ -54,19 +59,30 @@ def _write(path, data):
         stream.write(data)
 
 
-def _sources(lamp_groups, turn_review, scope_trial=False):
+def _sources(lamp_groups, turn_review, scope_trial=False, counted_pair=False):
+    if type(counted_pair) is not bool or (counted_pair and scope_trial is not True):
+        raise ValueError("scope_trial_required")
     if type(scope_trial) is not bool or (
         scope_trial and (lamp_groups is not True or turn_review is not True)
     ):
         raise ValueError("whole_turn_required")
     if turn_review:
-        return GROUP_SOURCES + ("scripts/home_base_turn.py",) + (SCOPE_SOURCES if scope_trial else ())
+        return (
+            GROUP_SOURCES
+            + ("scripts/home_base_turn.py",)
+            + (SCOPE_SOURCES if scope_trial else ())
+            + (COUNTED_SOURCES if counted_pair else ())
+        )
     return GROUP_SOURCES if lamp_groups else SOURCES
 
 
-def _payload(adapter, weights, *, lamp_groups=False, turn_review=False, scope_trial=False):
+def _payload(
+    adapter, weights, *, lamp_groups=False, turn_review=False, scope_trial=False, counted_pair=False
+):
     # Replay enforces that every private input lives outside its code root.
-    sources = {"runtime/" + k: ROOT / k for k in _sources(lamp_groups, turn_review, scope_trial)}
+    sources = {
+        "runtime/" + k: ROOT / k for k in _sources(lamp_groups, turn_review, scope_trial, counted_pair)
+    }
     if any(
         src.is_symlink() or not src.is_file() or not src.resolve().is_relative_to(ROOT)
         for src in sources.values()
@@ -84,18 +100,19 @@ def _config(model):
     return sha(raw)
 
 
-def _heads(directory, expected, weights):
+def _heads(directory, expected, weights, *, counted=False):
     # Load only the private tensor files named by the pinned, canonical head manifest.
     # Compare against its declared checksums again while copying, not a fresh file scan.
     import home_base_scope_trial as trial
 
-    trial.load_heads(directory, expected, weights)
+    trial.load_heads(directory, expected, weights, counted=counted)
     data = (directory / "heads.json").read_bytes()
     if sha(data) != expected:
         raise ValueError("trial_manifest_mismatch")
     info = json.loads(data)
     return {"heads/heads.json": expected} | {
-        f"heads/{name}.safetensors": info["heads"][name]["ckpt"] for name in trial.HEADS
+        f"heads/{name}.safetensors": info["heads"][name]["ckpt"]
+        for name in (trial.COUNTED_HEADS if counted else trial.HEADS)
     }
 
 
@@ -109,6 +126,7 @@ def build(
     lamp_groups=False,
     turn_review=False,
     scope_trial=False,
+    counted_pair=False,
     heads=None,
     heads_sha256=None,
 ):
@@ -127,7 +145,12 @@ def build(
     inputs = record["inputs"]
     weights = checked_adapter(adapter, record)
     paths, hashes = _payload(
-        adapter, weights, lamp_groups=lamp_groups, turn_review=turn_review, scope_trial=scope_trial
+        adapter,
+        weights,
+        lamp_groups=lamp_groups,
+        turn_review=turn_review,
+        scope_trial=scope_trial,
+        counted_pair=counted_pair,
     )
     if scope_trial:
         if heads is None or heads_sha256 is None or design.get("joint_supervision") is not True:
@@ -135,7 +158,7 @@ def build(
         heads = private_path(Path(heads))
         if output.is_relative_to(heads.resolve()):
             raise ValueError("new_private_output_required")
-        head_hashes = _heads(heads, heads_sha256, weights)
+        head_hashes = _heads(heads, heads_sha256, weights, counted=counted_pair)
         paths.update({key: heads / Path(key).name for key in head_hashes})
         hashes.update(head_hashes)
     elif heads is not None or heads_sha256 is not None:
@@ -176,7 +199,9 @@ def build(
     if scope_trial:
         import home_base_scope_trial as trial
 
-        trial_marker = {"trial": trial.TRIAL}
+        trial_marker = {"trial": trial.COUNTED_TRIAL if counted_pair else trial.TRIAL}
+        if counted_pair:
+            metadata.update(trial_marker)
         metadata["inputs"] = {"schema": interface.VERSION, "model_config_sha256": base}
     payload = encoded(metadata)
     _write(output / "receipt.json", payload)
@@ -194,11 +219,19 @@ def build(
     )
     _write(output / "kit.json", kit)
     return verify(
-        model, output, sha(kit), lamp_groups=lamp_groups, turn_review=turn_review, scope_trial=scope_trial
+        model,
+        output,
+        sha(kit),
+        lamp_groups=lamp_groups,
+        turn_review=turn_review,
+        scope_trial=scope_trial,
+        counted_pair=counted_pair,
     )
 
 
-def verify(model, output, expected, *, lamp_groups=False, turn_review=False, scope_trial=False):
+def verify(
+    model, output, expected, *, lamp_groups=False, turn_review=False, scope_trial=False, counted_pair=False
+):
     private_path(model)
     private_path(output)
     if output.is_symlink() or (output / "kit.json").is_symlink():
@@ -208,14 +241,16 @@ def verify(model, output, expected, *, lamp_groups=False, turn_review=False, sco
         raise ValueError("kit_digest_mismatch")
     meta = json.loads(raw)
     interface = _interface(lamp_groups, turn_review)
-    sources = _sources(lamp_groups, turn_review, scope_trial)
+    sources = _sources(lamp_groups, turn_review, scope_trial, counted_pair)
     names = {"runtime/" + k for k in sources} | {"adapter/" + f for f in FILES} | {"receipt.json"}
     if scope_trial:
         import home_base_scope_trial as trial
 
-        if meta.get("trial") != trial.TRIAL:
+        if meta.get("trial") != (trial.COUNTED_TRIAL if counted_pair else trial.TRIAL):
             raise ValueError("kit_trial_mismatch")
-        names |= {"heads/heads.json"} | {f"heads/{n}.safetensors" for n in trial.HEADS}
+        names |= {"heads/heads.json"} | {
+            f"heads/{n}.safetensors" for n in (trial.COUNTED_HEADS if counted_pair else trial.HEADS)
+        }
     if (
         meta["format"] != (SCOPE_KIT if scope_trial else KIT)
         or meta["schema"] != interface.VERSION
@@ -237,16 +272,18 @@ def verify(model, output, expected, *, lamp_groups=False, turn_review=False, sco
     weights = checked_adapter(output / "adapter", receipt)
     result = {"format": meta["format"], "digest": expected, "mode": "advice", "files": len(actual)}
     if scope_trial:
+        if receipt.get("trial", trial.TRIAL) != meta["trial"]:
+            raise ValueError("kit_trial_mismatch")
         if receipt.get("inputs") != {
             "schema": interface.VERSION,
             "model_config_sha256": meta["model_config"],
         }:
             raise ValueError("inconsistent_training_artifacts")
         head_digest = meta["files"]["heads/heads.json"]
-        head_files = _heads(output / "heads", head_digest, weights)
+        head_files = _heads(output / "heads", head_digest, weights, counted=counted_pair)
         if any(meta["files"][k] != v for k, v in head_files.items()):
             raise ValueError("kit_head_mismatch")
-        result.update(heads_sha256=head_digest, trial=trial.TRIAL)
+        result.update(heads_sha256=head_digest, trial=meta["trial"])
     return result
 
 
@@ -261,6 +298,7 @@ def main():
         p.add_argument("--lamp-groups", action="store_true")
         p.add_argument("--turn-review", action="store_true")
         p.add_argument("--scope-trial", action="store_true")
+        p.add_argument("--counted-pair", action="store_true")
     make.add_argument("--heads", type=Path)
     make.add_argument("--heads-sha256")
     for name in ("adapter", "receipt", "manifest"):
@@ -278,6 +316,7 @@ def main():
                 lamp_groups=args.lamp_groups,
                 turn_review=args.turn_review,
                 scope_trial=args.scope_trial,
+                counted_pair=args.counted_pair,
                 heads=args.heads,
                 heads_sha256=args.heads_sha256,
             )
@@ -289,6 +328,7 @@ def main():
                 lamp_groups=args.lamp_groups,
                 turn_review=args.turn_review,
                 scope_trial=args.scope_trial,
+                counted_pair=args.counted_pair,
             )
         )
         print(json.dumps(result))

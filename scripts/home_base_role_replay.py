@@ -72,6 +72,10 @@ def compare(room, text, response, head):
         raise ValueError("expected_scope_model")
     batch = turn.questions(room, text)
     base = _evaluate(room, text, batch, response, interface=turn)
+    return _compare_checked(room, text, batch, base, response, head)
+
+
+def _compare_checked(room, text, batch, base, response, head):
     linked = h._references(room, text)
     if (
         len(linked) != 2
@@ -89,7 +93,7 @@ def compare(room, text, response, head):
     return compare_scope(room, text, batch, base, response, role), scores, elapsed
 
 
-def replay(record, score, head, detector, *, paired_channels=False, revision=None):
+def replay(record, score, head, detector, *, paired_channels=False, revision=None, counted=False):
     """Use the same private room export and optional omission evidence for every variant."""
     if type(record) is not dict or not {"room", "snapshot", "text"} <= record.keys() <= {
         "room",
@@ -106,10 +110,22 @@ def replay(record, score, head, detector, *, paired_channels=False, revision=Non
         raise ValueError("invalid_registry")
     room = from_snapshot(record["room"], record["snapshot"], registered_scenes=tuple(scenes))
     text = record["text"]
-    key = turn.binding(room, text)
-    response = score_batch(turn.questions(room, text), score, turn_review=True)
-    trial, scores, ms = compare(room, text, response, head)
-    if key != turn.binding(room, text):
+    if type(counted) is not bool:
+        raise ValueError("invalid_review_mode")
+    if counted:
+        import home_base_counted_pair as interface
+    else:
+        interface = turn
+    key = interface.binding(room, text)
+    if counted:
+        if getattr(head, "revision_only", False):
+            raise ValueError("expected_scope_model")
+        batch, base, response = interface.score_turn(room, text, score)
+        trial, scores, ms = _compare_checked(room, text, batch, base, response, head)
+    else:
+        response = score_batch(turn.questions(room, text), score, turn_review=True)
+        trial, scores, ms = compare(room, text, response, head)
+    if key != interface.binding(room, text):
         raise ValueError("input_changed")
     original, recovered, checked = trial.original, trial.recovery, trial.veto
     combined = checked if original.route == "write" else recovered
@@ -145,7 +161,14 @@ def replay(record, score, head, detector, *, paired_channels=False, revision=Non
         extra = bool(matches)
     for name, plan in variants.items():
         out = _proposal(
-            room, text, plan, response["ms"], tuple(names), turn.VERSION, key, paired_channels=paired_channels
+            room,
+            text,
+            plan,
+            response["ms"],
+            tuple(names),
+            interface.VERSION,
+            key,
+            paired_channels=paired_channels,
         )
         if name == "guarded_revision" and original.route == "write" and plan.route == "stop":
             out["abstained"] = "possible_withdrawn_target"

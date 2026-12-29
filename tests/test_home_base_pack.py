@@ -312,6 +312,111 @@ def scope_kit(kit, tmp_path):
     return m, args, flags, dict(heads=heads, heads_sha256=m.digest(path))
 
 
+def counted_fixture(scope_kit, *, duplicate=False):
+    import home_base_scope_trial as app
+    import torch
+
+    m, args, flags, heads = scope_kit
+    base = heads["heads"]
+    manifest = base / "heads.json"
+    spec = json.loads(manifest.read_bytes())
+    spec["format"] = app.COUNTED_TRIAL
+    with torch.random.fork_rng(devices=[]):
+        for i, name in enumerate(("first", "second")):
+            chars = tuple(sorted("灯甲乙"))
+            torch.random.default_generator.manual_seed(17 if duplicate else 17 + i)
+            model = app.spans.spans.Tagger(chars).eval()
+            design = app.sha(name.encode())
+            data = app.spans.serialize(model, design=design, chars=chars)
+            (base / (name + ".safetensors")).write_bytes(data)
+            spec["heads"][name] = dict(design=design, chars=chars, ckpt=app.sha(data))
+    manifest.write_bytes(m.encoded(spec))
+    return m, args, dict(flags, counted_pair=True), dict(heads, heads_sha256=m.digest(manifest))
+
+
+def test_counted_pack_requires_all_distinct_heads(scope_kit):
+    m, args, flags, heads = scope_kit
+    with pytest.raises(ValueError, match="invalid_trial_format"):
+        m.build(*args, counted_pair=True, **flags, **heads)
+    m, args, flags, heads = counted_fixture(scope_kit, duplicate=True)
+    with pytest.raises(ValueError, match="repeated_detector"):
+        m.build(*args, **flags, **heads)
+    assert not args[-1].exists()
+
+
+def test_isolated_counted_entrypoint_and_wrong_mode(scope_kit, tmp_path):
+    m, args, flags, heads = counted_fixture(scope_kit)
+    model, _, _, _, dest = args
+    report = m.build(*args, **flags, **heads)
+    assert report["trial"] == "home.offline.counted.pair.v1"
+    with pytest.raises(ValueError, match="kit_trial_mismatch"):
+        m.verify(model, dest, report["digest"], **dict(flags, counted_pair=False))
+    assert m.verify(model, dest, report["digest"], **flags) == report
+    assert not (dest / "heads/answers.json").exists()
+    src, out = tmp_path / "turns", tmp_path / "out"
+    src.write_bytes(
+        m.encoded(
+            dict(
+                room="展室",
+                text="甲灯和乙灯开着吗",
+                snapshot=dict(
+                    devices=[dict(label=n, product_type=3, state={}) for n in ("甲灯", "乙灯", "丙灯")]
+                ),
+            )
+        )
+    )
+    probe = """
+import sys
+sys.path[:0] = ["runtime/src", "runtime/scripts"]
+import home_base_scope_trial as app
+import home_base_counted_pair as pair
+def load(*args):
+    def score(rows):
+        room=app.roles.from_snapshot("展室", {"devices":[dict(label=n,product_type=3,state={}) for n in ("甲灯","乙灯","丙灯")]})
+        batch=pair.questions(room, "甲灯和乙灯开着吗")
+        assert rows==[(q["state"],q["question"]) for q in batch]
+        assert "共登记3盏灯" in rows[-1][1]["question"]
+        return [[float(c==v) for c in q["codes"]] for q,v in zip(batch,("read","status","status","observe"),strict=True)],12
+    return score
+app.runtime=load
+app.main()
+"""
+    cmd = [
+        sys.executable,
+        "-IB",
+        "-c",
+        probe,
+        "--model",
+        str(model),
+        "--adapter",
+        "adapter",
+        "--receipt",
+        "receipt.json",
+        "--input",
+        str(src),
+        "--output",
+        str(out),
+        "--input-sha256",
+        m.digest(src),
+        "--heads",
+        "heads",
+        "--heads-sha256",
+        report["heads_sha256"],
+    ]
+    rejected = subprocess.run(cmd, cwd=dest, capture_output=True)
+    assert rejected.returncode != 0 and b"trial_mode_mismatch" in rejected.stderr and not out.exists()
+    run = subprocess.run(cmd + ["--counted-pair"], cwd=dest, capture_output=True)
+    assert run.returncode == 0, run.stderr
+    assert json.loads(run.stdout) == dict(proposals=1, device_commands=0, sha256=m.digest(out))
+    result = json.loads(out.read_bytes())
+    assert result["trial"] == report["trial"] and not result["plan"]["executed"]
+    assert result["plan"]["schema"] == "home.counted.pair.v1"
+    assert result["plan"]["steps"] == [dict(device=n, operation="status") for n in ("甲灯", "乙灯")]
+    (dest / "heads/first.safetensors").write_bytes(b"wrong")
+    with pytest.raises(ValueError, match="kit_payload_mismatch"):
+        m.verify(model, dest, report["digest"], **flags)
+
+
 def test_standalone_scope_trial_uses_only_the_kit(scope_kit, tmp_path):
     m, args, flags, heads = scope_kit
     model, _, _, _, dest = args

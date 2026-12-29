@@ -118,3 +118,109 @@ def test_missing_or_repeated_checkpoint_cannot_substitute_for_second_opinion(evi
     spec["detectors"]["first"] = spec["detectors"]["second"]
     with pytest.raises(ValueError, match="repeated_audit_model"):
         job.run(path, dump(spec))
+
+
+def test_head_export_is_reproducible_and_excludes_audit_data(evidence, tmp_path_factory):
+    job, root, spec, dump, _, _ = evidence
+    base = tmp_path_factory.mktemp("kit")
+    path = base / "private"
+    (root / "extra.safetensors").write_bytes(b"ignore")
+    digest = dump(spec)
+    result = job.export_counted_heads(root, digest, path)
+    assert result == job.export_counted_heads(root, digest, base / "second")
+    assert result["physical_commands_sent"] == 0
+    heads = job.load_heads(path, result["heads_sha256"], spec["adapter"], counted=True)
+    assert set(heads) == {"scope", "revision", "omission", "first", "second"}
+    assert {p.name for p in path.iterdir()} == {"heads.json"} | {n + ".safetensors" for n in heads}
+    assert (path / "omission.safetensors").read_bytes() == (root / "candidate.safetensors").read_bytes()
+    with pytest.raises(ValueError, match="separate_directory"):
+        job.export_counted_heads(root, digest, path)
+    with pytest.raises(ValueError, match="separate_directory"):
+        job.export_counted_heads(root, digest, root / "nested")
+
+
+def test_head_export_fails_closed_on_tampering(evidence, tmp_path_factory, monkeypatch):
+    import home_base_pack
+
+    job, root, spec, dump, _, _ = evidence
+    path = tmp_path_factory.mktemp("changed") / "heads"
+    with pytest.raises(ValueError, match="digest_mismatch"):
+        job.export_counted_heads(root, "0" * 64, path)
+    assert not path.exists()
+    write = home_base_pack._write
+
+    def corrupt(dest, data):
+        write(dest, b"wrong" if dest.name == "first.safetensors" else data)
+
+    monkeypatch.setattr(home_base_pack, "_write", corrupt)
+    with pytest.raises(ValueError, match="incomplete_head_copy"):
+        job.export_counted_heads(root, dump(spec), path)
+    assert not (path / "heads.json").exists()
+
+
+def counted_stream(job, path, items, *, labels=("pair", "off", "on", "named_now")):
+    record = items[0]
+    room = job.from_snapshot(record["room"], record["snapshot"])
+    text = record["text"]
+    batch = job.counted_pair.questions(room, text)
+
+    def score(queries):
+        assert queries == [(q["state"], q["question"]) for q in batch]
+        return [[float(c == v) for c in q["codes"]] for q, v in zip(batch, labels, strict=True)], 9
+
+    frame = job.counted_pair.experiment.probe(room, text, "counts", score)
+
+    def store(*rows):
+        file = path / "counted.jsonl"
+        data = b"".join(job.encoded(r) + b"\n" for r in rows)
+        file.write_bytes(data)
+        return file, job.sha(data)
+
+    return room, text, frame, store
+
+
+def test_counted_pair_has_its_own_envelope_and_keeps_all_local_checks(evidence):
+    from home_base_lamp_bridge import _check_envelope
+
+    job, path, spec, dump, items, _ = evidence
+    room, text, frame, store = counted_stream(job, path, items)
+    heads, models, _ = job._bundle(path, dump(spec))
+    _, _, proposals = job._proposals(items[0], items[1], heads, models, counted_trace=frame)
+    original, candidate = proposals
+    assert original["request_binding"] != candidate["request_binding"]
+    assert candidate["schema"] == job.counted_pair.VERSION
+    assert candidate["route"] == original["route"] == "write"
+    assert original["steps"] == candidate["steps"]
+    assert candidate["executed"] is False
+    for p, flag in ((original, False), (candidate, True)):
+        _check_envelope(room, text, p, counted=flag)
+        with pytest.raises(ValueError, match="invalid_bound"):
+            _check_envelope(room, text, p, counted=not flag)
+    out = job.run(path, dump(spec), counted_scores=store(frame), rehearse=True)
+    assert out["format"] == job.COUNTED_AUDIT and out["totals"]["student_gained"] == 0
+    assert out["totals"]["joint_candidate_correct"] == 1
+    assert out["simulated"]["mock_changed"] == 3
+    assert out["physical_commands_sent"] == 0
+
+
+@pytest.mark.parametrize("fault", ["arm", "vote", "time", "binding", "repeat", "null", "hash", "lost"])
+def test_rehearsal_rejects_mismatched_or_regressed_counted_results(evidence, monkeypatch, fault):
+    job, path, spec, dump, items, _ = evidence
+    monkeypatch.setattr(job, "rehearse_pair", lambda *a, **k: pytest.fail("opened a fixture"))
+    labels = ("pair", "off", "on", "room_now" if fault == "lost" else "named_now")
+    _, _, frame, store = counted_stream(job, path, items, labels=labels)
+    if fault == "arm":
+        frame["arm"] = "focus"
+    elif fault == "vote":
+        frame["route"]["votes"][0][0] = "stop"
+    elif fault == "time":
+        frame["review"]["ms"] += 1
+    elif fault == "binding":
+        frame["binding"] = items[3]["request_binding"]
+    elif fault == "null":
+        frame = None
+    ref = store(frame, frame) if fault == "repeat" else store(frame)
+    if fault == "hash":
+        ref = (ref[0], "0" * 64)
+    with pytest.raises(ValueError):
+        job.run(path, dump(spec), counted_scores=ref, rehearse=True)

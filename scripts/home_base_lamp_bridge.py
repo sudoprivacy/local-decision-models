@@ -43,17 +43,23 @@ def _targets(room, text):
     return {d.name for d in names}
 
 
-def _check_envelope(room, text, proposal, *, allow_status=False):
+def _check_envelope(room, text, proposal, *, allow_status=False, counted=False):
+    if type(counted) is not bool:
+        raise ValueError("invalid_review_mode")
+    if counted:
+        import home_base_counted_pair as interface
+    else:
+        interface = turn
     fields = {"schema", "mode", "executed", "request_binding", "route", "steps", "preserve", "inference_ms"}
     if (
         type(proposal) is not dict
         or set(proposal) not in (fields, fields | {"abstained"})
-        or proposal["schema"] != turn.VERSION
+        or proposal["schema"] != interface.VERSION
         or proposal["mode"] != "advice"
         or proposal["executed"] is not False
         or type(proposal["inference_ms"]) is not int
         or proposal["inference_ms"] < 0
-        or proposal["request_binding"] != turn.binding(room, text)
+        or proposal["request_binding"] != interface.binding(room, text)
         or type(proposal["steps"]) is not list
         or type(proposal["preserve"]) is not list
         or (
