@@ -116,3 +116,56 @@ def test_score_only_vetoes_and_ties_stop(pair):
     for margin in (float("nan"), float("inf"), True, "1"):
         with pytest.raises(ValueError, match="invalid_pair_speech_audit"):
             audit.audit([True], [True], [margin])
+
+
+def test_joint_roles_bind_mention_order_and_do_not_turn_ties_into_neither(pair):
+    import home_base_requested_lamps as roles
+
+    key = "9" * 64
+    # All four synthetic classes are separable in the second view.
+    labels = [3, 0, 1, 2] * 3
+    values = torch.eye(4)[labels]
+    features = torch.stack((values.flip(1), values), dim=1)
+    heads = roles.fit(features, labels, name="review", digest=key)
+    assert roles.predict(features, heads, name="review", digest=key) == labels
+    assert roles.choose([1, 0, 1, 0]) is None
+    assert roles.choose([1, 0, 0, 0]) == 0
+    with pytest.raises(ValueError, match="invalid_role_scores"):
+        roles.choose([1, 0, float("nan"), 0])
+    with pytest.raises(ValueError, match="invalid_role_targets"):
+        roles.fit(features, [0, 1] * 6, name="review", digest=key)
+    with pytest.raises(ValueError, match="wrong_feature_contract"):
+        roles.predict(features, heads[::-1], name="review", digest=key)
+    with pytest.raises(ValueError, match="wrong_feature_contract"):
+        roles.predict(features, heads, name="intent", digest=key)
+    with pytest.raises(ValueError, match="missing_role_head"):
+        roles.predict(features, heads[:3], name="review", digest=key)
+    with pytest.raises(ValueError, match="invalid_role_contract"):
+        roles.contract(key, "review", True)
+
+
+def test_role_diagnostic_reports_scope_separately_from_actions_and_never_returns_a_plan(pair):
+    capture, _, room = pair
+    import home_base_requested_lamps as roles
+
+    text = "台灯调到55%，再把壁灯关掉"
+    batch = capture.counted.questions(room, text, arm=capture.ARM)
+    codes = ["pair", "brightness:55", "off", "named_now"]
+    answers = [[float(c == code) for c in q["codes"]] for q, code in zip(batch, codes, strict=True)]
+    trace = capture.replay.probe(room, text, capture.ARM, lambda _: (answers, 50))
+    goals = {"壁灯": "off", "台灯": "brightness:55"}
+    assert roles.diagnose(room, text, trace, 3, goals) == {"scope_match": True, "changes": "exact"}
+    assert roles.diagnose(room, text, trace, 1, goals)["changes"] == "partial"
+    assert roles.diagnose(room, text, trace, 2, {"台灯": "brightness:55"})["changes"] == "wrong"
+    assert roles.diagnose(room, text, trace, 0, {}) == {"scope_match": True, "changes": "exact"}
+    assert roles.diagnose(room, text, trace, 0, goals)["changes"] == "missed"
+    assert roles.diagnose(room, text, trace, None, {})["changes"] == "undecided"
+    with pytest.raises(ValueError, match="invalid_role_expectation"):
+        roles.diagnose(room, text, trace, 3, {"夜灯": "off"})
+    with pytest.raises(ValueError, match="invalid_role_mask"):
+        roles.diagnose(room, text, trace, True, goals)
+    with pytest.raises(ValueError, match="inconsistent_scope_experiment"):
+        roles.diagnose(room, text + "。", trace, 3, goals)
+    answers[1] = [0.5, 0.5] + [0.0] * (len(answers[1]) - 2)
+    tied = capture.replay.probe(room, text, capture.ARM, lambda _: (answers, 50))
+    assert roles.diagnose(room, text, tied, 3, goals) == {"scope_match": True, "changes": "missed"}
