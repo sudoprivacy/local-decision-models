@@ -10,6 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 
+import home_base_pair_shadow as shadow
 import home_base_turn as turn
 from home_base_values import covered
 
@@ -42,7 +43,7 @@ def _targets(room, text):
     return {d.name for d in names}
 
 
-def _check_envelope(room, text, proposal):
+def _check_envelope(room, text, proposal, *, allow_status=False):
     fields = {"schema", "mode", "executed", "request_binding", "route", "steps", "preserve", "inference_ms"}
     if (
         type(proposal) is not dict
@@ -55,14 +56,25 @@ def _check_envelope(room, text, proposal):
         or proposal["request_binding"] != turn.binding(room, text)
         or type(proposal["steps"]) is not list
         or type(proposal["preserve"]) is not list
-        or proposal["route"] not in ("write", "stop", "mentor")
+        or (
+            proposal["route"] not in ("write", "stop", "mentor")
+            and not (allow_status and proposal["route"] == "read")
+        )
     ):
         raise ValueError("invalid_bound_advice")
     if "abstained" in proposal and (
         proposal["route"] != "stop" or type(proposal["abstained"]) is not str or not proposal["abstained"]
     ):
         raise ValueError("invalid_abstention")
-    if proposal["route"] != "write" and (proposal["steps"] or proposal["preserve"]):
+    if proposal["route"] == "read":
+        names = _targets(room, text)
+        if (
+            proposal["preserve"]
+            or len(proposal["steps"]) != 2
+            or any({"device": name, "operation": "status"} not in proposal["steps"] for name in names)
+        ):
+            raise ValueError("invalid_pair_status")
+    elif proposal["route"] != "write" and (proposal["steps"] or proposal["preserve"]):
         raise ValueError("unexpected_actions")
 
 
@@ -168,9 +180,11 @@ def _opinion(text, names, request, reply):
 
 def compare(room, text, proposal, request, reply, *, registered_rooms=()):
     """Measure full agreement, including unchanged lamps, without selecting a fallback."""
-    _check_envelope(room, text, proposal)
+    single = type(request) is dict and request.get("schema") == shadow.VERSION
+    _check_envelope(room, text, proposal, allow_status=single)
     names = _targets(room, text)
-    opinion = _opinion(text, names, request, reply)
+    check = shadow.opinion if single else _opinion
+    opinion = check(text, names, request, reply)
     route = proposal["route"]
     if route != "write":
         return Comparison(route, "no_proposal" if opinion is None else "review_only")
