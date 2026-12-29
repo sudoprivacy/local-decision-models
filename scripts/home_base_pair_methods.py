@@ -7,6 +7,7 @@ from functools import partial
 from typing import Callable
 
 import home_base_pair_protection as protection
+import home_base_pair_targets as targets
 import home_base_pair_verdict as verdict
 
 REVISION_VERSION = "home.shadow.dual_lamp.revision.v1"
@@ -33,6 +34,7 @@ _METHODS = {
         Reviewer(REVISION_VERSION, partial(verdict.question, revision=True), verdict.parse),
         Reviewer(protection.VERSION, protection.question, protection.parse),
         Reviewer(EXPLAINED_VERSION, explained_question, protection.parse),
+        Reviewer(targets.VERSION, targets.question, targets.parse),
     )
 }
 VERSIONS = tuple(_METHODS)

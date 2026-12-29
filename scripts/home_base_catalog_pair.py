@@ -53,14 +53,30 @@ def evaluate(
     The review is a locally archived, independently collected raw answer.
     A missing answer or unscorable pair must not earn credit as a correct refusal.
     """
-    names = room_pair(room, text)
     method = reviewer(version, revision=revision, protect_first=protect_first)
-    q = method.question(text, names)
-    targets = set(names)
     if expected is not None:
         _validate_goals(text, expected)
-        if set(expected) != targets:
+        if set(expected) != set(room_pair(room, text)):
             raise ValueError("wrong_reference_targets")
+    student, teacher = _opinions(room, text, proposal, review, method, registered_rooms)
+    before = _classify(student, expected)
+    if review["raw"] is None:
+        return Outcome(before, "missing", "missing", before == "correct", False)
+    after = _classify(student if student == teacher else None, expected)
+    return Outcome(
+        before,
+        _classify(teacher, expected),
+        after,
+        before == "correct" and after != "correct",
+        before == "incorrect_write" and after != "incorrect_write",
+    )
+
+
+def _opinions(room, text, proposal, review, method, registered_rooms):
+    """Validate both records without consulting a reference label."""
+    names = room_pair(room, text)
+    q = method.question(text, names)
+    targets = set(names)
     _check_envelope(room, text, proposal, allow_status=True)
     student = (
         _catalog_goals(room, text, proposal, targets, registered_rooms)
@@ -76,18 +92,8 @@ def evaluate(
         or not 0 <= review["elapsed_ms"] <= 15000
     ):
         raise ValueError("wrong_catalog_review")
-    before = _classify(student, expected)
-    if review["raw"] is None:
-        return Outcome(before, "missing", "missing", before == "correct", False)
-    teacher = method.parse(text, names, review["raw"])
-    after = _classify(student if student == teacher else None, expected)
-    return Outcome(
-        before,
-        _classify(teacher, expected),
-        after,
-        before == "correct" and after != "correct",
-        before == "incorrect_write" and after != "incorrect_write",
-    )
+    teacher = None if review["raw"] is None else method.parse(text, names, review["raw"])
+    return student, teacher
 
 
 def compare_versions(rows, *, baseline, candidate, count, registered_rooms=()):

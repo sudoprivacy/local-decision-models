@@ -34,26 +34,22 @@ class Rehearsal:
     physical_commands_sent: int = field(default=0, init=False)
 
 
-class _FourLamps(MockGateway):
-    """Synthetic four-lamp Pro LAN fixture, with at most two distinct changes per packet."""
+class _LampFixture(MockGateway):
+    """Local Pro LAN fixture with generated node IDs and at most two changes per packet."""
 
-    def __init__(self):
+    def __init__(self, initial):
         super().__init__()
         self.nodes = []
-        for i, row in enumerate(synthetic_room("")["devices"], 1):
-            state = row["state"]
+        self.registered = {name: 200 + i for i, name in enumerate(initial, 1)}
+        for name, (power, level, kelvin) in initial.items():
             self.nodes.append(
                 dict(
-                    id=200 + i,
+                    id=self.registered[name],
                     nt=2,
-                    n=row["display_name"],
+                    n=name,
                     pt=3,
                     o=True,
-                    params={
-                        "p": state["power"],
-                        "l": state["brightness_percent"],
-                        "ct": state["color_temperature_kelvin"],
-                    },
+                    params={"p": power, "l": level, "ct": kelvin},
                 )
             )
 
@@ -98,9 +94,24 @@ class _FourLamps(MockGateway):
         return {"id": request["id"], "result": "ok"}
 
 
+class _FourLamps(_LampFixture):
+    """The office rehearsal always uses its original four synthetic lamps."""
+
+    def __init__(self):
+        initial = {
+            row["display_name"]: tuple(
+                row["state"][key] for key in ("power", "brightness_percent", "color_temperature_kelvin")
+            )
+            for row in synthetic_room("")["devices"]
+        }
+        if tuple(initial) != tuple(LAMPS):
+            raise ValueError("unexpected_synthetic_lamps")
+        super().__init__(initial)
+
+
 def _read(gateway):
     nodes = gateway.reader().query("gateway_get.node")
-    registered = {name: 200 + i for i, name in enumerate(LAMPS, 1)}
+    registered = gateway.registered
     for row in nodes:
         state = row.get("params")
         if (
@@ -121,7 +132,7 @@ def _read(gateway):
             or not 2700 <= state["ct"] <= 6500
         ):
             raise DomainError("changed_mock_catalog")
-    if len(nodes) != 4 or {row["n"] for row in nodes} != LAMPS.keys():
+    if len(nodes) != len(registered) or {row["n"] for row in nodes} != registered.keys():
         raise DomainError("changed_mock_catalog")
     return {r["n"]: r for r in nodes}
 
@@ -147,6 +158,25 @@ def _frame(rows):
     return {name: [r["params"][k] for k in ("p", "l", "ct")] for name, r in rows.items()}
 
 
+def _cycle(gateway, before, proposal, *, agree, dark):
+    desired = deepcopy(before)
+    if not agree:
+        status = "withheld"
+    elif dark:
+        status = "level_requires_power"
+    else:
+        for step in proposal["steps"]:
+            props = desired[step["device"]]["params"]
+            if step["operation"] == "brightness":
+                props["l"] = step["value"]
+            else:
+                props["p"] = {"on": True, "off": False}[step["operation"]]
+        status = "already_at_goal" if desired == before else "mock_changed"
+    observed, count = _transition(gateway, before, desired, 2)
+    final, _ = _transition(gateway, observed, before, 3)
+    return status, count, final == before, _frame(observed)
+
+
 def rehearse(room, text, proposal, request, reply, *, registered_rooms=()):
     """Apply only exact pair matches to our fixture. Verify both readbacks, including preserved lamps."""
     proposal, request, reply = deepcopy((proposal, request, reply))
@@ -155,22 +185,10 @@ def rehearse(room, text, proposal, request, reply, *, registered_rooms=()):
         before = _read(gateway)
         if _frame(before) != request["lamps"]:
             raise ValueError("not_the_synthetic_baseline")
-        desired = deepcopy(before)
-        if result.agreement != "equal":
-            status = "withheld"
-        elif result.dark_level_target:
-            status = "level_requires_power"
-        else:
-            for step in proposal["steps"]:
-                props = desired[step["device"]]["params"]
-                if step["operation"] == "brightness":
-                    props["l"] = step["value"]
-                else:
-                    props["p"] = {"on": True, "off": False}[step["operation"]]
-            status = "already_at_goal" if desired == before else "mock_changed"
-        observed, count = _transition(gateway, before, desired, 2)
-        final, _ = _transition(gateway, observed, before, 3)
-        return Rehearsal(result, status, gateway.mock_commands_sent, count, final == before, _frame(observed))
+        status, count, restored, after = _cycle(
+            gateway, before, proposal, agree=result.agreement == "equal", dark=result.dark_level_target
+        )
+        return Rehearsal(result, status, gateway.mock_commands_sent, count, restored, after)
 
 
 def _unique(pairs):
@@ -193,8 +211,7 @@ def _rows(path, expected):
     return [json.loads(line, object_pairs_hook=_unique) for line in rows]
 
 
-def paired_rows(inputs, proposals, reviews):
-    """Load the three pinned streams together, rejecting missing and duplicate review records."""
+def _trial_rows(inputs, proposals, reviews):
     from home_base_scope_trial import TRIAL, VERSION
 
     streams = [_rows(*spec) for spec in (inputs, proposals, reviews)]
@@ -213,7 +230,6 @@ def paired_rows(inputs, proposals, reviews):
         > 1
     ):
         raise ValueError("mixed_review_versions")
-    seen = set()
     for source, trial, peer in zip(*streams, strict=True):
         fields = {"room", "snapshot", "text"}
         if (
@@ -228,24 +244,25 @@ def paired_rows(inputs, proposals, reviews):
             or trial.get("trial") not in (VERSION, TRIAL)
             or "plan" not in trial
             or type(peer) is not dict
-            or set(peer) != {"request", "reply"}
         ):
             raise ValueError("invalid_batch_row")
         room = from_snapshot(
             source["room"], source["snapshot"], registered_scenes=tuple(source.get("registered_scenes", ()))
         )
+        yield room, source["text"], trial["plan"], peer, tuple(source.get("registered_rooms", ()))
+
+
+def paired_rows(inputs, proposals, reviews):
+    """Load the three pinned streams together, rejecting missing and duplicate review records."""
+    seen = set()
+    for room, text, plan, peer, names in _trial_rows(inputs, proposals, reviews):
+        if set(peer) != {"request", "reply"}:
+            raise ValueError("invalid_batch_row")
         req = peer["request"]
         if type(req) is not dict or type(req.get("request_id")) is not str or req["request_id"] in seen:
             raise ValueError("invalid_or_repeated_review")
         seen.add(req["request_id"])
-        yield (
-            room,
-            source["text"],
-            trial["plan"],
-            req,
-            peer["reply"],
-            tuple(source.get("registered_rooms", ())),
-        )
+        yield room, text, plan, req, peer["reply"], names
 
 
 def run_batch(inputs, proposals, reviews):
