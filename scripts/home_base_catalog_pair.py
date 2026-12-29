@@ -11,9 +11,12 @@ from dataclasses import dataclass
 import home_base_pair_protection as protection
 import home_base_turn as turn
 from home_base_lamp_bridge import _catalog_goals, _check_envelope
-from home_base_pair_verdict import digest, parse, question, room_pair
+from home_base_pair_methods import reviewer
+from home_base_pair_verdict import digest, question, room_pair
 
 from ldm.mentor.pair_evaluation import _validate_goals
+
+__all__ = ["Outcome", "compare_versions", "evaluate", "protection", "question"]
 
 
 @dataclass(frozen=True)
@@ -34,7 +37,16 @@ def _classify(goals, expected):
 
 
 def evaluate(
-    room, text, proposal, review, expected, *, registered_rooms=(), revision=False, protect_first=False
+    room,
+    text,
+    proposal,
+    review,
+    expected,
+    *,
+    registered_rooms=(),
+    version=None,
+    revision=False,
+    protect_first=False,
 ):
     """A null expectation tests only that no immediate write was proposed.
 
@@ -42,9 +54,8 @@ def evaluate(
     A missing answer or unscorable pair must not earn credit as a correct refusal.
     """
     names = room_pair(room, text)
-    if type(revision) is not bool or type(protect_first) is not bool or (revision and protect_first):
-        raise ValueError("invalid_review_variant")
-    q = protection.question(text, names) if protect_first else question(text, names, revision=revision)
+    method = reviewer(version, revision=revision, protect_first=protect_first)
+    q = method.question(text, names)
     targets = set(names)
     if expected is not None:
         _validate_goals(text, expected)
@@ -68,8 +79,7 @@ def evaluate(
     before = _classify(student, expected)
     if review["raw"] is None:
         return Outcome(before, "missing", "missing", before == "correct", False)
-    decode = protection.parse if protect_first else parse
-    teacher = decode(text, names, review["raw"])
+    teacher = method.parse(text, names, review["raw"])
     after = _classify(student if student == teacher else None, expected)
     return Outcome(
         before,
@@ -78,3 +88,62 @@ def evaluate(
         before == "correct" and after != "correct",
         before == "incorrect_write" and after != "incorrect_write",
     )
+
+
+def compare_versions(rows, *, baseline, candidate, count, registered_rooms=()):
+    """Paired offline audit on a single pinned proposal and reference per turn.
+
+    Rows carry (room, text, proposal, reference, baseline receipt, candidate receipt).
+    Fail on incomplete pairs instead of treating coverage differences as gains.
+    The caller pins the source manifest. Only aggregate counts leave this function.
+    """
+    if (
+        baseline is None
+        or candidate is None
+        or reviewer(baseline) == reviewer(candidate)
+        or type(count) is not int
+        or count <= 0
+    ):
+        raise ValueError("invalid_comparison_spec")
+    groups = ("preserve_one", "change_both", "no_immediate_write")
+    fields = (
+        "baseline_correct",
+        "candidate_correct",
+        "gained",
+        "lost",
+        "baseline_wrong_write",
+        "candidate_wrong_write",
+    )
+    result = {
+        group: dict(count=0, reviewer=dict.fromkeys(fields, 0), joint=dict.fromkeys(fields, 0))
+        for group in groups
+    }
+    seen = set()
+    rooms = tuple(registered_rooms)
+    for room, text, proposal, expected, old, new in rows:
+        left, right = (
+            evaluate(room, text, proposal, record, expected, registered_rooms=rooms, version=version)
+            for record, version in ((old, baseline), (new, candidate))
+        )
+        key = old["request_binding"]
+        if key in seen or len(seen) >= count or "missing" in (left.joint, right.joint):
+            raise ValueError("incomplete_or_repeated_review")
+        seen.add(key)
+        if expected is None:
+            group = "no_immediate_write"
+        else:
+            group = "preserve_one" if any(g["op"] == "preserve" for g in expected.values()) else "change_both"
+        bucket = result[group]
+        bucket["count"] += 1
+        for column in ("reviewer", "joint"):
+            a, b = getattr(left, column), getattr(right, column)
+            totals = bucket[column]
+            totals["baseline_correct"] += a == "correct"
+            totals["candidate_correct"] += b == "correct"
+            totals["gained"] += a != "correct" and b == "correct"
+            totals["lost"] += a == "correct" and b != "correct"
+            totals["baseline_wrong_write"] += a == "incorrect_write"
+            totals["candidate_wrong_write"] += b == "incorrect_write"
+    if len(seen) != count:
+        raise ValueError("incomplete_or_repeated_review")
+    return result

@@ -267,6 +267,30 @@ def test_protection_replay_stays_bound_to_original_question(v):
         compare(room, text, p, **rec)
 
 
+def test_explained_replay_cannot_be_relabelled_as_its_predecessor(v):
+    import home_base_pair_shadow as shadow
+    from home_base_lamp_bridge import compare
+    from home_base_pair_methods import EXPLAINED_VERSION, reviewer
+
+    room, text, proposal, req, _ = pair(v)
+    names = v.room_pair(room, text)
+    pin = v.digest(reviewer(EXPLAINED_VERSION).question(text, names))
+    payload = dict(
+        不操作的灯="都要调整", 动作之间="普通操作", 涉及范围="仅限这两个对象", 用户最终要求="直接要求操作"
+    )
+    payload.update(dict.fromkeys(names, "打开"))
+    args = (text, req["request_id"], pin, json.dumps(payload, ensure_ascii=False), 35)
+    with pytest.raises(ValueError, match="wrong_shadow_question"):
+        shadow.archive(*args, protect_first=True)
+    rec = shadow.archive(*args, version=EXPLAINED_VERSION)
+    assert rec["request"]["schema"] == rec["reply"]["schema"] == EXPLAINED_VERSION
+    assert compare(room, text, proposal, **rec).agreement == "equal"
+    rec["request"]["schema"] = rec["reply"]["schema"] = shadow.protection.VERSION
+    rec["reply"]["binding"] = v.digest([rec["request"], args[3], args[4]])
+    with pytest.raises(ValueError):
+        compare(room, text, proposal, **rec)
+
+
 def test_wrong_question_and_fixture(v):
     from home_base_lamp_bridge import compare
     from home_base_pair_shadow import archive

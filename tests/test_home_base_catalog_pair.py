@@ -110,6 +110,88 @@ def test_protection_veto_cannot_correct_or_replace_an_action(tool, change):
     assert result.joint == "missed" and result.lost_correct
 
 
+def test_explained_option_is_a_pinned_prompt_change_only(tool):
+    from home_base_pair_methods import EXPLAINED_VERSION, reviewer
+
+    args = sample(tool)
+    room, text, _, receipt, _ = args
+    names = tool.room_pair(room, text)
+    old = tool.protection.question(text, names)
+    method = reviewer(EXPLAINED_VERSION)
+    new = method.question(text, names)
+    assert new[0].startswith(old[0]) and "都要调整" in new[0][len(old[0]) :]
+    assert new[1:] == old[1:] and text in json.loads(new[1]).values()
+    assert method.parse is tool.protection.parse
+    receipt.update(question_sha256=tool.digest(new), raw=protected_reply(*names))
+    assert tool.evaluate(*args, version=EXPLAINED_VERSION).joint == "correct"
+    with pytest.raises(ValueError, match="wrong_catalog_review"):
+        tool.evaluate(*args, protect_first=True)
+    receipt["raw"] = protected_reply(*names, 不操作的灯="都要调整")
+    assert tool.evaluate(*args, version=EXPLAINED_VERSION).lost_correct
+    receipt["raw"] = None
+    assert tool.evaluate(*args, version=EXPLAINED_VERSION).joint == "missing"
+
+
+def test_review_version_requires_one_known_format(tool):
+    from home_base_pair_methods import EXPLAINED_VERSION, reviewer
+
+    for value in ("", "unknown", False, [EXPLAINED_VERSION]):
+        with pytest.raises(ValueError, match="invalid_shadow_version"):
+            reviewer(value)
+    for switch in ("revision", "protect_first"):
+        with pytest.raises(ValueError, match="invalid_review_variant"):
+            tool.evaluate(*sample(tool), version=EXPLAINED_VERSION, **{switch: True})
+
+
+def comparison(tool):
+    from home_base_pair_methods import EXPLAINED_VERSION, reviewer
+    from home_base_pair_verdict import VERSION
+
+    room, text, proposal, old, expected = sample(tool, other=("打开", "关闭"))
+    names = tool.room_pair(room, text)
+    pin = tool.digest(reviewer(EXPLAINED_VERSION).question(text, names))
+    new = dict(old, question_sha256=pin, raw=protected_reply(*names))
+    return (room, text, proposal, expected, old, new), dict(
+        baseline=VERSION, candidate=EXPLAINED_VERSION, count=1
+    )
+
+
+def test_paired_change_counts_new_losses_and_gains_without_returning_goals(tool):
+    row, spec = comparison(tool)
+    result = tool.compare_versions([row], **spec)
+    bucket = result["preserve_one"]
+    assert bucket["count"] == bucket["reviewer"]["baseline_wrong_write"] == 1
+    assert bucket["joint"] == dict(
+        baseline_correct=0,
+        candidate_correct=1,
+        gained=1,
+        lost=0,
+        baseline_wrong_write=0,
+        candidate_wrong_write=0,
+    )
+    assert "光带" not in str(result)
+    other = (*row[:4], row[5], row[4])
+    reverse = tool.compare_versions([other], count=1, baseline=spec["candidate"], candidate=spec["baseline"])
+    assert reverse["preserve_one"]["joint"]["lost"] == 1
+    no_action = (*row[:3], None, *row[4:])
+    assert (
+        tool.compare_versions([no_action], **spec)["no_immediate_write"]["joint"]["candidate_wrong_write"]
+        == 1
+    )
+
+
+def test_paired_audit_rejects_misleading_denominators(tool):
+    row, spec = comparison(tool)
+    for batch in ([], [row, row], [(*row[:5], dict(row[5], raw=None))]):
+        with pytest.raises(ValueError, match="incomplete_or_repeated_review"):
+            tool.compare_versions(batch, **dict(spec, count=max(1, len(batch))))
+    with pytest.raises(ValueError, match="wrong_catalog_review"):
+        tool.compare_versions([(*row[:4], row[5], row[4])], **spec)
+    for bad in (dict(count=True), dict(baseline=None), dict(candidate=spec["baseline"])):
+        with pytest.raises(ValueError, match="invalid_comparison_spec"):
+            tool.compare_versions([row], **{**spec, **bad})
+
+
 def test_protected_both_and_strict_structure(tool):
     x, y = "走廊灯", "吊顶灯"
     names = [x, y]

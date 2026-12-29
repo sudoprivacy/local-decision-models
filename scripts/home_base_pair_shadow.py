@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 import home_base_pair_protection as protection
-from home_base_pair_verdict import VERSION, digest, parse, question, room_pair
+from home_base_pair_methods import REVISION_VERSION, VERSIONS, reviewer
+from home_base_pair_verdict import VERSION, digest, room_pair
 
 from ldm import home_base as home
 from ldm.mentor.nine_wire import LAMPS, synthetic_room
 
 _FIXTURE = home.Room("双灯模拟", tuple(home.Device(n, "lamp") for n in LAMPS))
-REVISION_VERSION = "home.shadow.dual_lamp.revision.v1"
-VERSIONS = (VERSION, REVISION_VERSION, protection.VERSION)
+__all__ = ["REVISION_VERSION", "VERSION", "VERSIONS", "archive", "opinion", "protection", "room_pair"]
 
 
 def _request(text, names, request_id, version):
@@ -31,11 +31,7 @@ def _request(text, names, request_id, version):
     }
     if set(names) != set(room_pair(_FIXTURE, text)):
         raise ValueError("invalid_shadow_names")
-    q = (
-        protection.question(text, tuple(names))
-        if version == protection.VERSION
-        else question(text, tuple(names), revision=version == REVISION_VERSION)
-    )
+    q = reviewer(version).question(text, tuple(names))
     return dict(
         schema=version,
         request_id=request_id,
@@ -45,15 +41,15 @@ def _request(text, names, request_id, version):
     )
 
 
-def archive(text, request_id, question_sha256, raw, elapsed_ms, *, revision=False, protect_first=False):
+def archive(
+    text, request_id, question_sha256, raw, elapsed_ms, *, version=None, revision=False, protect_first=False
+):
     """Correlate a model answer to the exact question. Missing output stays missing."""
     if type(text) is not str:
         raise ValueError("invalid_shadow_text")
     names = room_pair(_FIXTURE, text)
-    if type(revision) is not bool or type(protect_first) is not bool or (revision and protect_first):
-        raise ValueError("invalid_review_variant")
-    version = protection.VERSION if protect_first else REVISION_VERSION if revision else VERSION
-    req = _request(text, names, request_id, version)
+    method = reviewer(version, revision=revision, protect_first=protect_first)
+    req = _request(text, names, request_id, method.version)
     if question_sha256 != req["question_sha256"]:
         raise ValueError("wrong_shadow_question")
     reply = dict(
@@ -88,5 +84,5 @@ def opinion(text, names, request, reply):
         or reply["binding"] != digest([request, reply["raw"], reply["elapsed_ms"]])
     ):
         raise ValueError("invalid_shadow_record")
-    decode = protection.parse if expected["schema"] == protection.VERSION else parse
+    decode = reviewer(expected["schema"]).parse
     return None if reply["raw"] is None else decode(text, tuple(names), reply["raw"])
