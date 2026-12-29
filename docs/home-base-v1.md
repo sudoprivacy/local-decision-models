@@ -360,6 +360,22 @@ python -B scripts/home_base_quartets.py \
 
 先看 `groups.final.all_four` 和各阶段误动保留项的数量，再用 `votes` 对照整句选择和每台设备的动作。即使模型逐台答对，也可能选错要操作的总数。完整计划必须与标注逐项一致。两项都不动时只要求整句停下，不要求模型另选两个设备动作。工具只打印汇总，始终保留 `separate_regression_required`，还要用历史题独立核查新增错误及丢失的正确操作。
 
+### 把背景、额外操作和转述分开验收
+
+用四句一组的材料验证同一台设备在不同语境中的作用。第一句立即操作，第二句只增加背景，正确计划必须完全相同。第三句还要操作清单外的设备，应该整句停止。第四句改为转述、撤回或延时，标注为停止或转交。先在本地独立审核语义和目标，再冻结房间、原话、组号与标签。所有题都用完整计划判分。每句都要保留原有登记设备的首次提及顺序。
+
+沿用上文的私有评分目录。证据文件的 `reference` 和 `candidate` 各有 `scores`、`receipt` 和 `heads` 三份摘要。`design.bundle` 是题库清单的 SHA-256，`design.groups` 是按上述四种语境排列的行号列表，行号从零开始，所有题恰好出现一次。程序核验目录、动作、保留对象、评分顺序和标签约束，不能替代对原话含义的审核。
+
+```bash
+python -B scripts/home_base_context_audit.py \
+  --bundle "$PRIVATE/frozen" --reference "$PRIVATE/old" --candidate "$PRIVATE/new" \
+  --evidence "$PRIVATE/context.json" --digest "$EVIDENCE_SHA256"
+```
+
+先比较 `stages.final` 中的完整正确数、错误操作建议、误动保留项和丢失的正确操作。再看 `complete` 中背景与额外操作能否同时答对，以及整组四句是否全对。`effects` 分开统计整句复核与后续检查各自拦了多少错误和正确建议。所有统计只供离线验收。
+
+只训练整句问题也会改变共享权重。用 `diagnostic_review_swap_only` 保留原版的设备、动作、范围和后续检查，只代入同一请求下新版的最后一票。这组对照说明哪些变化来自整句判断，不能据此声称单个模型已经达到合并效果。它不参与选择建议，不计推理耗时，不能替代旧题回归。
+
 ### 区分换了设备名和换了说法
 
 使用 `home_base_phrase_coverage.compare(training, reviewed)` 检查本次训练与测试的句式重合。第一组输入每条含房间对象和原话，第二组每条含房间对象、原话、预期完整计划、原版计划和候选计划。只用按完整计划验收的题，禁止写入等单项指标另算。
