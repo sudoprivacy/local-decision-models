@@ -246,6 +246,27 @@ def test_revision_review_uses_its_own_question_and_schema(v):
         compare(room, text, p, **full)
 
 
+def test_protection_replay_stays_bound_to_original_question(v):
+    import home_base_pair_shadow as shadow
+    from home_base_lamp_bridge import compare
+
+    room, text, p, req, _ = pair(v)
+    names = v.room_pair(room, text)
+    pin = v.digest(shadow.protection.question(text, names))
+    payload = dict(
+        不操作的灯="都要调整", 动作之间="普通操作", 涉及范围="仅限这两个对象", 用户最终要求="直接要求操作"
+    )
+    payload.update(dict.fromkeys(names, "打开"))
+    args = (text, req["request_id"], pin, json.dumps(payload, ensure_ascii=False), 35)
+    with pytest.raises(ValueError, match="invalid_review_variant"):
+        shadow.archive(*args, protect_first=True, revision=True)
+    rec = shadow.archive(*args, protect_first=True)
+    assert compare(room, text, p, **rec).agreement == "equal"
+    rec["reply"]["schema"] = shadow.REVISION_VERSION
+    with pytest.raises(ValueError):
+        compare(room, text, p, **rec)
+
+
 def test_wrong_question_and_fixture(v):
     from home_base_lamp_bridge import compare
     from home_base_pair_shadow import archive

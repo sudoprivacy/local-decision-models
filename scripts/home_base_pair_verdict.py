@@ -109,6 +109,11 @@ def parse(text, names, raw):
         raise ValueError("invalid_pair_verdict")
     if any(value[k] != v[0] for k, v in FIELDS.items()):
         return None
+    return _goals(text, names, value)
+
+
+def _goals(text, names, value):
+    """Use only after strict field and enum checks for the selected protocol."""
     ops = [OPS.get(value[k], "bright") for k in names]
     if None in ops or ops.count("preserve") == 2 or ops.count("bright") > 1:
         return None

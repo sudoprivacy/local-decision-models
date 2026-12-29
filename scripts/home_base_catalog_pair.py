@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+import home_base_pair_protection as protection
 import home_base_turn as turn
 from home_base_lamp_bridge import _catalog_goals, _check_envelope
 from home_base_pair_verdict import digest, parse, question, room_pair
@@ -32,13 +33,18 @@ def _classify(goals, expected):
     return "correct" if goals == expected else "incorrect_write"
 
 
-def evaluate(room, text, proposal, review, expected, *, registered_rooms=(), revision=False):
+def evaluate(
+    room, text, proposal, review, expected, *, registered_rooms=(), revision=False, protect_first=False
+):
     """A null expectation tests only that no immediate write was proposed.
 
     The review is a locally archived, independently collected raw answer.
     A missing answer or unscorable pair must not earn credit as a correct refusal.
     """
     names = room_pair(room, text)
+    if type(revision) is not bool or type(protect_first) is not bool or (revision and protect_first):
+        raise ValueError("invalid_review_variant")
+    q = protection.question(text, names) if protect_first else question(text, names, revision=revision)
     targets = set(names)
     if expected is not None:
         _validate_goals(text, expected)
@@ -54,7 +60,7 @@ def evaluate(room, text, proposal, review, expected, *, registered_rooms=(), rev
         type(review) is not dict
         or set(review) != {"request_binding", "question_sha256", "raw", "elapsed_ms"}
         or review["request_binding"] != turn.binding(room, text)
-        or review["question_sha256"] != digest(question(text, names, revision=revision))
+        or review["question_sha256"] != digest(q)
         or type(review["elapsed_ms"]) is not int
         or not 0 <= review["elapsed_ms"] <= 15000
     ):
@@ -62,7 +68,8 @@ def evaluate(room, text, proposal, review, expected, *, registered_rooms=(), rev
     before = _classify(student, expected)
     if review["raw"] is None:
         return Outcome(before, "missing", "missing", before == "correct", False)
-    teacher = parse(text, names, review["raw"])
+    decode = protection.parse if protect_first else parse
+    teacher = decode(text, names, review["raw"])
     after = _classify(student if student == teacher else None, expected)
     return Outcome(
         before,

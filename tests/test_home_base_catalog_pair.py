@@ -66,6 +66,66 @@ def test_matching_wrong_action_is_an_error(tool):
     assert tool.evaluate(*args) == result
 
 
+def protected_reply(x, y, **extra):
+    values = {
+        "不操作的灯": y,
+        x: "打开",
+        y: "保留",
+        "动作之间": "普通操作",
+        "涉及范围": "仅限这两个对象",
+        "用户最终要求": "直接要求操作",
+    }
+    return json.dumps({**values, **extra}, ensure_ascii=False)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"不操作的灯": "光带20"},
+        {"不操作的灯": "两盏都不动"},
+        {"不操作的灯": "都要调整"},
+        {"不操作的灯": "暂不确定"},
+        {"光带2": "关闭"},
+        {"动作之间": "等待时间或条件"},
+        {"动作之间": "必须依次执行"},
+        {"涉及范围": "还有其他或跨房间"},
+        {"用户最终要求": "查询或陈述"},
+        {"用户最终要求": "不再要求操作"},
+    ],
+)
+def test_protection_veto_cannot_correct_or_replace_an_action(tool, change):
+    args = sample(tool)
+    room, text, _, receipt, _ = args
+    names = tool.room_pair(room, text)
+    q = tool.protection.question(text, names)
+    assert list(q[2]["properties"])[0] == "不操作的灯"
+    receipt.update(question_sha256=tool.digest(q), raw=protected_reply(*names))
+    assert tool.evaluate(*args, protect_first=True).joint == "correct"
+    with pytest.raises(ValueError, match="wrong_catalog_review"):
+        tool.evaluate(*args)
+    with pytest.raises(ValueError, match="invalid_review_variant"):
+        tool.evaluate(*args, protect_first=True, revision=True)
+    receipt["raw"] = protected_reply(*names, **change)
+    result = tool.evaluate(*args, protect_first=True)
+    assert result.joint == "missed" and result.lost_correct
+
+
+def test_protected_both_and_strict_structure(tool):
+    x, y = "走廊灯", "吊顶灯"
+    names = [x, y]
+    text = f"{x}开，{y}改到42%"
+    payload = protected_reply(*names, 不操作的灯="都要调整", 吊顶灯="亮度42%")
+    assert tool.protection.parse(text, names, payload) == {
+        x: dict(op="on", value=None),
+        y: dict(op="bright", value=42),
+    }
+    for bad in ("{}", None, payload.replace("42", "52"), '{"动作之间":"普通操作",' + payload[1:]):
+        with pytest.raises(ValueError):
+            tool.protection.parse(text, names, bad)
+    with pytest.raises(ValueError, match="ambiguous_protected_pair"):
+        tool.protection.question("动作之间和吊顶灯都开", ["动作之间", y])
+
+
 def test_distinguish_interception_miss_and_no_receipt(tool):
     result = tool.evaluate(*sample(tool, ops=("on", "off")))
     assert result.intercepted_error and result.joint == "missed" and result.reviewer == "correct"
