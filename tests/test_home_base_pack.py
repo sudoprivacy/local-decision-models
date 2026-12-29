@@ -551,3 +551,73 @@ def test_scope_package_rejects_mismatched_inputs_before_copy(scope_kit, fault):
     with pytest.raises((ValueError, OSError)):
         m.build(*args, **flags, **heads)
     assert not dest.exists()
+
+
+def test_verified_channel_kit_cli(scope_kit, monkeypatch, tmp_path, capsys):
+    import home_base_channel_preview as preview
+
+    m, args, flags, heads = scope_kit
+    model, *_, kit = args
+    report = m.build(*args, **flags, **heads)
+    row = dict(
+        room="屋",
+        text="查查廊灯的状态",
+        registered_rooms=["屋"],
+        snapshot=dict(devices=[dict(label="廊灯", product_type=3, state={})]),
+    )
+    frozen = tmp_path / "example.jsonl"
+    output = tmp_path / "result.jsonl"
+    frozen.write_bytes(m.encoded(row) + b"\n")
+    calls = []
+
+    def load(base, adapter, receipt):
+        assert adapter == kit / "adapter" and base == model
+
+        def score(rows):
+            calls.append(rows)
+            batch = preview.turn.questions(preview._input(row), row["text"])
+            assert rows == [(q["state"], q["question"]) for q in batch]
+            return [
+                [float(c == v) for c in q["codes"]]
+                for q, v in zip(batch, ("read", "status", "observe"), strict=True)
+            ], 12
+
+        return score
+
+    monkeypatch.setattr(preview.trial, "runtime", load)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "preview",
+            "--model",
+            str(model),
+            "--kit",
+            str(kit),
+            "--digest",
+            report["digest"],
+            "--input",
+            str(frozen),
+            "--output",
+            str(output),
+            "--input-sha256",
+            "0" * 64,
+        ],
+    )
+    with pytest.raises(ValueError, match="wrong_preview_input"):
+        preview.main()
+    assert not output.exists() and not calls
+    sys.argv[-1] = m.digest(frozen)
+    preview.main()
+    assert len(calls) == 1
+    assert json.loads(capsys.readouterr().out) == dict(
+        device_commands=0, proposals=1, sha256=m.digest(output)
+    )
+    result = json.loads(output.read_bytes())
+    assert result["plan"]["steps"] == [{"device": "廊灯", "operation": "status"}]
+    assert result["plan"]["executed"] is False and result["channel_consensus"] is False
+    with pytest.raises(ValueError, match="new_private_output"):
+        preview.main()
+    (kit / "heads/scope.safetensors").write_bytes(b"altered")
+    with pytest.raises(ValueError, match="kit_payload_mismatch"):
+        preview.load(model, kit, report["digest"])
