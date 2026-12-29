@@ -89,7 +89,7 @@ def test_counted_messages():
                         expected = "，".join(phrases) + "。"
                         if answer.dark_level_target:
                             dark = next(s["device"] for s in plan["steps"] if s["operation"] == "brightness")
-                            expected += f"\n合成房间里的{dark}当前关闭。请先开灯，再执行整组操作。"
+                            expected += f"\n模拟房间里的{dark}初始为关闭状态，无法直接调光。这组操作不能按原计划执行。"
                             counts["requires_power"] += 1
                         assert body == expected
                         counts["previewed"] += 1

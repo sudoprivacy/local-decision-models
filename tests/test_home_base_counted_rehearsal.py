@@ -173,5 +173,7 @@ def test_preview_uses_one_bound_plan_and_never_retries_a_decline(counted, case):
     assert calls == (["9b"] if case in {"unbound", "changed", "no_check"} else ["9b", "30b"])
     body = answer["message"]
     assert ("打开灯带1，灯带2保持不变" in body) == (case == "power")
-    assert ("请先开灯" in body) == (case == "dark")
+    assert "请先开灯" not in body
+    assert ("灯带1初始为关闭状态，无法直接调光" in body) == (case == "dark")
+    assert ("这组操作不能按原计划执行" in body) == (case == "dark")
     assert ("关闭筒灯" in body) == (case == "dark")

@@ -163,7 +163,7 @@ def format_plan(result, handshake_ms):
                 step["设备"] == dark and step["动作"] == "bright" for step in plan["步骤"]
             ):
                 raise ValueError("unmatched_brightness_warning")
-            body += f"\n合成房间里的{dark}当前关闭。请先开灯，再执行整组操作。"
+            body += f"\n模拟房间里的{dark}初始为关闭状态，无法直接调光。这组操作不能按原计划执行。"
     elapsed = result["总耗时毫秒"] / 1000
     setup = f"建连 {handshake_ms / 1000:.2f} 秒 · " if handshake_ms else ""
     named = result.get("逐灯复核") or "逐灯复核" in result.get("9B", {})
