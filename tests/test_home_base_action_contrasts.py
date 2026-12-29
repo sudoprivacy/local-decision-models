@@ -146,6 +146,32 @@ def test_reviewer_only_withholds_whole_conflicts_never_changes_a_value(module, g
         module.review(ROOM, text, FIRST, model)
 
 
+@pytest.mark.parametrize(
+    "a,b,block",
+    [
+        ((1.0, 0, 0, 0), (0.7, 0.1, 0.1, 0.1), True),
+        ((0.1, 0.1, 0.7, 0.1), (0, 0, 1.0, 0), True),
+        ((0.7, 0.1, 0.1, 0.1), (0.7, 0.1, 0.1, 0.1), False),
+        ((0.5, 0.5, 0, 0), (1.0, 0, 0, 0), False),
+        ((0, 0, 1.0, 0), (0, 0, 0, 1.0), False),
+        ((0, 1.0, 0, 0), (0, 1.0, 0, 0), False),
+    ],
+)
+def test_joint_veto_needs_agreement_not_just_two_objections(module, group, a, b, block):
+    for left, right in ((a, b), (b, a)):
+        outcome = module.review(ROOM, group.texts()[1], FIRST, Scope(left), second=Scope(right))
+        assert outcome == (Decision("stop") if block else FIRST)
+
+
+def test_distinct_general_scope_models_and_valid_scores_required(module, group):
+    a = Scope((1.0, 0, 0, 0))
+    b = Scope((1.0, 0, 0, 0))
+    b.revision_only = True
+    for invalid in (a, b, Scope((0.5, 0.5, 0.5, 0.5))):
+        with pytest.raises(ValueError):
+            module.review(ROOM, group.texts()[1], FIRST, a, second=invalid)
+
+
 def test_paired_fit_is_bounded_and_reproducible(module, group):
     torch = module.torch
     n = torch.get_num_threads()

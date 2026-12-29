@@ -115,7 +115,20 @@ def fit(groups, *, excluded, seed, steps, size, seconds):
     return net.eval(), chars
 
 
-def review(room, text, decision, model):
+def _agreement(primary, secondary):
+    """Require the same unique winner, with at least one confident vote."""
+    a, b = roles.choice(primary), roles.choice(secondary)
+    if a is None and b is None:
+        return None
+    if primary.count(max(primary)) != 1 or secondary.count(max(secondary)) != 1:
+        return None
+    if primary.index(max(primary)) != secondary.index(max(secondary)):
+        return None
+    # Zero is a real vote to suppress both actions.
+    return a if a is not None else b
+
+
+def review(room, text, decision, model, *, second=None):
     """Check an already validated two-target write. A conflict can only stop it."""
     if type(decision) is not h.Decision:
         raise ValueError("expected_decision")
@@ -138,8 +151,15 @@ def review(room, text, decision, model):
     if getattr(model, "revision_only", False):
         raise ValueError("expected_general_scope_model")
     mask = sum(1 << index for index, n in enumerate(names) if n in changed)
-    (scores,) = numbers.predict(model, [numbers.encode(room, text)])
-    vote = roles.choice(scores)
+    row = numbers.encode(room, text)
+    (scores,) = numbers.predict(model, [row])
+    if second is None:
+        vote = roles.choice(scores)
+    else:
+        if second is model or getattr(second, "revision_only", False):
+            raise ValueError("expected_distinct_general_scope_model")
+        (other,) = numbers.predict(second, [row])
+        vote = _agreement(scores, other)
     return h.Decision("stop") if vote is not None and vote != mask else decision
 
 
