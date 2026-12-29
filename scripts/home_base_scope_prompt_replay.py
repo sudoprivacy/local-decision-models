@@ -1,4 +1,4 @@
-"""Single-batch offline comparison of two pinned whole-turn prompts.
+"""Single-batch offline comparison of pinned whole-turn and endpoint prompts.
 
 This experiment has its own response format. Never relabel a changed review
 as evidence from the original model interface or route a result to hardware.
@@ -13,14 +13,28 @@ import home_base_turn as turn
 from home_base_prepare import encoded, sha
 from home_base_score import score_batch
 
+from ldm import home_base as home
+
 VERSION = "home.scope.full.prompt.study.v1"
 
 
 def questions(room, text, arm):
-    if arm not in study.ARMS:
+    review = "counts" if arm == "focus" else arm
+    if review not in study.ARMS:
         raise ValueError("invalid_arm")
     batch = turn.questions(room, text)
-    batch[-1] = study.questions(room, text)[study.ARMS.index(arm)]
+    batch[-1] = study.questions(room, text)[study.ARMS.index(review)]
+    if arm == "focus":
+        refs = home._references(room, text)
+        if len(refs) != 2 or any(d.kind != "lamp" for d in refs):
+            raise ValueError("expected_two_lamps")
+        for i, (row, ref) in enumerate(zip(batch[1:-1], refs, strict=True), 1):
+            if row["state"]["指定对象"] != ref.name:
+                raise ValueError("reference_order_mismatch")
+            row["question"]["question"] += (
+                f"指定对象是原话中第{i}个提到的灯。分别判断每盏灯自己的要求。"
+                "明确要求它维持现状时选保持原样，不要套用另一盏灯的动作。"
+            )
     return batch
 
 

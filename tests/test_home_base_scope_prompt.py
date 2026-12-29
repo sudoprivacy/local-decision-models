@@ -146,3 +146,27 @@ def test_mutation_and_bad_score_rejected(exp, room):
     vectors[-1][:2] = [0.5, 0.5]
     tied = exp.probe(room, text, "counts", lambda _: (vectors, 1))
     assert exp.checked_decision(room, text, "counts", tied) == home.Decision("stop")
+
+
+@pytest.mark.parametrize("text", ["地灯打开，壁灯1不动", "壁灯1不动，地灯打开", "壁灯12和壁灯1都关闭"])
+def test_focus_uses_mention_order_without_changing_other_questions(exp, room, text):
+    counts = exp.questions(room, text, "counts")
+    focus = exp.questions(room, text, "focus")
+    assert focus[0] == counts[0] and focus[-1] == counts[-1]
+    refs = home._references(room, text)
+    for i, ref in enumerate(refs, 1):
+        assert focus[i]["state"]["指定对象"] == ref.name
+        assert focus[i]["state"] == counts[i]["state"]
+        assert focus[i]["codes"] == counts[i]["codes"]
+        assert focus[i]["question"]["options"] == counts[i]["question"]["options"]
+        assert f"第{i}个提到" in focus[i]["question"]["question"]
+    result = exp.probe(room, text, "focus", lambda _: (scores(focus, ["one", "on", "on", "named_now"]), 7))
+    assert exp.checked_decision(room, text, "focus", result).route == "stop"
+    with pytest.raises(ValueError):
+        exp.checked_decision(room, text, "counts", dict(result, arm="counts"))
+
+
+@pytest.mark.parametrize("text", ["开灯", "打开地灯", "地灯和遮光帘打开", "打开地灯、壁灯1和壁灯12"])
+def test_focus_requires_exactly_two_lamps_before_scoring(exp, room, text):
+    with pytest.raises(ValueError, match="expected_two_lamps"):
+        exp.probe(room, text, "focus", lambda _: pytest.fail("must not score"))
