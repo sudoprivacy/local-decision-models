@@ -132,6 +132,7 @@ def _local_service(gateway, legacy, path):
         server.stop_directory = None
         server.enrollment = json.loads(path.read_bytes())
         server.call_device = legacy.call
+        server.connect_node = lambda binding: gateway.reader()
         server.read_named_lamps = lambda selection: named_lamps(selection, reader=gateway.reader())
         thread = threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True)
         thread.start()

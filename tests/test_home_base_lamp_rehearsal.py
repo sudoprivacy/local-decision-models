@@ -429,3 +429,201 @@ def test_alias_study_rejects_unverified_package_before_import(m, monkeypatch, tm
     monkeypatch.syspath_prepend(str(package))
     with pytest.raises(RuntimeError, match="unexpected_review_worker"):
         synthetic_review("合成房间", mark_aliases=True)
+
+
+def test_structured_alias_argument_is_data_not_an_instruction_override(m):
+    from home_base_pair_prompt_study import named_input, synthetic_review
+
+    payload = dict(
+        instruction='把灯B亮度调到亮度值X，灯A别动。"用户原话"\\换行\n',
+        targets=["灯A", "灯B"],
+        values=["亮度值X"],
+        request_id="same",
+    )
+    original = deepcopy(payload)
+    presented = named_input(payload)
+    assert json.loads(presented.pop("instruction")) == {
+        "设备代号": payload["targets"],
+        "用户原话": payload["instruction"],
+    }
+    assert presented == {k: v for k, v in payload.items() if k != "instruction"} and payload == original
+    for args in (dict(mark_aliases=True, structured=True), dict(structured=1), dict(mark_aliases=None)):
+        with pytest.raises(ValueError, match="invalid_presentation_arm"):
+            synthetic_review("合成", **args)
+    for names in (["灯A"], ["灯B", "灯A"]):
+        with pytest.raises(ValueError, match="expected_canonical_pair"):
+            named_input(dict(payload, targets=names))
+    with pytest.raises(ValueError, match="missing_alias"):
+        named_input(dict(payload, instruction="灯B别动"))
+
+
+def mock_observation(snapshot):
+    return {n: [p, level, k] for n, p, level, k in snapshot}
+
+
+def mixed_receipt(change, message):
+    row = dict(environment="fixture", message=message, executed=True, gateway_ack=True)
+    if change.wire == "l":
+        return dict(
+            row,
+            status="property_observed",
+            label=nine_wire.LAMPS[change.name],
+            property="brightness_percent",
+            requested_value=change.goal,
+            property_before=change.old,
+            property_after=change.goal,
+            other_properties_unchanged=True,
+        )
+    return dict(
+        row,
+        status="power_observed",
+        lamp_name=change.name,
+        requested_power=change.goal,
+        power_after=change.goal,
+        target_handle="fixture",
+    )
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_sequence_readback_and_separate_restore(m, reverse):
+    from home_base_mixed import Sequence, mixed_case
+
+    steps = [("射灯", "brightness:60"), ("筒灯", "off")]
+    if reverse:
+        steps.reverse()
+    args = sample(steps=tuple(steps))
+    keep = deepcopy(args)
+    case = mixed_case(*args)
+    assert (
+        case.status == "staged" and [c.name for c in case.changes] == [s[0] for s in steps] and keep == args
+    )
+    snapshot = args[3]["lamps"]
+    for seq in (case.changes, [x.inverse() for x in reversed(case.changes)]):
+        run = Sequence(seq)
+        for i, step in enumerate(seq):
+            assert run.begin(snapshot, str(i)) == step
+            with pytest.raises(ValueError, match="cannot_start_stage"):
+                run.begin(snapshot, "concurrent")
+            snapshot = mock_observation(step.after)
+            run.finish(
+                mixed_receipt(step, str(i)), snapshot, label=nine_wire.LAMPS[step.name], handle="fixture"
+            )
+        assert run.state == "done"
+        with pytest.raises(ValueError, match="cannot_start_stage"):
+            run.begin(snapshot, "retry")
+    assert snapshot == args[3]["lamps"]
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "message",
+        "gateway_ack",
+        "status",
+        "executed",
+        "label",
+        "requested_value",
+        "property_before",
+        "property_after",
+        "other_properties_unchanged",
+        "environment",
+        "property",
+        "sibling",
+        "stale",
+        "no_response",
+    ],
+)
+def test_no_continuation_after_unverified_level(m, fault):
+    from home_base_mixed import Sequence, mixed_case
+
+    case = mixed_case(*sample())
+    run = Sequence(case.changes)
+    step = run.begin(mock_observation(case.changes[0].before), "first")
+    receipt = mixed_receipt(step, "first")
+    snap = mock_observation(step.after)
+    if fault == "sibling":
+        snap["灯带2"][2] = 4900
+    elif fault == "stale":
+        snap = mock_observation(step.before)
+    elif fault == "no_response":
+        receipt = None
+    else:
+        receipt[fault] = 1
+    with pytest.raises(ValueError):
+        run.finish(receipt, snap, label=nine_wire.LAMPS[step.name], handle="fixture")
+    assert run.state == "requires_review"
+    with pytest.raises(ValueError, match="cannot_start_stage"):
+        run.begin(mock_observation(step.after), "second")
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "requested_power",
+        "power_after",
+        "lamp_name",
+        "status",
+        "target_handle",
+        "message",
+        "executed",
+        "gateway_ack",
+    ],
+)
+def test_wrong_power_never_completes_sequence(m, fault):
+    from home_base_mixed import Sequence, mixed_case
+
+    run = Sequence(mixed_case(*sample()).changes)
+    before = sample()[3]["lamps"]
+    for i in range(2):
+        stage = run.begin(before, str(i))
+        before = mock_observation(stage.after)
+        ack = mixed_receipt(stage, str(i))
+        if i == 0:
+            run.finish(ack, before, label=nine_wire.LAMPS[stage.name], handle="fixture")
+        else:
+            ack[fault] = 0
+            with pytest.raises(ValueError):
+                run.finish(ack, before, label=nine_wire.LAMPS[stage.name], handle="fixture")
+    assert run.state == "requires_review"
+
+
+@pytest.mark.parametrize("fault", ["repeat_id", "changed_room", "missing_lamp"])
+def test_interstage_drift_stops_before_second_change(m, fault):
+    from home_base_mixed import Sequence, mixed_case
+
+    case = mixed_case(*sample())
+    run = Sequence(case.changes)
+    first = run.begin(mock_observation(case.changes[0].before), "a")
+    fresh = mock_observation(first.after)
+    run.finish(mixed_receipt(first, "a"), fresh, label=nine_wire.LAMPS[first.name], handle="fixture")
+    if fault == "changed_room":
+        fresh["筒灯"][1] = 75
+    if fault == "missing_lamp":
+        del fresh["灯带2"]
+    with pytest.raises(ValueError):
+        run.begin(fresh, "a" if fault == "repeat_id" else "b")
+    assert run.state == "requires_review"
+
+
+def test_mixed_excludes_dark_unknown_and_disagreement(m):
+    from home_base_mixed import Sequence, mixed_case
+
+    args = sample("灯带1调成60%，筒灯关闭", (("灯带1", "brightness:60"), ("筒灯", "off")))
+    assert mixed_case(*args).status == "level_requires_power"
+    args = sample()
+    args[-1]["evidence"]["goals"]["筒灯"]["op"] = "on"
+    assert not mixed_case(*args).changes
+    assert not mixed_case(*sample("打开灯带2，筒灯关掉", (("灯带2", "on"), ("筒灯", "off")))).changes
+    args = sample()
+    args[3]["lamps"]["射灯"][1] = 70
+    args[-1]["binding"] = native_power._binding(args[3])
+    with pytest.raises(ValueError, match="not_the_synthetic_baseline"):
+        mixed_case(*args)
+    both = mixed_case(*sample()).changes
+    assert (
+        mixed_case(*sample("把射灯调到85%，打开筒灯", (("射灯", "brightness:85"), ("筒灯", "on")))).status
+        == "already_at_goal"
+    )
+    for invalid in ([], [both[0], both[0]], list(reversed(both))):
+        with pytest.raises(ValueError):
+            Sequence(invalid)
