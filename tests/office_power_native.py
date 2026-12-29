@@ -52,6 +52,23 @@ def _cases():
         for key in ("INPUTS", "PROPOSALS", "REVIEWS")
     ]
     version = os.environ.get("LDM_COUNTED_REVIEW")
+    if any(name.startswith("LDM_CONFIRMATION_") for name in os.environ):
+        from hashlib import sha256
+
+        from home_base_confirm_replay import confirmed_cases
+
+        if version is not None:
+            raise ValueError("incompatible_review_modes")
+        raw = Path(os.environ["LDM_CONFIRMATION_SOURCE"]).read_bytes()
+        if sha256(raw).hexdigest() != "d42d657829e02d2d44b93f03a52da88b13273eec117dec26bb6ee89463933e38":
+            raise ValueError("unexpected_confirmation_source")
+        module = {}
+        exec(compile(raw, "home_room_brightness.py", "exec"), module)
+        receipts = (os.environ["LDM_CONFIRMATION_SCORES"], os.environ["LDM_CONFIRMATION_SCORES_SHA256"])
+        yield from confirmed_cases(
+            *sources, receipts, source=module["power_on_questions"], arm=os.environ["LDM_CONFIRMATION_ARM"]
+        )
+        return
     for room, text, plan, req, reply, names in paired_rows(*sources, counted_review=version):
         case = project(room, text, plan, req, reply, registered_rooms=names, counted_review=version)
         yield case, text, plan["inference_ms"], req["request_id"]

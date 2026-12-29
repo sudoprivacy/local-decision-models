@@ -642,3 +642,149 @@ def test_mixed_excludes_dark_unknown_and_disagreement(m):
     for invalid in ([], [both[0], both[0]], list(reversed(both))):
         with pytest.raises(ValueError):
             Sequence(invalid)
+
+
+def _source(text):
+    state = {"员工原话": text, "设备当前电源": "关"}
+    options = {"power": "开", "other": "其他"}
+    return (state, "开吗", options), (state, "开吗", dict(reversed(options.items())))
+
+
+def _ballots(m, args, arm="name"):
+    import home_base_named_confirmation as prompts
+
+    states = {n: p[0] for n, p in args[3]["lamps"].items()}
+    scores = {}
+    for name in states:
+        if states[name] or name not in args[1]:
+            continue
+        batch = prompts.questions(args[1], states, name, source=_source, arm=arm)
+        assert batch[0]["codes"] == ["power", "other"] and batch[1]["codes"] == ["other", "power"]
+        vote = "power" if arm == "current" or name == "灯带1" else "other"
+        scores[name] = dict(
+            h=m.sha(json.dumps(batch, sort_keys=True, ensure_ascii=False).encode()),
+            votes=[[vote, 0.8], [vote, 0.7]],
+            ms=12,
+        )
+    return dict(registered_rooms=("试验厅",), source=_source, arm=arm, scores=scores)
+
+
+def _light_pair(other="灯带2"):
+    return sample(f"打开灯带1，{other}保留", (("灯带1", "on"),), (other,))
+
+
+@pytest.mark.parametrize("arm", ["current", "name", "explicit", "pair"])
+@pytest.mark.parametrize("other", ["灯带2", "筒灯"])
+def test_confirmation_only_asks_about_dark_targets(m, arm, other):
+    import home_base_confirm_replay as cr
+
+    args = _light_pair(other)
+    kwargs = _ballots(m, args, arm)
+    assert ("筒灯" not in kwargs["scores"]) and ("灯带2" in kwargs["scores"]) is (other == "灯带2")
+    assert cr.project(*args, **kwargs).members == (("灯带1", True),)
+    kwargs["scores"]["灯带1"]["votes"][0][1] = 0.5
+    if arm == "current" and other == "灯带2":
+        with pytest.raises(ValueError, match="conflicting_anonymous"):
+            cr.project(*args, **kwargs)
+        kwargs["scores"][other] = deepcopy(kwargs["scores"]["灯带1"])
+    assert cr.project(*args, **kwargs).status == "unconfirmed_target"
+
+
+@pytest.mark.parametrize(
+    "fault", ["different", "ambiguous", "target", "other", "missing", "order", "time", "tie"]
+)
+def test_confirmation_requires_both_roles(m, fault):
+    import home_base_confirm_replay as cr
+
+    args = _light_pair()
+    kw = _ballots(m, args)
+    scores = kw["scores"]
+    if fault in ("different", "ambiguous"):
+        scores["灯带2"]["votes"][0][0] = "power"
+        if fault == "different":
+            scores["灯带2"]["votes"][1][0] = "power"
+        result = cr.project(*args, **kw)
+        assert result.status == "unconfirmed_preservation" and not result.members
+        return
+    if fault == "target":
+        scores["灯带1"], scores["灯带2"] = scores["灯带2"], scores["灯带1"]
+    elif fault == "other":
+        kw["arm"] = "pair"
+    elif fault == "missing":
+        del scores["灯带2"]
+    elif fault == "order":
+        scores["灯带1"]["votes"].pop()
+    elif fault == "time":
+        scores["灯带1"]["ms"] = float("nan")
+    else:
+        scores["灯带1"]["votes"][1][0] = None
+    with pytest.raises(ValueError):
+        cr.project(*args, **kw)
+
+
+def test_confirmation_never_revives_a_declined_or_stopped_plan(m):
+    import home_base_confirm_replay as cr
+
+    args = _light_pair()
+    kw = _ballots(m, args)
+    args[-1]["evidence"] = {"source": "independent_pair", "reason": "not_immediate"}
+    assert cr.project(*args, **kw).status == "withheld"
+    args = _light_pair()
+    args[2].update(route="stop", steps=[], preserve=[])
+    assert not cr.project(*args, **kw).members
+    args = sample("打开灯带1和灯带2", (("灯带1", "on"), ("灯带2", "on")))
+    assert cr.project(*args, **_ballots(m, args)).status == "not_applicable"
+
+
+@pytest.mark.parametrize(
+    "fault", ["ok", "duplicate", "stale", "withheld", "length", "binding", "review", "changed"]
+)
+def test_confirmation_batch_checks_last_row_before_first_use(m, tmp_path, fault):
+    import home_base_confirm_replay as cr
+    from home_base_prepare import encoded
+
+    args = _light_pair()
+    room, text, plan, req, reply = args
+    source = dict(
+        room=room.name,
+        text=text,
+        registered_rooms=[room.name],
+        snapshot={"devices": [dict(label=d.name, product_type=3, state={}) for d in room.devices]},
+    )
+    trial = dict(
+        trial="home.offline.place-preview.v1",
+        record=m.sha(encoded(source)),
+        location_ms=1,
+        location_checked=True,
+        location_withheld=False,
+        plan=plan,
+    )
+    docs = [source, trial, dict(request=req, reply=reply), _ballots(m, args)["scores"]]
+    streams = []
+    for i, doc in enumerate(docs):
+        path = tmp_path / str(i)
+        rows = [encoded(doc)]
+        if fault != "ok" and not (i == 3 and fault == "length"):
+            extra = deepcopy(doc)
+            if i == 1:
+                if fault == "stale":
+                    extra["record"] = "0" * 64
+                elif fault == "withheld":
+                    extra["location_withheld"] = True
+                elif fault == "binding":
+                    extra["plan"]["request_binding"] = "0" * 64
+            if i == 2 and fault == "review":
+                extra["reply"]["request_id"] = "f" * 32
+            if i == 3 and fault == "changed":
+                extra["灯带1"]["h"] = "0" * 64
+            rows.append(encoded(extra))
+        data = b"\n".join(rows) + b"\n"
+        path.write_bytes(data)
+        streams.append((path, m.sha(data)))
+    it = cr.confirmed_cases(*streams, source=_source, arm="name")
+    if fault == "ok":
+        (row,) = it
+        assert row[0].members == (("灯带1", True),)
+    else:
+        with pytest.raises(ValueError):
+            next(it)
