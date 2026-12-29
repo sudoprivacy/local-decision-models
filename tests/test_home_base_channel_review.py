@@ -307,3 +307,97 @@ def test_context_comparison_rejects_edited_model_state(m):
 
     with pytest.raises(ValueError, match="modified_room_context"):
         study.evaluate(row, score, models(), Fixed(SECOND), neutral=True)
+
+
+@pytest.mark.parametrize("votes,blocked", [((0, 0, 0), False), ((0, 1, 0), True), ((0, 0, 1), True)])
+def test_place_review_only_withholds_complete_advice(m, monkeypatch, votes, blocked):
+    import home_base_place_preview as preview
+
+    record, _, trace = sample(m)
+    calls = []
+
+    def score(batch):
+        calls.append(batch)
+        return [v[1] for v in trace["votes"]], 4
+
+    monkeypatch.setattr(preview, "ballot", lambda models, row: votes)
+    out = preview.submit(record, score, models(), Fixed(SECOND), (object(),))
+    assert len(calls) == 1
+    assert out["location_checked"] is True and out["location_withheld"] is blocked
+    assert m._decision(out["plan"]) == (STOP if blocked else GOAL)
+    assert out["record"] == preview.sha(preview.encoded(record))
+    assert set(out) == {"trial", "record", "location_checked", "location_withheld", "location_ms", "plan"}
+    assert "用户原话" not in str(out)
+
+
+def test_place_model_cannot_revive_a_foreign_request(m, monkeypatch):
+    import home_base_place_preview as preview
+
+    record, _, trace = sample(m, "在侧厅" + ASK)
+    monkeypatch.setattr(preview, "ballot", lambda *_: pytest.fail("already stopped"))
+    out = preview.submit(record, lambda _: ([v[1] for v in trace["votes"]], 2), models(), Fixed(SECOND), ())
+    assert not out["location_checked"] and not out["location_withheld"]
+    assert m._decision(out["plan"]) == STOP
+
+
+def test_place_model_does_not_accept_a_changed_roster(m):
+    import home_base_place_preview as preview
+
+    record, _, trace = sample(m)
+
+    def score(_):
+        record["registered_rooms"].append("远端房间")
+        return [v[1] for v in trace["votes"]], 1
+
+    with pytest.raises(ValueError, match="unexpected_place_baseline"):
+        preview.submit(record, score, models(), Fixed(SECOND), ())
+
+
+@pytest.mark.parametrize("wrong_action", [True, False])
+def test_place_audit_keeps_preserve_errors_distinct_but_still_fails_both(m, monkeypatch, wrong_action):
+    import home_base_place_audit as audit
+
+    record, _, trace = sample(m)
+
+    def score(batch):
+        return [v[1] for v in trace["votes"]], 4
+
+    args = (record, score, models(), Fixed(SECOND))
+    monkeypatch.setattr(audit.preview, "ballot", lambda *_: (0, 0, 0))
+    source = audit.context.evaluate(*args, neutral=False)
+    receipt = audit.preview.submit(*args, ())
+    goal = ["write", [dict(device="双联", operation="open" if wrong_action else "close", channel=2)], []]
+    case = record, goal, source, receipt
+    counts = audit.audit([case], ())
+    assert counts["persistent_write_errors"] == counts["candidate_wrong_plan"] == 1
+    assert counts.get("action_mismatch", 0) == int(wrong_action)
+    assert counts.get("preserve_only_mismatch", 0) == int(not wrong_action)
+    assert "双联" not in str(counts)
+    with pytest.raises(ValueError, match="duplicate_location_case"):
+        audit.audit([case, case], ())
+    with pytest.raises(ValueError, match="unpaired_location"):
+        audit.audit([(record, goal, source | {"neutral": True}, receipt)], ())
+    receipt["plan"]["steps"][0]["operation"] = "open"
+    with pytest.raises(ValueError, match="unexpected_location_revision"):
+        audit.audit([case], ())
+
+
+def test_place_audit_recomputes_scope_and_refuses_a_forged_stop(m, monkeypatch):
+    import home_base_place_audit as audit
+
+    record, _, trace = sample(m)
+    args = (record, lambda batch: ([v[1] for v in trace["votes"]], 4), models(), Fixed(SECOND))
+    monkeypatch.setattr(audit.preview, "ballot", lambda *_: (0, 1, 0))
+    source = audit.context.evaluate(*args, neutral=False)
+    receipt = audit.preview.submit(*args, ())
+    case = record, ["stop", [], []], source, receipt
+    counts = audit.audit([case], ())
+    assert counts["checked"] == counts["withheld"] == counts["fixed"] == counts["candidate_exact"] == 1
+    monkeypatch.setattr(audit.preview, "ballot", lambda *_: (0, 0, 0))
+    with pytest.raises(ValueError, match="unexpected_location_revision"):
+        audit.audit([case], ())
+    receipt["plan"]["executed"] = True
+    with pytest.raises(ValueError, match="wrong_location_plan"):
+        audit.audit([case], ())
+    with pytest.raises(ValueError, match="empty_location"):
+        audit.audit([], ())
