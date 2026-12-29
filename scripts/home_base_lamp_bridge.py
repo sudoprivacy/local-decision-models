@@ -7,6 +7,7 @@ This module does not load a field key, sign a result or initiate a request.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -121,6 +122,28 @@ def _catalog_goals(room, text, proposal, names, registered_rooms):
     return result
 
 
+def _amount_view(room, text, plan):
+    """Exclude paired list indices from numeric coverage, never from either model's input.
+
+    This is only a type check for the two-lamp power fixture. No decision about
+    which step survived a correction is derived from an ordinal or its order.
+    """
+    if len(plan.steps) != 1 or plan.steps[0].action not in ("on", "off") or len(plan.preserve) != 1:
+        return text
+    indices = list(re.finditer(r"第([0-9]+)项(?!目)", text))
+    if len(indices) != 2 or {m[1] for m in indices} != {"1", "2"}:
+        return text
+    mentions = h._reference_spans(room.devices, text)
+    if len(mentions) != 2 or mentions[0][2] == mentions[1][2] or mentions[-1][1] > indices[0].start():
+        return text
+    # Preserve boundaries, including the ordinal marker. Unrelated numbers,
+    # time units and ratios still have to pass the original value checks.
+    chars = list(text)
+    for match in indices:
+        chars[match.start(1)] = " "
+    return "".join(chars)
+
+
 def _goals(room, text, proposal, names, registered_rooms):
     result = _catalog_goals(room, text, proposal, names, registered_rooms)
     keep = proposal["preserve"]
@@ -130,7 +153,7 @@ def _goals(room, text, proposal, names, registered_rooms):
         if item["op"] != "preserve"
     ]
     plan = Plan(tuple(projected), frozenset(nine_wire.LAMPS[k] for k in keep))
-    if not _bound_values(text, plan):
+    if not _bound_values(_amount_view(room, text, plan), plan):
         raise ValueError("unbound_or_missing_value")
     return result
 

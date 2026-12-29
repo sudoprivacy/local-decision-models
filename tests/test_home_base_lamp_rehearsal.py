@@ -372,6 +372,43 @@ def test_power_service_does_not_split_or_invent_targets(m, text, steps, keep, st
     assert not any(k in repr(case) for k in ("筒灯", "射灯", "灯带"))
 
 
+@pytest.mark.parametrize("first,second", [(1, 2), (2, 1)])
+def test_paired_list_indices_are_not_amounts(m, first, second):
+    from home_base_office_power import project
+
+    text = f"先说两件，开灯带2，关筒灯。第{first}项保留执行，第{second}项撤回。"
+    a, b = (("灯带2", "on"), ("筒灯", "off"))
+    steps, keep = (a, b) if first == 1 else (b, a)
+    args = sample(text, (steps,), (keep[0],))
+    original = deepcopy(args)
+    assert project(*args).members == ((steps[0], steps[1] == "on"),)
+    assert args == original
+    args[-1]["evidence"]["goals"][keep[0]]["op"] = keep[1]
+    assert project(*args).status == "withheld"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "开灯带2，关筒灯。第2项撤销",
+        "开灯带2，关筒灯。第1项保留，第1项取消",
+        "开灯带2，关筒灯。第1项保留，第3项取消",
+        "开灯带2，关筒灯。第01项保留，第2项取消",
+        "第1项开灯带2，第2项关筒灯",
+        "开灯带2，关筒灯，再开灯带2。第1项保留，第2项取消",
+        "开灯带2，关筒灯。第1项目，第2项目",
+        "开灯带2，关筒灯。第1项保留，第2项取消，20秒后",
+        "开灯带2，关筒灯。第1项保留，第2项取消，半分钟后",
+        "开灯带2，关筒灯。第1项保留，第2项取消，再加3",
+    ],
+)
+def test_list_indices_never_hide_unmatched_values_or_unbound_references(m, text):
+    from home_base_office_power import project
+
+    with pytest.raises(ValueError, match="unbound_or_missing_value"):
+        project(*sample(text, (("灯带2", "on"),), ("筒灯",)))
+
+
 @pytest.mark.parametrize("fault", ["review", "decline", "stop", "mentor"])
 def test_power_service_never_revives_withheld_goals(m, fault):
     from home_base_office_power import project
