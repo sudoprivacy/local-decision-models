@@ -51,12 +51,19 @@ def inspect(room, text, plan, reviewer):
         raise ValueError("expected_contact_reviewer")
     row = effects.numbers.encode(room, text)
     (scores,) = effects.numbers.predict(reviewer, [row])
+    return _verdict(assigned, scores)
+
+
+def _verdict(assigned, scores, *, separate_swap=False):
     choice = effects.decide(scores)
     if choice == effects.power.OTHER:
         return "other" if all(part[-1] > 0.9 for part in scores) else "uncertain"
     expected = effects.power.PAIRS[choice]
     if expected == assigned:
         return "agree"
+    if separate_swap and "preserve" in assigned and "preserve" in expected:
+        if expected.index("preserve") != assigned.index("preserve"):
+            return "swapped"
     if any((a == "preserve") != (b == "preserve") for a, b in zip(assigned, expected, strict=True)):
         return "scope"
     return "direction"

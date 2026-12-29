@@ -106,3 +106,54 @@ def test_reversal_audit_perturbs_only_one_operation_at_a_time(trial, monkeypatch
         m.audit_reversals([sample, sample], head)
     with pytest.raises(ValueError, match="empty_contact"):
         m.audit_reversals([], head)
+
+
+@pytest.fixture
+def panel(trial, monkeypatch):
+    m, room, head = trial
+    import home_base_contact_targets as targets
+
+    chars = tuple(head.lookup)
+    peer = m.effects.EffectsHead(chars).eval()
+    vote(m, head, monkeypatch, ("preserve", "on"))
+    vote(m, peer, monkeypatch, ("preserve", "on"))
+    scope = tuple(m.effects.roles.RoleHead(chars).eval() for _ in range(3))
+    for model in scope:
+        monkeypatch.setattr(model, "predict", lambda rows: [(0.25,) * 4])
+    swap = Decision("write", (("北继电器", "open:1"),), ("南面板",))
+    return targets, room, (head, peer), scope, swap
+
+
+def test_exclusive_target_audit_keeps_direction_errors_separate(panel):
+    targets, room, heads, scope, swap = panel
+    example = (room, TEXT, RIGHT, swap)
+    result = targets.audit([example], heads, scope)
+    assert result["pairs"] == 1
+    for kind in ("any_swap", "both_swap", "unopposed"):
+        assert result[kind + "_detected"] == 1
+        assert result[kind + "_false_veto"] == 0
+    compare = targets.build(heads, scope)
+    assert not any(compare(room, TEXT, WRONG)[0].values())
+    with pytest.raises(ValueError, match="opposite_target"):
+        compare(room, TEXT, RIGHT, WRONG)
+    with pytest.raises(ValueError, match="duplicate_target"):
+        targets.audit([example, example], heads, scope)
+    with pytest.raises(ValueError, match="empty_target"):
+        targets.audit([], heads, scope)
+
+
+def test_exclusive_target_audit_requires_independent_evidence(panel, monkeypatch):
+    targets, room, heads, scope, swap = panel
+    with pytest.raises(ValueError, match="duplicate_contact"):
+        targets.build((heads[0], heads[0]), scope)
+    with pytest.raises(ValueError, match="repeated_contrast"):
+        targets.build(heads, scope[:1] * 3)
+    compare = targets.build(heads, scope)
+    with pytest.raises(ValueError, match="exclusive"):
+        compare(room, TEXT, Decision("stop"))
+    monkeypatch.setattr(scope[0], "predict", lambda rows: [(0.0, 1.0, 0.0, 0.0)])
+    (result,) = compare(room, TEXT, swap)
+    assert result == dict(any_swap=True, both_swap=True, unopposed=False)
+    vote(targets.contacts, heads[0], monkeypatch, ("off", "preserve"))
+    (result,) = compare(room, TEXT, RIGHT)
+    assert result == dict(any_swap=True, both_swap=False, unopposed=False)
