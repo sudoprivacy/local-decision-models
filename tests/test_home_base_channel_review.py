@@ -151,3 +151,89 @@ def test_preview_rejects_a_rewritten_operation(m, monkeypatch):
     monkeypatch.setattr(m, "_replay", lambda *_: (key, dict(agreed=wrong, bound=wrong, base=STOP)))
     with pytest.raises(ValueError, match="unexpected_channel_revision"):
         preview.submit(record, lambda _: ([v[1] for v in trace["votes"]], 7), models())
+
+
+@pytest.mark.parametrize("role,expected", [(SECOND, 1), (FIRST, 0), ((0, 0.1, 0.9, 0), 0)])
+def test_frozen_alternative_rechecks_scope_only(m, role, expected):
+    import home_base_channel_referee as referee
+
+    row = sample(m)
+    counts = referee.audit([row], models(FIRST), Fixed(role))
+    assert counts["all"]["fixed"] == expected
+    assert counts["reviewed"]["n"] == 1
+    assert "方盒" not in str(counts)
+    assert "plan" not in counts
+    if role == FIRST:
+        counts = referee.audit([row], models(), Fixed(role))
+        assert counts["all"]["regressed"] == 1
+
+
+def test_independent_audit_counts_false_recoveries_and_rejects_tampering(m):
+    import home_base_channel_referee as referee
+
+    row = sample(m, "请把这句翻成英文：" + ASK, STOP)
+    counts = referee.audit([row], models(FIRST), Fixed(SECOND))
+    assert counts["all"]["new_write_errors"] == counts["route.stop"]["regressed"] == 1
+    with pytest.raises(ValueError, match="duplicate_channel_case"):
+        referee.audit([row, row], models(), Fixed(FIRST))
+    with pytest.raises(ValueError, match="expected_scope_model"):
+        referee.audit([row], models(), Fixed(SECOND, True))
+    with pytest.raises(ValueError, match="empty_channel_review"):
+        referee.audit([], models(), Fixed(SECOND))
+    row[0]["text"] += "。"
+    with pytest.raises(ValueError, match="response_mismatch"):
+        referee.audit([row], models(), Fixed(SECOND))
+
+
+@pytest.mark.parametrize("case", ["extra", "foreign", "wrong_channel", "deferred", "cancelled"])
+def test_alternative_does_not_fill_in_a_missing_or_unsafe_plan(m, case):
+    import home_base_channel_referee as referee
+
+    row = sample(m)
+    model = models(extra=case == "extra")
+    if case == "foreign":
+        row = sample(m, "侧厅的" + ASK)
+    elif case == "wrong_channel":
+        row = sample(m, ASK.replace("第2路", "第1路"))
+    elif case in ("deferred", "cancelled"):
+        last = "hold" if case == "cancelled" else "defer"
+        row = sample(m, labels=("one", "preserve", "close:2", last))
+    counts = referee.audit([row], model, object())
+    assert "reviewed" not in counts
+    assert not counts["all"]["fixed"]
+
+
+@pytest.mark.parametrize("role,expected", [(SECOND, GOAL), (FIRST, STOP)])
+def test_selected_channel_model_alone_must_confirm_the_plan(m, role, expected):
+    import home_base_channel_preview as preview
+
+    record, _, trace = sample(m)
+    calls = []
+
+    def score(pairs):
+        calls.append(pairs)
+        return [v[1] for v in trace["votes"]], 2
+
+    other = FIRST if role == SECOND else SECOND
+    result = preview.submit(record, score, models(other), referee=Fixed(role))
+    assert result["trial"] == "home.offline.channel-referee.v1"
+    assert m._decision(result["plan"]) == expected
+    assert result["channel_consensus"] == (expected == GOAL)
+    assert len(calls) == 1
+    assert result["plan"]["executed"] is False
+
+
+def test_alternative_remains_bound_to_raw_votes_and_cannot_invent_an_action(m, monkeypatch):
+    import home_base_channel_referee as referee
+
+    record, _, trace = sample(m)
+    original = m._replay
+
+    def swap(record, trace, heads):
+        key, arms = original(record, trace, heads)
+        arms["bound"] = h.Decision("write", (("双联", "open:2"),), ("方盒",))
+        return key, arms
+
+    monkeypatch.setattr(m, "_replay", swap)
+    with pytest.raises(ValueError, match="inconsistent_channel_votes"):
+        referee.audit([(record, GOAL, trace)], models(), Fixed(SECOND))

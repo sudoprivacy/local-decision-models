@@ -553,6 +553,35 @@ def test_scope_package_rejects_mismatched_inputs_before_copy(scope_kit, fault):
     assert not dest.exists()
 
 
+def test_referee_checks_kit_and_weight_before_loading_9b(scope_kit, monkeypatch, tmp_path):
+    import home_base_channel_preview as preview
+    import home_base_channel_referee as ref
+
+    m, args, flags, heads = scope_kit
+    model, *_, kit = args
+    digest = m.build(*args, **flags, **heads)["digest"]
+    folder = tmp_path / "judge"
+    folder.mkdir()
+    files = heads["heads"]
+    binary = folder / "head.safetensors"
+    binary.write_bytes((files / "scope.safetensors").read_bytes())
+    meta = json.loads((files / "heads.json").read_bytes())["heads"]["scope"]
+    spec = m.encoded(dict(version=ref.VERSION, kit=digest, **meta))
+    (folder / "referee.json").write_bytes(spec)
+    monkeypatch.setattr(preview.trial, "runtime", lambda *_: pytest.fail("unexpected runtime load"))
+    pin = m.sha(spec)
+    assert not ref.load(folder, pin, digest).training
+    with pytest.raises(ValueError, match="incomplete_referee_binding"):
+        preview.load(model, kit, digest, referee=folder)
+    with pytest.raises(ValueError, match="referee_digest_mismatch"):
+        preview.load(model, kit, digest, referee=folder, referee_sha256="2" * 64)
+    with pytest.raises(ValueError, match="invalid_referee_manifest"):
+        ref.load(folder, pin, "5" * 64)
+    binary.write_bytes(b"replaced")
+    with pytest.raises(ValueError, match="checkpoint_mismatch"):
+        preview.load(model, kit, digest, referee=folder, referee_sha256=pin)
+
+
 def test_verified_channel_kit_cli(scope_kit, monkeypatch, tmp_path, capsys):
     import home_base_channel_preview as preview
 
