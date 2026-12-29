@@ -67,7 +67,7 @@ def submit(record, score, heads, *, referee=None):
     )
 
 
-def load(model, kit, digest, *, referee=None, referee_sha256=None):
+def load_runtime(model, kit, digest, *, referee=None, referee_sha256=None):
     if (referee is None) != (referee_sha256 is None):
         raise ValueError("incomplete_referee_binding")
     model, kit = Path(model), Path(kit)
@@ -81,6 +81,11 @@ def load(model, kit, digest, *, referee=None, referee_sha256=None):
     score = trial.runtime(model, kit / "adapter", receipt)
     if pack.verify(model, kit, digest, **_FLAGS) != info:
         raise ValueError("kit_changed_during_load")
+    return score, heads, head
+
+
+def load(model, kit, digest, *, referee=None, referee_sha256=None):
+    score, heads, head = load_runtime(model, kit, digest, referee=referee, referee_sha256=referee_sha256)
     return lambda record: submit(record, score, heads, referee=head)
 
 

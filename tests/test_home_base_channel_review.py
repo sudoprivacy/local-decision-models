@@ -237,3 +237,73 @@ def test_alternative_remains_bound_to_raw_votes_and_cannot_invent_an_action(m, m
     monkeypatch.setattr(m, "_replay", swap)
     with pytest.raises(ValueError, match="inconsistent_channel_votes"):
         referee.audit([(record, GOAL, trace)], models(), Fixed(SECOND))
+
+
+@pytest.mark.parametrize("where,change", [("", True), ("在小屋", False), ("去侧厅", False), ("在隔壁", True)])
+def test_room_context_preserves_every_user_token_and_registered_place(m, where, change):
+    from copy import deepcopy
+
+    import home_base_room_context as study
+
+    record, _, _ = sample(m, text=where + ASK)
+    source = deepcopy(record)
+    plain = study.questions(record, neutral=False)
+    adjusted = study.questions(record, neutral=True)
+    assert (plain != adjusted) is change
+    for before, after in zip(plain, adjusted, strict=True):
+        assert after["state"]["用户原话"] == where + ASK
+        assert after["state"]["房间"] == (study.ALIAS if change else record["room"])
+        assert before == after | {"state": after["state"] | {"房间": record["room"]}}
+    assert record == source
+
+
+@pytest.mark.parametrize("location", ["Ａ区", "a区", "A区"])
+def test_room_context_respects_normalized_names_and_collisions(m, location):
+    import home_base_room_context as study
+
+    record, _, _ = sample(m)
+    record["registered_rooms"].append("A区")
+    record["text"] = location + ASK
+    assert not study.implicit(record)
+    record["text"] = ASK
+    record["registered_scenes"] = [study.ALIAS]
+    assert not study.implicit(record)
+    with pytest.raises(ValueError, match="explicit_context_arm_required"):
+        study.questions(record, neutral=1)
+
+
+@pytest.mark.parametrize("foreign", [False, True])
+def test_context_study_runs_true_site_scope_checks_on_one_model_batch(m, foreign):
+    import home_base_room_context as study
+
+    record, _, trace = sample(m, text=("去侧厅" if foreign else "") + ASK)
+    calls = []
+
+    def score(pairs):
+        calls.append(pairs)
+        assert all(state["用户原话"] == record["text"] for state, question in pairs)
+        assert all(state["房间"] == ("小屋" if foreign else study.ALIAS) for state, question in pairs)
+        return [v[1] for v in trace["votes"]], 17
+
+    out = study.evaluate(record, score, models(), Fixed(SECOND), neutral=True)
+    assert out["choice"] == (
+        ["stop", [], []]
+        if foreign
+        else ["write", [dict(device="双联", operation="close", channel=2)], ["方盒"]]
+    )
+    assert len(calls) == 1 and out["changed"] is not foreign
+    assert "plan" not in out and "request_binding" not in out
+    assert "用户原话" not in str(out)
+
+
+def test_context_comparison_rejects_edited_model_state(m):
+    import home_base_room_context as study
+
+    row, _, trace = sample(m)
+
+    def score(pairs):
+        pairs[0][0]["房间"] = "other"
+        return [v[1] for v in trace["votes"]], 17
+
+    with pytest.raises(ValueError, match="modified_room_context"):
+        study.evaluate(row, score, models(), Fixed(SECOND), neutral=True)
