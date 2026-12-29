@@ -280,3 +280,132 @@ def test_exception_kit_rejects_altered_question_source(kit):
     with pytest.raises(ValueError, match="decision_code_changed"):
         m.build(*args, lamp_groups=True)
     assert not dest.exists()
+
+
+@pytest.fixture
+def scope_kit(kit, tmp_path):
+    import home_base_lamp_groups as groups
+    import home_base_scope_trial as app
+    from test_home_base_scope_trial import bundle
+
+    m, args = kit
+    turn = m._interface(True, True)
+    _, _, receipt, manifest, _ = args
+    metadata = json.loads(manifest.read_bytes())
+    metadata.update(
+        version=turn.VERSION,
+        joint_supervision=True,
+        lamp_groups_source=m.digest(Path(groups.__file__)),
+        turn_review_source=m.digest(Path(turn.__file__)),
+    )
+    manifest.write_bytes(m.encoded(metadata))
+    train = json.loads(receipt.read_bytes())
+    train["inputs"].update(schema=turn.VERSION, manifest_sha256=m.digest(manifest))
+    receipt.write_bytes(m.encoded(train))
+    heads = tmp_path / "heads"
+    heads.mkdir()
+    bundle(app, heads)
+    path = heads / "heads.json"
+    path.write_bytes(m.encoded(json.loads(path.read_bytes()) | {"adapter": train["candidate"]}))
+    (heads / "answers.json").write_bytes(b"do not distribute")
+    flags = dict(lamp_groups=True, turn_review=True, scope_trial=True)
+    return m, args, flags, dict(heads=heads, heads_sha256=m.digest(path))
+
+
+def test_standalone_scope_trial_uses_only_the_kit(scope_kit, tmp_path):
+    m, args, flags, heads = scope_kit
+    model, _, _, _, dest = args
+    report = m.build(*args, **flags, **heads)
+    assert report["format"] == m.SCOPE_KIT and report["trial"] == "home.offline.revision.v3"
+    assert report["heads_sha256"] == heads["heads_sha256"]
+    assert not (dest / "heads/answers.json").exists()
+    assert set(json.loads((dest / "receipt.json").read_bytes())) == {"candidate", "inputs", "schema"}
+    assert not (dest / "adapter/optimizer.pt").exists()
+    with pytest.raises(ValueError, match="kit_schema"):
+        m.verify(model, dest, report["digest"], lamp_groups=True, turn_review=True)
+    src, out = tmp_path / "questions", tmp_path / "results"
+    src.write_bytes(
+        m.encoded(
+            dict(
+                room="展区",
+                text="查询展灯是否开启",
+                snapshot={"devices": [dict(label="展灯", product_type=3, state={})]},
+            )
+        )
+    )
+    probe = """
+import sys
+sys.path[:0] = ['runtime/src', 'runtime/scripts']
+import home_base_scope_trial as app
+def load(model, adapter, receipt):
+    def score(rows):
+        room = app.roles.from_snapshot('展区', {'devices':[dict(label='展灯',product_type=3,state={})]})
+        queries = app.roles.turn.questions(room,'查询展灯是否开启')
+        assert rows == [(q['state'],q['question']) for q in queries]
+        return [[float(x == y) for x in q['codes']] for q,y in zip(queries,('read','status','observe'),strict=True)],18
+    return score
+app.runtime = load
+app.main()
+"""
+    cmd = [
+        sys.executable,
+        "-IB",
+        "-c",
+        probe,
+        "--model",
+        str(model),
+        "--adapter",
+        "adapter",
+        "--receipt",
+        "receipt.json",
+        "--input",
+        str(src),
+        "--output",
+        str(out),
+        "--input-sha256",
+        m.digest(src),
+        "--heads",
+        "heads",
+        "--heads-sha256",
+        report["heads_sha256"],
+    ]
+    run = subprocess.run(cmd, cwd=dest, capture_output=True)
+    assert run.returncode == 0, run.stderr
+    assert json.loads(run.stdout) == dict(proposals=1, device_commands=0, sha256=m.digest(out))
+    result = json.loads(out.read_bytes())
+    assert result["plan"]["steps"] == [{"device": "展灯", "operation": "status"}]
+    assert result["plan"]["executed"] is False and result["trial"] == report["trial"]
+    assert m.verify(model, dest, report["digest"], **flags) == report
+    (dest / "heads/revision.safetensors").write_bytes(b"changed")
+    with pytest.raises(ValueError, match="kit_payload_mismatch"):
+        m.verify(model, dest, report["digest"], **flags)
+
+
+@pytest.mark.parametrize(
+    "fault", ["flags", "weights", "no_heads", "bad_hash", "extra_heads", "joint", "missing"]
+)
+def test_scope_package_rejects_mismatched_inputs_before_copy(scope_kit, fault):
+    m, args, flags, heads = scope_kit
+    _, _, receipt, manifest, dest = args
+    if fault == "flags":
+        flags["turn_review"] = False
+    elif fault == "weights":
+        path = heads["heads"] / "heads.json"
+        path.write_bytes(m.encoded(json.loads(path.read_bytes()) | {"adapter": {}}))
+        heads.update(heads_sha256=m.digest(path))
+    elif fault == "no_heads":
+        heads.clear()
+    elif fault == "bad_hash":
+        heads.update(heads_sha256="0" * 64)
+    elif fault == "extra_heads":
+        flags["scope_trial"] = False
+    elif fault == "joint":
+        manifest.write_bytes(m.encoded(json.loads(manifest.read_bytes()) | {"joint_supervision": False}))
+        data = json.loads(receipt.read_bytes())
+        data["inputs"]["manifest_sha256"] = m.digest(manifest)
+        receipt.write_bytes(m.encoded(data))
+    elif fault == "missing":
+        (heads["heads"] / "omission.safetensors").unlink()
+    with pytest.raises((ValueError, OSError)):
+        m.build(*args, **flags, **heads)
+    assert not dest.exists()

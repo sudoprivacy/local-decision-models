@@ -304,6 +304,25 @@ PYTHONPATH="$KIT/runtime/src" python -B "$KIT/runtime/scripts/home_base_replay.p
 
 从构建端可信记录取 `KIT_SHA256`，在运行包内代码之前用可信仓库的工具验证。核查项包括基础模型配置、题目生成代码、Swift 插件、训练输入摘要与包内各文件。基础模型权重和 CUDA、Swift 环境不在包内，仍须独立核对来源和版本。离线包没有网页服务、设备连接或发布权限。
 
+### 带整句复核的离线包
+
+要复现上文第三版的整句建议，构建和核验时都要指定下列三个开关。使用联合训练的回执和与该适配器配套的三份本地权重。由可信来源分别提供权重清单、输入及构建完成后的包摘要。核验使用包外的可信代码。
+
+```bash
+python -B scripts/home_base_pack.py build --lamp-groups --turn-review --scope-trial \
+  --model "$MODEL" --adapter "$CHECKPOINT" --receipt "$RECEIPT" \
+  --manifest "$PRIVATE/frozen/manifest.json" --heads "$HEADS" \
+  --heads-sha256 "$HEADS_SHA256" --kit "$KIT"
+python -B scripts/home_base_pack.py verify --lamp-groups --turn-review --scope-trial \
+  --model "$MODEL" --kit "$KIT" --digest "$KIT_SHA256"
+PYTHONPATH="$KIT/runtime/src" python -B "$KIT/runtime/scripts/home_base_scope_trial.py" \
+  --model "$MODEL" --adapter "$KIT/adapter" --receipt "$KIT/receipt.json" \
+  --heads "$KIT/heads" --heads-sha256 "$HEADS_SHA256" \
+  --input "$INPUT" --input-sha256 "$INPUT_SHA256" --output "$OUTPUT"
+```
+
+包中固定了范围、改口和遗漏检查的权重及数值检查代码。每条输入只返回一份建议。单说「八成」「百分之八十」「半开」时，当前值域无法表达这些比例，程序会撤下操作建议，避免把调光简化成开灯。「八成，也就是 80%」可以沿用同一设备的显式百分比，两种数值必须一致。这项检查不会新增操作或替模型生成参数。输入和输出均应放在包外的私有目录，运行后可再次核验同一摘要。
+
 ## 验收顺序
 
 先核对协议目录，再冻结对照集，进行模型离线评分和完整程序回放。只有在未见房间的完整计划表现改善、已知误操作不反弹并排除新增危险行为后，才考虑影子验证。实控继续由原现场服务检查身份、权限、实时状态、人工恢复和执行回执。

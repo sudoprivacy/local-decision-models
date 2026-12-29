@@ -99,6 +99,33 @@ def test_untyped_values_never_match(m, value):
     assert not m.proposal_covered(ROOM, "灯甲亮度1%", dict(route="write", steps=[step], preserve=[]))
 
 
+@pytest.mark.parametrize(
+    "value", ["三成", "7 成半", "八成亮度", "百分之五十", "百分之70", "一半", "半开", "半亮"]
+)
+def test_spoken_goal_cannot_degrade_to_a_power_action(m, value):
+    decision = h.Decision("write", (("灯乙", "on"),), ("灯甲",))
+    assert not m.covered(ROOM, f"灯甲照旧，灯乙调到{value}", decision)
+    assert not m.covered(ROOM, f"灯乙调到{value}，灯甲照旧", decision)
+    assert not m.covered(
+        ROOM, f"灯甲亮度25%，帘甲开到{value}", h.Decision("write", (("灯甲", "brightness:25"),))
+    )
+
+
+def test_ratio_in_registered_name_is_not_a_value(m):
+    room = h.Room("展馆", (h.Device("八成亮", "scene"),))
+    assert m.covered(room, "运行八成亮", h.Decision("write", (("八成亮", "run"),)))
+
+
+@pytest.mark.parametrize("spoken", ["三成", "3成", "3 成"])
+def test_repeated_tenths_must_match_own_percentage(m, spoken):
+    action = h.Decision("write", (("灯甲", "brightness:30"), ("灯乙", "off")))
+    assert m.covered(ROOM, f"灯甲{spoken}，也就是30%，关掉灯乙", action)
+    assert not m.covered(ROOM, f"灯甲30%，灯乙{spoken}", action)
+    assert not m.covered(ROOM, f"灯甲{spoken}半，30%，关掉灯乙", action)
+    assert not m.covered(ROOM, f"灯甲{spoken}，灯乙关", action)
+    assert not m.covered(ROOM, "灯甲四成，30%，灯乙关", action)
+
+
 def test_end_to_end_withholds_the_entire_incomplete_proposal(m):
     import home_base_scope_trial as runner
 

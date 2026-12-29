@@ -9,6 +9,15 @@ from ldm import home_base as h
 # This is a coverage check, not another number parser. Unsupported forms
 # must not disappear just because they did not become an option for the 9B.
 _UNIT_END = re.compile(r"[%％]|(?<=\d)\s*(?:[kKKＫｋ]|开尔文)")
+# Spoken ratios are not yet typed choices. Never let a plain on/off vote
+# silently replace the requested magnitude. Device names are excluded below.
+_UNSUPPORTED_RATIO = re.compile(r"百分之|一半|半亮|半开")
+_TENTHS = re.compile(r"([零〇一二两三四五六七八九十半点.．\d]+)\s*成([半零〇一二两三四五六七八九十\d]*)")
+_PERCENT = (
+    {str(i): 10 * i for i in range(1, 11)}
+    | {k: 10 * i for i, k in enumerate("一二三四五六七八九十", 1)}
+    | {"两": 20}
+)
 _VALUE_KIND = {"brightness": ("lamp", "%"), "kelvin": ("lamp", "K"), "position": ("curtain", "%")}
 
 
@@ -20,7 +29,15 @@ def _sources(room, text):
     result = []
     for lo, hi, device in (*mentions, (len(text), len(text), None)):
         part = text[start:lo]
+        if _UNSUPPORTED_RATIO.search(part):
+            return None
         literals = list(h._UNIT.finditer(part))
+        # Only accept a repeated ratio when the SAME target also carries
+        # the equivalent, representable percent. Never add a numeric choice.
+        for match in _TENTHS.finditer(part):
+            pct = _PERCENT.get(match[1])
+            if match[2] or pct is None or not any(m[2] in ("%", "％") and int(m[1]) == pct for m in literals):
+                return None
         if {m.end() for m in literals} != {m.end() for m in _UNIT_END.finditer(part)}:
             return None
         for m in literals:

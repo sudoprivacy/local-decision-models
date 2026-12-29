@@ -28,6 +28,20 @@ SOURCES = (
     "scripts/home_base_replay.py",
 )
 KIT = "home.offline.eval.v1"
+SCOPE_KIT = "home.offline.scope-kit.v1"
+SCOPE_SOURCES = (
+    "scripts/home_base_grade.py",
+    "scripts/home_base_missing.py",
+    "scripts/home_base_active_roles.py",
+    "scripts/home_base_role_mentor.py",
+    "scripts/home_base_role_mentor_audit.py",
+    "scripts/home_base_role_numbers.py",
+    "scripts/home_base_role_replay.py",
+    "scripts/home_base_target_spans.py",
+    "scripts/home_base_span_replay.py",
+    "scripts/home_base_values.py",
+    "scripts/home_base_scope_trial.py",
+)
 GROUP_SOURCES = SOURCES + (
     "scripts/home_base_prepare.py",
     "scripts/home_base_score.py",
@@ -40,15 +54,19 @@ def _write(path, data):
         stream.write(data)
 
 
-def _sources(lamp_groups, turn_review):
+def _sources(lamp_groups, turn_review, scope_trial=False):
+    if type(scope_trial) is not bool or (
+        scope_trial and (lamp_groups is not True or turn_review is not True)
+    ):
+        raise ValueError("whole_turn_required")
     if turn_review:
-        return GROUP_SOURCES + ("scripts/home_base_turn.py",)
+        return GROUP_SOURCES + ("scripts/home_base_turn.py",) + (SCOPE_SOURCES if scope_trial else ())
     return GROUP_SOURCES if lamp_groups else SOURCES
 
 
-def _payload(adapter, weights, *, lamp_groups=False, turn_review=False):
+def _payload(adapter, weights, *, lamp_groups=False, turn_review=False, scope_trial=False):
     # Replay enforces that every private input lives outside its code root.
-    sources = {"runtime/" + k: ROOT / k for k in _sources(lamp_groups, turn_review)}
+    sources = {"runtime/" + k: ROOT / k for k in _sources(lamp_groups, turn_review, scope_trial)}
     if any(
         src.is_symlink() or not src.is_file() or not src.resolve().is_relative_to(ROOT)
         for src in sources.values()
@@ -66,7 +84,36 @@ def _config(model):
     return sha(raw)
 
 
-def build(model, adapter, receipt, manifest, output, *, lamp_groups=False, turn_review=False):
+def _heads(directory, expected, weights):
+    # Load only the private tensor files named by the pinned, canonical head manifest.
+    # Compare against its declared checksums again while copying, not a fresh file scan.
+    import home_base_scope_trial as trial
+
+    trial.load_heads(directory, expected, weights)
+    data = (directory / "heads.json").read_bytes()
+    if sha(data) != expected:
+        raise ValueError("trial_manifest_mismatch")
+    info = json.loads(data)
+    return {"heads/heads.json": expected} | {
+        f"heads/{name}.safetensors": info["heads"][name]["ckpt"] for name in trial.HEADS
+    }
+
+
+def build(
+    model,
+    adapter,
+    receipt,
+    manifest,
+    output,
+    *,
+    lamp_groups=False,
+    turn_review=False,
+    scope_trial=False,
+    heads=None,
+    heads_sha256=None,
+):
+    if output.is_symlink():
+        raise ValueError("invalid_kit_path")
     model, adapter, receipt, manifest, output = [
         private_path(p).resolve() for p in (model, adapter, receipt, manifest, output)
     ]
@@ -79,7 +126,20 @@ def build(model, adapter, receipt, manifest, output, *, lamp_groups=False, turn_
     check_schema(record, lamp_groups=lamp_groups, turn_review=turn_review)
     inputs = record["inputs"]
     weights = checked_adapter(adapter, record)
-    paths, hashes = _payload(adapter, weights, lamp_groups=lamp_groups, turn_review=turn_review)
+    paths, hashes = _payload(
+        adapter, weights, lamp_groups=lamp_groups, turn_review=turn_review, scope_trial=scope_trial
+    )
+    if scope_trial:
+        if heads is None or heads_sha256 is None or design.get("joint_supervision") is not True:
+            raise ValueError("joint_heads_required")
+        heads = private_path(Path(heads))
+        if output.is_relative_to(heads.resolve()):
+            raise ValueError("new_private_output_required")
+        head_hashes = _heads(heads, heads_sha256, weights)
+        paths.update({key: heads / Path(key).name for key in head_hashes})
+        hashes.update(head_hashes)
+    elif heads is not None or heads_sha256 is not None:
+        raise ValueError("unexpected_heads")
     base = _config(model)
     if (
         design["source"] != hashes["runtime/src/ldm/home_base.py"]
@@ -110,26 +170,35 @@ def build(model, adapter, receipt, manifest, output, *, lamp_groups=False, turn_
         if digest(dest) != hashes[key]:
             raise ValueError("incomplete_copy")
     metadata = {"candidate": weights}
+    trial_marker = {}
     if lamp_groups:
         metadata["schema"] = interface.VERSION
+    if scope_trial:
+        import home_base_scope_trial as trial
+
+        trial_marker = {"trial": trial.TRIAL}
+        metadata["inputs"] = {"schema": interface.VERSION, "model_config_sha256": base}
     payload = encoded(metadata)
     _write(output / "receipt.json", payload)
     hashes["receipt.json"] = sha(payload)
     kit = encoded(
         dict(
-            format=KIT,
+            format=SCOPE_KIT if scope_trial else KIT,
             schema=interface.VERSION,
             mode="advice",
             source_manifest=sha(raw),
             model_config=base,
             files=hashes,
+            **trial_marker,
         )
     )
     _write(output / "kit.json", kit)
-    return verify(model, output, sha(kit), lamp_groups=lamp_groups, turn_review=turn_review)
+    return verify(
+        model, output, sha(kit), lamp_groups=lamp_groups, turn_review=turn_review, scope_trial=scope_trial
+    )
 
 
-def verify(model, output, expected, *, lamp_groups=False, turn_review=False):
+def verify(model, output, expected, *, lamp_groups=False, turn_review=False, scope_trial=False):
     private_path(model)
     private_path(output)
     if output.is_symlink() or (output / "kit.json").is_symlink():
@@ -139,10 +208,16 @@ def verify(model, output, expected, *, lamp_groups=False, turn_review=False):
         raise ValueError("kit_digest_mismatch")
     meta = json.loads(raw)
     interface = _interface(lamp_groups, turn_review)
-    sources = _sources(lamp_groups, turn_review)
+    sources = _sources(lamp_groups, turn_review, scope_trial)
     names = {"runtime/" + k for k in sources} | {"adapter/" + f for f in FILES} | {"receipt.json"}
+    if scope_trial:
+        import home_base_scope_trial as trial
+
+        if meta.get("trial") != trial.TRIAL:
+            raise ValueError("kit_trial_mismatch")
+        names |= {"heads/heads.json"} | {f"heads/{n}.safetensors" for n in trial.HEADS}
     if (
-        meta["format"] != KIT
+        meta["format"] != (SCOPE_KIT if scope_trial else KIT)
         or meta["schema"] != interface.VERSION
         or meta["mode"] != "advice"
         or meta["model_config"] != _config(model)
@@ -159,8 +234,20 @@ def verify(model, output, expected, *, lamp_groups=False, turn_review=False):
         raise ValueError("kit_payload_mismatch")
     receipt = json.loads((output / "receipt.json").read_bytes())
     check_schema(receipt, lamp_groups=lamp_groups, turn_review=turn_review)
-    checked_adapter(output / "adapter", receipt)
-    return {"format": KIT, "digest": expected, "mode": "advice", "files": len(actual)}
+    weights = checked_adapter(output / "adapter", receipt)
+    result = {"format": meta["format"], "digest": expected, "mode": "advice", "files": len(actual)}
+    if scope_trial:
+        if receipt.get("inputs") != {
+            "schema": interface.VERSION,
+            "model_config_sha256": meta["model_config"],
+        }:
+            raise ValueError("inconsistent_training_artifacts")
+        head_digest = meta["files"]["heads/heads.json"]
+        head_files = _heads(output / "heads", head_digest, weights)
+        if any(meta["files"][k] != v for k, v in head_files.items()):
+            raise ValueError("kit_head_mismatch")
+        result.update(heads_sha256=head_digest, trial=trial.TRIAL)
+    return result
 
 
 def main():
@@ -173,6 +260,9 @@ def main():
         p.add_argument("--kit", type=Path, required=True)
         p.add_argument("--lamp-groups", action="store_true")
         p.add_argument("--turn-review", action="store_true")
+        p.add_argument("--scope-trial", action="store_true")
+    make.add_argument("--heads", type=Path)
+    make.add_argument("--heads-sha256")
     for name in ("adapter", "receipt", "manifest"):
         make.add_argument("--" + name, type=Path, required=True)
     check.add_argument("--digest", required=True)
@@ -187,10 +277,18 @@ def main():
                 args.kit,
                 lamp_groups=args.lamp_groups,
                 turn_review=args.turn_review,
+                scope_trial=args.scope_trial,
+                heads=args.heads,
+                heads_sha256=args.heads_sha256,
             )
             if args.command == "build"
             else verify(
-                args.model, args.kit, args.digest, lamp_groups=args.lamp_groups, turn_review=args.turn_review
+                args.model,
+                args.kit,
+                args.digest,
+                lamp_groups=args.lamp_groups,
+                turn_review=args.turn_review,
+                scope_trial=args.scope_trial,
             )
         )
         print(json.dumps(result))
