@@ -325,6 +325,25 @@ PYTHONPATH=src python -B scripts/home_base_catalog_rehearsal.py \
 
 一条请求分别从两盏全关、只开第一盏、只开第二盏、两盏全开开始。只模拟灯具，完整房间目录仍参与请求校验。按登记顺序分配模拟编号，不用原话顺序猜测编号。用 9B 计划组装本机回环网关请求，用复核意见独立计算期望读数，逐灯核对电源、亮度、色温和恢复。关着的灯不能为了调光而自行打开，也不会只执行其余动作。输出中 `agreement` 按原始请求计，`mock_changed`、`two_changed`、`already_at_goal` 和 `withheld` 按初态计，`mock_packets` 包含恢复。模拟网关接受整包变更，现场接口仍要按下一节单独验收。
 
+#### 区分方位参照和额外操作对象
+
+同一件电器既能标明灯的位置，也能是要求操作的对象。训练时用 `home_base_target_spans.encode` 将已登记名称压成设备类型，私有标注用原文字符的左闭右开区间。只作方位参照的词标为 `CONTEXT`，还要操作的未登记目标标为 `EXTRA`。一句话可以同时有两类。需保留只描述方位、要求操作额外设备、两者同时出现、修改前一项、整组量词等独立测试组。
+
+`home_base_span_continue.continue_fit(parent, previous, additions, seed=..., steps=..., size=..., seconds=...)` 从已核验的本地检查模型继续训练。两份数据均为训练样本。每批取一半旧样本，奇数批量时新增样本多一条。新字向量从原未知字向量开始更新。只在原模型判对的旧样本字符上约束新旧分布接近，标注损失仍覆盖所有非填充位置。使用单线程 CPU，在外层限制内存、时间和进程优先级。用 `home_base_span_replay.serialize` 保存独立权重和训练摘要，原模型不变。
+
+**离线验收**　在 Git 外冻结整个目录和 `audit.json` 的 SHA-256。清单中的 `format` 为 `home.catalog.omission.audit.v1`，`review` 为 `home.shadow.dual_lamp.targets.v1`。另需以下字段。
+
+- `adapter` 是该批 9B 的适配器文件摘要表，`heads` 是同目录 `heads/heads.json` 的摘要。沿用原离线包的范围、改口和数值检查。
+- `detectors` 的 `baseline`、`candidate` 是替换原遗漏检查的两个对照版本，`first`、`second` 是两组共用的补充检查。每项含 `design`、`ckpt`、`chars`，各读同名的 `.safetensors`。仅当两份补充检查都认定同一个原文区间是额外目标时，才追加拦截。
+- `streams` 里存四个同名 JSONL 文件的摘要。按行对齐原始请求 `inputs`、9B 的 `score_batch` 完整结果 `scores`、独立复核 `reviews` 及评测预期 `expectations`。评测预期每行含 `request_binding` 和 `expected`。后者按两盏灯各列 `op` 和 `value`，或用 `null` 仅检查不能立刻写入。不得把预期或评测结果交给任一模型。
+
+```bash
+PYTHONPATH=src python -B scripts/home_base_pair_audit.py \
+  --root "$PRIVATE/paired" --digest "$AUDIT_SHA256" --rehearse
+```
+
+工具重建整组评分问题并核对完整分数和首选项。两版共用同一份原始分数。输出的 `student` 包括本地检查，`joint` 还要求与独立复核完全一致。两项分别报告新增正确、丢失正确和错误写入建议。默认只验分。加上 `--rehearse` 时，只有整批复核齐全、候选联合计划没有错误写入建议、没有丢掉原来答对的计划，才继续做四种初态的模拟回放。此项检查不证明硬件可用，也不授予执行权限。
+
 #### 用原版插件和执行程序复测开关
 
 上面的模拟网关可以在同一包里接受调光和关灯。办公室 0.3.135 的电源批量接口只接收开关。要确认计划能否经这个接口执行，在单独进程中运行 `tests/office_power_native.py`。它默认不参加常规测试。只复用已发行的源码和固定合成夹具，不能连接办公室。不能据此推断当前办公室安装了哪个版本。
