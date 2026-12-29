@@ -755,6 +755,28 @@ PYTHONPATH=src python -B scripts/home_base_effects_replay.py \
 
 分别报告原始模型、共同草案、旧版和候选版的完整正确数、正确操作、错误操作、触碰保留对象及八句全对的组数。另列候选相对旧版新增通过及退步的请求。定位错误可用 `compare(record, trace)` 读取单句的四份判断和两边原因，记录只留在私有目录。没有实际发送命令，不能据此认为某个房间已经能由员工网页控制。
 
+## 从一句原话得到一份复核后的离线计划
+
+实验入口 `scripts/home_base_reviewed_preview.py` 在本机接收一个房间、登记的房间名、可选场景名、设备快照和原话。与前面的初版接口相比，它还对整句话单独提问，2 至 4 个问题在同一批次提交。后续复核复用这批分数。整个流程只调用一次 9B 评分器，底层计算次数由推理引擎决定。
+
+使用固定的运行代码及本地基座。先独立核实训练来源及各份权重，再在私有目录中打包。每个制品的摘要应由可信的交付记录提供。
+
+```python
+from home_base_review_kit import local, pack
+
+# 训练端把已核对的复核模型导出为私有字节串。
+raw = pack(receipt, heads=heads, referee=referee, original_place=original_place,
+           paired_place=paired_place, scope=scope, power=power)
+
+# 评测端单独取得预先固定的摘要，加载一次后可反复提交原话。
+preview = local(model_dir, adapter_dir, receipt, raw, pinned_review_sha256)
+result = preview(room_export)
+```
+
+`home_base_review_kit` 把 14 份本地复核权重和词表放进一个 safetensors 文件，绑定接口版本、适配器配置、适配器权重和评分头摘要。读入时逐层核对结构、数据类型和有限值。它不包含 9B 基座、运行代码或现场凭据。验证摘要只能核对文件一致性，基座和运行代码仍由试验清单固定。
+
+预览输出包含原始记录摘要 `record`、本地复核耗时 `review_ms` 和唯一一份 `plan`。计时字段 `plan.inference_ms` 仅覆盖模型评分。整份输入、评分或绑定变化会使请求失败。复核结果只能保留共同草案或整体停止。共同草案若从停止状态恢复单个动作，必须能从原始分数还原这个动作和另一个保持项。输出不附带被否决的计划或模型分数。`mentor` 只表示需要交接，未调用老师或创建预约。所有结果均为 `mode=advice`、`executed=false`，本入口没有发令接口。
+
 ## 验收顺序
 
 先核对协议目录，再冻结对照集，进行模型离线评分和完整程序回放。只有在未见房间的完整计划表现改善、已知误操作不反弹并排除新增危险行为后，才考虑影子验证。实控继续由原现场服务检查身份、权限、实时状态、人工恢复和执行回执。
