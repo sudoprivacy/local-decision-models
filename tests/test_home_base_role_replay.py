@@ -91,6 +91,32 @@ def test_explicit_task_count_is_separate_from_contact_address(count):
     assert reason(TEXT + count + "都办，另外开第2路") == "channel_conflict"
 
 
+@pytest.mark.parametrize("clause", ["，两次动作都需要", "；２ 次操作均需要", "。二次操作一并取消"])
+def test_two_actions_in_a_separate_clause_do_not_add_a_channel(clause):
+    # This only verifies addressing. The model still decides whether to cancel.
+    assert reason(TEXT + clause) is None
+    assert reason(TEXT + clause + "，还有第2路") == "channel_conflict"
+    wrong = h.Decision("write", ((A.name, "open:2"), (B.name, "close:2")))
+    assert reason(TEXT + clause, wrong) == "channel_conflict"
+
+
+@pytest.mark.parametrize(
+    "suffix",
+    [
+        "、2",
+        "，第2路",
+        "，2次",
+        "，两次动作",
+        "，两次操作间隔三秒",
+        "，2/3",
+        "，两路都需要",
+        "，3次动作都需要",
+    ],
+)
+def test_additional_channels_and_repeat_counts_are_not_task_counts(suffix):
+    assert reason(TEXT + suffix) == "channel_conflict"
+
+
 def test_every_channel_assignment_checked_in_both_mention_orders():
     for a in A.channels:
         for b in B.channels:

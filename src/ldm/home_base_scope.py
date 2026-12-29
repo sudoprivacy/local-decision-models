@@ -75,7 +75,11 @@ def _paired_channels(room, text, plan):
         # Exclude malformed suffixes and abbreviated lists such as 通道1/2.
         rest = local[token.end() :].lstrip()
         # A separate clause counting tasks does not enumerate channels.
-        count = re.match(r"[,;。]\s*(?:第\s*)?(?:\d+|[一二两三四五六]+)\s*[件项]", rest)
+        count = re.match(
+            r"[,;。]\s*(?:(?:第\s*)?(?:\d+|[一二两三四五六]+)\s*[件项]"
+            r"|[2两二]\s*次\s*(?:动作|操作)\s*(?=都|均|全|一并))",
+            rest,
+        )
         if not count and re.match(r"(?:[.,、和及至到/+-]\s*)?(?:第\s*)?" + _NUMBER, rest):
             return False
     return True
