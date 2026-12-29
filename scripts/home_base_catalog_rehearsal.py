@@ -46,6 +46,11 @@ def rehearse_pair(room, text, proposal, review, *, version, registered_rooms=(),
     )
     if review["raw"] is None:
         raise ValueError("missing_pair_review")
+    return _exercise(room, text, proposal, student, teacher)
+
+
+def _exercise(room, text, proposal, student, teacher):
+    """Exercise only exact matches already checked against the catalog."""
     agree = student is not None and student == teacher
     pair = room_pair(room, text)
     lamps = [device.name for device in room.devices if device.kind == "lamp"]
@@ -89,16 +94,21 @@ def rehearse_pair(room, text, proposal, review, *, version, registered_rooms=(),
     )
 
 
-def run_batch(inputs, proposals, reviews, *, version):
+def validated_batch(inputs, proposals, reviews, *, version, place=False):
     """Validate all three streams before opening the first local test socket."""
     method = reviewer(version)
-    batch = list(_trial_rows(inputs, proposals, reviews))
+    batch = list(_trial_rows(inputs, proposals, reviews, place=place))
     seen = set()
     for room, text, plan, review, names in batch:
         _opinions(room, text, plan, review, method, names)
         if review["request_binding"] in seen or review["raw"] is None:
             raise ValueError("missing_or_repeated_pair")
         seen.add(review["request_binding"])
+    return batch
+
+
+def run_batch(inputs, proposals, reviews, *, version, place=False):
+    batch = validated_batch(inputs, proposals, reviews, version=version, place=place)
     counts = Counter()
     for room, text, plan, review, names in batch:
         counts.update(rehearse_pair(room, text, plan, review, version=version, registered_rooms=names))
@@ -108,6 +118,7 @@ def run_batch(inputs, proposals, reviews, *, version):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--version", choices=VERSIONS, required=True)
+    parser.add_argument("--place", action="store_true", help="Require bound location-checked 9B receipts.")
     for name in ("inputs", "proposals", "reviews"):
         parser.add_argument("--" + name, required=True, nargs=2, metavar=("PRIVATE_JSONL", "EXPECTED_SHA256"))
     args = parser.parse_args()

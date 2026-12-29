@@ -52,6 +52,23 @@ def _cases():
         for key in ("INPUTS", "PROPOSALS", "REVIEWS")
     ]
     version = os.environ.get("LDM_COUNTED_REVIEW")
+    if "LDM_PLACE_PAIR_REVIEW" in os.environ:
+        from home_base_catalog_rehearsal import validated_batch
+        from home_base_pair_shadow import archive
+        from home_base_pair_verdict import digest
+
+        if version is not None or any(k.startswith("LDM_CONFIRMATION_") for k in os.environ):
+            raise ValueError("incompatible_review_modes")
+        method = os.environ["LDM_PLACE_PAIR_REVIEW"]
+        for room, text, plan, review, names in validated_batch(*sources, version=method, place=True):
+            # Synthetic correlation only. Never present a stored shadow vote as a field receipt.
+            key = digest(["fixture", method, review["request_binding"]])[:32]
+            peer = archive(
+                text, key, review["question_sha256"], review["raw"], review["elapsed_ms"], version=method
+            )
+            case = project(room, text, plan, peer["request"], peer["reply"], registered_rooms=names)
+            yield case, text, plan["inference_ms"], key
+        return
     if any(name.startswith("LDM_CONFIRMATION_") for name in os.environ):
         from hashlib import sha256
 

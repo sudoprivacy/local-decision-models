@@ -213,9 +213,48 @@ def _rows(path, expected):
     return [json.loads(line, object_pairs_hook=_unique) for line in rows]
 
 
-def _trial_rows(inputs, proposals, reviews, *, counted=False):
+def _place_plan(source, trial):
+    """Check the room and location envelope before parsing the two independent opinions."""
+    from math import isfinite
+
+    from home_base_prepare import encoded
+
+    fields = {"trial", "record", "location_checked", "location_withheld", "location_ms", "plan"}
+    names = source.get("registered_rooms")
+    if (
+        type(names) is not list
+        or source["room"] not in names
+        or type(trial) is not dict
+        or set(trial) != fields
+        or trial["trial"] != "home.offline.place-preview.v1"
+        or trial["record"] != sha(encoded(source))
+        or type(trial["location_checked"]) is not bool
+        or type(trial["location_withheld"]) is not bool
+        or type(trial["location_ms"]) not in (int, float)
+        or not isfinite(trial["location_ms"])
+        or trial["location_ms"] < 0
+        or type(trial["plan"]) is not dict
+    ):
+        raise ValueError("invalid_place_replay")
+    plan = trial["plan"]
+    route = plan.get("route")
+    checked = trial["location_checked"]
+    withheld = trial["location_withheld"]
+    if (
+        route not in ("write", "read", "stop", "mentor")
+        or checked != (route in ("read", "write") or withheld)
+        or (withheld and route != "stop")
+        or (not checked and trial["location_ms"] != 0)
+    ):
+        raise ValueError("inconsistent_place_replay")
+    return plan
+
+
+def _trial_rows(inputs, proposals, reviews, *, counted=False, place=False):
     from home_base_scope_trial import COUNTED_TRIAL, TRIAL, VERSION
 
+    if type(place) is not bool or (place and counted):
+        raise ValueError("invalid_place_mode")
     streams = [_rows(*spec) for spec in (inputs, proposals, reviews)]
     if len({len(rows) for rows in streams}) != 1:
         raise ValueError("incomplete_batch")
@@ -243,7 +282,7 @@ def _trial_rows(inputs, proposals, reviews, *, counted=False):
                 and (type(source["registered_rooms"]) is not list or not source["registered_rooms"])
             )
             or type(trial) is not dict
-            or trial.get("trial") not in ((COUNTED_TRIAL,) if counted else (VERSION, TRIAL))
+            or (not place and trial.get("trial") not in ((COUNTED_TRIAL,) if counted else (VERSION, TRIAL)))
             or "plan" not in trial
             or type(peer) is not dict
         ):
@@ -258,7 +297,8 @@ def _trial_rows(inputs, proposals, reviews, *, counted=False):
             or (trial["plan"].get("route") == "write" and not trial["scope_checked"])
         ):
             raise ValueError("missing_counted_checks")
-        yield room, source["text"], trial["plan"], peer, tuple(source.get("registered_rooms", ()))
+        plan = _place_plan(source, trial) if place else trial["plan"]
+        yield room, source["text"], plan, peer, tuple(source.get("registered_rooms", ()))
 
 
 def paired_rows(inputs, proposals, reviews, *, counted_review=None):

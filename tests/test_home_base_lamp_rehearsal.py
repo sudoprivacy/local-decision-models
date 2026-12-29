@@ -788,3 +788,145 @@ def test_confirmation_batch_checks_last_row_before_first_use(m, tmp_path, fault)
     else:
         with pytest.raises(ValueError):
             next(it)
+
+
+@pytest.mark.parametrize("route", ["stop", "mentor", "write", "blocked"])
+def test_location_aware_catalog_review_in_all_power_states(m, tmp_path, route):
+    from home_base_catalog_rehearsal import run_batch
+    from home_base_pair_inventory import VERSION, question
+    from home_base_pair_verdict import digest, room_pair
+    from home_base_prepare import encoded
+
+    room, text, plan, _, _ = _light_pair()
+    source = dict(
+        room=room.name,
+        text=text,
+        registered_rooms=[room.name],
+        snapshot={"devices": [dict(label=d.name, product_type=3, state={}) for d in room.devices]},
+    )
+    if route != "write":
+        plan.update(route="stop" if route == "blocked" else route, steps=[], preserve=[])
+    check = route in ("blocked", "write")
+    trial = dict(
+        trial="home.offline.place-preview.v1",
+        record=m.sha(encoded(source)),
+        location_ms=2 if check else 0,
+        location_checked=check,
+        location_withheld=route == "blocked",
+        plan=plan,
+    )
+    vote = {
+        "用途": "操作",
+        "范围": "本房两灯",
+        "约束": "独立",
+        "灯带1": "打开",
+        "灯带2": "保留",
+        "本次立即操作的灯": "灯带1",
+    }
+    opinion = dict(
+        question_sha256=digest(question(text, room_pair(room, text))),
+        request_binding=plan["request_binding"],
+        raw=json.dumps(vote, ensure_ascii=False),
+        elapsed_ms=45,
+    )
+    parts = []
+    for i, doc in enumerate([source, trial, opinion]):
+        path = tmp_path / str(i)
+        buf = encoded(doc) + b"\n"
+        path.write_bytes(buf)
+        parts.append((path, m.sha(buf)))
+    with pytest.raises(ValueError, match="invalid_batch_row"):
+        run_batch(*parts, version=VERSION)
+    summary = run_batch(*parts, version=VERSION, place=True)["counts"]
+    assert summary["configurations"] == 4 and summary["physical_commands_sent"] == 0
+    assert summary["mock_packets"] == (4 if route == "write" else 0)
+    assert summary["withheld"] == (0 if route == "write" else 4)
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        {"location_checked": False},
+        {"location_checked": 1},
+        {"location_withheld": True},
+        {"record": "0" * 64},
+        {"location_ms": float("inf")},
+        {"location_ms": True},
+        {"trial": "home.offline.revision.v3"},
+        {"plan": {"route": "stop"}},
+        {"plan": {"route": "mentor"}, "location_checked": False},
+    ],
+)
+def test_location_receipt_integrity(m, fault):
+    from home_base_prepare import encoded
+
+    source = dict(room="试验厅", registered_rooms=["试验厅"])
+    trial = dict(
+        trial="home.offline.place-preview.v1",
+        record=m.sha(encoded(source)),
+        location_ms=1,
+        location_checked=True,
+        location_withheld=False,
+        plan=dict(route="write"),
+    )
+    with pytest.raises(ValueError, match="place_replay"):
+        m._place_plan(source, trial | fault)
+    with pytest.raises(ValueError, match="invalid_place_mode"):
+        next(m._trial_rows(None, None, None, place=True, counted=True))
+
+
+def test_local_effects_replay_follows_verified_plan_only(m, tmp_path):
+    import home_base_effects_replay as replay
+    import home_base_final_effects as e
+    from home_base_prepare import encoded
+
+    room, text, plan, _, _ = _light_pair()
+    source = dict(
+        room=room.name,
+        text=text,
+        registered_rooms=[room.name],
+        snapshot={"devices": [dict(label=d.name, product_type=3, state={}) for d in room.devices]},
+    )
+    key = m.sha(encoded(source))
+    trial = dict(
+        trial="home.offline.place-preview.v1",
+        record=key,
+        location_checked=True,
+        location_withheld=False,
+        location_ms=1,
+        plan=plan,
+    )
+
+    def scored(op):
+        indexes = e.labels(e.power.PAIRS.index((op, "preserve")))
+        sizes = (e.power.COUNT, e.EACH, e.EACH)
+        return [key, [[int(i == k) for i in range(n)] for k, n in zip(indexes, sizes, strict=True)]]
+
+    for op in ("on", "off"):
+        parts = []
+        for idx, item in enumerate([source, trial, scored(op)]):
+            path = tmp_path / str(idx)
+            b = encoded(item) + b"\n"
+            path.write_bytes(b)
+            parts.append((path, m.sha(b)))
+        result = replay.run_batch(*parts)["counts"]
+        assert result["configurations"] == 4 and result["physical_commands_sent"] == 0
+        assert result["mock_packets"] == (4 if op == "on" else 0)
+        assert result["already_at_goal"] == (2 if op == "on" else 0)
+        assert result["withheld"] == (0 if op == "on" else 4)
+
+    with pytest.raises(ValueError, match="invalid_local_ballot"):
+        replay.check(source, trial, ["wrong_record", scored("on")[1]])
+    trial["location_withheld"] = True
+    with pytest.raises(ValueError, match="inconsistent_place_replay"):
+        replay.check(source, trial, scored("on"))
+    trial["plan"].update(route="stop", steps=[], preserve=[])
+    _, _, _, student, witness = replay.check(source, trial, scored("on"))
+    assert student is None and witness is not None
+    repeated = []
+    for path, _ in parts:
+        b = path.read_bytes() * 2
+        path.write_bytes(b)
+        repeated.append((path, m.sha(b)))
+    with pytest.raises(ValueError, match="duplicate_effects_replay"):
+        replay.run_batch(*repeated)
