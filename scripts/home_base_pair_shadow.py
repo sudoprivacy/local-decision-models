@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
-from home_base_pair_verdict import VERSION, digest, parse, question
+from home_base_pair_verdict import VERSION, digest, parse, question, room_pair
 
+from ldm import home_base as home
 from ldm.mentor.nine_wire import LAMPS, synthetic_room
 
+_FIXTURE = home.Room("双灯模拟", tuple(home.Device(n, "lamp") for n in LAMPS))
+REVISION_VERSION = "home.shadow.dual_lamp.revision.v1"
+VERSIONS = (VERSION, REVISION_VERSION)
 
-def _request(text, names, request_id):
+
+def _request(text, names, request_id, revision):
     if (
         type(request_id) is not str
         or len(request_id) != 32
@@ -21,27 +26,27 @@ def _request(text, names, request_id):
         ]
         for x in frame
     }
-    if set(names) != {n for n in LAMPS if n in text}:
+    if set(names) != set(room_pair(_FIXTURE, text)):
         raise ValueError("invalid_shadow_names")
     return dict(
-        schema=VERSION,
+        schema=REVISION_VERSION if revision else VERSION,
         request_id=request_id,
         text=text,
         lamps=lamps,
-        question_sha256=digest(question(text, tuple(names))),
+        question_sha256=digest(question(text, tuple(names), revision=revision)),
     )
 
 
-def archive(text, request_id, question_sha256, raw, elapsed_ms):
+def archive(text, request_id, question_sha256, raw, elapsed_ms, *, revision=False):
     """Correlate a model answer to the exact question. Missing output stays missing."""
     if type(text) is not str:
         raise ValueError("invalid_shadow_text")
-    names = tuple(k for k in LAMPS if k in text)
-    req = _request(text, names, request_id)
+    names = room_pair(_FIXTURE, text)
+    req = _request(text, names, request_id, revision)
     if question_sha256 != req["question_sha256"]:
         raise ValueError("wrong_shadow_question")
     reply = dict(
-        schema=VERSION,
+        schema=req["schema"],
         request_id=request_id,
         executed=False,
         raw=raw,
@@ -57,13 +62,13 @@ def opinion(text, names, request, reply):
     """Reject relabelled trials and parse the original response again on every replay."""
     if type(request) is not dict or type(reply) is not dict:
         raise ValueError("invalid_shadow_record")
-    expected = _request(text, names, request.get("request_id"))
+    expected = _request(text, names, request.get("request_id"), request.get("schema") == REVISION_VERSION)
     # Pin the canonical fixture serialization too. Bool and int must remain distinct.
     if (
         request != expected
         or digest(request["lamps"]) != digest(expected["lamps"])
         or set(reply) != {"schema", "request_id", "executed", "raw", "elapsed_ms", "source", "binding"}
-        or reply["schema"] != VERSION
+        or reply["schema"] != expected["schema"]
         or reply["request_id"] != request["request_id"]
         or reply["source"] != "offline_local_teacher"
         or reply["executed"] is not False

@@ -200,6 +200,19 @@ def paired_rows(inputs, proposals, reviews):
     streams = [_rows(*spec) for spec in (inputs, proposals, reviews)]
     if len({len(rows) for rows in streams}) != 1:
         raise ValueError("incomplete_batch")
+    if (
+        len(
+            {
+                peer["request"].get("schema")
+                for peer in streams[2]
+                if type(peer) is dict
+                and type(peer.get("request")) is dict
+                and type(peer["request"].get("schema")) is str
+            }
+        )
+        > 1
+    ):
+        raise ValueError("mixed_review_versions")
     seen = set()
     for source, trial, peer in zip(*streams, strict=True):
         fields = {"room", "snapshot", "text"}

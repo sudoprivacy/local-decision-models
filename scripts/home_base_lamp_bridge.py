@@ -67,7 +67,7 @@ def _check_envelope(room, text, proposal, *, allow_status=False):
     ):
         raise ValueError("invalid_abstention")
     if proposal["route"] == "read":
-        names = _targets(room, text)
+        names = shadow.room_pair(room, text)
         if (
             proposal["preserve"]
             or len(proposal["steps"]) != 2
@@ -78,14 +78,13 @@ def _check_envelope(room, text, proposal, *, allow_status=False):
         raise ValueError("unexpected_actions")
 
 
-def _goals(room, text, proposal, names, registered_rooms):
+def _catalog_goals(room, text, proposal, names, registered_rooms):
     steps = proposal["steps"]
     keep = proposal["preserve"]
     if not steps or len(steps) + len(keep) != 2 or any(type(k) is not str for k in keep):
         raise ValueError("incomplete_pair")
     result = {k: {"op": "preserve", "value": None} for k in keep}
     original = []
-    projected = []
     for item in steps:
         if type(item) is not dict or type(item.get("device")) is not str:
             raise ValueError("invalid_step")
@@ -101,7 +100,6 @@ def _goals(room, text, proposal, names, registered_rooms):
         if name not in names or name in result:
             raise ValueError("unmatched_target")
         original.append((name, code))
-        projected.append(Step(nine_wire.LAMPS[name], action, value))
         result[name] = {"op": action, "value": value}
     if set(result) != names:
         raise ValueError("incomplete_pair")
@@ -109,11 +107,22 @@ def _goals(room, text, proposal, names, registered_rooms):
     intent = h.Decision("write", tuple(original), tuple(keep))
     if target_conflict(room, text, intent, registered_rooms):
         raise ValueError("conflicting_room")
+    if not covered(room, text, intent):
+        raise ValueError("value_coverage_conflict")
+    return result
+
+
+def _goals(room, text, proposal, names, registered_rooms):
+    result = _catalog_goals(room, text, proposal, names, registered_rooms)
+    keep = proposal["preserve"]
+    projected = [
+        Step(nine_wire.LAMPS[name], item["op"], item["value"])
+        for name, item in result.items()
+        if item["op"] != "preserve"
+    ]
     plan = Plan(tuple(projected), frozenset(nine_wire.LAMPS[k] for k in keep))
     if not _bound_values(text, plan):
         raise ValueError("unbound_or_missing_value")
-    if not covered(room, text, intent):
-        raise ValueError("value_coverage_conflict")
     return result
 
 
@@ -180,7 +189,7 @@ def _opinion(text, names, request, reply):
 
 def compare(room, text, proposal, request, reply, *, registered_rooms=()):
     """Measure full agreement, including unchanged lamps, without selecting a fallback."""
-    single = type(request) is dict and request.get("schema") == shadow.VERSION
+    single = type(request) is dict and request.get("schema") in shadow.VERSIONS
     _check_envelope(room, text, proposal, allow_status=single)
     names = _targets(room, text)
     check = shadow.opinion if single else _opinion

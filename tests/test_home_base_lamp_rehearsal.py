@@ -269,6 +269,21 @@ def test_current_trial_also_rehearses(m, tmp_path):
     assert result["physical_commands_sent"] == 0
 
 
+def test_batch_never_combines_reviewers(m, tmp_path):
+    from home_base_pair_shadow import REVISION_VERSION
+
+    parts = files(m, tmp_path)
+    for i, (path, _) in enumerate(parts):
+        row = json.loads(path.read_bytes())
+        if i == 2:
+            row["request"].update(schema=REVISION_VERSION, request_id="b" * 32)
+        data = path.read_bytes() + json.dumps(row).encode() + b"\n"
+        path.write_bytes(data)
+        parts[i] = (path, m.sha(data))
+    with pytest.raises(ValueError, match="mixed_review_versions"):
+        next(m.paired_rows(*parts))
+
+
 def test_batch_has_no_private_response_fields(m, tmp_path):
     result = m.run_batch(*files(m, tmp_path))
     assert result == {

@@ -39,6 +39,53 @@ def test_unmodified_question_in_first_mention_order(v):
     assert v.parse(TEXT, NAMES, raw()) == {name: {"op": "on", "value": None} for name in NAMES}
 
 
+@pytest.mark.parametrize("order", [("廊灯7", "廊灯70"), ("廊灯70", "廊灯7")])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_numbered_pair_in_mention_order(v, order, reverse):
+    x, y = order
+    text = f"请开{x}，再说一次，{x}开着，{y}别动"
+    names = order[::-1] if reverse else order
+    room = h.Room("廊", tuple(h.Device(n, "lamp") for n in names))
+    assert v.room_pair(room, text) == order
+    _, source, schema, _ = v.question(text, names)
+    assert json.loads(source) == {"本房灯名": list(order), "用户原话": text}
+    assert schema["required"][-2:] == list(order)
+    ans = json.dumps(dict(用途="操作", 范围="本房两灯", 约束="独立", **{x: "打开", y: "保留"}))
+    assert v.parse(text, names, ans) == {
+        x: dict(op="on", value=None),
+        y: dict(op="preserve", value=None),
+    }
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "只开廊灯70",
+        "廊灯7和廊灯700开",
+        "廊灯7０和廊灯70开",
+        "廊灯7、廊灯70和廊灯700开",
+        "廊灯7、廊灯70和廊灯8开",
+        "廊灯70和廊灯70都开",
+    ],
+)
+def test_numbered_pair_requires_two_distinct_complete_mentions(v, text):
+    names = ("廊灯7", "廊灯70")
+    room = h.Room("廊", tuple(h.Device(n, "lamp") for n in names))
+    with pytest.raises(ValueError):
+        v.room_pair(room, text)
+    with pytest.raises(ValueError):
+        v.question(text, names)
+
+
+@pytest.mark.parametrize("kind", ["lamp", "curtain", "scene"])
+def test_complete_catalog_cannot_be_narrowed_to_two_lamps(v, kind):
+    room = h.Room("廊", (h.Device("小灯", "lamp"), h.Device("长灯", "lamp"), h.Device("目标", kind)))
+    with pytest.raises(ValueError, match="expected_two_named_lamps"):
+        v.room_pair(room, "小灯、长灯和目标都打开")
+    with pytest.raises(ValueError, match="expected_two_named_lamps"):
+        v.room_pair(room, "小灯和目标都打开" if kind != "lamp" else "小灯打开")
+
+
 @pytest.mark.parametrize(
     "text,names",
     [
@@ -180,6 +227,23 @@ def test_status_may_never_include_a_write(v):
     args[2]["steps"][0]["operation"] = "off"
     with pytest.raises(ValueError, match="invalid_pair_status"):
         compare(*args)
+
+
+def test_revision_review_uses_its_own_question_and_schema(v):
+    import home_base_pair_shadow as shadow
+    from home_base_lamp_bridge import compare
+
+    room, text, p, req, rep = pair(v)
+    names = v.room_pair(room, text)
+    pin = v.digest(v.question(text, names, revision=True))
+    with pytest.raises(ValueError, match="wrong_shadow_question"):
+        shadow.archive(text, req["request_id"], pin, rep["raw"], 10)
+    full = shadow.archive(text, req["request_id"], pin, rep["raw"], 10, revision=True)
+    assert full["request"]["schema"] == full["reply"]["schema"] == shadow.REVISION_VERSION
+    assert compare(room, text, p, **full).agreement == "equal"
+    full["request"]["schema"] = shadow.VERSION
+    with pytest.raises(ValueError):
+        compare(room, text, p, **full)
 
 
 def test_wrong_question_and_fixture(v):
