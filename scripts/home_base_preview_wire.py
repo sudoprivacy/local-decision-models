@@ -132,7 +132,7 @@ def _display(names, ordered):
     return goals, {"步骤": steps, "保持原状": keep}
 
 
-def reviewed(text, room, propose, complete, states, *, method=inventory):
+def reviewed(text, room, propose, complete, states, *, method=inventory, allow_handoff=False):
     """A pair is final even when declined. Do not fall back after a failure."""
     if len(home_base._references(room, text)) != 2:
         return None
@@ -148,7 +148,9 @@ def reviewed(text, room, propose, complete, states, *, method=inventory):
     try:
         names = room_pair(room, text)
         ordered = propose(text, names)
-        if ordered is not None:
+        if allow_handoff is True and type(ordered) is dict and ordered == {"route": "mentor"}:
+            result["结果"] = "mentor_requested"
+        elif ordered is not None:
             goals, plan = _display(names, ordered)
             reviewing = True
             result["路径"] += " · 30B 独立复核"
@@ -168,7 +170,7 @@ def reviewed(text, room, propose, complete, states, *, method=inventory):
     return result
 
 
-def client(kit, nine_wire, complete, *, method=inventory):
+def client(kit, nine_wire, complete, *, method=inventory, allow_handoff=False):
     """Only used inside the authenticated preview worker published by the host."""
     validate(packet("test", kit), kit)
     room = fixture(nine_wire.LAMPS)
@@ -179,6 +181,14 @@ def client(kit, nine_wire, complete, *, method=inventory):
         return unpack(request, exchange(path, request))
 
     def plan(text):
-        return reviewed(text, room, propose, complete, lambda: nine_wire.synthetic_room(""), method=method)
+        return reviewed(
+            text,
+            room,
+            propose,
+            complete,
+            lambda: nine_wire.synthetic_room(""),
+            method=method,
+            allow_handoff=allow_handoff,
+        )
 
     return plan

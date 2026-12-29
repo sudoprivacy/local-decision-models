@@ -61,21 +61,45 @@ def main():
     for name in ("model", "kit", "directory"):
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--digest", required=True)
+    parser.add_argument("--referee", type=Path)
+    parser.add_argument("--referee-sha256")
     parser.add_argument("--seconds", required=True, type=int)
     parser.add_argument("--requests", required=True, type=int)
     args = parser.parse_args()
+    if (args.referee is None) != (args.referee_sha256 is None):
+        parser.error("--referee and --referee-sha256 must be supplied together")
     os.umask(0o077)
     os.environ.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", HF_HUB_DISABLE_TELEMETRY="1")
-    import home_base_counted_preview as adapter
     import torch
 
     torch.set_num_threads(1)
-    submit = adapter.load_student(args.model, args.kit, args.digest, level_counts=True)
+    if args.referee is not None:
+        import home_base_channel_pair as pair
+
+        key = pair.identity(args.digest, args.referee_sha256)
+        submit = pair.channel.load(
+            args.model, args.kit, args.digest, referee=args.referee, referee_sha256=args.referee_sha256
+        )
+        room = pair.ROOM
+
+        def propose(text, names):
+            return pair.propose(text, names, submit)
+
+    else:
+        import home_base_counted_preview as adapter
+
+        key = args.digest
+        submit = adapter.load_student(args.model, args.kit, key, level_counts=True)
+        room = adapter.ROOM
+
+        def propose(text, names):
+            return adapter.propose(text, names, submit, level_counts=True)
+
     serve(
         args.directory,
-        args.digest,
-        adapter.ROOM,
-        lambda text, names: adapter.propose(text, names, submit, level_counts=True),
+        key,
+        room,
+        propose,
         seconds=args.seconds,
         requests=args.requests,
     )

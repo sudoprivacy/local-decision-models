@@ -57,6 +57,7 @@ def build(
     office_overlap_preview=False,
     office_extent_preview=False,
     office_counted_preview=None,
+    office_channel_preview=None,
 ):
     variants = (
         pair_study,
@@ -70,9 +71,12 @@ def build(
         office_overlap_preview,
         office_extent_preview,
         office_counted_preview is not None,
+        office_channel_preview is not None,
     )
     if sum(variants) > 1:
         raise ValueError("multiple_studies")
+    if office_channel_preview is not None:
+        office_counted_preview = office_channel_preview
     if office_counted_preview is not None:
         if type(office_counted_preview) is not str or not re.fullmatch(
             "[0-9a-f]{64}", office_counted_preview
@@ -188,11 +192,15 @@ def build(
                 (base.parent / (module + ".py")).read_text(encoding="utf8").encode()
             )
         files["mentor/counted_client.py"] = (base / "counted_client.py").read_text(encoding="utf8").encode()
+        options = ""
+        if office_channel_preview is not None:
+            files["mentor/pair_delay.py"] = (base / "pair_delay.py").read_text(encoding="utf8").encode()
+            options = ", allow_handoff=True"
         files["__main__.py"] = (
             "import sys\nfrom mentor.office_preview import serve\n"
             "def pair(text):\n"
             "    from mentor.counted_client import preview\n"
-            f"    return preview(text, {office_counted_preview!r})\n"
+            f"    return preview(text, {office_counted_preview!r}{options})\n"
             "serve(sys.stdin.buffer, sys.stdout.buffer, pair_planner=pair)\n"
         ).encode()
     with ZipFile(destination, "x") as bundle:
@@ -208,6 +216,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("destination", type=Path)
     study = parser.add_mutually_exclusive_group()
+    study.add_argument(
+        "--office-channel-preview",
+        metavar="SHA256",
+        help="Use the bound channel kit with local mentor handoff in synthetic two-lamp previews",
+    )
     study.add_argument(
         "--office-counted-preview",
         metavar="KIT_SHA256",

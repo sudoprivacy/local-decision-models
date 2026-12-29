@@ -166,7 +166,7 @@ ROLES = {
 }
 
 
-def review_targets(payload):
+def review_targets(payload, *, decide=None):
     """Stabilize local model inputs without changing the per-turn random map."""
     targets, values = payload["targets"], payload["values"]
     if not 1 <= len(targets) <= 4 or len(values) > 4:
@@ -183,7 +183,7 @@ def review_targets(payload):
     canonical = dict(
         payload, instruction=text, targets=[names[t] for t in targets], values=[names[v] for v in values]
     )
-    plan = json.loads(_decide_roles(canonical))
+    plan = json.loads((decide or _decide_roles)(canonical))
     for step in plan["steps"]:
         step["target"] = reverse[step["target"]]
         if step["value"] is not None:
@@ -192,7 +192,7 @@ def review_targets(payload):
     return json.dumps(plan, ensure_ascii=False)
 
 
-def _decide_roles(payload):
+def _decide_roles(payload, *, time_prompt=_TIME_PROMPT):
     """Constrain the model to give each named device exactly one role."""
     targets, values = payload["targets"], payload["values"]
     text = payload["instruction"]
@@ -213,7 +213,7 @@ def _decide_roles(payload):
         }
         schema["required"] = [*timing_fields, *targets]
         schema["properties"] = {**timing_fields, **schema["properties"]}
-    prompt = ROLE_PROMPT + _TIME_PROMPT if timed else ROLE_PROMPT
+    prompt = ROLE_PROMPT + time_prompt if timed else ROLE_PROMPT
     answer = json.loads(_complete(prompt, text, schema, 100), object_pairs_hook=unique)
     if type(answer) is not dict or set(answer) != set(schema["required"]):
         raise ValueError("unverified_timing" if timed else "invalid_roles")

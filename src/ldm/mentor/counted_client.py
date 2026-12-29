@@ -121,14 +121,34 @@ def single_location(text, result):
     return checked
 
 
-def preview(text, kit):
+def _delay_preview(text, result):
+    from . import pair_delay
+
+    checked = dict(result, 计划=None, 结果="unverified_timing")
+    checked["路径"] += " · 延时方案核对"
+    try:
+        plan = pair_delay.resolve(text, complete=local_teacher._complete, suggest=pair_delay.projected)
+    except (ValueError, TypeError, KeyError, OSError):
+        return checked
+    if plan:
+        checked.update(计划=plan, 结果="verified")
+        checked["路径"] += " · 本地 30B 双灯复核"
+        return preview_extent.check(text, checked, complete=_scope_review(local_teacher._complete))
+    return checked
+
+
+def preview(text, kit, *, allow_handoff=False):
     import home_base_pair_levels as levels
     from home_base_preview_wire import client
 
     started = perf_counter()
-    result = client(kit, nine_wire, local_teacher._complete, method=levels)(text)
+    result = client(kit, nine_wire, local_teacher._complete, method=levels, allow_handoff=allow_handoff)(text)
     if result is None:
         return None
+    if allow_handoff is True and result["结果"] == "mentor_requested":
+        result = _delay_preview(text, result)
+        result["总耗时毫秒"] = round((perf_counter() - started) * 1000)
+        return result
     result = assess(text, result, local_teacher._complete)
     if not result["计划"]:
         result["总耗时毫秒"] = round((perf_counter() - started) * 1000)
