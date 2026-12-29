@@ -96,16 +96,20 @@ def compare(room, text, d, scores):
     return "direction_conflict"
 
 
-def build(preview, reviewer, *, veto_only=False):
-    """Wrap a frozen offline preview, preserving all earlier stops without retrying."""
-    if type(veto_only) is not bool:
-        raise ValueError("invalid_direction_trial")
+def check_model(reviewer):
     if (
         type(reviewer) is not effects.EffectsHead
         or reviewer.training
         or not set("零一二三四五六七八九") <= reviewer.lookup.keys()
     ):
         raise ValueError("expected_complete_effects_model")
+
+
+def build(preview, reviewer, *, veto_only=False):
+    """Wrap a frozen offline preview, preserving all earlier stops without retrying."""
+    if type(veto_only) is not bool:
+        raise ValueError("invalid_direction_trial")
+    check_model(reviewer)
 
     def submit(record):
         src = deepcopy(record)
