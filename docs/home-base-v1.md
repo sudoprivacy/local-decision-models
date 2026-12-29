@@ -21,6 +21,33 @@
 
 当前只支持明确点名一至两个对象，或简单整屋目标。只认已登记名字，不能保证能理解别名、中文数词、代词、省略、其他房间和未登记对象。没有点名时仍可能把一个未知对象误解为全屋操作。一个对象目前只有一个动作，不能完整表达先开灯再调光、同灯多属性、跨时间步骤或场景展开。保持要求也需要模型正确识别。不得把建议直接接到网关。
 
+## 一次打包，换机复验
+
+这条路径供工程人员验收基模。输入是已经核实的易来房间快照和原话，输出是完整建议。员工网页「住宅方案试用」仍使用合成房间。「办公室设备助手」的实物控制和设备读回另行验收。
+
+**需要的材料**　准备同一份可信代码、已安装的本地 NF4 环境，以及仓库外的联合训练清单、训练回执、LoRA 和评分头所在目录、21 个复核模型组成的 safetensors 文件和独立固定的摘要。复核文件的生成见下文「双触点专用复核实验」。仅适配当前平铺的、带 `model.safetensors.index.json` 和 `tokenizer.json` 的基座目录。
+
+在隔离环境从受信任的仓库根目录运行。变量都指向私有位置，`BUNDLE` 和 `RESULT` 要使用新的路径。
+
+```bash
+export PYTHONPATH=src
+python -B scripts/home_base_bundle.py build \
+  --model "$NF4" --adapter "$ADAPTER" --manifest "$MANIFEST" --receipt "$RECEIPT" \
+  --reviews "$REVIEWS" --reviews-sha256 "$REVIEW_SHA" --bundle "$BUNDLE"
+```
+
+保存成功返回的 `digest`，从可信交接记录带到验收机，作为 `PIN`。只需复制整个私有包，保留同一版本的本地基座和代码。包里包含轻量评测包、适配器、决策头和复核权重，不含基座、训练样本、优化器状态或网关凭据。运行时从已核对的代码加载模块，不从包内导入 Python 代码。
+
+```bash
+python -B scripts/home_base_bundle.py verify --model "$NF4" --bundle "$BUNDLE" --digest "$PIN"
+python -B scripts/home_base_bundle.py replay --model "$NF4" --bundle "$BUNDLE" --digest "$PIN" \
+  --input "$RECORDS" --output "$RESULT"
+```
+
+`verify` 检查代码、基座目录中的每个文件、分片清单、适配器、评分头、词表和复核模型。它不启动 9B 推理。摘要校验用于匹配版本，无法证明来源可信、业务质量达标或有设备写权限。基座目录、代码及权重在运行期间应保持只读。启动时会读取整个基座做校验，这段耗时应与单句推理分开测量。
+
+`replay` 校验后仅初始化一次评分器。输入为每行一份 JSON，含 `room`、`registered_rooms`、`snapshot`、`text` 和可选的 `registered_scenes`。整批上限 16 MiB、4,096 条，每行上限 256 KiB。重复字段或无效请求导致整批失败。输出按输入顺序留在本地，包含请求绑定、复核结果、动作和保持项，每份均有 `executed=false`。换机时逐条比较请求摘要、动作、保持项、路由和复核结果，另列耗时。包可加载、建议可复现和答案正确是三项独立结论。
+
 ## 本地复现
 
 使用仓库代码和私有目录。固定模型、决策头、运行时及其来源，在隔离环境中运行。普通 CPU 安装只覆盖制备、验分和合成测试。真实推理需要项目的 CUDA、NF4 权重及支持决策头的 Swift 环境。模型机不需要接收测试答案。

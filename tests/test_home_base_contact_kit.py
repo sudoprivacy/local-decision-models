@@ -138,3 +138,148 @@ def test_preserve_all_models_and_run_one_batch_per_request(contact, monkeypatch,
         assert out["plan"]["executed"] is False and out["plan"]["route"] == "stop"
         assert not out["plan"]["steps"]
     assert len(traces) == 2
+
+
+@pytest.fixture
+def planner(contact, tmp_path):
+    import home_base_bundle as bundle
+    import home_base_lamp_groups as groups
+    import home_base_turn as turn
+
+    from ldm import home_base
+
+    kit, _, models = contact
+    nf4 = tmp_path / "nf4"
+    adapter = tmp_path / "candidate"
+    nf4.mkdir()
+    adapter.mkdir()
+    paths = {
+        "config.json": bundle.encoded({"model_type": "qwen3_5"}),
+        "model.safetensors.index.json": bundle.encoded(dict(weight_map=dict(layer="part.safetensors"))),
+        "part.safetensors": b"synthetic weights",
+        "tokenizer.json": b"{}",
+    }
+    for name, content in paths.items():
+        (nf4 / name).write_bytes(content)
+    for name in bundle.core.FILES:
+        (adapter / name).write_bytes(name.encode())
+    (adapter / "optimizer.pt").write_bytes(b"exclude me")
+    manifest = tmp_path / "source.json"
+    manifest.write_bytes(
+        bundle.encoded(
+            dict(
+                version=turn.VERSION,
+                source=bundle.digest(home_base.__file__),
+                turn_review_source=bundle.digest(turn.__file__),
+                lamp_groups_source=bundle.digest(groups.__file__),
+                joint_supervision=True,
+                rows=8,
+                no_overlap=True,
+                files={"train.jsonl": "2" * 64},
+            )
+        )
+    )
+    record = dict(
+        steps=2,
+        private="do not include",
+        candidate={name: bundle.digest(adapter / name) for name in bundle.core.FILES},
+        inputs=dict(
+            schema=turn.VERSION,
+            accumulation=4,
+            manifest_sha256=bundle.digest(manifest),
+            train_sha256="2" * 64,
+            plugin_sha256=bundle.digest(bundle.ROOT / "scripts/home_swift_plugin.py"),
+            model_config_sha256=bundle.digest(nf4 / "config.json"),
+        ),
+    )
+    receipt = tmp_path / "trained.json"
+    receipt.write_bytes(bundle.encoded(record))
+    reviews = tmp_path / "reviewers.safetensors"
+    reviews.write_bytes(kit.pack(record, **models))
+    dest = tmp_path / "planner"
+    args = (nf4, adapter, receipt, manifest, reviews, bundle.digest(reviews), dest)
+    return bundle, args
+
+
+def test_one_digest_offline_planner(planner, monkeypatch, tmp_path):
+    import json
+
+    app, args = planner
+    model, *_, dest = args
+    result = app.build(*args)
+    assert result["reviewers"] == 21 and result["device_commands"] == 0
+    pin = result["digest"]
+    assert app.verify(model, dest, pin) == result
+    assert not list(dest.rglob("*.pt"))
+    assert set(json.loads((dest / "core" / "receipt.json").read_bytes())) == {"schema", "candidate"}
+    src = tmp_path / "batch.jsonl"
+    out = tmp_path / "result.jsonl"
+    rec = dict(
+        room="样板房",
+        registered_rooms=["样板房"],
+        snapshot=dict(devices=[dict(label="甲灯", product_type=3, state=dict(power=False))]),
+        text="别开甲灯了",
+    )
+    src.write_bytes((app.encoded(rec) + b"\n") * 2)
+    calls = []
+
+    def fake(root, adapter, receipt):
+        calls.append((root, adapter))
+
+        def score(rows):
+            room = app.contact.preview.base.review.place.channel._input(rec)
+            qs = app.contact.preview.base.turn.questions(room, rec["text"])
+            assert rows == [(row["state"], row["question"]) for row in qs]
+            return [
+                [float(k == code) for k in z["codes"]]
+                for z, code in zip(qs, ["stop", "stop", "hold"], strict=True)
+            ], 2
+
+        return score
+
+    monkeypatch.setattr(app.contact.base.replay, "runtime", fake)
+    assert app.replay(model, dest, pin, src, out)["proposals"] == 2
+    assert calls == [(model, dest / "core" / "adapter")]
+    for line in out.read_bytes().splitlines():
+        plan = json.loads(line)["plan"]
+        assert plan["route"] == "stop" and plan["executed"] is False and not plan["steps"]
+    with pytest.raises(ValueError, match="new_private_result"):
+        app.replay(model, dest, pin, src, out)
+    src.write_bytes(app.encoded(rec) + b'\n{"text":"a","text":"b"}')
+    failed = tmp_path / "partial"
+    with pytest.raises(ValueError, match="duplicate_field"):
+        app.replay(model, dest, pin, src, failed)
+    assert not failed.exists()
+
+
+@pytest.mark.parametrize(
+    "fault", ["digest", "code", "tokenizer", "shard", "index", "extra", "review", "head"]
+)
+def test_planner_fails_before_loading_engine(planner, monkeypatch, fault):
+    app, args = planner
+    model, *_, dest = args
+    pin = app.build(*args)["digest"]
+    monkeypatch.setattr(app.contact.base.replay, "runtime", lambda *a: pytest.fail("engine started"))
+    if fault == "digest":
+        pin = "a" * 64
+    elif fault == "code":
+        monkeypatch.setattr(app, "_runtime", lambda: {"changed": "0" * 64})
+    else:
+        where = dict(
+            tokenizer=model / "tokenizer.json",
+            shard=model / "part.safetensors",
+            index=model / "model.safetensors.index.json",
+            extra=dest / "other.bin",
+            review=dest / "review.safetensors",
+            head=dest / "core" / "adapter" / "scoring_head.safetensors",
+        )[fault]
+        where.write_bytes(b'{"weight_map":{"a":"../part.safetensors"}}' if fault == "index" else b"changed")
+    with pytest.raises(ValueError):
+        app.load(model, dest, pin)
+
+
+def test_planner_rejects_untrusted_reviews_without_publishing_marker(planner):
+    app, args = planner
+    with pytest.raises(ValueError, match="untrusted"):
+        app.build(*args[:-2], "a" * 64, args[-1])
+    assert not args[-1].exists()
