@@ -14,11 +14,13 @@ from pathlib import Path
 
 import home_base_role_replay as roles
 import home_base_span_replay as spans
+import home_base_values as values
 import torch
 from home_base_prepare import encoded, private_path, sha
 from home_base_replay import check_schema, checked_adapter, runtime
 
 VERSION = "home.offline.revision.v2"
+TRIAL = "home.offline.revision.v3"
 HEADS = ("scope", "revision", "omission")
 
 
@@ -69,9 +71,17 @@ def submit(record, score, heads):
     plan = result["plans"]["guarded_revision"]
     if plan["mode"] != "advice" or plan["executed"] is not False:
         raise ValueError("expected_offline_proposal")
+    if plan["route"] == "write":
+        room = roles.from_snapshot(
+            record["room"], record["snapshot"], registered_scenes=tuple(record.get("registered_scenes", ()))
+        )
+        if plan["request_binding"] != roles.turn.binding(room, record["text"]):
+            raise ValueError("input_changed")
+        if not values.proposal_covered(room, record["text"], plan):
+            plan = dict(plan, route="stop", steps=[], preserve=[], abstained="value_coverage_conflict")
     return dict(
         plan=plan,
-        trial=VERSION,
+        trial=TRIAL,
         scope_checked=result["scope_checked"],
         revision_checked=result["revision_ms"] > 0,
         scope_ms=result["scope_ms"],

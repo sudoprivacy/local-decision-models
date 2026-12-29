@@ -195,7 +195,7 @@ def _rows(path, expected):
 
 def run_batch(inputs, proposals, reviews):
     """Each argument is a (private path, expected sha256) pair. Never export per-row data."""
-    from home_base_scope_trial import VERSION
+    from home_base_scope_trial import TRIAL, VERSION
 
     streams = [_rows(*spec) for spec in (inputs, proposals, reviews)]
     if len({len(rows) for rows in streams}) != 1:
@@ -213,7 +213,7 @@ def run_batch(inputs, proposals, reviews):
                 and (type(source["registered_rooms"]) is not list or not source["registered_rooms"])
             )
             or type(trial) is not dict
-            or trial.get("trial") != VERSION
+            or trial.get("trial") not in (VERSION, TRIAL)
             or "plan" not in trial
             or type(peer) is not dict
             or set(peer) != {"request", "reply"}

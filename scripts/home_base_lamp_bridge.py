@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from datetime import datetime
 
 import home_base_turn as turn
+from home_base_values import covered
 
 from ldm import home_base as h
 from ldm.home_base_scope import target_conflict
@@ -99,6 +100,8 @@ def _goals(room, text, proposal, names, registered_rooms):
     plan = Plan(tuple(projected), frozenset(nine_wire.LAMPS[k] for k in keep))
     if not _bound_values(text, plan):
         raise ValueError("unbound_or_missing_value")
+    if not covered(room, text, intent):
+        raise ValueError("value_coverage_conflict")
     return result
 
 

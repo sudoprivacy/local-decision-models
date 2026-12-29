@@ -254,6 +254,21 @@ def files(m, root):
     return streams
 
 
+def test_current_trial_also_rehearses(m, tmp_path):
+    from home_base_scope_trial import TRIAL
+
+    parts = files(m, tmp_path)
+    path = parts[1][0]
+    data = json.loads(path.read_bytes())
+    data["trial"] = TRIAL
+    raw = json.dumps(data).encode()
+    path.write_bytes(raw)
+    parts[1] = path, m.sha(raw)
+    result = m.run_batch(*parts)
+    assert result["counts"]["restored_or_unchanged"] == 1
+    assert result["physical_commands_sent"] == 0
+
+
 def test_batch_has_no_private_response_fields(m, tmp_path):
     result = m.run_batch(*files(m, tmp_path))
     assert result == {
