@@ -7,6 +7,7 @@ from functools import partial
 from typing import Callable
 
 import home_base_pair_inventory as inventory
+import home_base_pair_levels as levels
 import home_base_pair_protection as protection
 import home_base_pair_targets as targets
 import home_base_pair_verdict as verdict
@@ -37,6 +38,7 @@ _METHODS = {
         Reviewer(EXPLAINED_VERSION, explained_question, protection.parse),
         Reviewer(targets.VERSION, targets.question, targets.parse),
         Reviewer(inventory.VERSION, inventory.question, inventory.parse),
+        Reviewer(levels.VERSION, levels.question, levels.parse),
     )
 }
 VERSIONS = tuple(_METHODS)

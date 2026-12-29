@@ -180,6 +180,7 @@ def build(
             "home_base_pair_verdict",
             "home_base_pair_targets",
             "home_base_pair_inventory",
+            "home_base_pair_levels",
         ):
             files[module + ".py"] = (scripts / (module + ".py")).read_text(encoding="utf8").encode()
         for module in ("__init__", "home_base"):

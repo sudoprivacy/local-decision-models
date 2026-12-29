@@ -114,7 +114,7 @@ def test_counted_client_never_retries_or_changes_the_actor(wire, monkeypatch, fa
             }
         )
 
-    def veto(text, verdict):
+    def veto(text, verdict, **_):
         calls.append("context")
         return verdict
 
@@ -156,6 +156,8 @@ def test_one_variant_pins_preview_only(tmp_path, wire):
                 assert old.read(name) == new.read(name)
         assert KIT.encode() in new.read("__main__.py")
         assert b"pair_planner=pair" in new.read("__main__.py")
+        assert "home_base_pair_levels.py" in new.namelist()
+        assert "home_base_pair_levels.py" not in old.namelist()
         assert not any("torch" in p or p.endswith(".safetensors") for p in new.namelist())
 
 
@@ -181,7 +183,7 @@ def test_extra_review_can_only_remove_a_plan(monkeypatch, limit, expected):
     def complete(prompt, raw, *_):
         assert json.loads(raw) == {"原话": TEXT}
         labels = {
-            client.preview_levels.SPEECH: "讨论" if limit == "非操作" else "实际",
+            client._SPEECH: "讨论" if limit == "非操作" else "实际",
             client.preview_levels.WHEN: "有要求" if limit == "时机" else "不限",
             client.preview_levels.METHOD: "特殊效果" if limit == "附加" else "普通调整",
             client._AMBIGUITY: "待问" if limit == "不明" else "明确",
@@ -323,3 +325,71 @@ def test_unsupported_two_levels_stop_without_becoming_a_transport_error(wire):
     )
     result = dict(trial=trial.LEVEL_TRIAL, plan=plan, scope_checked=True, revision_checked=True)
     assert adapter.propose(text, ["灯带1", "射灯"], lambda _: result, level_counts=True) is None
+
+
+@pytest.mark.parametrize("notation", ["41%", "41％"])
+def test_level_review_does_not_rewrite_the_teacher_output(wire, notation):
+    import home_base_pair_inventory as old
+    import home_base_pair_levels as levels
+    import home_base_pair_shadow as archive
+    from home_base_pair_methods import reviewer
+    from home_base_pair_verdict import digest
+
+    text = f"关闭筒灯，射灯请开到{notation}。"
+    names = ("筒灯", "射灯")
+    orig = old.question(text, names)
+    candidate = reviewer(levels.VERSION)
+    new = candidate.question(text, names)
+    assert new[0] != orig[0] and new[1:] == orig[1:]
+    assert candidate.question(TEXT, ("灯带1", "灯带2")) == old.question(TEXT, ("灯带1", "灯带2"))
+    assert candidate.parse is old.parse
+    answer = {
+        "用途": "操作",
+        "范围": "本房两灯",
+        "约束": "独立",
+        "本次立即操作的灯": "两盏都操作",
+        "筒灯": "关闭",
+        "射灯": "亮度41%",
+    }
+    raw = json.dumps(answer)
+    wanted = {"筒灯": {"op": "off", "value": None}, "射灯": {"op": "bright", "value": 41}}
+    assert candidate.parse(text, names, raw) == wanted
+    for incorrect in (
+        {"射灯": "打开"},
+        {"用途": "停"},
+        {"范围": "其他"},
+        {"约束": "受限"},
+        {"本次立即操作的灯": "射灯"},
+    ):
+        assert candidate.parse(text, names, json.dumps(answer | incorrect)) is None
+    with pytest.raises(ValueError):
+        candidate.parse(text, names, json.dumps(answer | {"射灯": "亮度42%"}))
+    with pytest.raises(ValueError, match="wrong_shadow_question"):
+        archive.archive(text, "a" * 32, digest(orig), raw, 1, version=levels.VERSION)
+    row = archive.archive(text, "a" * 32, digest(new), raw, 1, version=levels.VERSION)
+    assert archive.opinion(text, names, row["request"], row["reply"]) == wanted
+
+
+@pytest.mark.parametrize("expanded", ["named", "masked", "neither"])
+def test_distinct_scope_views_still_veto_independently(expanded):
+    from ldm.mentor import counted_client as client
+
+    prompts = set()
+
+    def complete(prompt, raw, *_):
+        prompts.add(prompt)
+        data = json.loads(raw)
+        if prompt == client.preview_source._PROMPT + client._SCOPE:
+            assert data["原话"] == TEXT
+            return json.dumps({"片段": "", "范围": "暂缓" if expanded == "named" else "仅限点名"})
+        assert prompt == client.preview_extent._SCOPE + client._SCOPE
+        assert "甲灯" in data["原句"] and "乙灯" in data["原句"] and "灯带" not in data["原句"]
+        return json.dumps({"摘录": "无", "范围": "有其他" if expanded == "masked" else "仅点名"})
+
+    plan = {"步骤": [{"设备": "灯带1", "动作": "on", "值": None}], "保持原状": ["灯带2"]}
+    result = {"计划": plan, "结果": "verified", "路径": "test", "总耗时毫秒": 2}
+    checked = client.preview_extent.check(TEXT, result, complete=client._scope_review(complete))
+    assert len(prompts) == 2
+    assert checked["计划"] == (plan if expanded == "neither" else None)
+    assert checked["结果"] == ("verified" if expanded == "neither" else "unverified_lamp_scope")
+    assert result["计划"] == plan

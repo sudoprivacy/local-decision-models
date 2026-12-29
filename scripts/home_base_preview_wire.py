@@ -168,7 +168,7 @@ def reviewed(text, room, propose, complete, states, *, method=inventory):
     return result
 
 
-def client(kit, nine_wire, complete):
+def client(kit, nine_wire, complete, *, method=inventory):
     """Only used inside the authenticated preview worker published by the host."""
     validate(packet("test", kit), kit)
     room = fixture(nine_wire.LAMPS)
@@ -179,6 +179,6 @@ def client(kit, nine_wire, complete):
         return unpack(request, exchange(path, request))
 
     def plan(text):
-        return reviewed(text, room, propose, complete, lambda: nine_wire.synthetic_room(""))
+        return reviewed(text, room, propose, complete, lambda: nine_wire.synthetic_room(""), method=method)
 
     return plan
