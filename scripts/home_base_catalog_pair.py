@@ -97,7 +97,7 @@ def _opinions(room, text, proposal, review, method, registered_rooms, *, counted
     return student, teacher
 
 
-def compare_versions(rows, *, baseline, candidate, count, registered_rooms=()):
+def compare_versions(rows, *, baseline, candidate, count, registered_rooms=(), counted=False):
     """Paired offline audit on a single pinned proposal and reference per turn.
 
     Rows carry (room, text, proposal, reference, baseline receipt, candidate receipt).
@@ -129,7 +129,16 @@ def compare_versions(rows, *, baseline, candidate, count, registered_rooms=()):
     rooms = tuple(registered_rooms)
     for room, text, proposal, expected, old, new in rows:
         left, right = (
-            evaluate(room, text, proposal, record, expected, registered_rooms=rooms, version=version)
+            evaluate(
+                room,
+                text,
+                proposal,
+                record,
+                expected,
+                registered_rooms=rooms,
+                version=version,
+                counted=counted,
+            )
             for record, version in ((old, baseline), (new, candidate))
         )
         key = old["request_binding"]

@@ -24,10 +24,11 @@ def pytest_generate_tests(metafunc):
         return (os.environ["LDM_REPLAY_" + key], os.environ["LDM_REPLAY_" + key + "_SHA256"])
 
     samples = []
+    version = os.environ.get("LDM_COUNTED_REVIEW")
     for room, text, plan, req, reply, names in paired_rows(
-        *(source(k) for k in ("INPUTS", "PROPOSALS", "REVIEWS"))
+        *(source(k) for k in ("INPUTS", "PROPOSALS", "REVIEWS")), counted_review=version
     ):
-        record = mixed_case(room, text, plan, req, reply, registered_rooms=names)
+        record = mixed_case(room, text, plan, req, reply, registered_rooms=names, counted_review=version)
         counts[record.status] += 1
         if record.changes:
             samples.append((text, req["request_id"], plan["inference_ms"], record.changes))

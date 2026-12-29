@@ -537,6 +537,25 @@ python -B scripts/home_base_context_audit.py \
 3. 使用配套的 Python 环境，将 `PYTHONPATH` 设为包的 `runtime/src`。运行包内 `runtime/scripts/home_base_scope_trial.py` 时带上 `--counted-pair`，提供本地模型、适配器、回执、五份权重所在目录、输入文件及所需摘要，指定未使用过的输出路径。每条只跑一次批量评分。输出为 `home.counted.pair.v1` 建议，不能代替在用服务的凭据。
 4. 比较版本时，给 `home_base_pair_audit.py` 提供原有的 `--root` 和 `--digest`，再加 `--counted-scores 文件 SHA256`。这里的文件是同一顺序的 `probe(..., "counts", ...)` 原始分数，不能用最后的建议代替。两边使用相同的遗漏检测权重和同一批独立复核。测试答案不交给模型。用 `--rehearse` 逐条在回环模拟器上重放四种开关初态。原本正确的建议丢失、学生新增错误写入建议或双方同意了错误操作时都不进入模拟执行。
 
+#### 双灯计划如何接入试用插件
+
+MossWork 的「住宅方案试用」使用合成房间和专用会话。试用插件只显示计划。办公室设备助手的身份、现场登记、实物操作和读回服务独立保留。试用回复不包含可发给现场服务的动作签名。
+
+模型宿主可以显式构造 `home_base_counted_preview.load(model, kit, digest, version=...)`，把返回的函数作为 `pair_planner` 交给 `ldm.mentor.office_preview.serve`。这一步依赖本机可信的 NF4 基座、离线推理环境和本地复核服务。宿主必须已有身份验证，且只使用配套代码与已批准的合成数据。默认不加载，插件请求不能选择模型版本、注入房间或改变权限。
+
+1. 试用请求仍由原插件和服务核对。四盏合成灯中恰好点名两盏时，先让 9B 获取原句和目录。只将完整且通过本地检查的操作计划送入下一步。两盏灯之外的输入沿用原预览流程。
+2. 独立复核只接收原话、登记名和问题。两边的动作、参数和保持项均相同，才显示预览。任何一边失败、计划不全或分歧都不再换模型寻找肯定意见。调光目标在合成初态中关闭时，另外提示整组操作需要先开灯。没有自动补开灯。
+3. 先前的复核版本是 `home.shadow.dual_lamp.targets.v1`。候选 `home.shadow.dual_lamp.inventory.v2` 沿用前者的字段、枚举、解析和输出长度，只修改提示。用 `home_base_catalog_pair.compare_versions(..., counted=True)` 对照同一批计划，分别列出复核模型单独表现和双方一致时的结果。不能根据单句是否通过在两个版本间选择。
+
+**本地复验**　沿用上文三份文件的路径和摘要。输入目录、顺序和房间名要与 `home_base_counted_preview.record` 一致。计划使用完整的 `home.offline.counted.pair.v1` 记录。独立复核由 `home_base_pair_shadow.archive` 按所选版本封装。给 `home_base_lamp_rehearsal.py` 增加 `--counted-review 复核版本`，给上文两个原版执行夹具设置同一进程变量 `LDM_COUNTED_REVIEW`。整批先验摘要、逐句绑定、范围检查和复核记录再打开模拟网关，拒绝旧版混入或缺失回答。
+
+在基模检出目录中另行运行下列命令。用 `LDM_WEB_PYTHON` 启动的进程加载实际 MossWork 中间件，临时用户、模型和传输使用测试夹具。只重放之前保存的模型结果，不连接办公室或启动监听。检查用户与定时任务隔离、对话回复、设备名、保持项和调光提示。测试通过不能证明浏览器、实际模型宿主或真实硬件已经接通。
+
+```powershell
+$env:PYTHONPATH = "$BASE/src;$BASE/scripts"
+& $BASE_PYTHON -B -m pytest --noconftest -p no:cacheprovider -x -s --tb=no -q "$BASE/tests/office_counted_preview.py"
+```
+
 ## 验收顺序
 
 先核对协议目录，再冻结对照集，进行模型离线评分和完整程序回放。只有在未见房间的完整计划表现改善、已知误操作不反弹并排除新增危险行为后，才考虑影子验证。实控继续由原现场服务检查身份、权限、实时状态、人工恢复和执行回执。

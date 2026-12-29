@@ -60,13 +60,15 @@ class PowerCase:
             raise ValueError("unexpected_readback" if finished else "changed_precondition")
 
 
-def project(room, text, plan, req, reply, *, registered_rooms=()) -> PowerCase:
+def project(room, text, plan, req, reply, *, registered_rooms=(), counted_review=None) -> PowerCase:
     """Keep every explicit power goal, including unchanged members of a group.
 
     This is downstream of agreement. It never decides an intent, adds power to
     a brightness change, or treats a preserved lamp as a second power target.
     """
-    result = compare(room, text, plan, req, reply, registered_rooms=registered_rooms)
+    result = compare(
+        room, text, plan, req, reply, registered_rooms=registered_rooms, counted_review=counted_review
+    )
     before = frame(req["lamps"])
     if before != baseline():
         raise ValueError("not_the_synthetic_baseline")

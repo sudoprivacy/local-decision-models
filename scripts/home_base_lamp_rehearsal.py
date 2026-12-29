@@ -177,10 +177,12 @@ def _cycle(gateway, before, proposal, *, agree, dark):
     return status, count, final == before, _frame(observed)
 
 
-def rehearse(room, text, proposal, request, reply, *, registered_rooms=()):
+def rehearse(room, text, proposal, request, reply, *, registered_rooms=(), counted_review=None):
     """Apply only exact pair matches to our fixture. Verify both readbacks, including preserved lamps."""
     proposal, request, reply = deepcopy((proposal, request, reply))
-    result = compare(room, text, proposal, request, reply, registered_rooms=registered_rooms)
+    result = compare(
+        room, text, proposal, request, reply, registered_rooms=registered_rooms, counted_review=counted_review
+    )
     with _FourLamps() as gateway:
         before = _read(gateway)
         if _frame(before) != request["lamps"]:
@@ -211,8 +213,8 @@ def _rows(path, expected):
     return [json.loads(line, object_pairs_hook=_unique) for line in rows]
 
 
-def _trial_rows(inputs, proposals, reviews):
-    from home_base_scope_trial import TRIAL, VERSION
+def _trial_rows(inputs, proposals, reviews, *, counted=False):
+    from home_base_scope_trial import COUNTED_TRIAL, TRIAL, VERSION
 
     streams = [_rows(*spec) for spec in (inputs, proposals, reviews)]
     if len({len(rows) for rows in streams}) != 1:
@@ -241,7 +243,7 @@ def _trial_rows(inputs, proposals, reviews):
                 and (type(source["registered_rooms"]) is not list or not source["registered_rooms"])
             )
             or type(trial) is not dict
-            or trial.get("trial") not in (VERSION, TRIAL)
+            or trial.get("trial") not in ((COUNTED_TRIAL,) if counted else (VERSION, TRIAL))
             or "plan" not in trial
             or type(peer) is not dict
         ):
@@ -249,29 +251,56 @@ def _trial_rows(inputs, proposals, reviews):
         room = from_snapshot(
             source["room"], source["snapshot"], registered_scenes=tuple(source.get("registered_scenes", ()))
         )
+        if counted and (
+            type(trial["plan"]) is not dict
+            or type(trial.get("scope_checked")) is not bool
+            or type(trial.get("revision_checked")) is not bool
+            or (trial["plan"].get("route") == "write" and not trial["scope_checked"])
+        ):
+            raise ValueError("missing_counted_checks")
         yield room, source["text"], trial["plan"], peer, tuple(source.get("registered_rooms", ()))
 
 
-def paired_rows(inputs, proposals, reviews):
+def paired_rows(inputs, proposals, reviews, *, counted_review=None):
     """Load the three pinned streams together, rejecting missing and duplicate review records."""
+    from home_base_pair_methods import reviewer
+
+    counted = counted_review is not None
+    if counted:
+        reviewer(counted_review)
     seen = set()
-    for room, text, plan, peer, names in _trial_rows(inputs, proposals, reviews):
+    bindings = set()
+    batch = []
+    for room, text, plan, peer, names in _trial_rows(inputs, proposals, reviews, counted=counted):
         if set(peer) != {"request", "reply"}:
             raise ValueError("invalid_batch_row")
         req = peer["request"]
         if type(req) is not dict or type(req.get("request_id")) is not str or req["request_id"] in seen:
             raise ValueError("invalid_or_repeated_review")
         seen.add(req["request_id"])
-        yield room, text, plan, req, peer["reply"], names
+        if counted:
+            # Validate the entire pinned batch before a fixture can open a socket.
+            compare(
+                room, text, plan, req, peer["reply"], registered_rooms=names, counted_review=counted_review
+            )
+            if plan["request_binding"] in bindings:
+                raise ValueError("repeated_counted_proposal")
+            bindings.add(plan["request_binding"])
+        batch.append((room, text, plan, req, peer["reply"], names))
+    yield from batch
 
 
-def run_batch(inputs, proposals, reviews):
+def run_batch(inputs, proposals, reviews, *, counted_review=None):
     """Each argument is a (private path, expected sha256) pair. Never export per-row data."""
     counts = Counter()
     cases = 0
-    for room, text, plan, req, reply, names in paired_rows(inputs, proposals, reviews):
+    for room, text, plan, req, reply, names in paired_rows(
+        inputs, proposals, reviews, counted_review=counted_review
+    ):
         cases += 1
-        observation = rehearse(room, text, plan, req, reply, registered_rooms=names)
+        observation = rehearse(
+            room, text, plan, req, reply, registered_rooms=names, counted_review=counted_review
+        )
         counts[observation.status] += 1
         counts[observation.comparison.agreement] += 1
         counts["restored_or_unchanged"] += observation.restored
@@ -290,8 +319,10 @@ def main():
     names = ("inputs", "proposals", "reviews")
     for name in names:
         p.add_argument("--" + name, required=True, nargs=2, metavar=("PRIVATE_JSONL", "EXPECTED_SHA256"))
+    p.add_argument("--counted-review", help="Pin one shadow reviewer for a counted two-lamp kit")
     args = p.parse_args()
-    print(json.dumps(run_batch(*(getattr(args, n) for n in names)), sort_keys=True))
+    result = run_batch(*(getattr(args, n) for n in names), counted_review=args.counted_review)
+    print(json.dumps(result, sort_keys=True))
 
 
 if __name__ == "__main__":

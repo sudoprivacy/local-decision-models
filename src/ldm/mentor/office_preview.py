@@ -125,7 +125,7 @@ def _verified(text, probe, *, on_unconfirmed=None, overlap=False):
     return result
 
 
-def synthetic_response(request, *, probe=_probe):
+def synthetic_response(request, *, probe=_probe, pair_planner=None):
     if (
         type(request) is not dict
         or set(request) != {"schema", "request_id", "text", "synthetic_preview"}
@@ -140,7 +140,17 @@ def synthetic_response(request, *, probe=_probe):
         or any(ord(c) < 32 for c in request["text"])
     ):
         raise ValueError("invalid_synthetic_request")
+    if pair_planner is not None:
+        # A decline is a complete answer. Only requests outside the paired
+        # planner's domain may continue to the original preview implementation.
+        result = pair_planner(request["text"])
+        if result is not None:
+            return _response(request, web.render(result))
     message = web.render(_verified(request["text"], probe))
+    return _response(request, message)
+
+
+def _response(request, message):
     return {
         "schema": native_power.SCHEMA,
         "request_id": request["request_id"],
@@ -153,7 +163,7 @@ def synthetic_response(request, *, probe=_probe):
     }
 
 
-def serve(source, sink):
+def serve(source, sink, *, pair_planner=None):
     """Leave every existing device-review packet on its original implementation."""
     for raw in iter(lambda: source.readline(16385), b""):
         if len(raw) > 16384 or not raw.endswith(b"\n"):
@@ -161,7 +171,7 @@ def serve(source, sink):
         try:
             data = json.loads(raw.decode("utf8"), object_pairs_hook=local_teacher.unique)
             if type(data) is dict and "synthetic_preview" in data:
-                answer = synthetic_response(data)
+                answer = synthetic_response(data, pair_planner=pair_planner)
             else:
                 native_power.serve(io.BytesIO(raw), sink)
                 continue

@@ -157,6 +157,13 @@ def format_plan(result, handshake_ms):
                 raise ValueError("unregistered_target")
             parts.append(f"{lamp}保持不变")
         body = "，".join(parts) + "。"
+        if "调光前需开灯" in result:
+            dark = result["调光前需开灯"]
+            if dark not in NAMES.values() or not any(
+                step["设备"] == dark and step["动作"] == "bright" for step in plan["步骤"]
+            ):
+                raise ValueError("unmatched_brightness_warning")
+            body += f"\n合成房间里的{dark}当前关闭。请先开灯，再执行整组操作。"
     elapsed = result["总耗时毫秒"] / 1000
     setup = f"建连 {handshake_ms / 1000:.2f} 秒 · " if handshake_ms else ""
     named = result.get("逐灯复核") or "逐灯复核" in result.get("9B", {})

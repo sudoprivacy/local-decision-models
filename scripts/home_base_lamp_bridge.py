@@ -193,10 +193,17 @@ def _opinion(text, names, request, reply):
     return goals
 
 
-def compare(room, text, proposal, request, reply, *, registered_rooms=()):
+def compare(room, text, proposal, request, reply, *, registered_rooms=(), counted_review=None):
     """Measure full agreement, including unchanged lamps, without selecting a fallback."""
     single = type(request) is dict and request.get("schema") in shadow.VERSIONS
-    _check_envelope(room, text, proposal, allow_status=single)
+    if counted_review is not None and (
+        not single
+        or request["schema"] != counted_review
+        or type(reply) is not dict
+        or reply.get("raw") is None
+    ):
+        raise ValueError("expected_counted_shadow_review")
+    _check_envelope(room, text, proposal, allow_status=single, counted=counted_review is not None)
     names = _targets(room, text)
     check = shadow.opinion if single else _opinion
     opinion = check(text, names, request, reply)

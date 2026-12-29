@@ -32,8 +32,10 @@ class MixedCase:
     changes: tuple[Change, ...] = field(default=(), repr=False)
 
 
-def mixed_case(room, text, plan, req, reply, *, registered_rooms=()):
-    result = compare(room, text, plan, req, reply, registered_rooms=registered_rooms)
+def mixed_case(room, text, plan, req, reply, *, registered_rooms=(), counted_review=None):
+    result = compare(
+        room, text, plan, req, reply, registered_rooms=registered_rooms, counted_review=counted_review
+    )
     current = frame(req["lamps"])
     if current != baseline():
         raise ValueError("not_the_synthetic_baseline")

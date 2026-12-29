@@ -344,6 +344,43 @@ def test_counted_pack_requires_all_distinct_heads(scope_kit):
     assert not args[-1].exists()
 
 
+def test_counted_preview_loads_verified_local_kit_only(scope_kit, monkeypatch):
+    import home_base_counted_pair as pair
+    import home_base_counted_preview as preview
+    import home_base_pair_inventory as inv
+
+    m, args, flags, heads = counted_fixture(scope_kit)
+    model, *_, dest = args
+    report = m.build(*args, **flags, **heads)
+    calls = []
+    text = "筒灯和灯带1开着吗"
+
+    def load(base, adapter, receipt):
+        assert base == model and adapter == dest / "adapter"
+        assert receipt["trial"] == preview.trial.COUNTED_TRIAL
+
+        def score(rows):
+            calls.append(rows)
+            batch = pair.questions(preview.ROOM, text)
+            assert rows == [(q["state"], q["question"]) for q in batch]
+            return [
+                [float(c == v) for c in q["codes"]]
+                for q, v in zip(batch, ("read", "status", "status", "observe"), strict=True)
+            ], 9
+
+        return score
+
+    monkeypatch.setattr(preview.trial, "runtime", load)
+    with pytest.raises(ValueError, match="digest_mismatch"):
+        preview.load(model, dest, "0" * 64, version=inv.VERSION)
+    planner = preview.load(model, dest, report["digest"], version=inv.VERSION)
+    assert planner("帮我开筒灯") is None
+    result = planner(text)
+    assert result["结果"] == "unverified_plan" and result["计划"] is None
+    assert len(calls) == 1
+    assert result["云端调用"] is False and result["实物写入"] is False
+
+
 def test_isolated_counted_entrypoint_and_wrong_mode(scope_kit, tmp_path):
     m, args, flags, heads = counted_fixture(scope_kit)
     model, _, _, _, dest = args

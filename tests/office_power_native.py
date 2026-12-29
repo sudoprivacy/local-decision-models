@@ -51,8 +51,9 @@ def _cases():
         (os.environ["LDM_REPLAY_" + key], os.environ["LDM_REPLAY_" + key + "_SHA256"])
         for key in ("INPUTS", "PROPOSALS", "REVIEWS")
     ]
-    for room, text, plan, req, reply, names in paired_rows(*sources):
-        case = project(room, text, plan, req, reply, registered_rooms=names)
+    version = os.environ.get("LDM_COUNTED_REVIEW")
+    for room, text, plan, req, reply, names in paired_rows(*sources, counted_review=version):
+        case = project(room, text, plan, req, reply, registered_rooms=names, counted_review=version)
         yield case, text, plan["inference_ms"], req["request_id"]
 
 
