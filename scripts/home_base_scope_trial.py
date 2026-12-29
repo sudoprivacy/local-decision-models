@@ -22,6 +22,7 @@ from home_base_replay import check_schema, checked_adapter, runtime
 VERSION = "home.offline.revision.v2"
 TRIAL = "home.offline.revision.v3"
 COUNTED_TRIAL = "home.offline.counted.pair.v1"
+LEVEL_TRIAL = "home.offline.counted.pair.levels.v1"
 HEADS = ("scope", "revision", "omission")
 COUNTED_HEADS = HEADS + ("first", "second")
 
@@ -77,7 +78,7 @@ def load_heads(path, digest, weights, *, counted=False):
     return heads
 
 
-def submit(record, score, heads, *, counted=False):
+def submit(record, score, heads, *, counted=False, level_counts=False):
     """Return one advice result, never the most favorable of several alternatives."""
     start = time.perf_counter_ns()
     if counted and set(heads) != set(COUNTED_HEADS):
@@ -90,6 +91,7 @@ def submit(record, score, heads, *, counted=False):
         paired_channels=True,
         revision=heads["revision"],
         counted=counted,
+        level_counts=level_counts,
     )
     plan = result["plans"]["guarded_revision"]
     if plan["mode"] != "advice" or plan["executed"] is not False:
@@ -100,6 +102,9 @@ def submit(record, score, heads, *, counted=False):
         )
         if counted:
             import home_base_counted_pair as interface
+
+            if level_counts:
+                interface = interface.LevelCounts
         else:
             interface = roles.turn
         if plan["request_binding"] != interface.binding(room, record["text"]):
@@ -110,7 +115,7 @@ def submit(record, score, heads, *, counted=False):
             plan = dict(plan, route="stop", steps=[], preserve=[], abstained="matched_extra_target")
     return dict(
         plan=plan,
-        trial=COUNTED_TRIAL if counted else TRIAL,
+        trial=LEVEL_TRIAL if level_counts else COUNTED_TRIAL if counted else TRIAL,
         scope_checked=result["scope_checked"],
         revision_checked=result["revision_ms"] > 0,
         scope_ms=result["scope_ms"],

@@ -3,6 +3,7 @@
 import argparse
 import ast
 import hashlib
+import re
 import tomllib
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
@@ -55,6 +56,7 @@ def build(
     office_context_preview=False,
     office_overlap_preview=False,
     office_extent_preview=False,
+    office_counted_preview=None,
 ):
     variants = (
         pair_study,
@@ -67,9 +69,16 @@ def build(
         office_context_preview,
         office_overlap_preview,
         office_extent_preview,
+        office_counted_preview is not None,
     )
     if sum(variants) > 1:
         raise ValueError("multiple_studies")
+    if office_counted_preview is not None:
+        if type(office_counted_preview) is not str or not re.fullmatch(
+            "[0-9a-f]{64}", office_counted_preview
+        ):
+            raise ValueError("invalid_preview_digest")
+        office_extent_preview = True
     base = Path(__file__).resolve().parents[1] / "src" / "ldm" / "mentor"
     changes = {}
     if pair_study:
@@ -118,6 +127,12 @@ def build(
                         "    from . import preview_extent\n"
                         "    message = web.render(preview_extent.check(text, check(text, result)))",
                     )
+                if office_counted_preview is not None:
+                    hook = hook.replace(
+                        "    message = web.render(preview_extent.check(text, check(text, result)))",
+                        "    from .counted_client import single_location\n"
+                        "    message = web.render(single_location(text, preview_extent.check(text, check(text, result))))",
+                    )
                 source = source.replace(anchor, hook)
             files[f"mentor/{module}.py"] = source.encode("utf8")
     if level_preview:
@@ -158,6 +173,27 @@ def build(
         files["mentor/preview_source.py"] = (base / "preview_source.py").read_text(encoding="utf8").encode()
     if joint_preview:
         files["mentor/preview_joint.py"] = (base / "preview_joint.py").read_text(encoding="utf8").encode()
+    if office_counted_preview is not None:
+        scripts = Path(__file__).resolve().parent
+        for module in (
+            "home_base_preview_wire",
+            "home_base_pair_verdict",
+            "home_base_pair_targets",
+            "home_base_pair_inventory",
+        ):
+            files[module + ".py"] = (scripts / (module + ".py")).read_text(encoding="utf8").encode()
+        for module in ("__init__", "home_base"):
+            files["ldm/" + module + ".py"] = (
+                (base.parent / (module + ".py")).read_text(encoding="utf8").encode()
+            )
+        files["mentor/counted_client.py"] = (base / "counted_client.py").read_text(encoding="utf8").encode()
+        files["__main__.py"] = (
+            "import sys\nfrom mentor.office_preview import serve\n"
+            "def pair(text):\n"
+            "    from mentor.counted_client import preview\n"
+            f"    return preview(text, {office_counted_preview!r})\n"
+            "serve(sys.stdin.buffer, sys.stdout.buffer, pair_planner=pair)\n"
+        ).encode()
     with ZipFile(destination, "x") as bundle:
         for name, content in files.items():
             item = ZipInfo(name)
@@ -171,6 +207,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("destination", type=Path)
     study = parser.add_mutually_exclusive_group()
+    study.add_argument(
+        "--office-counted-preview",
+        metavar="KIT_SHA256",
+        help="Use the local counted kit for synthetic two-lamp previews only",
+    )
     study.add_argument(
         "--office-extent-preview",
         action="store_true",

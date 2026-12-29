@@ -93,7 +93,9 @@ def _compare_checked(room, text, batch, base, response, head):
     return compare_scope(room, text, batch, base, response, role), scores, elapsed
 
 
-def replay(record, score, head, detector, *, paired_channels=False, revision=None, counted=False):
+def replay(
+    record, score, head, detector, *, paired_channels=False, revision=None, counted=False, level_counts=False
+):
     """Use the same private room export and optional omission evidence for every variant."""
     if type(record) is not dict or not {"room", "snapshot", "text"} <= record.keys() <= {
         "room",
@@ -110,10 +112,13 @@ def replay(record, score, head, detector, *, paired_channels=False, revision=Non
         raise ValueError("invalid_registry")
     room = from_snapshot(record["room"], record["snapshot"], registered_scenes=tuple(scenes))
     text = record["text"]
-    if type(counted) is not bool:
+    if type(counted) is not bool or type(level_counts) is not bool or (level_counts and not counted):
         raise ValueError("invalid_review_mode")
     if counted:
         import home_base_counted_pair as interface
+
+        if level_counts:
+            interface = interface.LevelCounts
     else:
         interface = turn
     key = interface.binding(room, text)

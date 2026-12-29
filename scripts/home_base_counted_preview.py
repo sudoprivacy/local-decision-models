@@ -9,19 +9,17 @@ from __future__ import annotations
 import json
 from copy import deepcopy
 from pathlib import Path
-from time import perf_counter
 
 import home_base_pack as pack
 import home_base_scope_trial as trial
 from home_base_lamp_bridge import _check_envelope, _goals
 from home_base_pair_methods import reviewer
-from home_base_pair_verdict import room_pair
 from home_base_prepare import encoded, sha
+from home_base_preview_wire import fixture, reviewed
 
-from ldm import home_base
 from ldm.mentor import nine_wire
 
-ROOM = home_base.Room("双灯模拟", tuple(home_base.Device(n, "lamp") for n in nine_wire.LAMPS))
+ROOM = fixture(nine_wire.LAMPS)
 
 
 def record(text):
@@ -33,81 +31,57 @@ def record(text):
     )
 
 
-def _display(goals, plan):
-    steps = [
-        {"设备": item["device"], "动作": goals[item["device"]]["op"], "值": item.get("value")}
-        for item in plan["steps"]
-    ]
-    return {"步骤": steps, "保持原状": list(plan["preserve"])}
-
-
-def _validated_plan(text, result, names):
-    if type(result) is not dict or result.get("trial") != trial.COUNTED_TRIAL:
+def _validated_plan(text, result, names, *, level_counts=False):
+    expected = trial.LEVEL_TRIAL if level_counts else trial.COUNTED_TRIAL
+    if type(result) is not dict or result.get("trial") != expected:
         raise ValueError("expected_counted_kit")
     plan = deepcopy(result["plan"])
-    _check_envelope(ROOM, text, plan, allow_status=True, counted=True)
+    _check_envelope(ROOM, text, plan, allow_status=True, counted=True, level_counts=level_counts)
     if plan["route"] != "write":
         return None
     if result.get("scope_checked") is not True or type(result.get("revision_checked")) is not bool:
         raise ValueError("missing_counted_checks")
+    # Two absolute levels cannot be represented by this preview protocol.
+    # Decline the whole turn before serializing, without dropping either lamp.
+    if level_counts and sum(step.get("operation") == "brightness" for step in plan["steps"]) > 1:
+        return None
     return plan, _goals(ROOM, text, plan, set(names), ())
+
+
+def propose(text, names, submit, *, level_counts=False):
+    row = record(text)
+    before = encoded(row)
+    checked = _validated_plan(text, submit(row), names, level_counts=level_counts)
+    if encoded(row) != before:
+        raise ValueError("input_changed")
+    if checked is None:
+        return None
+    plan, goals = checked
+    ordered = [item["device"] for item in plan["steps"]] + plan["preserve"]
+    return [[name, goals[name]["op"], goals[name]["value"]] for name in ordered]
 
 
 def planner(submit, complete, *, version):
     """Only the named, independently reviewed pair can reach the preview renderer."""
-    method = reviewer(version)
     if version is None:
         raise ValueError("explicit_review_version_required")
+    method = reviewer(version)
 
     def preview(text):
-        if len(home_base._references(ROOM, text)) != 2:
-            return None
-        start = perf_counter()
-        receipt = {
-            "实物写入": False,
-            "云端调用": False,
-            "路径": "本地 9B 基模",
-            "计划": None,
-            "结果": "unverified_plan",
-        }
-        reviewing = False
-        try:
-            names = room_pair(ROOM, text)
-            row = record(text)
-            before = encoded(row)
-            checked = _validated_plan(text, submit(row), names)
-            if encoded(row) != before:
-                raise ValueError("input_changed")
-            if checked is not None:
-                plan, goals = checked
-                reviewing = True
-                receipt["路径"] += " · 30B 独立复核"
-                # No initial answers, expected labels or room state go to this model.
-                raw = complete(*method.question(text, names))
-                if goals == method.parse(text, names, raw):
-                    receipt["计划"] = _display(goals, plan)
-                    receipt["结果"] = "verified"
-                    for device in nine_wire.synthetic_room("")["devices"]:
-                        name = device["display_name"]
-                        if goals.get(name, {}).get("op") == "bright" and device["state"]["power"] is False:
-                            receipt["调光前需开灯"] = name
-                else:
-                    receipt["结果"] = "unconfirmed_roles"
-        except (ValueError, TypeError, KeyError, OSError, RuntimeError):
-            receipt["结果"] = "local_review_failed" if reviewing else "local_failed"
-        receipt["总耗时毫秒"] = round(1000 * (perf_counter() - start))
-        return receipt
+        return reviewed(
+            text,
+            ROOM,
+            lambda t, n: propose(t, n, submit),
+            complete,
+            lambda: nine_wire.synthetic_room(""),
+            method=method,
+        )
 
     return preview
 
 
-def load(model, kit, digest, *, version):
-    """Load once in a trusted local model host with the same source as the kit."""
-    from ldm.mentor import local_teacher
-
-    if version is None:
-        raise ValueError("explicit_review_version_required")
-    reviewer(version)
+def load_student(model, kit, digest, *, level_counts=False):
+    """Keep weights in a single, offline model process. No credentials are required."""
     model, kit = Path(model), Path(kit)
     flags = dict(lamp_groups=True, turn_review=True, scope_trial=True, counted_pair=True)
     info = pack.verify(model, kit, digest, **flags)
@@ -121,6 +95,15 @@ def load(model, kit, digest, *, version):
         raise ValueError("kit_changed_during_load")
 
     def submit(row):
-        return trial.submit(row, score, heads, counted=True)
+        return trial.submit(row, score, heads, counted=True, level_counts=level_counts)
 
-    return planner(submit, local_teacher._complete, version=version)
+    return submit
+
+
+def load(model, kit, digest, *, version):
+    from ldm.mentor import local_teacher
+
+    if version is None:
+        raise ValueError("explicit_review_version_required")
+    reviewer(version)
+    return planner(load_student(model, kit, digest), local_teacher._complete, version=version)

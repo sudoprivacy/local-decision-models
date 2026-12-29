@@ -30,11 +30,13 @@ def matched_extra(room, text, first, second):
     return bool(_spans(first, row) & _spans(second, row))
 
 
-def questions(room, text):
+def questions(room, text, *, arm="counts"):
+    if arm not in ("counts", "level_counts"):
+        raise ValueError("invalid_counted_arm")
     refs = home._references(room, text)
     if len(refs) != 2 or any(d.kind != "lamp" for d in refs):
         raise ValueError("expected_two_lamps")
-    return experiment.questions(room, text, "counts")
+    return experiment.questions(room, text, arm)
 
 
 def binding(room, text):
@@ -42,18 +44,34 @@ def binding(room, text):
     return sha(encoded([VERSION, turn.binding(room, text), questions(room, text)]))
 
 
-def score_turn(room, text, score):
-    batch = questions(room, text)
-    trace = experiment.probe(room, text, "counts", score)
-    base = experiment.checked_decision(room, text, "counts", trace)
+def score_turn(room, text, score, *, arm="counts"):
+    batch = questions(room, text, arm=arm)
+    trace = experiment.probe(room, text, arm, score)
+    base = experiment.checked_decision(room, text, arm, trace)
     route, review = trace["route"], trace["review"]
     return batch, base, dict(ms=route["ms"], votes=route["votes"] + review["votes"])
 
 
-def archived(room, text, trace):
+class LevelCounts:
+    """Opt-in preview protocol. Even unchanged prompts cannot reuse older receipts."""
+
+    VERSION = "home.counted.pair.levels.v1"
+    matched_extra = staticmethod(matched_extra)
+
+    @classmethod
+    def binding(cls, room, text):
+        batch = questions(room, text, arm="level_counts")
+        return sha(encoded([cls.VERSION, turn.binding(room, text), batch]))
+
+    @staticmethod
+    def score_turn(room, text, score):
+        return score_turn(room, text, score, arm="level_counts")
+
+
+def archived(room, text, trace, *, arm="counts"):
     """Recheck both raw sections before allowing a replay of this one private request."""
-    batch = questions(room, text)
-    experiment.checked_decision(room, text, "counts", trace)
+    batch = questions(room, text, arm=arm)
+    experiment.checked_decision(room, text, arm, trace)
     raw = encoded(trace)
     expected = [(row["state"], row["question"]) for row in batch]
 

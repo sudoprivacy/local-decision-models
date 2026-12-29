@@ -43,11 +43,14 @@ def _targets(room, text):
     return {d.name for d in names}
 
 
-def _check_envelope(room, text, proposal, *, allow_status=False, counted=False):
-    if type(counted) is not bool:
+def _check_envelope(room, text, proposal, *, allow_status=False, counted=False, level_counts=False):
+    if type(counted) is not bool or type(level_counts) is not bool or (level_counts and not counted):
         raise ValueError("invalid_review_mode")
     if counted:
         import home_base_counted_pair as interface
+
+        if level_counts:
+            interface = interface.LevelCounts
     else:
         interface = turn
     fields = {"schema", "mode", "executed", "request_binding", "route", "steps", "preserve", "inference_ms"}

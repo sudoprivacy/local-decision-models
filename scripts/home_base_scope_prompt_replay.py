@@ -19,11 +19,17 @@ VERSION = "home.scope.full.prompt.study.v1"
 
 
 def questions(room, text, arm):
-    review = "counts" if arm == "focus" else arm
+    review = "counts" if arm in ("focus", "level_counts") else arm
     if review not in study.ARMS:
         raise ValueError("invalid_arm")
     batch = turn.questions(room, text)
     batch[-1] = study.questions(room, text)[study.ARMS.index(review)]
+    if arm == "level_counts" and any(
+        code.startswith("brightness:") for row in batch[1:-1] for code in row["codes"]
+    ):
+        batch[0]["question"]["question"] += (
+            "计算需要改变的灯具数量：调某盏灯的亮度算一次改动，开关另一盏也算一次。不要把百分数当成另一台设备。"
+        )
     if arm == "focus":
         refs = home._references(room, text)
         if len(refs) != 2 or any(d.kind != "lamp" for d in refs):
