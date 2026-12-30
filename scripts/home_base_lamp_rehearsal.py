@@ -209,17 +209,32 @@ def power_matrix(
     ones. It never accepts an address, maps no field IDs and uses no real lamps.
     The gold target may grade readback only, never supply a missing action.
     """
-    from collections import defaultdict
-    from itertools import product
-
     import home_base_release_audit as release
 
     sources = deepcopy((labels, reference, candidate, reference_scores, candidate_scores))
     release.power_stages(
         *sources, reference_final_state=reference_final_state, candidate_final_state=candidate_final_state
     )
+    return _rehearse_powers(*sources[:3])
+
+
+def scope_matrix(labels, reference, candidate, reference_scores, candidate_scores):
+    """Validate complete one/two-lamp quartets before opening any loopback socket."""
+    import home_base_scope_stability as stability
+
+    sources = deepcopy((labels, reference, candidate, reference_scores, candidate_scores))
+    checked = stability.audit(*sources)
+    return dict(_rehearse_powers(*sources[:3]), scope=checked)
+
+
+def _rehearse_powers(labels, reference, candidate):
+    from collections import defaultdict
+    from itertools import product
+
+    import home_base_release_audit as release
+
     batch = []
-    for label, left, right in zip(*sources[:3], strict=True):
+    for label, left, right in zip(labels, reference, candidate, strict=True):
         sample = release._label(label, left, right)
         _, item, room = release._check(sample)
         _, names, _ = release._contrast(room, sample.record["text"], item)
