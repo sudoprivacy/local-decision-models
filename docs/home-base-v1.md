@@ -27,6 +27,25 @@
 
 这项检查只覆盖带数量和时间单位的表达，不能保证理解所有绝对时刻、省略、复合条件或上下文。它不签发定时任务，也不向外部模型发送内容。旧离线包的代码摘要不同，需要用对应代码复现，或重新打包后单独验收候选版。
 
+## 用完整房间包批量验收
+
+已有封装好的 `home.offline.room-kit.v1` 时，可以直接用下列两条命令。封装过程见[整间房的计划生成与复核](#把整间房的计划生成与复核打成同一份离线包)。这份包在通用包上增加了数值、动作和撤回等复核，两个入口的包和摘要不能互换。
+
+在隔离环境使用与发布版本对应的可信代码。`NF4` 指向本地基座，`ROOM_BUNDLE` 是含 `room.json` 和 `request/` 的私有目录，`ROOM_PIN` 和 `INPUT_SHA` 分别来自独立保存的发布记录和测试集清单。先核验包，再在同一进程里加载一次模型并按序处理整批请求。
+
+```bash
+export PYTHONPATH=src
+python -B scripts/home_base_room_cli.py verify \
+  --model "$NF4" --bundle "$ROOM_BUNDLE" --digest "$ROOM_PIN"
+python -B scripts/home_base_room_cli.py replay \
+  --model "$NF4" --bundle "$ROOM_BUNDLE" --digest "$ROOM_PIN" \
+  --input "$RECORDS" --input-sha256 "$INPUT_SHA" --output "$RESULT"
+```
+
+- 输入为私有 JSONL。每行只含 `room`、`registered_rooms`、`snapshot`、`text` 和可选的 `registered_scenes`。标准答案另存。输入上限为 4,096 行、每行 256 KiB、总计 16 MiB。所有行在加载 9B 之前校验。
+- 输入和结果保存在仓库、基座和包目录外。输出使用一个新文件，父目录须已存在且支持硬链接。程序只在全部回执通过校验后发布结果，不覆盖已有文件。每行对应一条原请求，可交给 `home_base_release_audit.py` 比较。回执含设备名称，只保存在本机私有目录。
+- 汇总给出两个文件的摘要、各类计划数、追加评分批次数和耗时。推理时间取模型回执，计划时间从调用规划器到取得回执，均给出中位数和 P95。计划时间不含模型加载、文件处理、网页传输或设备执行。所有计划均为 `executed=false`。`mentor` 只表示需要进一步处理，不代表已创建预约。
+
 ## 一次打包，换机复验
 
 这条路径供工程人员验收基模。输入是已经核实的易来房间快照和原话，输出是完整建议。员工网页「住宅方案试用」仍使用合成房间。「办公室设备助手」的实物控制和设备读回另行验收。
