@@ -113,6 +113,7 @@ def format_plan(result, handshake_ms):
             "invalid_amount": "未能核对时长或亮度值。请用一个明确的时长或百分比重试。",
             "duration_unsupported": "当前预览只支持等一段时间再开关灯，暂不支持分时操作或到时自动恢复。",
             "unverified_timing": "未能确认整句话是否要求在同一个时间点操作。本次已停止。",
+            "unverified_request": "没有确认你要我安排延时操作，这次没有生成计划。",
             "no_explicit_target": "请明确指定合成房间里的灯。",
             "unverified_plan": "动作、时间或目标未通过复核，已停止。",
             "future_vs_now": "9B 判断为以后执行，本地复核却给出了立即操作的步骤。时间要求不一致，已停止。",

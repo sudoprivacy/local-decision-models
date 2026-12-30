@@ -131,6 +131,8 @@ def _delay_preview(text, result):
     checked["路径"] += " · 延时方案核对"
     try:
         plan = pair_delay.resolve(text, complete=local_teacher._complete, suggest=pair_delay.projected)
+    except pair_delay.NoDelegation:
+        return dict(checked, 结果="unverified_request")
     except (ValueError, TypeError, KeyError, OSError):
         return checked
     if plan:

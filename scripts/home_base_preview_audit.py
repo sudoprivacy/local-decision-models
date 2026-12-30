@@ -29,6 +29,7 @@ _REFUSALS = (
     "invalid_amount",
     "duration_unsupported",
     "unverified_timing",
+    "unverified_request",
     "unverified_plan",
     "unknown_location",
     "extra_effect",

@@ -54,6 +54,9 @@ def test_handoff_kit_is_explicit_and_isolated(wire, tmp_path):
         "location",
         "scope",
         "condition",
+        "discussion",
+        "missing_purpose",
+        "contradictory_purpose",
         "contradiction",
         "no_condition_verdict",
         "teacher",
@@ -93,6 +96,14 @@ def test_handoff_bound_to_original_message(wire, monkeypatch, fault):
         )
 
     def complete(system, text, schema, limit):
+        if system == pair_delay._PURPOSE:
+            assert json.loads(text) == {"原话": TEXT}
+            assert schema["properties"]["类别"]["enum"] == ["实际", "讨论"]
+            if fault == "missing_purpose":
+                return "{}"
+            if fault == "contradictory_purpose":
+                return '{"类别":"讨论","类别":"实际"}'
+            return json.dumps({"类别": "讨论" if fault == "discussion" else "实际"})
         assert json.loads(text) == {"原句": TEXT}
         if system == pair_delay._CONDITIONS:
             if fault == "condition":
@@ -136,6 +147,9 @@ def test_handoff_bound_to_original_message(wire, monkeypatch, fault):
         assert "600 秒后打开灯带1，灯带2保持不变。" in web.render(r)
     else:
         assert r["计划"] is None
+        if fault == "discussion":
+            assert r["结果"] == "unverified_request"
+            assert "没有确认你要我安排延时操作" in web.render(r)
 
 
 @pytest.mark.parametrize(
@@ -181,6 +195,9 @@ def test_review_compares_original_and_alias_delays(monkeypatch, phrase, wait, se
     source = f"灯带1保持，{phrase}后关掉灯带2"
 
     def answer(prompt, text, schema, limit):
+        if prompt == pair_delay._PURPOSE:
+            assert json.loads(text) == {"原话": source}
+            return json.dumps({"类别": "实际"})
         if prompt == pair_delay._CONDITIONS:
             return json.dumps({"前提原文": "无", "判断": "无前提"})
         if prompt == pair_delay._TASK:
