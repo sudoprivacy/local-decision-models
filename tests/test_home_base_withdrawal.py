@@ -1,5 +1,6 @@
 """An omitted action must not turn into a new preservation constraint."""
 
+from itertools import product
 from pathlib import Path
 
 import pytest
@@ -33,6 +34,26 @@ def test_explicit_withdrawal_is_distinct_from_preserving_and_stopping(experiment
     ):
         assert m.resolve(ROOM, TEXT, votes) == m.turn.resolve(ROOM, TEXT, votes)
     assert m.resolve(ROOM, TEXT, ["one", "preserve", "off", "named_now"]).preserve == ("乙灯",)
+
+
+def test_exact_partial_plan_reachable_only_with_a_withdrawal_role(experiment):
+    m = experiment
+    rows = m.questions(ROOM, TEXT)
+    reachable = set()
+    additions = set()
+    for votes in product(*(q["codes"] for q in rows)):
+        plan = m.resolve(ROOM, TEXT, votes)
+        if m.WITHDRAW in votes:
+            if plan.route != "stop":
+                additions.add(plan)
+        else:
+            assert plan == m.turn.resolve(ROOM, TEXT, votes)
+            reachable.add(plan)
+    assert additions == {
+        Decision("write", ((lamp, action),)) for lamp in ("甲灯", "乙灯") for action in ("on", "off")
+    }
+    assert additions.isdisjoint(reachable)
+    assert Decision("write", (("甲灯", "off"),), ("乙灯",)) in reachable
 
 
 def test_withdrawal_cannot_override_other_votes(experiment):
