@@ -1178,4 +1178,27 @@ blended = interpolate(parent, individual, fraction=0.8)
 
 每次将选定的单份模型放入 `options["models"]["heads"]["omission"]`，用 `home_base_contact_kit.pack` 重新打包。数量检查开关在最外层清单固定。分别报告每组能否完整标出所有仍有效的设备名、正常请求被误拦的次数、错误操作建议数和整份计划是否正确。单独测到片段重叠不能算完整识别。回放时给各候选相同的 9B 评分，再用新房间与新说法核实泛化。当前实验未接入员工网页。
 
+### 复查单路触点的开合方向与教程误操作
+
+以下两项实验相互独立，均只用于离线开发。它们不更新办公室原有的模型或执行权限。
+
+**设备名对照。** 对一条只提及一个面板或继电器一次的指令，用 `scripts/home_base_contact_alias.py` 构造同批四问。第一、二、四问保留原始范围、原始对象和整句用途。第三问从第二问复制，只在三个对象字段中把同一段登记名称换成类型代号。动作选项、通道、用户其余文字和选项顺序保持不变。已有重名或指代不唯一时不跑这项实验。别名不进入设备目录，不能用于查找实物。
+
+```python
+import home_base_contact_alias as probe
+from home_base_score import score_batch
+
+batch = probe.questions(room, text)
+trace = score_batch(batch, score, turn_review=True)
+original, alternate = probe.compare(room, text, trace)
+```
+
+`compare` 会根据原房间和原话重建问题，再核对投票、总批次摘要和选项分布。两份决定使用相同的范围与用途判断，分别选原名和代号那一问的答案。两份结果都指向原先登记的设备。对照只能说明该批输入对设备名的敏感性。不要把某个代号下的结果当成原三问的回执，也不要用它翻转已审核的指令。对成对的开合请求，要检查两条同时正确的比例，另列选错通道、选反方向、应停未停和原本正确却被拦下的数量。
+
+**独立复核。** 用 `scripts/home_base_effect_guard.py` 验证一次轻量判断能否同时识别写作、教程等非执行请求和单路触点的方向。把原句交给 `home_base_target_spans.encode(room, text)`，登记名称只保留设备类型。按意图给出 `withhold`、`close`、`open` 或 `other`。后者包括应执行的灯光、窗帘、背光及其他非单路任务。相同操作要配上询问步骤、改写句子和要求实际执行的不同语境。不能仅以引号或“现在”判断用途。
+
+在有内存和时间上限的单线程低优先级进程中调用 `fit(samples, held=held, seed=seed, steps=steps, size=size, seconds=seconds)`，训练与留出行按忽略设备名和标点的模式隔离。词表、权重与训练设计摘要只留在私有目录。再用 `review(record, receipt, model)` 核对原始建议，包含按中文亮度扩展的回执。非写入请求保持不变。单设备单路操作需要方向一致，其他计划只接受整份否决或整份保留。新判断不能把反向操作改成正向、补发取消的请求、移除部分动作后继续，或授权执行。
+
+统计时把误拦完整正确计划和拦下动作正确但保护项有误的计划分开。把错选方向改成停止只能算减少风险。只有完整回答符合预期才算改对。
+
 本轮训练配置、失败项及后续结果见[同一份验收记录](https://s.shareone.vip/s/home-training-tracker#decision-mentor-1227)。
