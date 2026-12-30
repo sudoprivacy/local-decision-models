@@ -124,11 +124,17 @@ def _read(gateway, ids):
 
 @pytest.fixture(scope="module")
 def web_client():
+    with _runtime("office_power_web.py") as send:
+        yield send
+
+
+@contextmanager
+def _runtime(script):
     args = [
         os.environ["LDM_WEB_PYTHON"],
         "-I",
         "-B",
-        str(Path(__file__).with_name("office_power_web.py")),
+        str(Path(__file__).with_name(script)),
         os.environ["LDM_PLUGIN_ROOT"],
     ]
     with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as client:
