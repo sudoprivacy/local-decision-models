@@ -289,6 +289,7 @@ def test_keep_single_does_not_hide_a_different_room(monkeypatch, place, preserve
     from ldm.mentor import counted_client as client
 
     monkeypatch.setattr(client.preview_checks, "_place", lambda *_: place)
+    monkeypatch.setattr(client.local_teacher, "_complete", lambda *_: '{"类别":"保持"}')
     original = {
         "计划": {"步骤": [{"动作": "keep"}], "保持原状": []},
         "路径": "test",
@@ -302,6 +303,44 @@ def test_keep_single_does_not_hide_a_different_room(monkeypatch, place, preserve
     assert original["计划"] and original["结果"] == "verified"
     declined = original | {"计划": None}
     assert client.single_location(TEXT, declined) is declined
+
+
+@pytest.mark.parametrize("keep_step", [True, False])
+@pytest.mark.parametrize(
+    "reply,code",
+    [
+        ('{"类别":"保持"}', "verified"),
+        ('{"类别":"其他"}', "unverified_keep"),
+        ('{"类别":"保持","类别":"其他"}', "local_review_failed"),
+        ('{"类别":"保持","步骤":[]}', "local_review_failed"),
+        ('{"类别":"撤销"}', "local_review_failed"),
+        ("{}", "local_review_failed"),
+    ],
+)
+def test_single_keep_requires_positive_request(monkeypatch, keep_step, reply, code):
+    from ldm.mentor import counted_client as client
+
+    text = "先开射灯，算了，什么也别安排"
+    seen = []
+
+    def complete(prompt, source, schema, limit):
+        assert prompt == client._SINGLE_HOLD
+        assert json.loads(source) == {"原话": text}
+        assert schema["properties"]["类别"]["enum"] == ["保持", "其他"]
+        seen.append(text)
+        return reply
+
+    monkeypatch.setattr(client.local_teacher, "_complete", complete)
+    monkeypatch.setattr(client.preview_checks, "_place", lambda *_: True)
+    plan = {"步骤": [{"动作": "keep"}], "保持原状": []} if keep_step else {"步骤": [], "保持原状": ["射灯"]}
+    result = {"计划": plan, "路径": "test", "结果": "verified", "总耗时毫秒": 1}
+    got = client.single_location(text, result)
+    assert got["结果"] == code and got["计划"] == (plan if code == "verified" else None)
+    assert seen == [text] and result["计划"] == plan
+    for action in ["on", "off", "bright", "read"]:
+        other = result | {"计划": {"步骤": [{"动作": action}], "保持原状": []}}
+        assert client.single_location(text, other) is other
+    assert seen == [text]
 
 
 def test_unsupported_two_levels_stop_without_becoming_a_transport_error(wire):

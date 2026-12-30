@@ -17,9 +17,12 @@ from statistics import median
 
 from home_base_prepare import private_path, sha
 
+from ldm.home_base import Device, Room, _references
+from ldm.mentor.nine_wire import LAMPS
 from ldm.mentor.web import format_plan
 
 _TITLE = "**合成房间 · 仅预览**"
+_ROOM = Room("合成房间", tuple(Device(n, "lamp") for n in LAMPS))
 _TIP = "每次试用都从同一组模拟灯态开始。要控制实物，请在左侧选择「办公室设备助手」。"
 _TERMINAL = re.compile(r"本地 9B[^\r\n]* · 规划用时 [0-9]+\.[0-9]{2} 秒 · 未操作设备，未创建预约。")
 _EARLY_STOP = re.compile(r"停止 · 规划用时 [0-9]+\.[0-9]{2} 秒 · 未操作设备，未创建预约。")
@@ -32,6 +35,7 @@ _REFUSALS = (
     "duration_unsupported",
     "unverified_timing",
     "unverified_request",
+    "unverified_keep",
     "unverified_plan",
     "unknown_location",
     "extra_effect",
@@ -73,6 +77,12 @@ def _cases(data, refusals, errors):
             type(expected) is not str or not expected.strip() or expected in refusals | errors
         ):
             raise ValueError("invalid_expected_reply")
+        if expected is not None:
+            # Only named-lamp plans are supported by this synthetic preview.
+            # Check the roster before inference, never derive a goal from it.
+            named = set(_references(_ROOM, text))
+            if not named or named != set(_references(_ROOM, expected)):
+                raise ValueError("expected_target_mismatch")
         if seen.setdefault(text, expected) != expected:
             raise ValueError("conflicting_expectations")
     return rows
@@ -114,12 +124,18 @@ def _timings(values):
     return {"median": median(values), "p95": sorted(values)[math.ceil(len(values) * 0.95) - 1]}
 
 
-def audit(cases, cases_sha256, capture, capture_sha256):
+def check_cases(cases, cases_sha256):
+    """Check the frozen preview labels before a potentially expensive replay."""
     errors = {_body(code) for code in ("local_failed", "local_review_failed", "unknown")}
     refusals = {_body(code) for code in _REFUSALS}
     if refusals & errors:
         raise ValueError("invalid_refusal_keys")
     examples = _cases(_read(cases, cases_sha256), refusals, errors)
+    return examples, refusals, errors
+
+
+def audit(cases, cases_sha256, capture, capture_sha256):
+    examples, refusals, errors = check_cases(cases, cases_sha256)
     lines = _read(capture, capture_sha256).splitlines()
     if not 0 < len(lines) <= len(examples):
         raise ValueError("invalid_capture_length")
@@ -154,11 +170,22 @@ def audit(cases, cases_sha256, capture, capture_sha256):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--check-cases-only", action="store_true")
     for name in ("cases", "capture"):
-        parser.add_argument("--" + name, required=True, type=Path)
-        parser.add_argument("--" + name + "-sha256", required=True)
+        parser.add_argument("--" + name, required=name == "cases", type=Path)
+        parser.add_argument("--" + name + "-sha256", required=name == "cases")
+    args = parser.parse_args()
+    if args.check_cases_only:
+        if args.capture is not None or args.capture_sha256 is not None:
+            parser.error("Do not supply a capture when checking labels only.")
+    elif args.capture is None or args.capture_sha256 is None:
+        parser.error("The reply audit requires both capture arguments.")
     try:
-        result = audit(**vars(parser.parse_args()))
+        if args.check_cases_only:
+            examples, _, _ = check_cases(args.cases, args.cases_sha256)
+            print(json.dumps({"labels_checked": len(examples)}))
+            return
+        result = audit(args.cases, args.cases_sha256, args.capture, args.capture_sha256)
     except (OSError, ValueError, TypeError, RecursionError):
         parser.error("Invalid preview archive. Check the private paths, digests, and receipt format.")
     print(json.dumps(result, sort_keys=True))

@@ -162,6 +162,38 @@ def test_archive_binding(audit, tmp_path, fault):
         audit.audit(*args)
 
 
+@pytest.mark.parametrize(
+    "target",
+    [
+        "8 秒后关闭射灯，灯带1保持不变。",
+        "8 秒后关闭灯带2。",
+        "保持筒灯，8 秒后关闭灯带2，灯带1保持不变。",
+        "8 秒后关闭灯带20，灯带1保持不变。",
+    ],
+)
+def test_frozen_positive_must_cover_the_named_fixture_lamps(audit, tmp_path, target):
+    cases, rows = trial(audit)
+    cases[0][1] = target
+    with pytest.raises(ValueError, match="expected_target_mismatch"):
+        audit.check_cases(*write(audit, tmp_path, cases, rows)[:2])
+
+
+def test_preflight_does_not_claim_inference(audit, tmp_path, monkeypatch, capsys):
+    import sys
+
+    cases, rows = trial(audit)
+    c, d, a, b = write(audit, tmp_path, cases, rows)
+    base = ["audit", "--cases", str(c), "--cases-sha256", d]
+    monkeypatch.setattr(sys, "argv", [*base, "--check-cases-only"])
+    audit.main()
+    assert json.loads(capsys.readouterr().out) == {"labels_checked": 3}
+    for extra in [[], ["--capture", str(a)], ["--check-cases-only", "--capture-sha256", b]]:
+        monkeypatch.setattr(sys, "argv", base + extra)
+        with pytest.raises(SystemExit) as error:
+            audit.main()
+        assert error.value.code == 2
+
+
 def test_incomplete_cli_returns_nonzero_and_only_aggregates(audit, tmp_path, monkeypatch, capsys):
     import sys
 
