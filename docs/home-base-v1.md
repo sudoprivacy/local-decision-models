@@ -1022,4 +1022,26 @@ PYTHONPATH=src:scripts python -B scripts/home_base_preview_audit.py \
 - 相同房间目录、原话、其他已登记房间相同的题只算一次。采样时间变动不会增加题数。同题的评分要求、答案或两版结果有冲突时停止统计。并列动作顺序不影响得分，动作依赖和时序需要另外检验。
 - `missing` 列出缺少正例的设备操作。一个包含多类操作的请求会出现在多个分类下，每类至多一次，必须整条计划正确才算通过。分类计数不能相加。测过一条通道、一个亮度值或一个窗帘位置，不能推出全部通道和取值都可用。
 
+### 在同一份计划上核对用户的目的
+
+离线实验分两步。先固定原 9B 和既有复核的回执，再让 `scripts/home_base_request_purpose.py` 读一遍原话。它只判断用户在处理文字、还有其他必须一并处理的要求，或没有发现这两种问题。它不能选择设备，也不能将“没有异议”当成操作许可。上游停下、转交、查询、盘点时原样保留。只有原本打算写入时，才可能撤下整份建议。此时 `steps` 和两类保持记录一同清空，`abstained` 保留原因。所有回执都是未执行的建议。
+
+训练时用 `home_base_target_spans.encode(room, text)` 编码原话，把已登记对象换成设备类型，保留词序和设备出现的位置。把编码行和人工指定的三类标签组成 `samples`，另外提供评测行 `held`。调用 `fit(samples, held=held, seed=seed, steps=steps, size=size, seconds=seconds)` 前，外层训练进程须设置单线程、低优先级及资源上限。模型只从训练分区构建词表。检查重合时忽略空白、标点和设备名称差异。没有重合也不代表语义独立，需另留新房间和未见表达。
+
+对照时固定一个模型或三份独立训练记录。三模型用 `scripts/home_base_purpose_panel.py` 的 `build(checkpoints)` 一次装载，每份 `Checkpoint` 由外部固定文件路径、文件摘要、训练设计摘要和词表。私有 safetensors 文件的元数据应为 `version=purpose.VERSION`、`design=训练设计摘要` 和 `vocab=sha(encoded(chars))`。运行前检验模型结构、数值和重复权重。下列调用不访问网关或模型服务。
+
+```python
+import home_base_purpose_panel as panel
+from home_base_plan_coverage import Sample, audit
+
+check = panel.build(checkpoints)
+samples = []
+for record, expected, advice in frozen_cases:
+    reviewed, votes, elapsed_ms = check(record, advice)
+    samples.append(Sample(record, expected, advice, reviewed))
+summary = audit(samples)
+```
+
+只有三票中至少两票无异议才沿用原写入建议。三票各异也停下。单独统计改对、误拦、错误动作、本地完整率，以及同一段话放进不同上下文后整组是否全对。耗时包含本地核对原回执和复核，单独报告，不与 9B 推理、网页传输和设备读回混算。按实验固定组合，不据单条答案临时更换。
+
 本轮训练配置、失败项及后续结果见[同一份验收记录](https://s.shareone.vip/s/home-training-tracker#decision-mentor-1227)。
