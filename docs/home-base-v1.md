@@ -579,6 +579,24 @@ PYTHONPATH="$KIT/runtime/src" python -B "$KIT/runtime/scripts/home_base_scope_tr
 
 不要仅测直接调光。另留改口、教程、定时、只改变其中一盏、两个目标分别有值、范围和相对调整等对照。相同文字换设备顺序须配对计分。加入完整建议流程前，还要核对原话摘要、目标范围、旧能力回归和原有复核服务。
 
+### 用冻结的请求包回放中文调光
+
+`scripts/home_base_quantity_preview.py` 是可单独启用的离线实验。它保留 9B 看到的用户原话，为明确的中文亮度提供数字候选，并在第一题中说明如何计算需要改变的设备数。各灯和整句的判断仍在同一批中评分。原有本地复核使用只替换数值单位的副本，复用同一批分数。两种表示、选项和每盏灯对应的数值都要能从原请求重新生成。若复核改变了操作、目标不全或数值错配，则不提供该操作建议。
+
+适用范围为点名一到两盏不同的已登记灯，每盏只提一次，至少有一个跟在灯名后的明确中文亮度目标。当前识别由「到、为、至、成」引出的百分之一到百分之一百、一成到十成。另一盏可以使用数字百分比，也可以只开关或明确保留。没有识别出适用数值的请求仍走原请求包，包括不支持的含混写法。判定它们是否应停下要另看测试结果。
+
+在受信构建时记录父包 `request.json` 的 SHA-256（`REQUEST_SHA`），用 `home_base_quantity_preview.digest(REQUEST_SHA)` 固定父摘要、实验版本及两个数值处理模块的源码，单独保留所得 `AMOUNT_SHA`。在评测之前固定输入 JSONL 的字节摘要、每条的完整期望和分组。输入一行一份原请求，输出须使用私有目录里的新文件。程序会校验父包及其依赖。原话、房间与逐条结果都留在仓库外。
+
+```sh
+python -B scripts/home_base_quantity_replay.py verify \
+  --model "$NF4" --root "$REQUEST_KIT" --parent "$REQUEST_SHA" --digest "$AMOUNT_SHA"
+python -B scripts/home_base_quantity_replay.py replay \
+  --model "$NF4" --root "$REQUEST_KIT" --parent "$REQUEST_SHA" --digest "$AMOUNT_SHA" \
+  --input "$REQUESTS" --input-digest "$INPUT_SHA" --output "$OUTPUT"
+```
+
+`home_base_quantity_audit.checked(record, result)` 可离线核对单条回执。对照时将同一条输入、完整期望、父包回执与候选回执包装成 `home_base_plan_coverage.Sample`（指标为 `plan`），调用 `home_base_quantity_audit.audit(samples)`。相同输入的结果必须一致，重复项只计一次。它能发现内容与请求错配，不能仅凭摘要证明模型实际运行过。保留独立运行记录，分开报告旧题复测、新题、错误操作建议和该操作却停下的请求。整个流程仅给出建议，转交不会触发外部请求、预约或设备控制。
+
 ### 用同一批评分定位完整计划的退步
 
 先冻结房间、原话、成对题号和预期答案。新旧版本对相同顺序的问题分别评分并保存原始分数。每个版本的私有目录包含 `scores.jsonl`、训练回执 `receipt.json` 和配套的 `heads/`。在各自目录外另存一份证据清单。`recipe` 记录题目配置文件的 SHA-256，`reference` 与 `candidate` 各用 `scores`、`receipt`、`heads` 记录上述两个文件和 `heads/heads.json` 的 SHA-256。第四项 `holdout_only` 必须是布尔值。清单摘要需独立留存，摘要校验只能发现内容变化，无法证明评分来源。

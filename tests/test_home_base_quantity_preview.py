@@ -42,10 +42,12 @@ def test_actual_user_message_remains_in_every_model_question(q, text, digits, va
     assert result == q.Amounts(digits, values)
     batch, numeric = q._questions(ROOM, text, result)
     assert numeric == q.turn.questions(ROOM, digits)
-    for a, b in zip(batch, numeric, strict=True):
+    for i, (a, b) in enumerate(zip(batch, numeric, strict=True)):
         assert a["state"]["用户原话"] == text
         assert a["state"] | {"用户原话": digits} == b["state"]
-        assert a["codes"] == b["codes"] and a["question"] == b["question"]
+        assert a["codes"] == b["codes"]
+        expected = b["question"] if i else b["question"] | {"question": q._BRIGHTNESS_SCOPE}
+        assert a["question"] == expected
     assert all("brightness:" + str(value) in batch[1]["codes"] for _, value in values)
 
 

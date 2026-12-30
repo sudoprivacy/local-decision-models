@@ -25,7 +25,11 @@ from home_base_score import score_batch
 
 from ldm import home_base as h
 
-VERSION = "home.offline.lamp-amount.v1"
+VERSION = "home.offline.lamp-amount.v2"
+_BRIGHTNESS_SCOPE = (
+    "判断用户现在是否要求改变本房间的设备。不同的亮度写法都按目标值理解。保留原状的设备不算改动。"
+    "若是教程、引述、否定、其他房间或要求不明就不操作。等待或条件要求交给老师。按需要改变的设备数选择。"
+)
 # The complement of a result (调到/设为/调成) can carry an absolute target.
 # A bare proportion can instead be a relative change or a statement of fact.
 _RESULT = re.compile(r"[到为至成]\s*$")
@@ -115,6 +119,8 @@ def _questions(room, text, args):
             or not after.keys() - before.keys() <= possible
         ):
             raise ValueError("changed_question")
+    # Keep all labels, ordered choices and the independent final question unchanged.
+    batch[0]["question"]["question"] = _BRIGHTNESS_SCOPE
     return batch, numeric
 
 
