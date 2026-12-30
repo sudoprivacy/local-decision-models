@@ -30,17 +30,21 @@ class Review:
     binding: str
 
 
-def build(raw, digest, training, *, edits, purpose, effects):
-    """Restore the shared and contact panels. Other reviewers are verified by their loaders."""
-    options = kit.restore(raw, digest, training)
-    options["models"]["check_count"] = True
-    edits = dict(edits)
-
+def _checks(edits):
     def panel(key):
         return tuple(edits.get(f"intent_{key}{i}", edits[f"{key}{i}"]) for i in range(3))
 
     veto = omission.build(tuple(edits[f"kind{i}"] for i in range(3)))
     annotate = intent.annotate(panel("kind"), panel("order"))
+    return veto, annotate
+
+
+def build(raw, digest, training, *, edits, purpose, effects):
+    """Restore the shared and contact panels. Other reviewers are verified by their loaders."""
+    options = kit.restore(raw, digest, training)
+    options["models"]["check_count"] = True
+    edits = dict(edits)
+    veto, annotate = _checks(edits)
 
     def review(record, *, score=None, trace=None):
         """Either score once or replay one verified trace, never do both."""
