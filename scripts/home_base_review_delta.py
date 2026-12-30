@@ -65,6 +65,39 @@ def apply(parent, parent_pin, delta, delta_pin, updated_pin, receipt, *, name):
     return result
 
 
+def verify_revision_successor(parent, parent_pin, receipt, updated, updated_pin, successor):
+    """Audit a trained child adapter and one replacement revision reviewer.
+
+    This does not rebind weights or approve an artifact. Both kits and both
+    receipts must already have independent trusted digests. Ordinary deltas
+    continue to require a single adapter throughout.
+    """
+    before = _open(parent, parent_pin, receipt)
+    after = _open(updated, updated_pin, successor)
+    if successor.get("parent") != receipt["candidate"]:
+        raise ValueError("wrong_revision_parent")
+    for field in ("model_config_sha256", "plugin_sha256"):
+        digest = receipt.get("inputs", {}).get(field)
+        if (
+            type(digest) is not str
+            or len(digest) != 64
+            or set(digest) - set("0123456789abcdef")
+            or digest != successor.get("inputs", {}).get(field)
+        ):
+            raise ValueError("revision_training_environment_changed")
+    for key in ("adapter_model.safetensors", "scoring_head.safetensors"):
+        if successor["candidate"][key] == receipt["candidate"][key]:
+            raise ValueError("expected_joint_adapter_update")
+    keys = _keys(before, "revision")
+    if before.keys() != after.keys() or any(
+        not torch.equal(before[k], after[k]) for k in before.keys() - keys - {"binding"}
+    ):
+        raise ValueError("changed_other_reviewer")
+    if all(torch.equal(before[k], after[k]) for k in keys - {"revision.vocab"}):
+        raise ValueError("unchanged_revision_model")
+    return {"unchanged_reviewers": len(kit._TYPES) - 1, "updated_reviewer": "revision", "device_commands": 0}
+
+
 def _read(path, limit):
     private_path(path)
     if path.is_symlink() or not path.is_file() or not 0 < path.stat().st_size <= limit:

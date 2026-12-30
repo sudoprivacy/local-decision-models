@@ -300,6 +300,57 @@ def single_change(contact):
     return delta, receipt, parent, candidate, part
 
 
+@pytest.mark.parametrize(
+    "fault,reason",
+    [
+        ("", None),
+        ("unrelated", "wrong_revision_parent"),
+        ("same_adapter", "expected_joint_adapter_update"),
+        ("same_head", "expected_joint_adapter_update"),
+        ("runtime", "revision_training_environment_changed"),
+        ("missing", "revision_training_environment_changed"),
+        ("untouched", "unchanged_revision_model"),
+        ("another", "changed_other_reviewer"),
+        ("wrong_pin", "untrusted_contact_weights"),
+    ],
+)
+def test_verify_joint_revision_update(contact, fault, reason):
+    import home_base_review_delta as delta
+
+    kit, old, inputs = contact
+    old["inputs"] = dict(model_config_sha256="a" * 64, plugin_sha256="b" * 64)
+    parent = kit.pack(old, **inputs)
+    new = deepcopy(old)
+    new["parent"] = old["candidate"].copy()
+    if fault != "same_adapter":
+        new["candidate"]["adapter_model.safetensors"] = "c" * 64
+    if fault != "same_head":
+        new["candidate"]["scoring_head.safetensors"] = "d" * 64
+    if fault == "unrelated":
+        new["parent"]["adapter_model.safetensors"] = "f" * 64
+    if fault == "runtime":
+        new["inputs"]["plugin_sha256"] = "e" * 64
+    if fault == "missing":
+        del new["inputs"]["model_config_sha256"]
+    with torch.no_grad():
+        if fault != "untouched":
+            inputs["models"]["heads"]["revision"].choice[-1].bias[1] += 1
+        if fault == "another":
+            inputs["models"]["heads"]["scope"].choice[-1].bias[1] += 1
+    child = kit.pack(new, **inputs)
+    args = parent, kit.sha(parent), old, child, kit.sha(parent if fault == "wrong_pin" else child), new
+    if reason:
+        with pytest.raises(ValueError, match=reason):
+            delta.verify_revision_successor(*args)
+    else:
+        assert delta.verify_revision_successor(*args) == dict(
+            unchanged_reviewers=20, updated_reviewer="revision", device_commands=0
+        )
+        # This audit is not a cross-adapter delta mechanism.
+        with pytest.raises(ValueError, match="unmatched_review_weights"):
+            delta.make(parent, kit.sha(parent), child, kit.sha(child), old, name="revision")
+
+
 def test_reviewer_delta_preserves_full_bytes_and_vocab(single_change):
     d, receipt, parent, candidate, part = single_change
     assert 0 < len(part) < len(parent)
