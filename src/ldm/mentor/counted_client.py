@@ -33,11 +33,13 @@ _SCOPE = """
 点名灯的亮度值也不能作为其他灯的量词。若提到全屋、其余、除外等范围，要按原句核实是否要求改变未点名的灯。"""
 
 
-def _scope_review(complete):
+def _scope_review(complete, *, verified_delay=False):
     """Keep both original and masked scope questions independent of either plan."""
 
     def ask(prompt, source, schema, limit):
-        if prompt in (preview_extent._SCOPE, preview_source._PROMPT):
+        if prompt == preview_source._PROMPT and verified_delay is True:
+            prompt = preview_source._VERIFIED_DELAY_PROMPT + _SCOPE
+        elif prompt in (preview_extent._SCOPE, preview_source._PROMPT):
             prompt += _SCOPE
         return complete(prompt, source, schema, limit)
 
@@ -151,7 +153,9 @@ def _delay_preview(text, result):
     if plan:
         checked.update(计划=plan, 结果="verified")
         checked["路径"] += " · 本地 30B 双灯复核"
-        return preview_extent.check(text, checked, complete=_scope_review(local_teacher._complete))
+        return preview_extent.check(
+            text, checked, complete=_scope_review(local_teacher._complete, verified_delay=True)
+        )
     return checked
 
 

@@ -13,6 +13,38 @@ KIT = "a" * 64
 TEXT = "请十分钟以后才打开灯带1，灯带2不用调"
 
 
+@pytest.mark.parametrize("veto", ["source", "alias", "unresolved", "neither"])
+def test_reviewed_delay_keeps_both_scope_vetoes(monkeypatch, veto):
+    from ldm.mentor import preview_extent, preview_source
+
+    plan = {"步骤": [{"设备": "灯带1", "动作": "delay_on", "值": 600}], "保持原状": ["灯带2"]}
+    monkeypatch.setattr(pair_delay, "resolve", lambda *a, **k: plan)
+    seen = []
+
+    def complete(prompt, text, *_):
+        if prompt == preview_source._VERIFIED_DELAY_PROMPT + counted_client._SCOPE:
+            assert json.loads(text)["原话"] == TEXT
+            seen.append("source")
+            scope = {"source": "全体或剩余", "unresolved": "暂缓"}.get(veto, "仅限点名")
+            return json.dumps({"片段": "", "范围": scope})
+        assert prompt == preview_extent._SCOPE + counted_client._SCOPE
+        assert "灯带" not in text
+        seen.append("alias")
+        return json.dumps({"摘录": "无", "范围": "有其他" if veto == "alias" else "仅点名"})
+
+    monkeypatch.setattr(counted_client.local_teacher, "_complete", complete)
+    result = counted_client._delay_preview(TEXT, {"路径": "test", "总耗时毫秒": 3})
+    assert sorted(seen) == ["alias", "source"]
+    assert result["计划"] == (plan if veto == "neither" else None)
+    assert result["结果"] == ("verified" if veto == "neither" else "unverified_lamp_scope")
+    # A time-limited request with no verified handoff must still be withheld.
+    ordinary = counted_client._scope_review(lambda prompt, *_: prompt)
+    prompt = ordinary(preview_source._PROMPT, TEXT, {}, 64)
+    assert prompt == preview_source._PROMPT + counted_client._SCOPE
+    assert "条件、延时、转述" in prompt
+    assert "条件、转述" in preview_source._VERIFIED_DELAY_PROMPT
+
+
 @pytest.fixture
 def wire(monkeypatch):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
