@@ -1044,4 +1044,22 @@ summary = audit(samples)
 
 只有三票中至少两票无异议才沿用原写入建议。三票各异也停下。单独统计改对、误拦、错误动作、本地完整率，以及同一段话放进不同上下文后整组是否全对。耗时包含本地核对原回执和复核，单独报告，不与 9B 推理、网页传输和设备读回混算。按实验固定组合，不据单条答案临时更换。
 
+### 两个点名对象到底要改几个
+
+离线实验可以检查计划漏掉一个动作或多改了一个对象。仅当拟写入计划点名两个对象、动作都落在这两个对象内、原有检查未提出异议时，才比较要改变的对象数。复用三份范围评分，每票最高概率大于 0.9 才计入。两票都要求修改两个对象，而计划只改一个，或两票都要求只改一个，而计划改了两个，整份建议停止，原因记为 `count_conflict`。后一种情况下，即使两票对应该改哪一个意见不同，也足以反对两个都改。取消和不确定票均不算单个对象票。
+
+仅在固定两组离线对照时打开该选项。以下 `options` 是已经校验并还原的 `home_base_contact_preview.build` 参数。两组使用同一份原始评分，每组各自复用已有的范围评分。
+
+```python
+import home_base_contact_preview as preview
+
+def compare_scope(replay_score, options, record):
+    def run(enabled):
+        models = {**options["models"], "check_count": enabled}
+        return preview.build(replay_score, **{**options, "models": models})(record)
+    return run(False), run(True)
+```
+
+默认关闭。该检查不能补写遗漏动作，也不能识别所有未登记的目标。分别统计拦下的错误建议和误拦的正确建议。复现旧包须使用对应版本的源码，包含新复核代码的包需重新打包并校验，不能沿用旧摘要。此对照没有设备执行入口。
+
 本轮训练配置、失败项及后续结果见[同一份验收记录](https://s.shareone.vip/s/home-training-tracker#decision-mentor-1227)。

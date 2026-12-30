@@ -20,7 +20,7 @@ from ldm.home_base_yeelight import _step
 VERSION = "home.offline.reviewed-preview.v1"
 
 
-def build(score, heads, referee, *, original_place, paired_place, scope, power):
+def build(score, heads, referee, *, original_place, paired_place, scope, power, check_count=False):
     """Use the same local, whole-plan checks as the paired trace comparison."""
     compare = review.build(
         heads,
@@ -30,6 +30,7 @@ def build(score, heads, referee, *, original_place, paired_place, scope, power):
         scope=scope,
         power=power,
         check_opposite=True,
+        check_count=check_count,
     )
 
     def preview(record):

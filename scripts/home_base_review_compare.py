@@ -55,7 +55,18 @@ def _support(questions, trace, steps):
     return min(by_device[n][1][by_device[n][0].index(op)] for n, op in steps)
 
 
-def _scope(room, text, draft, scope, power, questions, trace, check_opposite):
+def _count_conflict(mask, choices):
+    """Compare the number of requested changes, never the number of mentions.
+
+    A cancelled or undecided vote is not evidence for a one-device command.
+    Opposite single-target votes can still agree that changing both is wrong.
+    """
+    if mask == 3:
+        return sum(c in (1, 2) for c in choices) >= 2
+    return choices.count(3) >= 2
+
+
+def _scope(room, text, draft, scope, power, questions, trace, check_opposite, check_count):
     names = tuple(dev.name for dev in h._references(room, text))
     affected = dict(draft.steps)
     if (
@@ -74,19 +85,23 @@ def _scope(room, text, draft, scope, power, questions, trace, check_opposite):
         status = direction.compare(room, text, draft, values)
         prob = _support(questions, trace, draft.steps)
     reason = direction.audit_votes(mask, scores, direction=status, support=prob)
-    if check_opposite and mask in (1, 2) and reason == "no_objection":
-        # Two reviewers independently prefer changing only the *other*
-        # object. A weak third vote must not turn that into an approval.
-        other = 3 - mask
-        if sum(baseline.contrasts.roles.choice(row) == other for row in scores) >= 2:
+    if reason == "no_objection" and (check_opposite or check_count):
+        choices = tuple(baseline.contrasts.roles.choice(row) for row in scores)
+        if check_opposite and mask in (1, 2) and choices.count(3 - mask) >= 2:
             reason = "opposite_target"
+        elif check_count and _count_conflict(mask, choices):
+            reason = "count_conflict"
     return ("no_objection" if prior in (None, mask) else "scope"), reason
 
 
-def build(heads, referee, *, original_place, paired_place, scope, power, check_opposite=False):
+def build(
+    heads, referee, *, original_place, paired_place, scope, power, check_opposite=False, check_count=False
+):
     """Build an offline trace reader. It takes no reference labels or dispatch callbacks."""
     if type(check_opposite) is not bool:
         raise ValueError("invalid_opposite_trial")
+    if type(check_count) is not bool:
+        raise ValueError("invalid_count_trial")
     _panel(original_place)
     _panel(paired_place)
     if type(scope) is not tuple or len(scope) != 3:
@@ -128,7 +143,9 @@ def build(heads, referee, *, original_place, paired_place, scope, power, check_o
         there = local(paired_place) if paired else here
         left = right = "no_objection"
         if paired and (here or there):
-            left, right = _scope(room, text, draft, scope, power, questions, trace, check_opposite)
+            left, right = _scope(
+                room, text, draft, scope, power, questions, trace, check_opposite, check_count
+            )
         if not here:
             left = "location"
         if not there:

@@ -98,6 +98,97 @@ def test_two_reviews_must_strongly_prefer_only_the_other_target(kit, monkeypatch
         rc.build({}, object(), **args, check_opposite=1)
 
 
+@pytest.mark.parametrize(
+    "codes,preferences,conflict",
+    [
+        (("one", "on", "preserve", "named_now"), (3, 1, 3), True),
+        (("one", "preserve", "off", "named_now"), (2, 3, 3), True),
+        (("pair", "on", "off", "named_now"), (1, 2, 3), True),
+        (("pair", "on", "off", "named_now"), (1, 3, 1), True),
+        (("one", "on", "preserve", "named_now"), (0, 1, 3), False),
+        (("pair", "on", "off", "named_now"), (1, 0, 3), False),
+        (("pair", "on", "off", "named_now"), (1, 3, 3), False),
+    ],
+)
+def test_count_trial_reuses_scores_and_can_only_withhold(kit, monkeypatch, codes, preferences, conflict):
+    rc, args = kit
+    old, row, trace, _ = trial(rc, args, monkeypatch, codes=codes)
+    before = deepcopy((row, trace))
+    observed = []
+
+    def predict(rows, winner):
+        observed.append(winner)
+        return [tuple(int(i == winner) for i in range(4))]
+
+    for model, choice in zip(args["scope"], preferences, strict=True):
+        monkeypatch.setattr(model, "predict", lambda rows, c=choice: predict(rows, c))
+    original = old(row, trace)
+    assert original.candidate == original.draft and original.draft.route == "write"
+    observed.clear()
+    new = rc.build({}, object(), **args, check_opposite=True, check_count=True)(row, trace)
+    assert observed == list(preferences)
+    assert (row, trace) == before and new.raw == original.raw and new.draft == original.draft
+    assert new.prior == original.prior
+    assert new.candidate_reason == ("count_conflict" if conflict else "no_objection")
+    assert new.candidate == (rc.STOP if conflict else original.candidate)
+
+
+@pytest.mark.parametrize("second,block", [(0.90, False), (0.91, True)])
+def test_count_evidence_requires_two_confident_votes(kit, monkeypatch, second, block):
+    rc, args = kit
+    _, row, trace, _ = trial(rc, args, monkeypatch)
+    a, b, _ = args["scope"]
+    monkeypatch.setattr(a, "predict", lambda rows: [(0, 0, 0, 1)])
+    monkeypatch.setattr(b, "predict", lambda rows: [(0, 1 - second, 0, second)])
+    got = rc.build({}, object(), **args, check_count=True)(row, trace)
+    assert got.candidate == (rc.STOP if block else got.draft)
+    with pytest.raises(ValueError, match="invalid_count_trial"):
+        rc.build({}, object(), **args, check_count=1)
+
+
+def test_count_conflict_does_not_hide_an_existing_objection(kit, monkeypatch):
+    rc, args = kit
+    _, row, trace, _ = trial(rc, args, monkeypatch, weak=True)
+    for model in args["scope"][1:]:
+        monkeypatch.setattr(model, "predict", lambda rows: [(0, 0, 0, 1)])
+    got = rc.build({}, object(), **args, check_count=True, check_opposite=True)(row, trace)
+    assert got.candidate == rc.STOP and got.candidate_reason == "low"
+
+
+def test_count_review_keeps_unmentioned_lamp_group_out_of_pair_model(kit, monkeypatch):
+    rc, args = kit
+    _, row, trace, _ = trial(
+        rc,
+        args,
+        monkeypatch,
+        text="柜灯保持，墙灯和其余灯都关上",
+        codes=("others/off", "preserve", "off", "except_now"),
+    )
+    for model in args["scope"]:
+        monkeypatch.setattr(model, "predict", lambda rows: pytest.fail("not a named pair"))
+    result = rc.build({}, object(), **args, check_count=True)(row, trace)
+    assert result.candidate == Decision("write", (("墙灯", "off"), ("落地灯", "off")), ("柜灯",))
+
+
+def test_count_review_runs_in_preview_without_another_9b_request(kit, monkeypatch):
+    rc, args = kit
+    import home_base_reviewed_preview as preview
+
+    _, row, trace, _ = trial(rc, args, monkeypatch)
+    for model in args["scope"][1:]:
+        monkeypatch.setattr(model, "predict", lambda rows: [(0, 0, 0, 1)])
+    calls = []
+
+    def score(questions):
+        calls.append(len(questions))
+        return [probs for _, probs in trace["votes"]], trace["ms"]
+
+    reply = preview.build(score, {}, object(), **args, check_count=True)(row)
+    assert calls == [len(trace["votes"])]
+    assert reply["plan"]["route"] == "stop" and reply["plan"]["executed"] is False
+    assert reply["plan"]["steps"] == reply["plan"]["preserve"] == []
+
+
 def test_use_each_requested_operation_not_first_probability(kit, monkeypatch):
     rc, args = kit
     run, row, trace, _ = trial(rc, args, monkeypatch, weak=True)
