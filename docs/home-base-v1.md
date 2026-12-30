@@ -1090,4 +1090,29 @@ python scripts/home_base_request_kit.py replay --model "$NF4" --root "$KIT" --di
 
 每行一个请求，含 `room`、`registered_rooms`、`snapshot` 和 `text`。每批最多 4096 行、16 MiB，每行最多 256 KiB。输入、输出都保留在私有目录，输出使用新文件。一批只加载一次 9B。先逐项比对两次运行的计划、保留对象、撤回对象和复核结果，耗时单列。再用参考答案核对计划是否正确。两次复现同一个错误也算复现一致，仍要计入决策错误。
 
+### 分别学习哪些未登记设备仍在请求里
+
+未登记的设备可能只是上下文。例如，用户先说要开风扇，又撤回了这件事，接着只要求开已登记的台灯。若用户说的是“我没有撤回”，只提议开台灯就遗漏了仍有效的要求。两种说法都提到了风扇，单看设备名无法区分。
+
+`home_base_span_groups.refine` 是离线训练对照。输入含原标注回放集、成组对照和隔离的留出输入。每个样本按 `(row, marks)` 提供，`row` 由 `home_base_target_spans.encode` 生成，`marks` 以原文字符的左闭右开区间标出设备名。每个区间标成仍需办理的 `EXTRA` 或只属于上下文的 `CONTEXT`。
+
+- 一台未登记设备有两种状态，两台设备有四种组合。同组的设备名及其顺序保持一致。按提及次序对齐每个字，容许改口措辞改变后文位置。训练比较一台设备时，另一台的状态保持不变。
+- 每批一半回放旧标注，一半取完整对照组。训练检查对照是否齐全、标注是否越界或覆盖已登记对象，以及规范化请求是否与留出集重叠。训练数据的生成方还要保证语义匹配，登记设备同类型换名在编码后可能看不出来。
+- 产物仍是原有的标注模型，推理接口和判定阈值不变。只替换离线候选的普通设备检查，双触点专用检查保持原样。不得用测试标签决定某一句采用哪份权重。
+
+另一个对照采用同一批标注，先用 `home_base_span_continue.continue_fit` 逐条训练，再用已有的 `interpolate` 按字符对齐词表并混合两份模型的完整参数。每次实验先固定一个比例，整套请求共用同一份模型。下面的 `previous` 和 `families` 是使用前已核实与测试集隔离的训练数据，`config` 指定随机种子、步数、批大小和秒数上限。两种方法从同一份已校验的 `parent` 开始。
+
+```python
+from home_base_place_contrasts import interpolate
+from home_base_span_continue import continue_fit
+from home_base_span_groups import refine
+
+grouped, _ = refine(parent, previous, families, held=held, **config)
+rows = [entry for group in families for entry in group]
+individual, _ = continue_fit(parent, previous, rows, **config)
+blended = interpolate(parent, individual, fraction=0.8)
+```
+
+每次将选定的单份模型放入 `options["models"]["heads"]["omission"]`，用 `home_base_contact_kit.pack` 重新打包。数量检查开关在最外层清单固定。分别报告每组能否完整标出所有仍有效的设备名、正常请求被误拦的次数、错误操作建议数和整份计划是否正确。单独测到片段重叠不能算完整识别。回放时给各候选相同的 9B 评分，再用新房间与新说法核实泛化。当前实验未接入员工网页。
+
 本轮训练配置、失败项及后续结果见[同一份验收记录](https://s.shareone.vip/s/home-training-tracker#decision-mentor-1227)。
