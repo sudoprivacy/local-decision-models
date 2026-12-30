@@ -1195,6 +1195,20 @@ original, alternate = probe.compare(room, text, trace)
 
 `compare` 会根据原房间和原话重建问题，再核对投票、总批次摘要和选项分布。两份决定使用相同的范围与用途判断，分别选原名和代号那一问的答案。两份结果都指向原先登记的设备。对照只能说明该批输入对设备名的敏感性。不要把某个代号下的结果当成原三问的回执，也不要用它翻转已审核的指令。对成对的开合请求，要检查两条同时正确的比例，另列选错通道、选反方向、应停未停和原本正确却被拦下的数量。
 
+另用 `home_base_contact_replication.questions(room, text)` 生成三问版，保留原范围和整句复核，第二问用类型代号代替唯一点名的面板或继电器。每批仍含三问，行动选项及顺序必须一致。把真实三问评分及同一套冻结复核器的构造函数传给 `replay`，独立比较抽取动作与整份计划的结果。
+
+```python
+import home_base_contact_replication as replication
+import home_base_quantity_preview as preview
+
+batch = replication.questions(room, record["text"])
+trace = score_batch(batch, score, turn_review=True)
+build = lambda reuse: preview.build(reuse, opts, revision, check)
+diagnostic = replication.replay(record, trace, build)
+```
+
+这里的 `opts`、`revision` 和 `check` 与原对照使用同一组已验证的本地复核参数。复核器只能读取这一批已有的分数一次。结果分别绑定完整的原始请求和带代号的实际评分，供研究核查。不能将其发送到执行服务。三问版需要单独评分，不能把四问实验删除一列当成三问结果。
+
 **独立复核。** 用 `scripts/home_base_effect_guard.py` 验证一次轻量判断能否同时识别写作、教程等非执行请求和单路触点的方向。把原句交给 `home_base_target_spans.encode(room, text)`，登记名称只保留设备类型。按意图给出 `withhold`、`close`、`open` 或 `other`。后者包括应执行的灯光、窗帘、背光及其他非单路任务。相同操作要配上询问步骤、改写句子和要求实际执行的不同语境。不能仅以引号或“现在”判断用途。
 
 在有内存和时间上限的单线程低优先级进程中调用 `fit(samples, held=held, seed=seed, steps=steps, size=size, seconds=seconds)`，训练与留出行按忽略设备名和标点的模式隔离。词表、权重与训练设计摘要只留在私有目录。再用 `review(record, receipt, model)` 核对原始建议，包含按中文亮度扩展的回执。非写入请求保持不变。单设备单路操作需要方向一致，其他计划只接受整份否决或整份保留。新判断不能把反向操作改成正向、补发取消的请求、移除部分动作后继续，或授权执行。
