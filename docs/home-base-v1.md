@@ -1062,4 +1062,32 @@ def compare_scope(replay_score, options, record):
 
 默认关闭。该检查不能补写遗漏动作，也不能识别所有未登记的目标。分别统计拦下的错误建议和误拦的正确建议。复现旧包须使用对应版本的源码，包含新复核代码的包需重新打包并校验，不能沿用旧摘要。此对照没有设备执行入口。
 
+### 用同一个版本重放整条决策链
+
+用 `home_base_request_kit.py` 固定一次完整的离线试验。它把 9B 的适配权重、21 份操作复核权重、13 份修订复核权重、3 份整句复核权重和数量检查选项关联到同一份清单。NF4 基座单独保管，清单通过内层摘要校验其分片、配置和分词器。复现还需要与清单匹配的源码。它只生成建议，不含预约、云端转交或设备执行入口。
+
+在 Git 外创建空的私有目录。构建前从独立的训练记录核实各输入的摘要。下面的 `entries` 沿用修订复核包的 13 个槽位，`checkpoints` 是三份已固定的 `panel.Checkpoint` 组成的元组。
+
+```python
+import home_base_request_kit as kit
+
+root.mkdir(mode=0o700)
+planner = kit.edits.core.build(
+    model, adapter, receipt, manifest, reviews, reviews_sha256, root / "planner"
+)["digest"]
+edits = kit.edits.pack(root / "edits", planner, entries)
+pin = kit.seal(model, root, planner, edits, checkpoints, check_count=True)
+report = kit.verify(model, root, pin)
+```
+
+将返回的 `pin` 存入独立的试验记录。`request.json` 最后写入，构建中断后要在新目录重新构建。复制到另一台机器后，先用原来记录的摘要校验，再用同一批原话和房间快照回放。参考答案留在评估端。
+
+```sh
+python scripts/home_base_request_kit.py verify --model "$NF4" --root "$KIT" --digest "$PIN"
+python scripts/home_base_request_kit.py replay --model "$NF4" --root "$KIT" --digest "$PIN" \
+  --input "$REQUESTS" --output "$NEW_RESULTS"
+```
+
+每行一个请求，含 `room`、`registered_rooms`、`snapshot` 和 `text`。每批最多 4096 行、16 MiB，每行最多 256 KiB。输入、输出都保留在私有目录，输出使用新文件。一批只加载一次 9B。先逐项比对两次运行的计划、保留对象、撤回对象和复核结果，耗时单列。再用参考答案核对计划是否正确。两次复现同一个错误也算复现一致，仍要计入决策错误。
+
 本轮训练配置、失败项及后续结果见[同一份验收记录](https://s.shareone.vip/s/home-training-tracker#decision-mentor-1227)。
