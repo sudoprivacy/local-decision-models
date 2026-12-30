@@ -77,16 +77,67 @@ def _rare_rows(model, replay, paired):
     return keep
 
 
-def refine(parent, examples, pairs, *, seed, steps, size, seconds, rare_only=False):
-    """Half a batch is original data, the rest consists of intact contrast pairs."""
-    if torch.get_num_threads() != 1:
-        raise ValueError("single_cpu_thread_required")
+def _check_parent(parent):
     if (
         type(parent) is not spans.Tagger
         or parent.training
         or parent.lookup != spans.table(tuple(parent.lookup))
     ):
         raise ValueError("frozen_place_parent_required")
+
+
+def project_embeddings(parent, adapted, *, embedding_chars, fraction):
+    """Export part of an embedding-only update without copying unrelated new symbols.
+
+    The selected rows are addressed by character, not by possibly renumbered
+    token ID. The result is an ordinary reviewer with no runtime selection.
+    """
+    _check_parent(parent)
+    _check_parent(adapted)
+    spans.table(embedding_chars)
+    if (
+        type(fraction) not in (float, int)
+        or not 0 < fraction <= 1
+        or not embedding_chars
+        or not set(embedding_chars).union(parent.lookup) <= adapted.lookup.keys()
+    ):
+        raise ValueError("invalid_embedding_projection")
+    chars = tuple(sorted(set(parent.lookup).union(embedding_chars)))
+    with torch.no_grad(), torch.random.fork_rng(devices=[]):
+        model = _initialize(parent, chars)
+        for source in (parent, adapted):
+            weights = source.state_dict()
+            for key, original in model.state_dict().items():
+                actual = weights[key]
+                if (
+                    actual.device.type != "cpu"
+                    or actual.dtype != original.dtype
+                    or not torch.isfinite(actual).all()
+                ):
+                    raise ValueError("invalid_place_weights")
+                if key == "embed.weight":
+                    if actual.shape != (spans.FIRST + len(source.lookup), original.shape[1]):
+                        raise ValueError("invalid_place_weights")
+                    actual, original = actual[: spans.FIRST], original[: spans.FIRST]
+                if not torch.equal(actual, original):
+                    raise ValueError("not_embedding_only")
+        for ch in embedding_chars:
+            row = model.embed.weight[model.lookup[ch]]
+            row.lerp_(adapted.embed.weight[adapted.lookup[ch]], fraction)
+            if not torch.isfinite(row).all():
+                raise ValueError("invalid_place_weights")
+    return model.eval()
+
+
+def refine(parent, examples, pairs, *, seed, steps, size, seconds, rare_only=False, embedding_chars=None):
+    """Distill on the original data and train on intact local/remote contrasts.
+
+    An optional preselected subset of the contrast vocabulary restricts all
+    updates to those character embeddings. No selection runs at inference.
+    """
+    if torch.get_num_threads() != 1:
+        raise ValueError("single_cpu_thread_required")
+    _check_parent(parent)
     if (
         type(rare_only) is not bool
         or any(type(x) is not int for x in (seed, steps, size, seconds))
@@ -100,13 +151,24 @@ def refine(parent, examples, pairs, *, seed, steps, size, seconds, rare_only=Fal
     end = time.monotonic() + seconds
     replay, paired = _paired(examples, pairs)
     extra = spans.vocabulary([row.sequence for group in paired for row, _ in group])
+    if embedding_chars is not None:
+        spans.table(embedding_chars)
+        if rare_only or not embedding_chars or not set(embedding_chars) <= set(extra):
+            raise ValueError("invalid_embedding_selection")
+        # Do not introduce indices for other previously unseen characters.
+        extra = embedding_chars
     chars = tuple(sorted(set(parent.lookup).union(extra)))
     gen = random.Random(seed)
     with torch.random.fork_rng(devices=[]):
         torch.random.default_generator.manual_seed(seed)
         model = _initialize(parent, chars)
-        if rare_only:
-            allowed = _rare_rows(model, replay, paired)
+        limited = rare_only or embedding_chars is not None
+        if limited:
+            if rare_only:
+                allowed = _rare_rows(model, replay, paired)
+            else:
+                allowed = torch.zeros_like(model.embed.weight[:, :1], dtype=torch.bool)
+                allowed[[model.lookup[c] for c in embedding_chars]] = True
             model.context.requires_grad_(False)
             model.project.requires_grad_(False)
             # No weight decay: zero-gradient rows must stay bitwise unchanged.
@@ -136,7 +198,7 @@ def refine(parent, examples, pairs, *, seed, steps, size, seconds, rare_only=Fal
                 raise ValueError("invalid_contrast_loss")
             opt.zero_grad(set_to_none=True)
             loss.backward()
-            if rare_only:
+            if limited:
                 model.embed.weight.grad.masked_fill_(~allowed, 0)
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
             opt.step()

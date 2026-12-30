@@ -119,6 +119,78 @@ def test_adaptation_is_reproducible_without_mutating_frozen_parent(adapter, rare
                 assert m.torch.equal(v, orig[k])
 
 
+def test_focused_adaptation_only_updates_selected_rows(adapter):
+    m = adapter
+    net, old, pairs = _inputs(m)
+    cfg = dict(seed=19, size=4, steps=5, seconds=15, embedding_chars=("句",))
+    result, chars = m.refine(net, old, pairs, **cfg)
+    assert set(chars) == set(net.lookup) | {"句"}
+    expected = m._initialize(net, chars)
+    for k, v in result.state_dict().items():
+        if k == "embed.weight":
+            changed = (expected.embed.weight != v).any(1).nonzero().flatten().tolist()
+            assert changed == [result.lookup["句"]]
+        else:
+            assert m.torch.equal(v, net.state_dict()[k])
+    # A different contrast containing none of the adapted rows must not drift.
+    left = m.place.encode(ROOM, "蓝灯，前一间")
+    assert m.place.predict(result, [left]) == m.place.predict(net, [left])
+
+
+@pytest.mark.parametrize("selection", [(), ("句", "句"), ("明",), ("",), ("01",), (7,), ["句"], True])
+def test_invalid_focused_embedding_selection(adapter, selection):
+    m = adapter
+    net, old, pairs = _inputs(m)
+    cfg = dict(seed=11, size=4, steps=1, seconds=10)
+    with pytest.raises(ValueError):
+        m.refine(net, old, pairs, **cfg, embedding_chars=selection)
+    with pytest.raises(ValueError):
+        m.refine(net, old, pairs, **cfg, embedding_chars=("句",), rare_only=True)
+
+
+def test_projection_aligns_rows_and_preserves_unselected_inputs(adapter):
+    m = adapter
+    net, old, pairs = _inputs(m)
+    tuned, _ = m.refine(net, old, pairs, seed=19, size=4, steps=5, seconds=15, embedding_chars=("句", "间"))
+    snapshot = [{k: v.clone() for k, v in t.state_dict().items()} for t in (net, tuned)]
+    rng = m.torch.get_rng_state()
+    candidate = m.project_embeddings(net, tuned, embedding_chars=("间",), fraction=0.75)
+    assert m.torch.equal(rng, m.torch.get_rng_state())
+    assert not candidate.training and set(candidate.lookup) == set(net.lookup) | {"间"}
+    assert candidate.lookup["间"] != tuned.lookup["间"]
+    expected = m._initialize(net, tuple(candidate.lookup))
+    with m.torch.no_grad():
+        expected.embed.weight[expected.lookup["间"]].lerp_(tuned.embed.weight[tuned.lookup["间"]], 0.75)
+        rows = [x[0] for x in old] + [pairs[0][0][0]]
+        before = net(*m.place._batch(rows, net.lookup))
+        after = candidate(*m.place._batch(rows, candidate.lookup))
+    assert m.torch.equal(before, after)
+    for before, model in zip([*snapshot, expected.state_dict()], (net, tuned, candidate), strict=True):
+        assert all(m.torch.equal(v, before[k]) for k, v in model.state_dict().items())
+
+
+def test_projection_rejects_invalid_selection_or_unrelated_training(adapter):
+    m = adapter
+    net, old, pairs = _inputs(m)
+    tuned, _ = m.refine(net, old, pairs, seed=19, size=4, steps=2, seconds=15, embedding_chars=("句",))
+    for fraction in (-0.1, 0, 1.1, True, float("nan"), "0.9"):
+        with pytest.raises(ValueError, match="invalid_embedding_projection"):
+            m.project_embeddings(net, tuned, embedding_chars=("句",), fraction=fraction)
+    for chars in ((), ("间",), ("句", "句"), ["句"]):
+        with pytest.raises(ValueError):
+            m.project_embeddings(net, tuned, embedding_chars=chars, fraction=1)
+    with m.torch.no_grad():
+        for tensor in (tuned.context.weight_ih_l0, tuned.project.bias, tuned.embed.weight[m.spans.UNKNOWN]):
+            original = tensor.clone()
+            tensor.add_(1)
+            with pytest.raises(ValueError, match="not_embedding_only"):
+                m.project_embeddings(net, tuned, embedding_chars=("句",), fraction=1)
+            tensor.copy_(original)
+        tuned.embed.weight[tuned.lookup["句"], 0] = float("nan")
+        with pytest.raises(ValueError, match="invalid_place_weights"):
+            m.project_embeddings(net, tuned, embedding_chars=("句",), fraction=1)
+
+
 def test_bad_pairs_and_unbounded_training_fail(adapter):
     m = adapter
     net, old, pairs = _inputs(m)
