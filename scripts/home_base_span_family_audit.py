@@ -1,16 +1,20 @@
-"""Compare complete two- and four-request families for the missing-device tagger.
+"""Compare complete request families for the missing-device tagger.
 
 The inputs and predictions stay local. A spurious match elsewhere in a request
 does not count as finding the unregistered device itself.
 """
 
 from collections import Counter
+from dataclasses import replace
 
 import home_base_span_groups as training
 import home_base_target_spans as spans
 from home_base_request_purpose import pattern
 
+from ldm import home_base as home
+
 VERSION = "home.offline.span-family-audit.v1"
+CATALOG_VERSION = "home.offline.span-catalog-audit.v1"
 
 
 def _validate(group):
@@ -86,11 +90,54 @@ def _count(totals, group, first, second):
 
 def audit(groups, reference, candidate):
     """Require a complete, non-repeating suite before scoring either model."""
+
+    def validated():
+        for group in groups:
+            _validate(group)
+            yield group
+
+    return _audit(validated(), reference, candidate, VERSION)
+
+
+def catalog_triplet(room, text, targets):
+    """For a reviewed two-lamp request, vary the catalog without editing the wording.
+
+    The caller supplies both in-scope names in mention order. A request to
+    preserve a named lamp counts as in scope. Quoted, cancelled and unrelated
+    mentions must be excluded by the dataset author before using this builder.
+    """
+    if type(room) is not home.Room:
+        raise ValueError("invalid_room")
+    full = spans.encode(room, text)
+    hits = home._reference_spans(room.devices, text)
+    if (
+        type(targets) not in (tuple, list)
+        or len(hits) != 2
+        or hits[0][2] == hits[1][2]
+        or any(dev.kind != "lamp" for _, _, dev in hits)
+        or tuple(targets) != tuple(dev.name for _, _, dev in hits)
+    ):
+        raise ValueError("expected_two_reviewed_lamps")
+    result = [(full, ())]
+    for i, (start, end, device) in enumerate(hits):
+        reduced = replace(room, devices=tuple(d for d in room.devices if d != device))
+        if home._reference_spans(reduced.devices, text) != (hits[1 - i],):
+            raise ValueError("catalog_removal_changed_binding")
+        result.append((spans.encode(reduced, text), ((start, end, spans.EXTRA),)))
+    return tuple(result)
+
+
+def audit_catalog(requests, reference, candidate):
+    """Build all three views internally. Never accept a missing or relabelled arm."""
+    groups = (catalog_triplet(*request) for request in requests)
+    return _audit(groups, reference, candidate, CATALOG_VERSION)
+
+
+def _audit(groups, reference, candidate, version):
     rows, seen, families = [], set(), []
     for group in groups:
         if len(rows) + len(group) > spans.MAX_ROWS:
             raise ValueError("invalid_family_count")
-        _validate(group)
         families.append(group)
         for row, _ in group:
             key = pattern(row)
@@ -110,4 +157,4 @@ def audit(groups, reference, candidate):
         sizes.setdefault(str(len(group)), Counter()).update(counts)
         totals.update(counts)
         start = end
-    return dict(version=VERSION, total=totals, by_size=sizes)
+    return dict(version=version, total=totals, by_size=sizes)
