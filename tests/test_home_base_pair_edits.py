@@ -235,3 +235,93 @@ def test_selective_preview(edits, monkeypatch, scope, goals, margin, extra, expe
         replace(reviewer, presence=replace(binding, weight=zero[1:]))
     with pytest.raises(ValueError, match="omission_model"):
         replace(reviewer, omission=omission.train())
+
+
+@pytest.fixture
+def private_kit(edits):
+    import home_base_pair_kit as kit
+
+    def panel(name):
+        members = []
+        for i in range(3):
+            net = kit.kit.roles.RoleHead(("关", "开", "灯")).eval()
+            net.withdrawal_design = kit.sha(f"{name}{i}".encode())
+            net.withdrawal_version = kit._PANELS[name]
+            members.append(net)
+        return tuple(members)
+
+    x, y = samples(edits)
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(11)
+        model = edits.fit(x, y, contract=PIN)
+        caller = kit.review.Reviewer(model, panel("kinds"), panel("orders"))
+        omission = kit.kit.spans.Tagger(("灯",)).eval()
+    center = torch.zeros(24, dtype=torch.float64)
+    presence = kit.linear.Readout(center, torch.ones_like(center), 1.0, "e" * 64)
+    engine = kit.review.SelectiveReviewer(caller, presence, omission)
+    raw = kit.pack(engine)
+    return kit, engine, raw, dict(contract=PIN, presence_contract=presence.contract)
+
+
+def test_pair_kit_reproduces_roles_and_preview(private_kit):
+    kit, engine, raw, contracts = private_kit
+    before = torch.get_rng_state()
+    loaded = kit.restore(raw, digest=kit.sha(raw), **contracts)
+    assert torch.equal(before, torch.get_rng_state())
+    for group in ("kinds", "orders"):
+        original = getattr(engine.reviewer, group)
+        after = getattr(loaded.reviewer, group)
+        for a, b in zip(original, after, strict=True):
+            assert a.withdrawal_design == b.withdrawal_design
+            assert a.withdrawal_version == b.withdrawal_version
+            assert a.lookup == b.lookup and not b.training
+            assert all(torch.equal(u, v) for u, v in zip(a.parameters(), b.parameters(), strict=True))
+    edits = kit.review.edits
+    x, y = samples(edits)
+    text = "灯带1开，灯带2关，第一项取消。"
+    data = rec(edits, x[y.index(("now", "withdraw", "off"))], text)
+
+    def show(e):
+        result = e.preview(catalog(), text, data, **contracts)
+        result.pop("review_ms")
+        assert not result["plan"]["executed"] and "readout" not in result
+        return result
+
+    assert show(loaded) == show(engine)
+
+
+def test_pair_kit_requires_trusted_contracts_and_digest(private_kit):
+    kit, engine, raw, contracts = private_kit
+    with pytest.raises(ValueError, match="untrusted_pair"):
+        kit.restore(raw + b"!", digest=kit.sha(raw), **contracts)
+    for field in contracts:
+        with pytest.raises(ValueError, match="contract"):
+            kit.restore(raw, digest=kit.sha(raw), **{**contracts, field: "f" * 64})
+    engine.reviewer.orders[0].withdrawal_version = kit._PANELS["kinds"]
+    with pytest.raises(ValueError, match="withdrawal_panel"):
+        kit.pack(engine)
+
+
+@pytest.mark.parametrize(
+    "error", ["duplicate", "missing", "dtype", "finite", "unexpected", "layout", "vocab"]
+)
+def test_pair_kit_validates_frozen_tensors(private_kit, error):
+    kit, _, raw, contracts = private_kit
+    state = kit.load(raw)
+    if error == "duplicate":
+        state["kinds_0.design"] = state["kinds_1.design"].clone()
+    elif error == "missing":
+        del state["presence.weight"]
+    elif error == "dtype":
+        state["presence.center"] = state["presence.center"].float()
+    elif error == "finite":
+        state["orders_1.embed.weight"][0, 1] = torch.nan
+    elif error == "unexpected":
+        state["other"] = torch.zeros(1)
+    elif error == "layout":
+        state["edits"] = state["edits"].unsqueeze(0)
+    else:
+        state["orders_0.vocab"] = state["orders_0.vocab"].flip(0)
+    altered = kit.kit._serialize(state)
+    with pytest.raises(ValueError):
+        kit.restore(altered, digest=kit.sha(altered), **contracts)

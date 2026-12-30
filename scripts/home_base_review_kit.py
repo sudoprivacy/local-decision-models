@@ -49,6 +49,31 @@ def _binding(receipt):
     return torch.tensor(list(bytes.fromhex(sha(encoded(record)))), dtype=torch.uint8)
 
 
+def _frozen_layer(tensors, name, cls):
+    """Decode just the vocabulary and learned tensors. The caller checks the label space."""
+    prefix = name + "."
+    chars = tensors.pop(prefix + "vocab", None)
+    if (
+        chars is None
+        or chars.dtype != torch.int32
+        or chars.ndim != 1
+        or not 0 < len(chars) <= spans.MAX_VOCAB
+    ):
+        raise ValueError("invalid_review_vocabulary")
+    model = cls(tuple(chr(i) for i in chars.tolist()))
+    for key, ref in model.state_dict().items():
+        value = tensors.pop(prefix + key, None)
+        if (
+            value is None
+            or value.shape != ref.shape
+            or value.dtype != ref.dtype
+            or not torch.isfinite(value).all()
+        ):
+            raise ValueError("invalid_review_layer")
+        ref.copy_(value)
+    return model.eval()
+
+
 def _decode(tensors, classes, binding):
     bound = tensors.pop("binding", None)
     if bound is None or bound.dtype != torch.uint8 or not torch.equal(bound, binding):
@@ -56,31 +81,12 @@ def _decode(tensors, classes, binding):
     models = {}
     with torch.random.fork_rng(devices=[]):
         for name, cls in classes.items():
-            prefix = name + "."
-            chars = tensors.pop(prefix + "vocab", None)
-            if (
-                chars is None
-                or chars.dtype != torch.int32
-                or chars.ndim != 1
-                or not 0 < len(chars) <= spans.MAX_VOCAB
-            ):
-                raise ValueError("invalid_review_vocabulary")
-            model = cls(tuple(chr(i) for i in chars.tolist()))
+            model = _frozen_layer(tensors, name, cls)
             if cls is roles.RoleHead:
                 if not set("零一二三四五六七八九") <= model.lookup.keys():
                     raise ValueError("incomplete_review_vocabulary")
                 model.revision_only = name == "revision"
-            for key, ref in model.state_dict().items():
-                value = tensors.pop(prefix + key, None)
-                if (
-                    value is None
-                    or value.shape != ref.shape
-                    or value.dtype != ref.dtype
-                    or not torch.isfinite(value).all()
-                ):
-                    raise ValueError("invalid_review_layer")
-                ref.copy_(value)
-            models[name] = model.eval()
+            models[name] = model
     if tensors:
         raise ValueError("unexpected_review_layer")
     return models
