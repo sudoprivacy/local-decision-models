@@ -58,8 +58,11 @@ def serve(directory, kit, room, propose, *, seconds, requests):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("model", "kit", "directory"):
+    for name in ("model", "directory"):
         parser.add_argument("--" + name, type=Path, required=True)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--kit", type=Path)
+    source.add_argument("--bundle", type=Path)
     parser.add_argument("--digest", required=True)
     parser.add_argument("--referee", type=Path)
     parser.add_argument("--referee-sha256")
@@ -68,12 +71,25 @@ def main():
     args = parser.parse_args()
     if (args.referee is None) != (args.referee_sha256 is None):
         parser.error("--referee and --referee-sha256 must be supplied together")
+    if args.bundle is not None and args.referee is not None:
+        parser.error("a planner bundle already contains its reviewers")
     os.umask(0o077)
     os.environ.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", HF_HUB_DISABLE_TELEMETRY="1")
     import torch
 
     torch.set_num_threads(1)
-    if args.referee is not None:
+    if args.bundle is not None:
+        import home_base_bundle as bundle
+        import home_base_channel_pair as pair
+
+        key = pair.bundle_identity(args.digest)
+        submit = bundle.load(args.model, args.bundle, args.digest)
+        room = pair.ROOM
+
+        def propose(text, names):
+            return pair.propose_bundle(text, names, submit)
+
+    elif args.referee is not None:
         import home_base_channel_pair as pair
 
         key = pair.identity(args.digest, args.referee_sha256)

@@ -23,6 +23,10 @@ from ldm.mentor.preview import _bound_values
 from ldm.mentor.privacy import Plan, Step
 
 
+class IncompleteValues(ValueError):
+    """The proposed plan cannot account for all amounts in the request."""
+
+
 @dataclass(frozen=True)
 class Comparison:
     """One shadow observation. Never return an executable vote."""
@@ -118,7 +122,7 @@ def _catalog_goals(room, text, proposal, names, registered_rooms):
     if target_conflict(room, text, intent, registered_rooms):
         raise ValueError("conflicting_room")
     if not covered(room, text, intent):
-        raise ValueError("value_coverage_conflict")
+        raise IncompleteValues("value_coverage_conflict")
     return result
 
 
@@ -154,7 +158,7 @@ def _goals(room, text, proposal, names, registered_rooms):
     ]
     plan = Plan(tuple(projected), frozenset(nine_wire.LAMPS[k] for k in keep))
     if not _bound_values(_amount_view(room, text, plan), plan):
-        raise ValueError("unbound_or_missing_value")
+        raise IncompleteValues("unbound_or_missing_value")
     return result
 
 

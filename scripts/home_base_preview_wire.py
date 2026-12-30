@@ -150,6 +150,8 @@ def reviewed(text, room, propose, complete, states, *, method=inventory, allow_h
         ordered = propose(text, names)
         if allow_handoff is True and type(ordered) is dict and ordered == {"route": "mentor"}:
             result["结果"] = "mentor_requested"
+        elif type(ordered) is dict and ordered == {"declined": "invalid_amount"}:
+            result["结果"] = "invalid_amount"
         elif ordered is not None:
             goals, plan = _display(names, ordered)
             reviewing = True

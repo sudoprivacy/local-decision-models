@@ -85,6 +85,9 @@ def limitation(text, complete, *, proposed, two_changes):
 def assess(text, result, complete):
     if result["结果"] in ("local_failed", "local_review_failed"):
         return result
+    if result["结果"] == "invalid_amount" and result["计划"] is None:
+        # Preserve a bound refusal. No amount may be supplied by a second pass.
+        return result
     checked = dict(result)
     plan = result["计划"]
     try:
