@@ -152,6 +152,8 @@ def reviewed(text, room, propose, complete, states, *, method=inventory, allow_h
             result["结果"] = "mentor_requested"
         elif type(ordered) is dict and ordered == {"declined": "invalid_amount"}:
             result["结果"] = "invalid_amount"
+        elif type(ordered) is dict and ordered == {"declined": "unverified_lamp_scope"}:
+            result["结果"] = "unverified_lamp_scope"
         elif ordered is not None:
             goals, plan = _display(names, ordered)
             reviewing = True

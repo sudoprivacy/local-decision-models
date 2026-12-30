@@ -212,11 +212,52 @@ def test_unrepresented_time_gets_a_bound_decline_instead_of_a_broken_socket(m, t
     assert "未能核对时长或亮度值" in web.render(result)
 
 
-def test_invalid_amount_does_not_admit_extra_fields(m):
+@pytest.mark.parametrize("count", [3, 4])
+def test_larger_room_plan_stops_at_pair_boundary_without_a_spurious_outage(m, count):
+    import home_base_preview_wire as wire
+
+    from ldm.mentor import counted_client, web
+
+    text = "灯带1保持，20秒后关灯带2，另外都打开"
+
+    def submit(row):
+        ans = bundle_reply(m, row)
+        ans["plan"].update(
+            steps=[dict(device="灯带2", operation="off")]
+            + [dict(device=n, operation="on") for n in ("筒灯", "射灯")[: count - 2]],
+            preserve=["灯带1"],
+        )
+        return ans
+
+    def unused(*args):
+        pytest.fail("cannot reduce a larger plan or infer new targets")
+
+    def propose(raw, names):
+        return m.propose_bundle(raw, names, submit, timing_score=unused)
+
+    result = wire.reviewed(text, m.ROOM, propose, unused, unused, allow_handoff=True)
+    assert counted_client.assess(text, result, unused) == result
+    assert result["计划"] is None and result["结果"] == "unverified_lamp_scope"
+    assert "可能会漏掉其他灯" in web.render(result)
+
+
+@pytest.mark.parametrize("device", ["灯带1", "灯带2", "未登记灯", None])
+def test_bad_extra_target_is_not_a_verified_scope_decline(m, device):
+    def submit(row):
+        ans = bundle_reply(m, row)
+        ans["plan"]["steps"].append(dict(device=device, operation="off"))
+        return ans
+
+    with pytest.raises(ValueError, match="incomplete_pair"):
+        m.propose_bundle(TEXT, NAMES, submit)
+
+
+@pytest.mark.parametrize("reason", ["invalid_amount", "unverified_lamp_scope"])
+def test_decline_does_not_admit_extra_fields(m, reason):
     import home_base_preview_wire as wire
 
     def propose(*args):
-        return {"declined": "invalid_amount", "steps": [["灯带1", "on", None]]}
+        return {"declined": reason, "steps": [["灯带1", "on", None]]}
 
     result = wire.reviewed(TEXT, m.ROOM, propose, None, None, allow_handoff=True)
     assert result["计划"] is None and result["结果"] == "local_failed"

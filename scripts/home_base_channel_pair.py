@@ -143,14 +143,32 @@ def propose_bundle(text, names, submit, *, timing_score=None):
     ):
         raise ValueError("wrong_bundle_preview")
     try:
-        return _project(text, names, deepcopy(result["plan"]), timing_score=timing_score)
+        return _project(text, names, deepcopy(result["plan"]), timing_score=timing_score, bundle=True)
     except IncompleteValues:
         # The worker did answer. Decline the complete turn instead of closing
         # its socket or displaying a partial, immediate goal.
         return {"declined": "invalid_amount"}
 
 
-def _project(text, names, plan, *, timing_score=None):
+def _wider_power_plan(names, steps, keep):
+    """Recognize a complete multi-lamp proposal the pair display cannot represent."""
+    if not steps or len(steps) + len(keep) <= 2:
+        return False
+    if any(
+        type(s) is not dict or set(s) != {"device", "operation"} or s["operation"] not in ("on", "off")
+        for s in steps
+    ):
+        return False
+    targets = [s["device"] for s in steps] + keep
+    lamps = {d.name for d in ROOM.devices if d.kind == "lamp"}
+    return (
+        all(type(name) is str and name in lamps for name in targets)
+        and len(set(targets)) == len(targets)
+        and set(names) < set(targets)
+    )
+
+
+def _project(text, names, plan, *, timing_score=None, bundle=False):
     _check_envelope(ROOM, text, plan, allow_status=True)
     if plan["route"] == "mentor":
         # The handoff carries no proposed action, device or time. Only a host
@@ -161,6 +179,10 @@ def _project(text, names, plan, *, timing_score=None):
     # The legacy office protocol can only display one brightness level and
     # no color changes. Never reduce a richer plan to a supported subset.
     steps = plan["steps"]
+    if bundle and _wider_power_plan(names, steps, plan["preserve"]):
+        # No goals cross the wire. Missing, duplicate and unknown targets
+        # still fail the normal integrity checks below.
+        return {"declined": "unverified_lamp_scope"}
     if any(s["operation"] not in ("on", "off", "brightness") for s in steps):
         return None
     if sum(s["operation"] == "brightness" for s in steps) > 1:
