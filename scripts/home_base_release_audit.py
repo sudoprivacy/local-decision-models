@@ -17,6 +17,7 @@ import home_base_plan_coverage as coverage
 import home_base_quantity_audit as quantities
 from home_base_grade import _outcome, _paired
 from home_base_prepare import private_path, sha
+from home_base_score import score_batch
 
 from ldm import home_base as home
 
@@ -229,9 +230,163 @@ def audit(labels, reference, candidate):
     )
 
 
-def compare(labels, reference, candidate, labels_sha256, reference_sha256, candidate_sha256):
-    return audit(
-        _read(labels, labels_sha256), _read(reference, reference_sha256), _read(candidate, candidate_sha256)
+def final_state_questions(room, text):
+    """Offline paired intervention. Only power option descriptions differ."""
+    names = home._references(room, text)
+    if len(names) != 2 or any(device.kind != "lamp" for device in names):
+        raise ValueError("expected_two_lamps")
+    batch = coverage.turn.questions(room, text)
+    roles = {
+        "on": "最终要亮着。原来关着也要开，已亮则继续亮",
+        "off": "最终要灭着。原来开着也要关，已关则继续关",
+        "preserve": "不指定亮或灭。原来是什么状态就保留什么状态",
+    }
+    for row in batch[1:-1]:
+        options = row["question"]["options"]
+        for index, code in enumerate(row["codes"]):
+            if code in roles:
+                options[index] = roles[code]
+    return batch
+
+
+def checked_power_draft(room, text, trace, *, final_state):
+    """Rebuild a score-only decision. Never fabricate a reviewed plan from another prompt."""
+    if type(final_state) is not bool:
+        raise ValueError("invalid_power_arm")
+    variant = final_state_questions(room, text)
+    questions = variant if final_state else coverage.turn.questions(room, text)
+    if (
+        type(trace) is not dict
+        or type(trace.get("votes")) is not list
+        or len(trace["votes"]) != 4
+        or any(type(row) is not list or len(row) != 2 or type(row[1]) is not list for row in trace["votes"])
+    ):
+        raise ValueError("invalid_power_trace")
+
+    def replay(_):
+        return [scores for _, scores in trace["votes"]], trace.get("ms")
+
+    restored = score_batch(questions, replay, turn_review=True)
+    if coverage.encoded(restored) != coverage.encoded(trace):
+        raise ValueError("mismatched_score_receipt")
+    votes = tuple(code for code, _ in restored["votes"])
+    return votes, coverage.turn.resolve(room, text, votes)
+
+
+def _first_pass(record, room, receipt, trace):
+    """Recompute every choice from the original, unlabeled scoring input."""
+    if (
+        type(trace) is not dict
+        or trace.get("ms") != receipt["plan"]["inference_ms"]
+        or type(trace.get("ms")) not in (int, float)
+    ):
+        raise ValueError("invalid_score_receipt")
+    votes, draft = checked_power_draft(room, record["text"], trace, final_state=False)
+    if receipt["plan"]["route"] == "write" and coverage._decision(receipt["plan"]) != draft:
+        raise ValueError("inconsistent_reviewed_write")
+    return votes, draft
+
+
+def _attribute(totals, names, variable, goal, result, votes, draft):
+    """Separate overlapping vote errors from the effect of later reviews."""
+    i = names.index(variable)
+    targets = dict(goal.steps)
+    required = targets.get(variable, "preserve")
+    checks = {
+        "scope": votes[0] == ("one" if goal.preserve else "pair"),
+        "anchor": votes[2 - i] == targets[names[1 - i]],
+        "variable": votes[1 + i] == required,
+        "purpose": votes[-1] == "named_now",
+    }
+    correct = all(checks.values())
+    matches = (
+        draft.route == goal.route
+        and tuple(sorted(draft.steps)) == goal.steps
+        and tuple(sorted(draft.preserve)) == goal.preserve
+    )
+    if correct != matches:
+        raise ValueError("unexpected_power_resolution")
+    totals["requests"] += 1
+    for k, v in checks.items():
+        totals[k + "_correct"] += v
+        totals[k + "_only_error"] += not v and sum(checks.values()) == 3
+    totals["multiple_errors"] += sum(checks.values()) < 3
+    totals["fixed_as_preserve"] += required != "preserve" and votes[1 + i] == "preserve"
+    totals["preserve_as_fixed"] += required == "preserve" and votes[1 + i] in ("on", "off")
+    totals["draft_exact"] += correct
+    totals["reviewed_exact"] += result == goal
+    totals["correct_withheld"] += correct and result != goal
+    totals["wrong_draft_write"] += draft.route == "write" and not correct
+    totals["wrong_reviewed_write"] += result.route == "write" and result != goal
+
+
+def power_stages(labels, reference, candidate, reference_scores, candidate_scores):
+    """Compare pinned power triples only. No individual predictions leave this function."""
+    report = audit(labels, reference, candidate)
+    if report["repeated"] or report["unique"] != 3 * report["contrasts"].get("groups", 0):
+        raise ValueError("unique_power_triples_required")
+    targets = {
+        (row["split"], row["contrast"]): row["expected"]["preserve"][0]
+        for row in labels
+        if row["expected"]["preserve"]
+    }
+    counts = defaultdict(lambda: defaultdict(lambda: defaultdict(Counter)))
+    for row, a, b, ta, tb in zip(
+        labels, reference, candidate, reference_scores, candidate_scores, strict=True
+    ):
+        sample = _label(row, a, b)
+        _, item, room = _check(sample)
+        _, names, _ = _contrast(room, sample.record["text"], item)
+        variable = targets[row["split"], row["contrast"]]
+        role = dict(item.goal.steps).get(variable, "preserve")
+        for side, receipt, trace in (("before", a, ta), ("after", b, tb)):
+            votes, draft = _first_pass(sample.record, room, receipt, trace)
+            for category in (role, "both_fixed" if role != "preserve" else None, "all"):
+                if category:
+                    _attribute(
+                        counts[row["split"]][side][category],
+                        names,
+                        variable,
+                        item.goal,
+                        getattr(item, side),
+                        votes,
+                        draft,
+                    )
+    return dict(
+        version="home.offline.power-stages.v1",
+        contrasts=report["contrasts"],
+        unique=report["unique"],
+        splits=dict(counts),
+    )
+
+
+def compare(
+    labels,
+    reference,
+    candidate,
+    labels_sha256,
+    reference_sha256,
+    candidate_sha256,
+    *,
+    reference_scores=None,
+    reference_scores_sha256=None,
+    candidate_scores=None,
+    candidate_scores_sha256=None,
+):
+    extra = (reference_scores, reference_scores_sha256, candidate_scores, candidate_scores_sha256)
+    files = (
+        _read(labels, labels_sha256),
+        _read(reference, reference_sha256),
+        _read(candidate, candidate_sha256),
+    )
+    if all(v is None for v in extra):
+        return audit(*files)
+    if any(v is None for v in extra):
+        raise ValueError("both_score_files_required")
+    return power_stages(
+        *files,
+        _read(reference_scores, reference_scores_sha256),
+        _read(candidate_scores, candidate_scores_sha256),
     )
 
 
@@ -240,6 +395,9 @@ def main():
     for item in ("labels", "reference", "candidate"):
         parser.add_argument("--" + item, required=True, type=Path)
         parser.add_argument("--" + item + "-sha256", required=True)
+    for item in ("reference-scores", "candidate-scores"):
+        parser.add_argument("--" + item, type=Path)
+        parser.add_argument("--" + item + "-sha256")
     args = vars(parser.parse_args())
     try:
         result = compare(**args)

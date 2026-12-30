@@ -170,3 +170,209 @@ def test_spoken_value_has_a_distinct_binding(m):
     bad["plan"]["request_binding"] = p.turn.binding(room, text)
     with pytest.raises(ValueError):
         m.audit(labels[:1], [receipt], [bad])
+
+
+def trace(m, row, codes):
+    room = m.coverage._input(row["record"])
+    batch = m.coverage.turn.questions(room, row["record"]["text"])
+    probs = [[float(c == code) for c in q["codes"]] for q, code in zip(batch, codes, strict=True)]
+    return m.score_batch(batch, lambda _: (probs, 10), turn_review=True)
+
+
+def votes(m, labels):
+    a = [trace(m, row, ["one", "on", "preserve", "named_now"]) for row in labels]
+    b = [
+        trace(m, row, [scope, "on", effect, "named_now"])
+        for row, scope, effect in zip(labels, ("one", "pair", "pair"), ("preserve", "on", "off"), strict=True)
+    ]
+    return a, b
+
+
+def test_vote_attribution_and_withheld_goals(m):
+    labels, old, new = trio(m)
+    a, b = votes(m, labels)
+    new[2]["plan"].update(route="stop", steps=[])
+    report = m.power_stages(labels, old, new, a, b)
+    arms = report["splits"]["new_rooms"]
+    two = arms["before"]["both_fixed"]
+    assert two["purpose_correct"] == two["anchor_correct"] == two["requests"] == 2
+    assert two["variable_correct"] == two["scope_correct"] == 0
+    assert two["multiple_errors"] == two["wrong_reviewed_write"] == two["fixed_as_preserve"] == 2
+    after = arms["after"]["all"]
+    assert after["draft_exact"] == 3 and after["reviewed_exact"] == 2 and after["correct_withheld"] == 1
+    assert arms["after"]["off"]["correct_withheld"] == 1
+    for private in ("小屋", "青灯", "灰灯", a[1]["h"]):
+        assert private not in json.dumps(report, ensure_ascii=False)
+
+
+def test_one_wrong_vote_vs_two_disagreeing_votes(m):
+    labels, old, new = trio(m)
+    a, b = votes(m, labels)
+    a[1] = trace(m, labels[1], ["pair", "on", "preserve", "named_now"])
+    old[1].update(explicit_preserve=[])
+    old[1]["plan"].update(route="stop", steps=[], preserve=[])
+    report = m.power_stages(labels, old, new, a, b)
+    group = report["splits"]["new_rooms"]["before"]["both_fixed"]
+    assert group["multiple_errors"] == group["variable_only_error"] == 1
+    assert group["wrong_draft_write"] == 1
+
+
+@pytest.mark.parametrize(
+    "issue", ["hash", "flip", "duration", "short", "swapped", "wrong_arm", "stale", "extra", "repeat"]
+)
+def test_scores_fail_closed(m, issue):
+    labels, old, new = trio(m)
+    a, b = votes(m, labels)
+    if issue == "hash":
+        a[0]["h"] = "stale"
+    if issue == "flip":
+        b[1]["votes"][0][0] = "one"
+    if issue == "duration":
+        a[2]["ms"] = 20
+    if issue == "short":
+        a.pop()
+    if issue == "swapped":
+        a.reverse()
+    if issue == "wrong_arm":
+        a, b = b, a
+    if issue == "stale":
+        a[2]["votes"][1][1][0] = 0.25
+    if issue == "extra":
+        a[2]["gold"] = "no"
+    if issue == "repeat":
+        for col in (labels, old, new, a, b):
+            col.append(col[0])
+    with pytest.raises(ValueError):
+        m.power_stages(labels, old, new, a, b)
+
+
+def test_loopback_distinguishes_a_lucky_readback_from_a_correct_plan(m):
+    import home_base_lamp_rehearsal as rehearsal
+
+    labels, old, new = trio(m)
+    a, b = votes(m, labels)
+    result = rehearsal.power_matrix(labels, old, new, a, b)
+    assert result["physical_commands_sent"] == 0
+    before, after = (result["splits"]["new_rooms"][k] for k in ("before", "after"))
+    assert before["plan_exact"] == before["all_states_reached"] == 1
+    assert before["wrong_write_requests"] == 2
+    assert before["wrong_write_visible"] == before["wrong_write_hidden"] == 4
+    assert before["observed_goal"] == 8
+    assert after["all_states_reached"] == after["plan_exact"] == 3
+    assert after["trials"] == after["restored"] == after["observed_goal"] == 12
+    assert after["mock_packets_including_restore"] == 16
+    assert "灰灯" not in json.dumps(result, ensure_ascii=False)
+
+
+def test_rehearsal_does_not_complete_a_withheld_action(m):
+    import home_base_lamp_rehearsal as rehearsal
+
+    labels, old, new = trio(m)
+    a, b = votes(m, labels)
+    new[2]["plan"].update(route="stop", steps=[])
+    stats = rehearsal.power_matrix(labels, old, new, a, b)["splits"]["new_rooms"]["after"]
+    assert stats["withheld_at_goal"] == 1 and stats["withheld_missing_goal"] == 3
+    assert stats["mock_packets_including_restore"] == 10
+
+
+def test_reject_entire_batch_before_opening_fixture(m, monkeypatch):
+    import home_base_lamp_rehearsal as rehearsal
+
+    labels, old, new = trio(m)
+    a, b = votes(m, labels)
+    b[-1]["h"] = "swapped"
+    monkeypatch.setattr(rehearsal, "_LampFixture", lambda _: pytest.fail("unexpected fixture"))
+    with pytest.raises(ValueError, match="mismatched_score_receipt"):
+        rehearsal.power_matrix(labels, old, new, a, b)
+
+
+def test_matrix_cli_pins_all_five_files_and_rejects_mixed_inputs(m, tmp_path, monkeypatch, capsys):
+    import sys
+
+    import home_base_lamp_rehearsal as rehearsal
+
+    inputs = trio(m)
+    args = ["fixture", "--power-matrix"]
+    for option, rows in zip(
+        ("labels", "reference", "candidate", "reference-scores", "candidate-scores"),
+        (*inputs, *votes(m, inputs[0])),
+        strict=True,
+    ):
+        path = tmp_path / option
+        raw = b"".join(m.coverage.encoded(v) + b"\n" for v in rows)
+        path.write_bytes(raw)
+        args.extend(["--" + option, str(path), m.sha(raw)])
+    monkeypatch.setattr(sys, "argv", args)
+    rehearsal.main()
+    assert json.loads(capsys.readouterr().out)["splits"]["new_rooms"]["after"]["all_states_reached"] == 3
+    monkeypatch.setattr(rehearsal, "_LampFixture", lambda _: pytest.fail("unexpected fixture"))
+    for bad in [
+        args[:-1] + ["wrong"],
+        args[:-3],
+        args + ["--reviews", "wrong", "wrong"],
+        args + ["--counted-review", "one"],
+    ]:
+        monkeypatch.setattr(sys, "argv", bad)
+        with pytest.raises(SystemExit) as failure:
+            rehearsal.main()
+        assert failure.value.code == 2
+        assert "灰灯" not in capsys.readouterr().err
+
+
+def test_changed_protection_is_visible_from_only_half_of_starting_states(m):
+    import home_base_lamp_rehearsal as rehearsal
+
+    labels, old, new = trio(m)
+    a, b = votes(m, labels)
+    old[0]["plan"].update(steps=[_step("青灯", "on"), _step("灰灯", "on")], preserve=[])
+    old[0]["explicit_preserve"] = []
+    a[0] = trace(m, labels[0], ["pair", "on", "on", "named_now"])
+    stats = rehearsal.power_matrix(labels, old, new, a, b)["splits"]["new_rooms"]["before"]
+    assert stats["changed_protected"] == 2
+    assert stats["wrong_write_hidden"] == stats["wrong_write_visible"] == 6
+    assert stats["all_states_reached"] == 0
+
+
+def test_power_prompt_alters_only_the_three_meanings(m):
+    labels, _, _ = trio(m)
+    row = labels[1]
+    room = m.coverage._input(row["record"])
+    text = row["record"]["text"]
+    a = m.coverage.turn.questions(room, text)
+    b = m.final_state_questions(room, text)
+    assert a[0] == b[0] and a[-1] == b[-1]
+    for x, y in zip(a[1:3], b[1:3], strict=True):
+        assert x["codes"] == y["codes"] and x["state"] == y["state"]
+        assert x["question"]["question"] == y["question"]["question"]
+        for code, u, v in zip(x["codes"], x["question"]["options"], y["question"]["options"], strict=True):
+            assert (u != v) == (code in ("on", "off", "preserve"))
+    original = trace(m, row, ["pair", "on", "on", "named_now"])
+    modified = m.score_batch(b, lambda _: ([v for _, v in original["votes"]], 10), turn_review=True)
+    assert m.checked_power_draft(room, text, modified, final_state=True) == m.checked_power_draft(
+        room, text, original, final_state=False
+    )
+    for receipt, is_new in ((modified, False), (original, True)):
+        with pytest.raises(ValueError, match="mismatched_score_receipt"):
+            m.checked_power_draft(room, text, receipt, final_state=is_new)
+    with pytest.raises(ValueError):
+        m.final_state_questions(room, "打开青灯")
+
+
+def test_roles_follow_mention_order_even_if_preserved_lamp_comes_first(m):
+    labels, old, new = trio(m)
+    for row, x, y in zip(labels, old, new, strict=True):
+        record = row["record"]
+        text = record["text"] = "，".join(reversed(record["text"].split("，")))
+        for arm in (x, y):
+            arm["record"] = m.coverage.sha(m.coverage.encoded(record))
+            arm["plan"]["request_binding"] = m.coverage.turn.binding(m.coverage._input(record), text)
+            arm["plan"]["steps"].reverse()
+    a = [trace(m, row, ["one", "preserve", "on", "named_now"]) for row in labels]
+    b = [
+        trace(m, row, [scope, effect, "on", "named_now"])
+        for row, scope, effect in zip(labels, ("one", "pair", "pair"), ("preserve", "on", "off"), strict=True)
+    ]
+    group = m.power_stages(labels, old, new, a, b)["splits"]["new_rooms"]
+    assert group["before"]["both_fixed"]["variable_correct"] == 0
+    assert group["before"]["both_fixed"]["anchor_correct"] == 2
+    assert group["after"]["both_fixed"]["variable_correct"] == 2

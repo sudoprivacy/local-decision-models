@@ -193,6 +193,82 @@ def rehearse(room, text, proposal, request, reply, *, registered_rooms=(), count
         return Rehearsal(result, status, gateway.mock_commands_sent, count, restored, after)
 
 
+def power_matrix(labels, reference, candidate, reference_scores, candidate_scores):
+    """Test validated fixture inputs across all four initial power states.
+
+    This is a counterfactual comparison of archived proposals, including erroneous
+    ones. It never accepts an address, maps no field IDs and uses no real lamps.
+    The gold target may grade readback only, never supply a missing action.
+    """
+    from collections import defaultdict
+    from itertools import product
+
+    import home_base_release_audit as release
+
+    sources = deepcopy((labels, reference, candidate, reference_scores, candidate_scores))
+    release.power_stages(*sources)
+    batch = []
+    for label, left, right in zip(*sources[:3], strict=True):
+        sample = release._label(label, left, right)
+        _, item, room = release._check(sample)
+        _, names, _ = release._contrast(room, sample.record["text"], item)
+        slots = dict(zip(names, ("first", "second"), strict=True))
+        for side, plan in (("before", item.before), ("after", item.after)):
+            steps = []
+            if plan.route == "write":
+                for name, op in plan.steps:
+                    if name not in slots or op not in ("on", "off"):
+                        raise ValueError("not_a_named_power_plan")
+                    steps.append(dict(device=slots[name], operation=op))
+            goal = {slots[n]: op == "on" for n, op in item.goal.steps}
+            preserve = {slots[n] for n in item.goal.preserve}
+            batch.append((label["split"], side, goal, preserve, steps, plan == item.goal))
+    stats = defaultdict(lambda: defaultdict(Counter))
+    complete = [True] * len(batch)
+    for first, second in product((False, True), repeat=2):
+        initial = {"first": (first, 60, 3100), "second": (second, 85, 4400), "other": (True, 45, 3000)}
+        with _LampFixture(initial) as gateway:
+            before = _read(gateway)
+            if _frame(before) != {name: list(values) for name, values in initial.items()}:
+                raise DomainError("unexpected_mock_baseline")
+            for i, (split, side, goal, preserve, steps, exact) in enumerate(batch):
+                packets = gateway.mock_commands_sent
+                status, changed, restored, observed = _cycle(
+                    gateway, before, {"steps": steps}, agree=bool(steps), dark=False
+                )
+                sent = gateway.mock_commands_sent - packets
+                if not restored or sent != 2 * bool(changed):
+                    raise DomainError("mock_cycle_not_restored")
+                expected = _frame(before)
+                for slot, power in goal.items():
+                    expected[slot][0] = power
+                reached = observed == expected
+                if exact and not reached:
+                    raise DomainError("correct_plan_failed_readback")
+                complete[i] &= reached
+                t = stats[split][side]
+                t["trials"] += 1
+                t["restored"] += restored
+                t["mock_packets_including_restore"] += sent
+                t["observed_goal"] += reached
+                t["wrong_write_hidden"] += bool(steps) and not exact and reached
+                t["wrong_write_visible"] += bool(steps) and not exact and not reached
+                t["withheld_at_goal"] += not steps and reached
+                t["withheld_missing_goal"] += not steps and not reached
+                t["changed_protected"] += any(observed[s][0] != initial[s][0] for s in preserve)
+                t["readback_without_packet"] += status == "already_at_goal"
+                t["lost_required_change"] += any(
+                    observed[s][0] != v and initial[s][0] != v for s, v in goal.items()
+                )
+    for (split, side, _, _, steps, exact), passed in zip(batch, complete, strict=True):
+        t = stats[split][side]
+        t["requests"] += 1
+        t["plan_exact"] += exact
+        t["all_states_reached"] += passed
+        t["wrong_write_requests"] += bool(steps) and not exact
+    return dict(version="home.mock.power-states.v1", splits=dict(stats), physical_commands_sent=0)
+
+
 def _unique(pairs):
     value = dict(pairs)
     if len(pairs) != len(value):
@@ -356,12 +432,42 @@ def run_batch(inputs, proposals, reviews, *, counted_review=None):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    names = ("inputs", "proposals", "reviews")
-    for name in names:
-        p.add_argument("--" + name, required=True, nargs=2, metavar=("PRIVATE_JSONL", "EXPECTED_SHA256"))
+    original = ("inputs", "proposals", "reviews")
+    matrix = ("labels", "reference", "candidate", "reference_scores", "candidate_scores")
+    p.add_argument(
+        "--power-matrix",
+        action="store_true",
+        help="Replay bound two-lamp power triples against four synthetic starting states",
+    )
+    for name in original + matrix:
+        p.add_argument("--" + name.replace("_", "-"), nargs=2, metavar=("PRIVATE_JSONL", "EXPECTED_SHA256"))
     p.add_argument("--counted-review", help="Pin one shadow reviewer for a counted two-lamp kit")
     args = p.parse_args()
-    result = run_batch(*(getattr(args, n) for n in names), counted_review=args.counted_review)
+    names = matrix if args.power_matrix else original
+    if any((getattr(args, k) is not None) != (k in names) for k in original + matrix):
+        p.error("Provide exactly these file and digest pairs: " + ", ".join(names).replace("_", "-"))
+    if args.power_matrix:
+        if args.counted_review is not None:
+            p.error("Mixed review modes")
+        import home_base_release_audit as release
+
+        try:
+            result = power_matrix(
+                *(release._read(Path(path), digest) for path, digest in (getattr(args, n) for n in matrix))
+            )
+        except (
+            ValueError,
+            KeyError,
+            IndexError,
+            OSError,
+            TypeError,
+            OverflowError,
+            RecursionError,
+            DomainError,
+        ):
+            p.error("Invalid private power comparison or failed fixture readback.")
+    else:
+        result = run_batch(*(getattr(args, n) for n in names), counted_review=args.counted_review)
     print(json.dumps(result, sort_keys=True))
 
 

@@ -1108,6 +1108,38 @@ python -B scripts/home_base_release_audit.py \
 
 脚本只输出汇总数据。摘要校验依赖调用方独立保存可信的摘要，不能证明模型权重来源。这里不连接网关，设备执行和状态读回需要单独验收。
 
+#### 复查双灯角色和不同初态
+
+把成组三种要求单独导出，同一句里哪盏灯先出现不受限制。每组内保持提及顺序一致。比如“打开门灯，桌灯原样不动”“打开门灯，桌灯也要亮”“打开门灯，桌灯要灭”。逐句核对 9B 的四项选择，分别为改变几盏灯、两盏灯各自的目标和整句用途。
+
+在上面的命令后追加两组评分文件。每行是原始 `score_batch(..., turn_review=True)` 输出，保留问题摘要、完整评分向量、选择和推理时间。两份评分和两份回执必须分别对应同一行原话。程序重新构造评分问题并重算选择，拒绝缺行、重复输入、跨题错配及复核后出现原始计划中没有的写入。调用方仍需独立核对权重和回执来源。
+
+```sh
+python -B scripts/home_base_release_audit.py \
+  --labels "$labels" --labels-sha256 "$labels_digest" \
+  --reference "$reference" --reference-sha256 "$reference_digest" \
+  --candidate "$candidate" --candidate-sha256 "$candidate_digest" \
+  --reference-scores "$old_scores" --reference-scores-sha256 "$old_digest" \
+  --candidate-scores "$new_scores" --candidate-scores-sha256 "$new_digest"
+```
+
+`anchor` 是三句话里要求一致的灯，`variable` 是另一盏。各项 `*_correct` 可以重叠。按 `*_only_error` 和 `multiple_errors` 可以把选错一项和多项的请求分开。比较 `draft_exact` 与 `reviewed_exact`，记录首轮正确却被拦下的 `correct_withheld`。这只能定位错误出现在哪一层，不能用来跳过复核。
+
+若只验一次实际灯态，漏掉的目标可能碰巧已经满足。用相同的五份材料跑一次模拟回放。每次先把两个目标映射成临时槽位，同时保留第三盏无关灯。四种初态分别覆盖全关、全开和两种一开一关。
+
+```sh
+python -B scripts/home_base_lamp_rehearsal.py --power-matrix \
+  --labels "$labels" "$labels_digest" \
+  --reference "$reference" "$reference_digest" \
+  --candidate "$candidate" "$candidate_digest" \
+  --reference-scores "$old_scores" "$old_digest" \
+  --candidate-scores "$new_scores" "$new_digest"
+```
+
+这一步只向程序自建的回环模拟网关回放版本自身给出的建议，包括错误建议。未放行的操作不会发包。答案只用于给读回结果评分。每次都核对亮度、色温和无关灯，并读回恢复状态。看 `wrong_write_hidden` 了解错误建议碰巧达标的次数，看 `changed_protected` 了解明确要求保留的灯实际变动的次数。`all_states_reached` 按指令计数，每条指令要在四种初态下都达到目标。只有两次读回和完整计划均符合预期，才能计作模拟通过。模拟结果不证明员工网页和实物通过。
+
+如果要区分模型选错和选项描述不清，可以做一轮离线对照。对相同的两盏灯调用 `home_base_release_audit.final_state_questions(room, text)`，保持用户原话、用途题、设备顺序及选项代码不变，只改逐灯问题里开、关、保持三项的描述。用原模型重新评分，分别通过 `checked_power_draft(..., final_state=False)` 和 `checked_power_draft(..., final_state=True)` 核对评分回执。此对照只计算首轮计划，不能把修改后的结果填入旧回执，或据此发出设备指令。
+
 ### 统计本地能独立给出完整计划的比例
 
 先固定导出记录、标准答案、两版模型包和回执的摘要。将每个题目的原始房间记录、标准答案 `Decision`、原版与候选版的完整离线回执传给 `scripts/home_base_plan_coverage.py` 的 `Sample`，用 `audit(samples)` 汇总。回执须来自带撤回标记的离线程序。工具会核对每条原始记录和评分请求的绑定，拒绝混用不同题目的回执或已经执行的结果。
