@@ -93,6 +93,11 @@ def audit_pairs(reference, candidate, pairs):
     agree in order. Treat every named object as a potential target. Distinct
     spellings that encode identically cannot count as independent examples.
     """
+    before, after = _outcomes(reference, candidate, pairs)
+    return _pair_report(before, after)
+
+
+def _outcomes(reference, candidate, pairs):
     from home_base_review_compare import _panel
 
     from ldm.home_base import _reference_spans
@@ -126,8 +131,10 @@ def audit_pairs(reference, candidate, pairs):
                 room, text, names = checks[i]
                 yield place.in_scope(room, text, place.majority(votes), names)
 
-    before, after = list(outcomes(reference)), list(outcomes(candidate))
+    return list(outcomes(reference)), list(outcomes(candidate))
 
+
+def _pair_report(before, after):
     def report(values):
         return dict(
             local_passed=sum(values[::2]),
@@ -136,11 +143,54 @@ def audit_pairs(reference, candidate, pairs):
         )
 
     return dict(
-        pairs=len(rows) // 2,
+        pairs=len(before) // 2,
         reference=report(before),
         candidate=report(after),
-        lost_local=sum(before[i] and not after[i] for i in range(0, len(rows), 2)),
-        new_remote=sum(not before[i] and after[i] for i in range(1, len(rows), 2)),
+        lost_local=sum(before[i] and not after[i] for i in range(0, len(before), 2)),
+        new_remote=sum(not before[i] and after[i] for i in range(1, len(before), 2)),
+    )
+
+
+def audit_suffixes(reference, candidate, cases):
+    """Check explicitly labelled (room, local, remote, neutral suffix) groups.
+
+    A human or generator supplies the semantic equivalence. Check that appending
+    the suffix cannot move registered references, including across the join.
+    Count both version changes and within-version changes on the same inputs.
+    """
+    from ldm.home_base import _reference_spans
+
+    def expanded():
+        for room, local, remote, tail in cases:
+            if type(tail) is not str or not tail.strip():
+                raise ValueError("invalid_place_suffix")
+            for text in (local, remote):
+                a = place.encode(room, text).sequence.symbols
+                b = place.encode(room, text + tail).sequence.symbols
+                if (
+                    b[: len(a)] != a
+                    or place._ROOM in b[len(a) :]
+                    or _reference_spans(room.devices, text) != _reference_spans(room.devices, text + tail)
+                ):
+                    raise ValueError("changed_place_reference")
+            yield room, local, remote
+            yield room, local + tail, remote + tail
+
+    before, after = _outcomes(reference, candidate, expanded())
+
+    def split(values):
+        return (
+            [v for i, v in enumerate(values) if i % 4 < 2],
+            [v for i, v in enumerate(values) if i % 4 >= 2],
+        )
+
+    old_plain, old_tail = split(before)
+    new_plain, new_tail = split(after)
+    return dict(
+        plain=_pair_report(old_plain, new_plain),
+        extended=_pair_report(old_tail, new_tail),
+        reference_effect=_pair_report(old_plain, old_tail),
+        candidate_effect=_pair_report(new_plain, new_tail),
     )
 
 
@@ -216,6 +266,28 @@ def project_embeddings(parent, adapted, *, embedding_chars, fraction):
             if not torch.isfinite(row).all():
                 raise ValueError("invalid_place_weights")
     return model.eval()
+
+
+def combine_updates(parent, full, embeddings, *, full_weight, embedding_weight):
+    """Add an embedding-only delta on shared parent rows to a fixed interpolation.
+
+    Both adaptations must originate from the same verified parent. No new
+    vocabulary from the embedding-only branch can enter the exported model.
+    """
+    from home_base_span_replay import _check_weights
+
+    base = interpolate(parent, full, fraction=full_weight)
+    _check_parent(embeddings)
+    # Projection also checks the recurrent layer, head, reserved rows and
+    # parent vocabulary, even if the two branches assigned different IDs.
+    rows = project_embeddings(parent, embeddings, embedding_chars=tuple(parent.lookup), fraction=1)
+    if type(embedding_weight) not in (float, int) or not 0 <= embedding_weight <= 1:
+        raise ValueError("invalid_embedding_fraction")
+    with torch.no_grad():
+        for ch, ix in parent.lookup.items():
+            delta = rows.embed.weight[rows.lookup[ch]] - parent.embed.weight[ix]
+            base.embed.weight[base.lookup[ch]].add_(delta, alpha=embedding_weight)
+    return _check_weights(base.state_dict(), tuple(base.lookup))
 
 
 def refine(parent, examples, pairs, *, seed, steps, size, seconds, rare_only=False, embedding_chars=None):

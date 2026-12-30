@@ -161,6 +161,50 @@ def test_place_pairs_reject_target_mismatch_or_duplicate_encodings(adapter):
             m.audit_pairs(panel, panel, pairs)
 
 
+def test_suffixes_track_shifted_errors_and_ignore_batch_boundaries(adapter, monkeypatch):
+    m = adapter
+    original, candidate = [tuple(_inputs(m)[0] for _ in range(3)) for _ in range(2)]
+    cases = [(ROOM, "开红灯", "开隔壁红灯", "，拜托了"), (ROOM, "关蓝灯", "关楼下蓝灯", "，谢谢")]
+    rows = [
+        m.place.encode(r, text + suffix)
+        for r, here, away, tail in cases
+        for suffix in ("", tail)
+        for text in (here, away)
+    ]
+
+    def predict(net, batch):
+        # Both panels fail on exactly one remote extension, on different requests.
+        blocked = (1, 2, 5, 7) if net in original else (1, 3, 5, 6)
+        return [(0, int(rows.index(row) in blocked)) for row in batch]
+
+    monkeypatch.setattr(m.place, "predict", predict)
+    monkeypatch.setattr(m.spans, "MAX_BATCH", 3)
+    result = m.audit_suffixes(original, candidate, iter(cases))
+    assert result["plain"]["candidate"]["both_correct"] == 2
+    extended = result["extended"]
+    assert extended["reference"] == extended["candidate"]
+    assert extended["candidate"]["remote_passed"] == extended["new_remote"] == extended["lost_local"] == 1
+    for which in ("reference_effect", "candidate_effect"):
+        assert result[which]["new_remote"] == result[which]["lost_local"] == 1
+    assert "红灯" not in repr(result)
+
+
+def test_suffixes_cannot_change_references_or_inflate_sample_size(adapter, monkeypatch):
+    m = adapter
+    panel = tuple(_inputs(m)[0] for _ in range(3))
+    case = (ROOM, "开蓝灯", "开楼下蓝灯")
+    for tail in (None, "", " ", "再开红灯", "，在画室"):
+        with pytest.raises(ValueError):
+            m.audit_suffixes(panel, panel, [(*case, tail)])
+    with pytest.raises(ValueError, match="changed_place_reference"):
+        m.audit_suffixes(panel, panel, [(ROOM, "开蓝灯，画", "开隔壁蓝灯，画", "室")])
+    with pytest.raises(ValueError, match="duplicate_place_example"):
+        m.audit_suffixes(panel, panel, [(*case, "吧"), (ROOM, "开蓝灯吧", "开楼下蓝灯吧", "谢谢")])
+    monkeypatch.setattr(m.spans, "MAX_ROWS", 3)
+    with pytest.raises(ValueError, match="invalid_contrast_size"):
+        m.audit_suffixes(panel, panel, [(*case, "吧")])
+
+
 def test_interpolation_preserves_endpoints_and_aligns_reindexed_rows(adapter):
     m = adapter
     net, old, pairs = _inputs(m)
@@ -269,6 +313,32 @@ def test_projection_rejects_invalid_selection_or_unrelated_training(adapter):
         tuned.embed.weight[tuned.lookup["句"], 0] = float("nan")
         with pytest.raises(ValueError, match="invalid_place_weights"):
             m.project_embeddings(net, tuned, embedding_chars=("句",), fraction=1)
+
+
+def test_combine_updates_aligns_deltas_and_preserves_non_shared_rows(adapter):
+    m = adapter
+    net, old, pairs = _inputs(m)
+    full, _ = m.refine(net, old, pairs, seed=4, steps=4, size=8, seconds=15)
+    chars = tuple(sorted(set(net.lookup) | {"新"}))
+    aux = m._initialize(net, chars).eval()
+    with m.torch.no_grad():
+        aux.embed.weight[aux.lookup["新"]].fill_(7)
+        aux.embed.weight[aux.lookup["开"]].add_(1)
+    control = m.interpolate(net, full, fraction=0.75)
+    rng = m.torch.get_rng_state()
+    output = m.combine_updates(net, full, aux, full_weight=0.75, embedding_weight=0.5)
+    assert m.torch.equal(rng, m.torch.get_rng_state())
+    assert output.lookup == control.lookup and "新" not in output.lookup
+    for name, ref in control.state_dict().items():
+        expected = ref.clone()
+        if name == "embed.weight":
+            expected[control.lookup["开"]].add_(0.5)
+        m.torch.testing.assert_close(output.state_dict()[name], expected)
+    for bad in (True, float("nan"), 1.1, -0.1):
+        with pytest.raises(ValueError, match="invalid_embedding_fraction"):
+            m.combine_updates(net, full, aux, full_weight=1, embedding_weight=bad)
+    with pytest.raises(ValueError, match="not_embedding_only"):
+        m.combine_updates(net, full, full, full_weight=0.5, embedding_weight=0.5)
 
 
 def test_bad_pairs_and_unbounded_training_fail(adapter):
