@@ -139,6 +139,27 @@ def test_handoff_bound_to_original_message(wire, monkeypatch, fault):
 
 
 @pytest.mark.parametrize(
+    "extract,verdict,ok",
+    [
+        ("无", "无前提", True),
+        ("等两分钟", "无前提", False),
+        ("先问过我", "需核实", False),
+        ("无", "需核实", False),
+        ("", "无前提", False),
+    ],
+)
+def test_condition_review_does_not_discard_a_conflicting_excerpt(extract, verdict, ok):
+    text = "壁灯别动，等两分钟开台灯"
+
+    def check(prompt, source, schema, limit):
+        assert prompt == pair_delay._CONDITIONS and json.loads(source) == {"原句": text}
+        assert set(schema["required"]) == {"判断", "前提原文"} and schema["additionalProperties"] is False
+        return json.dumps({"前提原文": extract, "判断": verdict})
+
+    assert pair_delay._unconditional(text, check) is ok
+
+
+@pytest.mark.parametrize(
     "phrase", ["明天", "20%", "10分钟又10分钟", "现在", "过10秒再等5秒", "半小时", "0秒"]
 )
 def test_no_single_duration_never_enters_delay_planner(phrase):

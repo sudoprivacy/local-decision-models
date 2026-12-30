@@ -281,3 +281,173 @@ def test_bundle_has_a_separate_socket_and_worker_selection(m, monkeypatch, tmp_p
         monkeypatch.setenv(name, "0")
     worker.main()
     assert seen == [[["灯带1", "on", None], ["灯带2", "preserve", None]]]
+
+
+@pytest.mark.parametrize(
+    "utterance",
+    ["灯带1请过九秒再开，灯带2照旧", "等60秒开灯带1，灯带2原样", "半分钟后打开灯带1，灯带2不用调"],
+)
+@pytest.mark.parametrize(
+    "route,role,forward",
+    [
+        ("defer", "wait", True),
+        ("hold", "wait", False),
+        ("named_now", "wait", False),
+        ("defer", "deadline", False),
+        ("defer", "lasting", False),
+        ("defer", "other", False),
+    ],
+)
+def test_timing_question_can_only_propose_an_empty_handoff(m, utterance, route, role, forward):
+    seen = []
+
+    def score(rows):
+        seen.append(rows)
+        assert len(rows) == 2 and all(s["用户原话"] == utterance for s, _ in rows)
+        assert all(set(s) == {"房间", "用户原话", "点名对象"} for s, _ in rows)
+        assert rows[0][1]["question"] == m._TIMING and rows[1][1]["question"] == m._WHEN
+        votes = m.channel.turn.questions(m.ROOM, utterance)[-1]["codes"], list(m._ROLES)
+        return [
+            [float(code == pick) for code in options]
+            for options, pick in zip(votes, (route, role), strict=True)
+        ], 1
+
+    action = m.propose_bundle(utterance, NAMES, lambda row: bundle_reply(m, row), timing_score=score)
+    assert len(seen) == 1
+    assert action == ({"route": "mentor"} if forward else {"declined": "invalid_amount"})
+
+
+@pytest.mark.parametrize("route", ["mentor", "stop", "read"])
+def test_time_review_respects_prior_non_power_results(m, route):
+    text = "灯带1等一会儿，过15秒开，灯带2不动"
+
+    def submit(row):
+        response = bundle_reply(m, row, route=route)
+        if route == "read":
+            response["plan"]["steps"] = [{"device": n, "operation": "status"} for n in NAMES]
+        return response
+
+    result = m.propose_bundle(text, NAMES, submit, timing_score=lambda _: pytest.fail("unexpected recheck"))
+    assert result == ({"route": "mentor"} if route == "mentor" else None)
+
+
+@pytest.mark.parametrize(
+    "phrase",
+    [
+        "",
+        "过一小时",
+        "过24小时又9秒",
+        "等15秒再等30秒",
+        "每10分钟过3秒",
+        "过零秒",
+        "等99999秒",
+        "调到35%并在20秒后",
+        "过十秒再改两次，约5点",
+    ],
+)
+def test_time_choice_is_limited_to_a_single_bound_duration(m, phrase):
+    text = f"{phrase}开灯带1，灯带2不动"
+
+    def forbidden(rows):
+        pytest.fail("not a single bound duration")
+
+    def submit(row):
+        return bundle_reply(m, row)
+
+    assert m.propose_bundle(text, NAMES, submit, timing_score=forbidden) == m.propose_bundle(
+        text, NAMES, submit
+    )
+
+
+@pytest.mark.parametrize(
+    "fault", ["tie", "changed", "malformed", "unbound", "missing", "wrong_name", "status"]
+)
+def test_timing_never_supplies_an_action_when_checks_fail(m, fault):
+    text = "等20秒开灯带1，灯带2不动"
+
+    def submit(row):
+        result = bundle_reply(m, row)
+        plan = result["plan"]
+        if fault == "missing":
+            plan["preserve"] = []
+        elif fault == "unbound":
+            plan["request_binding"] = "0" * 64
+        elif fault == "wrong_name":
+            plan["preserve"] = ["射灯"]
+        elif fault == "status":
+            plan["executed"] = True
+        return result
+
+    def score(rows):
+        if fault == "changed":
+            rows[1][0]["用户原话"] = "edited"
+        elif fault == "malformed":
+            return [[1], [1]], 1
+        elif fault != "tie":
+            pytest.fail("invalid plan sent to timing review")
+        return [[0.0, 0.0, 0.0, 0.0, 1.0, 0.0], [0.5, 0.5, 0.0, 0.0]], 1
+
+    if fault == "tie":
+        assert m.propose_bundle(text, NAMES, submit, timing_score=score) == {"declined": "invalid_amount"}
+    else:
+        with pytest.raises(ValueError):
+            m.propose_bundle(text, NAMES, submit, timing_score=score)
+
+
+def test_timing_model_and_socket_are_selected_locally(m, monkeypatch, tmp_path):
+    import sys
+
+    import home_base_bundle as bundle
+    import home_base_preview_worker as worker
+
+    pin = "a" * 64
+    base = [
+        "worker",
+        "--model",
+        "model",
+        "--digest",
+        pin,
+        "--directory",
+        str(tmp_path),
+        "--requests",
+        "1",
+        "--seconds",
+        "3",
+        "--time-review",
+    ]
+    monkeypatch.setattr(sys, "argv", base + ["--kit", "kit"])
+    with pytest.raises(SystemExit):
+        worker.main()
+    assert m.timing_identity(pin) != m.bundle_identity(pin)
+    monkeypatch.setattr(sys, "argv", base + ["--bundle", "bundle"])
+    monkeypatch.setattr(worker.os, "umask", lambda _: None)
+    import torch
+
+    monkeypatch.setattr(torch, "set_num_threads", lambda _: None)
+    for name in ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE", "HF_HUB_DISABLE_TELEMETRY"):
+        monkeypatch.setenv(name, "0")
+    seen = []
+    marker = object()
+
+    def checked(model, path, key):
+        assert model == Path("model") and path == Path("bundle") and key == pin
+        seen.append("bound")
+        return {}, marker, {}
+
+    def runtime(model, path, receipt):
+        assert receipt is marker and path == Path("bundle/core/adapter")
+        seen.append("loaded")
+        return lambda rows: ([[0.0, 0.0, 0.0, 0.0, 1.0, 0.0], [1.0, 0.0, 0.0, 0.0]], 1)
+
+    monkeypatch.setattr(bundle, "_checked", checked)
+    monkeypatch.setattr(bundle.contact.base.replay, "runtime", runtime)
+    monkeypatch.setattr(bundle.contact.preview, "build", lambda score: lambda row: bundle_reply(m, row))
+
+    def serve(directory, key, room, propose, **kwargs):
+        assert key == m.timing_identity(pin) and room is m.ROOM
+        assert propose("等20秒开灯带1，灯带2不动", NAMES) == {"route": "mentor"}
+        seen.append("routed")
+
+    monkeypatch.setattr(worker, "serve", serve)
+    worker.main()
+    assert seen == ["bound", "loaded", "routed"]

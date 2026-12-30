@@ -63,6 +63,7 @@ def main():
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--kit", type=Path)
     source.add_argument("--bundle", type=Path)
+    parser.add_argument("--time-review", action="store_true")
     parser.add_argument("--digest", required=True)
     parser.add_argument("--referee", type=Path)
     parser.add_argument("--referee-sha256")
@@ -73,6 +74,8 @@ def main():
         parser.error("--referee and --referee-sha256 must be supplied together")
     if args.bundle is not None and args.referee is not None:
         parser.error("a planner bundle already contains its reviewers")
+    if args.time_review and args.bundle is None:
+        parser.error("--time-review requires --bundle")
     os.umask(0o077)
     os.environ.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", HF_HUB_DISABLE_TELEMETRY="1")
     import torch
@@ -82,12 +85,17 @@ def main():
         import home_base_bundle as bundle
         import home_base_channel_pair as pair
 
-        key = pair.bundle_identity(args.digest)
-        submit = bundle.load(args.model, args.bundle, args.digest)
+        timing_score = None
+        if args.time_review:
+            key = pair.timing_identity(args.digest)
+            submit, timing_score = pair.timed_planner(args.model, args.bundle, args.digest)
+        else:
+            key = pair.bundle_identity(args.digest)
+            submit = bundle.load(args.model, args.bundle, args.digest)
         room = pair.ROOM
 
         def propose(text, names):
-            return pair.propose_bundle(text, names, submit)
+            return pair.propose_bundle(text, names, submit, timing_score=timing_score)
 
     elif args.referee is not None:
         import home_base_channel_pair as pair
