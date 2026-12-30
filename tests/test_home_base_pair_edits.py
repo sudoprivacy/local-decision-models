@@ -167,3 +167,71 @@ def test_outside_never_writes(edits, selected):
     assert v["plan"]["route"] == ("mentor" if selected == "mentor" else "stop")
     assert v["plan"]["steps"] == [] and v["plan"]["executed"] is False
     assert v["explicit_preserve"] == v["withdrawn"] == []
+
+
+@pytest.mark.parametrize(
+    "scope,goals,margin,extra,expected",
+    [
+        ("now", ("on", "preserve"), -1, False, "write"),
+        ("now", ("on", "preserve"), -1, True, "stop"),
+        ("now", ("on", "preserve"), 0, False, "stop"),
+        ("now", ("withdraw", "off"), 1, False, "write"),
+        ("now", ("withdraw", "off"), 1, True, "stop"),
+        ("now", ("withdraw", "off"), -1, False, "stop"),
+        ("now", ("on", "preserve"), 1, False, "stop"),
+        ("mentor", (None, None), 1, False, "mentor"),
+        ("other", (None, None), -1, False, "stop"),
+    ],
+)
+def test_selective_preview(edits, monkeypatch, scope, goals, margin, extra, expected):
+    import home_base_pair_edit_review as trial
+
+    text = "灯带1要亮，灯带2不用动"
+    if goals[0] == "withdraw":
+        text = "灯带1点亮，灯带2关掉。取消前一条，后一条照办。"
+    if extra:
+        text += "另外打开吊灯。"
+    x, y = samples(edits)
+    model = edits.fit(x, y, contract=PIN)
+    record = rec(edits, x[y.index((scope, *goals))], text)
+    roles = trial.review.roles
+    calls = []
+
+    def panel(version, chosen):
+        nets = []
+        for i in range(3):
+            net = roles.RoleHead(()).eval()
+            net.withdrawal_version = version
+            net.withdrawal_design = f"fixture-{i}"
+
+            def predict(rows, category=chosen):
+                calls.append(category)
+                return [tuple(float(c == category) for c in range(4)) for _ in rows]
+
+            monkeypatch.setattr(net, "predict", predict)
+            nets.append(net)
+        return tuple(nets)
+
+    with torch.random.fork_rng(devices=[]):
+        spec = trial.Reviewer(model, panel(trial.review.KIND_VERSION, 2), panel(trial.review.VERSION, 1))
+        omission = trial.spans.Tagger(()).eval()
+    monkeypatch.setattr(omission, "predict", lambda rows: [((0, 1),) if extra else ()])
+    c = "f" * 64
+    zero = torch.zeros(24, dtype=torch.float64)
+    binding = edits.ridge.linear.Readout(zero, zero, margin, c)
+    reviewer = trial.SelectiveReviewer(spec, binding, omission)
+    out = reviewer.preview(catalog(), text, record, contract=PIN, presence_contract=c)
+    assert out["trial"] == trial.SELECTIVE_VERSION
+    assert (len(calls) == 6) == (scope == "now" and margin > 0)
+    assert out["plan"]["route"] == expected and out["plan"]["executed"] is False
+    if expected == "write":
+        assert out["withdrawn"] == (["灯带1"] if margin > 0 else [])
+        assert out["explicit_preserve"] == (["灯带2"] if margin < 0 else [])
+    else:
+        assert not out["plan"]["steps"]
+    with pytest.raises(ValueError, match="presence_contract"):
+        reviewer.preview(catalog(), text, record, contract=PIN, presence_contract=PIN)
+    with pytest.raises(ValueError, match="presence_width"):
+        replace(reviewer, presence=replace(binding, weight=zero[1:]))
+    with pytest.raises(ValueError, match="omission_model"):
+        replace(reviewer, omission=omission.train())
