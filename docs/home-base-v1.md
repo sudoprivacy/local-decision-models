@@ -1215,4 +1215,42 @@ diagnostic = replication.replay(record, trace, build)
 
 统计时把误拦完整正确计划和拦下动作正确但保护项有误的计划分开。把错选方向改成停止只能算减少风险。只有完整回答符合预期才算改对。
 
+### 单独验收批量评分和整份计划
+
+**同一句话在不同批次中是否稳定？** 当设备和通道相同，一次建议闭合、另一次建议断开时，先固定基座、适配器、评分头、精度和设备目录。用 `home_base_contact_stability` 重放 15 种排列，逐次核对原始向量。每组包含三问、四问、原样重复、位置交换、同题重复、不同长度的相邻问题和单独评分。主请求与对照请求各需要唯一一次提及一台面板或继电器。
+
+```python
+import home_base_contact_stability as stability
+from home_base_score import score_batch
+
+args = room, text, companion_room, companion_text
+traces = []
+for name, rows, slot in stability.layouts(*args):
+    trace = score_batch(rows, score, turn_review=len(rows) == 4)
+    traces.append({"name": name, "trace": trace})
+report = stability.measure(*args, traces)
+```
+
+报告区分原样重复的全部票是否一致、目标题的最高选项是否改变、向量是否改变、相同问题在同一批内是否选了不同答案。最大分数差按每个选项与三问基线的绝对差计算。实际的行数和补齐长度要在模型入口另行测量。仅凭输入文字长度、重跑一次或分数高低无法认定根因。混合批次只用于诊断，不能从中挑一个满意的输出用于执行。
+
+**已有建议是否可以原样保留？** 用 `home_base_effect_pair` 在现有离线规划器之后增加两份独立训练的本地复核。使用原始登记名。沿用既有整句、范围、数值和改口检查。先固定两个训练设计、各自的词表与权重摘要。权重用 `safetensors.torch.save` 保存，元数据为 `version=home_base_effect_guard.VERSION`、`design=训练设计摘要`、`vocab=sha(encoded(chars))`。词表顺序要与各自的训练回执一致。
+
+```python
+from home_base_effect_pair import Checkpoint, wrap
+
+checkpoints = (
+    Checkpoint(path_a, digest_a, design_a, tuple(chars_a)),
+    Checkpoint(path_b, digest_b, design_b, tuple(chars_b)),
+)
+reviewed = wrap(propose, checkpoints)
+result = reviewed(record)
+```
+
+- `propose` 是已核验的本地离线规划器，每条请求只调用一次。也可用 `build(checkpoints)(record, receipt)` 回放已核验的完整建议。输入仍需由调用方核对版本和来源。
+- 对唯一点名、没有附带保留项的单路开合，两个模型都要同意原方向。其余写入只在两份新增判断同时提出用途异议时整组停下。既有检查已经拒绝的请求保持拒绝。读取、转交和停止不会触发这两次推理。
+- `result.receipt` 是原建议的副本或整组停止的建议，`findings` 记录两次判断，`elapsed_ms` 只计新增检查。`binding` 绑定版本、两组训练及权重摘要、原建议、异议和最终建议，供本地复核。它不能批准执行。
+- 同一批分别统计旧方案和新方案的完整正确数、错误写入建议数及丢失的正确操作数。对于操作和讲解成对的请求，两条都符合预期才算整对通过。选反方向后停止仍未完成原任务。若本来就无需操作，正确停止才算答对。
+
+以上两条路径相互独立。不将代号对照结果、批次排列或留出集答案用于选择实际计划。两项都没有硬件、预约及外部调用接口。
+
 本轮训练配置、失败项及后续结果见[同一份验收记录](https://s.shareone.vip/s/home-training-tracker#decision-mentor-1227)。
