@@ -90,6 +90,18 @@ def test_no_footer_or_connection_credit(audit, tmp_path, reply, outcome):
     assert report["outcomes"] == {"matched": 2, outcome: 1} and not report["all_matched"]
 
 
+def test_target_clarification_is_not_a_model_reply(audit, tmp_path):
+    cases, rows = trial(audit)
+    header = "本地 9B 基模 · 延时方案核对"
+    reply = rendered("no_explicit_target") + "\n\n" + audit._TIP
+    rows[1][3] = reply.replace(header, "停止")
+    assert audit.audit(*write(audit, tmp_path, cases, rows))["outcomes"]["stopped"] == 1
+    for bad in (reply, rows[0][3].replace(header, "停止"), rows[1][3].replace("停止", "停止中")):
+        rows[1][3] = bad
+        with pytest.raises(ValueError, match="unexpected_preview_format"):
+            audit.audit(*write(audit, tmp_path, cases, rows))
+
+
 def test_wrong_seconds_with_same_text_and_overrefusal(audit, tmp_path):
     cases, rows = trial(audit)
     rows[0][3] = rendered("invalid_amount") + "\n\n" + audit._TIP

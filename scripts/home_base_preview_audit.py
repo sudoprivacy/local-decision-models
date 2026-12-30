@@ -22,9 +22,11 @@ from ldm.mentor.web import format_plan
 _TITLE = "**合成房间 · 仅预览**"
 _TIP = "每次试用都从同一组模拟灯态开始。要控制实物，请在左侧选择「办公室设备助手」。"
 _TERMINAL = re.compile(r"本地 9B[^\r\n]* · 规划用时 [0-9]+\.[0-9]{2} 秒 · 未操作设备，未创建预约。")
+_EARLY_STOP = re.compile(r"停止 · 规划用时 [0-9]+\.[0-9]{2} 秒 · 未操作设备，未创建预约。")
 # Refusal means a substantive stop or clarification. A broken connection or
 # malformed inference cannot earn credit on a negative example.
 _REFUSALS = (
+    "no_explicit_target",
     "unsupported_projection",
     "invalid_amount",
     "duration_unsupported",
@@ -99,7 +101,7 @@ def _reply(line, text, seen):
         len(parts) != 4
         or parts[0] != _TITLE
         or not parts[1].strip()
-        or not _TERMINAL.fullmatch(parts[2])
+        or not (_EARLY_STOP if parts[1] == _body("no_explicit_target") else _TERMINAL).fullmatch(parts[2])
         or parts[3] != _TIP
     ):
         raise ValueError("unexpected_preview_format")
