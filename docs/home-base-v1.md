@@ -54,6 +54,27 @@ python -B scripts/home_base_bundle.py replay --model "$NF4" --bundle "$BUNDLE" -
 
 `replay` 校验后仅初始化一次评分器。输入为每行一份 JSON，含 `room`、`registered_rooms`、`snapshot`、`text` 和可选的 `registered_scenes`。整批上限 16 MiB、4,096 条，每行上限 256 KiB。重复字段或无效请求导致整批失败。输出按输入顺序留在本地，包含请求绑定、复核结果、动作和保持项，每份均有 `executed=false`。换机时逐条比较请求摘要、动作、保持项、路由和复核结果，另列耗时。包可加载、建议可复现和答案正确是三项独立结论。
 
+### 分开记录撤回与保持
+
+“取消第一项”和“第一盏灯维持现状”都不应改变第一盏灯。前一句撤回先前的要求，后一句明确要求保持。两种意图如果合并记录，后续编辑计划就可能把已经取消的要求带到下一轮。
+
+需要这项区分时，在离线包外再加载一份独立校验的复核包。原始 9B 及其已打包的复核权重保持不变。第一组九份权重判断改口类型、撤回次序和开关方向，遇到冲突时可以停止整条计划。在这一组已经保留一盏灯、但未标出撤回时，第二组只解释该保护项。它复用五份原权重，另用四份更新的类型和次序权重。只有操作计划完全一致且明确判断撤回时，才把该灯从 `explicit_preserve` 移到 `withdrawn`。两组共用一次基础规划结果，不会再请求 9B。对所有回执都应核对下列条件。
+
+- `plan.preserve` 等于 `explicit_preserve` 和 `withdrawn` 依次拼接。两个列表都不能用来补发指令。
+- 第二组判断不能改变 `plan` 内的动作、保护对象和去向，或恢复已停止的计划。
+- 回执仍是离线建议，`executed` 为 `false`。本次只解释同一条请求中的改口，不查询历史对话，也不撤销已经发生的硬件动作。
+
+在可信的私有训练目录用 `home_base_edit_kit.pack(folder, pin, entries)` 新建复核包。每项为权重路径、权重 SHA-256、训练设计 SHA-256、按原顺序保存的词表。原权重键为 `order0` 到 `order2`、`kind0` 到 `kind2`、`direction0` 到 `direction2`。新权重键为 `intent_order0`、`intent_order2`、`intent_kind1`、`intent_kind2`。从训练交接物逐项取得摘要和词表，将打包成功返回的清单摘要另存为 `EDITS_SHA`。固定目录只存 13 份权重与 `edits.json`。清单绑定基础包摘要、复核实现和词表。不要从待验目录自行选择信任的摘要。
+
+```bash
+python -B scripts/home_base_edit_kit.py verify --model "$NF4" --bundle "$BUNDLE" --digest "$PIN" \
+  --edits "$EDITS" --edits-sha256 "$EDITS_SHA"
+python -B scripts/home_base_edit_kit.py replay --model "$NF4" --bundle "$BUNDLE" --digest "$PIN" \
+  --edits "$EDITS" --edits-sha256 "$EDITS_SHA" --input "$RECORDS" --output "$RESULT"
+```
+
+沿用上一节的私有批次格式与大小限制。先核对旧操作计划逐条不变，再分别比较意图、操作和整条计划。明确要求保持却被记作撤回，以及明确要求操作却停下，都计为错误。新题与旧题分开报告。
+
 ### 只更新一份复核模型
 
 如果两套离线权重使用相同的 9B 适配器、评分头和训练回执，且只改了一份复核模型，可用 `home_base_review_delta.py` 连同词表传输这一份。所有输入和新输出均放在仓库外的私有目录。先从可信发布记录分别取得原训练回执文件、旧整包和新整包的 SHA-256。接收端还要独立核对增量文件摘要，不能只信收到的文件。
