@@ -283,3 +283,128 @@ def test_planner_rejects_untrusted_reviews_without_publishing_marker(planner):
     with pytest.raises(ValueError, match="untrusted"):
         app.build(*args[:-2], "a" * 64, args[-1])
     assert not args[-1].exists()
+
+
+@pytest.fixture
+def single_change(contact):
+    import home_base_review_delta as delta
+
+    kit, receipt, inputs = contact
+    parent = kit.pack(receipt, **inputs)
+    with torch.random.fork_rng(devices=[]):
+        torch.random.default_generator.manual_seed(403)
+        head = kit.base.spans.Tagger(tuple(sorted("三二分钟"))).eval()
+    inputs["models"]["heads"]["omission"] = head
+    candidate = kit.pack(receipt, **inputs)
+    part = delta.make(parent, kit.sha(parent), candidate, kit.sha(candidate), receipt, name="omission")
+    return delta, receipt, parent, candidate, part
+
+
+def test_reviewer_delta_preserves_full_bytes_and_vocab(single_change):
+    d, receipt, parent, candidate, part = single_change
+    assert 0 < len(part) < len(parent)
+    assert set(k.split(".")[0] for k in d.load(part)) == {"omission"}
+    assert (
+        d.apply(parent, d.sha(parent), part, d.sha(part), d.sha(candidate), receipt, name="omission")
+        == candidate
+    )
+
+
+@pytest.mark.parametrize(
+    "fault", ["parent", "pin", "other", "extra", "partial", "weight", "receipt", "unchanged"]
+)
+def test_reviewer_delta_rejects_inconsistent_artifacts(single_change, fault):
+    d, receipt, parent, candidate, part = single_change
+    p, q, name = d.sha(parent), d.sha(candidate), "omission"
+    items = d.load(part)
+    if fault == "parent":
+        p = "a" * 64
+    if fault == "pin":
+        q = "b" * 64
+    if fault == "other":
+        name = "channel_omission"
+    if fault == "extra":
+        items["binding"] = d.load(parent)["binding"]
+    if fault == "partial":
+        del items["omission.vocab"]
+    if fault == "weight":
+        items["omission.embed.weight"].fill_(0)
+    if fault == "receipt":
+        receipt["candidate"]["scoring_head.safetensors"] = "f" * 64
+    if fault == "unchanged":
+        q = p
+    part = d.kit.base._serialize(items)
+    with pytest.raises(ValueError):
+        d.apply(parent, p, part, d.sha(part), q, receipt, name=name)
+
+
+def test_reviewer_delta_rejects_second_changed_model_and_wrong_delta_pin(single_change):
+    d, receipt, parent, candidate, part = single_change
+    items = d.load(candidate)
+    items["channel_omission.embed.weight"].fill_(0)
+    changed = d.kit.base._serialize(items)
+    with pytest.raises(ValueError, match="changed_other_reviewer"):
+        d.make(parent, d.sha(parent), changed, d.sha(changed), receipt, name="omission")
+    with pytest.raises(ValueError, match="invalid_review_delta"):
+        d.apply(parent, d.sha(parent), part, "0" * 64, d.sha(candidate), receipt, name="omission")
+
+
+def test_review_delta_cli_verifies_files_before_creation(single_change, tmp_path, monkeypatch, capsys):
+    import json
+    import sys
+
+    d, receipt, parent, candidate, part = single_change
+    monkeypatch.setattr(torch, "set_num_threads", lambda _: None)
+    original = tmp_path / "parent"
+    updated = tmp_path / "updated"
+    receipt_file = tmp_path / "private-receipt"
+    delta_path = tmp_path / "part"
+    result = tmp_path / "result"
+    original.write_bytes(parent)
+    updated.write_bytes(candidate)
+    raw = json.dumps(receipt).encode()
+    receipt_file.write_bytes(raw)
+
+    def run(mode, source, dest, pin, *args):
+        argv = [
+            "delta",
+            mode,
+            "--name",
+            "omission",
+            "--receipt",
+            str(receipt_file),
+            "--receipt-sha256",
+            pin,
+            "--parent",
+            str(original),
+            "--parent-sha256",
+            d.sha(parent),
+            "--updated-sha256",
+            d.sha(candidate),
+            "--input",
+            str(source),
+            "--output",
+            str(dest),
+            *args,
+        ]
+        monkeypatch.setattr(sys, "argv", argv)
+        d.main()
+        return json.loads(capsys.readouterr().out)
+
+    for data, pin in [(raw, "0" * 64), (b'{"schema":0,' + raw[1:], None)]:
+        receipt_file.write_bytes(data)
+        with pytest.raises(SystemExit, match="2"):
+            run("make", updated, delta_path, pin or d.sha(data))
+        assert str(tmp_path) not in capsys.readouterr().err
+        assert not delta_path.exists()
+    receipt_file.write_bytes(raw)
+    made = run("make", updated, delta_path, d.sha(raw))
+    assert made["sha256"] == d.sha(part) and made["device_commands"] == 0
+    assert delta_path.read_bytes() == part
+    args = ("apply", delta_path, result, d.sha(raw), "--delta-sha256", d.sha(part))
+    restored = run(*args)
+    assert restored["sha256"] == d.sha(candidate) and result.read_bytes() == candidate
+    result.write_bytes(b"existing")
+    with pytest.raises(SystemExit, match="2"):
+        run(*args)
+    assert result.read_bytes() == b"existing"

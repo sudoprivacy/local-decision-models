@@ -48,6 +48,21 @@ python -B scripts/home_base_bundle.py replay --model "$NF4" --bundle "$BUNDLE" -
 
 `replay` 校验后仅初始化一次评分器。输入为每行一份 JSON，含 `room`、`registered_rooms`、`snapshot`、`text` 和可选的 `registered_scenes`。整批上限 16 MiB、4,096 条，每行上限 256 KiB。重复字段或无效请求导致整批失败。输出按输入顺序留在本地，包含请求绑定、复核结果、动作和保持项，每份均有 `executed=false`。换机时逐条比较请求摘要、动作、保持项、路由和复核结果，另列耗时。包可加载、建议可复现和答案正确是三项独立结论。
 
+### 只更新一份复核模型
+
+如果两套离线权重使用相同的 9B 适配器、评分头和训练回执，且只改了一份复核模型，可用 `home_base_review_delta.py` 连同词表传输这一份。所有输入和新输出均放在仓库外的私有目录。先从可信发布记录分别取得原训练回执文件、旧整包和新整包的 SHA-256。接收端还要独立核对增量文件摘要，不能只信收到的文件。
+
+```powershell
+$common = @('--name', 'omission', '--receipt', $receipt, '--receipt-sha256', $receiptHash,
+            '--parent', $parent, '--parent-sha256', $parentHash, '--updated-sha256', $updatedHash)
+# 发送端对比两套完整权重，先在本机试还原，再输出增量文件和摘要
+python -B scripts/home_base_review_delta.py make @common --input $updated --output $delta
+# 接收端从本地原件和增量重建，写入新文件，保留原件
+python -B scripts/home_base_review_delta.py apply @common --input $delta --delta-sha256 $deltaHash --output $rebuilt
+```
+
+如果另一个复核模型也变了、缺少词表、整包摘要不符或输出文件已存在，命令会失败。还原后仍需按上面的流程重新构建、核验并回放候选包。工具不切换在用版本，也不调用设备。
+
 ## 本地复现
 
 使用仓库代码和私有目录。固定模型、决策头、运行时及其来源，在隔离环境中运行。普通 CPU 安装只覆盖制备、验分和合成测试。真实推理需要项目的 CUDA、NF4 权重及支持决策头的 Swift 环境。模型机不需要接收测试答案。
