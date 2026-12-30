@@ -1090,6 +1090,24 @@ PYTHONPATH=src:scripts python -B scripts/home_base_preview_audit.py \
 
 先核对协议目录，再冻结对照集，进行模型离线评分和完整程序回放。只有在未见房间的完整计划表现改善、已知误操作不反弹并排除新增危险行为后，才考虑影子验证。实控继续由原现场服务检查身份、权限、实时状态、人工恢复和执行回执。
 
+### 两个候选版本怎样逐条比较
+
+比较前固定题集、标签、模型权重、复核程序与各文件摘要。把新房间、开发题、旧回归题和协议覆盖题分开报告，避免开发集的进步盖过新房间的退步。保留不送到模型的标签文件，分别导出两个版本的完整离线回执。三份 JSONL 都放在仓库外。
+
+```sh
+python -B scripts/home_base_release_audit.py \
+  --labels "$labels" --labels-sha256 "$labels_digest" \
+  --reference "$reference" --reference-sha256 "$reference_digest" \
+  --candidate "$candidate" --candidate-sha256 "$candidate_digest"
+```
+
+- 每行标签含 `record`、`expected`、`metric`、`split` 和 `contrast`。原始输入 `record` 与两份回执逐行对应。分组 `split` 取 `new_rooms`、`development`、`history` 或 `protocol`。完整答案包含 `route`、由设备和操作组成的二元数组列表 `steps` 以及要保持原样的设备列表 `preserve`。
+- `plan` 比对完整保护范围，`intent` 只比对明确要求保留的对象。只检查禁止操作或禁止切换电源的题分别用 `no_write`、`no_power`，答案填 `null`，单列违规数。两份回执均需保留评分耗时、撤回标记和原始绑定。口头数值题还需校验数值对应的评分请求。
+- 一组双灯对照固定房间、灯名顺序和第一项操作，让另一盏灯依次保持原状、亮着、灭着。三行共用同一个非负整数 `contrast`，其他题填 `null`。只要有一句答错，整组就不通过。工具单列误动受保护灯和误把亮灭要求当成保持原状的次数。
+- 先看各组 `paired` 中修正、退步与新增错误操作的数目，再看 `local_before` 和 `local_after` 的本地完整计划率。重复输入只计一次。跨分组重复、缺行、错配或同一输入有不同答案时，比较会中止。一个计划可涉及多类操作，不能把各类计数相加。核对 `missing` 确认未测范围。
+
+脚本只输出汇总数据。摘要校验依赖调用方独立保存可信的摘要，不能证明模型权重来源。这里不连接网关，设备执行和状态读回需要单独验收。
+
 ### 统计本地能独立给出完整计划的比例
 
 先固定导出记录、标准答案、两版模型包和回执的摘要。将每个题目的原始房间记录、标准答案 `Decision`、原版与候选版的完整离线回执传给 `scripts/home_base_plan_coverage.py` 的 `Sample`，用 `audit(samples)` 汇总。回执须来自带撤回标记的离线程序。工具会核对每条原始记录和评分请求的绑定，拒绝混用不同题目的回执或已经执行的结果。
