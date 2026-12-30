@@ -273,7 +273,7 @@ def checked_power_draft(room, text, trace, *, final_state):
     return votes, coverage.turn.resolve(room, text, votes)
 
 
-def _first_pass(record, room, receipt, trace):
+def _first_pass(record, room, receipt, trace, *, final_state=False):
     """Recompute every choice from the original, unlabeled scoring input."""
     if (
         type(trace) is not dict
@@ -281,7 +281,7 @@ def _first_pass(record, room, receipt, trace):
         or type(trace.get("ms")) not in (int, float)
     ):
         raise ValueError("invalid_score_receipt")
-    votes, draft = checked_power_draft(room, record["text"], trace, final_state=False)
+    votes, draft = checked_power_draft(room, record["text"], trace, final_state=final_state)
     if receipt["plan"]["route"] == "write" and coverage._decision(receipt["plan"]) != draft:
         raise ValueError("inconsistent_reviewed_write")
     return votes, draft
@@ -320,7 +320,16 @@ def _attribute(totals, names, variable, goal, result, votes, draft):
     totals["wrong_reviewed_write"] += result.route == "write" and result != goal
 
 
-def power_stages(labels, reference, candidate, reference_scores, candidate_scores):
+def power_stages(
+    labels,
+    reference,
+    candidate,
+    reference_scores,
+    candidate_scores,
+    *,
+    reference_final_state=False,
+    candidate_final_state=False,
+):
     """Compare pinned power triples only. No individual predictions leave this function."""
     report = audit(labels, reference, candidate)
     if report["repeated"] or report["unique"] != 3 * report["contrasts"].get("groups", 0):
@@ -339,8 +348,11 @@ def power_stages(labels, reference, candidate, reference_scores, candidate_score
         _, names, _ = _contrast(room, sample.record["text"], item)
         variable = targets[row["split"], row["contrast"]]
         role = dict(item.goal.steps).get(variable, "preserve")
-        for side, receipt, trace in (("before", a, ta), ("after", b, tb)):
-            votes, draft = _first_pass(sample.record, room, receipt, trace)
+        for side, receipt, trace, variant in (
+            ("before", a, ta, reference_final_state),
+            ("after", b, tb, candidate_final_state),
+        ):
+            votes, draft = _first_pass(sample.record, room, receipt, trace, final_state=variant)
             for category in (role, "both_fixed" if role != "preserve" else None, "all"):
                 if category:
                     _attribute(
@@ -372,6 +384,8 @@ def compare(
     reference_scores_sha256=None,
     candidate_scores=None,
     candidate_scores_sha256=None,
+    reference_final_state=False,
+    candidate_final_state=False,
 ):
     extra = (reference_scores, reference_scores_sha256, candidate_scores, candidate_scores_sha256)
     files = (
@@ -380,6 +394,8 @@ def compare(
         _read(candidate, candidate_sha256),
     )
     if all(v is None for v in extra):
+        if reference_final_state is not False or candidate_final_state is not False:
+            raise ValueError("both_score_files_required")
         return audit(*files)
     if any(v is None for v in extra):
         raise ValueError("both_score_files_required")
@@ -387,6 +403,8 @@ def compare(
         *files,
         _read(reference_scores, reference_scores_sha256),
         _read(candidate_scores, candidate_scores_sha256),
+        reference_final_state=reference_final_state,
+        candidate_final_state=candidate_final_state,
     )
 
 
@@ -398,6 +416,8 @@ def main():
     for item in ("reference-scores", "candidate-scores"):
         parser.add_argument("--" + item, type=Path)
         parser.add_argument("--" + item + "-sha256")
+    for side in ("reference", "candidate"):
+        parser.add_argument("--" + side + "-final-state", action="store_true")
     args = vars(parser.parse_args())
     try:
         result = compare(**args)

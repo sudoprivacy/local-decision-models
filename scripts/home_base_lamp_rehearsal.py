@@ -193,7 +193,16 @@ def rehearse(room, text, proposal, request, reply, *, registered_rooms=(), count
         return Rehearsal(result, status, gateway.mock_commands_sent, count, restored, after)
 
 
-def power_matrix(labels, reference, candidate, reference_scores, candidate_scores):
+def power_matrix(
+    labels,
+    reference,
+    candidate,
+    reference_scores,
+    candidate_scores,
+    *,
+    reference_final_state=False,
+    candidate_final_state=False,
+):
     """Test validated fixture inputs across all four initial power states.
 
     This is a counterfactual comparison of archived proposals, including erroneous
@@ -206,7 +215,9 @@ def power_matrix(labels, reference, candidate, reference_scores, candidate_score
     import home_base_release_audit as release
 
     sources = deepcopy((labels, reference, candidate, reference_scores, candidate_scores))
-    release.power_stages(*sources)
+    release.power_stages(
+        *sources, reference_final_state=reference_final_state, candidate_final_state=candidate_final_state
+    )
     batch = []
     for label, left, right in zip(*sources[:3], strict=True):
         sample = release._label(label, left, right)
@@ -442,7 +453,11 @@ def main():
     for name in original + matrix:
         p.add_argument("--" + name.replace("_", "-"), nargs=2, metavar=("PRIVATE_JSONL", "EXPECTED_SHA256"))
     p.add_argument("--counted-review", help="Pin one shadow reviewer for a counted two-lamp kit")
+    for side in ("reference", "candidate"):
+        p.add_argument("--" + side + "-final-state", action="store_true")
     args = p.parse_args()
+    if not args.power_matrix and (args.reference_final_state or args.candidate_final_state):
+        p.error("Final-state scoring requires a power matrix")
     names = matrix if args.power_matrix else original
     if any((getattr(args, k) is not None) != (k in names) for k in original + matrix):
         p.error("Provide exactly these file and digest pairs: " + ", ".join(names).replace("_", "-"))
@@ -453,7 +468,9 @@ def main():
 
         try:
             result = power_matrix(
-                *(release._read(Path(path), digest) for path, digest in (getattr(args, n) for n in matrix))
+                *(release._read(Path(path), digest) for path, digest in (getattr(args, n) for n in matrix)),
+                reference_final_state=args.reference_final_state,
+                candidate_final_state=args.candidate_final_state,
             )
         except (
             ValueError,
