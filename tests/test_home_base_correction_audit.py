@@ -119,6 +119,86 @@ def test_adaptation_is_reproducible_without_mutating_frozen_parent(adapter, rare
                 assert m.torch.equal(v, orig[k])
 
 
+def test_place_pairs_report_new_remote_and_lost_local_separately(adapter, monkeypatch):
+    m = adapter
+    before = tuple(_inputs(m)[0] for _ in range(3))
+    after = tuple(_inputs(m)[0] for _ in range(3))
+    pairs = [
+        (ROOM, "打开蓝灯", "打开隔壁的蓝灯"),
+        (ROOM, "请关掉红灯", "请关掉楼上的红灯"),
+        (ROOM, "点亮蓝灯", "点亮另外一间里的蓝灯"),
+    ]
+    cases = [m.place.encode(room, t) for room, left, right in pairs for t in (left, right)]
+    initial = [(0, 0), (0, 1), (1, 0), (0, 0), (0, 0), (0, 1)]
+    updated = [(2, 0), (0, 0), (0, 0), (0, 1), (0, 0), (1, 0)]
+
+    def predict(net, rows):
+        values = initial if net in before else updated
+        return [values[cases.index(row)] for row in rows]
+
+    monkeypatch.setattr(m.place, "predict", predict)
+    monkeypatch.setattr(m.spans, "MAX_BATCH", 3)
+    assert m.audit_pairs(before, after, pairs) == {
+        "pairs": 3,
+        "reference": {"local_passed": 2, "remote_passed": 1, "both_correct": 2},
+        "candidate": {"local_passed": 2, "remote_passed": 1, "both_correct": 2},
+        "lost_local": 1,
+        "new_remote": 1,
+    }
+
+
+def test_place_pairs_reject_target_mismatch_or_duplicate_encodings(adapter):
+    m = adapter
+    panel = tuple(_inputs(m)[0] for _ in range(3))
+    for pairs in [
+        [],
+        [(ROOM, "打开灯", "关上灯")],
+        [(ROOM, "打开红灯", "打开楼下的蓝灯")],
+        [(ROOM, "打开红灯", "打开隔壁的红灯，再关红灯")],
+        [(ROOM, "打开蓝灯", "打开隔壁的蓝灯"), (ROOM, "打开红灯", "打开楼上的红灯")],
+    ]:
+        with pytest.raises(ValueError):
+            m.audit_pairs(panel, panel, pairs)
+
+
+def test_interpolation_preserves_endpoints_and_aligns_reindexed_rows(adapter):
+    m = adapter
+    net, old, pairs = _inputs(m)
+    tuned, chars = m.refine(net, old, pairs, seed=47, size=8, steps=4, seconds=15)
+    orig = [{k: v.clone() for k, v in model.state_dict().items()} for model in (net, tuned)]
+    rng = m.torch.get_rng_state()
+    for fraction, source in enumerate((net, tuned)):
+        replica = m.interpolate(net, tuned, fraction=fraction)
+        assert not replica.training and replica.lookup == source.lookup
+        for k, value in replica.state_dict().items():
+            original = source.state_dict()[k]
+            assert value.data_ptr() != original.data_ptr() and m.torch.equal(value, original)
+    mix = m.interpolate(net, tuned, fraction=0.25)
+    assert m.torch.equal(rng, m.torch.get_rng_state())
+    assert not mix.training and mix.lookup == tuned.lookup
+    assert any(mix.lookup[k] != i for k, i in net.lookup.items())
+    aligned = m._initialize(net, chars)
+    for k, value in mix.state_dict().items():
+        assert m.torch.equal(value, m.torch.lerp(aligned.state_dict()[k], orig[1][k], 0.25))
+    for idx, model in enumerate((net, tuned)):
+        assert all(m.torch.equal(v, orig[idx][k]) for k, v in model.state_dict().items())
+
+
+def test_interpolation_rejects_invalid_adaptation(adapter):
+    m = adapter
+    net, old, pairs = _inputs(m)
+    tuned, _ = m.refine(net, old, pairs, seed=12, size=4, steps=2, seconds=15)
+    for fraction in (-0.1, 1.01, True, float("nan"), "0.9"):
+        with pytest.raises(ValueError, match="invalid_place_fraction"):
+            m.interpolate(net, tuned, fraction=fraction)
+    with pytest.raises(ValueError, match="missing_parent_symbols"):
+        m.interpolate(tuned, net, fraction=0.25)
+    with m.torch.no_grad():
+        tuned.context.bias_hh_l0[0] = float("inf")
+    with pytest.raises(ValueError, match="invalid_span_weights"):
+        m.interpolate(net, tuned, fraction=0)
+
+
 def test_focused_adaptation_only_updates_selected_rows(adapter):
     m = adapter
     net, old, pairs = _inputs(m)

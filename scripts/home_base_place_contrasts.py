@@ -86,6 +86,95 @@ def _check_parent(parent):
         raise ValueError("frozen_place_parent_required")
 
 
+def audit_pairs(reference, candidate, pairs):
+    """Compare room scope only on paired, explicitly labelled synthetic requests.
+
+    Each tuple supplies (room, local text, nonlocal text). The mentions must
+    agree in order. Treat every named object as a potential target. Distinct
+    spellings that encode identically cannot count as independent examples.
+    """
+    from home_base_review_compare import _panel
+
+    from ldm.home_base import _reference_spans
+
+    _panel(reference)
+    _panel(candidate)
+    rows, checks, seen = [], [], set()
+    for room, local, other in pairs:
+        if len(rows) + 2 > spans.MAX_ROWS:
+            raise ValueError("invalid_contrast_size")
+        targets = None
+        for text in (local, other):
+            row = place.encode(room, text)
+            names = tuple(device.name for _, _, device in _reference_spans(room.devices, text))
+            if not names or (targets is not None and names != targets):
+                raise ValueError("different_place_targets")
+            if row.sequence.symbols in seen:
+                raise ValueError("duplicate_place_example")
+            targets = names
+            rows.append(row)
+            checks.append((room, text, names))
+            seen.add(row.sequence.symbols)
+    if not rows:
+        raise ValueError("invalid_contrast_size")
+
+    def outcomes(panel):
+        for start in range(0, len(rows), spans.MAX_BATCH):
+            batch = rows[start : start + spans.MAX_BATCH]
+            ballots = [place.predict(net, batch) for net in panel]
+            for i, votes in enumerate(zip(*ballots, strict=True), start=start):
+                room, text, names = checks[i]
+                yield place.in_scope(room, text, place.majority(votes), names)
+
+    before, after = list(outcomes(reference)), list(outcomes(candidate))
+
+    def report(values):
+        return dict(
+            local_passed=sum(values[::2]),
+            remote_passed=sum(values[1::2]),
+            both_correct=sum(a and not b for a, b in zip(values[::2], values[1::2], strict=True)),
+        )
+
+    return dict(
+        pairs=len(rows) // 2,
+        reference=report(before),
+        candidate=report(after),
+        lost_local=sum(before[i] and not after[i] for i in range(0, len(rows), 2)),
+        new_remote=sum(not before[i] and after[i] for i in range(1, len(rows), 2)),
+    )
+
+
+def interpolate(parent, adapted, *, fraction):
+    """Export one fixed reviewer between a verified parent and its full adaptation.
+
+    The caller must verify training lineage separately. Align learned symbols
+    before interpolating the entire network, including recurrent parameters.
+    A zero fraction restores the exact parent vocabulary as well as its weights.
+    """
+    from home_base_span_replay import _check_weights
+
+    _check_parent(parent)
+    _check_parent(adapted)
+    if type(fraction) not in (float, int) or not 0 <= fraction <= 1:
+        raise ValueError("invalid_place_fraction")
+    if not parent.lookup.keys() <= adapted.lookup.keys():
+        raise ValueError("missing_parent_symbols")
+    old = _check_weights(parent.state_dict(), tuple(parent.lookup))
+    new = _check_weights(adapted.state_dict(), tuple(adapted.lookup))
+    if fraction == 0:
+        return old
+    if fraction == 1:
+        return new
+    with torch.no_grad(), torch.random.fork_rng(devices=[]):
+        aligned = _initialize(old, tuple(new.lookup))
+        target = new.state_dict()
+        for key, value in aligned.state_dict().items():
+            value.lerp_(target[key], fraction)
+            if not torch.isfinite(value).all():
+                raise ValueError("invalid_place_weights")
+    return aligned.eval()
+
+
 def project_embeddings(parent, adapted, *, embedding_chars, fraction):
     """Export part of an embedding-only update without copying unrelated new symbols.
 
