@@ -49,6 +49,7 @@ def build(
     pair_study=False,
     stability_study=False,
     state_study=False,
+    keep_review=False,
     office_preview=False,
     preview_state_study=False,
     preview_level_study=False,
@@ -63,6 +64,7 @@ def build(
         pair_study,
         stability_study,
         state_study,
+        keep_review,
         office_preview,
         preview_state_study,
         preview_level_study,
@@ -94,6 +96,9 @@ def build(
         if set(changes) != {"PROMPT", "SPEECH", "OTHER_LAMP"}:
             raise ValueError("invalid_study_fields")
     files = {"__main__.py": ENTRY}
+    if keep_review:
+        files["__main__.py"] = ENTRY.replace(b"mentor.native_power", b"mentor.keep_review")
+        files["mentor/keep_review.py"] = (base / "keep_review.py").read_text(encoding="utf8").encode()
     context_preview = office_context_preview or office_overlap_preview or office_extent_preview
     joint_preview = office_joint_preview or context_preview
     level_preview = preview_level_study or joint_preview
@@ -216,6 +221,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("destination", type=Path)
     study = parser.add_mutually_exclusive_group()
+    study.add_argument(
+        "--keep-review",
+        action="store_true",
+        help="Build a stand-alone power-and-preservation reviewer without the ordinary entry point",
+    )
     study.add_argument(
         "--office-channel-preview",
         metavar="SHA256",
