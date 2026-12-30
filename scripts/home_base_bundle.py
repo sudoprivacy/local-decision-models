@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 
 import home_base_contact_kit as contact
+import home_base_duration as duration
 import home_base_pack as core
 import torch
 from home_base_prepare import ROOT, encoded, private_path, sha
@@ -37,6 +38,7 @@ _MODULES = (
     "home_base_contrast_preview",
     "home_base_counted_pair",
     "home_base_direction_preview",
+    "home_base_duration",
     "home_base_final_effects",
     "home_base_grade",
     "home_base_lamp_groups",
@@ -201,7 +203,7 @@ def load(model, bundle, pin):
     os.environ.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", HF_HUB_DISABLE_TELEMETRY="1")
     _, receipt, opts = _checked(model, bundle, pin)
     score = contact.base.replay.runtime(model, bundle / "core" / "adapter", receipt)
-    return contact.preview.build(score, **opts)
+    return duration.protect(contact.preview.build(score, **opts), score)
 
 
 def replay(model, bundle, pin, source, output):

@@ -310,6 +310,98 @@ def test_reviewer_delta_preserves_full_bytes_and_vocab(single_change):
     )
 
 
+@pytest.fixture
+def delayed_room(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    import home_base_duration as duration
+
+    def prepare(text, route="write"):
+        request = dict(
+            room="茶室",
+            registered_rooms=["茶室"],
+            text=text,
+            snapshot=dict(
+                devices=[
+                    dict(label=name, product_type=3, state=dict(power=False)) for name in ["茶灯", "书灯"]
+                ]
+            ),
+        )
+        plan = dict(
+            request_binding=duration.turns.binding(duration._input(request), text),
+            mode="advice",
+            executed=False,
+            inference_ms=4,
+            route=route,
+            steps=[dict(device="茶灯", operation="off")] if route == "write" else [],
+            preserve=["书灯"] if route == "write" else [],
+        )
+        return request, dict(plan=plan, record=duration.sha(duration.encoded(request)))
+
+    return duration, prepare
+
+
+@pytest.mark.parametrize(
+    "when,decision,role,expected",
+    [
+        ("过九分钟", "defer", "wait", "mentor"),
+        ("半分钟后", "defer", "wait", "mentor"),
+        ("等５ 秒", "defer", "wait", "mentor"),
+        ("十秒内", "defer", "deadline", "stop"),
+        ("过九分钟", "named_now", "wait", "stop"),
+        ("过两小时", "defer", "lasting", "stop"),
+        ("过九分钟", None, "wait", "stop"),
+    ],
+)
+def test_duration_check_only_hands_off_without_actions(delayed_room, when, decision, role, expected):
+    d, prepare = delayed_room
+    req, response = prepare(f"书灯不动，{when}关闭茶灯")
+    frozen = deepcopy(response)
+    calls = []
+
+    def score(rows):
+        calls.append(rows)
+        codes = [d.turns.questions(d._input(req), req["text"])[-1]["codes"], list(d._ROLES)]
+        assert len(rows) == 2 and all(r[0]["用户原话"] == req["text"] for r in rows)
+        return [
+            [float(k == v) if v is not None else 1 / len(options) for k in options]
+            for options, v in zip(codes, [decision, role], strict=True)
+        ], 7
+
+    result = d.protect(lambda _: response, score)(req)
+    assert response == frozen and len(calls) == 1
+    assert result["plan"] == dict(frozen["plan"], route=expected, steps=[], preserve=[], inference_ms=11)
+
+
+@pytest.mark.parametrize(
+    "text,route",
+    [
+        ("关茶灯，书灯不变", "write"),
+        ("帮我看看茶灯五分钟前的状态", "read"),
+        ("不要过九分钟关闭茶灯，保留书灯", "stop"),
+        ("等九分钟再开茶灯", "mentor"),
+    ],
+)
+def test_duration_does_not_rescore_unrelated_or_refused_plans(delayed_room, text, route):
+    d, prepare = delayed_room
+    req, response = prepare(text, route)
+    assert d.protect(lambda _: response, lambda _: pytest.fail("unexpected score"))(req) is response
+
+
+def test_duration_never_releases_unrepresentable_or_mismatched_plans(delayed_room):
+    d, prepare = delayed_room
+    for text in ("等五秒再过三分钟关茶灯，书灯不动", "过一个钟头把茶灯关掉"):
+        req, response = prepare(text)
+        run = d.protect(lambda _: response, lambda _: pytest.fail("unsupported request"))
+        plan = run(req)["plan"]
+        assert plan["route"] == "stop" and not plan["steps"] and not plan["preserve"]
+        response["plan"]["request_binding"] = "0" * 64
+        with pytest.raises(ValueError, match="mismatched_duration_input"):
+            run(req)
+        response["plan"]["executed"] = True
+        with pytest.raises(ValueError, match="inconsistent_duration_review"):
+            run(req)
+
+
 @pytest.mark.parametrize(
     "fault", ["parent", "pin", "other", "extra", "partial", "weight", "receipt", "unchanged"]
 )
