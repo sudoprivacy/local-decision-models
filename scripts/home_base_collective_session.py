@@ -8,6 +8,7 @@ lamp. A scene's actions remain private to the independently pinned site registry
 import re
 from unicodedata import normalize
 
+import home_base_lamp_family as sets
 import home_base_office_room as office
 import home_base_room_service as service
 from home_base_lamp_session import _DURATION, _lighting
@@ -48,6 +49,23 @@ def _scene_id(doc, name, directory, revision):
     return by_name[name]
 
 
+def _numbered_group(layout, doc, text, steps):
+    """Confirm an already-scored family against the native numbered-name protocol."""
+    try:
+        family = sets._find(layout, text, doc["registered_rooms"], shared_endings=True)
+    except ValueError:
+        return None
+    if family is None or family.alias in ("灯具", "开关面板", "双路继电器"):
+        return None
+    # The native reader strips a numeric suffix. Shared endings and groups
+    # inferred using alternate names cannot be sent through that interface.
+    names = {step["device"] for step in steps}
+    expected = {family.alias + str(i + 1) for i in range(len(family.members))}
+    if expected != names or names != set(family.members):
+        return None
+    return "全部" + family.alias
+
+
 def project(
     request,
     answer,
@@ -83,18 +101,21 @@ def project(
     )
     if doc["room"] != room:
         raise ValueError("different_request")
-    if (
-        plan["route"] != "write"
-        or plan["preserve"]
-        or answer.get("scope_batches")
-        or _DURATION.search(normalize("NFKC", text))
-    ):
+    if plan["route"] != "write" or plan["preserve"] or _DURATION.search(normalize("NFKC", text)):
         return None
     steps = plan["steps"]
+    scoped = bool(answer.get("scope_batches"))
+    if scoped and not (registered_names and lamp_sets and room_options):
+        return None
     run = len(steps) == 1 and steps[0]["operation"] == "run"
     # A one- or two-endpoint plan could be a named power request. The current
     # protocol carries no independent all-room tag on the flattened steps.
-    if not run and not (3 <= len(steps) <= 13 and {s["operation"] for s in steps} in ({"on"}, {"off"})):
+    if (scoped and run) or (
+        not run
+        and not (
+            (2 if scoped else 3) <= len(steps) <= 13 and {s["operation"] for s in steps} in ({"on"}, {"off"})
+        )
+    ):
         return None
 
     layout = from_snapshot(room, doc["snapshot"], registered_scenes=tuple(doc.get("registered_scenes", [])))
@@ -115,11 +136,22 @@ def project(
     if mentions:
         return None
     lamps = _lighting(observation)
-    if {s["device"] for s in steps} != lamps.keys():
-        return None
+    group = "全部灯具"
+    if scoped:
+        group = _numbered_group(layout, doc, text, steps)
+        if not group or not {s["device"] for s in steps} <= lamps.keys():
+            return None
+    else:
+        if {s["device"] for s in steps} != lamps.keys():
+            return None
+        # A lost family vote cannot widen an explicitly named series to
+        # the whole room, even when the proposal enumerates every light.
+        aliases = tuple(home.Device(f.alias, "lamp") for f in sets._candidates(layout, shared_endings=True))
+        if aliases and home._reference_spans(aliases, text):
+            return None
     return dict(
         target="group",
-        group="全部灯具",
+        group=group,
         action="turn_" + steps[0]["operation"],
         members=[catalog[s["device"]][0] for s in steps],
     )

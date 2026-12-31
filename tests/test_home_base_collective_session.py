@@ -191,3 +191,63 @@ def test_wrong_session(trial, options):
     project, _, _ = trial
     with pytest.raises(ValueError):
         project("关掉所有灯", ALL, **options)
+
+
+@pytest.fixture
+def numbered(monkeypatch):
+    monkeypatch.setitem(globals(), "LAMPS", ["阅读灯", "书架灯1", "书架灯2", "台灯"])
+    return [dict(device=n, operation="off") for n in LAMPS[1:3]]
+
+
+def test_numbered_holds_whole_room_outside_the_family(numbered, trial):
+    project, _, obs = trial
+    for op in ("on", "off"):
+        steps = [dict(s, operation=op) for s in reversed(numbered)]
+        text = ("打开" if op == "on" else "关掉") + "所有书架灯"
+        assert project(text, steps, scoped=1) == dict(
+            target="group", group="全部书架灯", action="turn_" + op, members=["灯3", "灯2"]
+        )
+        assert project(text, steps) is None
+    next(row for row in obs["devices"] if row["label"] == "灯4")["online"] = False
+    with pytest.raises(ValueError, match="unverified_lamp_reading"):
+        project("关闭所有书架灯", numbered, scoped=1)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "关闭所有灯",
+        "关闭所有书架灯3",
+        "关闭书架灯，除了书架灯2",
+        "关闭台灯和所有书架灯",
+        "关闭所有书架灯和灯1",
+        "关闭第三盏书架灯",
+        "关闭这三盏书架灯",
+        "关闭所有书架灯再运行电影时间",
+        "把书架灯调到55%",
+        "关闭茶室的全部书架灯",
+        "15分钟后关掉所有书架灯",
+        "关掉书架灯，书架灯都要关",
+    ],
+)
+def test_numbered_rejects_scope_changes(numbered, trial, text):
+    assert trial[0](text, numbered, scoped=1) is None
+
+
+def test_numbered_rejects_mixed_and_incomplete_outputs(numbered, trial):
+    project, _, _ = trial
+    a, b = numbered
+    other = dict(a, device="阅读灯")
+    for steps in ([a], [other, b], [a, b, other], [a, dict(b, operation="on")], SCENE):
+        assert project("关闭全部书架灯", steps, scoped=1) is None
+    assert project("关闭全部书架灯", numbered, preserve=["台灯"], scoped=1) is None
+    assert project("运行电影时间", SCENE, scoped=1) is None
+
+
+def test_missing_scope_vote_cannot_widen_a_numbered_request(numbered, trial):
+    project, _, _ = trial
+    everything = [dict(s, device=n) for s, n in zip(ALL, LAMPS, strict=True)]
+    for text in ("关闭所有书架灯", "关闭书架灯3", "关闭三盏书架灯"):
+        for scope in (0, 1):
+            assert project(text, everything, scoped=scope) is None
+    assert project("关掉全部灯", everything)["group"] == "全部灯具"

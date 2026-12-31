@@ -280,3 +280,181 @@ def test_member_advice_refuses_bad_votes(values):
 
     with pytest.raises(ValueError):
         bench.member_advice(Protocol, lambda _: ([values], 1), "fixture", {"steps": [{}]})
+
+
+@pytest.mark.parametrize("mask", [0, 5, 15])
+def test_site_counts_only(site, suite, mask):
+    review = importlib.import_module("home_base_site_review")
+    _, opts, pairs = suite
+    opts = {k: v for k, v in opts.items() if k not in FLAGS}
+    site.change({n: {"p": bool((mask >> i) & 1)} for i, n in enumerate(site.lights)})
+    snap = site.read()
+    before = deepcopy((snap, site.policy, site.gw.mock_commands_sent))
+    revision = planner.catalog(site.policy)["revision"]
+
+    def check(i):
+        return review.review(
+            *pairs[i],
+            snap,
+            policy=site.policy,
+            native=scene,
+            scene_revision=revision,
+            now=datetime.now(UTC),
+            **opts,
+        )
+
+    assert check(14) == review.Review("all_power", 4, mask.bit_count())
+    assert check(13) == review.Review("scene", 15, 11 + mask.bit_count(), scene_approval_matches=False)
+    assert check(0) == review.Review("inventory")
+    assert check(9) == review.Review("unsupported")
+    assert check(15).path == "named_power" and check(15).targets == 2
+    assert check(19).targets == check(19).preserve == 1
+    assert before == (snap, site.policy, site.gw.mock_commands_sent)
+    grant = site.policy["registered_scenes"][0]
+    key = planner.direct_approval_key(site.policy, grant["id"], grant["revision"], grant["description"])
+    site.policy["direct_scene_approvals"] = {grant["id"]: key}
+    assert check(13).scene_approval_matches is True
+    site.policy["direct_scene_approvals"][grant["id"]] = "0" * 64
+    assert check(13).scene_approval_matches is False
+    assert before[2] == site.gw.mock_commands_sent
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "revision",
+        "actor",
+        "group",
+        "batch",
+        "duplicate",
+        "offline",
+        "stale",
+        "grant",
+        "name",
+        "recipe",
+        "advice",
+        "conflict",
+    ],
+)
+def test_site_rejects_changed_scope(site, suite, fault):
+    review = importlib.import_module("home_base_site_review")
+    _, opts, pairs = suite
+    opts = {k: v for k, v in opts.items() if k not in FLAGS}
+    snap = site.read()
+    revision = planner.catalog(site.policy)["revision"]
+    idx = 14
+    scene_entry = site.policy["registered_scenes"][0]
+    if fault == "revision":
+        scene_entry["description"] += "!"
+    elif fault == "actor":
+        site.policy["actor"] += "!"
+    elif fault == "group":
+        snap["group_lamp_power"] = False
+    elif fault == "batch":
+        site.policy["room_batch_control"] = False
+    elif fault == "duplicate":
+        idx = 4
+        additional = [b for b in snap["lamp_bindings"].values() if b.get("target_handle")]
+        additional[1]["target_handle"] = additional[0]["target_handle"]
+    elif fault == "offline":
+        next(r for r in snap["devices"] if r["product_type"] == 3)["online"] = False
+    elif fault == "stale":
+        snap["observed_at"] = "2000-01-01T00:00:00+00:00"
+    elif fault == "grant":
+        site.policy["room_lamp_control"] = False
+    elif fault == "name":
+        scene_entry["name"] += "!"
+        revision = planner.catalog(site.policy)["revision"]
+    elif fault == "recipe":
+        idx = 13
+        scene_entry["steps"][0]["goal"] = True
+    elif fault == "advice":
+        site.policy["room_advice"] = False
+    elif fault == "conflict":
+        idx = 13
+        site.policy["thread"] += "!"
+    with pytest.raises(ValueError):
+        review.review(
+            *pairs[idx],
+            snap,
+            policy=site.policy,
+            native=scene,
+            scene_revision=revision,
+            now=datetime.now(UTC),
+            **opts,
+        )
+    assert site.gw.mock_commands_sent == 0
+
+
+def test_numbered_family_native_members_with_synthetic_score(suite, tmp_path):
+    """Test native selection and simulated effects, not the quality of the model."""
+    review = importlib.import_module("home_base_site_review")
+    doc, opts = deepcopy(suite[:2])
+    family = ["书架灯1", "书架灯2"]
+    devices = [d for d in doc["snapshot"]["devices"] if d["product_type"] == 3]
+    for i, name in zip((0, 2), family, strict=True):
+        devices[i]["display_name"] = name
+    src = tmp_path / "synthetic.json"
+    src.write_bytes(service.encoded(doc))
+    pin = sha(src.read_bytes())
+    opts.update(source=src, catalog_pin=pin)
+    text = "关闭所有书架灯"
+    request = service.packet(opts["kit_pin"], pin, text, **FLAGS)
+    plan = dict(
+        schema="home.turn.experiment.v1",
+        route="write",
+        mode="advice",
+        executed=False,
+        request_binding="c" * 64,
+        inference_ms=5,
+        preserve=[],
+        steps=[dict(device=n, operation="off") for n in reversed(family)],
+    )
+    answer = dict(
+        schema=request["schema"],
+        plan=plan,
+        cloud=False,
+        scheduled=False,
+        planner_ms=7,
+        batches=1,
+        scope_batches=1,
+        binding=service.wire.digest([request, plan, 7, 1, 1]),
+    )
+    pair = (request, answer, text)
+    with bench.room((doc, opts, [pair])) as data:
+        revision = planner.catalog(data.policy)["revision"]
+
+        def count(snap):
+            return review.review(
+                *pair,
+                snap,
+                policy=data.policy,
+                native=scene,
+                scene_revision=revision,
+                now=datetime.now(UTC),
+                **{k: v for k, v in opts.items() if k not in FLAGS},
+            )
+
+        for mask in range(16):
+            data.change({n: {"p": bool(mask & (1 << i))} for i, n in enumerate(data.lights)})
+            before = data.snapshot()
+            snap = data.read()
+            start = data.gw.mock_commands_sent
+            selected = data.select(0, snap)
+            assert selected["group"] == "全部书架灯" and selected["action"] == "turn_off"
+            members = batch.members(selected, snap, data.policy)
+            assert [m["name"] for m in members] == family[::-1]
+            targets = [data.labels[m["label"]] for m in members]
+            assert targets == [data.lights[2], data.lights[0]]
+            expected = (mask & 5).bit_count()
+            assert count(snap) == review.Review("numbered_power", 2, expected)
+            assert data.gw.mock_commands_sent == start
+            data.change({n: {"p": False} for n in targets if before[n]["p"]})
+            assert data.gw.mock_commands_sent == start + int(bool(expected))
+            after = deepcopy(before)
+            for n in targets:
+                after[n]["p"] = False
+            assert data.snapshot() == after
+            assert count(data.read()) == review.Review("numbered_power", 2, 0)
+            data.restore(before)
+            assert data.snapshot() == before
