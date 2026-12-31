@@ -129,6 +129,27 @@ print(hashlib.sha256(data).hexdigest())
 
 保留用户原话、已登记房间、选项顺序、动作和整句复核。每种输入记录摘要，分别对照完整计划、定位错误、额外写入和漏判。同步比较两类样本，一类是灯名自带位置词，另一类是用户另外指定了不同房间。还要检查否定、引用、未知设备和新家庭的名称。只报告整句结果，单题答对不代表整句可以执行。
 
+### 让试用服务复核房间名中的可疑文字
+
+`scripts/home_base_named_room.py` 是可选的本地预览入口。它复用上一版整屋包、双灯更新和客户端，沿用原来的登记名、灯组和房间选项。旧入口仍按原来的清单加载。新入口需要独立的清单摘要，客户端不能用旧会话代替。
+
+**准备清单**　使用已核验的双灯更新摘要和带房间标记的独立检测器训练回执。在私有目录内把 `manifest(update_sha, ckpt=report["ckpt"], design=report["design"], chars=report["chars"])` 返回的原始字节单独保存，另行核验和传递其 SHA-256。清单绑定六份程序、父更新、独立检测器的权重摘要、训练设计和词表。不要把词表、权重或训练回执提交到 Git。启动时会重算清单，并复用原有的模型、房间和更新校验。
+
+```sh
+umask 077
+python scripts/home_base_named_room.py \
+  --model "$MODEL" --bundle "$ROOM_KIT" --review-update "$PAIR_UPDATE" \
+  --recipe "$RECIPE" --digest "$RECIPE_SHA" --weights "$ADDRESS_WEIGHTS" \
+  --catalog "$CATALOG" --catalog-sha256 "$CATALOG_SHA" \
+  --directory "$PRIVATE_SOCKET_DIR" --seconds 600 --requests 100
+```
+
+Linux 客户端沿用 `home_base_room_service.ask_with_packet`，传入新清单摘要和原目录摘要，启用 `registered_names=True, lamp_sets=True, room_options=True`。目录和套接字都仅供同一系统用户访问。载入服务不会创建预约、授权或设备连接。
+
+- 只在用户点名一盏灯、未走灯组投影和口语数值改写时，把登记全名放入首批评分的房间信息。后续时间复核不追加这段信息。每批实际输入都参与回执绑定。
+- 只有一句话中明确出现一次当前登记房间名，且原检测器的全部可疑字符都落在这段名称里，才用另一套模型复核。新模型仍有疑点时保留原来的拦截。其他房间、编号前缀、重复指代、与设备名重叠、房间名之外的可疑字符均不能借此消除原提示。
+- 对照时分别统计完整计划、错误写入建议、漏判、原先正确但本次退步的数量。用原话逐条配对比较耗时，并单列实际加了名称信息的请求。综合题与故障诊断题可能重复，不能相加作为独立用户的成功率。
+
 ### 让常驻基模的点名灯方案走原版插件和执行程序
 
 `home_base_lamp_session.project` 接受一份常驻服务的请求和答复、可信目录与模型摘要、原话、房间、独立的近期观测和当前时间。它只做离线核对，不加载控制凭据。原有 `home_base_office_room.project_session` 仍用于单项属性，拒绝将多项请求拆成单项。
