@@ -100,6 +100,10 @@ def enroll(config, tmp_path, monkeypatch, ids, changes):
 
 
 def test_mixed(experiment, lamp_group, monkeypatch, tmp_path, web_client):
+    exercise_mixed(experiment, lamp_group, monkeypatch, tmp_path, web_client, counts)
+
+
+def exercise_mixed(experiment, lamp_group, monkeypatch, tmp_path, web_client, counts, *, initial=None):
     from home_base_mixed import Sequence
     from home_base_office_power import baseline, frame
 
@@ -108,7 +112,9 @@ def test_mixed(experiment, lamp_group, monkeypatch, tmp_path, web_client):
     (text, root, elapsed, changes), fault = experiment
     gateway, lamps, payload, _, legacy, _ = lamp_group
     assert gateway.address[0] == "127.0.0.1"
-    for node, (name, p, level, k) in zip(lamps, baseline(), strict=True):
+    initial = baseline() if initial is None else initial
+    assert changes[0].before == initial
+    for node, (name, p, level, k) in zip(lamps, initial, strict=True):
         node.update(n=name, params=dict(p=p, l=level, ct=k))
     ids = {n["n"]: n["id"] for n in lamps}
     handles = {m["name"]: m["handle"] for m in payload("fixture-map", False)["advice"]["members"]}
@@ -216,7 +222,7 @@ def test_mixed(experiment, lamp_group, monkeypatch, tmp_path, web_client):
         inverse = [c.inverse() for c in reversed(applied)]
         assert len(run(port, Sequence(inverse), inverse, True)) == len(applied)
     assert failures == ([403] if fault == "changed_enrollment" else [])
-    assert frame(sample()) == baseline()
+    assert frame(sample()) == initial
     assert gateway.mock_commands_sent == len(packets) == 2 * len(applied)
     counts["packets"] += len(packets)
     counts["verified"] += 1

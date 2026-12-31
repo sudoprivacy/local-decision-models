@@ -43,14 +43,34 @@ def mixed_case(room, text, plan, req, reply, *, registered_rooms=(), counted_rev
         return MixedCase("ineligible")
     if result.dark_level_target:
         return MixedCase("level_requires_power")
-    state = {n: [p, level, k] for n, p, level, k in current}
-    changes = []
+    goals = []
     for step in plan["steps"]:
         name = step["device"]
         if step["operation"] == "brightness":
-            wire, index, goal = "l", 1, step["value"]
+            wire, goal = "l", step["value"]
         else:
-            wire, index, goal = "p", 0, {"on": True, "off": False}[step["operation"]]
+            wire, goal = "p", {"on": True, "off": False}[step["operation"]]
+        goals.append((name, wire, goal))
+    return stages(current, goals)
+
+
+def stages(current, goals):
+    """Expand a checked level/power combination, retaining the original order."""
+    state = {n: [p, level, k] for n, p, level, k in current}
+    if (
+        len(goals) != 2
+        or {w for _, w, _ in goals} != {"p", "l"}
+        or len({n for n, _, _ in goals}) != 2
+        or frame(state) != current
+    ):
+        raise ValueError("invalid_mixed_goals")
+    changes = []
+    for name, wire, goal in goals:
+        index = int(wire == "l")
+        if name not in state or (index and not state[name][0]):
+            raise ValueError("invalid_mixed_target")
+        if type(goal) is not type(state[name][index]):
+            raise ValueError("invalid_mixed_value")
         old = state[name][index]
         if old == goal:
             continue

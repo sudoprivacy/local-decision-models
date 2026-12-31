@@ -185,7 +185,7 @@ def _local_service(gateway, legacy, path):
             assert not thread.is_alive()
 
 
-def _submit(web, port, handles, text, message, elapsed, goals, observed):
+def _submit(web, port, handles, text, message, elapsed, goals, observed, *, tally=counts):
     if len(goals) == 1:
         assert observed[goals[0][0]][0] is not goals[0][1]
     rows = web(
@@ -208,10 +208,14 @@ def _submit(web, port, handles, text, message, elapsed, goals, observed):
         assert item["status"] == ("power_observed" if changed else "already_at_state")
         if changed:
             assert item["gateway_ack"] is True
-    counts["verified_replays"] += 1
+    tally["verified_replays"] += 1
 
 
 def test_archived_turn(lamp_group, record, monkeypatch, tmp_path, web_client):
+    exercise_power(lamp_group, record, monkeypatch, tmp_path, web_client, counts)
+
+
+def exercise_power(lamp_group, record, monkeypatch, tmp_path, web_client, counts):
     from test_absolute_lamp_field import __file__ as fixture_file
 
     counts["failures"] += 1
@@ -237,14 +241,24 @@ def test_archived_turn(lamp_group, record, monkeypatch, tmp_path, web_client):
     case.check(before, finished=False)
     if case.members:
         with _local_service(gateway, legacy, tmp_path / "apply.json") as port:
-            _submit(web_client, port, handles, text, request_id, elapsed, case.members, before)
+            _submit(web_client, port, handles, text, request_id, elapsed, case.members, before, tally=counts)
     after = _read(gateway, ids)
     case.check(after, finished=True)
     if case.members:
         # The restoration is a separate synthetic fixture operation, not a model vote.
         restore = tuple((name, before[name][0]) for name, _ in case.members)
         with _local_service(gateway, legacy, tmp_path / "restore.json") as port:
-            _submit(web_client, port, handles, "恢复模拟房间电源", request_id + "-restore", 0, restore, after)
+            _submit(
+                web_client,
+                port,
+                handles,
+                "恢复模拟房间电源",
+                request_id + "-restore",
+                0,
+                restore,
+                after,
+                tally=counts,
+            )
         for batch, target in zip(packets, (after, before), strict=True):
             wanted = {ids[n]: target[n][0] for n in ids if before[n][0] is not after[n][0]}
             assert len(batch) == len(wanted)

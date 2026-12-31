@@ -70,18 +70,28 @@ def project_session(
     kit/catalog selection, and a separate source for the expected turn and room.
     The session digest checks correspondence, not provenance or user authority.
     """
+    catalog, plan = session_advice(
+        request, answer, text, source, catalog_pin, kit_pin, registered_names, lamp_sets
+    )
+    if lamp_sets and answer["scope_batches"]:
+        return None
+    record = dict(catalog, text=request["text"])
+    return project(dict(record=record, plan=plan), text, observation, room=room, now=now)
+
+
+def session_advice(request, answer, text, source, catalog_pin, kit_pin, registered_names, lamp_sets):
+    """Check the session and the caller's unmodified utterance before any adapter selects a shape."""
     import home_base_room_service as service
 
     key = service.session_key(kit_pin, catalog_pin, registered_names=registered_names, lamp_sets=lamp_sets)
     service._validate(request, key, lamp_sets=lamp_sets)
     plan = service.unpack(request, answer)["plan"]
-    if lamp_sets and answer["scope_batches"]:
-        return None
+    if text != request["text"]:
+        raise ValueError("different_request")
     catalog = service.catalog(source, catalog_pin)
     if registered_names:
-        service._view(catalog, request["text"], service._registered_names(catalog))
-    record = dict(catalog, text=request["text"])
-    return project(dict(record=record, plan=plan), text, observation, room=room, now=now)
+        service._view(catalog, text, service._registered_names(catalog))
+    return catalog, plan
 
 
 def _catalog(devices):
@@ -168,6 +178,17 @@ def _change(step, pt, state, text):
     return dict(action="cooler" if goal > before else "warmer", room_kelvin=change)
 
 
+def observed_catalog(record, observation, now):
+    """Require a fresh observation of the same complete capability directory."""
+    timestamp = datetime.fromisoformat(observation["observed_at"])
+    if timestamp.tzinfo is None or now.tzinfo is None or not 0 <= (now - timestamp).total_seconds() <= 5:
+        raise ValueError("stale_snapshot")
+    catalog = _catalog(record["snapshot"]["devices"])
+    if catalog != _catalog(observation["devices"]):
+        raise ValueError("different_catalog")
+    return catalog
+
+
 def project(case, text, observation, *, room, now):
     """Return one representable typed change or None. Never flatten pairs or drop preservation."""
     plan, record = case["plan"], case["record"]
@@ -186,12 +207,7 @@ def project(case, text, observation, *, room, now):
     cost = plan["inference_ms"]
     if type(cost) not in (float, int) or not math.isfinite(cost) or cost < 0:
         raise ValueError("invalid_latency")
-    timestamp = datetime.fromisoformat(observation["observed_at"])
-    if timestamp.tzinfo is None or now.tzinfo is None or not 0 <= (now - timestamp).total_seconds() <= 5:
-        raise ValueError("stale_snapshot")
-    catalog = _catalog(record["snapshot"]["devices"])
-    if catalog != _catalog(observation["devices"]):
-        raise ValueError("different_catalog")
+    catalog = observed_catalog(record, observation, now)
     step = plan["steps"][0]
     label, product, _ = catalog[step["device"]]
     (row,) = (d for d in observation["devices"] if d["label"] == label)
