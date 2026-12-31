@@ -1123,6 +1123,37 @@ PYTHONPATH=src:scripts python -B scripts/home_base_preview_audit.py \
 
 先核对协议目录，再冻结对照集，进行模型离线评分和完整程序回放。只有在未见房间的完整计划表现改善、已知误操作不反弹并排除新增危险行为后，才考虑影子验证。实控继续由原现场服务检查身份、权限、实时状态、人工恢复和执行回执。
 
+### 把整屋模型的原始建议交给办公室执行程序回放
+
+这项测试使用相互隔离的模型环境和 MossWork 环境。全程只用合成房间。这里能查出签名、读数、重复投递和执行程序的兼容性问题。它不验证员工网页登录、现场网络、实物运动或预约到点执行。
+
+1. 在基模源码根目录执行 `python -B tests/office_room_inputs.py "$private/input.jsonl"`。提前准备好仓库外的私有目录。生成器只给出合成房间、设备目录与原话。按本章整屋包的 `home_base_room_cli.py replay` 用法取得这份输入的完整提议文件，保留输入摘要和回执的 `output_sha256`。不要把测试预期传入模型。
+2. 在模型环境中把 `src` 和 `scripts` 加进模块搜索路径。用两个独立保存的文件摘要核对整批原话、计划和参数绑定，生成一次性回放文件。文件仍含原话，只能留在私有目录。
+
+```python
+from pathlib import Path
+from home_base_office_room import export
+
+digest = export(
+    (Path(source), input_sha256),
+    (Path(replies), output_sha256),
+    Path(destination),
+)
+```
+
+3. 单独准备办公室发布源码的干净检出 `7fa1e7d8d5e3ef22a86c0c829a87808f9965b860`，使用已装 MossWork 和 pytest 的解释器。下面的 PowerShell 变量依次指向基模源码、发布源码、解释器、回放文件及上一步返回的摘要。运行时只允许连接本进程创建的三个临时回环端口。
+
+```powershell
+$env:PYTHONPATH = "$field/src;$field/scripts;$field/plugins;$field/plugins/office-lamp;$field/packaging/office-windows;$field/tests;$root/scripts"
+$env:LDM_ROOM_FIXTURE = $destination
+$env:LDM_ROOM_FIXTURE_SHA256 = $digest
+& $webPython -B -m pytest --noconftest -p no:cacheprovider -q "$root/tests/office_room_native.py"
+```
+
+测试从插件的 `route_room` 进入。模型调用处只回放经过核验的原始建议，执行前状态来自模拟网关本轮观测。对照设备别名、类型、通道、原话与新鲜度后，只把完整可表示的单项变化交给原插件签名。亮度和色温需要灯已开、原话有对应数值和单位。窗帘需要已校准且静止。多步、带保留项或无法表示的要求停在此适配器，不能只执行第一步。
+
+每组分别提交改变和恢复，逐包核对字段，并经独立连接读取全部节点。原请求重送须返回原回执，修改文字、会话或签名凭据均不得产生新写包。模拟电机收到位置后立即到位，不据此估计实物耗时。查询和预约只检查没有误发即时指令，需要独立验收实际答复和调度。
+
 ### 两个候选版本怎样逐条比较
 
 比较前固定题集、标签、模型权重、复核程序与各文件摘要。把新房间、开发题、旧回归题和协议覆盖题分开报告，避免开发集的进步盖过新房间的退步。保留不送到模型的标签文件，分别导出两个版本的完整离线回执。三份 JSONL 都放在仓库外。

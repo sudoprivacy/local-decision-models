@@ -63,6 +63,30 @@ def test_private_batch_and_atomic_validation(prepared, pair, monkeypatch, capsys
     for rec, res in zip(records, results, strict=True):
         assert res["record"] == cli.sha(cli.encoded(rec))
         assert res["plan"]["executed"] is False and not ({"votes", "trace", "text"} & res.keys())
+    import home_base_office_room as office
+
+    fixture_path = tmp_path / "native.json"
+    inputs = source, cli.sha(data)
+    proposals = output, stats["output_sha256"]
+    digest = office.export(inputs, proposals, fixture_path)
+    assert office.load_fixture(fixture_path, digest) == [
+        {"record": rec, "plan": res["plan"]} for rec, res in zip(records, results, strict=True)
+    ]
+    with pytest.raises(ValueError, match="fixture_digest_mismatch"):
+        office.load_fixture(fixture_path, "f" * 64)
+    with pytest.raises(FileExistsError):
+        office.export(inputs, proposals, fixture_path)
+    for wrong in (
+        results[::-1],
+        results[:1],
+        [results[0], dict(results[1], plan=dict(results[1]["plan"], executed=True))],
+    ):
+        invalid = b"".join(cli.encoded(row) + b"\n" for row in wrong)
+        bad = tmp_path / "invalid.jsonl"
+        bad.write_bytes(invalid)
+        with pytest.raises(ValueError):
+            office.export(inputs, (bad, cli.sha(invalid)), tmp_path / "untrusted.json")
+        assert not (tmp_path / "untrusted.json").exists()
     with pytest.raises(SystemExit):
         cli.main(["replay", *args])
     assert len(init) == 1 and cli.sha(output.read_bytes()) == stats["output_sha256"]
