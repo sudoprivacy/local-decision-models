@@ -63,6 +63,7 @@ def build(
     office_counted_preview=None,
     office_channel_preview=None,
     office_room_preview=None,
+    office_room_delay_preview=None,
 ):
     variants = (
         pair_study,
@@ -82,9 +83,12 @@ def build(
         office_counted_preview is not None,
         office_channel_preview is not None,
         office_room_preview is not None,
+        office_room_delay_preview is not None,
     )
     if sum(variants) > 1:
         raise ValueError("multiple_studies")
+    if office_room_delay_preview is not None:
+        office_room_preview = office_room_delay_preview
     if office_room_preview is not None:
         if type(office_room_preview) is not str or not re.fullmatch("[0-9a-f]{64}", office_room_preview):
             raise ValueError("invalid_preview_digest")
@@ -234,8 +238,13 @@ def build(
             (base.parent / "home_base_scope.py").read_text(encoding="utf8").encode()
         )
         files["mentor/room_client.py"] = (base / "room_client.py").read_text(encoding="utf8").encode()
+        options = ""
+        if office_room_delay_preview is not None:
+            for module in ("room_delay", "pair_delay"):
+                files[f"mentor/{module}.py"] = (base / f"{module}.py").read_text(encoding="utf8").encode()
+            options = ", delay_review=True"
         files["__main__.py"] = (
-            f"from mentor.room_client import main\nmain({office_room_preview!r})\n"
+            f"from mentor.room_client import main\nmain({office_room_preview!r}{options})\n"
         ).encode()
     if office_counted_preview is not None:
         files["mentor/counted_client.py"] = (base / "counted_client.py").read_text(encoding="utf8").encode()
@@ -263,6 +272,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("destination", type=Path)
     study = parser.add_mutually_exclusive_group()
+    study.add_argument(
+        "--office-room-delay-preview",
+        metavar="ROOM_KIT_SHA256",
+        help="Review deferred lamp plans locally after a synthetic room handoff (preview only)",
+    )
     study.add_argument(
         "--office-room-preview",
         metavar="ROOM_KIT_SHA256",

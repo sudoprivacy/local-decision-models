@@ -54,7 +54,7 @@ def test_dependency_free_room_archive(service, tmp_path):
     assert result.stderr == b""
 
 
-def _message(service, monkeypatch, steps, *, route="write", keep=(), fault=None):
+def _message(service, monkeypatch, steps, *, route="write", keep=(), fault=None, delay_review=False):
     pin = service.sha(room_client.catalog_bytes())
     outputs = []
 
@@ -96,7 +96,7 @@ def _message(service, monkeypatch, steps, *, route="write", keep=(), fault=None)
     monkeypatch.setattr(service.wire, "exchange", exchange)
     monkeypatch.setattr(office_preview, "_verified", lambda *_a, **_k: pytest.fail("fallback"))
     target = io.BytesIO()
-    preview = room_client.planner(Path.cwd(), KIT)
+    preview = room_client.planner(Path.cwd(), KIT, delay_review=delay_review)
     office_preview.serve(io.BytesIO(service.encoded(REQUEST) + b"\n"), target, room_preview=preview)
     assert len(outputs) == 1
     answer = json.loads(target.getvalue())
@@ -117,6 +117,46 @@ def _message(service, monkeypatch, steps, *, route="write", keep=(), fault=None)
     assert message.endswith("未操作设备，未创建预约。")
     assert "70 毫秒" in message and TEXT not in message
     return message
+
+
+def test_only_verified_handoff_reaches_optional_reviewer(service, monkeypatch):
+    from ldm.mentor import room_delay
+
+    seen = []
+    monkeypatch.setattr(room_delay, "resolve", seen.append)
+    assert "未转交" in _message(service, monkeypatch, [], route="mentor")
+    for fault in ("replay", "scheduled", "executed", "cloud", "drop"):
+        _message(service, monkeypatch, [], route="mentor", fault=fault, delay_review=True)
+    _message(service, monkeypatch, [], route="stop", delay_review=True)
+    _message(service, monkeypatch, [dict(device="筒灯", operation="on")], delay_review=True)
+    assert not seen
+    msg = _message(service, monkeypatch, [], route="mentor", delay_review=True)
+    assert seen == [TEXT] and "未能核实完整方案" in msg and "本地补充核对" in msg and "未转交" not in msg
+
+
+def test_room_delay_archive_requires_opt_in(service, tmp_path):
+    from zipfile import ZipFile
+
+    from build_mentor_native import build
+
+    path = tmp_path / "delay.pyz"
+    with pytest.raises(ValueError, match="multiple_studies"):
+        build(path, office_room_delay_preview=KIT, office_room_preview=KIT)
+    with pytest.raises(ValueError, match="invalid_preview_digest"):
+        build(path, office_room_delay_preview=KIT[:-1])
+    build(path, office_room_delay_preview=KIT)
+    with ZipFile(path) as z:
+        assert b"delay_review=True" in z.read("__main__.py")
+        assert {"mentor/room_delay.py", "mentor/pair_delay.py"} <= set(z.namelist())
+    assert (
+        subprocess.check_output([sys.executable, "-I", "-S", str(path), "--catalog"])
+        == room_client.catalog_bytes()
+    )
+    old = tmp_path / "old.pyz"
+    build(old, office_room_preview=KIT)
+    with ZipFile(old) as z:
+        assert "mentor/room_delay.py" not in z.namelist()
+        assert b"delay_review" not in z.read("__main__.py")
 
 
 @pytest.mark.parametrize("fault", ["replay", "cloud", "scheduled", "executed", "drop"])

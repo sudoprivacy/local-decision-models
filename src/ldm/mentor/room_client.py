@@ -1,6 +1,6 @@
 """MossWork display adapter for the local, synthetic whole-room session.
 
-No addresses, credentials, real readings, signatures, dispatch or fallback.
+Optional handoffs stay with the local teacher. No live readings or dispatch.
 Both the planner and the zipapp use the exact same immutable catalog bytes.
 """
 
@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import sys
+import time
 from argparse import ArgumentParser
 from pathlib import Path
 
@@ -119,7 +120,7 @@ def _body(plan):
     return body
 
 
-def planner(directory, kit):
+def planner(directory, kit, *, delay_review=False):
     import home_base_room_service as service
 
     pin = service.sha(catalog_bytes())
@@ -131,15 +132,21 @@ def planner(directory, kit):
         answer = service.unpack(request, service.wire.exchange(path, request))
         body = _body(answer["plan"])
         who = "本地 9B 基模" if answer["batches"] else "本地目录核对"
-        return (
-            f"**合成房间 · 仅预览**\n\n{body}\n\n"
-            f"{who} · 规划用时 {answer['planner_ms']} 毫秒 · 未操作设备，未创建预约。"
-        )
+        timing = f"{who} · 规划用时 {answer['planner_ms']} 毫秒"
+        if delay_review and answer["plan"]["route"] == "mentor":
+            from . import room_delay
+
+            start = time.monotonic_ns()
+            proposal = room_delay.resolve(text)
+            elapsed = (time.monotonic_ns() - start) // 1_000_000
+            timing += f" · 本地补充核对 {elapsed} 毫秒"
+            body = room_delay.render(proposal) if proposal else "未能核实完整方案，请补充或拆分要求。"
+        return f"**合成房间 · 仅预览**\n\n{body}\n\n{timing} · 未操作设备，未创建预约。"
 
     return preview
 
 
-def main(kit):
+def main(kit, *, delay_review=False):
     from .office_preview import serve
 
     parser = ArgumentParser(allow_abbrev=False)
@@ -153,4 +160,6 @@ def main(kit):
     directory = args.directory or Path("/run/user") / str(os.getuid()) / "ldm-preview"
     if not directory.is_absolute():
         raise SystemExit("Expected absolute worker directory")
-    serve(sys.stdin.buffer, sys.stdout.buffer, room_preview=planner(directory, kit))
+    serve(
+        sys.stdin.buffer, sys.stdout.buffer, room_preview=planner(directory, kit, delay_review=delay_review)
+    )
