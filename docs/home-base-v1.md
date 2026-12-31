@@ -432,6 +432,27 @@ python -B scripts/build_mentor_native.py "$PRIVATE/room.pyz" --office-room-delay
 
 验收要区分延时、保持一段时间、指定未来的起点和多步操作。例如，过半分钟再关灯只需一个变化。先开灯再过半分钟关掉要改变两次，不能只保留后半句。核对完整预览正文，并验证 `executed`、`scheduled` 和 `cloud` 均为假。此选项不会启动计时、创建预约或操作设备。切回原构建即可停用。
 
+#### 验证延时计划能否交给 MossWork 定时器
+
+以下演练只接收合成数据。在已固定摘要的本地试用程序里观察计划，用独立的预期答案逐项核对。只有核对通过的计划才会在一次性数据库里重新计时。试用程序本身仍只显示预览，用户不会收到定时任务。
+
+1. 在 Git 外的私有目录先写好 UTF-8 JSON 数组 `expected.json`，每条包含 `text` 和 `expected`。预期动作的格式见下例。反例的 `expected` 用 `null`。预先记录文件的 SHA-256。每批 1 至 16 条，每条等待 1 至 30 秒，进入计时的等待总和最多 90 秒。
+2. 以上一节的构建方式启动专用测试进程。单线程串行接收请求。导入固定版本的 `mentor.office_preview` 和 `mentor.room_delay`，在进程入口外层使用 `tests/office_room_delay_capture.py` 里的 `with observe(office_preview, room_delay, capture_path):` 包住原程序入口。不要把观察器装到常驻服务。输入原话保持原顺序，用 `tests/office_room_preview_native.py` 的 `rehearse` 取回真实中间件的每对回复和耗时，存成 `messages.json` 数组。进程正常退出后，观察器会新建 `captures.json`，只含序号、合成请求编号、原话和展示正文摘要、结构化计划。分别记录并传递两份输出的 SHA-256。
+3. 将此仓库的 `src` 和 `scripts` 放入 `PYTHONPATH`，用已安装 MossWork 的开发解释器执行下列命令。输入摘要用独立记录的值。核对请求顺序、目标、方向、秒数、保持项及页面正文。错配、反例产生计划或整批没有合格动作都会在打开测试数据库前终止。应当操作却停下的样本单独计入 `withheld`。
+
+```json
+[{"text":"射灯保持不变，等四秒关掉筒灯","expected":{"target":"筒灯","power":false,"wait":4,"preserve":["射灯"]}}]
+```
+
+```bash
+"$MOSS_PYTHON" -B tests/office_room_delay_native.py \
+  --expectations "$PRIVATE/expected.json" "$EXPECTED_SHA" \
+  --captures "$PRIVATE/captures.json" "$CAPTURES_SHA" \
+  --messages "$PRIVATE/messages.json" "$MESSAGES_SHA"
+```
+
+每条计划都用真实 `CronManager` 和一次性 SQLite 数据库建立一次性任务，取消同一时刻的对照任务，再从数据库重载。计时起点取创建测试任务前的时刻。`late_ms` 是到期到测试接收器收到投递的时间差，不含用户输入、模型推理和设备执行。接收器核对用户、会话、任务、时间和令牌，在写入前停用记录，拒绝重放。每轮让目标模拟灯从相反状态起步，经本机回环 TCP 验证变化、其余灯不变和最终恢复。这里替换了正式投递服务，尚未验证生产环境下的崩溃恢复、用户取消指令或真实硬件。
+
 ### 只替换双灯复核模型
 
 如需对比新旧灯光复核模型，可从已核验的整屋包构造独立候选包。使用新的私有目录，不覆盖原包或在用服务。先独立核验新权重的训练来源，再从可信记录取得 `REVIEW_SHA`。输入 `REVIEWS` 是用原适配器回执封装的完整 21 模型文件。
