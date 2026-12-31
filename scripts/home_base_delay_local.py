@@ -7,7 +7,9 @@ can only discard a proposal. Device votes always come from the original 9B.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 
+import home_base_delay_frequency as freq
 import home_base_delay_learn as learn
 import home_base_delay_roles as roles
 import home_base_delay_scope as scope
@@ -23,6 +25,35 @@ from ldm.home_base_yeelight import from_snapshot
 from ldm.mentor.privacy import Plan, Step
 
 VERSION = "home.delay.local.compare.v1"
+CHECKED = "home.delay.local.screened.v1"
+
+
+@dataclass(frozen=True)
+class Screens:
+    """Two additional vetoes. Both use the same frozen adapter as the first readout."""
+
+    review: Path
+    review_digest: str
+    frequency: Path
+    frequency_digest: str
+    frequency_training: str
+    update: str
+
+    def load(self, parent, catalog, training):
+        review_key = learn.contract(parent, training, "review", False)
+        review = pack.restore(self.review, self.review_digest, review_key)
+        config = dict(
+            parent=parent, update=self.update, catalog=catalog, arm="intent", training=self.frequency_training
+        )
+        frequency = pack.restore(self.frequency, self.frequency_digest, freq.contract(**config))
+        pin = sha(encoded([CHECKED, review_key, self.review_digest, config, self.frequency_digest]))
+
+        def read(review_row, original_rows):
+            (a,) = review.margins(review_row, contract=review_key)
+            (b,) = freq.margins(frequency, original_rows, **config)
+            return (a > 0, b > 0)
+
+        return pin, read
 
 
 @dataclass(frozen=True, repr=False)
@@ -58,7 +89,7 @@ def spellings(source, registry, text):
     return Spelling(actual, text, names), Spelling(canonical, sentence, names)
 
 
-def _bundle(groups, score):
+def _bundle(groups, score, *, full_turn=False):
     # Nest the existing validator around each group before the single call.
     # This checks input mutation and the complete output of every subgroup.
     results = [None] * len(groups)
@@ -76,21 +107,25 @@ def _bundle(groups, score):
             return earlier[len(prefix) :], ms
 
         prior = []
-        results[i] = score_batch(groups[i], forward)
+        results[i] = score_batch(groups[i], forward, turn_review=full_turn and i == 1)
         return prior[0]
 
     visit(0, [])
     return results
 
 
-def _collect(original, canonical, face, head, score):
+def _collect(original, canonical, face, head, score, read=None):
     questions = scope.questions(original.room, original.text)
     chosen = [questions[i] for i in learn.FACES[face]]
 
     def member_rows(view):
         return roles._layout(view.room, view.text)[0][1:-1]
 
-    groups = [chosen, member_rows(original)]
+    full = read is not None
+    # In the screened version the frequency readout needs the original
+    # whole-turn questions exactly as they appeared during training.
+    raw_batch = roles._layout(original.room, original.text)[0] if full else member_rows(original)
+    groups = [chosen + [questions[2]] if full else chosen, raw_batch]
     if original.text != canonical.text:
         groups.append(member_rows(canonical))
     sizes = tuple(len(q["codes"]) for group in groups for q in group)
@@ -99,17 +134,25 @@ def _collect(original, canonical, face, head, score):
     def observe(module, args):
         if module is not head or capture:
             raise ValueError("repeated_delay_batch")
-        capture.append(features._capture(head, args, sizes)[: len(chosen)].reshape(1, -1))
+        capture.append(features._capture(head, args, sizes))
 
     handle = head.register_forward_pre_hook(observe)
     try:
-        results = _bundle(groups, score)
+        results = _bundle(groups, score, full_turn=full)
     finally:
         handle.remove()
     if len(capture) != 1:
         raise ValueError("missing_delay_batch")
-    raw, projected = (tuple(a for a, _ in r["votes"]) for r in (results[1], results[-1]))
-    return capture[0], raw, projected, [r["h"] for r in results], results[0]["ms"]
+    raw = tuple(a for a, _ in results[1]["votes"])
+    extras = ()
+    if full:
+        raw = raw[1:-1]
+        first = len(groups[0])
+        last = first + len(raw_batch) - 1
+        extras = read(capture[0][first - 1 : first], capture[0][[first, last]].unsqueeze(0))
+    projected = tuple(a for a, _ in results[2]["votes"]) if len(groups) == 3 else raw
+    vector = capture[0][: len(chosen)].reshape(1, -1)
+    return vector, raw, projected, [r["h"] for r in results], results[0]["ms"], extras
 
 
 def _plan(original, canonical, registered_rooms, actions):
@@ -136,10 +179,13 @@ def _plan(original, canonical, registered_rooms, actions):
     )
 
 
-def build(path, catalog_pin, *, weights, digest, parent, training, face, contrast, head, score):
+def build(path, catalog_pin, *, weights, digest, parent, training, face, contrast, head, score, screens=None):
     """Load one pinned readout and bind each comparison to both spellings."""
     contract = learn.contract(parent, training, face, contrast)
     model = pack.restore(weights, digest, contract)
+    if screens is not None and (type(screens) is not Screens or face != "dual"):
+        raise ValueError("invalid_delay_screens")
+    extra_pin, read = screens.load(parent, catalog_pin, training) if screens else (None, None)
     source = rooms.catalog(path, catalog_pin)
     registry = rooms._registered_names(source)
     registered = tuple(source["registered_rooms"])
@@ -147,11 +193,12 @@ def build(path, catalog_pin, *, weights, digest, parent, training, face, contras
     def compare(text):
         rooms._current(path, catalog_pin)
         original, canonical = spellings(source, registry, text)
-        vector, raw, projected, checks, ms = _collect(original, canonical, face, head, score)
+        vector, raw, projected, checks, ms, extras = _collect(original, canonical, face, head, score, read)
         (margin,) = model.margins(vector, contract=contract)
+        eligible = margin > 0 and all(extras)
 
         def advise(votes):
-            return _plan(original, canonical, registered, votes) if margin > 0 else None
+            return _plan(original, canonical, registered, votes) if eligible else None
 
         a, b = advise(raw), advise(projected)
         plans = {"original": a, "canonical": b, "agree": a if a == b else None}
@@ -167,18 +214,25 @@ def build(path, catalog_pin, *, weights, digest, parent, training, face, contras
             )
 
         proposals = {name: wire(plan) for name, plan in plans.items()}
-        binding = sha(encoded([VERSION, contract, digest, catalog_pin, text, checks, proposals]))
+        schema = CHECKED if screens else VERSION
+        evidence = [schema, contract, digest, catalog_pin, text, checks, proposals]
+        diagnostics = {}
+        if screens:
+            diagnostics = {"checks": {"scope": margin > 0, "review": extras[0], "frequency": extras[1]}}
+            evidence.extend([extra_pin, diagnostics])
+        binding = sha(encoded(evidence))
         rooms._current(path, catalog_pin)
         return dict(
-            schema=VERSION,
+            schema=schema,
             request_binding=binding,
             proposals=proposals,
             mode="advice",
             inference_ms=ms,
-            eligible=margin > 0,
+            eligible=eligible,
             executed=False,
             scheduled=False,
             cloud=False,
+            **diagnostics,
         )
 
     return compare

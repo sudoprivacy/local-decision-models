@@ -136,7 +136,9 @@ def test_pair_evidence_is_bound_before_fitting(api, failure):
         api.learn.train(x, rows, keys, parent="3" * 64, training=digest, face="binary", contrast=True)
 
 
-def setup_replay(api, tmp_path, source, *, face="dual", error=None, positive=True, choices=(1, 3, 1, 3)):
+def setup_replay(
+    api, tmp_path, source, *, face="dual", error=None, positive=True, choices=(1, 3, 1, 3), screens=None
+):
     x, model, conf = fit(api, face, True)
     path = tmp_path / "catalog"
     path.write_bytes(api.encoded(source))
@@ -151,9 +153,15 @@ def setup_replay(api, tmp_path, source, *, face="dual", error=None, positive=Tru
         widths = [len(q["options"]) for _, q in batch]
         meta = dict(record_index=list(range(n)), column=[0] * n, n_options=widths)
         for _ in range({"twice": 2, "missing": 0}.get(error, 1)):
-            head(x[0 if positive else 1, 0].repeat(n, 1, 1), torch.ones(n, 1, 48), meta)
+            hidden = x[0 if positive else 1, 0].repeat(n, 1, 1)
+            if screens:
+                hidden[2] = x[int(not screens[0]), 0]
+                hidden[3] = x[int(not screens[1]), 0]
+            head(hidden, torch.ones(n, 1, 48), meta)
         k = len(api.learn.FACES[face])
         codes = [0] * k + list(choices[: n - k])
+        if screens:
+            codes = [0, 0, 0, 0, *choices[:2], 0, *choices[2 : n - 5]]
         rows = [[float(i == j) for i in range(w)] for j, w in zip(codes, widths, strict=True)]
         if error == "short":
             rows.pop()
@@ -169,6 +177,27 @@ def setup_replay(api, tmp_path, source, *, face="dual", error=None, positive=Tru
             path.write_bytes(b"{}")
         return rows, 12
 
+    if screens:
+        review = tmp_path / "review"
+        review.write_bytes(api.pack.serialize(fit(api, "review", False)[1]))
+        ref = tmp_path / "frequency"
+        context = dict(
+            parent=conf["parent"],
+            update="6" * 64,
+            catalog=api.sha(path.read_bytes()),
+            arm="intent",
+            training="5" * 64,
+        )
+        frequency = api.learn.ridge.fit(x[:, 0, :], [1, 0] * 4, contract=api.freq.contract(**context))
+        ref.write_bytes(api.pack.serialize(frequency))
+        conf["screens"] = api.Screens(
+            review,
+            api.sha(review.read_bytes()),
+            ref,
+            api.sha(ref.read_bytes()),
+            context["training"],
+            "8" * 64 if error == "wrong_update" else context["update"],
+        )
     compare = api.build(
         path,
         api.sha(path.read_bytes()),
@@ -179,6 +208,26 @@ def setup_replay(api, tmp_path, source, *, face="dual", error=None, positive=Tru
         **conf,
     )
     return compare, calls, head
+
+
+@pytest.mark.parametrize("checks", [(True, True), (True, False), (False, True), (False, False)])
+@pytest.mark.parametrize("positive", [True, False])
+def test_extra_review_and_frequency_can_only_veto(api, tmp_path, source, checks, positive):
+    compare, calls, head = setup_replay(api, tmp_path, source, positive=positive, screens=checks)
+    for t in ["十秒后开窗灯，圆灯保持", "十秒后开甲号灯1，甲号灯10保持"]:
+        out = compare(t)
+        assert out["schema"] == api.CHECKED
+        assert out["checks"] == dict(scope=positive, review=checks[0], frequency=checks[1])
+        assert out["eligible"] == (positive and all(checks))
+        assert all(bool(p["steps"]) == out["eligible"] for p in out["proposals"].values())
+        assert not head._forward_pre_hooks
+        assert calls[-1][3:7] == [t] * 4
+    assert list(map(len, calls)) == [7, 9]
+
+
+def test_frequency_requires_matching_room_update(api, tmp_path, source):
+    with pytest.raises(ValueError, match="wrong_feature_contract"):
+        setup_replay(api, tmp_path, source, screens=(True, True), error="wrong_update")
 
 
 def test_raw_and_canonical_share_one_actual_batch(api, tmp_path, source):
