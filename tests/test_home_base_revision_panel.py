@@ -156,3 +156,141 @@ def test_identity_depends_on_verified_reviewers_and_rejects_duplicates(study, pa
         trial(((a[0] + b"x", a[1]), b))
     with pytest.raises(ValueError):
         trial((a, b), (replace(checks[0], digest="e" * 64), *checks[1:]))
+
+
+@pytest.mark.parametrize("survivor", [1, 2])
+@pytest.mark.parametrize("other_role", [0, 1, 2, 3, None])
+def test_opposition_requires_a_confident_single_survivor_and_two_generations(study, survivor, other_role):
+    m, models, doc, room, receipt = study
+    plan = deepcopy(receipt["plan"])
+    names = m.pair.direction.effects.power._targets(room, doc["text"])
+    plan.update(steps=[dict(device=names[survivor - 1], operation="off")], preserve=[names[2 - survivor]])
+    old = models["scope"]
+    new = deepcopy(old[:2])
+    opposed = 3 - survivor
+    for model in (*old, *new):
+        prefer(model, survivor)
+    revision = models["heads"]["revision"]
+    if other_role is None:
+        import torch
+
+        with torch.no_grad():
+            revision.choice[-1].weight.zero_()
+            revision.choice[-1].bias.zero_()
+    else:
+        prefer(revision, other_role)
+
+    def check():
+        return m._opposed(doc, plan, revision, old, new)
+
+    assert not check()
+    prefer(old[0], opposed)
+    assert not check()
+    prefer(new[1], opposed)
+    assert check() == (other_role == opposed)
+    prefer(old[0], survivor)
+    assert not check()
+
+
+@pytest.mark.parametrize(
+    "branch", ["stop", "mentor", "double", "single", "brightness", "repeated", "quantity"]
+)
+def test_target_guard_skips_non_revision_plans(study, branch):
+    m, _, doc, _, receipt = study
+    plan = deepcopy(receipt["plan"])
+    if branch in ("mentor", "stop"):
+        plan.update(route=branch, steps=[], preserve=[])
+    elif branch == "double":
+        plan["steps"].append(dict(device="灰灯", operation="on"))
+        plan["preserve"] = []
+    elif branch == "single":
+        plan["preserve"] = []
+    elif branch == "brightness":
+        plan["steps"][0].update(operation="brightness", value=80)
+    elif branch == "repeated":
+        doc = dict(doc, text="开青灯，灰灯不动，重复一遍，打开青灯")
+    elif branch == "quantity":
+        doc = dict(doc, text="青灯亮度调到80%，灰灯不动")
+    assert not m._opposed(doc, plan, None, None, None)
+
+
+def test_target_guard_rejects_mismatched_preserve(study):
+    m, _, doc, _, receipt = study
+    plan = dict(receipt["plan"], preserve=["不在原话里的灯"])
+    with pytest.raises(ValueError, match="unexpected_revision_targets"):
+        m._opposed(doc, plan, None, None, None)
+
+
+@pytest.mark.parametrize("opposed", [True, False])
+def test_fallback_veto_preserves_receipt_and_never_substitutes_or_scores_twice(study, opposed):
+    m, _, doc, _, receipt = study
+    receipt.update(explicit_preserve=[], withdrawn=receipt["plan"]["preserve"][:])
+    before = deepcopy(receipt)
+    raw = m.pair.named.update.kit.Review(receipt, "b" * 64, {}, None)
+    calls = []
+
+    def factory(score):
+        def once(record):
+            score("one")
+            return raw
+
+        return once
+
+    def unused(_):
+        return lambda doc: pytest.fail("must not retry a vetoed turn")
+
+    review = m._combine("d" * 64, lambda _: None, factory, unused, opposed=lambda doc, plan: opposed)(
+        calls.append
+    )
+    after = review(doc)
+    result = m.pair.cli._checked(doc, after)
+    assert calls == ["one"] and raw.receipt == before
+    if not opposed:
+        assert after is raw
+    else:
+        assert after.binding != raw.binding
+        assert result["plan"]["route"] == "stop"
+        assert result["plan"]["abstained"] == "revision_target_conflict"
+        assert (
+            result["plan"]["steps"]
+            == result["plan"]["preserve"]
+            == result["explicit_preserve"]
+            == result["withdrawn"]
+            == []
+        )
+        assert result["plan"]["executed"] is False
+
+
+def test_guarded_and_baseline_sessions_have_different_identities(study, panel):
+    m, models, *_ = study
+    _, save_member = panel
+    checks = tuple(save_member(i, 0) for i in range(3))
+
+    def packed(net):
+        data = save(net.state_dict())
+        return data, m.sha(data)
+
+    def run(flag):
+        arms = tuple(packed(prefer(deepcopy(net), 1)) for net in models["scope"][:2])
+        power = packed(models["power"])
+        return m.experiment(
+            "e" * 64,
+            None,
+            dict(models=models),
+            None,
+            None,
+            None,
+            None,
+            scope=packed(models["heads"]["scope"]),
+            effects=power,
+            revision_effects=power,
+            reviewers=arms,
+            checks=checks,
+            guard_target=flag,
+        )[0]
+
+    base = run(False)
+    guarded = run(True)
+    assert guarded != base and guarded == m.sha(m.encoded([m.TARGET_GUARD, base]))
+    with pytest.raises(ValueError, match="invalid_revision_target_guard"):
+        run(1)

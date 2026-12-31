@@ -14,6 +14,7 @@ import home_base_purpose_panel as purpose
 from home_base_prepare import encoded, sha
 
 VERSION = "home.offline.revision-panel.v1"
+TARGET_GUARD = "home.offline.revision-target.v1"
 
 
 def _consensus(record, revision, scopes, effects):
@@ -58,21 +59,59 @@ def _consistent(record, plan, code):
     return pair.direction.effects.power.label(room, record["text"], decision) == code
 
 
-def _combine(pin, consensus, original, candidate):
+def _opposed(record, plan, revision, original, revised):
+    """A revision pointing to the other lamp is not the absence of a revision.
+
+    Withhold only when both generations of scope models corroborate that
+    disagreement. They may share training data and are not independent votes.
+    Do not infer the other lamp's direction, or change any original action.
+    """
+    if plan["route"] != "write" or len(plan["steps"]) != 1 or len(plan["preserve"]) != 1:
+        return False
+    item = plan["steps"][0]
+    if set(item) != {"device", "operation"} or item["operation"] not in ("on", "off"):
+        return False
+    room = pair.audit.coverage._input(record)
+    text = record["text"]
+    refs = pair.home._reference_spans(room.devices, text)
+    if (
+        len(refs) != 2
+        or refs[0][2] == refs[1][2]
+        or any(d.kind != "lamp" for _, _, d in refs)
+        or pair.values._sources(room, text) != []
+    ):
+        return False
+    names = tuple(d.name for _, _, d in refs)
+    if {item["device"], plan["preserve"][0]} != set(names):
+        raise ValueError("unexpected_revision_targets")
+    other = names.index(plan["preserve"][0]) + 1
+    row = pair.direction.effects.encode(room, text)
+    return pair._role(revision, row) == other and all(
+        any(pair._role(model, row) == other for model in group) for group in (original, revised)
+    )
+
+
+def _combine(pin, consensus, original, candidate, *, opposed=None):
     def factory(score):
         before, after = original(score), candidate(score)
 
         def review(record):
             code = consensus(record)
-            if code is None:
+            if code is None and opposed is None:
                 return before(record)
-            result = after(record)
+            result = before(record) if code is None else after(record)
             receipt = pair.cli._checked(record, result)
             plan = receipt["plan"]
-            if not _consistent(record, plan, code):
-                stop = dict(
-                    plan, route="stop", steps=[], preserve=[], abstained="revision_consensus_conflict"
-                )
+            if code is None:
+                if not opposed(record, plan):
+                    return result
+                reason = "revision_target_conflict"
+            elif not _consistent(record, plan, code):
+                reason = "revision_consensus_conflict"
+            else:
+                reason = None
+            if reason is not None:
+                stop = dict(plan, route="stop", steps=[], preserve=[], abstained=reason)
                 receipt = dict(receipt, plan=stop, explicit_preserve=[], withdrawn=[])
             binding = sha(encoded([pin, result.binding, code, receipt]))
             final = replace(result, receipt=receipt, binding=binding)
@@ -98,8 +137,11 @@ def experiment(
     revision_effects,
     reviewers,
     checks,
+    guard_target=False,
 ):
     """Supply pinned raw head pairs and three verified purpose checkpoints."""
+    if type(guard_target) is not bool:
+        raise ValueError("invalid_revision_target_guard")
     models = opts["models"]
     revision = models["heads"]["revision"]
     if getattr(revision, "revision_only", None) is not True or revision.training:
@@ -139,4 +181,11 @@ def experiment(
     def consensus(record):
         return _consensus(record, revision, revised, final)
 
-    return pin, _combine(pin, consensus, normal, candidate)
+    if not guard_target:
+        return pin, _combine(pin, consensus, normal, candidate)
+
+    def opposed(record, plan):
+        return _opposed(record, plan, revision, models["scope"], revised)
+
+    guarded = sha(encoded([TARGET_GUARD, pin]))
+    return guarded, _combine(guarded, consensus, normal, candidate, opposed=opposed)
