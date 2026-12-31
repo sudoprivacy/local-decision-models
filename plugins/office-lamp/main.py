@@ -4331,12 +4331,18 @@ def _scope_refusal(request, context, policy, text, message, history, snapshot, r
     return None
 
 
+_WAIT_LENGTH = r"[零〇一二两三四五六七八九十百千半\d]+\s*(?:秒钟?|分钟|小时)"
+_RELATIVE_TIME_NOTE = re.compile(rf"(?:等(?:待)?\s*{_WAIT_LENGTH}|{_WAIT_LENGTH}\s*(?:以|之)?后)")
+
+
 def _hold_reply(policy, snapshot, text):
     note = "本次保持设备现状，没有发送设备指令，也没有创建预约。"
-    if policy.get("scene_booking") and any(
-            row.get("product_type") == 3 and row.get("display_name") and row["display_name"] in text
-            for row in snapshot["devices"]):
-        note += "当前只能预约已登记的场景，暂不支持单灯倒计时。"
+    # The model has already chosen hold. This optional capability note cannot
+    # select an action, schedule a job, or infer a timer just from a lamp name.
+    if policy.get("scene_booking") and _RELATIVE_TIME_NOTE.search(text):
+        named = [row for row in snapshot["devices"] if row.get("display_name") and row["display_name"] in text]
+        if len(named) == 1 and named[0].get("product_type") == 3:
+            note += "当前只能预约已登记的场景，暂不支持单灯倒计时。"
     return chat_reply(note, history_read=True)
 
 

@@ -394,6 +394,24 @@ class NativeReviewTests(unittest.TestCase):
         self.post.assert_not_called()
         self.dispatch.assert_not_called()
 
+    def test_named_hold_does_not_imply_a_timer(self):
+        run, lookup = self.room_without_writes()
+        for text in ("射灯先别开", "能不能说说关射灯的步骤", "射灯20秒前是什么状态",
+                     "吊灯先不动，壁灯也别调整", "壁灯怎么样，射灯要不要动", "等20秒开射灯和壁灯"):
+            self.text = text
+            for target in (None, "l3"):
+                content = run(dict(action="hold", target=target))
+                self.assertNotIn("倒计时", content)
+                self.assertIn("没有发送设备指令，也没有创建预约", content)
+        for text in ("十秒后打开射灯", "两分钟以后打开壁灯", "等 30 秒再点亮射灯"):
+            self.text = text
+            self.assertIn("暂不支持单灯倒计时", run(dict(action="hold", target=None)))
+        self.policy.pop("scene_booking")
+        self.assertNotIn("倒计时", run(dict(action="hold", target=None)))
+        self.assertTrue(all("offer" not in call.kwargs for call in lookup.call_args_list))
+        self.post.assert_not_called()
+        self.dispatch.assert_not_called()
+
     def test_hold_without_room_observation_reports_read_failure_and_no_booking(self):
         run, _ = self.room_without_writes()
         self.text = "等20秒帮我开射灯"
