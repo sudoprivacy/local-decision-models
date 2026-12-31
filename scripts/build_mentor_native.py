@@ -52,6 +52,7 @@ def build(
     keep_review=False,
     compact_keep_review=False,
     intent_keep_review=False,
+    contrast_keep_review=False,
     office_preview=False,
     preview_state_study=False,
     preview_level_study=False,
@@ -70,6 +71,7 @@ def build(
         keep_review,
         compact_keep_review,
         intent_keep_review,
+        contrast_keep_review,
         office_preview,
         preview_state_study,
         preview_level_study,
@@ -106,14 +108,13 @@ def build(
         if set(changes) != {"PROMPT", "SPEECH", "OTHER_LAMP"}:
             raise ValueError("invalid_study_fields")
     files = {"__main__.py": ENTRY}
-    if intent_keep_review:
-        prompts = tomllib.loads(
-            Path(__file__).with_name("mentor_keep_intent.toml").read_text(encoding="utf8")
-        )
+    if intent_keep_review or contrast_keep_review:
+        study = "mentor_keep_contrast.toml" if contrast_keep_review else "mentor_keep_intent.toml"
+        prompts = tomllib.loads(Path(__file__).with_name(study).read_text(encoding="utf8"))
         if set(prompts) != {"ORDER_PROMPT", "SPEECH"}:
             raise ValueError("invalid_intent_study")
         changes["SPEECH"] = prompts["SPEECH"]
-    if keep_review or compact_keep_review or intent_keep_review:
+    if keep_review or compact_keep_review or intent_keep_review or contrast_keep_review:
         files["__main__.py"] = ENTRY.replace(b"mentor.native_power", b"mentor.keep_review")
         files["mentor/keep_review.py"] = (base / "keep_review.py").read_text(encoding="utf8").encode()
     if compact_keep_review:
@@ -194,7 +195,7 @@ def build(
         if name == "pair_coverage":
             for field, text in changes.items():
                 src = _study_source(src, field, text)
-            if intent_keep_review:
+            if intent_keep_review or contrast_keep_review:
                 original = '_category(text, complete, SPEECH, ["示例", "请求"]) == "请求"'
                 if src.count(original) != 1:
                     raise ValueError("missing_speech_entry")
@@ -202,7 +203,7 @@ def build(
                     original,
                     '_category(text, complete, SPEECH, ["引用咨询", "取消", "状态陈述", "委托"]) == "委托"',
                 )
-        if intent_keep_review and name == "pair_review":
+        if (intent_keep_review or contrast_keep_review) and name == "pair_review":
             src = _study_source(src, "ORDER_PROMPT", prompts["ORDER_PROMPT"])
         files[f"mentor/{name}.py"] = src.encode("utf8")
     if context_preview:
@@ -266,6 +267,11 @@ if __name__ == "__main__":
         "--office-room-preview",
         metavar="ROOM_KIT_SHA256",
         help="Preview complete synthetic room plans through a pinned same-user local worker",
+    )
+    study.add_argument(
+        "--contrast-keep-review",
+        action="store_true",
+        help="Compare paired speech examples and explicit condition checks in the isolated reviewer",
     )
     study.add_argument(
         "--intent-keep-review",
