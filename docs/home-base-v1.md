@@ -81,9 +81,11 @@ printf '%s\n' '把阅读灯调到六成，壁灯保持原样' | \
 
 ### 从已经登记的办公室读取目录
 
-已有办公室安装时，也可以用 `scripts/home_base_registered_room.py` 代替扫描导出。使用原安装用户，在受保护的目录运行已核验的脚本。它只调用本机的认证查询接口，不启动或修改服务。工具在查询前后检查员工绑定、登记、批准状态、进程和凭据文件的一致性，并核对请求编号、时间、设备类型、在线状态和通道。只要有一台登记设备缺失或离线，整次导出就失败。
+已有办公室安装时，可以用 `scripts/home_base_registered_room.py` 同时读取本机自动扫描结果和员工已登记的设备。使用原安装用户，在受保护的目录运行已核验的脚本。此命令依赖办公室安装器的自动扫描服务，默认从扫描结果选取登记的当前房间名。它只请求一次本机认证查询，不重新扫描、不修改服务、不控制设备。
 
-下面是 Windows PowerShell 示例。先把 `$env:EXPORTER` 和 `$env:BINDING` 设为本机脚本和员工绑定文件的绝对路径，`$env:ROOM_ALIAS` 设为这个房间的名称，`$env:PRIVATE` 指向仓库外仅当前用户可读写的已有目录。用二进制方式保留输出，不在控制台显示房间目录。目标文件必须还不存在。
+导出时，工具在查询前后核对同一个网关、房间编号、设备登记、通道集合、员工绑定、批准状态和进程。扫描必须处于有效期内，原始清单与重建的配置一致。扫描缺失、过期、恰逢切换且内容不一致、任何登记设备缺失或离线时均不导出。遇到扫描更新，可等下次扫描完成后重试。不要拿上一次的目录冒充最新结果。
+
+下面是 Windows PowerShell 示例。先把 `$env:EXPORTER` 和 `$env:BINDING` 设为本机脚本和员工绑定文件的绝对路径，`$env:PRIVATE` 指向仓库外仅当前用户可读写的已有目录。可选的 `$env:ROOM_ALIAS` 只替换当前房间的显示名称，不能与其他房间或设备重名。用二进制方式保留输出，不在控制台显示房间目录。目标文件必须还不存在。
 
 ```powershell
 $runtime = Join-Path $env:LOCALAPPDATA 'MossWork Office Gateway\runtime\python.exe'
@@ -91,8 +93,9 @@ $runtime = Join-Path $env:LOCALAPPDATA 'MossWork Office Gateway\runtime\python.e
 import hashlib, os, subprocess, sys
 from pathlib import Path
 env = os.environ
-cmd = [sys.executable, "-I", "-B", env["EXPORTER"], "--binding", env["BINDING"],
-       "--room", env["ROOM_ALIAS"]]
+cmd = [sys.executable, "-I", "-B", env["EXPORTER"], "--binding", env["BINDING"]]
+if env.get("ROOM_ALIAS"):
+    cmd.extend(["--room", env["ROOM_ALIAS"]])
 data = subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stdin=subprocess.DEVNULL).stdout
 with (Path(env["PRIVATE"]) / "catalog.json").open("xb") as out:
     out.write(data)
@@ -100,7 +103,9 @@ print(hashlib.sha256(data).hexdigest())
 '@ | & $runtime -I -B -
 ```
 
-将这份私有文件传到上面的本地规划主机，核对两端 SHA-256，使用新摘要作为 `CATALOG_PIN`。文件保留登记名、显示名、产品类型和通道编号。它不包含地址、设备编号、凭据和实时状态。这里的房间名由操作人指定，范围只包括获准读取的设备。它不能证明房间中没有其他设备，也没有导入相邻房间或场景。
+将这份私有文件传到上面的本地规划主机，核对两端 SHA-256，使用新摘要作为 `CATALOG_PIN`。文件包含当前房间内获准读取的设备登记名、显示名、产品类型和通道编号。其他房间只保留名称，供本地核对用户是否点到了别处。它不包含地址、设备编号、凭据、实时状态、场景或其他房间的设备。即使扫描发现了更多设备，导出也不增加员工的可用设备。
+
+此目录只反映导出时的扫描结果。改名或增减房间后需重新导出并按新摘要重新载入。网关没有登记的房间、使用者的临时叫法和相对位置仍可能无法识别。登记范围也不能证明房间中没有其他设备。
 
 若需同时接受设备登记名与显示名，在上面的 `serve` 和 `ask` 两条命令中都加上 `--registered-names`。Python 客户端向 `ask` 传入 `registered_names=True`。此模式使用独立的会话标识。默认模式不变。
 

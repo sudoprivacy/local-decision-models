@@ -9,12 +9,16 @@ import hashlib
 import http.client
 import json
 import os
+import re
+import stat
+import subprocess
 import sys
 import time
 import unicodedata
 import uuid
 from datetime import datetime
 from pathlib import Path
+from typing import NamedTuple
 
 
 def _unique(pairs):
@@ -22,6 +26,86 @@ def _unique(pairs):
     if len(result) != len(pairs):
         raise ValueError("duplicate_field")
     return result
+
+
+def _read(root, name):
+    path = root / name
+    if path.is_symlink() or not path.resolve().is_relative_to(root) or not path.is_file():
+        raise ValueError("invalid_scan_path")
+    return json.loads(path.read_bytes(), object_pairs_hook=_unique)
+
+
+def verified_scan(root, *, gateway_identity=None, protect=None):
+    """Shared by the offline scan importer and the standalone installed-runtime reader."""
+    from ldm.home_profile import build_home_profile
+    from ldm.home_setup import room_setup
+
+    if protect is not None:
+        protect([root, root / "home-connection-receipt.json", root / "gateways.private.json"])
+    receipt = _read(root, "home-connection-receipt.json")
+    if (
+        receipt["mode"] != "local_gateway_onboarding"
+        or receipt["discovery_complete"] is not True
+        or receipt["status"] != "read_only_connected"
+        or receipt["control_permission_granted"] is not False
+        or receipt["gateways_discovered"] != 1
+        or receipt["gateways_connected"] != 1
+    ):
+        raise ValueError("single_gateway_scan_required")
+    (gateway,) = receipt["gateways"]
+    connection = gateway["connection_id"]
+    if gateway["status"] != "read_only_connected" or not re.fullmatch("[a-f0-9]{32}", connection):
+        raise ValueError("invalid_gateway_receipt")
+    registry = _read(root, "gateways.private.json")
+    ((identity, active),) = (
+        (key, row) for key, row in registry["gateways"].items() if row["observed_this_run"] is True
+    )
+    if (
+        registry["version"] != 1
+        or (gateway_identity is not None and identity != gateway_identity)
+        or identity != active["mac"] + "/" + active["did"]
+        or active["connection_id"] != connection
+        or active["status"] != "read_only_connected"
+    ):
+        raise ValueError("different_gateway")
+    folder = Path("gateways") / connection
+    if protect is not None:
+        protect(
+            [
+                root / "gateways",
+                root / folder,
+                root / folder / "profile.private.json",
+                root / folder / "inventory.private.json",
+            ]
+        )
+    saved = _read(root, folder / "profile.private.json")
+    raw = _read(root, folder / "inventory.private.json")
+    if raw["status"] != "read_only_connected":
+        raise ValueError("invalid_scan_result")
+    inventory, topology = raw["inventory"], raw["topology"]
+    counts = {name: len(rows) for name, rows in inventory.items()}
+    if (
+        raw["inventory_counts"] != counts
+        or gateway["inventory_counts"] != counts
+        or raw["topology_count"] != len(topology)
+        or gateway["topology_count"] != len(topology)
+    ):
+        raise ValueError("different_scan_counts")
+    profile = build_home_profile(inventory, connection, active["last_seen_at"])
+    aliases = active["room_alias_numbers"].copy()
+    profile["mosswork_setup"] = room_setup(profile, topology, aliases)
+    if (
+        profile != saved
+        or aliases != active["room_alias_numbers"]
+        or profile["mosswork_setup"]["needs_review"]
+        or any(row["room_id"] <= 0 for row in profile["mosswork_setup"]["rooms"])
+    ):
+        raise ValueError("discovery_profile_mismatch")
+    # An unmatched topology node could be a missing member of an all-lamps plan.
+    nodes = [r["id"] for r in topology if r.get("nt") == 2]
+    if any(type(x) is not int for x in nodes) or sorted(nodes) != sorted(r["id"] for r in inventory["nodes"]):
+        raise ValueError("partial_inventory")
+    return profile, topology
 
 
 def _key(name):
@@ -163,11 +247,137 @@ def registration(binding):
     return proc.pid, proc.create_time(), fingerprint, status, employee
 
 
-def observe(room, binding):
-    _key(room)
+_SCAN_ACL = r"""
+$ErrorActionPreference = 'Stop'
+$sid = [System.Security.Principal.SecurityIdentifier]
+$user = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+$rows = foreach ($item in (ConvertFrom-Json $env:LDM_SCAN_PATHS)) {
+    $acl = if ([IO.Directory]::Exists($item)) {
+        [IO.Directory]::GetAccessControl($item)
+    } else {
+        [IO.File]::GetAccessControl($item)
+    }
+    $rules = $acl.GetAccessRules($true, $true, $sid)
+    $allow = @($rules | Where-Object AccessControlType -eq Allow | ForEach-Object {$_.IdentityReference.Value})
+    [pscustomobject]@{owner=$acl.GetOwner($sid).Value;allow=$allow}
+}
+ConvertTo-Json -InputObject @{user=$user;rows=@($rows)} -Depth 4 -Compress
+"""
+
+
+def _verify_scan_acl(report, count):
+    """Resolve OWNER RIGHTS against each verified owner, never against the parent directory."""
+    user, rows = report["user"], report["rows"]
+    if not isinstance(user, str) or not user or type(rows) is not list or not rows or len(rows) != count:
+        raise ValueError("incomplete_scan_acl")
+    trusted = {user, "S-1-5-18", "S-1-5-32-544"}
+    for row in rows:
+        owner, grants = row["owner"], row["allow"]
+        if owner not in trusted or type(grants) is not list or not grants:
+            raise ValueError("unverified_scan_owner")
+        for identity in grants:
+            if (owner if identity == "S-1-3-4" else identity) not in trusted:
+                raise ValueError("unexpected_scan_grant")
+
+
+def _protect_scan(paths):
+    """Only for autoscan files. Registration and keys use the installer's own verifier."""
+    for path in paths:
+        info = path.lstat()
+        if info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT or not (
+            stat.S_ISDIR(info.st_mode) or (stat.S_ISREG(info.st_mode) and info.st_nlink == 1)
+        ):
+            raise ValueError("invalid_scan_path")
+    shell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    result = subprocess.run(
+        [str(shell), "-NoProfile", "-NonInteractive", "-Command", _SCAN_ACL],
+        env=dict(os.environ, LDM_SCAN_PATHS=json.dumps([str(p) for p in paths])),
+        capture_output=True,
+        creationflags=subprocess.CREATE_NO_WINDOW,
+        timeout=20,
+        check=True,
+    )
+    _verify_scan_acl(json.loads(result.stdout, object_pairs_hook=_unique), len(paths))
+
+
+class _Scope(NamedTuple):
+    room: str
+    names: list[str]
+    channels: dict[str, set[str]]
+    room_bindings: tuple[tuple[str, str], ...]
+
+
+def _live_scope(root, status, alias, protect):
+    """Bind the current scan to the enrollment. Other rooms supply names only."""
+    identity = status["gateway_identity"]
+    if type(identity) is not str or not identity:
+        raise ValueError("missing_gateway_identity")
+    protect([root, root / "readiness.json"])
+    ready = _read(root, "readiness.json")
+    profile, _ = verified_scan(root, gateway_identity=identity, protect=protect)
+    setup = profile["mosswork_setup"]["rooms"]
+    checked, observed, expires = (
+        datetime.fromisoformat(s) for s in (ready["checked_at"], profile["observed_at"], ready["valid_until"])
+    )
+    # A successful home_autoscan cycle is valid for 60 s plus 45 s grace.
+    if (
+        ready != _read(root, "readiness.json")
+        or ready["status"] != "ready"
+        or ready["gateways"] != 1
+        or ready["unresolved"] != 0
+        or ready["rooms"] != len(setup)
+        or ready["read_targets"] != sum(len(r["read_nodes"]) for r in setup)
+        or any(t.utcoffset() is None for t in (checked, observed, expires))
+        or not checked.timestamp() <= observed.timestamp() <= time.time() < expires.timestamp()
+        or (expires - checked).total_seconds() > 105
+    ):
+        raise ValueError("unverified_live_scan")
+
+    room_id = status["room_id"]
+    (group,) = (row for row in setup if row["room_id"] == room_id and row["within_site_limit"])
+    products = {row["node_id"]: row["product_type"] for row in group["read_nodes"]}
+    nodes = {int(row["ref"].rsplit("/", 1)[1]): row for row in profile["collections"]["nodes"]}
+    channels = {}
+    for row in status["read_nodes"]:
+        node, kind = row["node_id"], row["product_type"]
+        if products.get(node) != kind:
+            raise ValueError("different_discovered_member")
+        if kind in (7, 13):
+            channels[row["label"]] = set(nodes[node]["state"]["channel_power"])
+
+    current = f"{profile['connection_id']}/1/{room_id}"
+    rooms = profile["collections"]["rooms"]
+    (actual,) = (row["name"] for row in rooms if row["ref"] == current)
+    if len({_key(row["name"]) for row in rooms}) != len(rooms):
+        raise ValueError("ambiguous_room_names")
+    name = actual if alias is None else alias
+    names = [name, *sorted(row["name"] for row in rooms if row["ref"] != current)]
+    if len({_key(n) for n in names}) != len(names):
+        raise ValueError("ambiguous_room_alias")
+    return _Scope(name, names, channels, tuple(sorted((r["ref"], r["name"]) for r in rooms)))
+
+
+def _attach_scope(doc, scope):
+    by_name = {_key(n) for n in scope.names}
+    if doc["room"] != scope.room:
+        raise ValueError("room_changed")
+    for device in doc["snapshot"]["devices"]:
+        if any(_key(device[k]) in by_name for k in ("label", "display_name") if k in device):
+            raise ValueError("room_device_collision")
+        if device["product_type"] in (7, 13):
+            if set(device["state"]["channel_power"]) != scope.channels[device["label"]]:
+                raise ValueError("different_discovered_channels")
+    return dict(doc, registered_rooms=scope.names)
+
+
+def observe(room, binding, *, discovery=None, protect=None):
     initial = registration(binding)
     status, employee = initial[-2:]
     expected = _members(status)
+    if discovery is not None:
+        scope = _live_scope(discovery, status, room, protect)
+        room = scope.room
+    _key(room)
     nonce = uuid.uuid4().hex
     conn = http.client.HTTPConnection("127.0.0.1", status["port"], timeout=15)
     body = dict(actor=employee["actor"], thread=employee["thread"], request_id=nonce)
@@ -192,6 +402,10 @@ def observe(room, binding):
         conn.close()
     finished = time.time()
     result = catalog(room, expected, json.loads(raw, object_pairs_hook=_unique), nonce, start, finished)
+    if discovery is not None:
+        if scope != _live_scope(discovery, status, room, protect):
+            raise ValueError("discovery_changed")
+        result = _attach_scope(result, scope)
     if registration(binding) != initial:
         raise ValueError("registration_changed")
     return result
@@ -199,7 +413,7 @@ def observe(room, binding):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--room", required=True, help="Operator-supplied alias for this one enrollment")
+    parser.add_argument("--room", help="Optional alias for the enrolled room. Defaults to its scanner name.")
     parser.add_argument("--binding", type=Path, required=True)
     args = parser.parse_args()
     try:
@@ -207,7 +421,14 @@ def main():
         if Path(sys.executable).resolve() != (base / "runtime/python.exe").resolve(strict=True):
             raise ValueError("require_field_runtime")
         sys.path[:0] = [str(base / "scripts"), str(base / "src")]
-        doc = observe(args.room, args.binding.absolute())
+        import office_site as site
+
+        doc = observe(
+            args.room,
+            args.binding.absolute(),
+            discovery=site.DATA / "discovery",
+            protect=_protect_scan,
+        )
         payload = json.dumps(doc, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
     except Exception as error:
         print("Catalog unavailable (" + type(error).__name__ + ")", file=sys.stderr)
