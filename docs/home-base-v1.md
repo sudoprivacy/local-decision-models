@@ -154,10 +154,12 @@ CATALOG_PIN=$(sha256sum "$PRIVATE/preview/catalog.json" | cut -d' ' -f1)
 PYTHONPATH=src:scripts python -B scripts/home_base_room_service.py serve \
   --model "$NF4" --bundle "$ROOM_BUNDLE" --digest "$ROOM_PIN" \
   --catalog "$PRIVATE/preview/catalog.json" --catalog-sha256 "$CATALOG_PIN" \
-  --directory "$PRIVATE/preview" --registered-names --lamp-sets --seconds 900 --requests 100
+  --directory "$PRIVATE/preview" --registered-names --lamp-sets --room-options --seconds 900 --requests 100
 ```
 
 服务输出 `ready` 后，已认证的试用宿主可在相同 Linux 用户下以 `python -I -S -B "$PRIVATE/room.pyz" --directory "$PRIVATE/preview"` 启动标准输入输出工作进程。目录必须是绝对路径，由当前用户独占。目录路径和模型摘要由宿主提供。请求中只能传入试用协议、随机编号、试用标志和原话。不要把标准输入输出直接暴露给浏览器。
+
+本版整屋试用程序要求服务端同时启用以上三个选项。`--room-options` 只在单独点名灯组、登记场景或传感器时细化模型可选答案的说明，保留原话、选项顺序、动作编号和独立范围复核。会话标识区分此模式，回执绑定实际送入模型的每批问题。旧试用客户端需要配套的旧模式服务。下文的普通房间和灯具验证流程继续使用原配置。
 
 - 目录由试用程序生成，包括四盏灯、一台窗帘、四个面板、两个双路继电器和两台传感器，另登记一个场景。没有现场地址、标识符或读数。试用宿主用同一份固定目录的摘要定位本机服务。目录、请求或回执不符时停止，不切换到旧灯具试用逻辑。
 - 显示模型给出的目标和保持项。查询只显示准备读取的内容。灯具初态来自既有模拟房间，熄灭时调光或调色温会显示限制。场景仅显示计划运行的名称。移交仅代表建议，没有调用老师、云端、调度器或设备。整屋试用没有沿用旧版单独的 30B 灯光复核，不可据此授权实控。

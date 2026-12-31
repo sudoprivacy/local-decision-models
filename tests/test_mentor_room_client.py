@@ -59,7 +59,7 @@ def _message(service, monkeypatch, steps, *, route="write", keep=(), fault=None)
     outputs = []
 
     def exchange(path, req):
-        key = service.session_key(KIT, pin, registered_names=True, lamp_sets=True)
+        key = service.session_key(KIT, pin, registered_names=True, lamp_sets=True, room_options=True)
         assert path.name == key[:24] + ".sock" and req["kit"] == key
         assert req["text"] == TEXT and req["schema"] == service.SET_SCHEMA
         assert set(req) == {"schema", "id", "kit", "text"}

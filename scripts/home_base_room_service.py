@@ -24,15 +24,20 @@ from ldm.home_base_scope import target_conflict
 
 SCHEMA = "home.room.session.v1"
 SET_SCHEMA = "home.room.numbered-sets.v1"
+OPTIONS_VERSION = "room-options.v1"
 CATALOG_LIMIT = 65536
 
 
-def session_key(kit, catalog, *, registered_names=False, lamp_sets=False):
+def session_key(kit, catalog, *, registered_names=False, lamp_sets=False, room_options=False):
     if not all(type(p) is str and re.fullmatch("[a-f0-9]{64}", p) for p in (kit, catalog)):
         raise ValueError("invalid_session_pins")
     fields = [SET_SCHEMA if lamp_sets else SCHEMA, kit, catalog]
     if registered_names:
         fields.append("registered-names.v1")
+    if room_options:
+        if not registered_names or not lamp_sets:
+            raise ValueError("room_options_require_registered_sets")
+        fields.append(OPTIONS_VERSION)
     return wire.digest(fields)
 
 
@@ -90,8 +95,10 @@ def _validate(request, key, *, lamp_sets=False):
     home._text(request["text"], 300)
 
 
-def packet(kit, catalog_pin, text, *, registered_names=False, lamp_sets=False):
-    key = session_key(kit, catalog_pin, registered_names=registered_names, lamp_sets=lamp_sets)
+def packet(kit, catalog_pin, text, *, registered_names=False, lamp_sets=False, room_options=False):
+    key = session_key(
+        kit, catalog_pin, registered_names=registered_names, lamp_sets=lamp_sets, room_options=room_options
+    )
     request = dict(wire.packet(text, key), schema=SET_SCHEMA if lamp_sets else SCHEMA)
     _validate(request, key, lamp_sets=lamp_sets)
     return request
@@ -199,16 +206,31 @@ def unpack(request, answer):
     return answer
 
 
-def ask(directory, kit, catalog_pin, text, *, registered_names=False, lamp_sets=False):
+def ask(directory, kit, catalog_pin, text, *, registered_names=False, lamp_sets=False, room_options=False):
     """Client for a trusted local consumer. Never retry or dispatch a partial answer."""
     return ask_with_packet(
-        directory, kit, catalog_pin, text, registered_names=registered_names, lamp_sets=lamp_sets
+        directory,
+        kit,
+        catalog_pin,
+        text,
+        registered_names=registered_names,
+        lamp_sets=lamp_sets,
+        room_options=room_options,
     )[1]
 
 
-def ask_with_packet(directory, kit, catalog_pin, text, *, registered_names=False, lamp_sets=False):
+def ask_with_packet(
+    directory, kit, catalog_pin, text, *, registered_names=False, lamp_sets=False, room_options=False
+):
     """Keep the original private packet alongside its verified reply for local replay."""
-    request = packet(kit, catalog_pin, text, registered_names=registered_names, lamp_sets=lamp_sets)
+    request = packet(
+        kit,
+        catalog_pin,
+        text,
+        registered_names=registered_names,
+        lamp_sets=lamp_sets,
+        room_options=room_options,
+    )
     path = directory / (request["kit"][:24] + ".sock")
     return request, unpack(request, wire.exchange(path, request))
 
@@ -322,12 +344,15 @@ def serve(
     requests,
     registered_names=False,
     lamp_sets=False,
+    room_options=False,
 ):
     import home_base_preview_worker as worker
     import home_base_room_kit as kit
     import torch
 
-    key = session_key(pin, catalog_pin, registered_names=registered_names, lamp_sets=lamp_sets)
+    key = session_key(
+        pin, catalog_pin, registered_names=registered_names, lamp_sets=lamp_sets, room_options=room_options
+    )
     wire.check_owner(directory, directory=True)
     if not 1 <= seconds <= 86400 or not 1 <= requests <= 10000:
         raise ValueError("bounded_session_required")
@@ -338,7 +363,7 @@ def serve(
     if lamp_sets:
         import home_base_set_session as experiment
 
-        propose = experiment.load(model, bundle, pin)
+        propose = experiment.load(model, bundle, pin, room_options=room_options)
     else:
         propose = kit.load(model, bundle, pin)
     worker.listen(
@@ -355,6 +380,11 @@ def main():
     cmd = parser.add_subparsers(dest="mode", required=True)
     run, query = cmd.add_parser("serve"), cmd.add_parser("ask")
     for sub in (run, query):
+        sub.add_argument(
+            "--room-options",
+            action="store_true",
+            help="Use capability-specific choice descriptions for registered lamp-set previews",
+        )
         sub.add_argument(
             "--lamp-sets",
             action="store_true",
@@ -388,6 +418,7 @@ def main():
                 requests=args.requests,
                 registered_names=args.registered_names,
                 lamp_sets=args.lamp_sets,
+                room_options=args.room_options,
             )
         else:
             raw = sys.stdin.buffer.readline(1202)
@@ -400,6 +431,7 @@ def main():
                 raw[:-1].decode("utf8"),
                 registered_names=args.registered_names,
                 lamp_sets=args.lamp_sets,
+                room_options=args.room_options,
             )
             if args.with_request_id:
                 response = {"request_id": request["id"], "answer": response}

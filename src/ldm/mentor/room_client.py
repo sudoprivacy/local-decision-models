@@ -123,11 +123,11 @@ def planner(directory, kit):
     import home_base_room_service as service
 
     pin = service.sha(catalog_bytes())
-    key = service.session_key(kit, pin, registered_names=True, lamp_sets=True)
+    key = service.session_key(kit, pin, registered_names=True, lamp_sets=True, room_options=True)
     path = directory / (key[:24] + ".sock")
 
     def preview(text):
-        request = service.packet(kit, pin, text, registered_names=True, lamp_sets=True)
+        request = service.packet(kit, pin, text, registered_names=True, lamp_sets=True, room_options=True)
         answer = service.unpack(request, service.wire.exchange(path, request))
         body = _body(answer["plan"])
         who = "本地 9B 基模" if answer["batches"] else "本地目录核对"

@@ -279,7 +279,8 @@ def test_registered_names_use_whole_non_overlapping_mentions(session):
         app._view(doc, "打开走廊灯带", app._registered_names(doc))
 
 
-def test_group_session_via_sealed_kit(session, prepared, pair, monkeypatch):
+@pytest.mark.parametrize("room_options", [False, True])
+def test_group_session_via_sealed_kit(session, prepared, pair, monkeypatch, room_options):
     import home_base_lamp_sets as groups
     import home_base_preview_worker as worker
     import home_base_set_session as feature
@@ -295,7 +296,9 @@ def test_group_session_via_sealed_kit(session, prepared, pair, monkeypatch):
     kit, model, root, parent, checks = package(prepared, pair)
     digest = kit.seal(model, root, parent, checks)
     opts = dict(lamp_sets=True, registered_names=True)
-    key = app.session_key(digest, pin, **opts)
+    mode = dict(opts, room_options=room_options)
+    key = app.session_key(digest, pin, **mode)
+    assert key != app.session_key(digest, pin, **opts, room_options=not room_options)
     assert key != app.session_key(digest, pin, registered_names=True)
     sockets = []
     loads = []
@@ -314,6 +317,9 @@ def test_group_session_via_sealed_kit(session, prepared, pair, monkeypatch):
                 family, logical = pair
                 questions = kit.room.replay.questions(logical, final_state=True)
                 expected = feature.context([(q["state"], q["question"]) for q in questions], family)
+                if room_options:
+                    expected = feature.room_questions(expected)
+                    assert "整组算一个对象" in expected[0][1]["options"][0]
                 assert rows == expected
                 assert all(q[0]["点名对象"] == {"灯带": "灯组"} for q in rows)
                 assert all(q[0]["组内登记名称"] == ["灯带1", "灯带2"] for q in rows)
@@ -338,14 +344,18 @@ def test_group_session_via_sealed_kit(session, prepared, pair, monkeypatch):
     monkeypatch.setattr(app.wire, "check_owner", lambda *_a, **_kw: None)
     monkeypatch.setattr(app.wire, "check_peer", lambda c: None)
     monkeypatch.setattr(worker, "listen", listen)
-    app.serve(path.parent, model, root, digest, path, pin, seconds=30, requests=10, **opts)
+    app.serve(path.parent, model, root, digest, path, pin, seconds=30, requests=10, **mode)
     (handle,) = sockets
 
     def submit(text):
-        message = app.packet(digest, pin, text, **opts)
+        message = app.packet(digest, pin, text, **mode)
         return app.unpack(message, _exchange(app, handle, message))
 
-    request = app.packet(digest, pin, "打开所有灯带", **opts)
+    request = app.packet(digest, pin, "打开所有灯带", **mode)
+    with pytest.raises(ValueError):
+        _exchange(
+            app, handle, app.packet(digest, pin, request["text"], **opts, room_options=not room_options)
+        )
     with pytest.raises(ValueError):
         _exchange(app, handle, dict(request, schema=app.SCHEMA))
     assert not calls
@@ -374,7 +384,7 @@ def test_group_session_via_sealed_kit(session, prepared, pair, monkeypatch):
 
         return run
 
-    handle = app.handler(key, path, pin, feature.build(factory, loads[0]), **opts)
+    handle = app.handler(key, path, pin, feature.build(factory, loads[0], room_options=room_options), **opts)
     reply = submit(request["text"])
     assert reply["plan"]["steps"] == [
         dict(device="灯带1", operation="on"),
@@ -402,6 +412,43 @@ def test_group_session_via_sealed_kit(session, prepared, pair, monkeypatch):
     with pytest.raises(ValueError, match="room_changed"):
         submit("打开所有灯带")
     assert len(calls) == 5
+
+
+@pytest.mark.parametrize("registered,sets", [(True, False), (False, True), (False, False)])
+def test_option_mode_requires_the_matching_catalog_view(session, registered, sets):
+    app, _, _, pin = session
+    with pytest.raises(ValueError, match="room_options_require_registered_sets"):
+        app.packet("a" * 64, pin, "读数", registered_names=registered, lamp_sets=sets, room_options=True)
+
+
+@pytest.mark.parametrize("kind", ["scene", "sensor", "lamp"])
+def test_room_options_do_not_rewrite_text_or_reorder_actions(session, kind):
+    import home_base_set_session as feature
+
+    from ldm import home_base as home
+
+    name = "书房项目"
+    room = home.Room("样板房", (home.Device(name, kind),))
+    raw = "请说说" + name
+    questions = home.questions(room, raw)
+    batch = [(q["state"], q["question"]) for q in questions] + [
+        ({"用户原话": raw}, {"options": ["甲", "乙"]})
+    ]
+    original = deepcopy(batch)
+    result = feature.room_questions(batch)
+    assert batch == original and result[-1] == original[-1]
+    for (old, before), (new, after) in zip(batch, result, strict=True):
+        assert old == new and new["用户原话"] == raw
+        assert len(before["options"]) == len(after["options"])
+    if kind == "lamp":
+        assert result == original
+        return
+    row = int(kind == "scene")
+    assert result[1 - row] == original[1 - row]
+    assert result[row] != original[row]
+    batch[row][1]["options"][2] = "不对应的选项"
+    with pytest.raises(ValueError, match="room_option_layout"):
+        feature.room_questions(batch)
 
 
 def test_set_context_changes_only_membership_evidence(session):

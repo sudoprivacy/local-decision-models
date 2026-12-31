@@ -57,8 +57,69 @@ def _mixed_alias(source, record):
     return False
 
 
-def build(factory, score):
+def room_questions(batch):
+    """Clarify existing choices by capability, retaining all positions and the original request."""
+    from ldm import home_base as home
+
+    rows = deepcopy(batch)
+    if len(rows) != 3:
+        return rows
+    state, route = rows[0]
+    named = state.get("点名对象", {})
+    if len(named) != 1:
+        return rows
+    name, kind = next(iter(named.items()))
+    if kind == "灯组" and "组内登记名称" in state:
+        if route["options"][:2] != [home._ROUTES["one"], home._ROUTES["pair"]]:
+            raise ValueError("room_option_layout")
+        route["options"][0] = "现在只要求调节这个灯组的全部成员。整组算一个对象，包括两条或多条一起开关。"
+        route["options"][1] = "现在同时改变两个不同的点名对象，整组灯和组外另一件设备各算一个。"
+    elif kind == home.KINDS["scene"]:
+        role = rows[1][1]
+        choices = home._choices(home.Device(name, "scene"), "")
+        if list(choices) != ["run", "preserve", "stop"] or role["options"] != list(choices.values()):
+            raise ValueError("room_option_layout")
+        role["options"] = [
+            "直接请求运行登记的场景。只说场景名称也可以是指令。",
+            "场景保持原样，这次只改别的设备。",
+            "不执行，包含讨论、举例、取消、条件、定时及其他不明确的请求。",
+        ]
+    elif kind == home.KINDS["sensor"]:
+        if route["options"][2:3] != [home._ROUTES["read"]]:
+            raise ValueError("room_option_layout")
+        route["options"][2] = "询问这个传感器的读数、状态，或有没有检测到移动。口语提问也属于查询。"
+    return rows
+
+
+def _preview(factory, score):
+    from home_base_room_service import OPTIONS_VERSION
+
+    def advise(source, record):
+        digests = []
+
+        def scored(batch):
+            rows = room_questions(batch)
+            raw = encoded(rows)
+            answer = score(rows)
+            if raw != encoded(rows):
+                raise ValueError("mutated_room_question")
+            digests.append(sha(raw))
+            return answer
+
+        plan, batches, scopes = build(factory, scored)(source, record)
+        if len(digests) != batches + scopes:
+            raise ValueError("unbound_room_questions")
+        binding = sha(encoded([OPTIONS_VERSION, plan["request_binding"], digests]))
+        return dict(plan, request_binding=binding), batches, scopes
+
+    return advise
+
+
+def build(factory, score, *, room_options=False):
     """Share one model. Bind each group result to the enriched inputs and all checks."""
+    if room_options:
+        return _preview(factory, score)
+
     from home_base_room_cli import _checked
 
     normal = factory(score)
@@ -115,7 +176,7 @@ def build(factory, score):
     return advise
 
 
-def load(model, root, pin):
+def load(model, root, pin, *, room_options=False):
     """Use the same artifact checks as the default room service and one 9B."""
     import os
 
@@ -130,4 +191,4 @@ def load(model, root, pin):
     def factory(call):
         return kit._reviewer(pin, call, opts, edits, purpose, guard)
 
-    return build(factory, score)
+    return build(factory, score, room_options=room_options)
