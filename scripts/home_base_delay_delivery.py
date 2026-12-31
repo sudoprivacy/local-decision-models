@@ -88,6 +88,14 @@ class Reservation:
             task_type="agent",
         )
 
+    def verify_job(self, current):
+        """Require an enabled, one-shot row for this exact reservation."""
+        _check(current is not None)
+        _check(current.enabled == 1 and current.fresh_thread == 0 and current.credential_binding_ids == [])
+        for field, value in self.spec().items():
+            if field != "fresh_thread":
+                _check(_json(getattr(current, field)) == _json(value))
+
     def verify(self, *, run, scheduled, current, request, now, grace):
         """Check the active execution, its durable schedule and the current cron row.
 
@@ -114,11 +122,8 @@ class Reservation:
                 and row.get("agent_id") == self.agent
                 and row.get("thread_id") == self.thread
             )
+        self.verify_job(current)
         spec = self.spec()
-        _check(current.enabled == 1 and current.fresh_thread == 0 and current.credential_binding_ids == [])
-        for field, value in spec.items():
-            if field != "fresh_thread":
-                _check(_json(getattr(current, field)) == _json(value))
         command = dict(spec)
         command.pop("trigger")
         command["cron_name"] = command.pop("name")

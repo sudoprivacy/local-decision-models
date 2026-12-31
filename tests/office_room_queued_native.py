@@ -17,6 +17,7 @@ from time import perf_counter_ns
 from types import SimpleNamespace as NS
 
 from home_base_delay_delivery import Reservation
+from home_base_delay_journal import Journal
 from home_base_lamp_rehearsal import _LampFixture, _read, _transition
 from moss_gateway.manager import ChannelManager
 from octop.config import MossworkConfig
@@ -32,7 +33,7 @@ from octop.infra.gateway.gateway import WS_CHANNEL_ID, Gateway
 from octop.infra.gateway.threads import ThreadRegistry
 from octop.infra.utils.paths import PathLayout
 from octop.infra.utils.ulid import new_ulid
-from office_room_delay_evidence import _pinned, _require, verified
+from office_room_delay_evidence import _pinned, _require, validate_jobs, verified
 
 from ldm.mentor.nine_wire import LAMPS
 
@@ -76,7 +77,13 @@ def _db(root):
         db.close()
 
 
+def _control_id(key):
+    return sha256(("cancel:" + key).encode()).hexdigest()[:32]
+
+
 async def _book(root, trials):
+    journal = Journal(root / "plans.db")
+    journal.initialize()
     with _db(root) as (repos, _):
         registry = ThreadRegistry(session_repo=repos.session_repo, thread_repo=repos.thread_repo)
         manager = CronManager(
@@ -88,8 +95,7 @@ async def _book(root, trials):
         )
         await manager.boot()
         try:
-            bookings = {}
-            for trial, pin, mode in trials:
+            for trial, pin, _ in trials:
                 uid = repos.user_repo.create(
                     username="synthetic-" + new_ulid(), password_hash="x", role="user"
                 )
@@ -112,42 +118,50 @@ async def _book(root, trials):
                     trial.held,
                     pin,
                 )
+                journal.stage(plan)
                 row = await manager.create(**plan.spec())
-                cmd = replace(command_from_row(row), scheduled_at=plan.due)
+                journal.arm(plan, row)
                 # Another job with exactly the same fire time is cancelled before boot.
-                cancelled = new_ulid()
+                cancelled = _control_id(plan.key)
                 await manager.create(**dict(plan.spec(), cron_id=cancelled, prompt="cancel-control"))
                 await manager.delete(cancelled)
-                bookings[agent] = (plan, cmd, cancelled, mode)
-            return bookings
         finally:
             await manager.shutdown()
 
 
-def _producer(root, trials, sender):
-    with sender:
-        sender.send(asyncio.run(_book(root, trials)))
+def _producer(root, trials):
+    asyncio.run(_book(root, trials))
 
 
 def _restart(root, trials):
     # Reopen the SQLite file in a different process. No scheduler objects,
     # memory-only "claimed" set or test connection can survive this boundary.
     ctx = mp.get_context("spawn")
-    reader, writer = ctx.Pipe(duplex=False)
-    process = ctx.Process(target=_producer, args=(root, trials, writer))
+    process = ctx.Process(target=_producer, args=(root, trials))
     process.start()
-    writer.close()
     try:
-        with reader:
-            _require(reader.poll(45))
-            bookings = reader.recv()
-        process.join(20)
-        _require(process.exitcode == 0 and len(bookings) == len(trials))
-        return bookings
+        process.join(45)
+        _require(process.exitcode == 0)
     finally:
         if process.is_alive():
             process.terminate()
             process.join(10)
+
+
+def _recover(root, modes):
+    # Only the fault injection map comes from the driver. All execution data
+    # and the commands used for replay must come from the two durable records.
+    journal = Journal(root / "plans.db")
+    with _db(root) as (repos, _):
+        rows = repos.cron_repo.list_all(include_disabled=True)
+        _require({row.cron_id for row in rows} == set(modes))
+        bookings = {}
+        for row in rows:
+            plan = journal.recover(row)
+            cmd = replace(command_from_row(row), scheduled_at=plan.due)
+            _require(plan.agent not in bookings)
+            bookings[plan.agent] = (plan, cmd, _control_id(plan.key), modes[plan.key])
+        return bookings
 
 
 class _Harness:
@@ -156,8 +170,9 @@ class _Harness:
     uses_managed_backend = True
     constraints = NS(show_thinking=False)
 
-    def __init__(self, repos, bookings, lamps):
+    def __init__(self, repos, bookings, lamps, journal):
         self.repos = repos
+        self.journal = journal
         self.bookings = bookings
         self.lamps = lamps
         self.pushed, self.checked, self.writes = {}, {}, {}
@@ -206,6 +221,7 @@ class _Harness:
         scheduled = await service.io.run(repo.scheduled, plan.key, plan.due)
         if mode == "cancel_queued":
             # Simulate cancellation after enqueue while the worker is in flight.
+            _require(await asyncio.to_thread(self.journal.cancel, plan))
             await self.manager.delete(plan.key)
         now = datetime.now(UTC)
         try:
@@ -224,12 +240,35 @@ class _Harness:
             yield {"type": "token", "content": "cancelled"}
             return
         self.checked[agent] = round((now - datetime.fromisoformat(plan.due)).total_seconds() * 1000, 2)
-        _require(mode in ("apply", "lost_receipt") and _read(gateway) == before)
+        _require(_read(gateway) == before)
+        if mode == "cancel_saved":
+            # The owner cancelled after initial validation and its process
+            # stopped before removing the cron row. The row is still enabled.
+            _require(await asyncio.to_thread(self.journal.cancel, plan))
+            _require(self.manager.get(plan.key).enabled == 1)
+        claimed = await asyncio.to_thread(
+            self.journal.claim,
+            plan,
+            run=active.run,
+            request=request,
+            grace=timedelta(seconds=60),
+            scheduled=lambda: repo.scheduled(plan.key, plan.due),
+            current=lambda: self.manager.get(plan.key),
+        )
+        if not claimed:
+            _require(mode == "cancel_saved")
+            await self.manager.update(plan.key, enabled=0)
+            self.checked[agent] = "cancelled"
+            yield {"type": "token", "content": "cancelled"}
+            return
+        _require(mode in ("apply", "lost_receipt", "cancel_late"))
+        if mode == "cancel_late":
+            _require(not await asyncio.to_thread(self.journal.cancel, plan))
         await service.io.run(repo.start_harness_tool, *active.fence, plan.key, "loopback.power", plan.binding)
         current = self.manager.get(plan.key)
         plan.verify(
             run=active.run,
-            scheduled=scheduled,
+            scheduled=await service.io.run(repo.scheduled, plan.key, plan.due),
             current=current,
             request=request,
             now=datetime.now(UTC),
@@ -250,12 +289,13 @@ class _Harness:
         self.writes[agent] = observed
         if mode == "lost_receipt":
             raise OSError("synthetic_interruption_after_change")
+        await asyncio.to_thread(self.journal.confirm, plan, active.run)
         await service.io.run(repo.finish_harness_tool, *active.fence, plan.key)
         yield {"type": "token", "content": "verified"}
 
 
-def _runtime(repos, repo, bookings, lamps):
-    harness = _Harness(repos, bookings, lamps)
+def _runtime(repos, repo, bookings, lamps, root):
+    harness = _Harness(repos, bookings, lamps, Journal(root / "plans.db"))
     gateway = Gateway(agent_manager=harness, repos=repos)
     gateway._channel_manager = ChannelManager({WS_CHANNEL_ID: harness})
     gateway._processor = NS()  # unused by the cron agent branch
@@ -304,7 +344,7 @@ async def _repeat(delivery, repo, bookings):
 
 async def _exercise(root, bookings, lamps, wake):
     with _db(root) as (repos, repo):
-        worker, harness, delivery = _runtime(repos, repo, bookings, lamps)
+        worker, harness, delivery = _runtime(repos, repo, bookings, lamps, root)
         if wake:
             loop = asyncio.get_running_loop()
             repo.wake = lambda: loop.call_soon_threadsafe(worker.notifications.changed.set)
@@ -328,7 +368,7 @@ async def _exercise(root, bookings, lamps, wake):
     # Use fresh runtime objects, a new pool and the durable run, not an
     # in-memory token cache, to check replay of a completed or unknown run.
     with _db(root) as (repos, repo):
-        worker, again, delivery = _runtime(repos, repo, bookings, lamps)
+        worker, again, delivery = _runtime(repos, repo, bookings, lamps, root)
         try:
             await asyncio.wait_for(_repeat(delivery, repo, bookings), timeout=8)
             _require(not again.checked and not again.pushed)
@@ -337,9 +377,12 @@ async def _exercise(root, bookings, lamps, wake):
     results = []
     for agent, (plan, _, _, mode) in bookings.items():
         gateway, before = lamps[agent]
-        expected = {"apply": "verified", "cancel_queued": "cancelled", "lost_receipt": None}[mode]
+        cancelled = mode in ("cancel_queued", "cancel_saved")
+        expected = "cancelled" if cancelled else None if mode == "lost_receipt" else "verified"
+        phase = "attempted" if mode == "lost_receipt" else expected
+        _require(again.journal.inspect(plan.key) == (plan, phase))
         _require(harness.pushed.get(plan.thread) == expected)
-        if mode == "cancel_queued":
+        if cancelled:
             _require(harness.checked[agent] == "cancelled" and agent not in harness.writes)
             _require(gateway.mock_commands_sent == 0 and _read(gateway) == before)
         else:
@@ -352,6 +395,7 @@ async def _exercise(root, bookings, lamps, wake):
         results.append(
             dict(
                 mode=mode,
+                journal=phase,
                 power=plan.power,
                 seconds=plan.seconds,
                 late_ms=harness.checked[agent],
@@ -363,10 +407,19 @@ async def _exercise(root, bookings, lamps, wake):
 
 
 def run(trials, *, wake=False):
+    validate_jobs(trials)
     with TemporaryDirectory() as td, ExitStack() as stack:
         root = Path(td)
         lamps = {}
-        bookings = _restart(root, trials)
+        modes = {plan.key: mode for plan, _, mode in trials}
+        _restart(root, trials)
+        bookings = _recover(root, modes)
+        # Check from the driver's independent expected values only after
+        # reconstruction. Never supply fallback job data to the worker.
+        _require(
+            {(p.key, p.target, p.power, p.seconds, p.preserve, p.source) for p, *_ in bookings.values()}
+            == {(t.key, t.name, t.power, t.seconds, t.held, pin) for t, pin, _ in trials}
+        )
         for agent, (plan, *_rest) in bookings.items():
             initial = {name: (i % 2 == 0, 85, 4000) for i, name in enumerate(LAMPS, 1)}
             initial[plan.target] = (not plan.power, 85, 4000)
@@ -380,7 +433,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     for name in ("captures", "expectations", "messages"):
         parser.add_argument("--" + name, nargs=2, required=True, metavar=("PATH", "SHA256"))
-    parser.add_argument("--faults", action="store_true")
+    variants = parser.add_mutually_exclusive_group()
+    variants.add_argument("--faults", action="store_true")
+    variants.add_argument("--burst", action="store_true", help="Use six isolated copies of the first plan")
     parser.add_argument("--wake", action="store_true")
     args = parser.parse_args()
     files = [args.captures, args.expectations, args.messages]
@@ -390,11 +445,30 @@ if __name__ == "__main__":
         plan = trials[0]
         jobs = [
             (replace(plan, key=key), pin, mode)
-            for key, mode in [("1" * 32, "cancel_queued"), ("2" * 32, "lost_receipt")]
+            for key, mode in [
+                ("1" * 32, "cancel_queued"),
+                ("2" * 32, "lost_receipt"),
+                ("3" * 32, "cancel_saved"),
+                ("4" * 32, "cancel_late"),
+            ]
+        ]
+    elif args.burst:
+        jobs = [
+            (replace(trials[0], key=sha256(f"copy-{i}".encode()).hexdigest()[:32]), pin, "apply")
+            for i in range(6)
         ]
     else:
         jobs = [(trial, pin, "apply") for trial in trials]
     results = run(jobs, wake=args.wake)
     print(
-        json.dumps(dict(synthetic=True, wake=args.wake, withheld=withheld, runs=results, physical_commands=0))
+        json.dumps(
+            dict(
+                synthetic=True,
+                wake=args.wake,
+                burst=args.burst,
+                withheld=withheld,
+                runs=results,
+                physical_commands=0,
+            )
+        )
     )

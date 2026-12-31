@@ -2,11 +2,12 @@
 
 import hashlib
 import json
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
 from office_room_delay_capture import observe
-from office_room_delay_evidence import Trial, _pinned, verified
+from office_room_delay_evidence import Trial, _pinned, validate_jobs, verified
 
 from ldm.mentor.nine_wire import LAMPS
 from ldm.mentor.privacy import Plan, Step
@@ -61,6 +62,26 @@ def packet(tmp_path):
 
 def test_read_plan_not_prose(packet):
     assert verified(*packet) == ([Trial("a" * 32, "筒灯", False, 4, ("射灯",))], 1)
+
+
+def test_expanded_timer_batch_stays_bounded(packet):
+    trial = verified(*packet)[0][0]
+    pin = "4" * 64
+    jobs = [(replace(trial, key=f"{i:032x}", seconds=15), pin, "apply") for i in range(6)]
+    validate_jobs(jobs)
+    for changed in (
+        [],
+        jobs + [jobs[0]],
+        jobs + [(trial, pin, "apply")],
+        [(trial, pin, "unsupported")],
+        [(trial, pin[1:], "apply")],
+        [(replace(trial, key="x" * 32), pin, "apply")],
+        [(replace(trial, seconds=31), pin, "apply")],
+        [(replace(trial, name="outside"), pin, "apply")],
+        [(replace(trial, key=f"{i:032x}"), pin, "apply") for i in range(17)],
+    ):
+        with pytest.raises(ValueError):
+            validate_jobs(changed)
 
 
 @pytest.mark.parametrize(

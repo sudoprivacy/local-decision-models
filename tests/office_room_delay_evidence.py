@@ -51,6 +51,25 @@ def _check_expectation(expect):
     return name, power, seconds, held
 
 
+def validate_jobs(jobs):
+    """Repeat the synthetic limits after expansion and before process creation."""
+    _require(type(jobs) is list and 1 <= len(jobs) <= 16)
+    seen = set()
+    for trial, pin, mode in jobs:
+        _require(type(trial) is Trial and type(trial.held) is tuple)
+        _require(mode in ("apply", "cancel_queued", "cancel_saved", "cancel_late", "lost_receipt"))
+        for value, length in ((trial.key, 32), (pin, 64)):
+            _require(
+                type(value) is str and len(value) == length and all(c in "0123456789abcdef" for c in value)
+            )
+        _require(trial.key not in seen)
+        seen.add(trial.key)
+        _check_expectation(
+            dict(target=trial.name, power=trial.power, wait=trial.seconds, preserve=list(trial.held))
+        )
+    _require(sum(t.seconds for t, *_ in jobs) <= 90)
+
+
 def verified(captures, expectations, messages):
     """Return only complete matches. An unexpected action aborts the entire replay."""
     _require(0 < len(captures) <= 16)

@@ -9,8 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 
-@pytest.fixture
-def plan(monkeypatch):
+def sample_plan(monkeypatch):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
     from home_base_delay_delivery import Reservation
 
@@ -27,6 +26,11 @@ def plan(monkeypatch):
         ("筒灯",),
         "b" * 64,
     )
+
+
+@pytest.fixture
+def plan(monkeypatch):
+    return sample_plan(monkeypatch)
 
 
 @pytest.fixture
