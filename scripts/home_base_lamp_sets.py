@@ -133,7 +133,29 @@ def question(record, family, role):
     return context, dict(kind="choice", question=prompt, options=options)
 
 
-def _confirmed(scores):
+def complement_questions(context):
+    """Check the complement in both directions, sharing no draft or device states."""
+    return [
+        (
+            deepcopy(context),
+            dict(
+                kind="choice",
+                question="用户明确要求改变本房间中没点名的其余灯了吗？",
+                options=["改变其余所有灯，这一组不动", "只说了这一组或其中几盏，没有要求改变其余所有灯"],
+            ),
+        ),
+        (
+            deepcopy(context),
+            dict(
+                kind="choice",
+                question="用户原话中，哪部分灯被要求操作？",
+                options=["改这组灯或其中一部分", "整组都保留，只改变其他所有灯"],
+            ),
+        ),
+    ]
+
+
+def _confirmed(scores, positive=0):
     if (
         type(scores) not in (list, tuple)
         or len(scores) != 2
@@ -141,7 +163,7 @@ def _confirmed(scores):
         or not math.isclose(sum(scores), 1, abs_tol=1e-4)
     ):
         raise ValueError("invalid_scope_scores")
-    return scores[0] > scores[1]
+    return scores[positive] > scores[1 - positive]
 
 
 def _expand(record, family, plan):
@@ -219,12 +241,18 @@ def review(record, submit, score):
     ):
         return finish(stopped, "lamp_set_scope_mismatch")
     role = "preserve" if family.alias in plan.preserve else plan.route
-    q = question(record, family, role)
-    vectors, ms = score([deepcopy(q)])
-    if type(ms) not in (int, float) or not math.isfinite(ms) or ms < 0 or len(vectors) != 1:
+    questions = [question(record, family, role)]
+    positive = [0]
+    if choice in ("others/on", "others/off"):
+        questions.extend(complement_questions(questions[0][0]))
+        positive.extend([0, 1])
+    vectors, ms = score(deepcopy(questions))
+    if type(ms) not in (int, float) or not math.isfinite(ms) or ms < 0 or len(vectors) != len(questions):
         raise ValueError("invalid_scope_result")
-    evidence.extend([q, vectors, ms])
-    if not _confirmed(vectors[0]):
+    evidence.extend([questions, vectors, ms])
+    # The two complement votes deliberately reverse the positive option.
+    votes = [_confirmed(row, index) for row, index in zip(vectors, positive, strict=True)]
+    if not all(votes):
         return finish(stopped, "lamp_set_scope_unconfirmed")
     expanded = _expand(record, family, plan)
     conflict = target_conflict(

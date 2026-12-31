@@ -139,13 +139,39 @@ def test_except_and_preserve(mod):
     assert keep.decision.preserve == ("筒灯",) and len(keep.decision.steps) == 2
     steps = (("筒灯", "on"), ("射灯", "on"))
     request = record("灯带不动，其他灯都打开")
+
+    def both(questions):
+        assert len(questions) == 3
+        assert questions[1][0] == questions[2][0] == questions[0][0]
+        assert questions[1][0]["组内登记名称"] == ["灯带1", "灯带2"]
+        assert "组外灯具" not in questions[1][0]
+        return [[0.9, 0.1], [0.9, 0.1], [0.1, 0.9]], 7
+
     for subset in (steps, steps[:1]):
-        v = mod.review(request, fake(mod, subset, ("灯带",), "others/on"), yes)
+        v = mod.review(request, fake(mod, subset, ("灯带",), "others/on"), both)
         assert v.decision == (
             Decision("write", tuple(sorted(steps)), ("灯带1", "灯带2"))
             if len(subset) == 2
             else Decision("stop")
         )
+
+
+@pytest.mark.parametrize(
+    "votes",
+    [
+        [[0.8, 0.2], [0.9, 0.1], [0.9, 0.1]],
+        [[0.8, 0.2], [0.9, 0.1], [0.5, 0.5]],
+        [[0.8, 0.2], [0.1, 0.9], [0.1, 0.9]],
+        [[0.2, 0.8], [0.9, 0.1], [0.1, 0.9]],
+    ],
+)
+def test_keeping_a_member_does_not_request_unrelated_lamps(mod, votes):
+    r = record("打开所有灯带，靠窗的那盏别动")
+    wrong = fake(mod, (("筒灯", "on"), ("射灯", "on")), ("灯带",), "others/on")
+    result = mod.review(r, wrong, lambda qs: (votes, 3))
+    assert result.decision == Decision("stop")
+    with pytest.raises(ValueError, match="invalid_scope_result"):
+        mod.review(r, wrong, lambda qs: ([[0.8, 0.2]], 3))
 
 
 def test_read_and_quantity(mod):
