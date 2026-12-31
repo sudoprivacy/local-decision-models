@@ -1,0 +1,273 @@
+"""One sealed 9B and one pinned capability catalog per local Linux worker.
+
+The requester supplies only text. This is a planning interface, with no gateway,
+scheduler, account credentials or fallback to a remote inference service.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import re
+import sys
+from copy import deepcopy
+from pathlib import Path
+from time import monotonic_ns
+
+import home_base_preview_wire as wire
+from home_base_prepare import _key, encoded, private_path, sha
+
+from ldm import home_base as home
+from ldm.home_base_scope import target_conflict
+from ldm.home_base_yeelight import from_snapshot
+
+SCHEMA = "home.room.session.v1"
+CATALOG_LIMIT = 65536
+
+
+def session_key(kit, catalog):
+    if not all(type(p) is str and re.fullmatch("[a-f0-9]{64}", p) for p in (kit, catalog)):
+        raise ValueError("invalid_session_pins")
+    return wire.digest([SCHEMA, kit, catalog])
+
+
+def _current(path, pin):
+    private_path(path)
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > CATALOG_LIMIT:
+        raise ValueError("invalid_catalog")
+    with path.open("rb") as stream:
+        data = stream.read(CATALOG_LIMIT + 1)
+    if len(data) > CATALOG_LIMIT or sha(data) != pin:
+        raise ValueError("room_changed")
+    return data
+
+
+def catalog(path, pin):
+    doc = json.loads(_current(path, pin), object_pairs_hook=wire._unique)
+    if (
+        type(doc) is not dict
+        or set(doc) - {"registered_scenes"} != {"room", "registered_rooms", "snapshot"}
+        or type(doc["registered_rooms"]) is not list
+        or not doc["registered_rooms"]
+        or type(doc.get("registered_scenes", [])) is not list
+        or type(doc["snapshot"]) is not dict
+        or set(doc["snapshot"]) != {"devices"}
+    ):
+        raise ValueError("invalid_catalog")
+    room = from_snapshot(
+        doc["room"], doc["snapshot"], registered_scenes=tuple(doc.get("registered_scenes", []))
+    )
+    target_conflict(room, "", home.Decision("stop"), tuple(doc["registered_rooms"]))
+    if len({_key(d.name) for d in room.devices}) != len(room.devices):
+        raise ValueError("ambiguous_catalog")
+    for row in doc["snapshot"]["devices"]:
+        if set(row) - {"display_name"} != {"label", "product_type", "state"}:
+            raise ValueError("unexpected_device_field")
+        home._text(row["label"], 50)
+        if "display_name" in row:
+            home._text(row["display_name"], 40)
+        state = row["state"]
+        if row["product_type"] in (7, 13):
+            if set(state) != {"channel_power"} or any(v is not None for v in state["channel_power"].values()):
+                raise ValueError("unmasked_channels")
+        elif state:
+            raise ValueError("readings_not_allowed")
+    return doc
+
+
+def _validate(request, key):
+    if type(request) is not dict or request.get("schema") != SCHEMA:
+        raise ValueError("invalid_room_packet")
+    wire.validate(dict(request, schema=wire.SCHEMA), key)
+    home._text(request["text"], 300)
+
+
+def packet(kit, catalog_pin, text):
+    key = session_key(kit, catalog_pin)
+    request = dict(wire.packet(text, key), schema=SCHEMA)
+    _validate(request, key)
+    return request
+
+
+def _advice(plan):
+    fields = {"schema", "mode", "executed", "inference_ms", "preserve", "steps", "route", "request_binding"}
+    if (
+        type(plan) is not dict
+        or set(plan) - {"abstained"} != fields
+        or plan["schema"] != "home.turn.experiment.v1"
+        or plan["mode"] != "advice"
+        or plan["executed"] is not False
+        or plan["route"] not in ("write", "read", "inventory", "mentor", "stop")
+        or type(plan["steps"]) is not list
+        or type(plan["preserve"]) is not list
+        or type(plan["request_binding"]) is not str
+        or not re.fullmatch("[0-9a-f]{64}", plan["request_binding"])
+        or type(plan["inference_ms"]) not in (int, float)
+        or not math.isfinite(plan["inference_ms"])
+        or plan["inference_ms"] < 0
+        or bool(plan["steps"]) != (plan["route"] in ("write", "read"))
+        or (plan["preserve"] and not plan["steps"])
+        or ("abstained" in plan and (plan["route"] != "stop" or type(plan["abstained"]) is not str))
+    ):
+        raise ValueError("invalid_advice")
+    names = list(plan["preserve"])
+    for row in plan["steps"]:
+        if type(row) is not dict or type(row.get("operation")) is not str:
+            raise ValueError("invalid_step")
+        op = row["operation"]
+        if (op in ("status", "lux", "motion")) != (plan["route"] == "read"):
+            raise ValueError("wrong_route")
+        extra = set()
+        if op in ("open", "close", "brightness", "kelvin", "position"):
+            name, low, high = {
+                "open": ("channel", 1, 6),
+                "close": ("channel", 1, 6),
+                "brightness": ("value", 1, 100),
+                "kelvin": ("value", 2700, 6500),
+                "position": ("value", 0, 100),
+            }[op]
+            if type(row.get(name)) is not int or not low <= row[name] <= high:
+                raise ValueError("invalid_step_argument")
+            extra.add(name)
+        elif op not in (
+            "on",
+            "off",
+            "backlight_on",
+            "backlight_off",
+            "fully_open",
+            "fully_closed",
+            "halt",
+            "run",
+            "status",
+            "lux",
+            "motion",
+        ):
+            raise ValueError("unknown_operation")
+        if set(row) != {"device", "operation"} | extra:
+            raise ValueError("unexpected_step_fields")
+        names.append(row["device"])
+    for name in names:
+        home._text(name, 40)
+    if len(set(names)) != len(names):
+        raise ValueError("repeated_target")
+
+
+def unpack(request, answer):
+    _validate(request, request["kit"])
+    if (
+        type(answer) is not dict
+        or set(answer) != {"schema", "binding", "scheduled", "cloud", "plan", "planner_ms", "batches"}
+        or answer["schema"] != SCHEMA
+        or answer["scheduled"] is not False
+        or answer["cloud"] is not False
+        or type(answer["batches"]) is not int
+        or answer["batches"] not in (1, 2)
+        or type(answer["planner_ms"]) is not int
+        or answer["planner_ms"] < 0
+        or answer["binding"]
+        != wire.digest([request, answer["plan"], answer["planner_ms"], answer["batches"]])
+    ):
+        raise ValueError("unbound_room_advice")
+    _advice(answer["plan"])
+    if answer["batches"] == 2 and answer["plan"]["route"] not in ("mentor", "stop"):
+        raise ValueError("wrong_timing_result")
+    return answer
+
+
+def ask(directory, kit, catalog_pin, text):
+    """Client for a trusted local consumer. Never retry or dispatch a partial answer."""
+    request = packet(kit, catalog_pin, text)
+    path = directory / (request["kit"][:24] + ".sock")
+    return unpack(request, wire.exchange(path, request))
+
+
+def handler(key, path, catalog_pin, propose):
+    from home_base_room_cli import _checked
+
+    source = catalog(path, catalog_pin)
+
+    def handle(conn):
+        wire.check_peer(conn)
+        conn.settimeout(2)
+        request = wire.receive(conn)
+        _validate(request, key)
+        _current(path, catalog_pin)
+        record = dict(source, text=request["text"])
+        start = monotonic_ns()
+        result = propose(deepcopy(record))
+        receipt = _checked(record, result)
+        elapsed = round((monotonic_ns() - start) / 1e6)
+        _current(path, catalog_pin)
+        plan = receipt["plan"]
+        batches = 1 + int(result.timing is not None)
+        answer = dict(
+            schema=SCHEMA,
+            scheduled=False,
+            cloud=False,
+            plan=plan,
+            planner_ms=elapsed,
+            batches=batches,
+            binding=wire.digest([request, plan, elapsed, batches]),
+        )
+        wire.send(conn, unpack(request, answer))
+
+    return handle
+
+
+def serve(directory, model, bundle, pin, source, catalog_pin, *, seconds, requests):
+    import home_base_preview_worker as worker
+    import home_base_room_kit as kit
+    import torch
+
+    key = session_key(pin, catalog_pin)
+    wire.check_owner(directory, directory=True)
+    if not 1 <= seconds <= 86400 or not 1 <= requests <= 10000:
+        raise ValueError("bounded_session_required")
+    catalog(source, catalog_pin)
+    torch.set_num_threads(1)
+    propose = kit.load(model, bundle, pin)
+    worker.listen(
+        directory, key, handler(key, source, catalog_pin, propose), seconds=seconds, requests=requests
+    )
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    cmd = parser.add_subparsers(dest="mode", required=True)
+    run, query = cmd.add_parser("serve"), cmd.add_parser("ask")
+    for sub in (run, query):
+        sub.add_argument("--directory", type=Path, required=True)
+        sub.add_argument("--digest", required=True, dest="pin")
+        sub.add_argument("--catalog-sha256", required=True, dest="catalog_pin")
+    for item in ("model", "bundle", "catalog"):
+        run.add_argument("--" + item, required=True, type=Path)
+    run.add_argument("--seconds", required=True, type=int)
+    run.add_argument("--requests", required=True, type=int)
+    args = parser.parse_args()
+    try:
+        if args.mode == "serve":
+            os.umask(0o077)
+            serve(
+                args.directory,
+                args.model,
+                args.bundle,
+                args.pin,
+                args.catalog,
+                args.catalog_pin,
+                seconds=args.seconds,
+                requests=args.requests,
+            )
+        else:
+            raw = sys.stdin.buffer.readline(1202)
+            if len(raw) > 1201 or not raw.endswith(b"\n") or sys.stdin.buffer.read(1):
+                raise ValueError("expected_one_line")
+            response = ask(args.directory, args.pin, args.catalog_pin, raw[:-1].decode("utf8"))
+            sys.stdout.buffer.write(encoded(response) + b"\n")
+    except Exception:
+        parser.error("Local planner unavailable. Check the pinned room, kit and request.")
+
+
+if __name__ == "__main__":
+    main()

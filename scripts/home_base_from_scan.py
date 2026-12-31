@@ -146,15 +146,36 @@ def prepare(root, room_id, requests, output, *, scenes=None):
     )
 
 
+def freeze(root, room_id, output, *, scenes=None):
+    """Export the same projected capabilities for a room worker, without a user utterance."""
+    root = private_path(root).resolve()
+    output = private_path(output)
+    if output.resolve().is_relative_to(root) or output.is_symlink():
+        raise ValueError("separate_private_destination_required")
+    room, catalog = _extract(root, room_id, scenes)
+    data = encoded(catalog)
+    if _extract(root, room_id, scenes) != (room, catalog):
+        raise ValueError("room_changed")
+    with open(output, "xb", opener=lambda path, flags: os.open(path, flags, 0o600)) as dest:
+        dest.write(data)
+    return dict(devices=len(catalog["snapshot"]["devices"]), sha256=sha(data), device_commands=0)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("root", "requests", "output"):
+    for name in ("root", "output"):
         parser.add_argument("--" + name, type=Path, required=True)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--requests", type=Path)
+    source.add_argument("--catalog-only", action="store_true")
     parser.add_argument("--room-id", type=int, required=True)
     parser.add_argument("--scenes", type=Path, help="optional private, room-bound local scene list")
     args = parser.parse_args()
     try:
-        report = prepare(**vars(args))
+        if args.catalog_only:
+            report = freeze(args.root, args.room_id, args.output, scenes=args.scenes)
+        else:
+            report = prepare(args.root, args.room_id, args.requests, args.output, scenes=args.scenes)
     except (ValueError, TypeError, KeyError, AttributeError, DomainError, OSError, OverflowError):
         parser.error("Unable to verify the local scan or prepare private requests.")
     print(json.dumps(report))

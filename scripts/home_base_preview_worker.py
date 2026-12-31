@@ -23,11 +23,16 @@ def handle(conn, kit, room, propose):
 
 
 def serve(directory, kit, room, propose, *, seconds, requests):
-    wire.validate(wire.packet("test", kit), kit)
+    listen(directory, kit, lambda conn: handle(conn, kit, room, propose), seconds=seconds, requests=requests)
+
+
+def listen(directory, key, on_connection, *, seconds, requests):
+    """Share the owner-only transport, never the preview's two-lamp request schema."""
+    wire.validate(wire.packet("test", key), key)
     if not 1 <= seconds <= 86400 or not 1 <= requests <= 10000:
         raise ValueError("bounded_trial_required")
     wire.check_owner(directory, directory=True)
-    path = directory / (kit[:24] + ".sock")
+    path = directory / (key[:24] + ".sock")
     deadline = time.monotonic() + seconds
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
         server.bind(str(path))
@@ -47,7 +52,7 @@ def serve(directory, kit, room, propose, *, seconds, requests):
                     break
                 with conn:
                     try:
-                        handle(conn, kit, room, propose)
+                        on_connection(conn)
                     except (ValueError, TypeError, KeyError, OSError, RecursionError):
                         # No retry, no echo or logging of the private input.
                         continue

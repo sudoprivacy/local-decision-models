@@ -46,6 +46,39 @@ python -B scripts/home_base_room_cli.py replay \
 - 输入和结果保存在仓库、基座和包目录外。输出使用一个新文件，父目录须已存在且支持硬链接。程序只在全部回执通过校验后发布结果，不覆盖已有文件。每行对应一条原请求，可交给 `home_base_release_audit.py` 比较。回执含设备名称，只保存在本机私有目录。
 - 汇总给出两个文件的摘要、各类计划数、追加评分批次数和耗时。推理时间取模型回执，计划时间从调用规划器到取得回执，均给出中位数和 P95。计划时间不含模型加载、文件处理、网页传输或设备执行。所有计划均为 `executed=false`。`mentor` 只表示需要进一步处理，不代表已创建预约。
 
+### 用一份房间目录连续试用
+
+适合在同一台 Linux 机器上反复试不同的表达。模型只加载一次。服务端固定房间与已登记设备，客户端只提交一句原话，不能改房间、传入读数或指定动作。使用与上节相同的本地模型和整屋包，两个终端使用同一普通用户。
+
+先从现有易来发现目录 `SCAN` 选出 `ROOM_ID` 对应的完整房间。将 `PRIVATE` 指向仓库与扫描目录外的私有短路径。若有已验证的房间场景名单，导出时可增加 `--scenes "$SCENES"`。导出文件只保留名称、类型及通道结构，不保留网关地址、标识或实时读数。
+
+```bash
+export PYTHONPATH=src:scripts
+install -d -m 700 "$PRIVATE" "$PRIVATE/sock"
+python -B scripts/home_base_from_scan.py --root "$SCAN" --room-id "$ROOM_ID" \
+  --catalog-only --output "$PRIVATE/catalog.json"
+```
+
+把导出回执的 `sha256` 记为 `CATALOG_PIN`，与 `ROOM_PIN` 一起交给两个终端。第一个终端启动服务，看到 `ready` 后再试用。以下示例最多接受 100 次连接或等待 600 秒，先达到的限制生效。
+
+```bash
+python -B scripts/home_base_room_service.py serve \
+  --model "$NF4" --bundle "$ROOM_BUNDLE" --digest "$ROOM_PIN" \
+  --directory "$PRIVATE/sock" --catalog "$PRIVATE/catalog.json" \
+  --catalog-sha256 "$CATALOG_PIN" --seconds 600 --requests 100
+```
+
+第二个终端逐次提交。请将示例里的设备名换成目录中的名字。
+
+```bash
+export PYTHONPATH=src:scripts
+printf '%s\n' '把阅读灯调到六成，壁灯保持原样' | \
+  python -B scripts/home_base_room_service.py ask --directory "$PRIVATE/sock" \
+    --digest "$ROOM_PIN" --catalog-sha256 "$CATALOG_PIN"
+```
+
+核对 `plan.route`、`plan.steps` 和 `plan.preserve`。查询只返回应查的对象，`mentor` 只建议转交，所有结果均未执行、未预约、未发送到云端。`planner_ms` 包含本次规划与复核，不包含首次加载、客户端启动、网页或设备耗时。目录文件在规划前后均要与原摘要一致。若重新扫描后设备变动，请另存新目录并重新启动服务。服务不会监视扫描目录，也不会自动采用新设备。
+
 ### 只替换双灯复核模型
 
 如需对比新旧灯光复核模型，可从已核验的整屋包构造独立候选包。使用新的私有目录，不覆盖原包或在用服务。先独立核验新权重的训练来源，再从可信记录取得 `REVIEW_SHA`。输入 `REVIEWS` 是用原适配器回执封装的完整 21 模型文件。

@@ -51,6 +51,23 @@ def scan(tmp_path, monkeypatch):
     return app, root, src, dst, folder
 
 
+def test_single_room_service_freeze_matches_the_batch_without_text(scan, tmp_path):
+    import home_base_room_service as service
+
+    app, root, src, dst, _ = scan
+    app.prepare(root, 201, src, dst)
+    out = tmp_path / "room.json"
+    report = app.freeze(root, 201, out)
+    assert report == {"sha256": app.sha(out.read_bytes()), "devices": 13, "device_commands": 0}
+    expected = json.loads(dst.read_bytes().splitlines()[0])
+    del expected["text"]
+    assert service.catalog(out, report["sha256"]) == expected
+    with pytest.raises(FileExistsError):
+        app.freeze(root, 201, out)
+    with pytest.raises(ValueError, match="separate_private_destination_required"):
+        app.freeze(root, 201, root / "catalog.json")
+
+
 @pytest.mark.parametrize("fault", ["gateway", "room", "duplicate", "normalized", "unbound", "none"])
 def test_only_explicit_local_scene_names_are_imported(scan, tmp_path, fault):
     app, root, src, dst, folder = scan
