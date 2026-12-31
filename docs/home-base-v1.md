@@ -515,6 +515,27 @@ result = compare(text)
 
 `planner_options` 是上节 `home_base_delay_local.build` 的关键字参数。本轮未加 `screens`。返回的 `source_binding` 指向原计划，`request_binding` 再绑定复核权重、训练设计、判断和最终方案。`scope_eligible` 只表示上游范围判断。只有 `review` 为 `once` 才能保留原有动作。若没有候选动作，标为 `not_applicable` 并跳过复核。按整份计划核对原话，单报动作丢失、反例误接和三种设备目录视图的成对差异。模型评分与 CPU 复核独立计时，后者只统计实际调用。
 
+#### 用同一次 9B 评分对比两版延时复核
+
+`semantic.paired` 接收两份独立的 `Review`。训练设计摘要和权重摘要都必须不同。两版各自读取原计划的副本，互不依赖。每条请求只调用一次原规划器。用以下方式在隔离环境里采集，原话、答案、设备映射和逐行回执均存放在 Git 外。
+
+```python
+from home_base_delay_audit import audit
+
+compare = semantic.paired(path, catalog_pin, reference=old, candidate=new, **planner_options)
+raw, left, right = compare(text)
+row = [index, sha(text.encode()), raw, question_count, left, right]
+# After recording the full batch and checking its digest against the capture log:
+summary = audit(
+    labels_path, labels_sha256, receipts_path, receipts_sha256,
+    reference=(old.pin, old.digest), candidate=(new.pin, new.digest),
+)
+```
+
+两份 JSONL 按同一顺序逐行对应。测试前冻结的每行标签只含 `text` 和 `expected`。一次预约的预期是完整的 `delay` 计划，反例用 `null`。回执每行如上，序号从零开始，`question_count` 由采集端记录本批实际评分题数。审核检查文件摘要、原话和序号、两版复核绑定、三种方案的一致关系以及禁止执行、预约和云端调用的标志。采集端需另行确认运行环境和源模型身份。这些检查无法单凭回执证明推理实际发生。
+
+统计采用登记显示名对应的完整计划。分别列出原规划器漏答、两版同时误拦、两版同时放过错误和两版分歧。只看分歧会漏掉共同的错误。换房间、换别名所得的多行结果还要按原句成组比较。报告中的 `unexpected_write` 指反例上产生了动作建议，实际没有创建预约或控制设备。
+
 #### 验证延时计划能否交给 MossWork 定时器
 
 以下演练只接收合成数据。在已固定摘要的本地试用程序里观察计划，用独立的预期答案逐项核对。只有核对通过的计划才会在一次性数据库里重新计时。试用程序本身仍只显示预览，用户不会收到定时任务。

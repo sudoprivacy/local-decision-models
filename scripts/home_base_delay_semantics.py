@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import random
 import re
+from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 from time import monotonic
@@ -196,20 +197,36 @@ SCHEMA = "home.delay.reviewed.v1"
 
 def build(path, catalog_pin, *, review, **options):
     """Score once with the pinned 9B. Only review proposals that survived binding."""
+    evaluate = _bind(path, catalog_pin, (review,), options)
+
+    def compare(text):
+        _, result = evaluate(text)
+        return result
+
+    return compare
+
+
+def paired(path, catalog_pin, *, reference, candidate, **options):
+    """Collect the source and two independent reviews of that exact forward."""
+    return _bind(path, catalog_pin, (reference, candidate), options)
+
+
+def _bind(path, catalog_pin, reviews, options):
     import home_base_delay_local as local
     import home_base_room_service as rooms
 
-    if type(review) is not Review:
+    if any(type(review) is not Review for review in reviews):
         raise ValueError("missing_semantic_review")
-    net = review.load()
+    if len(reviews) == 2 and (reviews[0].pin == reviews[1].pin or reviews[0].digest == reviews[1].digest):
+        raise ValueError("duplicate_semantic_review")
+    loaded = tuple((review, review.load()) for review in reviews)
     source = rooms.catalog(path, catalog_pin)
     names = rooms._registered_names(source)
     original = local.build(path, catalog_pin, **options)
 
-    def compare(text):
-        result = original(text)
+    def apply(text, result, review, net):
         prior = result["request_binding"]
-        plans = result["proposals"]
+        plans = deepcopy(result["proposals"])
         reason = "not_applicable"
         elapsed = 0.0
         if any(p["steps"] for p in plans.values()):
@@ -223,7 +240,6 @@ def build(path, catalog_pin, *, review, **options):
                 plans = {k: dict(route="decline", steps=[], preserve=[]) for k in plans}
             elapsed = (monotonic() - start) * 1000
         binding = sha(encoded([SCHEMA, prior, review.pin, review.digest, reason, plans]))
-        rooms._current(path, catalog_pin)
         # Eligibility described the upstream scope check. Keep it separate
         # from the final decision to avoid suggesting a vetoed plan survived.
         return dict(
@@ -240,5 +256,11 @@ def build(path, catalog_pin, *, review, **options):
             scheduled=False,
             cloud=False,
         )
+
+    def compare(text):
+        result = original(text)
+        results = tuple(apply(text, result, review, net) for review, net in loaded)
+        rooms._current(path, catalog_pin)
+        return (result, *results)
 
     return compare

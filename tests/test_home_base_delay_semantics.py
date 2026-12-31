@@ -72,8 +72,9 @@ def inputs(sem, room):
     return pairs, held, dict(seed=54, steps=2, size=4)
 
 
-def frozen(sem, room, tmp_path, *, pick=None):
+def frozen(sem, room, tmp_path, *, pick=None, seed=54):
     pairs, held, cfg = inputs(sem, room)
+    cfg["seed"] = seed
     net, chars = sem.fit(pairs, held=held, seconds=12, **cfg)
     if pick:
         with torch.no_grad():
@@ -83,7 +84,7 @@ def frozen(sem, room, tmp_path, *, pick=None):
                 net.output.bias[sem.CLASSES.index(pick)] = 1
     pin = sem.design(pairs, **cfg)
     b = sem.serialize(net, pin=pin, chars=chars)
-    path = tmp_path / "review.safetensors"
+    path = tmp_path / f"review-{seed}.safetensors"
     path.write_bytes(b)
     return sem.Review(path, sem.sha(b), pin, chars), net
 
