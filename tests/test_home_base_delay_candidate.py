@@ -102,3 +102,43 @@ def test_refuse_foreign_or_corrupt_models_before_scoring(candidate, change):
     with pytest.raises(ValueError):
         trial.build(**opts)
     assert not calls
+
+
+@pytest.mark.parametrize(
+    "target,held,expected",
+    [
+        (1, 3, "delay_on"),
+        (2, 3, "delay_off"),
+        (None, 3, None),
+        (3, 1, None),
+        (1, 2, None),
+        (1, None, None),
+        (4, 3, None),
+    ],
+)
+def test_same_forward_requires_one_power_and_explicit_preservation(candidate, target, held, expected):
+    trial, opts, calls = candidate
+    score = opts["score"]
+
+    def choose(batch):
+        probs, ms = score(batch)
+        for values, key in zip(probs[1:-1], (target, held), strict=True):
+            values[:] = [float(i == key) for i in range(len(values))]
+            if key is None:
+                values[1:3] = [0.5, 0.5]
+        return probs, ms
+
+    compare = trial.build(**(opts | {"score": choose}))
+    out = compare("等十秒开色温灯1，色温灯2保持", paired=True)
+    assert calls == [4]
+    assert out["readout"]["steps"] == [dict(device="窗灯", operation="delay_off", seconds=10)]
+    assert out["readout"]["request_binding"] != out["device"]["request_binding"]
+    reply = out["device"]
+    assert not any(reply[k] for k in ("executed", "scheduled", "cloud"))
+    assert reply["steps"] == (
+        [] if expected is None else [dict(device="窗灯", operation=expected, seconds=10)]
+    )
+    assert reply["preserve"] == ([] if expected is None else ["圆灯"])
+    with pytest.raises(ValueError, match="invalid_comparison"):
+        compare("等十秒开窗灯，圆灯不动", paired="device")
+    assert calls == [4]

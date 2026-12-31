@@ -267,7 +267,7 @@ def seconds(room, text):
     return value if 1 <= value <= 86400 else None
 
 
-def advice(room, text, vote, *, registered_rooms, target_rule="agree"):
+def advice(room, text, vote, *, registered_rooms, target_rule="agree", member_actions=None):
     """Offline typed proposal only. Never convert an incomplete delay to immediate power."""
     from ldm.home_base_scope import target_conflict
     from ldm.mentor.privacy import Plan, Step
@@ -284,6 +284,17 @@ def advice(room, text, vote, *, registered_rooms, target_rule="agree"):
     if choice is None or amount is None:
         return None
     index, op = choice
+    # Paired diagnostic only. Read the original model's per-device answers
+    # from this same batch. Never infer a direction from a tied answer, or
+    # drop a second action to make it fit a one-step proposal.
+    if member_actions is not None:
+        if type(member_actions) is not tuple or len(member_actions) != len(names):
+            raise ValueError("wrong_member_count")
+        if member_actions[index] not in ("on", "off") or any(
+            action != "preserve" for i, action in enumerate(member_actions) if i != index
+        ):
+            return None
+        op = member_actions[index]
     target = names[index]
     held = tuple(n for n in names if n != target)
     check = home.Decision("write", ((target, op),), held)

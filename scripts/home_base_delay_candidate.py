@@ -55,7 +55,9 @@ def build(path, catalog_pin, *, directory, release_pin, parent, training, face, 
     source = rooms.catalog(path, catalog_pin)
     registry = rooms._registered_names(source)
 
-    def compare(text):
+    def compare(text, *, paired=False):
+        if type(paired) is not bool:
+            raise ValueError("invalid_comparison")
         home._text(text, 300)
         rooms._current(path, catalog_pin)
         record, reverse = rooms._view(source, text, registry)
@@ -64,7 +66,21 @@ def build(path, catalog_pin, *, directory, release_pin, parent, training, face, 
         )
         frame, raw = roles.collect(room, text, head, score)
         (vote,) = roles.predict(models, [frame], **config)
-        decision = roles.advice(room, text, vote, registered_rooms=tuple(record["registered_rooms"]))
+        registered = tuple(record["registered_rooms"])
+        binding = [release_pin, catalog_pin, frame.binding, raw["h"]]
+        base = roles.advice(room, text, vote, registered_rooms=registered)
+        result = receipt(base, reverse, binding, raw["ms"])
+        if paired:
+            actions = tuple(code for code, _ in raw["votes"][1:-1])
+            alternate = roles.advice(room, text, vote, registered_rooms=registered, member_actions=actions)
+            result = {
+                "readout": result,
+                "device": receipt(alternate, reverse, [*binding, "device-v1"], raw["ms"]),
+            }
+        rooms._current(path, catalog_pin)
+        return result
+
+    def receipt(decision, reverse, binding, ms):
         steps = []
         preserve = []
         if decision is not None:
@@ -75,7 +91,6 @@ def build(path, catalog_pin, *, directory, release_pin, parent, training, face, 
             preserve = [reverse.get(name, name) for name in decision.preserve]
             if steps[0]["device"] in preserve:
                 raise ValueError("conflicting_delay_targets")
-        rooms._current(path, catalog_pin)
         return dict(
             schema=roles.VERSION,
             mode="advice",
@@ -85,8 +100,8 @@ def build(path, catalog_pin, *, directory, release_pin, parent, training, face, 
             steps=steps,
             preserve=preserve,
             route="delay" if steps else "decline",
-            request_binding=sha(encoded([release_pin, catalog_pin, frame.binding, raw["h"]])),
-            inference_ms=raw["ms"],
+            request_binding=sha(encoded(binding)),
+            inference_ms=ms,
         )
 
     return compare

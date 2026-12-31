@@ -188,6 +188,21 @@ def test_namespace_and_room_boundaries(roles):
     assert roles.seconds(ROOM, "灯带220秒开，窗灯保持") is None
 
 
+def test_paired_device_answers_cannot_enable_a_rejected_delay(roles):
+    text = "等十五秒开窗灯"
+    f = capture(roles, text)
+    choice = roles.Votes(f.binding, 1.0, -1.0, None, ())
+
+    def compare(vote, actions):
+        return roles.advice(ROOM, text, vote, registered_rooms=SITE, member_actions=actions)
+
+    assert compare(choice, ("on",)).steps == (Step("窗灯", "delay_on", 15),)
+    assert compare(replace(choice, eligible=-1.0), ("on",)) is None
+    assert compare(choice, (None,)) is None
+    with pytest.raises(ValueError, match="wrong_member_count"):
+        compare(choice, ("on", "preserve"))
+
+
 def examples(roles):
     rows = []
     labels = []
