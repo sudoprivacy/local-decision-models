@@ -86,7 +86,7 @@ def evaluate_complete(
     return _evaluate(text, score, complete, roles, check_coverage=True)
 
 
-def _evaluate(text, score, complete, roles, *, check_coverage):
+def _evaluate(text, score, complete, roles, *, check_coverage, speech_check=None):
     names = [k for k in nine_wire.LAMPS if k in text]
     if len(names) != 2:
         raise ValueError("expected_named_pair")
@@ -101,7 +101,11 @@ def _evaluate(text, score, complete, roles, *, check_coverage):
         # each other's votes. Order must be assessed before collapsing the
         # instruction into a dictionary (which cannot represent a sequence).
         with ThreadPoolExecutor(max_workers=6 if check_coverage else 4) as pool:
-            purpose = pool.submit(_purpose, text, score)
+            purpose = (
+                pool.submit(_purpose, text, score)
+                if speech_check is None
+                else pool.submit(speech_check, text)
+            )
             direct = pool.submit(pair_coverage.direct_speech, text, complete) if check_coverage else None
             place = pool.submit(place_check, text, nine_wire.LAMPS, complete)
             parallel = pool.submit(_parallel, text, complete)
@@ -112,7 +116,7 @@ def _evaluate(text, score, complete, roles, *, check_coverage):
             )
             if not place.result():
                 return {"source": SOURCE, "reason": "location"}
-            if not purpose.result() or (direct is not None and not direct.result()):
+            if purpose.result() is not True or (direct is not None and not direct.result()):
                 return {"source": SOURCE, "reason": "not_immediate"}
             if len(raw["涉及设备"]) != 2 or set(raw["涉及设备"]) != set(names):
                 return {"source": SOURCE, "reason": "scope"}

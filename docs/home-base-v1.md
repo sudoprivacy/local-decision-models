@@ -226,6 +226,45 @@ scores = layers.margins(models, test, kit=kit_sha256)
 
 特征形状为 `[行数, 3, 3, 隐藏宽度]`，保留在私有目录。单线程、低优先级拟合九个配对线性分类器，不更新 9B。先在层内取三项分数的中位数，再跨层取中位数。严格大于零才算即时请求。分开统计漏判、误判为即时、修正和新引入的错误。联合对照按同一原话匹配 30B 的语气和时序结果，三者必须同时同意。不要把三项同意记作完整计划正确，也不要把成组的换名题当成独立用户。实际控制仍需单独验收目标、保护项、下发、读回和恢复。
 
+#### 把三层判断接到模拟员工请求
+
+一次试验只更换双灯复核中的“是否要求立即操作”这一项。第一份整屋计划、30B 的独立判断、二次采样和计划复查保持原流程。独立评审只看原话，收不到第一份计划。三层特征来自一次额外的 9B 前向计算，与首份计划共用已加载的模型，不复用首份计划的答案。
+
+在 Linux 的隔离评测进程中使用上面的整屋模型包和四灯合成目录。核对目录、包和读出权重的独立 SHA-256。读出文件用 safetensors 保存，元数据包含 `kit` 和 `version`，分别为整屋包摘要和 `home_base_speech_layers.VERSION`。每个层和位置保存双精度的 `center`、`weight`、`intercept`。不要改动包内固定摘要的加载器。仅把所有者可访问的套接字目录同时交给模型进程和同一用户的实验进程。
+
+```python
+# 模型进程，先设置单线程、低优先级和资源上限。
+import home_base_speech_runtime as runtime
+
+runtime.serve(
+    directory, model, bundle, kit_pin, catalog, catalog_pin, weights, weights_pin,
+    seconds=920, requests=240,
+)
+```
+
+在用 `--contrast-keep-review` 构建的独立复核包中导入 `mentor.keep_review`。待服务就绪后，把下面两个回调交给 `exercise`。一次只处理一条模拟请求。评审、模型和驱动之间只使用受控的私有通信，员工网页不能指定回调。
+
+```python
+import home_base_room_service as room
+import home_base_speech_wire as speech
+from mentor import keep_review
+
+pin = speech.key(kit_pin, catalog_pin, weights_pin)
+path = directory / (pin[:24] + ".sock")
+
+def room_pipe(packet):
+    return room.unpack(packet, speech.wire.exchange(path, packet))
+
+def review_pipe(request):
+    def check(text):
+        query = speech.packet(text, pin)
+        return speech.checked(query, speech.wire.exchange(path, query), pin)
+
+    return keep_review.study_speech(request, speech_check=check)
+```
+
+每条请求使用新的编号。未触发第二次规划时，另发一份新编号的相同原话检查稳定性，排除在该条请求的耗时之外。复核不通过时不能把第二次规划变成重试。分别统计错误写入建议、拦截、实际发包、已到位、完整通过和新出现的漏判。用 `home_base_keep_outcome.grade` 核对冻结的预期。保留模拟网关完整的恢复检查。前后两批在不同时段运行时，分列模型服务内耗时和跨机等待，不能把总耗时差都归因于推理。
+
 ### 在 MossWork 的「住宅方案试用」预览整屋计划
 
 为隔离试用环境单独构建宿主程序，沿用原来的 `mentor-office-preview` 插件。新开关只改变合成试用请求的处理方式。既有员工、对话、定时任务隔离、模型双凭据核验和非试用请求的入口保持原样。默认构建不启用整屋试用。没有安装插件或已认证的模型宿主时，单独运行下列命令不会发布网页。

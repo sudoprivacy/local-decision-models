@@ -294,15 +294,26 @@ def _canonical(plan, reverse):
 
 
 def handler(key, path, catalog_pin, propose, *, registered_names=False, lamp_sets=False):
+    answer = responder(
+        key, path, catalog_pin, propose, registered_names=registered_names, lamp_sets=lamp_sets
+    )
+
+    def handle(conn):
+        wire.check_peer(conn)
+        conn.settimeout(2)
+        wire.send(conn, answer(wire.receive(conn)))
+
+    return handle
+
+
+def responder(key, path, catalog_pin, propose, *, registered_names=False, lamp_sets=False):
+    """Validate and answer one request, independently of its enclosing local transport."""
     from home_base_room_cli import _checked
 
     source = catalog(path, catalog_pin)
     registry = _registered_names(source) if registered_names else None
 
-    def handle(conn):
-        wire.check_peer(conn)
-        conn.settimeout(2)
-        request = wire.receive(conn)
+    def respond(request):
         _validate(request, key, lamp_sets=lamp_sets)
         _current(path, catalog_pin)
         start = monotonic_ns()
@@ -327,9 +338,9 @@ def handler(key, path, catalog_pin, propose, *, registered_names=False, lamp_set
         )
         if lamp_sets:
             answer["scope_batches"] = scopes
-        wire.send(conn, unpack(request, answer))
+        return unpack(request, answer)
 
-    return handle
+    return respond
 
 
 def serve(

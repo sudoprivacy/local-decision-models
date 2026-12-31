@@ -222,6 +222,10 @@ def pair_opinion(data):
     """Pair diagnostics never carry an executable vote, even when both roles agree."""
     from .pair_review import evaluate_complete
 
+    return _pair_opinion(data, evaluate_complete)
+
+
+def _pair_opinion(data, evaluate_complete):
     start = perf_counter()
     if type(data) is not dict or data.get("pair_only") is not True:
         raise ValueError("missing_pair_mode")

@@ -103,12 +103,36 @@ def checked(data, reply):
 
 
 def evaluate(data):
+    return _evaluate(data, native_power.pair_opinion)
+
+
+def study_speech(data, *, speech_check):
+    """Isolated comparison only. The installed stream cannot select this reviewer."""
+    from . import pair_review
+
+    if not callable(speech_check):
+        raise ValueError("missing_speech_check")
+
+    def check(text):
+        return pair_review._evaluate(
+            text,
+            None,
+            local_teacher._complete,
+            local_teacher.suggest,
+            check_coverage=True,
+            speech_check=speech_check,
+        )
+
+    return _evaluate(data, lambda req: native_power._pair_opinion(req, check))
+
+
+def _evaluate(data, pair_check):
     start = perf_counter()
     request = _request(data)
     binding = native_power._binding(data)
     with ThreadPoolExecutor(max_workers=1) as pool:
         blind = pool.submit(native_power._blind, request["text"])
-        pair = native_power.pair_opinion(request)
+        pair = pair_check(request)
         vote = blind.result()
     reply = dict(
         schema=SCHEMA,
