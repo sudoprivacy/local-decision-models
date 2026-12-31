@@ -63,6 +63,7 @@ def project_session(
     now,
     registered_names=False,
     lamp_sets=False,
+    room_options=False,
 ):
     """Test one session reply against an independent observation. Never dispatch it.
 
@@ -71,7 +72,15 @@ def project_session(
     The session digest checks correspondence, not provenance or user authority.
     """
     catalog, plan = session_advice(
-        request, answer, text, source, catalog_pin, kit_pin, registered_names, lamp_sets
+        request,
+        answer,
+        text,
+        source,
+        catalog_pin,
+        kit_pin,
+        registered_names,
+        lamp_sets,
+        room_options=room_options,
     )
     if lamp_sets and answer["scope_batches"]:
         return None
@@ -79,11 +88,22 @@ def project_session(
     return project(dict(record=record, plan=plan), text, observation, room=room, now=now)
 
 
-def session_advice(request, answer, text, source, catalog_pin, kit_pin, registered_names, lamp_sets):
+def session_advice(
+    request, answer, text, source, catalog_pin, kit_pin, registered_names, lamp_sets, *, room_options=False
+):
     """Check the session and the caller's unmodified utterance before any adapter selects a shape."""
     import home_base_room_service as service
 
-    key = service.session_key(kit_pin, catalog_pin, registered_names=registered_names, lamp_sets=lamp_sets)
+    # Only caller-owned configuration selects a protocol. Never infer it from the packet.
+    if any(type(x) is not bool for x in (registered_names, lamp_sets, room_options)):
+        raise ValueError("invalid_session_options")
+    key = service.session_key(
+        kit_pin,
+        catalog_pin,
+        registered_names=registered_names,
+        lamp_sets=lamp_sets,
+        room_options=room_options,
+    )
     service._validate(request, key, lamp_sets=lamp_sets)
     plan = service.unpack(request, answer)["plan"]
     if text != request["text"]:
@@ -209,7 +229,13 @@ def project(case, text, observation, *, room, now):
         raise ValueError("invalid_latency")
     catalog = observed_catalog(record, observation, now)
     step = plan["steps"][0]
-    label, product, _ = catalog[step["device"]]
+    target = step["device"]
+    if step["operation"] == "run" and target in record.get("registered_scenes", ()):
+        # A scene is a logical action. This adapter accepts one physical change only.
+        return None
+    if target not in catalog:
+        raise ValueError("unknown_target")
+    label, product, _ = catalog[target]
     (row,) = (d for d in observation["devices"] if d["label"] == label)
     if row.get("online") is not True:
         return None

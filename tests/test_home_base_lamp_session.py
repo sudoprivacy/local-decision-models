@@ -61,7 +61,7 @@ def sample(monkeypatch, tmp_path):
             nodes[d["display_name"]] = d
     data["devices"].reverse()
 
-    def run(text, steps, keep=(), *, route="write", scoped=0, bad=None, **overrides):
+    def run(text, steps, keep=(), *, route="write", scoped=0, bad=None, packet_options=False, **overrides):
         options = dict(
             source=path,
             catalog_pin=pin,
@@ -71,7 +71,9 @@ def sample(monkeypatch, tmp_path):
             room=doc["room"],
             now=NOW,
         )
-        req = service.packet("a" * 64, pin, text, registered_names=True, lamp_sets=True)
+        req = service.packet(
+            "a" * 64, pin, text, registered_names=True, lamp_sets=True, room_options=packet_options
+        )
         plan = dict(
             schema="home.turn.experiment.v1",
             mode="advice",
@@ -105,6 +107,19 @@ def sample(monkeypatch, tmp_path):
 
 def step(name, operation, **options):
     return dict(device=name, operation=operation, **options)
+
+
+def test_room_options_are_bound_in_named_lamp_projection(sample):
+    run, _, _ = sample
+    args = ("关掉灯1，吧台灯保持原样", [step("阅读灯", "off")], ["吧台灯"])
+    with pytest.raises(ValueError):
+        run(*args, packet_options=True)
+    accepted = run(*args, packet_options=True, room_options=True)
+    assert accepted.status == "proposed" and accepted.preserve == ("吧台灯",)
+    assert accepted.changes[0].label == "灯1" and accepted.changes[0].value is False
+    with pytest.raises(ValueError):
+        run(*args, room_options=True)
+    assert run(*args, packet_options=True, room_options=True, scoped=1).status == "unresolved_scope"
 
 
 def test_preserve_and_already_there(sample):

@@ -97,10 +97,19 @@ def project(
     now,
     registered_names=False,
     lamp_sets=False,
+    room_options=False,
 ):
     """Return every named goal (including satisfied goals), or no usable subset."""
     doc, plan = office.session_advice(
-        request, answer, text, source, catalog_pin, kit_pin, registered_names, lamp_sets
+        request,
+        answer,
+        text,
+        source,
+        catalog_pin,
+        kit_pin,
+        registered_names,
+        lamp_sets,
+        room_options=room_options,
     )
     if doc["room"] != room:
         raise ValueError("different_request")

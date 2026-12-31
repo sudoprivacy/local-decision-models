@@ -128,6 +128,15 @@ def test_grounded_lamp(adapter, bad):
     assert project(adapter, (case, data)) is None
 
 
+def test_registered_scene_is_not_a_physical_endpoint(adapter):
+    case, data = fixture(device="晚间阅读", operation="run")
+    case["record"].update(registered_scenes=["晚间阅读"], text="现在执行晚间阅读")
+    assert project(adapter, (case, data)) is None
+    case["record"]["registered_scenes"] = []
+    with pytest.raises(ValueError, match="unknown_target"):
+        project(adapter, (case, data))
+
+
 def test_channel_numbers_are_not_truth_values(adapter):
     case, data = fixture(8, device="开关面板1", operation="close", channel=2)
     state = data["devices"][1]["state"]
@@ -153,8 +162,8 @@ def test_position_requires_calibrated_idle_motor(adapter):
     assert project(adapter, (case, data)) is None
 
 
-@pytest.mark.parametrize("registered", [False, True])
-def test_projection_requires_the_original_turn_and_pins(adapter, tmp_path, registered):
+@pytest.mark.parametrize("registered,options", [(False, False), (True, False), (True, True)])
+def test_projection_requires_the_original_turn_and_pins(adapter, tmp_path, registered, options):
     import home_base_room_service as service
 
     case, data = fixture()
@@ -165,22 +174,27 @@ def test_projection_requires_the_original_turn_and_pins(adapter, tmp_path, regis
     source = tmp_path / "room.json"
     source.write_bytes(service.encoded(doc))
     pin = service.sha(source.read_bytes())
-    packet = service.packet("a" * 64, pin, text, registered_names=registered)
+    packet = service.packet(
+        "a" * 64, pin, text, registered_names=registered, lamp_sets=options, room_options=options
+    )
     plan = dict(case["plan"], schema="home.turn.experiment.v1", request_binding="3" * 64)
     reply = dict(
-        schema=service.SCHEMA,
+        schema=packet["schema"],
         plan=plan,
         cloud=False,
         scheduled=False,
         batches=1,
         planner_ms=84,
-        binding=service.wire.digest([packet, plan, 84, 1]),
+        binding=service.wire.digest([packet, plan, 84, 1] + ([0] if options else [])),
     )
+    if options:
+        reply["scope_batches"] = 0
     selection = dict(
         source=source,
         catalog_pin=pin,
         kit_pin="a" * 64,
         registered_names=registered,
+        lamp_sets=options,
         room=doc["room"],
         now=NOW,
     )
@@ -188,8 +202,15 @@ def test_projection_requires_the_original_turn_and_pins(adapter, tmp_path, regis
     def check(request=packet, answer=reply, message=text, **changes):
         return adapter.project_session(request, answer, message, data, **(selection | changes))
 
+    if options:
+        with pytest.raises(ValueError):
+            check()
+        selection["room_options"] = True
     change = check()
     assert change["target"] == "灯1" and change["room_brightness"]["goal"] == 50
+    for flag in ("registered_names", "lamp_sets", "room_options"):
+        with pytest.raises(ValueError, match="invalid_session_options"):
+            check(**{flag: int(selection.get(flag, False))})
     for mismatch in [
         dict(request=dict(packet, id="1" * 32)),
         dict(answer=dict(reply, planner_ms=0)),
@@ -197,6 +218,7 @@ def test_projection_requires_the_original_turn_and_pins(adapter, tmp_path, regis
         dict(kit_pin="e" * 64),
         dict(catalog_pin="f" * 64),
         dict(registered_names=not registered),
+        dict(room_options=not options),
         dict(room="隔壁"),
         dict(now=NOW + timedelta(seconds=6)),
     ]:
