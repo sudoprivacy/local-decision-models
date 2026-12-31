@@ -133,6 +133,47 @@ def test_location_variant_cannot_bundle_other_changes(prepared, pair, tmp_path):
     kit.verify(model, root, pin)
 
 
+def test_paired_location_variant_is_an_exclusive_panel(prepared, pair, tmp_path):
+    import home_base_room_variant as variant
+
+    kit, model, root, parent, checks = package(prepared, pair)
+    pin = kit.seal(model, root, parent, checks)
+    src = _weight_path(root)
+    path = tmp_path / "paired.safetensors"
+    out = tmp_path / "paired"
+    members = ("paired_place_0", "paired_place_1", "paired_place_2")
+
+    def derive(**kwargs):
+        return variant.derive(model, root, pin, path, kit.sha(path.read_bytes()), out, **kwargs)
+
+    for changes in (
+        (),
+        members[:1],
+        members[1:],
+        (*members, "power"),
+        (*members, "original_place_2"),
+        (*members, "channel_direction"),
+    ):
+        _change(src, path, *changes)
+        with pytest.raises(ValueError, match="expected_full_paired_location_panel"):
+            derive(paired_location_panel=True)
+        assert not out.exists()
+    _change(src, path, *members)
+    with pytest.raises(ValueError, match="lamp_reviewer_changes"):
+        derive()
+    with pytest.raises(ValueError, match="invalid_location_variant"):
+        derive(paired_location_panel=True, place_index=0)
+    with pytest.raises(ValueError, match="invalid_location_variant"):
+        derive(paired_location_panel=1)
+    assert not out.exists()
+    result = derive(paired_location_panel=True)
+    assert result["changed"] == list(members)
+    assert result["source"] == pin and result["mode"] == "advice" and result["device_commands"] == 0
+    assert _weight_path(out).read_bytes() == path.read_bytes()
+    kit.verify(model, out, result["digest"])
+    kit.verify(model, root, pin)
+
+
 def test_source_changed_before_copy_has_no_seal(prepared, pair, tmp_path, monkeypatch):
     import home_base_room_variant as variant
 

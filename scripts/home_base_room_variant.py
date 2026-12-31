@@ -1,4 +1,4 @@
-"""Derive an offline kit changing either lamp reviewers or one location reviewer."""
+"""Derive an offline kit with a single, explicitly scoped reviewer change."""
 
 from __future__ import annotations
 
@@ -29,12 +29,17 @@ def _read(path, pin):
     return raw
 
 
-def _changed(before, after, *, place_index=None):
+def _changed(before, after, *, place_index=None, paired_location_panel=False):
+    if type(paired_location_panel) is not bool or (paired_location_panel and place_index is not None):
+        raise ValueError("invalid_location_variant")
     a, b = load(before), load(after)
     if a.keys() != b.keys():
         raise ValueError("different_review_inventory")
     changes = {k.split(".")[0] for k in a if not torch.equal(a[k], b[k])}
-    if place_index is not None:
+    if paired_location_panel:
+        if changes != {f"paired_place_{i}" for i in range(3)}:
+            raise ValueError("expected_full_paired_location_panel")
+    elif place_index is not None:
         if type(place_index) is not int or place_index not in range(3):
             raise ValueError("invalid_location_reviewer")
         if changes != {f"original_place_{place_index}"}:
@@ -67,7 +72,9 @@ def _members(root, names, entries, factory):
     )
 
 
-def derive(model, bundle, pin, reviews, reviews_sha256, output, *, place_index=None):
+def derive(
+    model, bundle, pin, reviews, reviews_sha256, output, *, place_index=None, paired_location_panel=False
+):
     """Check every parent digest before copying. Never train or open a gateway."""
     private_path(output)
     private_path(reviews)
@@ -90,7 +97,7 @@ def derive(model, bundle, pin, reviews, reviews_sha256, output, *, place_index=N
     inventory = json.loads(_read(core / "kit.json", meta["core"]))
     receipt = json.loads(_read(core / "receipt.json", inventory["files"]["receipt.json"]))
     raw, _ = planner._reviews(reviews, reviews_sha256, receipt)
-    changes = _changed(previous, raw, place_index=place_index)
+    changes = _changed(previous, raw, place_index=place_index, paired_location_panel=paired_location_panel)
 
     output.mkdir(mode=0o700)
     inner = output / "request"
@@ -128,8 +135,14 @@ def main():
         parser.add_argument("--" + key, required=True, type=Path)
     parser.add_argument("--digest", required=True, dest="pin")
     parser.add_argument("--reviews-sha256", required=True)
-    parser.add_argument(
+    location = parser.add_mutually_exclusive_group()
+    location.add_argument(
         "--place-index", type=int, choices=range(3), help="Change only this location reviewer."
+    )
+    location.add_argument(
+        "--paired-location-panel",
+        action="store_true",
+        help="Change all three paired location reviewers together and nothing else.",
     )
     options = vars(parser.parse_args())
     torch.set_num_threads(1)
