@@ -50,6 +50,7 @@ def build(
     stability_study=False,
     state_study=False,
     keep_review=False,
+    compact_keep_review=False,
     office_preview=False,
     preview_state_study=False,
     preview_level_study=False,
@@ -66,6 +67,7 @@ def build(
         stability_study,
         state_study,
         keep_review,
+        compact_keep_review,
         office_preview,
         preview_state_study,
         preview_level_study,
@@ -102,9 +104,11 @@ def build(
         if set(changes) != {"PROMPT", "SPEECH", "OTHER_LAMP"}:
             raise ValueError("invalid_study_fields")
     files = {"__main__.py": ENTRY}
-    if keep_review:
+    if keep_review or compact_keep_review:
         files["__main__.py"] = ENTRY.replace(b"mentor.native_power", b"mentor.keep_review")
         files["mentor/keep_review.py"] = (base / "keep_review.py").read_text(encoding="utf8").encode()
+    if compact_keep_review:
+        files["mentor/compact_pair.py"] = (base / "compact_pair.py").read_text(encoding="utf8").encode()
     context_preview = office_context_preview or office_overlap_preview or office_extent_preview
     joint_preview = office_joint_preview or context_preview
     level_preview = preview_level_study or joint_preview
@@ -172,11 +176,12 @@ def build(
         files["mentor/pair_state.py"] = (base / "pair_state.py").read_text(encoding="utf8").encode("utf8")
     for name in FILES:
         src = (base / f"{name}.py").read_text(encoding="utf8")
-        if state_study and name == "native_power":
+        if (state_study or compact_keep_review) and name == "native_power":
             original = "from .pair_review import evaluate_complete"
             if src.count(original) != 1:
                 raise ValueError("missing_pair_entry")
-            src = src.replace(original, "from .pair_state import evaluate_complete")
+            reviewer = "compact_pair" if compact_keep_review else "pair_state"
+            src = src.replace(original, f"from .{reviewer} import evaluate_complete")
         if name == "pair_coverage":
             for field, text in changes.items():
                 src = _study_source(src, field, text)
@@ -242,6 +247,11 @@ if __name__ == "__main__":
         "--office-room-preview",
         metavar="ROOM_KIT_SHA256",
         help="Preview complete synthetic room plans through a pinned same-user local worker",
+    )
+    study.add_argument(
+        "--compact-keep-review",
+        action="store_true",
+        help="Compare explicit short per-lamp labels in the isolated power-and-preservation worker",
     )
     study.add_argument(
         "--keep-review",
