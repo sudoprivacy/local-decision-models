@@ -180,6 +180,24 @@ python -B scripts/build_mentor_native.py --compact-keep-review "$PRIVATE/compact
 
 两组共用同一份目录、原话、初态和预期，每条轮换哪一版先运行。分别记录首份计划、两路复核意见、模拟网关实际写包、四灯独立读回和恢复结果。用预先登记的目标和初态判断是否需要动作。两版都得到正确结果的变更才可用于变更耗时对照。另列漏答、误操作、仅靠执行器拦住的错误建议，以及只在一版出现的意见差异。独立复核有波动时，单次对照不足以归因于格式变化。
 
+#### 单独验证“在下令还是在描述”和“是否有先后要求”
+
+另一组实验保留完整的逐灯回答，只改两道已有的复核题。用 `python -B scripts/build_mentor_native.py --intent-keep-review "$PRIVATE/intent.pyz"` 单独打包，不能与短格式混用。核对与 `--keep-review` 对照包的内容差异只涉及 `pair_coverage.py` 和 `pair_review.py`。模型接收原话，先区分引用咨询、取消、状态陈述和委托。只有委托才能通过这一项。独立的时序题同时检查是否需要等待或依次执行。这两项都不决定设备或开关方向。简短口令仍有漏答，这个版本仅用于对照。
+
+先固定每条测试的目标、保护对象、初态和应当走的路径。模型不得看到预期答案。在测试驱动核对模型请求、独立意见、网关回执、四灯读回和恢复后，将同一笔记录交给 `home_base_keep_outcome.grade`。它不会重新访问模型或设备。
+
+```python
+from home_base_keep_outcome import grade
+
+result = grade(
+    plan, opinion, trial, prior=initial_power, change=(target, requested_power), keep=other
+)
+```
+
+- `plan` 是第一份整屋计划，`opinion` 是 `keep_review.checked` 的结果或空值，`trial` 是上文 `exercise` 的返回值。只根据目标与初态确定是否需要发令，不能根据测试句式的分组名决定。
+- 对于不应立即操作的样本，使用 `change=None, keep=None` 并预先指定 `routes={"stop"}` 或 `routes={"mentor"}`。只有明确只测不立即操作时，才允许两者择一。转交建议不代表预约成功。
+- 分开统计 `wrong_proposal`、`wrong_agreement` 和 `outcome`。错误写计划通过语义复核，即使被执行器拦住，也要报告。对已经满足的请求，须有一致的操作意见、明确的已到位答复和零写入。只有 `complete` 同时要求计划与结果都符合预期。
+
 ### 在 MossWork 的「住宅方案试用」预览整屋计划
 
 为隔离试用环境单独构建宿主程序，沿用原来的 `mentor-office-preview` 插件。新开关只改变合成试用请求的处理方式。既有员工、对话、定时任务隔离、模型双凭据核验和非试用请求的入口保持原样。默认构建不启用整屋试用。没有安装插件或已认证的模型宿主时，单独运行下列命令不会发布网页。
