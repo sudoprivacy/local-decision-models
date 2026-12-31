@@ -492,6 +492,29 @@ python -B scripts/home_base_delay_session.py serve "${pins[@]}" --digest "$RELEA
 
 增加复核前，每条请求同批问 3、4 或 6 题。开启后改为 6、7 或 9 题。输出的 `checks` 分别记录适用范围、整句复核和频次判断，三者全部通过后才检查具体设备操作。增加问题会改变批次长度，可能影响原有判断。比较时用相同请求逐条核对原有判断和最终计划，再分别统计新拦下的误建议和损失的正确方案。
 
+#### 在本地复核一份延时建议
+
+`scripts/home_base_delay_semantics.py` 是另一种离线复核方式。先让 9B 正常生成三种候选。只有至少一份候选包含动作，才在 CPU 上用双向 GRU 判断整句要求。它只看登记设备的提及次序、时长所在位置和剩余文字。设备名称换成甲灯、乙灯，同一盏灯被多次点名时沿用同一个代号。唯一且能换算成秒的时长用一个数字标记表示。句子中的前后关系、否定和条件保留。原话、设备和实际秒数仍由原规划器核验。
+
+训练样本由三项组成，分别为一次延时开关的编码、改变要求后的编码和反例类别。用 `encode(room, text)` 生成编码，按编码排除与留出集重复的训练样本。反例分为灯具功能、其他时间要求、重复执行和其他意图。不能绑定唯一时长的样本单独统计。固定训练集和参数后，在受限的单线程进程中训练，权重、词表和原始回执只保留在私有目录。
+
+```python
+import home_base_delay_semantics as semantic
+from home_base_prepare import sha
+
+config = dict(seed=879, steps=820, size=48)
+pin = semantic.design(samples, **config)
+net, chars = semantic.fit(samples, held=held, seconds=108, **config)
+artifact = semantic.serialize(net, pin=pin, chars=chars)
+with private_file.open("xb") as stream:
+    stream.write(artifact)
+review = semantic.Review(private_file, sha(artifact), pin, chars)
+compare = semantic.build(path, catalog_pin, review=review, **planner_options)
+result = compare(text)
+```
+
+`planner_options` 是上节 `home_base_delay_local.build` 的关键字参数。本轮未加 `screens`。返回的 `source_binding` 指向原计划，`request_binding` 再绑定复核权重、训练设计、判断和最终方案。`scope_eligible` 只表示上游范围判断。只有 `review` 为 `once` 才能保留原有动作。若没有候选动作，标为 `not_applicable` 并跳过复核。按整份计划核对原话，单报动作丢失、反例误接和三种设备目录视图的成对差异。模型评分与 CPU 复核独立计时，后者只统计实际调用。
+
 #### 验证延时计划能否交给 MossWork 定时器
 
 以下演练只接收合成数据。在已固定摘要的本地试用程序里观察计划，用独立的预期答案逐项核对。只有核对通过的计划才会在一次性数据库里重新计时。试用程序本身仍只显示预览，用户不会收到定时任务。

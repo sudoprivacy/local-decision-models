@@ -137,7 +137,16 @@ def test_pair_evidence_is_bound_before_fitting(api, failure):
 
 
 def setup_replay(
-    api, tmp_path, source, *, face="dual", error=None, positive=True, choices=(1, 3, 1, 3), screens=None
+    api,
+    tmp_path,
+    source,
+    *,
+    face="dual",
+    error=None,
+    positive=True,
+    choices=(1, 3, 1, 3),
+    screens=None,
+    builder=None,
 ):
     x, model, conf = fit(api, face, True)
     path = tmp_path / "catalog"
@@ -198,7 +207,7 @@ def setup_replay(
             context["training"],
             "8" * 64 if error == "wrong_update" else context["update"],
         )
-    compare = api.build(
+    compare = (builder or api.build)(
         path,
         api.sha(path.read_bytes()),
         weights=weights,

@@ -43,8 +43,15 @@ def _local_amount_text(text, lamps=LAMPS):
         return text
     before, after = text[: match.start()], text[match.end() :]
     number, unit = match.groups()
+    # A final 时 can belong to a duration introducer. Bare 时, 小时 and
+    # numeric clock prefixes still indicate a potentially compound time.
+    boundary = before.rstrip()
     if (
-        (not before.rstrip().endswith(numbered) and re.search(r"[\d.+\-−分时第约]\s*$", before))
+        (
+            not boundary.endswith(numbered)
+            and not boundary.endswith(("延时", "倒计时", "定时"))
+            and re.search(r"[\d.+\-−分时第约]$", boundary)
+        )
         or re.match(r"\s*钟?(?:半|多|余|左右)", after)
         or re.search(r"秒|分钟|小时", before + after)
     ):
