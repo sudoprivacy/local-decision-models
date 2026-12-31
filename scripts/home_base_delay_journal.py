@@ -11,7 +11,7 @@ import json
 import sqlite3
 from contextlib import closing, contextmanager
 from dataclasses import asdict
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from home_base_delay_delivery import Reservation, _json
@@ -69,7 +69,7 @@ class Journal:
         with self._db(write=True) as db:
             db.execute("""CREATE TABLE delay(
                 id TEXT PRIMARY KEY NOT NULL, payload TEXT NOT NULL, binding TEXT NOT NULL UNIQUE,
-                phase TEXT NOT NULL CHECK(phase IN ('staged','armed','cancelled','attempted','verified')),
+                phase TEXT NOT NULL CHECK(phase IN ('staged','armed','cancelled','attempted','verified','expired')),
                 fence TEXT, CHECK((phase IN ('attempted','verified')) = (fence IS NOT NULL))
             )""")
 
@@ -100,6 +100,39 @@ class Journal:
             raise ValueError("inactive_reservation")
         plan.verify_job(row)
         return plan
+
+    def _at_boot(self, row):
+        with self._db(write=True) as db:
+            plan, phase, _ = self._record(db, row.cron_id)
+            plan.verify_job(row)
+            if phase == "armed" and datetime.now(UTC) - datetime.fromisoformat(plan.due) > timedelta(
+                seconds=60
+            ):
+                db.execute("UPDATE delay SET phase='expired' WHERE id=?", (plan.key,))
+                return "expired"
+            return phase
+
+    async def reconcile(self, manager, keys):
+        """Run at exclusive startup, with scheduling paused, for known local jobs only.
+
+        Retire in the journal first. An interrupted cron update can be repeated
+        on the next boot. Never supply a different plan or re-enable a row.
+        """
+        retired = {}
+        for key in keys:
+            row = manager.get(key)
+            if row is None or not row.enabled:
+                continue
+            if row.cron_id != key:
+                raise ValueError("changed_reservation")
+            phase = self._at_boot(row)
+            if phase == "armed":
+                continue
+            if row != manager.get(key):
+                raise ValueError("changed_reservation")
+            await manager.update(key, enabled=0)
+            retired[key] = phase
+        return retired
 
     @classmethod
     def _match(cls, db, plan):

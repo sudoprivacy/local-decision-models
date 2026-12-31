@@ -1,5 +1,6 @@
 """Try competing deliveries, interrupted enrollment and cancellation in a private SQLite file."""
 
+import asyncio
 import json
 import sqlite3
 import subprocess
@@ -10,6 +11,7 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from threading import Barrier
+from types import SimpleNamespace
 
 import pytest
 from test_home_base_delay_delivery import inputs as inputs
@@ -192,6 +194,72 @@ def test_missing_journal_does_not_create_replacement(journal, tmp_path):
     assert not absent.path.exists()
     with pytest.raises(ValueError, match="outside_git"):
         type(journal)(Path(__file__).parent / "must-not-create.db")
+
+
+class _BootManager:
+    def __init__(self, *rows):
+        self.rows = {row.cron_id: row for row in rows}
+        self.calls = []
+        self.interrupt = False
+
+    def get(self, key):
+        return self.rows.get(key)
+
+    async def update(self, key, *, enabled):
+        self.calls.append((key, enabled))
+        if self.interrupt:
+            raise OSError("interrupted_test_cleanup")
+        self.rows[key].enabled = enabled
+
+
+def test_boot_cleanup_survives_interruption_without_touching_newer_tasks(journal, plan, args):
+    live = args["current"]()
+    journal.arm(plan, live)
+    old = replace(plan, key="8" * 32, start=plan.start - timedelta(minutes=2))
+    row = SimpleNamespace(**dict(old.spec(), fresh_thread=0, enabled=1, credential_binding_ids=[]))
+    journal.stage(old)
+    journal.arm(old, row)
+    other = SimpleNamespace(cron_id="another", enabled=1)
+    manager = _BootManager(row, live, other)
+    keys = (plan.key, old.key, "missing")
+    manager.interrupt = True
+    with pytest.raises(OSError, match="interrupted_test_cleanup"):
+        asyncio.run(journal.reconcile(manager, keys))
+    assert row.enabled and reopen(journal).inspect(old.key) == (old, "expired")
+    assert not journal.cancel(old) and not journal.claim(old, **args)
+    manager.interrupt = False
+    assert asyncio.run(reopen(journal).reconcile(manager, keys)) == {old.key: "expired"}
+    assert asyncio.run(reopen(journal).reconcile(manager, keys)) == {}
+    assert manager.calls == [(old.key, 0), (old.key, 0)]
+    assert row.enabled == 0 and other.enabled == live.enabled == 1
+    assert journal.recover(live) == plan
+
+
+@pytest.mark.parametrize("phase", ["staged", "attempted", "verified", "cancelled"])
+def test_boot_never_rearms_an_inactive_record(journal, plan, args, phase):
+    row = args["current"]()
+    if phase != "staged":
+        journal.arm(plan, row)
+    if phase in ("attempted", "verified"):
+        assert journal.claim(plan, **args)
+    if phase == "verified":
+        journal.confirm(plan, args["run"])
+    if phase == "cancelled":
+        assert journal.cancel(plan)
+    manager = _BootManager(row)
+    assert asyncio.run(journal.reconcile(manager, [plan.key])) == {plan.key: phase}
+    assert journal.inspect(plan.key) == (plan, phase)
+    assert row.enabled == 0 and not journal.claim(plan, **args)
+
+
+def test_boot_never_disables_a_replaced_job(journal, plan, args):
+    row = args["current"]()
+    assert journal.cancel(plan)
+    row.agent_id = "replacement"
+    manager = _BootManager(row)
+    with pytest.raises(ValueError, match="unmatched_delay_delivery"):
+        asyncio.run(journal.reconcile(manager, [plan.key]))
+    assert row.enabled and manager.calls == []
 
 
 def test_abrupt_child_exit_after_attempt_is_not_retried(journal, plan, inputs, args):

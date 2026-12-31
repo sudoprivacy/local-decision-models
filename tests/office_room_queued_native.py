@@ -13,7 +13,7 @@ from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from time import perf_counter_ns
+from time import perf_counter_ns, sleep
 from types import SimpleNamespace as NS
 
 from home_base_delay_delivery import Reservation
@@ -342,7 +342,7 @@ async def _repeat(delivery, repo, bookings):
         _require(repo.scheduled(plan.key, plan.due) == first)
 
 
-async def _exercise(root, bookings, lamps, wake):
+async def _exercise(root, bookings, lamps, wake, *, downtime=False):
     with _db(root) as (repos, repo):
         worker, harness, delivery = _runtime(repos, repo, bookings, lamps, root)
         if wake:
@@ -350,18 +350,26 @@ async def _exercise(root, bookings, lamps, wake):
             repo.wake = lambda: loop.call_soon_threadsafe(worker.notifications.changed.set)
         manager = harness.manager
         _require(all(manager.get(c) is None for _, _, c, _ in bookings.values()))
-        _require(all(datetime.now(UTC) < datetime.fromisoformat(p.due) for p, *_ in bookings.values()))
-        await worker.start()
+        now = datetime.now(UTC)
+        ages = {p.key: (now - datetime.fromisoformat(p.due)).total_seconds() for p, *_ in bookings.values()}
+        expired = {key: "expired" for key, age in ages.items() if age > 60}
+        if downtime:
+            _require(expired and len(expired) < len(bookings) and min(ages.values()) > 0)
+        else:
+            _require(max(ages.values()) < 0)
+        live = {agent: b for agent, b in bookings.items() if b[0].key not in expired}
         try:
-            await manager.boot()
-            await asyncio.wait_for(
-                _wait(manager, repo, bookings), max(p.seconds for p, *_ in bookings.values()) + 12
-            )
+            await manager.boot(paused=True)
+            _require(await harness.journal.reconcile(manager, ages) == expired)
+            _require(not await harness.journal.reconcile(manager, ages))
+            await worker.start()
+            manager.resume()
+            await asyncio.wait_for(_wait(manager, repo, live), max(p.seconds for p, *_ in live.values()) + 12)
             await manager.reload_from_db()
             _require(not manager.list_all(include_disabled=False))
-            _require(len(harness.checked) == len(bookings))
-            _require(harness.authorizations == 2 * len(bookings))
-            await asyncio.wait_for(_repeat(delivery, repo, bookings), timeout=8)
+            _require(set(harness.checked) == set(live))
+            _require(harness.authorizations == 2 * len(live))
+            await asyncio.wait_for(_repeat(delivery, repo, live), timeout=8)
         finally:
             await manager.shutdown()
             await worker.close()
@@ -370,13 +378,32 @@ async def _exercise(root, bookings, lamps, wake):
     with _db(root) as (repos, repo):
         worker, again, delivery = _runtime(repos, repo, bookings, lamps, root)
         try:
-            await asyncio.wait_for(_repeat(delivery, repo, bookings), timeout=8)
+            await asyncio.wait_for(_repeat(delivery, repo, live), timeout=8)
             _require(not again.checked and not again.pushed)
+            for plan, _, control, _ in bookings.values():
+                if plan.key in expired:
+                    _require(not again.manager.get(plan.key).enabled)
+                    _require(repo.scheduled(plan.key, plan.due) is None)
+                    _require(repo.scheduled(control, plan.due) is None)
         finally:
             await worker.close()
     results = []
     for agent, (plan, _, _, mode) in bookings.items():
         gateway, before = lamps[agent]
+        if plan.key in expired:
+            _require(again.journal.inspect(plan.key) == (plan, "expired"))
+            _require(plan.thread not in harness.pushed and agent not in harness.writes)
+            _require(gateway.mock_commands_sent == 0 and _read(gateway) == before)
+            results.append(
+                dict(
+                    mode="expired",
+                    journal="expired",
+                    seconds=plan.seconds,
+                    late_ms=round(ages[plan.key] * 1000, 2),
+                    loopback_commands=0,
+                )
+            )
+            continue
         cancelled = mode in ("cancel_queued", "cancel_saved")
         expected = "cancelled" if cancelled else None if mode == "lost_receipt" else "verified"
         phase = "attempted" if mode == "lost_receipt" else expected
@@ -406,13 +433,28 @@ async def _exercise(root, bookings, lamps, wake):
     return results
 
 
-def run(trials, *, wake=False):
+def run(trials, *, wake=False, downtime=False):
     validate_jobs(trials)
+    if downtime:
+        delays = {plan.seconds for plan, _, mode in trials if mode == "apply"}
+        _require(
+            all(mode == "apply" for _, _, mode in trials)
+            and len(delays) > 1
+            and min(delays - {min(delays)}) - min(delays) >= 10
+        )
     with TemporaryDirectory() as td, ExitStack() as stack:
         root = Path(td)
         lamps = {}
         modes = {plan.key: mode for plan, _, mode in trials}
         _restart(root, trials)
+        if downtime:
+            # No scheduler is running. Use the stored start times, not a
+            # modified clock, to straddle the scheduler's 60-second limit.
+            journal = Journal(root / "plans.db")
+            first = min(datetime.fromisoformat(journal.inspect(k)[0].due) for k in modes)
+            wait = (first + timedelta(seconds=65) - datetime.now(UTC)).total_seconds()
+            _require(0 < wait <= 95)
+            sleep(wait)
         bookings = _recover(root, modes)
         # Check from the driver's independent expected values only after
         # reconstruction. Never supply fallback job data to the worker.
@@ -426,7 +468,7 @@ def run(trials, *, wake=False):
             gateway = stack.enter_context(_LampFixture(initial))
             _require(gateway.address[0] == "127.0.0.1")
             lamps[agent] = (gateway, _read(gateway))
-        return asyncio.run(_exercise(root, bookings, lamps, wake))
+        return asyncio.run(_exercise(root, bookings, lamps, wake, downtime=downtime))
 
 
 if __name__ == "__main__":
@@ -435,6 +477,9 @@ if __name__ == "__main__":
         parser.add_argument("--" + name, nargs=2, required=True, metavar=("PATH", "SHA256"))
     variants = parser.add_mutually_exclusive_group()
     variants.add_argument("--faults", action="store_true")
+    variants.add_argument(
+        "--downtime", action="store_true", help="Restart 65 seconds after the first due time"
+    )
     variants.add_argument("--burst", action="store_true", help="Use six isolated copies of the first plan")
     parser.add_argument("--wake", action="store_true")
     args = parser.parse_args()
@@ -459,13 +504,14 @@ if __name__ == "__main__":
         ]
     else:
         jobs = [(trial, pin, "apply") for trial in trials]
-    results = run(jobs, wake=args.wake)
+    results = run(jobs, wake=args.wake, downtime=args.downtime)
     print(
         json.dumps(
             dict(
                 synthetic=True,
                 wake=args.wake,
                 burst=args.burst,
+                downtime=args.downtime,
                 withheld=withheld,
                 runs=results,
                 physical_commands=0,
