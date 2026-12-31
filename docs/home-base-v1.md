@@ -141,6 +141,32 @@ try {
 
 只有进程成功退出且出现 `offline_session_release_replay` 完整汇总才计数。每句话分别使用默认、全开、全关三种模拟初态。单列两步操作的中断、登记变更、第一步或第二步回执丢失。应另行核对模型计划与预期是否一致。两次模型输出相同不能证明理解正确。此演练没有经过员工浏览器、现场授权、独立语义复核、实物或预约系统。
 
+### 在一次模拟员工请求中实时规划、独立复核和恢复
+
+这条隔离测试专门验证点名两盏灯、只改变一盏电源、另一盏保持原状的请求。它复用上面的独立检出和四灯模拟房间。使用封存的模型包、合成身份和夹具密钥。办公室在用的员工网页和现场批准都不随测试改变。
+
+1. 用四灯合成目录启动上面的 `serve`，加上 `--registered-names --lamp-sets`。客户端和服务端都保持 `--room-options` 关闭。由已认证的父进程独占下面命令的标准输入和输出。每行发送一份由 `home_base_room_service.packet` 生成的完整请求，读取一行答复。每次使用新编号。传输只使用私有管道及已有的本机套接字。
+2. 另起以 `scripts/build_mentor_native.py --keep-review` 构建的独立复核进程。它并行判断两个设备的角色和单个目标的开关方向。后者只看到原话，看不到第一份计划和灯态。
+3. 在私有 pytest 驱动中用 `pytest_plugins = ["test_absolute_lamp_field"]` 加载夹具。从 `office_keep_resident_native` 导入 `web_process` 和 `exercise`。在 `with web_process() as send` 中逐条调用下方函数。两个模型回调都收发完整字典。先冻结原话、初态与预期，将预期保留在驱动端，勿传给模型和插件。
+
+```bash
+PYTHONPATH=src:scripts python -B scripts/home_base_room_service.py pipe \
+  --directory "$PRIVATE/sock" --digest "$ROOM_PIN" --catalog-sha256 "$CATALOG_PIN" \
+  --registered-names --lamp-sets --requests 48
+```
+
+```python
+result = exercise(
+    send, lamp_group, request, tmp_path, monkeypatch,
+    text=text, room=room, catalog=catalog, catalog_pin=catalog_pin, kit_pin=kit_pin,
+    planner=room_pipe, reviewer=review_pipe, initial=initial,
+)
+```
+
+`home_base_keep_session.Turn` 只产生建议。核对原话、目录、四灯读数、请求编号及两路意见后，已到位的请求可以结束。需要变更时，重新读灯，再用同一原话获取第二份计划。读数或目标有变化就停下。独立复核未通过时，不拆成单灯重试。
+
+只有模拟变更才经过插件签名、回环 HTTP 和执行程序。测试逐项读回四灯的开关、亮度和色温，恢复初态，核对重复提交没有增加写包。每条变更连同恢复应有两个写包，其他情况为零。另按预期核对首份计划、实际目标和回复。测试进程成功只说明这些协议检查通过。将陈述误判为查询、原本要执行却没有动作、正确拒绝误操作，要分别计数。计时从驱动提交到收到插件结果，包含跨机传输和重复提交检查，不含恢复、浏览器或真实网关等待。
+
 ### 在 MossWork 的「住宅方案试用」预览整屋计划
 
 为隔离试用环境单独构建宿主程序，沿用原来的 `mentor-office-preview` 插件。新开关只改变合成试用请求的处理方式。既有员工、对话、定时任务隔离、模型双凭据核验和非试用请求的入口保持原样。默认构建不启用整屋试用。没有安装插件或已认证的模型宿主时，单独运行下列命令不会发布网页。

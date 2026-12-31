@@ -1,5 +1,6 @@
 """Local transport checks using only a synthetic room. No network provider or secrets."""
 
+import io
 import json
 import socket
 from copy import deepcopy
@@ -145,6 +146,67 @@ def test_one_load_multiple_requests_and_guarded_catalog(session, prepared, pair,
     with pytest.raises(ValueError, match="room_changed"):
         _exchange(app, handle, req)
     assert calls == ["打开甲灯", "关掉乙灯", "改目录时询问甲灯"]
+
+
+def test_parent_pipe_rejects_mismatched_or_duplicate_requests(session, monkeypatch):
+    app, path, _, pin = session
+    kit = "a" * 64
+    modes = dict(registered_names=True, lamp_sets=True)
+    key = app.session_key(kit, pin, **modes)
+    seen = []
+    plan = dict(
+        schema="home.turn.experiment.v1",
+        mode="advice",
+        executed=False,
+        inference_ms=9,
+        request_binding="0" * 64,
+        steps=[],
+        route="stop",
+        preserve=[],
+    )
+
+    def reply(addr, packet):
+        assert addr == path.parent / (key[:24] + ".sock")
+        seen.append(packet)
+        return dict(
+            schema=app.SET_SCHEMA,
+            binding=app.wire.digest([packet, plan, 12, 1, 0]),
+            plan=plan,
+            planner_ms=12,
+            batches=1,
+            scope_batches=0,
+            cloud=False,
+            scheduled=False,
+        )
+
+    def send(data, requests=2):
+        source, sink = io.BytesIO(data), io.BytesIO()
+        app.relay(source, sink, path.parent, kit, pin, requests=requests, **modes)
+        return [json.loads(line) for line in sink.getvalue().splitlines()]
+
+    monkeypatch.setattr(app.wire, "exchange", reply)
+    req = app.packet(kit, pin, "甲灯开了吗", **modes)
+    raw = app.encoded(req) + b"\n"
+    other = app.encoded(app.packet(kit, pin, req["text"], room_options=True, **modes)) + b"\n"
+    for bad in (
+        raw[:-1],
+        b"x" * 8193 + b"\n",
+        other,
+        b'{"id":"a","id":"b"}\n',
+        app.encoded(dict(req, actor="fake")) + b"\n",
+    ):
+        with pytest.raises(ValueError):
+            send(bad)
+    with pytest.raises(ValueError):
+        send(raw, 0)
+    assert not seen
+    assert app.unpack(req, send(raw + other, 1)[0])["plan"] == plan
+    with pytest.raises(ValueError, match="duplicate_request"):
+        send(raw + raw)
+    assert seen == [req, req]
+    monkeypatch.setattr(app.wire, "exchange", lambda *a: dict(reply(*a), scheduled=True))
+    with pytest.raises(ValueError):
+        send(raw)
 
 
 def test_non_executing_complete_plan_and_correspondence(session, monkeypatch):

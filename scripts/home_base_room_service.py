@@ -375,11 +375,49 @@ def serve(
     )
 
 
+def relay(
+    source,
+    sink,
+    directory,
+    kit,
+    catalog_pin,
+    *,
+    requests,
+    registered_names=False,
+    lamp_sets=False,
+    room_options=False,
+):
+    """One bounded authenticated parent pipe. Forward only fresh, correctly bound planning requests."""
+    if type(requests) is not int or not 1 <= requests <= 10000:
+        raise ValueError("bounded_session_required")
+    key = session_key(
+        kit, catalog_pin, registered_names=registered_names, lamp_sets=lamp_sets, room_options=room_options
+    )
+    path = directory / (key[:24] + ".sock")
+    seen = set()
+    for _ in range(requests):
+        line = source.readline(wire.LIMIT + 1)
+        if not line:
+            return
+        if len(line) > wire.LIMIT or not line.endswith(b"\n"):
+            raise ValueError("invalid_room_pipe")
+        request = json.loads(line.decode("utf8"), object_pairs_hook=wire._unique)
+        _validate(request, key, lamp_sets=lamp_sets)
+        if request["id"] in seen:
+            raise ValueError("duplicate_request")
+        seen.add(request["id"])
+        answer = unpack(request, wire.exchange(path, request))
+        sink.write(encoded(answer) + b"\n")
+        sink.flush()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     cmd = parser.add_subparsers(dest="mode", required=True)
     run, query = cmd.add_parser("serve"), cmd.add_parser("ask")
-    for sub in (run, query):
+    pipe = cmd.add_parser("pipe", help="Serve one trusted parent on private stdin/stdout")
+    pipe.add_argument("--requests", required=True, type=int)
+    for sub in (run, query, pipe):
         sub.add_argument(
             "--room-options",
             action="store_true",
@@ -415,6 +453,18 @@ def main():
                 args.catalog,
                 args.catalog_pin,
                 seconds=args.seconds,
+                requests=args.requests,
+                registered_names=args.registered_names,
+                lamp_sets=args.lamp_sets,
+                room_options=args.room_options,
+            )
+        elif args.mode == "pipe":
+            relay(
+                sys.stdin.buffer,
+                sys.stdout.buffer,
+                args.directory,
+                args.pin,
+                args.catalog_pin,
                 requests=args.requests,
                 registered_names=args.registered_names,
                 lamp_sets=args.lamp_sets,

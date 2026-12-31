@@ -4,17 +4,22 @@ Offline preflight only. No credential, transport, inferred actions or partial
 fallbacks. The consumer still needs its own authority and execution evidence.
 """
 
+import re
 from dataclasses import dataclass
 from unicodedata import normalize
 
 import home_base_office_room as office
 import home_base_room_service as service
-from home_base_duration import _DURATION
 from home_base_values import proposal_covered
 
 from ldm import home_base as home
 from ldm.home_base_scope import target_conflict
 from ldm.home_base_yeelight import from_snapshot
+
+# Keep the display host independent of the sealed training package. Its
+# duration guard imports the entire scoring stack. A parity test pins this
+# boundary to the same immediate-action constraint as the sealed worker.
+_DURATION = re.compile(r"[\d零〇一二两三四五六七八九十百千万半几多]\s*个?\s*(?:秒|分钟|小时|钟头|刻钟)")
 
 
 @dataclass(frozen=True, repr=False)

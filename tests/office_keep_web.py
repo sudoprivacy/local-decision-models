@@ -100,7 +100,7 @@ def register(web, native, root, initial):
     return policy
 
 
-def run(web, native, row, root):
+def run(web, native, row, root, *, resident=None):
     text, message, handles = row["text"], row["message"], row["handles"]
     calls = []
     original_plan = native.plan
@@ -124,6 +124,8 @@ def run(web, native, row, root):
         # Rehydrate the pinned model outputs only on the exact synthetic room.
         assert raw == text and native.encode(native.lamps(snap)) == native.encode(row["before"])
         calls.append(stage)
+        if resident is not None:
+            return resident.score(raw, snap, confirmation=stage == "second")
         plan = row[stage]
         target, action = None, "hold"
         if plan["route"] == "write":
@@ -144,6 +146,10 @@ def run(web, native, row, root):
 
     def review(model, context, cfg, body):
         req = json.loads(body)
+        if resident is not None:
+            assert cfg == policy and req["pair_only"] is True
+            calls.append("pair")
+            return resident.pair(req)
         key = "pair" if req.get("pair_only") is True else "ordinary"
         historical, response = row[key]
 
@@ -164,6 +170,11 @@ def run(web, native, row, root):
         assert raw == text and cfg == policy and exact is None and calls[-1] == "pair"
         assert native.encode(native.lamps(snap)) == native.encode(row["before"])
         calls.append("blind")
+        if resident is not None:
+            opinion = resident.agreement(raw, snap)
+            if opinion is None:
+                return None
+            return opinion.target, opinion.power, [opinion.preserve], False
         digest, vote, _ = row["blind"]
         assert sha256(text.encode()).hexdigest() == digest
         (step,) = row["first"]["steps"]
@@ -223,7 +234,7 @@ def run(web, native, row, root):
         return dict(calls=calls, receipt=receipt, summary=answer.split("\n\n", 1)[0])
 
 
-def main():
+def main(runner=run):
     allowed = None
 
     def local(event, args):
@@ -253,7 +264,7 @@ def main():
                 answer = submit(web, policy, row)
                 assert answer == submit(web, policy, row)
             else:
-                answer = run(web, native, row, root)
+                answer = runner(web, native, row, root)
         allowed = None
         print(json.dumps(answer, ensure_ascii=True), flush=True)
 

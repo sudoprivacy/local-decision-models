@@ -10,6 +10,32 @@ from office_room_inputs import records
 NOW = datetime(2026, 12, 31, tzinfo=UTC)
 
 
+def test_web_projection_does_not_load_training_stack(monkeypatch):
+    import subprocess
+    import sys
+
+    base = Path(__file__).resolve().parents[1]
+    monkeypatch.syspath_prepend(str(base / "scripts"))
+    import home_base_duration
+    import home_base_lamp_session
+
+    assert home_base_lamp_session._DURATION == home_base_duration._DURATION
+    subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-B",
+            "-c",
+            "import sys; sys.path[:0]=sys.argv[1:]; import home_base_lamp_session; "
+            "from ldm.mentor import keep_review; "
+            "assert not {'torch','transformers','peft','home_base_duration'} & sys.modules.keys()",
+            str(base / "src"),
+            str(base / "scripts"),
+        ],
+        check=True,
+    )
+
+
 @pytest.fixture
 def sample(monkeypatch, tmp_path):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
