@@ -98,6 +98,41 @@ def test_reject_unrelated_changes_before_output(prepared, pair, tmp_path):
     assert not out.exists()
 
 
+def test_location_variant_cannot_bundle_other_changes(prepared, pair, tmp_path):
+    import home_base_room_variant as variant
+
+    kit, model, root, parent, checks = package(prepared, pair)
+    pin = kit.seal(model, root, parent, checks)
+    src = _weight_path(root)
+    path = tmp_path / "location.safetensors"
+    out = tmp_path / "location"
+
+    def derive(**kwargs):
+        return variant.derive(model, root, pin, path, kit.sha(path.read_bytes()), out, **kwargs)
+
+    for changes in (
+        (),
+        ("original_place_1",),
+        ("original_place_0", "power"),
+        ("original_place_0", "original_place_1"),
+        ("paired_place_0",),
+    ):
+        _change(src, path, *changes)
+        with pytest.raises(ValueError, match="expected_one_location"):
+            derive(place_index=0)
+        assert not out.exists()
+    _change(src, path, "original_place_0")
+    with pytest.raises(ValueError, match="lamp_reviewer_changes"):
+        derive()
+    for invalid in (-1, False, 3, "0"):
+        with pytest.raises(ValueError, match="invalid_location"):
+            derive(place_index=invalid)
+    result = derive(place_index=0)
+    assert result["changed"] == ["original_place_0"] and result["device_commands"] == 0
+    kit.verify(model, out, result["digest"])
+    kit.verify(model, root, pin)
+
+
 def test_source_changed_before_copy_has_no_seal(prepared, pair, tmp_path, monkeypatch):
     import home_base_room_variant as variant
 

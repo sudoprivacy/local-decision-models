@@ -19,7 +19,9 @@ from torch.nn import functional as F
 VERSION = "home.place.contrasts.v1"
 
 
-def _paired(examples, pairs):
+def _paired(examples, pairs, *, unnamed=False):
+    if type(unnamed) is not bool:
+        raise ValueError("invalid_place_mode")
     if not examples or not pairs or len(examples) + 2 * len(pairs) > spans.MAX_ROWS:
         raise ValueError("invalid_contrast_size")
     seen = set()
@@ -38,13 +40,14 @@ def _paired(examples, pairs):
     new = []
     for local, remote in pairs:
         left, right = convert(local), convert(remote)
-        if (
-            local[2] != place.HERE
-            or remote[2] != place.OTHER
-            or not local[1]
-            or len(local[1]) != len(remote[1])
-            or place.OTHER not in remote[1]
-        ):
+        if unnamed:
+            # Only the end token is labelled for a request with no device mention.
+            valid = all(
+                not row.positions and place._DEVICE not in row.sequence.symbols for row, _ in (left, right)
+            )
+        else:
+            valid = bool(local[1]) and len(local[1]) == len(remote[1]) and place.OTHER in remote[1]
+        if not valid or local[2] != place.HERE or remote[2] != place.OTHER:
             raise ValueError("invalid_place_contrast")
         new.append((left, right))
     return old, new
@@ -97,7 +100,17 @@ def audit_pairs(reference, candidate, pairs):
     return _pair_report(before, after)
 
 
-def _outcomes(reference, candidate, pairs):
+def audit_unnamed(reference, candidate, pairs):
+    """Measure only the global place decision on inputs without a registered device name.
+
+    A local result says nothing about which lights the user means. Measure
+    target membership, omissions and the complete plan independently.
+    """
+    before, after = _outcomes(reference, candidate, pairs, unnamed=True)
+    return _pair_report(before, after)
+
+
+def _outcomes(reference, candidate, pairs, *, unnamed=False):
     from home_base_review_compare import _panel
 
     from ldm.home_base import _reference_spans
@@ -112,7 +125,7 @@ def _outcomes(reference, candidate, pairs):
         for text in (local, other):
             row = place.encode(room, text)
             names = tuple(device.name for _, _, device in _reference_spans(room.devices, text))
-            if not names or (targets is not None and names != targets):
+            if bool(names) == unnamed or (targets is not None and names != targets):
                 raise ValueError("different_place_targets")
             if row.sequence.symbols in seen:
                 raise ValueError("duplicate_place_example")
@@ -290,11 +303,25 @@ def combine_updates(parent, full, embeddings, *, full_weight, embedding_weight):
     return _check_weights(base.state_dict(), tuple(base.lookup))
 
 
-def refine(parent, examples, pairs, *, seed, steps, size, seconds, rare_only=False, embedding_chars=None):
+def refine(
+    parent,
+    examples,
+    pairs,
+    *,
+    seed,
+    steps,
+    size,
+    seconds,
+    rare_only=False,
+    embedding_chars=None,
+    unnamed=False,
+):
     """Distill on the original data and train on intact local/remote contrasts.
 
     An optional preselected subset of the contrast vocabulary restricts all
     updates to those character embeddings. No selection runs at inference.
+    Use unnamed=True for a separate whole-room contrast set with no device
+    mentions on either side. Replay retains the original per-mention labels.
     """
     if torch.get_num_threads() != 1:
         raise ValueError("single_cpu_thread_required")
@@ -310,7 +337,7 @@ def refine(parent, examples, pairs, *, seed, steps, size, seconds, rare_only=Fal
     ):
         raise ValueError("invalid_contrast_limits")
     end = time.monotonic() + seconds
-    replay, paired = _paired(examples, pairs)
+    replay, paired = _paired(examples, pairs, unnamed=unnamed)
     extra = spans.vocabulary([row.sequence for group in paired for row, _ in group])
     if embedding_chars is not None:
         spans.table(embedding_chars)

@@ -119,6 +119,44 @@ def test_adaptation_is_reproducible_without_mutating_frozen_parent(adapter, rare
                 assert m.torch.equal(v, orig[k])
 
 
+def test_unnamed_location_pairs_train_only_the_global_label_and_require_opt_in(adapter):
+    m = adapter
+    net, old, named = _inputs(m)
+    here = (m.place.encode(ROOM, "房间里的灯都关掉"), (), m.place.HERE)
+    away = (m.place.encode(ROOM, "对面房间里的灯都关掉"), (), m.place.OTHER)
+    pairs = [(here, away)]
+    with pytest.raises(ValueError, match="invalid_place_contrast"):
+        m._paired(old, pairs)
+    for bad in (named, [(away, here)], [(here, named[0][1])], [(here, away), (here, away)]):
+        with pytest.raises(ValueError):
+            m._paired(old, bad, unnamed=True)
+    with pytest.raises(ValueError, match="invalid_place_mode"):
+        m._paired(old, pairs, unnamed=1)
+    _, checked = m._paired(old, pairs, unnamed=True)
+    for (row, target), code in zip(checked[0], (m.place.HERE, m.place.OTHER), strict=True):
+        assert target == (m.place._IGNORE,) * len(row.sequence.symbols) + (code,)
+    model, _ = m.refine(net, old, pairs, seed=5, size=4, steps=2, seconds=15, unnamed=True)
+    assert not model.training and all(p.grad is None for p in net.parameters())
+
+
+def test_unnamed_audit_counts_local_recovery_and_cross_room_risk(adapter, monkeypatch):
+    m = adapter
+    old, new = (tuple(_inputs(m)[0] for _ in range(3)) for _ in range(2))
+    pairs = [(ROOM, "屋里所有灯都关了吧", "隔壁屋里所有灯都关了吧")]
+    with pytest.raises(ValueError, match="different_place_targets"):
+        m.audit_pairs(old, new, pairs)
+    for a, b in (("打开蓝灯", "打开别处的蓝灯"), ("打开所有灯", "隔壁蓝灯打开")):
+        with pytest.raises(ValueError, match="different_place_targets"):
+            m.audit_unnamed(old, new, [(ROOM, a, b)])
+    with pytest.raises(ValueError, match="duplicate_place_example"):
+        m.audit_unnamed(old, new, pairs * 2)
+    monkeypatch.setattr(m.place, "predict", lambda net, rows: [(int(net in old),)] * len(rows))
+    report = m.audit_unnamed(old, new, pairs)
+    assert report["candidate"] == {"local_passed": 1, "remote_passed": 1, "both_correct": 0}
+    assert report["reference"]["local_passed"] == 0
+    assert report["new_remote"] == 1 and report["lost_local"] == 0
+
+
 def test_place_pairs_report_new_remote_and_lost_local_separately(adapter, monkeypatch):
     m = adapter
     before = tuple(_inputs(m)[0] for _ in range(3))
