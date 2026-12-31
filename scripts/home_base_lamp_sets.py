@@ -43,19 +43,32 @@ def _norm(text):
     return unicodedata.normalize("NFKC", text).casefold()
 
 
-def _candidates(room):
+def _candidates(room, *, shared_endings=False):
     groups = defaultdict(list)
+    endings = defaultdict(list)
     for d in room.devices:
+        if d.kind != "lamp":
+            continue
         m = _SUFFIX.fullmatch(d.name)
-        if m and d.kind == "lamp" and len(m[1]) >= 2 and m[1].strip() == m[1]:
+        if m and len(m[1]) >= 2 and m[1].strip() == m[1]:
             groups[m[1]].append((int(m[2]), d.name))
+        if shared_endings:
+            # A common noun can be a candidate, never proof of membership.
+            # Exclude one-character endings and the full fixture name.
+            for start in range(1, len(d.name) - 1):
+                ending = d.name[start:]
+                if re.fullmatch(r"[\u4e00-\u9fff]+", ending):
+                    endings[ending].append(d.name)
     for stem, items in groups.items():
         if len(items) >= 2:
             yield Family(stem, tuple(name for _, name in sorted(items)))
+    for alias, members in endings.items():
+        if len(members) >= 2:
+            yield Family(alias, tuple(sorted(members)))
 
 
-def _find(room, text, site):
-    candidates = {f.alias: f for f in _candidates(room)}
+def _find(room, text, site, *, shared_endings=False):
+    candidates = {f.alias: f for f in _candidates(room, shared_endings=shared_endings)}
     # Longest exact name wins. An existing plain device name cannot be
     # reinterpreted as an alias for other devices.
     virtual = tuple(h.Device(n, "lamp") for n in candidates)
@@ -70,11 +83,13 @@ def _find(room, text, site):
     suffix = _norm(text[end:])
     if _SELECTOR.match(suffix) and not suffix.startswith(("一起", "一并", "一律", "一下")):
         raise ValueError("unknown_lamp_member")
-    # The first experiment requires a complete consecutive series and no
-    # same-prefix devices, scenes, site rooms, or explicit member exceptions.
+    # Mixed series, other devices or scenes sharing the same words, and
+    # explicit member exceptions must not silently widen the candidate set.
+    ending = shared_endings and all(n.endswith(alias) for n in family.members)
+    ungrouped = [_norm(d.name) for d in room.devices if d.name not in family.members]
     if (
-        family.members != tuple(alias + str(i + 1) for i in range(len(family.members)))
-        or any(_norm(d.name).startswith(_norm(alias)) and d.name not in family.members for d in room.devices)
+        (not ending and family.members != tuple(alias + str(i + 1) for i in range(len(family.members))))
+        or any((_norm(alias) in n if shared_endings else n.startswith(_norm(alias))) for n in ungrouped)
         or any(_norm(alias) in _norm(n) for n in site)
         or any(d.name in family.members for _, _, d in spans)
     ):
@@ -88,10 +103,10 @@ def _find(room, text, site):
     return family
 
 
-def project(record):
+def project(record, *, shared_endings=False):
     """None leaves the normal planner in charge. Ambiguity must stop the request."""
     room = audit.coverage._input(record)
-    family = _find(room, record["text"], record["registered_rooms"])
+    family = _find(room, record["text"], record["registered_rooms"], shared_endings=shared_endings)
     if family is None:
         return None
     devices = []
@@ -182,7 +197,7 @@ def _expand(record, family, plan):
     )
 
 
-def review(record, submit, score):
+def review(record, submit, score, *, shared_endings=False):
     """Evaluate privately with the sealed planner and a separate local scope vote.
 
     Stop on ambiguous projections. Malformed model output raises rather than
@@ -197,7 +212,7 @@ def review(record, submit, score):
 
     stopped = h.Decision("stop")
     try:
-        projection = project(record)
+        projection = project(record, shared_endings=shared_endings)
     except ValueError as exc:
         if str(exc) not in {
             "ambiguous_lamp_count",

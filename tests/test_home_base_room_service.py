@@ -341,8 +341,11 @@ def test_registered_names_use_whole_non_overlapping_mentions(session):
         app._view(doc, "打开走廊灯带", app._registered_names(doc))
 
 
-@pytest.mark.parametrize("room_options", [False, True])
-def test_group_session_via_sealed_kit(session, prepared, pair, monkeypatch, room_options):
+@pytest.mark.parametrize(
+    "room_options,members",
+    [(False, ("灯带1", "灯带2")), (True, ("灯带1", "灯带2")), (True, ("西侧灯带", "东侧灯带"))],
+)
+def test_group_session_via_sealed_kit(session, prepared, pair, monkeypatch, room_options, members):
     import home_base_lamp_sets as groups
     import home_base_preview_worker as worker
     import home_base_set_session as feature
@@ -351,8 +354,8 @@ def test_group_session_via_sealed_kit(session, prepared, pair, monkeypatch, room
     app, path, doc, _ = session
     assert app.SET_SCHEMA == feature.VERSION
     a, b, _ = doc["snapshot"]["devices"]
-    a.update(label="灯1", display_name="灯带1")
-    b.update(label="灯2", display_name="灯带2")
+    a.update(label="灯1", display_name=members[0])
+    b.update(label="灯2", display_name=members[1])
     path.write_bytes(app.encoded(doc))
     pin = app.sha(path.read_bytes())
     kit, model, root, parent, checks = package(prepared, pair)
@@ -371,7 +374,7 @@ def test_group_session_via_sealed_kit(session, prepared, pair, monkeypatch, room
             text = rows[0][0]["用户原话"]
             calls.append(text)
             record = dict(doc, text=text)
-            pair = groups.project(record)
+            pair = groups.project(record, shared_endings=room_options)
             if len(rows) == 1:
                 assert rows == [groups.question(record, pair[0], "write")]
                 return [[0.9, 0.1]] if "位置" not in text else [[0.4, 0.6]], 5
@@ -384,7 +387,7 @@ def test_group_session_via_sealed_kit(session, prepared, pair, monkeypatch, room
                     assert "整组算一个对象" in expected[0][1]["options"][0]
                 assert rows == expected
                 assert all(q[0]["点名对象"] == {"灯带": "灯组"} for q in rows)
-                assert all(q[0]["组内登记名称"] == ["灯带1", "灯带2"] for q in rows)
+                assert all(q[0]["组内登记名称"] == sorted(members) for q in rows)
                 assert all(q[0]["用户原话"] == text for q in rows)
                 codes = ["one", "on", "named_now"]
             else:
@@ -448,10 +451,7 @@ def test_group_session_via_sealed_kit(session, prepared, pair, monkeypatch, room
 
     handle = app.handler(key, path, pin, feature.build(factory, loads[0], room_options=room_options), **opts)
     reply = submit(request["text"])
-    assert reply["plan"]["steps"] == [
-        dict(device="灯带1", operation="on"),
-        dict(device="灯带2", operation="on"),
-    ]
+    assert reply["plan"]["steps"] == [dict(device=n, operation="on") for n in sorted(members)]
     assert reply["plan"]["inference_ms"] == 17 and reply["plan"]["executed"] is False
     assert (reply["batches"], reply["scope_batches"]) == (1, 1)
     assert len(calls) == 2
@@ -462,7 +462,7 @@ def test_group_session_via_sealed_kit(session, prepared, pair, monkeypatch, room
     veto = submit("打开特定位置的灯带")
     assert veto["plan"]["route"] == "stop" and veto["scope_batches"] == 1
     assert veto["plan"]["steps"] == [] and veto["plan"]["abstained"] == "lamp_set_scope_unconfirmed"
-    plain = submit("别打开灯带2")
+    plain = submit("别打开" + members[1])
     assert plain["scope_batches"] == 0 and plain["plan"]["route"] == "stop"
     assert len(calls) == 5 and len(loads) == 1
     for normal, extra in [(1, True), (2, 1), (0, 0), (0, 1), (1, 2)]:
@@ -511,6 +511,42 @@ def test_room_options_do_not_rewrite_text_or_reorder_actions(session, kind):
     batch[row][1]["options"][2] = "不对应的选项"
     with pytest.raises(ValueError, match="room_option_layout"):
         feature.room_questions(batch)
+
+
+@pytest.mark.parametrize("agree", [True, False])
+def test_complement_scope_is_not_a_three_question_planner_batch(session, agree):
+    import home_base_lamp_sets as groups
+    import home_base_room_kit as kit
+    import home_base_set_session as feature
+    from test_home_base_lamp_sets import fake, record
+
+    doc = record("壁灯不动，其余的灯都打开", ("左壁灯", "阅读灯", "右壁灯", "台灯"))
+    family, _ = groups.project(doc, shared_endings=True)
+    first = groups.question(doc, family, "preserve")
+    calls = []
+
+    def score(rows):
+        calls.append(deepcopy(rows))
+        if len(calls) == 1:
+            return [[0.8, 0.2]], 4
+        assert rows == [first, *groups.complement_questions(first[0])]
+        return [[0.9, 0.1], [0.9, 0.1], [0.1, 0.9] if agree else [0.9, 0.1]], 7
+
+    def factory(call):
+        def run(logical):
+            call([({"用户原话": doc["text"]}, {"options": ["甲", "乙"]})])
+            row = fake(groups, (("阅读灯", "on"), ("台灯", "on")), ("壁灯",), "others/on")(logical)
+            return kit.Review(row.receipt, row.binding, row.trace, None)
+
+        return run
+
+    plan, batches, scopes = feature.build(factory, score, room_options=True)(doc, doc)
+    assert (batches, scopes, len(calls)) == (1, 1, 2)
+    if agree:
+        assert set(plan["preserve"]) == {"左壁灯", "右壁灯"}
+        assert {r["device"] for r in plan["steps"]} == {"阅读灯", "台灯"}
+    else:
+        assert plan["route"] == "stop" and not plan["steps"]
 
 
 def test_set_context_changes_only_membership_evidence(session):

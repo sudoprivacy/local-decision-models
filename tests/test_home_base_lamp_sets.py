@@ -124,6 +124,57 @@ def test_original_words_and_members_are_bound(mod):
     assert b.binding != a.binding and len(b.decision.steps) == 3
 
 
+def test_shared_ending_requires_the_same_scope_review(mod):
+    source = record(names=("顶棚灯带", "阅读灯", "墙边灯带", "台灯"))
+    original = deepcopy(source)
+    assert mod.review(source, never, never) is None
+    family, logical = mod.project(source, shared_endings=True)
+    assert family.alias == "灯带" and set(family.members) == {"顶棚灯带", "墙边灯带"}
+    assert logical["text"] == source["text"]
+    result = mod.review(source, fake(mod), yes, shared_endings=True)
+    assert result.decision == Decision("write", tuple((n, "off") for n in family.members))
+    veto = mod.review(source, fake(mod), lambda q: ([[0.2, 0.8]], 3), shared_endings=True)
+    assert veto.decision == Decision("stop") and source == original
+
+
+@pytest.mark.parametrize("phrase", ["打开顶棚灯带", "查一下墙边灯带", "关闭所有灯", "打开阅读灯"])
+def test_shared_ending_never_masks_an_exact_name_or_single_character(mod, phrase):
+    source = record(phrase, ("顶棚灯带", "阅读灯", "墙边灯带", "台灯"))
+    assert mod.review(source, never, never, shared_endings=True) is None
+
+
+@pytest.mark.parametrize(
+    "phrase,rest",
+    [
+        ("开一条灯带", ()),
+        ("开所有灯带，但不要开顶棚灯带", ()),
+        ("开所有灯带", ("灯带1", "灯带2")),
+        ("开所有灯带", ("灯带",)),
+        ("关灯带3", ()),
+        ("关闭所有灯带", ("灯带控制灯",)),
+    ],
+)
+def test_ambiguous_ending_cannot_fall_back_to_whole_room(mod, phrase, rest):
+    source = record(phrase, ("顶棚灯带", "墙边灯带", "主灯", *rest))
+    assert mod.review(source, never, never, shared_endings=True).decision == Decision("stop")
+
+
+def test_longer_ending_selects_only_matching_candidates(mod):
+    names = ("北走廊灯带", "南走廊灯带", "书柜灯带", "主灯")
+    for order in (names, names[::-1]):
+        family, _ = mod.project(record("打开所有走廊灯带", order), shared_endings=True)
+        assert family.alias == "走廊灯带" and set(family.members) == set(names[:2])
+        larger, _ = mod.project(record("打开所有灯带", order), shared_endings=True)
+        assert larger.alias == "灯带" and set(larger.members) == set(names[:3])
+
+
+@pytest.mark.parametrize("namespace", ["registered_rooms", "registered_scenes"])
+def test_shared_ending_must_not_collide_with_other_site_names(mod, namespace):
+    source = record(names=("顶棚灯带", "墙边灯带", "主灯"))
+    source.setdefault(namespace, []).append("灯带展区")
+    assert mod.review(source, never, never, shared_endings=True).decision == Decision("stop")
+
+
 def test_scope_veto_drops_whole_plan(mod):
     x = record("关掉靠窗的灯带，顺便打开筒灯")
     submit = fake(mod, (("灯带", "off"), ("筒灯", "on")), choice="pair")

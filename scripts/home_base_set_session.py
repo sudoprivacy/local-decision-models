@@ -42,7 +42,7 @@ def _plan(decision, binding, ms, reason):
     return result
 
 
-def _mixed_alias(source, record):
+def _mixed_alias(source, record, *, shared_endings=False):
     # A registered label can hide a member or create a new numbered series.
     # Never collapse a series reconstructed from two different naming views.
     if record["snapshot"] == source["snapshot"]:
@@ -50,8 +50,8 @@ def _mixed_alias(source, record):
     raw = dict(source, text=record["text"])
     for doc in (raw, record):
         room = sets.audit.coverage._input(doc)
-        prefixes = tuple(sets._candidates(room))
-        words = tuple(sets.h.Device(f.alias, "lamp") for f in prefixes)
+        candidates = sets._candidates(room, shared_endings=shared_endings)
+        words = tuple(sets.h.Device(f.alias, "lamp") for f in candidates)
         if any(d in words for _, _, d in sets.h._reference_spans(room.devices + words, record["text"])):
             return True
     return False
@@ -97,8 +97,7 @@ def _preview(factory, score, individual_factory=None):
     def advise(source, record):
         digests = []
 
-        def scored(batch):
-            rows = room_questions(batch)
+        def scored(rows):
             raw = encoded(rows)
             answer = score(rows)
             if raw != encoded(rows):
@@ -106,7 +105,14 @@ def _preview(factory, score, individual_factory=None):
             digests.append(sha(raw))
             return answer
 
-        plan, batches, scopes = build(factory, scored, individual_factory=individual_factory)(source, record)
+        def planning(batch):
+            return scored(room_questions(batch))
+
+        # Complement checks also have three rows. Their two-way choices
+        # never use the planner's route menu, but must still be bound.
+        plan, batches, scopes = _planner(factory, planning, scored, individual_factory, shared_endings=True)(
+            source, record
+        )
         if len(digests) != batches + scopes:
             raise ValueError("unbound_room_questions")
         binding = sha(encoded([OPTIONS_VERSION, plan["request_binding"], digests]))
@@ -119,21 +125,24 @@ def build(factory, score, *, room_options=False, individual_factory=None):
     """Share one model. Bind each group result to the enriched inputs and all checks."""
     if room_options:
         return _preview(factory, score, individual_factory)
+    return _planner(factory, score, score, individual_factory, shared_endings=False)
 
+
+def _planner(factory, score, scope_score, individual_factory, *, shared_endings):
     from home_base_room_cli import _checked
 
     # A logical group projected as a lamp must still use the original group checks.
     normal = (factory if individual_factory is None else individual_factory)(score)
 
     def advise(source, record):
-        if _mixed_alias(source, record):
+        if _mixed_alias(source, record, shared_endings=shared_endings):
             binding = sha(encoded([VERSION, source, record, "mixed_names"]))
             return _plan(sets.h.Decision("stop"), binding, 0, "mixed_group_names"), 0, 0
 
         results, actual, scope_ms = [], [], []
 
         def submit(logical):
-            family, expected = sets.project(record)
+            family, expected = sets.project(record, shared_endings=shared_endings)
             if results or logical != expected:
                 raise ValueError("different_group_view")
 
@@ -158,13 +167,13 @@ def build(factory, score, *, room_options=False, individual_factory=None):
             if not results or scope_ms:
                 raise ValueError("unexpected_scope_review")
             raw = encoded(batch)
-            vectors, ms = score(batch)
+            vectors, ms = scope_score(batch)
             if raw != encoded(batch):
                 raise ValueError("mutated_scope_question")
             scope_ms.append(ms)
             return vectors, ms
 
-        group = sets.review(record, submit, scope)
+        group = sets.review(record, submit, scope, shared_endings=shared_endings)
         if group is None:
             if results or scope_ms:
                 raise ValueError("unexpected_group_result")
