@@ -91,7 +91,7 @@ def room_questions(batch):
     return rows
 
 
-def _preview(factory, score):
+def _preview(factory, score, individual_factory=None):
     from home_base_room_service import OPTIONS_VERSION
 
     def advise(source, record):
@@ -106,7 +106,7 @@ def _preview(factory, score):
             digests.append(sha(raw))
             return answer
 
-        plan, batches, scopes = build(factory, scored)(source, record)
+        plan, batches, scopes = build(factory, scored, individual_factory=individual_factory)(source, record)
         if len(digests) != batches + scopes:
             raise ValueError("unbound_room_questions")
         binding = sha(encoded([OPTIONS_VERSION, plan["request_binding"], digests]))
@@ -115,14 +115,15 @@ def _preview(factory, score):
     return advise
 
 
-def build(factory, score, *, room_options=False):
+def build(factory, score, *, room_options=False, individual_factory=None):
     """Share one model. Bind each group result to the enriched inputs and all checks."""
     if room_options:
-        return _preview(factory, score)
+        return _preview(factory, score, individual_factory)
 
     from home_base_room_cli import _checked
 
-    normal = factory(score)
+    # A logical group projected as a lamp must still use the original group checks.
+    normal = (factory if individual_factory is None else individual_factory)(score)
 
     def advise(source, record):
         if _mixed_alias(source, record):

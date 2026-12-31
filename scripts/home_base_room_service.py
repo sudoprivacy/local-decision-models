@@ -356,6 +356,7 @@ def serve(
     registered_names=False,
     lamp_sets=False,
     room_options=False,
+    review_update=None,
 ):
     import home_base_preview_worker as worker
     import home_base_room_kit as kit
@@ -371,7 +372,13 @@ def serve(
     if registered_names:
         _registered_names(doc)
     torch.set_num_threads(1)
-    if lamp_sets:
+    if review_update is not None:
+        import home_base_room_update as update
+
+        propose = update.load(
+            model, bundle, pin, review_update, lamp_sets=lamp_sets, room_options=room_options
+        )
+    elif lamp_sets:
         import home_base_set_session as experiment
 
         propose = experiment.load(model, bundle, pin, room_options=room_options)
@@ -451,6 +458,11 @@ def main():
         run.add_argument("--" + item, required=True, type=Path)
     run.add_argument("--seconds", required=True, type=int)
     run.add_argument("--requests", required=True, type=int)
+    run.add_argument(
+        "--review-update",
+        type=Path,
+        help="Pinned offline double-lamp update. Use its digest for serve and ask.",
+    )
     query.add_argument("--with-request-id", action="store_true", help="Include the nonce for offline checks")
     args = parser.parse_args()
     try:
@@ -465,6 +477,7 @@ def main():
                 args.catalog_pin,
                 seconds=args.seconds,
                 requests=args.requests,
+                review_update=args.review_update,
                 registered_names=args.registered_names,
                 lamp_sets=args.lamp_sets,
                 room_options=args.room_options,

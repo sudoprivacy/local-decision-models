@@ -355,6 +355,36 @@ result = review(record, trace=frozen_trace)
 
 除整份计划外，按组检查两条方向相反的指令、整句取消和越出房间或清单的指令。每条本地指令用两盏灯的四种初态独立模拟，分别统计目标已满足、确实发生改变、错误计划、保留对象变化和恢复结果。被拦住的方案即便碰巧已到目标也不能算作答对。重新用于排障的题另列，不能与下一批未看过的测试题合并报告。
 
+### 为已有房间包加装双灯复核更新
+
+`home_base_room_update.py` 给已通过计数检查的房间包增加一份可选权重。保留原 9B、适配器和房间目录。仅在用户点名两盏不同的灯且没有提取到数值候选时，才检查是否使用新版方向、位置和范围判断。灯组投影沿用原来的组内核对。单灯、调光、其他设备等请求仍走原复核。模型的第一批分数只计算一次。遇到明确时间限制时仍执行上文的时间检查。
+
+准备原房间包和五份完整的复核权重文件。每份都须从同一份原始 `review.safetensors` 单独派生。位置文件只改三份 `paired_place`，方向文件和方向交叉核对文件分别只改 `power`，方位参照文件只改 `omission`，范围文件只改 `scope_1` 和 `scope_2`。最后一份方向权重只参与核对。保留每份来源独立核实过的 SHA-256。所有文件放在仓库外。
+
+```bash
+umask 077
+export PYTHONPATH=src:scripts
+UPDATE="$PRIVATE/pair-update.safetensors"
+python -B scripts/home_base_room_update.py seal \
+  --model "$NF4" --bundle "$ROOM_BUNDLE" --digest "$ROOM_PIN" --update "$UPDATE" \
+  --locations "$LOCATIONS" "$LOCATIONS_SHA" --direction "$DIRECTION" "$DIRECTION_SHA" \
+  --landmark "$LANDMARK" "$LANDMARK_SHA" --scope "$SCOPE" "$SCOPE_SHA" \
+  --verifier "$VERIFIER" "$VERIFIER_SHA"
+```
+
+输出路径必须在模型目录与原包目录之外，且不能已存在。核对输出的 `parent` 与原包摘要一致，将返回的 `digest` 作为 `UPDATE_PIN` 独立保存。更新文件内只保留变动的复核权重和绑定信息。它绑定原包、原复核文件及配套运行代码。接收端先单独验证，再启动新的预览进程。
+
+```bash
+python -B scripts/home_base_room_update.py verify \
+  --model "$NF4" --bundle "$ROOM_BUNDLE" --digest "$UPDATE_PIN" --update "$UPDATE"
+python -B scripts/home_base_room_service.py serve \
+  --model "$NF4" --bundle "$ROOM_BUNDLE" --review-update "$UPDATE" --digest "$UPDATE_PIN" \
+  --catalog "$CATALOG" --catalog-sha256 "$CATALOG_PIN" --directory "$SESSION_DIR" \
+  --registered-names --lamp-sets --room-options --seconds 900 --requests 100
+```
+
+`ask` 和 `pipe` 使用同一组会话参数和 `--digest "$UPDATE_PIN"`。只有服务端读取更新文件。按下节构建 MossWork 预览程序时也要把 `--office-room-preview` 的参数换成更新摘要，并使用该程序导出的模拟目录。回退时停用新进程，用原包摘要启动原服务，去掉 `--review-update`，同时切回原预览程序。不要混用两个会话。更新不增加执行、调度或外发能力。
+
 ### 在 MossWork 的「住宅方案试用」预览整屋计划
 
 为隔离试用环境单独构建宿主程序，沿用原来的 `mentor-office-preview` 插件。新开关只改变合成试用请求的处理方式。既有员工、对话、定时任务隔离、模型双凭据核验和非试用请求的入口保持原样。默认构建不启用整屋试用。没有安装插件或已认证的模型宿主时，单独运行下列命令不会发布网页。
