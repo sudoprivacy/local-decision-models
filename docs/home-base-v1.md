@@ -150,6 +150,47 @@ Linux 客户端沿用 `home_base_room_service.ask_with_packet`，传入新清单
 - 只有一句话中明确出现一次当前登记房间名，且原检测器的全部可疑字符都落在这段名称里，才用另一套模型复核。新模型仍有疑点时保留原来的拦截。其他房间、编号前缀、重复指代、与设备名重叠、房间名之外的可疑字符均不能借此消除原提示。
 - 对照时分别统计完整计划、错误写入建议、漏判、原先正确但本次退步的数量。用原话逐条配对比较耗时，并单列实际加了名称信息的请求。综合题与故障诊断题可能重复，不能相加作为独立用户的成功率。
 
+### 在同一个试用进程里核对整屋、单灯和双灯
+
+`scripts/home_base_reviewed_room.py` 只在本机提供计划预览。服务复用一份已验证的房间包和一个 9B 评分器。客户端不能传入任意文件、选择复核版本或连接网关。现有网页和原版试用服务的启动方式保持不变。
+
+**准备私有目录。** 将下列 15 个文件放在 Git 以外的同一个私有目录。程序保留发布版本中完整的 `scripts/` 和 `src/` 目录结构，避免不同版本的同名模块出现在搜索路径上。
+
+| 文件 | 内容 |
+| --- | --- |
+| `recipe.json`、`address.safetensors`、`update.safetensors` | 上一节的登记名清单、地点模型和双灯复核更新 |
+| `scope.safetensors`、`flat.safetensors`、`effects.safetensors` | 单目标范围复核、打乱训练的方向复核、处理改口时的方向复核 |
+| `roles0.safetensors`、`roles1.safetensors` | 改口后只留一项的两份范围模型 |
+| `dual0.safetensors` 至 `dual2.safetensors` | 两项同时保留的三份范围模型，按初始范围模型、范围组第一份和第二份的顺序排列 |
+| `purpose0.safetensors` 至 `purpose2.safetensors` | 三份整句用途模型 |
+| `reviews.json` | 新的清单，绑定上列文件和对应的复核代码 |
+
+生成时调用 `home_base_reviewed_room.manifest(recipe, digests, purposes)`，原样保存返回的字节。第一个参数是已核验的 `recipe.json` 摘要。第二个参数将模块常量 `PARTS` 中的每个名字映射到权重摘要。第三个参数按文件编号传三个对象，每个只含训练记录中的 `digest`、`design`、`chars`。全部摘要均为小写 SHA-256。发布时单独核验清单摘要 `REVIEWS_SHA`。不要从待验目录重新生成可信摘要。
+
+```bash
+umask 077
+export PYTHONPATH=src
+python -B scripts/home_base_reviewed_room.py verify \
+  --model "$MODEL" --bundle "$ROOM_KIT" --reviews "$REVIEWS" --digest "$REVIEWS_SHA"
+python -B scripts/home_base_reviewed_room.py serve \
+  --model "$MODEL" --bundle "$ROOM_KIT" --reviews "$REVIEWS" --digest "$REVIEWS_SHA" \
+  --catalog "$CATALOG" --catalog-sha256 "$CATALOG_SHA" \
+  --directory "$PRIVATE_SOCKET_DIR" --seconds 600 --requests 100
+```
+
+`verify` 只校验模型和复核包。Linux 下 `serve` 另行核对房间目录和已创建的 0700 套接字目录。出现 `ready` 后，同一系统用户在第二个终端以原客户端提交一行原话。
+
+```bash
+export PYTHONPATH=src
+printf '%s\n' '这个房间都有哪些设备？' | python -B scripts/home_base_room_service.py ask \
+  --directory "$PRIVATE_SOCKET_DIR" --digest "$REVIEWS_SHA" --catalog-sha256 "$CATALOG_SHA" \
+  --registered-names --lamp-sets --room-options
+```
+
+**如何对照。** `home_base_scope_contrast.fit` 只续训通用范围模型。每组八条依次为两项肯定、否定只做一项的两种语序、强调不遗漏、只做首项、只做末项、全部取消及另一种不应操作的请求。训练时每步取 32 条打乱后的新例和 32 条旧例。另传不含标签的测试编码用于排除重叠。
+
+`home_base_both_scope.bind` 在整份计划复核前选择范围模型。须恰好点名两盏不同的灯、没有数值参数，原始四道题共同提出两盏灯立即开关的完整草案，三份新判断也都明确认为两项有效。其余情况沿用原选择。只替换范围判断，继续进行地点、遗漏、撤销、方向和整句用途等复核。不重试、不补动作。验收应同时覆盖单目标、两目标、取消、转述、额外设备，以及保持对象和错误目标的回归。
+
 ### 双灯登记名的离线对照
 
 `home_base_pair_context.questions(catalog, text, context=False)` 重建两盏独立灯的首批四道题。输入目录只用已验证的能力清单。对照组传 `context=True`，在每道题的房间信息里加入两盏灯的登记名称和地点说明。保留用户原话、两盏灯的先后次序、每道题的选项和整句复核。测试时把实际提交的批次摘要与重建结果逐一对照。延时复核和灯组投影不使用这一变化。
