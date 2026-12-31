@@ -7,6 +7,7 @@ import os
 import sys
 import tempfile
 from contextlib import ExitStack
+from copy import deepcopy
 from datetime import datetime, timezone
 from hashlib import sha256
 from pathlib import Path
@@ -112,11 +113,21 @@ def run(web, native, row, root, *, resident=None):
         return proposal
 
     def sample(*args, **kwargs):
+        if not calls and row.get("intent_first"):
+            # Only the text and pinned directory go to the first planner.
+            # A signing score always requires a new call after the second read.
+            resident.prepare_intent()
         print('{"sample":true}', flush=True)
         current = json.loads(sys.stdin.buffer.readline())
         assert current == row["before"]
         calls.append("sample")
-        return snapshot(current, handles)
+        result = snapshot(current, handles)
+        if resident is not None:
+            # Only four lamps are backed by the fixture gateway. Keep the
+            # independently supplied non-lamp context in both observations.
+            assert all(d["product_type"] in (6, 7, 13, 138) for d in row.get("context_devices", []))
+            result["devices"].extend(deepcopy(row.get("context_devices", [])))
+        return result
 
     policy = register(web, native, root, snapshot(row["before"], handles))
 

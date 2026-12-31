@@ -29,6 +29,7 @@ def run(web, native, row, directory):
         row["kit_pin"],
         lambda packet: ask("planner", packet),
         lambda query: ask("reviewer", query),
+        room_options=row["room_options"],
     )
     return fixture.run(web, native, row, directory, resident=turn)
 

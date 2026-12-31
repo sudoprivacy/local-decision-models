@@ -1,5 +1,7 @@
 """The experimental bridge can only agree with two independently reviewed room scores."""
 
+import json
+from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -123,6 +125,145 @@ def test_failed_confirmation_cannot_be_reused(sample, monkeypatch, fault):
                 with pytest.raises(ValueError):
                     turn.score(turn.text, after, confirmation=True)
     assert len(calls) <= 2
+    with pytest.raises(ValueError, match="invalid_review_order"):
+        turn.score(turn.text, obs, confirmation=True)
+
+
+def full_room(sample):
+    from home_base_keep_session import Turn, service
+
+    old, obs, request, _, calls, _ = sample
+    doc = json.loads(old.source.read_bytes())
+    sensor = dict(label="探头", product_type=138, state={})
+    doc["snapshot"]["devices"].append(sensor)
+    obs["devices"].append(dict(sensor, online=True, state=dict(illuminance_lux=32, motion_detected=False)))
+    old.source.write_bytes(service.encoded(doc))
+    pin = service.sha(old.source.read_bytes())
+    turn = Turn(
+        old.text, old.room, old.source, pin, old.kit_pin, old.planner, old.reviewer, room_options=True
+    )
+    return turn, obs, request, calls
+
+
+def test_prepared_intent_is_not_a_confirmation_or_a_stateful_score(sample):
+    turn, obs, request, calls = full_room(sample)
+    assert turn.prepare_intent() is None
+    assert len(calls) == 1 and "observed_at" not in calls[0] and "lamps" not in calls[0]
+    request["observed_at"] = obs["observed_at"] = datetime.now(UTC).isoformat()
+    first = turn.score(turn.text, obs)
+    assert first["executed"] is False and first["observed_at"] == obs["observed_at"] and len(calls) == 1
+    turn.pair(request)
+    assert turn.agreement(turn.text, obs).preserve == "筒灯"
+    after = dict(obs, observed_at=datetime.now(UTC).isoformat())
+    assert turn.score(turn.text, after, confirmation=True)["observed_at"] == after["observed_at"]
+    assert len(calls) == 2 and calls[0]["id"] != calls[1]["id"]
+    with pytest.raises(ValueError, match="invalid_review_order"):
+        turn.prepare_intent()
+
+
+@pytest.mark.parametrize("fault", ["legacy", "repeated", "earlier", "future", "expired", "text", "confirm"])
+def test_prepared_intent_never_reuses_a_sample_or_a_plan(sample, fault, monkeypatch):
+    import home_base_keep_session as session
+
+    turn, obs, _, calls = full_room(sample)
+    if fault == "legacy":
+        turn = sample[0]
+    clock = [9.0]
+    monkeypatch.setattr(session, "monotonic", lambda: clock[0])
+    with pytest.raises(ValueError):
+        turn.prepare_intent()
+        if fault == "repeated":
+            turn.prepare_intent()
+        if fault != "earlier":
+            obs["observed_at"] = (datetime.now(UTC) + timedelta(seconds=int(fault == "future"))).isoformat()
+        if fault == "expired":
+            clock[0] += 5.001
+        turn.score("其他指令" if fault == "text" else turn.text, obs, confirmation=fault == "confirm")
+    with pytest.raises(ValueError, match="invalid_review_order"):
+        turn.score(turn.text, obs)
+    assert len(calls) == (0 if fault == "legacy" else 1)
+
+
+def test_expired_first_read_is_rejected_even_if_reviews_agree(sample, monkeypatch):
+    import home_base_keep_session as session
+
+    turn, obs, request, _ = full_room(sample)
+    turn.score(turn.text, obs)
+    turn.pair(request)
+    later = datetime.fromisoformat(obs["observed_at"]) + timedelta(seconds=5.001)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz):
+            return later.astimezone(tz)
+
+    monkeypatch.setattr(session, "datetime", Clock)
+    with pytest.raises(ValueError, match="stale_snapshot"):
+        turn.agreement(turn.text, obs)
+    with pytest.raises(ValueError, match="invalid_review_order"):
+        turn.score(turn.text, obs, confirmation=True)
+
+
+def test_current_room_protocol_must_be_explicit_and_match_both_passes(sample):
+    from home_base_keep_session import Turn, service
+
+    turn, obs, request, calls = full_room(sample)
+    with pytest.raises(ValueError, match="invalid_session_options"):
+        Turn(
+            turn.text,
+            turn.room,
+            turn.source,
+            turn.catalog_pin,
+            turn.kit_pin,
+            turn.planner,
+            turn.reviewer,
+            room_options=1,
+        )
+    turn.score(turn.text, obs)
+    turn.pair(request)
+    assert turn.agreement(turn.text, obs).preserve == "筒灯"
+    after = deepcopy(obs)
+    after["observed_at"] = datetime.now(UTC).isoformat()
+    after["devices"][-1]["state"]["illuminance_lux"] = 31
+    assert turn.score(turn.text, after, confirmation=True)["action"] == "turn_on"
+    assert len(calls) == 2 and calls[0]["id"] != calls[1]["id"]
+    for sent in calls:
+        for enabled in (True, False):
+            key = service.session_key(
+                turn.kit_pin, turn.catalog_pin, registered_names=True, lamp_sets=True, room_options=enabled
+            )
+            if enabled:
+                service._validate(sent, key, lamp_sets=True)
+            else:
+                with pytest.raises(ValueError):
+                    service._validate(sent, key, lamp_sets=True)
+
+
+@pytest.mark.parametrize(
+    "fault", ["missing", "offline", "between", "changed_catalog", "second_offline", "second_channel"]
+)
+def test_full_room_cannot_fall_back_to_lamps_alone(sample, fault):
+    turn, obs, request, calls = full_room(sample)
+    if fault == "offline":
+        obs["devices"][-1]["online"] = False
+    if fault == "missing":
+        obs["devices"].pop()
+    with pytest.raises(ValueError):
+        turn.score(turn.text, obs)
+        turn.pair(request)
+        if fault == "between":
+            obs["devices"][-1]["state"]["illuminance_lux"] = 99
+        if fault == "changed_catalog":
+            turn.source.write_bytes(turn.source.read_bytes() + b" ")
+        turn.agreement(turn.text, obs)
+        after = deepcopy(obs)
+        after["observed_at"] = datetime.now(UTC).isoformat()
+        if fault == "second_offline":
+            after["devices"][-1]["online"] = False
+        if fault == "second_channel":
+            after["devices"][-1].update(product_type=7, state=dict(channel_power={"1": True}))
+        turn.score(turn.text, after, confirmation=True)
+    assert len(calls) == (2 if fault.startswith("second") else 1)
     with pytest.raises(ValueError, match="invalid_review_order"):
         turn.score(turn.text, obs, confirmation=True)
 

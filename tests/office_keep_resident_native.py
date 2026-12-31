@@ -35,6 +35,9 @@ def exercise(
     planner,
     reviewer,
     initial=None,
+    room_options=False,
+    context_devices=(),
+    intent_first=False,
 ):
     from test_absolute_lamp_field import __file__ as fixture_file
 
@@ -62,6 +65,9 @@ def exercise(
     assert mock is gateway and server.server_address[0] == "127.0.0.1"
     assert server.auth == b"Bearer test-service" and config["environment"] == "office"
     message = uuid4().hex
+    assert type(room_options) is bool and (room_options or not context_devices)
+    assert type(intent_first) is bool and (room_options or not intent_first)
+    assert all(d["product_type"] in (6, 7, 13, 138) for d in context_devices)
     row = dict(
         arm="candidate",
         text=text,
@@ -73,11 +79,15 @@ def exercise(
         before=before,
         port=server.server_port,
         handles=handles,
+        room_options=room_options,
+        context_devices=context_devices,
+        intent_first=intent_first,
     )
     events, times, ids_seen = [], [], set()
     start = monotonic_ns()
     response = send(row)
-    for phase in ("sample", "planner", "reviewer", "sample", "planner"):
+    first = ("planner", "sample") if intent_first else ("sample", "planner")
+    for phase in (*first, "reviewer", "sample", "planner"):
         if "calls" in response:
             break
         assert set(response) == {phase}
@@ -103,7 +113,7 @@ def exercise(
     actual = None
     if receipt:
         assert response["calls"] == ["sample", "first", "pair", "blind", "sample", "second"]
-        assert events == ["sample", "planner", "reviewer", "sample", "planner"]
+        assert events == [*first, "reviewer", "sample", "planner"]
         assert receipt["environment"] == config["environment"] and receipt["message"] == message
         assert receipt["executed"] is receipt["gateway_ack"] is True
         name = receipt["lamp_name"]

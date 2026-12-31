@@ -8,8 +8,10 @@ lamp when a pair is rejected.
 
 from copy import deepcopy
 from datetime import UTC, datetime
+from time import monotonic
 
 import home_base_lamp_session as lamps
+import home_base_office_room as office
 import home_base_room_service as service
 from home_base_prepare import encoded
 
@@ -25,27 +27,64 @@ def _exchange(call, request):
 
 
 class Turn:
-    def __init__(self, text, room, source, catalog_pin, kit_pin, planner, reviewer):
+    def __init__(self, text, room, source, catalog_pin, kit_pin, planner, reviewer, *, room_options=False):
+        if type(room_options) is not bool:
+            raise ValueError("invalid_session_options")
         self.text, self.room = text, room
         self.source, self.catalog_pin, self.kit_pin = source, catalog_pin, kit_pin
+        self._room_options = room_options
         self.planner, self.reviewer = planner, reviewer
         self.stage = "initial"
         self.opinion = None
+        self._intent = None
 
     def _consume(self, stage):
         previous, self.stage = self.stage, "closed"
         if previous != stage:
+            self._intent = None
             raise ValueError("invalid_review_order")
+
+    def _ask(self, text):
+        packet = service.packet(
+            self.kit_pin,
+            self.catalog_pin,
+            text,
+            registered_names=True,
+            lamp_sets=True,
+            room_options=self._room_options,
+        )
+        return packet, _exchange(self.planner, packet)
+
+    def prepare_intent(self):
+        """Plan against a state-free directory once. No device observation or field score yet."""
+        self._consume("initial")
+        if not self._room_options:
+            raise ValueError("room_options_required")
+        start = monotonic()
+        packet, answer = self._ask(self.text)
+        service.unpack(packet, answer)
+        self._intent = packet, answer, start, datetime.now(UTC)
+        self.stage = "observe"
 
     def score(self, text, observation, *, confirmation=False):
         """No write-shaped output for deferred, ambiguous or unrepresentable requests."""
-        self._consume("confirm" if confirmation else "initial")
+        intent, self._intent = self._intent, None
+        self._consume("confirm" if confirmation else "observe" if intent is not None else "initial")
         if text != self.text:
             raise ValueError("different_request")
         snap = deepcopy(observation)
-        options = dict(registered_names=True, lamp_sets=True)
-        packet = service.packet(self.kit_pin, self.catalog_pin, text, **options)
-        answer = _exchange(self.planner, packet)
+        options = dict(registered_names=True, lamp_sets=True, room_options=self._room_options)
+        if intent is None:
+            packet, answer = self._ask(text)
+        else:
+            packet, answer, start, prepared = intent
+            observed = datetime.fromisoformat(snap["observed_at"])
+            if not (
+                0 <= monotonic() - start <= 5
+                and observed.tzinfo is not None
+                and prepared < observed <= datetime.now(UTC)
+            ):
+                raise ValueError("invalid_intent_observation")
         plan = service.unpack(packet, answer)["plan"]
         projection = lamps.project(
             packet,
@@ -61,6 +100,8 @@ class Turn:
         )
         if snap != observation:
             raise ValueError("sample_changed")
+        if self._room_options and any(row.get("online") is not True for row in snap["devices"]):
+            raise ValueError("unverified_room")
         result = dict(
             mode="advice",
             model="home-decision-9b",
@@ -101,6 +142,8 @@ class Turn:
             self.binding = plan["request_binding"]
             self.projection = projection
             self.stamp = result["observed_at"]
+            if self._room_options:
+                self._sample_digest = service.sha(encoded(snap))
             self.stage = "pair"
         return dict(result, target=change.label, action="turn_on" if change.value else "turn_off")
 
@@ -132,6 +175,12 @@ class Turn:
     def agreement(self, text, observation):
         """A second score still has to confirm this agreement on a new observation."""
         self._consume("opinion")
+        if self._room_options:
+            if self._sample_digest != service.sha(encoded(observation)):
+                raise ValueError("different_review_sample")
+            office.observed_catalog(
+                service.catalog(self.source, self.catalog_pin), observation, datetime.now(UTC)
+            )
         if (
             text != self.text
             or observation["observed_at"] != self.stamp
