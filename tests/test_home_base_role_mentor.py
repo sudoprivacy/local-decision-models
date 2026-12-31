@@ -118,6 +118,33 @@ def test_recovery_uses_only_original_op_and_never_changes_both(m, choice):
     }.get(choice, result.original)
 
 
+@pytest.mark.parametrize("choice", ["甲", "乙"])
+@pytest.mark.parametrize("other", ["stop", "status", "on", "off", "preserve"])
+def test_stopped_route_requires_actual_preservation_of_the_other_device(m, choice, other):
+    labels = ["off", other] if choice == "甲" else [other, "on"]
+    trial = m.compare(ROOM, TEXT, scores(m, ["stop", *labels, "named_now"]), row(m, choice))
+    assert trial.original == trial.veto == h.Decision("stop")
+    if other != "preserve":
+        assert trial.recovery == trial.original
+    elif choice == "甲":
+        assert trial.recovery == h.Decision("write", (("灯10", "off"),), ("灯1",))
+    else:
+        assert trial.recovery == h.Decision("write", (("灯1", "on"),), ("灯10",))
+
+
+def test_tied_route_cannot_recover_from_a_device_vote(m):
+    answer = scores(m, ["stop", "on", "preserve", "named_now"])
+    batch = m.turn.questions(ROOM, TEXT)
+    values = [v for _, v in answer["votes"]]
+    values[0] = [0.5 if code in ("one", "stop") else 0.0 for code in batch[0]["codes"]]
+    from home_base_score import score_batch
+
+    answer = score_batch(batch, lambda _: (values, 17), turn_review=True)
+    assert answer["votes"][0][0] is None
+    trial = m.compare(ROOM, TEXT, answer, row(m, "甲"))
+    assert trial.recovery == trial.original == h.Decision("stop")
+
+
 @pytest.mark.parametrize("action", ["preserve", "status", "stop"])
 def test_no_action_invented(m, action):
     result = m.compare(ROOM, TEXT, scores(m, ["pair", "on", action, "named_now"]), row(m, "乙"))

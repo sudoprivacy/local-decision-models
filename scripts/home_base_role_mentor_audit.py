@@ -67,7 +67,13 @@ def _retain(room, text, batch, labels, scope):
         return None
     selected = scope - 1
     op = labels[1 + selected]
-    if "preserve" not in batch[2 - selected]["codes"]:
+    other = 2 - selected
+    if "preserve" not in batch[other]["codes"]:
+        return None
+    # A stopped route is distinct from a single-action route with too many
+    # steps. Scope agreement cannot turn the other endpoint's conflicting
+    # vote into a preserve vote. A tied route supplies no decision at all.
+    if labels[0] is None or (labels[0] == "stop" and labels[other] != "preserve"):
         return None
     if op in (None, "stop", "preserve", "motion", "lux", "status", "run"):
         return None
