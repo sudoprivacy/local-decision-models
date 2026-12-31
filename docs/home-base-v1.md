@@ -254,7 +254,29 @@ python scripts/home_base_replay.py --model "$MODEL" --adapter "$CHECKPOINT" --re
 
 ## 「所有灯带」应该包含哪些灯
 
-`scripts/home_base_lamp_sets.py` 是单独的离线实验。调用 `review(record, submit, score)` 时，`submit` 是已核验的本地房间规划器，`score` 为独立的范围问题评分。两者都只接收规划输入。此实验没有启用在房间服务或办公室网页上。
+`scripts/home_base_lamp_sets.py` 用于离线实验。调用 `review(record, submit, score)` 时，`submit` 是已核验的本地房间规划器，`score` 为独立的范围问题评分。两者都只接收规划输入。在[本机房间服务](#用一份房间目录连续试用)中可显式试用。默认关闭，办公室网页没有启用此功能。
+
+启动服务和客户端时都加上 `--lamp-sets`。需要同时接受登记名时，两端都再加 `--registered-names`。Python 客户端对应 `lamp_sets=True` 和 `registered_names=True`。普通服务和试验服务使用不同的会话标识与协议版本。客户端不能在请求中更改成员名单。
+
+```bash
+# 终端一。沿用已核验的模型、目录和私有套接字目录
+python -B scripts/home_base_room_service.py serve --lamp-sets --registered-names \
+  --model "$NF4" --bundle "$ROOM_BUNDLE" --digest "$ROOM_PIN" \
+  --directory "$PRIVATE/sock" --catalog "$PRIVATE/catalog.json" \
+  --catalog-sha256 "$CATALOG_PIN" --seconds 600 --requests 100
+# 终端二。假定本地显示名包含灯带1、灯带2与筒灯
+printf '%s\n' '关闭所有灯带，筒灯别动' | \
+  python -B scripts/home_base_room_service.py ask --lamp-sets --registered-names \
+    --directory "$PRIVATE/sock" --digest "$ROOM_PIN" --catalog-sha256 "$CATALOG_PIN"
+```
+
+`scripts/home_base_set_session.py` 只加载一次整屋包和 9B。在临时视图中将点名的组标成灯组，附上每盏灯的名字并说明整组算一个点名对象。用户原话、其余设备、选项和复核约束都保留。回执摘要覆盖模型实际看到的题目。普通请求仍走原有的整屋规划器。混用设备登记名与候选组名可能改变组员，此时停下。
+
+- `batches` 记录原规划器的评分批数。编号、数量或目录存在歧义而提前停止时为 0，常规规划为 1，另有时间复核时为 2。
+- `scope_batches` 单独记录组范围复核，取值为 0 或 1。该批可含多道题。它和 `batches` 都不能当成底层模型的计算次数。
+- `inference_ms` 包含组范围评分耗时。`planner_ms` 还包括本机复核和名称还原。两者均不含网页和设备等待。建议只供核对，不发指令。旧办公室单项测试接口不会拆解灯组计划。
+
+下面是成员和范围的核对顺序。
 
 1. 在单个房间里，从同一名称后连续编号的灯生成候选集合。例如「灯带1」和「灯带2」形成候选「灯带」。只在原话提到集合时使用。明确的单灯编号优先，普通请求返回 `None`，继续用原规划器。遇到缺号、重名、未知编号、混用集合与其成员等情况，返回停止建议。输入损坏时应终止，不能换一条控制路径重试。
 2. 保留原话，在临时目录里把这几盏灯换成一个对象。保留其他设备，这样仍能讨论「关掉灯带，筒灯别动」。核对整句、逐项动作、保持要求和查询类型，禁止将「所有灯带」扩大为「所有灯」。候选计划通过后，另用原话和组内名单核对是否覆盖整组。

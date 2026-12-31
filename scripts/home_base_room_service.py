@@ -24,13 +24,14 @@ from ldm.home_base_scope import target_conflict
 from ldm.home_base_yeelight import from_snapshot
 
 SCHEMA = "home.room.session.v1"
+SET_SCHEMA = "home.room.numbered-sets.v1"
 CATALOG_LIMIT = 65536
 
 
-def session_key(kit, catalog, *, registered_names=False):
+def session_key(kit, catalog, *, registered_names=False, lamp_sets=False):
     if not all(type(p) is str and re.fullmatch("[a-f0-9]{64}", p) for p in (kit, catalog)):
         raise ValueError("invalid_session_pins")
-    fields = [SCHEMA, kit, catalog]
+    fields = [SET_SCHEMA if lamp_sets else SCHEMA, kit, catalog]
     if registered_names:
         fields.append("registered-names.v1")
     return wire.digest(fields)
@@ -80,17 +81,17 @@ def catalog(path, pin):
     return doc
 
 
-def _validate(request, key):
-    if type(request) is not dict or request.get("schema") != SCHEMA:
+def _validate(request, key, *, lamp_sets=False):
+    if type(request) is not dict or request.get("schema") != (SET_SCHEMA if lamp_sets else SCHEMA):
         raise ValueError("invalid_room_packet")
     wire.validate(dict(request, schema=wire.SCHEMA), key)
     home._text(request["text"], 300)
 
 
-def packet(kit, catalog_pin, text, *, registered_names=False):
-    key = session_key(kit, catalog_pin, registered_names=registered_names)
-    request = dict(wire.packet(text, key), schema=SCHEMA)
-    _validate(request, key)
+def packet(kit, catalog_pin, text, *, registered_names=False, lamp_sets=False):
+    key = session_key(kit, catalog_pin, registered_names=registered_names, lamp_sets=lamp_sets)
+    request = dict(wire.packet(text, key), schema=SET_SCHEMA if lamp_sets else SCHEMA)
+    _validate(request, key, lamp_sets=lamp_sets)
     return request
 
 
@@ -158,35 +159,54 @@ def _advice(plan):
 
 
 def unpack(request, answer):
-    _validate(request, request["kit"])
+    scoped = request["schema"] == SET_SCHEMA
+    _validate(request, request["kit"], lamp_sets=scoped)
+    fields = {"schema", "binding", "scheduled", "cloud", "plan", "planner_ms", "batches"}
+    if scoped:
+        fields.add("scope_batches")
     if (
         type(answer) is not dict
-        or set(answer) != {"schema", "binding", "scheduled", "cloud", "plan", "planner_ms", "batches"}
-        or answer["schema"] != SCHEMA
+        or set(answer) != fields
+        or answer["schema"] != request["schema"]
         or answer["scheduled"] is not False
         or answer["cloud"] is not False
         or type(answer["batches"]) is not int
-        or answer["batches"] not in (1, 2)
+        or answer["batches"] not in ((0, 1, 2) if scoped else (1, 2))
         or type(answer["planner_ms"]) is not int
         or answer["planner_ms"] < 0
         or answer["binding"]
-        != wire.digest([request, answer["plan"], answer["planner_ms"], answer["batches"]])
+        != wire.digest(
+            [request, answer["plan"], answer["planner_ms"], answer["batches"]]
+            + ([answer["scope_batches"]] if scoped else [])
+        )
     ):
         raise ValueError("unbound_room_advice")
     _advice(answer["plan"])
+    if scoped:
+        count = answer["scope_batches"]
+        decision = answer["plan"]
+        if (
+            type(count) is not int
+            or count not in (0, 1)
+            or (count and (answer["batches"] != 1 or decision["route"] not in ("read", "write", "stop")))
+            or (not answer["batches"] and (decision["route"] != "stop" or decision["inference_ms"] != 0))
+        ):
+            raise ValueError("wrong_group_result")
     if answer["batches"] == 2 and answer["plan"]["route"] not in ("mentor", "stop"):
         raise ValueError("wrong_timing_result")
     return answer
 
 
-def ask(directory, kit, catalog_pin, text, *, registered_names=False):
+def ask(directory, kit, catalog_pin, text, *, registered_names=False, lamp_sets=False):
     """Client for a trusted local consumer. Never retry or dispatch a partial answer."""
-    return ask_with_packet(directory, kit, catalog_pin, text, registered_names=registered_names)[1]
+    return ask_with_packet(
+        directory, kit, catalog_pin, text, registered_names=registered_names, lamp_sets=lamp_sets
+    )[1]
 
 
-def ask_with_packet(directory, kit, catalog_pin, text, *, registered_names=False):
+def ask_with_packet(directory, kit, catalog_pin, text, *, registered_names=False, lamp_sets=False):
     """Keep the original private packet alongside its verified reply for local replay."""
-    request = packet(kit, catalog_pin, text, registered_names=registered_names)
+    request = packet(kit, catalog_pin, text, registered_names=registered_names, lamp_sets=lamp_sets)
     path = directory / (request["kit"][:24] + ".sock")
     return request, unpack(request, wire.exchange(path, request))
 
@@ -247,7 +267,7 @@ def _canonical(plan, reverse):
     return result
 
 
-def handler(key, path, catalog_pin, propose, *, registered_names=False):
+def handler(key, path, catalog_pin, propose, *, registered_names=False, lamp_sets=False):
     from home_base_room_cli import _checked
 
     source = catalog(path, catalog_pin)
@@ -257,36 +277,53 @@ def handler(key, path, catalog_pin, propose, *, registered_names=False):
         wire.check_peer(conn)
         conn.settimeout(2)
         request = wire.receive(conn)
-        _validate(request, key)
+        _validate(request, key, lamp_sets=lamp_sets)
         _current(path, catalog_pin)
         start = monotonic_ns()
         record, reverse = _view(source, request["text"], registry)
-        result = propose(deepcopy(record))
-        receipt = _checked(record, result)
-        plan = _canonical(receipt["plan"], reverse)
+        if lamp_sets:
+            plan, batches, scopes = propose(source, record)
+        else:
+            result = propose(deepcopy(record))
+            plan = _checked(record, result)["plan"]
+            batches = 1 + int(result.timing is not None)
+        plan = _canonical(plan, reverse)
         elapsed = round((monotonic_ns() - start) / 1e6)
         _current(path, catalog_pin)
-        batches = 1 + int(result.timing is not None)
         answer = dict(
-            schema=SCHEMA,
+            schema=request["schema"],
             scheduled=False,
             cloud=False,
             plan=plan,
             planner_ms=elapsed,
             batches=batches,
-            binding=wire.digest([request, plan, elapsed, batches]),
+            binding=wire.digest([request, plan, elapsed, batches] + ([scopes] if lamp_sets else [])),
         )
+        if lamp_sets:
+            answer["scope_batches"] = scopes
         wire.send(conn, unpack(request, answer))
 
     return handle
 
 
-def serve(directory, model, bundle, pin, source, catalog_pin, *, seconds, requests, registered_names=False):
+def serve(
+    directory,
+    model,
+    bundle,
+    pin,
+    source,
+    catalog_pin,
+    *,
+    seconds,
+    requests,
+    registered_names=False,
+    lamp_sets=False,
+):
     import home_base_preview_worker as worker
     import home_base_room_kit as kit
     import torch
 
-    key = session_key(pin, catalog_pin, registered_names=registered_names)
+    key = session_key(pin, catalog_pin, registered_names=registered_names, lamp_sets=lamp_sets)
     wire.check_owner(directory, directory=True)
     if not 1 <= seconds <= 86400 or not 1 <= requests <= 10000:
         raise ValueError("bounded_session_required")
@@ -294,11 +331,16 @@ def serve(directory, model, bundle, pin, source, catalog_pin, *, seconds, reques
     if registered_names:
         _registered_names(doc)
     torch.set_num_threads(1)
-    propose = kit.load(model, bundle, pin)
+    if lamp_sets:
+        import home_base_set_session as experiment
+
+        propose = experiment.load(model, bundle, pin)
+    else:
+        propose = kit.load(model, bundle, pin)
     worker.listen(
         directory,
         key,
-        handler(key, source, catalog_pin, propose, registered_names=registered_names),
+        handler(key, source, catalog_pin, propose, registered_names=registered_names, lamp_sets=lamp_sets),
         seconds=seconds,
         requests=requests,
     )
@@ -309,6 +351,11 @@ def main():
     cmd = parser.add_subparsers(dest="mode", required=True)
     run, query = cmd.add_parser("serve"), cmd.add_parser("ask")
     for sub in (run, query):
+        sub.add_argument(
+            "--lamp-sets",
+            action="store_true",
+            help="Experiment with numbered lamp families in local planning only",
+        )
         sub.add_argument(
             "--registered-names",
             action="store_true",
@@ -336,6 +383,7 @@ def main():
                 seconds=args.seconds,
                 requests=args.requests,
                 registered_names=args.registered_names,
+                lamp_sets=args.lamp_sets,
             )
         else:
             raw = sys.stdin.buffer.readline(1202)
@@ -347,6 +395,7 @@ def main():
                 args.catalog_pin,
                 raw[:-1].decode("utf8"),
                 registered_names=args.registered_names,
+                lamp_sets=args.lamp_sets,
             )
             if args.with_request_id:
                 response = {"request_id": request["id"], "answer": response}

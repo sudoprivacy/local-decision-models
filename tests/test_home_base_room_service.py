@@ -277,3 +277,170 @@ def test_registered_names_use_whole_non_overlapping_mentions(session):
     b.update(label="灯带")
     with pytest.raises(ValueError, match="overlapping_names"):
         app._view(doc, "打开走廊灯带", app._registered_names(doc))
+
+
+def test_group_session_via_sealed_kit(session, prepared, pair, monkeypatch):
+    import home_base_lamp_sets as groups
+    import home_base_preview_worker as worker
+    import home_base_set_session as feature
+    from test_home_base_lamp_sets import fake
+
+    app, path, doc, _ = session
+    assert app.SET_SCHEMA == feature.VERSION
+    a, b, _ = doc["snapshot"]["devices"]
+    a.update(label="灯1", display_name="灯带1")
+    b.update(label="灯2", display_name="灯带2")
+    path.write_bytes(app.encoded(doc))
+    pin = app.sha(path.read_bytes())
+    kit, model, root, parent, checks = package(prepared, pair)
+    digest = kit.seal(model, root, parent, checks)
+    opts = dict(lamp_sets=True, registered_names=True)
+    key = app.session_key(digest, pin, **opts)
+    assert key != app.session_key(digest, pin, registered_names=True)
+    sockets = []
+    loads = []
+    calls = []
+
+    def runtime(*_):
+        def score(rows):
+            text = rows[0][0]["用户原话"]
+            calls.append(text)
+            record = dict(doc, text=text)
+            pair = groups.project(record)
+            if len(rows) == 1:
+                assert rows == [groups.question(record, pair[0], "write")]
+                return [[0.9, 0.1]] if "位置" not in text else [[0.4, 0.6]], 5
+            if pair:
+                family, logical = pair
+                questions = kit.room.replay.questions(logical, final_state=True)
+                expected = feature.context([(q["state"], q["question"]) for q in questions], family)
+                assert rows == expected
+                assert all(q[0]["点名对象"] == {"灯带": "灯组"} for q in rows)
+                assert all(q[0]["组内登记名称"] == ["灯带1", "灯带2"] for q in rows)
+                assert all(q[0]["用户原话"] == text for q in rows)
+                codes = ["one", "on", "named_now"]
+            else:
+                questions = kit.room.replay.questions(record, final_state=True)
+                assert rows == [(q["state"], q["question"]) for q in questions]
+                codes = ["stop", "stop", "hold"]
+            return [
+                [float(c == want) for c in q["codes"]] for q, want in zip(questions, codes, strict=True)
+            ], 12
+
+        loads.append(score)
+        return score
+
+    def listen(directory, active, handle, **kw):
+        assert active == key
+        sockets.append(handle)
+
+    monkeypatch.setattr(kit.room.kit.base.replay, "runtime", runtime)
+    monkeypatch.setattr(app.wire, "check_owner", lambda *_a, **_kw: None)
+    monkeypatch.setattr(app.wire, "check_peer", lambda c: None)
+    monkeypatch.setattr(worker, "listen", listen)
+    app.serve(path.parent, model, root, digest, path, pin, seconds=30, requests=10, **opts)
+    (handle,) = sockets
+
+    def submit(text):
+        message = app.packet(digest, pin, text, **opts)
+        return app.unpack(message, _exchange(app, handle, message))
+
+    request = app.packet(digest, pin, "打开所有灯带", **opts)
+    with pytest.raises(ValueError):
+        _exchange(app, handle, dict(request, schema=app.SCHEMA))
+    assert not calls
+    # The synthetic kit includes untrained auxiliary heads. A positive 9B
+    # direction alone must not override their refusal or trigger a retry.
+    actual = submit(request["text"])
+    assert actual["plan"]["route"] == "stop" and actual["scope_batches"] == 0
+    assert calls == [request["text"]] and len(loads) == 1
+    calls.clear()
+
+    # Isolate the wire with a fixed accepted logical receipt. Both scope
+    # outcomes must be enforced after that receipt, using the original text.
+    def factory(score):
+        def run(record):
+            qs = kit.room.replay.questions(record, final_state=True)
+            _, ms = score([(row["state"], row["question"]) for row in qs])
+            group = "灯带" in [row["label"] for row in record["snapshot"]["devices"]]
+            fixture = (
+                fake(groups, steps=(("灯带", "on"),))
+                if group
+                else fake(groups, steps=(), route="stop", choice="stop")
+            )
+            response = fixture(record)
+            response.receipt["plan"]["inference_ms"] = ms
+            return kit.Review(response.receipt, response.binding, response.trace, None)
+
+        return run
+
+    handle = app.handler(key, path, pin, feature.build(factory, loads[0]), **opts)
+    reply = submit(request["text"])
+    assert reply["plan"]["steps"] == [
+        dict(device="灯带1", operation="on"),
+        dict(device="灯带2", operation="on"),
+    ]
+    assert reply["plan"]["inference_ms"] == 17 and reply["plan"]["executed"] is False
+    assert (reply["batches"], reply["scope_batches"]) == (1, 1)
+    assert len(calls) == 2
+    stopped = submit("打开灯带10")
+    assert stopped["plan"]["route"] == "stop" and stopped["batches"] == stopped["scope_batches"] == 0
+    mixed = submit("所有灯带都开，灯1不动")
+    assert mixed["plan"]["abstained"] == "mixed_group_names" and len(calls) == 2
+    veto = submit("打开特定位置的灯带")
+    assert veto["plan"]["route"] == "stop" and veto["scope_batches"] == 1
+    assert veto["plan"]["steps"] == [] and veto["plan"]["abstained"] == "lamp_set_scope_unconfirmed"
+    plain = submit("别打开灯带2")
+    assert plain["scope_batches"] == 0 and plain["plan"]["route"] == "stop"
+    assert len(calls) == 5 and len(loads) == 1
+    for normal, extra in [(1, True), (2, 1), (0, 0), (0, 1), (1, 2)]:
+        forged = dict(reply, batches=normal, scope_batches=extra)
+        forged["binding"] = app.wire.digest([request, forged["plan"], forged["planner_ms"], normal, extra])
+        with pytest.raises(ValueError):
+            app.unpack(request, forged)
+    path.write_bytes(b"{}")
+    with pytest.raises(ValueError, match="room_changed"):
+        submit("打开所有灯带")
+    assert len(calls) == 5
+
+
+def test_set_context_changes_only_membership_evidence(session):
+    import home_base_lamp_sets as groups
+    import home_base_set_session as feature
+
+    raw = "请打开两条灯带，桌灯不用调"
+    state = {"房间": "测试间", "用户原话": raw, "点名对象": {"灯带": "灯", "桌灯": "灯"}}
+    task = {"kind": "choice", "options": ["开", "关"], "question": "调哪一个？"}
+    batch = [(state, task), ({"用户原话": raw}, task)]
+    old = deepcopy(batch)
+    augmented = feature.context(batch, groups.Family("灯带", ("灯带1", "灯带2")))
+    assert batch == old and len(augmented) == len(batch)
+    first, second = augmented
+    assert first[1] == task and second == batch[1]
+    assert first[0]["用户原话"] == raw and first[0]["点名对象"] == {"灯带": "灯组", "桌灯": "灯"}
+    assert first[0]["组内登记名称"] == ["灯带1", "灯带2"]
+    assert "gold" not in first[1]
+    first[0]["点名对象"].clear()
+    assert batch == old
+
+
+def test_set_does_not_retry_a_changed_question(session):
+    import home_base_set_session as feature
+
+    _, _, doc, _ = session
+    doc["snapshot"]["devices"][0].update(display_name="壁灯1")
+    doc["snapshot"]["devices"][1].update(display_name="壁灯2")
+    calls = []
+
+    def factory(score):
+        return lambda record: score([({"点名对象": {"壁灯": "灯"}, "用户原话": record["text"]}, {})])
+
+    def mutate(batch):
+        calls.append(1)
+        batch[0][0]["用户原话"] = "不同输入"
+        return [[0.4, 0.6]], 1
+
+    before = deepcopy(doc)
+    with pytest.raises(ValueError, match="mutated_group_question"):
+        feature.build(factory, mutate)(doc, dict(doc, text="打开所有壁灯"))
+    assert doc == before and calls == [1]

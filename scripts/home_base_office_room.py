@@ -51,7 +51,18 @@ def load_fixture(path, digest):
 
 
 def project_session(
-    request, answer, text, observation, *, source, catalog_pin, kit_pin, room, now, registered_names=False
+    request,
+    answer,
+    text,
+    observation,
+    *,
+    source,
+    catalog_pin,
+    kit_pin,
+    room,
+    now,
+    registered_names=False,
+    lamp_sets=False,
 ):
     """Test one session reply against an independent observation. Never dispatch it.
 
@@ -61,9 +72,11 @@ def project_session(
     """
     import home_base_room_service as service
 
-    key = service.session_key(kit_pin, catalog_pin, registered_names=registered_names)
-    service._validate(request, key)
+    key = service.session_key(kit_pin, catalog_pin, registered_names=registered_names, lamp_sets=lamp_sets)
+    service._validate(request, key, lamp_sets=lamp_sets)
     plan = service.unpack(request, answer)["plan"]
+    if lamp_sets and answer["scope_batches"]:
+        return None
     catalog = service.catalog(source, catalog_pin)
     if registered_names:
         service._view(catalog, request["text"], service._registered_names(catalog))
