@@ -45,15 +45,18 @@ def batch(text, tasks):
 
 
 def compare(text, tasks, probabilities, room):
+    rows = batch(text, tasks)
+    _check(type(probabilities) in (tuple, list) and len(probabilities) == len(rows))
+    values = [_vote(q, p) for q, p in zip(rows, probabilities, strict=True)]
+    return _resolve(text, tasks, values, room)
+
+
+def _resolve(text, tasks, values, room):
     from home_base_delay_roles import seconds
 
     from ldm import home_base as home
 
-    rows = batch(text, tasks)
-    _check(type(probabilities) in (tuple, list) and len(probabilities) == len(rows))
-    intent, order, ref, power, timing = values = [
-        _vote(q, p) for q, p in zip(rows, probabilities, strict=True)
-    ]
+    intent, order, ref, power, timing = values
     result = dict(intent=intent, order=order, reference=ref, power=power, timing=timing, match=0, proposal=0)
     _check(type(room) is home.Room)
     lights = {d.name for d in room.devices if d.kind == "lamp"}
