@@ -163,6 +163,14 @@ def test_never_truncate_unbound_duration(roles, duration):
     assert roles.seconds(ROOM, "等" + duration + "开灯带2") is None
 
 
+@pytest.mark.parametrize("prefix", ["计时", "倒计时", "开始计时 ", "定时", "延时"])
+def test_timer_introducer_is_not_a_compound_clock(roles, prefix):
+    assert roles.seconds(ROOM, "帮我" + prefix + "九分钟然后打开窗灯") == 540
+    assert roles.seconds(ROOM, "帮我" + prefix + "9分钟然后打开窗灯") == 540
+    assert roles.seconds(ROOM, "帮我" + prefix + "九分钟半然后打开窗灯") is None
+    assert roles.seconds(ROOM, "八时三分钟后打开窗灯") is None
+
+
 def test_do_not_confuse_registered_digits_with_duration(roles):
     more = replace(ROOM, devices=ROOM.devices + (home.Device("灯带20", "lamp"),))
     assert roles.seconds(more, "等5秒再开灯带20") == 5

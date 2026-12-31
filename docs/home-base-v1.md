@@ -536,6 +536,24 @@ summary = audit(
 
 统计采用登记显示名对应的完整计划。分别列出原规划器漏答、两版同时误拦、两版同时放过错误和两版分歧。只看分歧会漏掉共同的错误。换房间、换别名所得的多行结果还要按原句成组比较。报告中的 `unexpected_write` 指反例上产生了动作建议，实际没有创建预约或控制设备。
 
+#### 分清延时请求在哪一步丢失
+
+用 `home_base_delay_trace` 检查原规划器的一次评分。仅支持未叠加复核的双问题版本。采集时在原 `score` 外记录它收到的 `batch` 和同次调用返回的 `probabilities`。前者是按原顺序排列的状态与问题，后者是各题的选项概率。拿到原始结果 `raw` 后再观察，不重复推理。
+
+```python
+import home_base_delay_trace as trace
+import home_base_room_service as rooms
+
+catalog = rooms.catalog(path, catalog_pin)
+source = trace.Source(parent, training, digest, catalog_pin, contrast=True)
+note = trace.observe(catalog, text, raw, batch, probabilities)
+counts = trace.diagnose(catalog, text, raw, note, expected, source=source)
+```
+
+示例使用成对训练的范围判断器。`parent` 是 9B 模型包摘要，`training` 和 `digest` 分别是范围判断器的训练设计和权重摘要。四个摘要及 `contrast` 均取自已核对的运行配置。`expected` 使用上一节的完整延时计划或 `None`。原始回执、观察记录和标签都留在私有目录。回放前从独立保存的采集清单核对整批文件摘要，包括原始范围判断和逐题选择。记录内部的一致性校验无法替代来源核验。
+
+把返回的计数器逐行相加。先看 `outcome`，再分开看范围未通过、逐灯动作或参数绑定未通过、已给出计划三种情况。两道问题的直接选择和从隐藏状态训练出的范围判断可能不同。对范围未通过的行，只统计逐灯选择是否与预期一致，以及是否恰有一盏灯选了开或关。反例中也常出现这种组合，不能据此补发计划。观察器不创建预约，也不改变原有判断。
+
 #### 验证延时计划能否交给 MossWork 定时器
 
 以下演练只接收合成数据。在已固定摘要的本地试用程序里观察计划，用独立的预期答案逐项核对。只有核对通过的计划才会在一次性数据库里重新计时。试用程序本身仍只显示预览，用户不会收到定时任务。

@@ -49,7 +49,7 @@ def _local_amount_text(text, lamps=LAMPS):
     if (
         (
             not boundary.endswith(numbered)
-            and not boundary.endswith(("延时", "倒计时", "定时"))
+            and not boundary.endswith(("延时", "计时", "定时"))
             and re.search(r"[\d.+\-−分时第约]$", boundary)
         )
         or re.match(r"\s*钟?(?:半|多|余|左右)", after)
