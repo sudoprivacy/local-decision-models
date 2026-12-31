@@ -141,6 +141,28 @@ try {
 
 只有进程成功退出且出现 `offline_session_release_replay` 完整汇总才计数。每句话分别使用默认、全开、全关三种模拟初态。单列两步操作的中断、登记变更、第一步或第二步回执丢失。应另行核对模型计划与预期是否一致。两次模型输出相同不能证明理解正确。此演练没有经过员工浏览器、现场授权、独立语义复核、实物或预约系统。
 
+### 在 MossWork 的「住宅方案试用」预览整屋计划
+
+为隔离试用环境单独构建宿主程序，沿用原来的 `mentor-office-preview` 插件。新开关只改变合成试用请求的处理方式。既有员工、对话、定时任务隔离、模型双凭据核验和非试用请求的入口保持原样。默认构建不启用整屋试用。没有安装插件或已认证的模型宿主时，单独运行下列命令不会发布网页。
+
+```bash
+umask 077
+mkdir -m 700 "$PRIVATE/preview"
+python -B scripts/build_mentor_native.py "$PRIVATE/room.pyz" --office-room-preview "$ROOM_PIN"
+python -I -S -B "$PRIVATE/room.pyz" --catalog > "$PRIVATE/preview/catalog.json"
+CATALOG_PIN=$(sha256sum "$PRIVATE/preview/catalog.json" | cut -d' ' -f1)
+PYTHONPATH=src:scripts python -B scripts/home_base_room_service.py serve \
+  --model "$NF4" --bundle "$ROOM_BUNDLE" --digest "$ROOM_PIN" \
+  --catalog "$PRIVATE/preview/catalog.json" --catalog-sha256 "$CATALOG_PIN" \
+  --directory "$PRIVATE/preview" --registered-names --lamp-sets --seconds 900 --requests 100
+```
+
+服务输出 `ready` 后，已认证的试用宿主可在相同 Linux 用户下以 `python -I -S -B "$PRIVATE/room.pyz" --directory "$PRIVATE/preview"` 启动标准输入输出工作进程。目录必须是绝对路径，由当前用户独占。目录路径和模型摘要由宿主提供。请求中只能传入试用协议、随机编号、试用标志和原话。不要把标准输入输出直接暴露给浏览器。
+
+- 目录由试用程序生成，包括四盏灯、一台窗帘、四个面板、两个双路继电器和两台传感器，另登记一个场景。没有现场地址、标识符或读数。试用宿主用同一份固定目录的摘要定位本机服务。目录、请求或回执不符时停止，不切换到旧灯具试用逻辑。
+- 显示模型给出的目标和保持项。查询只显示准备读取的内容。灯具初态来自既有模拟房间，熄灭时调光或调色温会显示限制。场景仅显示计划运行的名称。移交仅代表建议，没有调用老师、云端、调度器或设备。整屋试用没有沿用旧版单独的 30B 灯光复核，不可据此授权实控。
+- 在隔离联调中，用 `tests/office_room_preview_native.py` 的 `rehearse(web_python, worker, texts)` 对接已开启标准输入输出管道的专用试用进程。它在原生 MossWork 解释器运行真实中间件，使用合成账号和临时登记，用测试管道替代 HTTP。逐笔核对原话、请求编号、试用标志、无执行、无预约、无云端和原样返回的文案。测试结果含原始回复，仅存放在仓库外。应另用事先冻结的预期逐项核对模型语义。这里的耗时包含测试管道，不能作为员工浏览器或真实设备延迟。
+
 ### 只替换双灯复核模型
 
 如需对比新旧灯光复核模型，可从已核验的整屋包构造独立候选包。使用新的私有目录，不覆盖原包或在用服务。先独立核验新权重的训练来源，再从可信记录取得 `REVIEW_SHA`。输入 `REVIEWS` 是用原适配器回执封装的完整 21 模型文件。

@@ -59,6 +59,7 @@ def build(
     office_extent_preview=False,
     office_counted_preview=None,
     office_channel_preview=None,
+    office_room_preview=None,
 ):
     variants = (
         pair_study,
@@ -74,9 +75,14 @@ def build(
         office_extent_preview,
         office_counted_preview is not None,
         office_channel_preview is not None,
+        office_room_preview is not None,
     )
     if sum(variants) > 1:
         raise ValueError("multiple_studies")
+    if office_room_preview is not None:
+        if type(office_room_preview) is not str or not re.fullmatch("[0-9a-f]{64}", office_room_preview):
+            raise ValueError("invalid_preview_digest")
+        office_preview = True
     if office_channel_preview is not None:
         office_counted_preview = office_channel_preview
     if office_counted_preview is not None:
@@ -182,7 +188,7 @@ def build(
         files["mentor/preview_source.py"] = (base / "preview_source.py").read_text(encoding="utf8").encode()
     if joint_preview:
         files["mentor/preview_joint.py"] = (base / "preview_joint.py").read_text(encoding="utf8").encode()
-    if office_counted_preview is not None:
+    if office_counted_preview is not None or office_room_preview is not None:
         scripts = Path(__file__).resolve().parent
         for module in (
             "home_base_preview_wire",
@@ -196,6 +202,17 @@ def build(
             files["ldm/" + module + ".py"] = (
                 (base.parent / (module + ".py")).read_text(encoding="utf8").encode()
             )
+    if office_room_preview is not None:
+        for module in ("home_base_prepare", "home_base_room_service"):
+            files[module + ".py"] = (scripts / (module + ".py")).read_text(encoding="utf8").encode()
+        files["ldm/home_base_scope.py"] = (
+            (base.parent / "home_base_scope.py").read_text(encoding="utf8").encode()
+        )
+        files["mentor/room_client.py"] = (base / "room_client.py").read_text(encoding="utf8").encode()
+        files["__main__.py"] = (
+            f"from mentor.room_client import main\nmain({office_room_preview!r})\n"
+        ).encode()
+    if office_counted_preview is not None:
         files["mentor/counted_client.py"] = (base / "counted_client.py").read_text(encoding="utf8").encode()
         options = ""
         if office_channel_preview is not None:
@@ -221,6 +238,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("destination", type=Path)
     study = parser.add_mutually_exclusive_group()
+    study.add_argument(
+        "--office-room-preview",
+        metavar="ROOM_KIT_SHA256",
+        help="Preview complete synthetic room plans through a pinned same-user local worker",
+    )
     study.add_argument(
         "--keep-review",
         action="store_true",

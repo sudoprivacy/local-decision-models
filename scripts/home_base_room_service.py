@@ -21,7 +21,6 @@ from home_base_prepare import _key, encoded, private_path, sha
 
 from ldm import home_base as home
 from ldm.home_base_scope import target_conflict
-from ldm.home_base_yeelight import from_snapshot
 
 SCHEMA = "home.room.session.v1"
 SET_SCHEMA = "home.room.numbered-sets.v1"
@@ -49,6 +48,9 @@ def _current(path, pin):
 
 
 def catalog(path, pin):
+    # The dependency-free MossWork client only needs the packet codec.
+    from ldm.home_base_yeelight import from_snapshot
+
     doc = json.loads(_current(path, pin), object_pairs_hook=wire._unique)
     if (
         type(doc) is not dict
@@ -213,6 +215,8 @@ def ask_with_packet(directory, kit, catalog_pin, text, *, registered_names=False
 
 def _registered_names(source):
     """Build an unambiguous, catalog-owned set of spellings, never new endpoints."""
+    from ldm.home_base_yeelight import from_snapshot
+
     room = from_snapshot(
         source["room"], source["snapshot"], registered_scenes=tuple(source.get("registered_scenes", []))
     )
