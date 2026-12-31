@@ -205,30 +205,60 @@ def _load(path):
 
 
 def registration(binding):
-    import check_office_room_read as check
     import office_site as site
     from provision_office_lamp_credentials import require_private_paths
+
+    pins = {}
+
+    def load(path):
+        raw = path.read_bytes()
+        pins[path] = hashlib.sha256(raw).digest()
+        return json.loads(raw.decode("utf-8-sig"), object_pairs_hook=_unique)
 
     data = site.DATA
     folder = data / "read-profile"
     pointer = data / "enrolled.json"
     active = data / "status.json"
     require_private_paths([data, folder, pointer, active, binding.parent, binding])
-    profile_path = Path(_load(pointer)["profile"])
+    profile_path = Path(load(pointer)["profile"])
     if profile_path.parent != folder or profile_path.resolve(strict=True) != profile_path:
         raise ValueError("unexpected_profile")
     require_private_paths([profile_path])
-    profile, status, employee = map(_load, (profile_path, active, binding))
+    profile, status, employee = map(load, (profile_path, active, binding))
     leaf = profile["status_key_file"]
     if not leaf or Path(leaf).name != leaf or folder / leaf != Path(status["status_key_file"]):
         raise ValueError("unexpected_registration")
     key = folder / leaf
     require_private_paths([key])
-    if "grant_lifetime" in status and any(
-        status.get(k) != v for k, v in site.durable_binding(profile_path, profile).items()
-    ):
-        raise ValueError("changed_approval")
-    checks = check.check_registration(profile, status, employee, key.read_bytes().strip())
+    if "grant_lifetime" in status:
+        approval = site.durable_binding(profile_path, profile)
+        if any(status.get(k) != v for k, v in approval.items()):
+            raise ValueError("changed_approval")
+        digest = approval["approval_digest"]
+        if not re.fullmatch("[a-f0-9]{64}", digest):
+            raise ValueError("changed_approval")
+        proof = folder / f"lamp-{digest}.approved"
+        if Path(approval["approval_file"]) != proof:
+            raise ValueError("changed_approval")
+        pins[proof] = hashlib.sha256(digest.encode("ascii")).digest()
+        if pins[profile_path].hex() != digest:
+            parent = folder / f"single-lamp-{digest}.json"
+            if parent == profile_path:
+                raise ValueError("changed_approval")
+            pins[parent] = bytes.fromhex(digest)
+        require_private_paths([proof])
+    key_bytes = key.read_bytes()
+    pins[key] = hashlib.sha256(key_bytes).digest()
+    pid, created = _active(profile, status, employee, key_bytes, active, key)
+    _check_files(pins)
+    return pid, created, tuple(pins.items()), status, employee
+
+
+def _active(profile, status, employee, key_bytes, active, key):
+    import check_office_room_read as check
+    import office_site as site
+
+    checks = check.check_registration(profile, status, employee, key_bytes.strip())
     proc = site.owned("status")
     port = status["port"]
     if (
@@ -241,10 +271,41 @@ def registration(binding):
         or max(active.stat().st_mtime, key.stat().st_mtime) > proc.create_time()
     ):
         raise ValueError("inactive_registration")
-    fingerprint = tuple(
-        hashlib.sha256(p.read_bytes()).digest() for p in (pointer, profile_path, active, binding, key)
-    )
-    return proc.pid, proc.create_time(), fingerprint, status, employee
+    return proc.pid, proc.create_time()
+
+
+def _check_files(pins):
+    for path, expected in pins.items():
+        if hashlib.sha256(path.read_bytes()).digest() != expected:
+            raise ValueError("registration_changed")
+
+
+def recheck(binding, initial):
+    """Only for an in-process result of registration(). Never accept pins from a client.
+
+    Check all the same files in a single ACL pass. The original approval chain
+    remains valid only while the exact profile, parent and proof are unchanged.
+    Re-evaluate time-sensitive checks and the listener on every use.
+    """
+    import office_site as site
+    from provision_office_lamp_credentials import require_private_paths
+
+    pid, created, fingerprint, status, employee = initial
+    data = site.DATA
+    folder = data / "read-profile"
+    pointer, active = data / "enrolled.json", data / "status.json"
+    pins = dict(fingerprint)
+    key = Path(status["status_key_file"])
+    if not {pointer, active, binding, key} <= pins.keys() or key.parent != folder:
+        raise ValueError("registration_changed")
+    require_private_paths(list(dict.fromkeys([data, folder, binding.parent, *pins])))
+    _check_files(pins)
+    profile = Path(_load(pointer)["profile"])
+    if profile not in pins or profile.parent != folder or profile.resolve(strict=True) != profile:
+        raise ValueError("registration_changed")
+    if _active(_load(profile), status, employee, key.read_bytes(), active, key) != (pid, created):
+        raise ValueError("registration_changed")
+    _check_files(pins)
 
 
 _SCAN_ACL = r"""

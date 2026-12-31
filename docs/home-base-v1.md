@@ -243,6 +243,24 @@ printf '%s\n' '这个房间都有哪些设备？' | python -B scripts/home_base_
 - **窗帘停止**　现有现场接口只接收位置。不得把 `halt` 改成“移动到刚才读到的位置”，也不能把已静止当成停止成功。该动作继续留在计划层。
 - **编号灯组**　例如房间有书架灯 1、书架灯 2 和台灯。模型应把两盏书架灯都列出，且另外完成范围判断。只有从 1 开始连续编号、同一方向、组内成员完全一致的电源操作可以交给原插件复核。名称以实际登记为准，当前要求编号紧接组名。数量不符、混入台灯、只选一盏、缺范围判断或有保留项时停止。原话提到已知组名时，即使答复列出每盏灯也不转成全屋控制。共同后缀、没有明示的别名和多组操作暂不支持。
 
+#### 把一条查询和独立读数对应起来
+
+在获准的现场诊断进程里加载 `home_base_read_session`。使用经核验的会话配置和本地绑定路径。原始请求、模型答复、员工身份和读数都只留在本地。模型只接收不含状态的能力目录和原话。
+
+```python
+answer = home_base_read_session.select_fresh(
+    packet, reply, original_text,
+    binding=local_binding_path, room=room_name, source=private_catalog_path,
+    catalog_pin=catalog_digest, kit_pin=kit_digest,
+)
+```
+
+调用方必须使用现场网关安装环境，确保能核对服务进程、批准、员工和会话。函数先核对答复、房间与点名范围。只有查询或清单请求可读。它向本机已登记的状态服务请求独立读数，读完再核对登记。若收到 HTTP 503，或时间戳领先读取结束时间不超过 20 毫秒，丢弃整次结果，以新请求编号重新读。最多读取四次，间隔依次为 0.35、0.7 和 1.05 秒。其他错误直接停止。禁止重发员工消息、复用旧读数或用此机制重试写入。
+
+已有独立样本时可直接调用 `home_base_read_session.select(packet, reply, original_text, observation, room=room_name, source=private_catalog_path, catalog_pin=catalog_digest, kit_pin=kit_digest, members=registered._members(status), request_id=nonce, started=started, now=finished)`。其中 `registered` 指 `home_base_registered_room`，`status` 来自已经核实的现场登记。每次读取前独立生成请求编号，用有时区的 UTC 时间记录起止，读数最多保留 5 秒。设备缺失、离线、目录不符或任一所需字段无效时不得返回部分结果。`None` 表示请求不适用，异常表示未通过核实。成功时仅返回点名字段或清单，不能据此授权设备写入。
+
+首次登记仍完整核对原批准链，记录本次进程内的文件摘要。每次重读前和返回有效结果前，`registered.recheck` 一次检查全部相关路径的访问权限，逐个核对文件、服务进程及启动时间、监听端口、员工会话和当前批准。撤销批准、替换文件、服务重启或更换设备都要求停止。不得接受浏览器传入的登记快照。返回前再按当前时间检查样本年龄。这项诊断在独立进程里进行，耗时与原员工助手的网页响应分开记录。
+
 #### 用现场目录检查影响范围
 
 `home_base_site_review.review` 复用原插件的登记和成员检查，只返回路径、目标数、待变更数、保留数、场景常设批准是否匹配。只在获准的本地诊断进程中使用，禁止访问写端口。目录只含房间、登记场景名和设备能力，去掉读数、凭据和硬件标识。目录、请求原文、模型答复、现场读数和版本摘要分别留在本地私有目录。

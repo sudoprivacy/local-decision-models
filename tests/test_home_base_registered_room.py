@@ -1,6 +1,8 @@
 """No installed credentials or active networks are used by these tests."""
 
+import hashlib
 import json
+import sys
 from copy import deepcopy
 from datetime import UTC, datetime
 from pathlib import Path
@@ -15,6 +17,110 @@ def live(monkeypatch):
     import home_base_registered_room
 
     return home_base_registered_room
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "unchanged",
+        "window",
+        "direct",
+        "binding",
+        "pointer",
+        "key",
+        "status",
+        "approved",
+        "parent",
+        "profile",
+        "acl",
+        "expired",
+        "restarted",
+        "not_listening",
+        "during_check",
+    ],
+)
+def test_recheck_private_inputs(live, monkeypatch, tmp_path, change):
+    folder = tmp_path / "read-profile"
+    folder.mkdir()
+    key = folder / "key"
+    key.write_bytes(b"test-only")
+    parent = dict(status_key_file=key.name)
+    original = json.dumps(parent).encode()
+    digest = hashlib.sha256(original).hexdigest()
+    proof = folder / f"lamp-{digest}.approved"
+    proof.write_bytes(digest.encode())
+    profile = folder / "profile.json"
+    parent_file = folder / f"single-lamp-{digest}.json"
+    if change not in ("window", "direct"):
+        parent_file.write_bytes(original)
+        profile.write_text(json.dumps(dict(parent, extended=True)))
+    else:
+        profile.write_bytes(original)
+    approval = dict(grant_lifetime="until_revoked", approval_digest=digest, approval_file=str(proof))
+    status = dict(port=12345, status_key_file=str(key))
+    if change != "window":
+        status.update(approval)
+    binding = tmp_path / "binding"
+    binding.write_text("{}")
+    pointer = tmp_path / "enrolled.json"
+    pointer.write_text(json.dumps(dict(profile=str(profile))))
+    active = tmp_path / "status.json"
+    active.write_text(json.dumps(status))
+    proc = SimpleNamespace(pid=10, create_time=lambda: active.stat().st_mtime + 100)
+    calls = []
+    valid = True
+
+    def acl(paths):
+        calls.append(set(paths))
+        if not valid and change == "acl":
+            raise PermissionError
+
+    def check(*args):
+        if not valid and change == "during_check":
+            binding.write_text("changed")
+        return {"valid": valid or change != "expired"}
+
+    monkeypatch.setitem(
+        sys.modules,
+        "office_site",
+        SimpleNamespace(
+            DATA=tmp_path,
+            owned=lambda _: proc,
+            listening=lambda *_: valid or change != "not_listening",
+            durable_binding=lambda *_: approval,
+        ),
+    )
+    monkeypatch.setitem(sys.modules, "check_office_room_read", SimpleNamespace(check_registration=check))
+    monkeypatch.setitem(
+        sys.modules, "provision_office_lamp_credentials", SimpleNamespace(require_private_paths=acl)
+    )
+    first = live.registration(binding)
+    calls.clear()
+    targets = dict(
+        pointer=pointer,
+        key=key,
+        binding=binding,
+        status=active,
+        parent=parent_file,
+        profile=profile,
+        approved=proof,
+    )
+    if change in targets:
+        targets[change].write_bytes(b"changed")
+    if change == "restarted":
+        proc.pid += 1
+    valid = False
+    if change in ("unchanged", "window", "direct"):
+        live.recheck(binding, first)
+        paths = {tmp_path, folder, pointer, profile, key, active, binding}
+        if change != "window":
+            paths.add(proof)
+        if change == "unchanged":
+            paths.add(parent_file)
+        assert calls == [paths]
+    else:
+        with pytest.raises((PermissionError, ValueError)):
+            live.recheck(binding, first)
 
 
 def room():
