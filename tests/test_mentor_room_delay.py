@@ -8,7 +8,7 @@ from ldm.mentor import room_delay as rd
 from ldm.mentor.privacy import Plan, Rejected, Step
 
 
-def _check(text, *, companion=False, wrong=None, op="delay_off"):
+def _check(text, *, companion=False, wrong=None, op="delay_off", timeline=False):
     def complete(_prompt, source, schema, _limit):
         key = schema["required"][0]
         if key == "用途":
@@ -28,11 +28,19 @@ def _check(text, *, companion=False, wrong=None, op="delay_off"):
         elif key == "地点":
             answer = {"地点": "待核实" if wrong == "place" else "默认"}
         elif key == "时间关系":
+            assert not timeline
             data = json.loads(source)
             assert data["时长前文"] + data["时长"] + data["时长后文"] == text
             answer = {
                 "时间关系": "期限" if wrong == "deadline" else "等待",
                 "前置动作": "有" if wrong == "prior" else "无",
+            }
+        elif key == "静等后才做一次":
+            assert timeline
+            assert json.loads(source) == {"原话": text, "时长": "五秒"}
+            answer = {
+                "静等后才做一次": "少做操作" if wrong == "prior" else "没有少做",
+                "时长用途": {"deadline": "期限", "length": "持续", "unknown": "其他"}.get(wrong, "等足"),
             }
         elif key == "起点":
             answer = {
@@ -64,7 +72,16 @@ def _check(text, *, companion=False, wrong=None, op="delay_off"):
             }
         )
 
-    return rd._resolve(text, complete=complete, project=project)
+    return rd._resolve(text, complete=complete, project=project, timeline=timeline)
+
+
+@pytest.mark.parametrize("wrong", [None, "prior", "deadline", "length", "unknown", "anchor", "role", "extra"])
+def test_wait_for_full_duration(wrong):
+    result = _check("我到了，过五秒关射灯", wrong=wrong, timeline=True)
+    if wrong:
+        assert result is None
+    else:
+        assert result == Plan((Step(rd.nine_wire.LAMPS["射灯"], "delay_off", 5),))
 
 
 @pytest.mark.parametrize(("delay", "seconds"), [("半分钟", 30), ("2分钟", 120), ("三十秒", 30), ("9秒", 9)])

@@ -64,6 +64,7 @@ def build(
     office_channel_preview=None,
     office_room_preview=None,
     office_room_delay_preview=None,
+    office_room_frequency_preview=None,
 ):
     variants = (
         pair_study,
@@ -84,9 +85,12 @@ def build(
         office_channel_preview is not None,
         office_room_preview is not None,
         office_room_delay_preview is not None,
+        office_room_frequency_preview is not None,
     )
     if sum(variants) > 1:
         raise ValueError("multiple_studies")
+    if office_room_frequency_preview is not None:
+        office_room_delay_preview = office_room_frequency_preview
     if office_room_delay_preview is not None:
         office_room_preview = office_room_delay_preview
     if office_room_preview is not None:
@@ -243,6 +247,8 @@ def build(
             for module in ("room_delay", "pair_delay"):
                 files[f"mentor/{module}.py"] = (base / f"{module}.py").read_text(encoding="utf8").encode()
             options = ", delay_review=True"
+            if office_room_frequency_preview is not None:
+                options += ", timeline=True"
         files["__main__.py"] = (
             f"from mentor.room_client import main\nmain({office_room_preview!r}{options})\n"
         ).encode()
@@ -272,6 +278,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("destination", type=Path)
     study = parser.add_mutually_exclusive_group()
+    study.add_argument(
+        "--office-room-frequency-preview",
+        metavar="FREQUENCY_RELEASE_SHA256",
+        help="Review one-off delays with a frequency-aware synthetic worker (preview only)",
+    )
     study.add_argument(
         "--office-room-delay-preview",
         metavar="ROOM_KIT_SHA256",

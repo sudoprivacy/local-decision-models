@@ -96,6 +96,8 @@ def _body(plan):
     devices = _endpoints()
     route = plan["route"]
     if route == "stop":
+        if plan.get("abstained") == "single_delay_unconfirmed":
+            return "暂未确认是否只需延时执行一次。请说明要执行一次还是重复执行。"
         return "没有得到完整、明确的操作计划。请说明要改哪些设备、哪些保持原样。"
     if route == "mentor":
         return "建议交给规划助手进一步处理。本次只显示建议，未转交。"
@@ -120,7 +122,7 @@ def _body(plan):
     return body
 
 
-def planner(directory, kit, *, delay_review=False):
+def planner(directory, kit, *, delay_review=False, timeline=False):
     import home_base_room_service as service
 
     pin = service.sha(catalog_bytes())
@@ -137,7 +139,7 @@ def planner(directory, kit, *, delay_review=False):
             from . import room_delay
 
             start = time.monotonic_ns()
-            proposal = room_delay.resolve(text)
+            proposal = room_delay.resolve(text, timeline=True) if timeline else room_delay.resolve(text)
             elapsed = (time.monotonic_ns() - start) // 1_000_000
             timing += f" · 本地补充核对 {elapsed} 毫秒"
             body = room_delay.render(proposal) if proposal else "未能核实完整方案，请补充或拆分要求。"
@@ -146,7 +148,7 @@ def planner(directory, kit, *, delay_review=False):
     return preview
 
 
-def main(kit, *, delay_review=False):
+def main(kit, *, delay_review=False, timeline=False):
     from .office_preview import serve
 
     parser = ArgumentParser(allow_abbrev=False)
@@ -161,5 +163,7 @@ def main(kit, *, delay_review=False):
     if not directory.is_absolute():
         raise SystemExit("Expected absolute worker directory")
     serve(
-        sys.stdin.buffer, sys.stdout.buffer, room_preview=planner(directory, kit, delay_review=delay_review)
+        sys.stdin.buffer,
+        sys.stdout.buffer,
+        room_preview=planner(directory, kit, delay_review=delay_review, timeline=timeline),
     )

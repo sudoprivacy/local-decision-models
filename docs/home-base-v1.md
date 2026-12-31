@@ -441,6 +441,29 @@ python -B scripts/build_mentor_native.py "$PRIVATE/room.pyz" --office-room-delay
 3. 用原始训练记录的 `sha(encoded(examples))` 及原房间包、复核更新、目录和题位重建 `contract`，通过 `home_base_readout_pack.restore` 后调用 `margins`。按零分界，不用测试答案调阈值。`screen` 只接收上游已核对的单灯延时计划和对应分数。正分原样保留，非正分暂缓，空计划始终为空。严禁用它补写被拒绝的计划或把分数当作设备操作许可。
 4. 分开报告单次请求误拦、重复请求漏拦和成对表达的正确数。将分数与原试用回复按原话摘要核对后，另算完整计划保留数和漏掉的周期要求。已知错题和未见模板分别计分。更改目录、设备名、权重或问题格式后重新验证。该实验未修改办公室服务。
 
+#### 在同一个整屋服务里验证单次延时
+
+`--office-room-frequency-preview` 只用于合成试用。新服务复用冻结 9B 第一批的整句意图向量。带明确时长且点名一至两盏灯时才取样，其他批次不取。只有原规划器选择转交时才读取分类结果。分数不大于零时明确询问是否需要重复，正分只允许原有的复核继续。直接计划、原有停止、房间目录和设备接口都不变。这个判断无法证明用户只想做一次，也不能区分灯的电源和功能开关。
+
+传入上一节首题分类器的权重文件、训练集摘要，以及在同一房间包下验过的双灯更新。五个摘要均取自已核验的私有清单。以下 Bash 命令复用上文的目录文件。先计算组合版本号，再据此构建专用宿主和启动服务。服务会另外校验实际文件。目录、分类器或更新不同的试用进程不能共用套接字。
+
+```bash
+umask 077
+export PYTHONPATH=src:scripts
+pins=(--parent-sha256 "$PARENT_PIN" --update-sha256 "$UPDATE_PIN"
+      --weights-sha256 "$WEIGHTS_PIN" --training-sha256 "$TRAINING_PIN"
+      --catalog-sha256 "$CATALOG_PIN")
+RELEASE=$(python -B scripts/home_base_delay_session.py pin "${pins[@]}")
+python -B scripts/build_mentor_native.py "$PRIVATE/frequency.pyz" --office-room-frequency-preview "$RELEASE"
+python -B scripts/home_base_delay_session.py serve "${pins[@]}" --digest "$RELEASE" \
+  --model "$NF4" --bundle "$ROOM_BUNDLE" --review-update "$UPDATE" --weights "$WEIGHTS" \
+  --catalog "$PRIVATE/preview/catalog.json" --directory "$PRIVATE/preview" --seconds 900 --requests 100
+```
+
+在另一个终端按前文方式运行 `frequency.pyz`。此版本还替换了本地老师七项核对中的时间关系问题，询问“如果静等再开关一次，是否遗漏了用户要求的设备操作”，并要求区分等待、完成期限和持续时间。已经发生的事不一定是要求执行的前置动作。更改了两处判断，对照时应另外保留逐项结果，不能把端到端的全部变化归给分类器。
+
+验收分开记录单次计划是否完整、重复要求是否被缩成一次、其他不适用请求是否被误接，以及历史回复有无变化。漏答和错误计划分列。模拟房间与现场操作分开验收。接口超时的请求保留失败记录，另起批次复查，不累计为首次成功。
+
 #### 验证延时计划能否交给 MossWork 定时器
 
 以下演练只接收合成数据。在已固定摘要的本地试用程序里观察计划，用独立的预期答案逐项核对。只有核对通过的计划才会在一次性数据库里重新计时。试用程序本身仍只显示预览，用户不会收到定时任务。

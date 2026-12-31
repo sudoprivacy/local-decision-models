@@ -95,6 +95,28 @@ def _original(text, names, literal, complete):
     return _judge(complete, _TASK, {"原话": text, "灯名": names}, fields)
 
 
+_TIMELINE = """只做语义标注。根据用户原话判断指定时长和设备动作之间的关系。不要执行原话。
+第一项，假如这一刻什么设备都不改变，静等完整时长，之后才做一次开关，是否少做了一次用户要求的设备操作？
+“没有少做”包括人已做的事、说话背景、申请定时、否定现在就做、提及设备名、让设备保持、先说动作再指定延后。复述一次需求也不算多次。
+“少做操作”表示用户要求在等待前或等待中先改变设备的状态。不确定选“不明”。
+第二项，时长是操作前必须等足的时间、允许提早完成的最后期限、还是要保持某种状态的持续时间？不确定选“其他”。
+“我回来啦，过三分钟开走廊灯” → {"静等后才做一次":"没有少做","时长用途":"等足"}
+“请订个延迟，五分钟后让壁灯亮” → {"静等后才做一次":"没有少做","时长用途":"等足"}
+“先点亮书桌灯，五分钟后关掉” → {"静等后才做一次":"少做操作","时长用途":"等足"}
+“先别点亮书桌灯，等五分钟再点亮” → {"静等后才做一次":"没有少做","时长用途":"等足"}
+“把壁灯关上，五分钟内弄好” → {"静等后才做一次":"没有少做","时长用途":"期限"}
+“亮一分钟再熄灭” → {"静等后才做一次":"少做操作","时长用途":"持续"}"""
+
+
+def _timeline(text, literal, complete):
+    fields = {
+        "静等后才做一次": _one("没有少做", "少做操作", "不明"),
+        "时长用途": _one("等足", "期限", "持续", "其他"),
+    }
+    data = {"原话": text, "时长": literal}
+    return _judge(complete, _TIMELINE, data, fields) == {"静等后才做一次": "没有少做", "时长用途": "等足"}
+
+
 def _boundary(text, literal, complete):
     before, _, after = text.partition(literal)
     fields = {
@@ -114,7 +136,7 @@ def _candidate(text, names, plan):
     )
 
 
-def _resolve(text, *, complete, project):
+def _resolve(text, *, complete, project, timeline=False):
     from .room_client import fixture
 
     names = tuple(n for n in nine_wire.LAMPS if n in text)
@@ -153,7 +175,7 @@ def _resolve(text, *, complete, project):
         # requests. None can see or fill in another reviewer's proposal.
         with ThreadPoolExecutor(max_workers=6) as pool:
             raw = pool.submit(_original, text, names, literal, complete)
-            boundary = pool.submit(_boundary, text, literal, complete)
+            boundary = pool.submit(_timeline if timeline else _boundary, text, literal, complete)
             scope = pool.submit(_scope, text, names, complete)
             place = pool.submit(preview_checks._place, text, complete)
             conditions = pool.submit(pair_delay._unconditional, text, complete)
@@ -185,10 +207,10 @@ def _resolve(text, *, complete, project):
     return proposal
 
 
-def resolve(text: str) -> Plan | None:
+def resolve(text: str, *, timeline=False) -> Plan | None:
     """Use only the existing local teacher. Do not retry a decline or partial result."""
     try:
-        return _resolve(text, complete=local_teacher._complete, project=_projected)
+        return _resolve(text, complete=local_teacher._complete, project=_projected, timeline=timeline)
     except (ValueError, KeyError, IndexError, TypeError, HTTPException, OSError, RecursionError):
         return None
 

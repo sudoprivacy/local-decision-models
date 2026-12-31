@@ -159,6 +159,25 @@ def test_room_delay_archive_requires_opt_in(service, tmp_path):
         assert b"delay_review" not in z.read("__main__.py")
 
 
+def test_frequency_package_is_opt_in(service, tmp_path):
+    from zipfile import ZipFile
+
+    from build_mentor_native import build
+
+    path = tmp_path / "guarded.pyz"
+    with pytest.raises(ValueError, match="multiple_studies"):
+        build(path, office_room_frequency_preview=KIT, office_room_delay_preview=KIT)
+    with pytest.raises(ValueError, match="invalid_preview_digest"):
+        build(path, office_room_frequency_preview=KIT[:-1])
+    build(path, office_room_frequency_preview=KIT)
+    with ZipFile(path) as z:
+        assert b"delay_review=True, timeline=True" in z.read("__main__.py")
+    basic = tmp_path / "basic.pyz"
+    build(basic, office_room_delay_preview=KIT)
+    with ZipFile(basic) as z:
+        assert b"timeline" not in z.read("__main__.py")
+
+
 @pytest.mark.parametrize("fault", ["replay", "cloud", "scheduled", "executed", "drop"])
 def test_no_fallback(service, monkeypatch, fault):
     _message(service, monkeypatch, [dict(device="筒灯", operation="on")], fault=fault)
