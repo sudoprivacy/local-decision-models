@@ -204,3 +204,76 @@ def test_non_executing_complete_plan_and_correspondence(session, monkeypatch):
     monkeypatch.setattr(app.wire, "exchange", exchange)
     with pytest.raises(ValueError, match="unbound_room_advice"):
         app.ask(path.parent, "f" * 64, pin, req["text"])
+
+    def fresh(sock, packet):
+        return dict(answer, binding=app.wire.digest([packet, plan, 7, 1]))
+
+    monkeypatch.setattr(app.wire, "exchange", fresh)
+    packet, bound = app.ask_with_packet(path.parent, "f" * 64, pin, req["text"], registered_names=True)
+    assert app.unpack(packet, bound)["plan"] == plan
+    assert packet["kit"] == app.session_key("f" * 64, pin, registered_names=True)
+    assert app.ask(path.parent, "f" * 64, pin, req["text"])["plan"] == plan
+
+
+def test_registered_names_are_session_specific_and_lossless(session):
+    app, _, doc, pin = session
+    a, b, c = doc["snapshot"]["devices"]
+    a.update(label="台灯1", display_name="阅读灯")
+    b.update(label="台灯2", display_name="壁灯")
+    c.update(label="面板3", display_name="玄关开关")
+    original = deepcopy(doc)
+    names = app._registered_names(doc)
+    text = "台灯2保持原样，台灯1调到45%"
+    request = app.packet("f" * 64, pin, text, registered_names=True)
+    assert request["kit"] != app.packet("f" * 64, pin, text)["kit"]
+    assert app._view(doc, text, None) == (dict(doc, text=text), {})
+    view, reverse = app._view(doc, text, names)
+    assert view["text"] == text
+    assert [row["display_name"] for row in view["snapshot"]["devices"]] == ["台灯1", "台灯2", "玄关开关"]
+    assert reverse == {"台灯1": "阅读灯", "台灯2": "壁灯"}
+    step = dict(device="台灯1", operation="brightness", value=45)
+    plan = dict(
+        steps=[step],
+        preserve=["台灯2"],
+        route="write",
+        inference_ms=13,
+        request_binding="1" * 64,
+        schema="home.turn.experiment.v1",
+        executed=False,
+        mode="advice",
+    )
+    projected = app._canonical(plan, reverse)
+    assert projected == dict(plan, steps=[dict(step, device="阅读灯")], preserve=["壁灯"])
+    assert plan["steps"][0]["device"] == "台灯1" and plan["preserve"] == ["台灯2"]
+    assert app._view(doc, "打开台灯10", names)[1] == {}
+    assert app._view(doc, "阅读灯关掉，台灯2不用调", names)[1] == {"台灯2": "壁灯"}
+    assert app._view(doc, "台灯1打开，再关闭台灯1", names)[1] == {"台灯1": "阅读灯"}
+    view, reverse = app._view(doc, "断开面板3第1路触点", names)
+    assert reverse == {"面板3": "玄关开关"} and view["snapshot"]["devices"][2]["state"] == c["state"]
+    with pytest.raises(ValueError, match="conflicting_device_names"):
+        app._view(doc, "打开阅读灯，台灯1不要动", names)
+    with pytest.raises(ValueError, match="repeated_target"):
+        app._canonical(dict(plan, preserve=["阅读灯"]), reverse={"台灯1": "阅读灯"})
+    assert doc == original
+
+
+@pytest.mark.parametrize("label", ["乙灯", "乙 灯", "另 一间", "阅-读", "入户１"])
+def test_registered_names_cannot_steal_another_identity(session, label):
+    app, _, doc, _ = session
+    doc["registered_scenes"] = ["阅读"]
+    doc["snapshot"]["devices"][0].update(label=label, display_name="主灯")
+    doc["snapshot"]["devices"][1].update(label="备用灯", display_name="乙灯")
+    doc["snapshot"]["devices"][2].update(label="入户1", display_name="玄关开关")
+    with pytest.raises(ValueError, match="ambiguous_registered_name"):
+        app._registered_names(doc)
+
+
+def test_registered_names_use_whole_non_overlapping_mentions(session):
+    app, _, doc, _ = session
+    a, b, _ = doc["snapshot"]["devices"]
+    a.update(label="走廊灯", display_name="阅读灯")
+    b.update(label="走廊灯带", display_name="壁灯")
+    assert app._view(doc, "打开走廊灯带", app._registered_names(doc))[1] == {"走廊灯带": "壁灯"}
+    b.update(label="灯带")
+    with pytest.raises(ValueError, match="overlapping_names"):
+        app._view(doc, "打开走廊灯带", app._registered_names(doc))

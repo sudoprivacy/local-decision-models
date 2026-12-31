@@ -27,10 +27,13 @@ SCHEMA = "home.room.session.v1"
 CATALOG_LIMIT = 65536
 
 
-def session_key(kit, catalog):
+def session_key(kit, catalog, *, registered_names=False):
     if not all(type(p) is str and re.fullmatch("[a-f0-9]{64}", p) for p in (kit, catalog)):
         raise ValueError("invalid_session_pins")
-    return wire.digest([SCHEMA, kit, catalog])
+    fields = [SCHEMA, kit, catalog]
+    if registered_names:
+        fields.append("registered-names.v1")
+    return wire.digest(fields)
 
 
 def _current(path, pin):
@@ -84,8 +87,8 @@ def _validate(request, key):
     home._text(request["text"], 300)
 
 
-def packet(kit, catalog_pin, text):
-    key = session_key(kit, catalog_pin)
+def packet(kit, catalog_pin, text, *, registered_names=False):
+    key = session_key(kit, catalog_pin, registered_names=registered_names)
     request = dict(wire.packet(text, key), schema=SCHEMA)
     _validate(request, key)
     return request
@@ -176,17 +179,79 @@ def unpack(request, answer):
     return answer
 
 
-def ask(directory, kit, catalog_pin, text):
+def ask(directory, kit, catalog_pin, text, *, registered_names=False):
     """Client for a trusted local consumer. Never retry or dispatch a partial answer."""
-    request = packet(kit, catalog_pin, text)
+    return ask_with_packet(directory, kit, catalog_pin, text, registered_names=registered_names)[1]
+
+
+def ask_with_packet(directory, kit, catalog_pin, text, *, registered_names=False):
+    """Keep the original private packet alongside its verified reply for local replay."""
+    request = packet(kit, catalog_pin, text, registered_names=registered_names)
     path = directory / (request["kit"][:24] + ".sock")
-    return unpack(request, wire.exchange(path, request))
+    return request, unpack(request, wire.exchange(path, request))
 
 
-def handler(key, path, catalog_pin, propose):
+def _registered_names(source):
+    """Build an unambiguous, catalog-owned set of spellings, never new endpoints."""
+    room = from_snapshot(
+        source["room"], source["snapshot"], registered_scenes=tuple(source.get("registered_scenes", []))
+    )
+    by_name = {device.name: device for device in room.devices}
+    names = {name: name for name in by_name}
+    owners = {_key(name): name for name in names}
+    rooms = {_key(name) for name in source["registered_rooms"]}
+    for row in source["snapshot"]["devices"]:
+        label = row["label"]
+        canonical = row.get("display_name") or label
+        if (
+            _key(label) in rooms
+            or _key(canonical) in rooms
+            or owners.setdefault(_key(label), canonical) != canonical
+        ):
+            raise ValueError("ambiguous_registered_name")
+        names[label] = canonical
+    spellings = tuple(
+        home.Device(name, by_name[owner].kind, by_name[owner].channels) for name, owner in names.items()
+    )
+    return spellings, names
+
+
+def _view(source, text, registry):
+    """Keep the utterance and the endpoint set intact. Only the displayed spelling may vary."""
+    if registry is None:
+        return dict(source, text=text), {}
+    spellings, names = registry
+    selected = {}
+    for _, _, mention in home._reference_spans(spellings, text):
+        owner = names[mention.name]
+        if selected.setdefault(owner, mention.name) != mention.name:
+            raise ValueError("conflicting_device_names")
+    reverse = {name: owner for owner, name in selected.items() if name != owner}
+    if not reverse:
+        return dict(source, text=text), {}
+    record = dict(deepcopy(source), text=text)
+    for row in record["snapshot"]["devices"]:
+        owner = row.get("display_name") or row["label"]
+        if owner in selected and selected[owner] != owner:
+            row["display_name"] = selected[owner]
+    return record, reverse
+
+
+def _canonical(plan, reverse):
+    """The inner binding stays tied to the question view. The wire binds the canonical plan."""
+    if not reverse:
+        return plan
+    steps = [dict(s, device=reverse.get(s["device"], s["device"])) for s in plan["steps"]]
+    result = dict(plan, steps=steps, preserve=[reverse.get(n, n) for n in plan["preserve"]])
+    _advice(result)
+    return result
+
+
+def handler(key, path, catalog_pin, propose, *, registered_names=False):
     from home_base_room_cli import _checked
 
     source = catalog(path, catalog_pin)
+    registry = _registered_names(source) if registered_names else None
 
     def handle(conn):
         wire.check_peer(conn)
@@ -194,13 +259,13 @@ def handler(key, path, catalog_pin, propose):
         request = wire.receive(conn)
         _validate(request, key)
         _current(path, catalog_pin)
-        record = dict(source, text=request["text"])
         start = monotonic_ns()
+        record, reverse = _view(source, request["text"], registry)
         result = propose(deepcopy(record))
         receipt = _checked(record, result)
+        plan = _canonical(receipt["plan"], reverse)
         elapsed = round((monotonic_ns() - start) / 1e6)
         _current(path, catalog_pin)
-        plan = receipt["plan"]
         batches = 1 + int(result.timing is not None)
         answer = dict(
             schema=SCHEMA,
@@ -216,20 +281,26 @@ def handler(key, path, catalog_pin, propose):
     return handle
 
 
-def serve(directory, model, bundle, pin, source, catalog_pin, *, seconds, requests):
+def serve(directory, model, bundle, pin, source, catalog_pin, *, seconds, requests, registered_names=False):
     import home_base_preview_worker as worker
     import home_base_room_kit as kit
     import torch
 
-    key = session_key(pin, catalog_pin)
+    key = session_key(pin, catalog_pin, registered_names=registered_names)
     wire.check_owner(directory, directory=True)
     if not 1 <= seconds <= 86400 or not 1 <= requests <= 10000:
         raise ValueError("bounded_session_required")
-    catalog(source, catalog_pin)
+    doc = catalog(source, catalog_pin)
+    if registered_names:
+        _registered_names(doc)
     torch.set_num_threads(1)
     propose = kit.load(model, bundle, pin)
     worker.listen(
-        directory, key, handler(key, source, catalog_pin, propose), seconds=seconds, requests=requests
+        directory,
+        key,
+        handler(key, source, catalog_pin, propose, registered_names=registered_names),
+        seconds=seconds,
+        requests=requests,
     )
 
 
@@ -238,6 +309,11 @@ def main():
     cmd = parser.add_subparsers(dest="mode", required=True)
     run, query = cmd.add_parser("serve"), cmd.add_parser("ask")
     for sub in (run, query):
+        sub.add_argument(
+            "--registered-names",
+            action="store_true",
+            help="Accept unique registered labels as well as display names",
+        )
         sub.add_argument("--directory", type=Path, required=True)
         sub.add_argument("--digest", required=True, dest="pin")
         sub.add_argument("--catalog-sha256", required=True, dest="catalog_pin")
@@ -245,6 +321,7 @@ def main():
         run.add_argument("--" + item, required=True, type=Path)
     run.add_argument("--seconds", required=True, type=int)
     run.add_argument("--requests", required=True, type=int)
+    query.add_argument("--with-request-id", action="store_true", help="Include the nonce for offline checks")
     args = parser.parse_args()
     try:
         if args.mode == "serve":
@@ -258,12 +335,21 @@ def main():
                 args.catalog_pin,
                 seconds=args.seconds,
                 requests=args.requests,
+                registered_names=args.registered_names,
             )
         else:
             raw = sys.stdin.buffer.readline(1202)
             if len(raw) > 1201 or not raw.endswith(b"\n") or sys.stdin.buffer.read(1):
                 raise ValueError("expected_one_line")
-            response = ask(args.directory, args.pin, args.catalog_pin, raw[:-1].decode("utf8"))
+            request, response = ask_with_packet(
+                args.directory,
+                args.pin,
+                args.catalog_pin,
+                raw[:-1].decode("utf8"),
+                registered_names=args.registered_names,
+            )
+            if args.with_request_id:
+                response = {"request_id": request["id"], "answer": response}
             sys.stdout.buffer.write(encoded(response) + b"\n")
     except Exception:
         parser.error("Local planner unavailable. Check the pinned room, kit and request.")

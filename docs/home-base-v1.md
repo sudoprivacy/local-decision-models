@@ -79,6 +79,39 @@ printf '%s\n' '把阅读灯调到六成，壁灯保持原样' | \
 
 核对 `plan.route`、`plan.steps` 和 `plan.preserve`。查询只返回应查的对象，`mentor` 只建议转交，所有结果均未执行、未预约、未发送到云端。`planner_ms` 包含本次规划与复核，不包含首次加载、客户端启动、网页或设备耗时。目录文件在规划前后均要与原摘要一致。若重新扫描后设备变动，请另存新目录并重新启动服务。服务不会监视扫描目录，也不会自动采用新设备。
 
+### 从已经登记的办公室读取目录
+
+已有办公室安装时，也可以用 `scripts/home_base_registered_room.py` 代替扫描导出。使用原安装用户，在受保护的目录运行已核验的脚本。它只调用本机的认证查询接口，不启动或修改服务。工具在查询前后检查员工绑定、登记、批准状态、进程和凭据文件的一致性，并核对请求编号、时间、设备类型、在线状态和通道。只要有一台登记设备缺失或离线，整次导出就失败。
+
+下面是 Windows PowerShell 示例。先把 `$env:EXPORTER` 和 `$env:BINDING` 设为本机脚本和员工绑定文件的绝对路径，`$env:ROOM_ALIAS` 设为这个房间的名称，`$env:PRIVATE` 指向仓库外仅当前用户可读写的已有目录。用二进制方式保留输出，不在控制台显示房间目录。目标文件必须还不存在。
+
+```powershell
+$runtime = Join-Path $env:LOCALAPPDATA 'MossWork Office Gateway\runtime\python.exe'
+@'
+import hashlib, os, subprocess, sys
+from pathlib import Path
+env = os.environ
+cmd = [sys.executable, "-I", "-B", env["EXPORTER"], "--binding", env["BINDING"],
+       "--room", env["ROOM_ALIAS"]]
+data = subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stdin=subprocess.DEVNULL).stdout
+with (Path(env["PRIVATE"]) / "catalog.json").open("xb") as out:
+    out.write(data)
+print(hashlib.sha256(data).hexdigest())
+'@ | & $runtime -I -B -
+```
+
+将这份私有文件传到上面的本地规划主机，核对两端 SHA-256，使用新摘要作为 `CATALOG_PIN`。文件保留登记名、显示名、产品类型和通道编号。它不包含地址、设备编号、凭据和实时状态。这里的房间名由操作人指定，范围只包括获准读取的设备。它不能证明房间中没有其他设备，也没有导入相邻房间或场景。
+
+若需同时接受设备登记名与显示名，在上面的 `serve` 和 `ask` 两条命令中都加上 `--registered-names`。Python 客户端向 `ask` 传入 `registered_names=True`。此模式使用独立的会话标识。默认模式不变。
+
+- 模型仍收到原话。仅对明确出现的登记名，在本次题目中用该名字表示对应设备。每台设备依然只占一个位置，数量和能力不变。没有按动词替模型选动作。
+- 原始计划先按出题目录校验，随后将动作和保持项中的设备名还原为显示名。`request_binding` 对应本次出题视图，外层 `binding` 对应原请求及还原后的计划。离线复核外层摘要时须保留当次请求编号，新建请求会产生不同编号。
+- 名称与其他设备、房间或场景冲突时拒绝载入。同一请求用两套名字同时指向同一设备时拒绝该请求。只支持登记过的明确名称，不根据相似字、简称或习惯推断设备。这里没有联动现场写入。
+
+若要离线核对与原办公接口的衔接，使用 `ask_with_packet` 保留本地私有的请求与回执。命令行可对 `ask` 增加 `--with-request-id`，取得 `request_id` 和 `answer`，与当次原话、会话标识和协议版本一起保存。默认输出仍只有答复。只在本机受保护的目录保存这些资料。
+
+`home_base_office_room.project_session` 用原始请求、答复、可信的模型与目录摘要、模式和独立观测，检查能否转换为旧接口的单项建议。该测试适配器仅处理亮度、色温、位置、背光和触点。电源、多步或含保持项的计划不会在这里拆开执行。摘要可以检查对应关系，不能证明权限。此函数不发命令，也不提供实物控制凭据。
+
 ### 只替换双灯复核模型
 
 如需对比新旧灯光复核模型，可从已核验的整屋包构造独立候选包。使用新的私有目录，不覆盖原包或在用服务。先独立核验新权重的训练来源，再从可信记录取得 `REVIEW_SHA`。输入 `REVIEWS` 是用原适配器回执封装的完整 21 模型文件。

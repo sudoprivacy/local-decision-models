@@ -50,6 +50,27 @@ def load_fixture(path, digest):
     return batch["rows"]
 
 
+def project_session(
+    request, answer, text, observation, *, source, catalog_pin, kit_pin, room, now, registered_names=False
+):
+    """Test one session reply against an independent observation. Never dispatch it.
+
+    The caller supplies the original request (including its nonce), a trusted
+    kit/catalog selection, and a separate source for the expected turn and room.
+    The session digest checks correspondence, not provenance or user authority.
+    """
+    import home_base_room_service as service
+
+    key = service.session_key(kit_pin, catalog_pin, registered_names=registered_names)
+    service._validate(request, key)
+    plan = service.unpack(request, answer)["plan"]
+    catalog = service.catalog(source, catalog_pin)
+    if registered_names:
+        service._view(catalog, request["text"], service._registered_names(catalog))
+    record = dict(catalog, text=request["text"])
+    return project(dict(record=record, plan=plan), text, observation, room=room, now=now)
+
+
 def _catalog(devices):
     if type(devices) is not list or not devices:
         raise ValueError("missing_catalog")
