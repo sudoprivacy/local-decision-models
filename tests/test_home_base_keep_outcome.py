@@ -73,3 +73,49 @@ def test_reject_unverified_packet_counts(grade):
         args[2]["packets"] = packets
         with pytest.raises(ValueError, match="packet"):
             grade(*args, **expected)
+
+
+@pytest.fixture
+def dual(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[1] / "scripts"))
+    from home_base_keep_outcome import grade_two_changes
+
+    return grade_two_changes
+
+
+def test_same_verified_write_can_be_correct_or_incomplete(grade, dual):
+    args, expected = sample(actual=["射灯", True])
+    assert grade(*args, **expected).complete
+    criteria = dict(initial={"射灯": False, "筒灯": False}, goals=[("射灯", True), ("筒灯", True)])
+    result = dual(*args, **criteria)
+    assert result.wrong_agreement and result.outcome == "partial_write" and not result.complete
+    args[2]["actual"] = ["灯带1", True]
+    assert dual(*args, **criteria).outcome == "wrong_write"
+
+
+def test_correct_dual_proposal_is_not_delivery(dual):
+    (plan, opinion, trial), _ = sample()
+    criteria = dict(initial={"射灯": False, "筒灯": True}, goals=[("射灯", True), ("筒灯", False)])
+    bad = dual(plan, opinion, trial, **criteria)
+    assert bad.wrong_agreement and bad.outcome == "missed" and not bad.complete
+    plan.update(
+        steps=[dict(device="筒灯", operation="off"), dict(device="射灯", operation="on")], preserve=[]
+    )
+    result = dual(plan, None, trial, **criteria)
+    assert result.plan_correct and not result.wrong_proposal and not result.complete
+
+
+@pytest.mark.parametrize(
+    "initial, goals",
+    [
+        ({"射灯": False}, [("射灯", True), ("射灯", True)]),
+        ({"射灯": False}, [("射灯", True), ("筒灯", True)]),
+        ({"射灯": False, "筒灯": True}, [("射灯", True), ("筒灯", True)]),
+        ({"射灯": False, "筒灯": 0}, [("射灯", True), ("筒灯", True)]),
+        ({"射灯": False, "筒灯": False}, [("射灯", True)]),
+    ],
+)
+def test_dual_requires_two_distinct_state_changes(dual, initial, goals):
+    args, _ = sample()
+    with pytest.raises(ValueError):
+        dual(*args, initial=initial, goals=goals)

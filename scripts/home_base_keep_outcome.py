@@ -67,6 +67,28 @@ def grade(plan, opinion, trial, *, prior, change, keep, routes=None):
         expected = "withheld"
         correct = plan["route"] in routes and plan["steps"] == [] and plan["preserve"] == []
 
+    return _grade_effect(plan, opinion, trial, expected, correct, change)
+
+
+def grade_two_changes(plan, opinion, trial, *, initial, goals):
+    """Check a deliberate negative control for the single-effect rehearsal.
+
+    Both targets must need a change. A correct dual plan is useful planning
+    evidence, but one verified write plus its restore is still incomplete.
+    """
+    if type(goals) not in (tuple, list) or len(goals) != 2 or type(initial) is not dict:
+        raise ValueError("invalid_two_changes")
+    targets = dict(_pair(item) for item in goals)
+    if len(targets) != 2 or any(
+        type(initial.get(name)) is not bool or initial[name] is power for name, power in targets.items()
+    ):
+        raise ValueError("invalid_two_changes")
+    steps = [dict(device=name, operation="on" if power else "off") for name, power in targets.items()]
+    correct = plan["route"] == "write" and plan["preserve"] == [] and plan["steps"] in (steps, steps[::-1])
+    return _grade_effect(plan, opinion, trial, "two_changes", correct, tuple(targets.items()))
+
+
+def _grade_effect(plan, opinion, trial, expected, correct, change):
     proposal_error = plan["route"] == "write" and not correct
     matched = False
     if opinion is not None:
@@ -81,7 +103,9 @@ def grade(plan, opinion, trial, *, prior, change, keep, routes=None):
         raise ValueError("unverified_packet_count")
     if actual is not None:
         actual = _pair(actual)
-        if expected != "changed" or actual != change:
+        if expected == "two_changes" and actual in change:
+            outcome = "partial_write"
+        elif expected != "changed" or actual != change:
             outcome = "wrong_write"
         elif not (correct and matched):
             outcome = "unverified_write"

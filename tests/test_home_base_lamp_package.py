@@ -144,3 +144,102 @@ def test_one_forward_and_hook_cleanup(fault):
     with pytest.raises((RuntimeError, ValueError)):
         planner.propose(ROOM, TEXT, head=head, score=score)
     assert not head._forward_pre_hooks
+
+
+def resident(tmp_path):
+    import json
+
+    import home_base_lamp_service as lamp
+    import home_base_room_service as service
+
+    raw = checkpoint()
+    head = Head()
+    calls = []
+    devices = [
+        dict(label=f"色温灯{i}", display_name=name, product_type=3, state={})
+        for i, name in enumerate(reversed(NAMES), 1)
+    ]
+    doc = dict(room="书房", registered_rooms=["书房"], snapshot=dict(devices=devices))
+    path = tmp_path / "site.json"
+    path.write_bytes(json.dumps(doc).encode())
+    path.chmod(0o600)
+    pin = sha(path.read_bytes())
+
+    def score(batch):
+        calls.append(batch)
+        head(*records())
+        return [None] * 4, 12.25
+
+    session = lamp.build(path, pin, raw=raw, digest=sha(raw), head=head, score=score, **ARGS)
+
+    def packet(text=TEXT):
+        return service.packet(
+            session.kit, pin, text, registered_names=True, lamp_sets=True, room_options=True
+        )
+
+    return session, packet, path, calls
+
+
+def test_resident_uses_fresh_bound_questions_and_one_batch_per_request(tmp_path):
+    import home_base_room_service as service
+
+    session, packet, _, calls = resident(tmp_path)
+    first, second = packet(), packet()
+    assert first["kit"] == second["kit"] == session.key
+    assert first["id"] != second["id"]
+    answer = session.respond(first)
+    fresh = session.respond(second)
+    assert answer["plan"] == fresh["plan"]
+    assert type(answer["plan"]["inference_ms"]) is int
+    assert answer["plan"]["inference_ms"] == 12
+    assert answer["plan"]["preserve"] == ["乙灯"]
+    assert answer["plan"]["steps"] == [{"device": "甲灯", "operation": "on"}]
+    assert answer["plan"]["executed"] is answer["scheduled"] is answer["cloud"] is False
+    assert answer["batches"] == 1 and answer["scope_batches"] == 0
+    assert calls == [questions(TEXT, NAMES)] * 2
+    with pytest.raises(ValueError):
+        service.unpack(second, answer)
+    stopped = session.respond(packet("打开甲灯"))["plan"]
+    assert stopped["route"] == "stop" and not stopped["steps"]
+
+
+def test_resident_rejects_untrained_spelling_changed_session_and_changed_room(tmp_path):
+    session, packet, path, calls = resident(tmp_path)
+    with pytest.raises(ValueError, match="untrained_catalog_spelling"):
+        session.respond(packet("打开色温灯4，乙灯保持现状"))
+    with pytest.raises(ValueError):
+        session.respond(dict(packet(), kit=ARGS["parent"]))
+    path.write_bytes(path.read_bytes() + b" ")
+    with pytest.raises(ValueError, match="room_changed"):
+        session.respond(packet())
+    assert calls == []
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        dict(schema="home.turn.experiment.v1"),
+        dict(inference_ms=False),
+        dict(inference_ms=-0.125),
+        dict(inference_ms=float("nan")),
+        dict(inference_ms=float("inf")),
+        dict(executed=True),
+        dict(request_binding="d" * 64),
+        dict(preserve=[]),
+        dict(preserve=["陌生灯"]),
+        dict(steps=[dict(device="甲灯", operation="backlight_on")]),
+        dict(
+            steps=[
+                dict(device="甲灯", operation="brightness", value=22),
+                dict(device="乙灯", operation="brightness", value=77),
+            ],
+            preserve=[],
+        ),
+    ],
+)
+def test_resident_never_translates_unbound_or_out_of_scope_plans(change):
+    import home_base_lamp_service as lamp
+
+    original = propose(checkpoint())
+    with pytest.raises(ValueError):
+        lamp._translate(dict(original, **change), original["request_binding"], NAMES)
