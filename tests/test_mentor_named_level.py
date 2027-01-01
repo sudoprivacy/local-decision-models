@@ -110,9 +110,25 @@ def test_isolated_build_changes_only_the_two_review_questions(tmp_path):
     with ZipFile(study) as before, ZipFile(first) as after:
         assert before.namelist() == after.namelist()
         assert [k for k in before.namelist() if before.read(k) != after.read(k)] == ["mentor/pair_review.py"]
-    # Run both packaged workers with identical replies, including a conflicting switch direction.
+    overlap = tmp_path / "overlap.pyz"
+    checksum = build(overlap, overlap_names_study=True)
+    assert build(tmp_path / "overlap-again.pyz", overlap_names_study=True) == checksum
+    with pytest.raises(ValueError, match="multiple_studies"):
+        build(tmp_path / "invalid-overlap.pyz", level_first_study=True, overlap_names_study=True)
+    with ZipFile(study) as before, ZipFile(overlap) as after:
+        assert set(after.namelist()) == set(before.namelist()) | {"mentor/parallel_level.py"}
+        assert [k for k in before.namelist() if before.read(k) != after.read(k)] == ["mentor/pair_review.py"]
+    split = tmp_path / "split.pyz"
+    checksum = build(split, split_names_study=True)
+    assert build(tmp_path / "split-again.pyz", split_names_study=True) == checksum
+    with pytest.raises(ValueError, match="multiple_studies"):
+        build(tmp_path / "invalid-split.pyz", split_names_study=True, overlap_names_study=True)
+    with ZipFile(overlap) as before, ZipFile(split) as after:
+        assert set(after.namelist()) == set(before.namelist()) | {"mentor/split_level.py"}
+        assert [k for k in before.namelist() if before.read(k) != after.read(k)] == ["mentor/pair_review.py"]
+    # Run packaged workers with identical replies, including a conflicting switch direction.
     code = r"""
-import json, sys, time
+import json, sys, time, threading
 sys.path.insert(0, sys.argv[1])
 from mentor import pair_review as pair, level_coverage, named_level, pair_coverage
 from mentor.power_review import SCOPE_REVIEW
@@ -135,6 +151,8 @@ def complete(prompt,source,schema,limit):
         return json.dumps({"类别":coverage})
     calls.append("other")
     if prompt==named_level.PROMPT:
+        calls.append("name")
+        seen.set()
         return json.dumps({"射灯":"调光","筒灯":direction})
     if prompt==pair_coverage.SPEECH:
         return json.dumps({"类别":"请求"})
@@ -142,18 +160,34 @@ def complete(prompt,source,schema,limit):
         return json.dumps({"时序判断":"没有时序词"})
     if prompt==SCOPE_REVIEW:
         return json.dumps({"地点":"默认"})
+    if sys.argv[2]=="split":
+        from mentor import split_level
+        if prompt==split_level.ROLES:
+            calls.append("roles")
+            rated.set()
+            return json.dumps({"灯带1":"未提及","灯带2":"未提及","筒灯":"关闭","射灯":"设亮度"})
+        assert prompt==split_level.SCOPE
+        assert seen.wait(3) and rated.wait(3)
+        calls.append("scope")
+        return json.dumps({"涉及设备":["射灯","筒灯"],"形式":"立即调整"})
     assert prompt.startswith(pair.PROMPT)
+    if sys.argv[2]=="overlap":
+        assert seen.wait(3)
     return json.dumps({"涉及设备":["射灯","筒灯"],"形式":"立即调整",
         "灯带1":"未提及","灯带2":"未提及","筒灯":"关闭","射灯":"设亮度"})
 for coverage,direction,expected in [
     ("恰好覆盖","关闭",True), ("不能覆盖","关闭",False),
     ("恰好覆盖","保持",False), ("恰好覆盖","打开",False),("恰好覆盖","不明",False)]:
     calls=[]
+    seen=threading.Event()
+    rated=threading.Event()
     result=pair.evaluate_complete(text,score=score,complete=complete,roles=alias)
     assert ("goals" in result) is expected,result
     assert calls.count("coverage")==1 and {"purpose","other","alias"}<=set(calls)
     if sys.argv[2]=="first":
         assert calls[0]=="coverage",calls
+    assert calls.count("name")==int(sys.argv[2] in ("overlap","split") or coverage=="恰好覆盖")
+    assert calls.count("roles")==calls.count("scope")==int(sys.argv[2]=="split")
 
 # No percentages means the original coverage question is still used. The
 # caller with coverage disabled must not inadvertently start it either.
@@ -178,7 +212,7 @@ for evaluate,expected_calls in [(pair.evaluate_complete,1),(pair.evaluate,0)]:
     assert result["goals"]=={"射灯":{"op":"on","value":None},"筒灯":{"op":"off","value":None}}
     assert calls.count("power coverage")==expected_calls
 """
-    for archive, mode in [(study, "named"), (first, "first")]:
+    for archive, mode in [(study, "named"), (first, "first"), (overlap, "overlap"), (split, "split")]:
         subprocess.run([sys.executable, "-I", "-B", "-c", code, str(archive), mode], cwd=tmp_path, check=True)
 
 
@@ -191,3 +225,71 @@ def test_level_first_requires_exact_schedule_anchors():
     with pytest.raises(ValueError, match="missing_level_schedule_entry"):
         transform(ready + ready)
     compile(transform(ready), "candidate.py", "exec")
+
+
+def test_overlap_requires_exact_schedule_anchors():
+    transform = runpy.run_path(str(ROOT / "scripts/build_mentor_native.py"))["_overlap_names"]
+    source = (ROOT / "src/ldm/mentor/pair_review.py").read_text("utf8")
+    with pytest.raises(ValueError, match="missing_name_schedule_entry"):
+        transform(source)
+    ready = source.replace(
+        "pair_coverage.level_companion(text, (op for op, _ in actions.values()), complete)",
+        "named_level.agrees(text, goals, complete)",
+    )
+    with pytest.raises(ValueError, match="missing_name_schedule_entry"):
+        transform(ready + ready)
+    compile(transform(ready), "candidate.py", "exec")
+
+
+@pytest.mark.parametrize("unit", ["%", "％"])
+def test_overlap_binds_original_question_and_never_resubmits(unit):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from ldm.mentor.parallel_level import schedule
+
+    text = f"射灯调到70{unit}，关闭筒灯"
+    calls = []
+
+    def model(*args):
+        calls.append(args)
+        return json.dumps({"筒灯": "关闭", "射灯": "调光"})
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        receive = schedule(pool, text, model)
+    assert check.agrees(text, GOALS, receive)
+    assert len(calls) == 1
+    prompt, source, schema, limit = calls[0]
+    other_order = dict(reversed(schema.items()))
+    for changed in [
+        (prompt + " ", source, schema, limit),
+        (prompt, source + " ", schema, limit),
+        (prompt, source, other_order, limit),
+        (prompt, source, schema, limit + 1),
+    ]:
+        with pytest.raises(ValueError, match="unexpected_named_question"):
+            receive(*changed)
+    with pytest.raises(ValueError, match="unexpected_named_question"):
+        check.agrees(text + "。", GOALS, receive)
+    assert len(calls) == 1
+
+
+def test_overlap_does_not_retry_a_failed_vote():
+    from concurrent.futures import ThreadPoolExecutor
+
+    from ldm.mentor.parallel_level import schedule
+
+    text = "射灯调到70%，关闭筒灯"
+    calls = []
+
+    def unavailable(*args):
+        calls.append(args)
+        raise TimeoutError("no_reply")
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        assert schedule(pool, "打开射灯，关闭筒灯", unavailable) is unavailable
+        with pytest.raises(ValueError, match="expected_named_pair"):
+            schedule(pool, "射灯调到70%", unavailable)
+        receive = schedule(pool, text, unavailable)
+    with pytest.raises(TimeoutError, match="no_reply"):
+        check.agrees(text, GOALS, receive)
+    assert len(calls) == 1

@@ -298,10 +298,48 @@ def test_replay_separates_new_inputs_from_matching_primary_and_pair(transition):
     report, cases, records, earlier = transition
     out = report.compare_replay(cases, records, cases[:1], earlier)
     assert out["transitions"] == {"same_named_vote_and_pair": 1}
+    assert out["matched_success_ms"] == {"count": 0, "stages": {}}
     assert out["completed_after_named_clarification"] == {"replayed": 1}
     assert out["previous"]["simulated_changes"] == out["new"]["simulated_changes"] == 0
     assert out["replayed"]["simulated_changes"] == out["overall"]["simulated_restores"] == 1
     assert "射灯" not in json.dumps(out, ensure_ascii=False)
+
+
+def test_compare_latency_only_on_shared_successes(transition):
+    report, cases, records, earlier = transition
+    old = earlier[KEY] = deepcopy(records[KEY])
+    old["elapsed_ms"] += 90
+    old["traces"][2][1] += 100
+    old["traces"][3][1] -= 10
+    for leg in old["traces"][:2]:
+        leg[2][0]["office_turn"] = "previous"
+    for leg in old["traces"][2:]:
+        q, a = leg[2:]
+        q["request_id"] = a["request_id"] = "previous-" + leg[0]
+        a["binding"] = native_power._binding(q)
+    out = report.compare_replay(cases, records, cases[:1], earlier)
+    timing = out["matched_success_ms"]
+    assert timing["count"] == 1
+    assert timing["stages"]["plugin"] == {
+        "previous": {"median": 200, "p90": 200},
+        "replayed": {"median": 110, "p90": 110},
+        "median_delta": -90,
+        "faster": 1,
+        "slower": 0,
+        "unchanged": 0,
+    }
+    assert timing["stages"]["pair"]["median_delta"] == -100
+    assert timing["stages"]["plan"]["slower"] == 1
+    assert timing["stages"]["room"]["unchanged"] == 1
+
+
+def test_median_of_per_turn_deltas_is_not_difference_of_medians(joined):
+    report, *_ = joined
+    timing = report._matched_timing([([a] * 5, [b] * 5) for a, b in [(100, 80), (200, 210), (300, 80)]])
+    stats = timing["stages"]["plugin"]
+    assert stats["median_delta"] == -20
+    assert stats["previous"]["median"] == 200 and stats["replayed"]["median"] == 80
+    assert stats["faster"] == 2 and stats["slower"] == 1 and stats["unchanged"] == 0
 
 
 @pytest.mark.parametrize("fault", ["target", "opinion", "observation", "planned"])

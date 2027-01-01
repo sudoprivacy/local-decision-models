@@ -149,6 +149,36 @@ def _review(row, record, seen):
     return "completed"
 
 
+_STAGES = ("plugin", "scene", "room", "pair", "plan")
+
+
+def _costs(record):
+    return [record["elapsed_ms"], *(t[1] for t in record["traces"])]
+
+
+def _distribution(values):
+    return dict(median=median(values), p90=sorted(values)[(9 * len(values) + 9) // 10 - 1])
+
+
+def _matched_timing(retained):
+    """Compare only validated successes shared by both runs of the frozen prefix."""
+    if not retained:
+        return {"count": 0, "stages": {}}
+    old, new = zip(*retained, strict=True)
+    stages = {}
+    for name, before, after in zip(_STAGES, zip(*old, strict=True), zip(*new, strict=True), strict=True):
+        deltas = [b - a for a, b in zip(before, after, strict=True)]
+        stages[name] = dict(
+            previous=_distribution(before),
+            replayed=_distribution(after),
+            median_delta=median(deltas),
+            faster=sum(d < 0 for d in deltas),
+            slower=sum(d > 0 for d in deltas),
+            unchanged=deltas.count(0),
+        )
+    return {"count": len(retained), "stages": stages}
+
+
 def summarize(cases, records):
     """Require the full frozen denominator even on a worker error. Never output utterances."""
     _require(type(cases) is list and cases and type(records) is dict)
@@ -168,13 +198,11 @@ def summarize(cases, records):
         disposition = _review(row, record, seen)
         groups[kind][disposition] += 1
         if disposition == "completed":
-            costs.append([record["elapsed_ms"], *(t[1] for t in record["traces"])])
+            costs.append(_costs(record))
     timing = {}
     if costs:
-        for name, col in zip(
-            ("plugin", "scene", "room", "pair", "plan"), zip(*costs, strict=True), strict=True
-        ):
-            timing[name] = dict(median=median(col), p90=sorted(col)[(9 * len(col) + 9) // 10 - 1])
+        for name, col in zip(_STAGES, zip(*costs, strict=True), strict=True):
+            timing[name] = _distribution(col)
     return dict(
         schema="home.synthetic.employee-summary.v1",
         groups=groups,
@@ -231,6 +259,7 @@ def compare_replay(cases, records, earlier_cases, earlier):
                     pins.add((binding["kit"], binding["catalog"]))
     _require(len(pins) <= 1)
     shifts = Counter()
+    retained = []
     named = Counter()
     for i, row in enumerate(cases):
         key = f"record-{i}.private.json"
@@ -251,6 +280,8 @@ def compare_replay(cases, records, earlier_cases, earlier):
             shifts["no_write_controls"] += 1
         elif old["commands"]:
             shifts["retained" if completed else "lost"] += 1
+            if completed:
+                retained.append((_costs(old), _costs(new)))
         elif not completed:
             shifts["still_stopped"] += 1
         elif selection is not None and len(old["traces"]) == 3 and _prefix_match(old, new):
@@ -274,6 +305,7 @@ def compare_replay(cases, records, earlier_cases, earlier):
         new=subset(split, len(cases)),
         overall=overall,
         transitions=shifts,
+        matched_success_ms=_matched_timing(retained),
         completed_after_named_clarification=named,
     )
 

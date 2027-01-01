@@ -83,6 +83,36 @@ def _level_first(source):
     return source.replace(launch, fallback).replace(pool, first)
 
 
+def _overlap_names(source):
+    """Launch the reverse-name question alongside the existing independent votes."""
+    launch = "            raw = _original("
+    check = "named_level.agrees(text, goals, complete)"
+    workers = "max_workers=6 if check_coverage else 4"
+    if any(source.count(k) != 1 for k in (launch, check, workers)) or not (
+        source.index(workers) < source.index(launch) < source.index(check)
+    ):
+        raise ValueError("missing_name_schedule_entry")
+    start = (
+        "            vote = parallel_level.schedule(pool, text, complete) if check_coverage else complete\n"
+    )
+    return (
+        source.replace(workers, "max_workers=7 if check_coverage else 4")
+        .replace(launch, start + launch)
+        .replace(check, "named_level.agrees(text, goals, vote)")
+    )
+
+
+def _split_names(source):
+    anchor = "text, complete, PROMPT + pair_coverage.PAIR_CLARIFICATION if check_coverage else PROMPT"
+    workers = "max_workers=7 if check_coverage else 4"
+    if source.count(anchor) != 1 or source.count(workers) != 1:
+        raise ValueError("missing_split_entry")
+    call = "text, split_level.reader(pool, complete, text) if check_coverage else complete, "
+    return source.replace(workers, "max_workers=8 if check_coverage else 4").replace(
+        anchor, call + "PROMPT + pair_coverage.PAIR_CLARIFICATION if check_coverage else PROMPT"
+    )
+
+
 def build(
     destination,
     *,
@@ -91,6 +121,8 @@ def build(
     level_coverage_study=False,
     named_level_study=False,
     level_first_study=False,
+    overlap_names_study=False,
+    split_names_study=False,
     state_study=False,
     keep_review=False,
     overlap_keep_review=False,
@@ -122,6 +154,8 @@ def build(
         level_coverage_study,
         named_level_study,
         level_first_study,
+        overlap_names_study,
+        split_names_study,
         state_study,
         keep_review,
         overlap_keep_review,
@@ -185,7 +219,12 @@ def build(
         if set(changes) != {"PROMPT", "SPEECH", "OTHER_LAMP"}:
             raise ValueError("invalid_study_fields")
     files = {"__main__.py": ENTRY}
-    if level_first_study:
+    if split_names_study:
+        files["mentor/split_level.py"] = (base / "split_level.py").read_text(encoding="utf8").encode()
+        overlap_names_study = True
+    if overlap_names_study:
+        files["mentor/parallel_level.py"] = (base / "parallel_level.py").read_text(encoding="utf8").encode()
+    if level_first_study or overlap_names_study:
         named_level_study = True
     if named_level_study:
         level_coverage_study = True
@@ -313,6 +352,10 @@ def build(
                 )
                 if level_first_study:
                     src = _level_first(src)
+                if overlap_names_study:
+                    src = _overlap_names(src).replace(imports, "from . import parallel_level\n" + imports)
+                if split_names_study:
+                    src = _split_names(src).replace(imports, "from . import split_level\n" + imports)
         if (state_study or compact_keep_review or instruction_keep_review) and name == "native_power":
             original = "from .pair_review import evaluate_complete"
             if src.count(original) != 1:
@@ -525,6 +568,16 @@ if __name__ == "__main__":
         "--level-coverage-study",
         action="store_true",
         help="Isolate the absolute brightness coverage question in the read-only pair reviewer",
+    )
+    study.add_argument(
+        "--split-names-study",
+        action="store_true",
+        help="Offline only: separate scope and catalog roles while asking the reverse-name question.",
+    )
+    study.add_argument(
+        "--overlap-names-study",
+        action="store_true",
+        help="Offline only: ask the blind lamp-name question concurrently for explicit percentages.",
     )
     study.add_argument(
         "--level-first-study",
