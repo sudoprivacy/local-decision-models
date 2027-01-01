@@ -652,7 +652,7 @@ class NativeReviewTests(unittest.TestCase):
                                                    self.expected, mode=mode)
         return run
 
-    def mixed_fixture(self, *, mode="review", daily_mode="review", lost=None, bad=None):
+    def mixed_fixture(self, *, mode="review", daily_mode="review", lost=None, bad=None, keep=False, v2=False):
         from employee_test import mixed_lamps as mix
 
         self.policy.update(
@@ -666,28 +666,40 @@ class NativeReviewTests(unittest.TestCase):
         self.profile.write_bytes(self.native.encode(self.daily))
         self.text = "吊灯关闭，把壁灯亮度调到40%"
         self.goals["壁灯"] = dict(op="bright", value=40)
+        if keep:
+            self.text = "吊灯别动，把壁灯亮度调到40%"
+            self.goals["吊灯"] = dict(op="preserve", value=None)
+        guarded = v2 or (keep and bad != "legacy")
         self.before["devices"][0]["state"]["power"] = True
         cfg = dict(
-            schema=mix.SCHEMA,
+            schema=mix.GUARDED_SCHEMA if guarded else mix.SCHEMA,
             daily=mix.digest(self.daily),
             mode=mode,
             kit="d" * 64,
             catalog="e" * 64,
             pairs=[dict(brightness="壁灯", power="吊灯", values=[40])],
         )
+        if keep and bad not in ("legacy", "wrong_rule"):
+            cfg["pairs"] = [dict(brightness="壁灯", preserve="吊灯", values=[40])]
+        if bad == "both_roles":
+            cfg["pairs"][0]["power"] = "吊灯"
         self.config = self.file.with_name(mix.FILE)
         self.config.write_bytes(self.native.encode(cfg))
         advice = self.post.side_effect
         self.hardware = deepcopy(self.before)
         self.actions = []
         self.after_reads = 0
+        # Separate simulated samples even on Windows clocks with a coarse tick.
+        start = datetime.now(timezone.utc) - timedelta(seconds=1)
 
         def read(*args, **kwargs):
             self.after_reads += 1
             snapshot = deepcopy(self.hardware)
-            snapshot["observed_at"] = datetime.now(timezone.utc).isoformat()
+            snapshot["observed_at"] = (start + timedelta(milliseconds=self.after_reads)).isoformat()
             if bad == "noise" and self.actions:
                 snapshot["devices"][2]["state"]["power"] = True
+            if bad == "protect_before" or (bad == "protect_after" and self.actions):
+                snapshot["devices"][1]["state"]["color_temperature_kelvin"] += 100
             if bad == "stale":
                 snapshot["observed_at"] = self.before["observed_at"]
             if bad == "revoked" and self.actions:
@@ -714,6 +726,19 @@ class NativeReviewTests(unittest.TestCase):
             if bad == "lost_lamp":
                 steps.pop()
             proof = dict(source=mix.PLANNER, steps=steps, request_binding="c" * 64, inference_ms=500)
+            if guarded:
+                self.assertEqual(query["mixed_plan"]["contract"], mix.GUARDED_PLANNER)
+                proof.update(source=mix.GUARDED_PLANNER, preserve=["吊灯"] if keep else [])
+                if keep and bad != "switch":
+                    steps.pop(0)
+                if bad == "missing_keep":
+                    proof.pop("preserve")
+                if bad == "wrong_keep":
+                    proof["preserve"] = ["壁灯"]
+                if bad == "empty_keep":
+                    proof["preserve"] = []
+            else:
+                self.assertNotIn("contract", query["mixed_plan"])
             return {k: query[k] for k in ("schema", "request_id", "observed_at")} | dict(
                 binding=mix.digest(query) if bad != "binding" else "1" * 64,
                 executed=False,
@@ -789,6 +814,83 @@ class NativeReviewTests(unittest.TestCase):
             )
             | edits
         )
+
+    def test_mixed_guarded_preserve_changes_only_brightness(self):
+        run = self.mixed_fixture(keep=True)
+        other = deepcopy(self.hardware["devices"][1])
+        answer = run(**self.mixed_level_vote())
+        self.assertIn("吊灯保持不变", answer)
+        self.assertIn("确认 1 项变化", answer)
+        self.assertEqual(self.hardware["devices"][1], other)
+        self.before["devices"] = deepcopy(self.hardware["devices"])
+        self.assertIn("没有重复", run())
+        self.assertEqual([n for n, _ in self.actions], ["壁灯"])
+        self.dispatch.assert_not_called()
+
+    def test_mixed_guarded_off_stays_off(self):
+        run = self.mixed_fixture(keep=True)
+        for snap in (self.before, self.hardware):
+            snap["devices"][1]["state"]["power"] = False
+        self.assertIn("确认 1 项变化", run())
+        self.assertEqual([n for n, _ in self.actions], ["壁灯"])
+        self.dispatch.assert_not_called()
+
+    def test_mixed_guarded_power_still_supported(self):
+        self.assertIn("确认 2 项变化", self.mixed_fixture(v2=True)())
+        self.assertEqual([n for n, _ in self.actions], ["壁灯", "吊灯"])
+
+    def assert_preserve_refused(self, bad):
+        run = self.mixed_fixture(keep=True, bad=bad)
+        self.assertNotIn("确认 1 项变化", run(**self.mixed_level_vote()))
+        self.assertFalse(self.actions)
+        self.dispatch.assert_not_called()
+
+    def test_mixed_preserve_rejects_legacy(self):
+        self.assert_preserve_refused("legacy")
+
+    def test_mixed_preserve_rejects_both_roles(self):
+        self.assert_preserve_refused("both_roles")
+
+    def test_mixed_preserve_rejects_wrong_rule(self):
+        self.assert_preserve_refused("wrong_rule")
+
+    def test_mixed_preserve_rejects_missing_keep(self):
+        self.assert_preserve_refused("missing_keep")
+
+    def test_mixed_preserve_rejects_wrong_keep(self):
+        self.assert_preserve_refused("wrong_keep")
+
+    def test_mixed_preserve_rejects_empty_keep(self):
+        self.assert_preserve_refused("empty_keep")
+
+    def test_mixed_preserve_rejects_switch(self):
+        self.assert_preserve_refused("switch")
+
+    def test_mixed_preserve_rejects_protect_before(self):
+        self.assert_preserve_refused("protect_before")
+
+    def test_mixed_preserve_rejects_conflict(self):
+        self.assert_preserve_refused("conflict")
+
+    def test_mixed_preserve_rejects_binding(self):
+        self.assert_preserve_refused("binding")
+
+    def test_mixed_preserve_refuses_incompatible_initial_direction(self):
+        run = self.mixed_fixture(keep=True)
+        self.assertIn("均未操作", run(target="l1", action="turn_off"))
+        self.assertFalse(self.actions)
+
+    def test_mixed_preserve_preview_cannot_authorize(self):
+        self.assertIn("预览", self.mixed_fixture(keep=True, mode="preview")())
+        self.assertFalse(self.actions)
+
+    def test_mixed_preserve_drift_after_change_does_not_retry(self):
+        run = self.mixed_fixture(keep=True, bad="protect_after")
+        self.assertIn("尚未全部核实", run())
+        self.before["devices"] = deepcopy(self.hardware["devices"])
+        self.assertNotIn("确认 1 项变化", run())
+        self.assertEqual([n for n, _ in self.actions], ["壁灯"])
+        self.dispatch.assert_not_called()
 
     def test_mixed_employee_dispatch_is_complete_and_not_repeated(self):
         run = self.mixed_fixture()

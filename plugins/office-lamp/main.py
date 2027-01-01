@@ -4276,12 +4276,12 @@ def _pair_review(request, context, policy, text, history, snapshot, result, timi
         abstained = result["target"] == "clarify" or (
             result["target"] is None and set(result) == {
                 "mode", "model", "executed", "target", "action", "observed_at", "inference_ms"})
-        if (supervised_message
-                and {op for op, _ in goals.values()} in ({"bright", "on"}, {"bright", "off"})):
+        roles = {op for op, _ in goals.values()}
+        if supervised_message and roles in ({"bright", "on"}, {"bright", "off"}, {"bright", "preserve"}):
             from . import mixed_lamps
             import sys
             cfg = mixed_lamps.profile_for(profile)
-            if cfg is not None:
+            if cfg is not None and ("preserve" not in roles or cfg["schema"] == mixed_lamps.GUARDED_SCHEMA):
                 if not mixed_lamps.compatible_primary(result, snapshot, text, goals):
                     return chat_reply("首轮设备判断和两盏灯的目标未能核对一致。两盏灯均未操作。"
                                       "请分别说明每盏灯要怎么调。", history_read=True)

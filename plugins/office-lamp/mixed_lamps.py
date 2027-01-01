@@ -1,4 +1,4 @@
-"""Opt-in employee brightness + distinct lamp power, with audited partial results.
+"""Opt-in brightness with another lamp's power or explicit preservation.
 
 No grant is inferred from a model. All paths use existing signed field clients.
 The extra local profile only narrows the previously enrolled employee scope.
@@ -21,6 +21,8 @@ from .lamp_score_receipt import brightness_mentions, property_action
 FILE = "office-mixed-lamps.json"
 SCHEMA = "office.mixed-lamps.v1"
 PLANNER = "home.room.mixed.v1"
+GUARDED_SCHEMA = "office.mixed-lamps.v2"
+GUARDED_PLANNER = "home.room.mixed.v2"
 
 
 def digest(data):
@@ -92,37 +94,38 @@ def profile_for(daily):
     if (
         type(cfg) is not dict
         or set(cfg) != {"schema", "daily", "mode", "kit", "catalog", "pairs"}
-        or cfg["schema"] != SCHEMA
+        or cfg["schema"] not in (SCHEMA, GUARDED_SCHEMA)
         or cfg["daily"] != digest(daily)
         or cfg["mode"] not in ("preview", "review")
         or not all(
             isinstance(cfg[k], str) and re.fullmatch("[0-9a-f]{64}", cfg[k]) for k in ("kit", "catalog")
         )
         or type(cfg["pairs"]) is not list
-        or not 1 <= len(cfg["pairs"]) <= 12
+        or not 1 <= len(cfg["pairs"]) <= (24 if cfg["schema"] == GUARDED_SCHEMA else 12)
     ):
         raise ValueError("invalid mixed profile")
     seen = set()
     for rule in cfg["pairs"]:
+        role = "preserve" if cfg["schema"] == GUARDED_SCHEMA and type(rule) is dict and "preserve" in rule else "power"
         if (
             type(rule) is not dict
-            or set(rule) != {"brightness", "power", "values"}
+            or set(rule) != {"brightness", role, "values"}
             or rule["brightness"] not in daily["targets"]
-            or rule["power"] not in daily["targets"]
-            or rule["brightness"] == rule["power"]
+            or rule[role] not in daily["targets"]
+            or rule["brightness"] == rule[role]
             or type(rule["values"]) is not list
             or not 1 <= len(rule["values"]) <= 100
             or not all(type(n) is int and 1 <= n <= 100 for n in rule["values"])
             or len(set(rule["values"])) != len(rule["values"])
         ):
             raise ValueError("invalid mixed target")
-        seen.add((rule["brightness"], rule["power"]))
+        seen.add((rule["brightness"], role, rule[role]))
     if len(seen) != len(cfg["pairs"]):
         raise ValueError("duplicate targets")
     return cfg
 
 
-def room_plan(model, context, policy, text, sample, cfg, expected):
+def room_plan(model, context, policy, text, sample, cfg, expected, preserve):
     """Neither the independent pair opinion nor approved targets go to the planner."""
     query = dict(
         schema=native.SCHEMA,
@@ -138,6 +141,12 @@ def room_plan(model, context, policy, text, sample, cfg, expected):
             },
         ),
     )
+    guarded = cfg["schema"] == GUARDED_SCHEMA
+    if guarded:
+        # The same protocol for both operations. Do not hint at which one is expected.
+        query["mixed_plan"]["contract"] = GUARDED_PLANNER
+    elif preserve:
+        raise ValueError("preservation requires explicit enrollment")
     answer = native.post(model, context, policy, native.encode(query))
     if (
         type(answer) is not dict
@@ -152,16 +161,21 @@ def room_plan(model, context, policy, text, sample, cfg, expected):
     ):
         raise ValueError("unbound room plan")
     proof = answer["evidence"]
+    keys = {"source", "steps", "request_binding", "inference_ms"}
+    if guarded:
+        keys.add("preserve")
     if (
         type(proof) is not dict
-        or set(proof) != {"source", "steps", "request_binding", "inference_ms"}
-        or proof["source"] != PLANNER
+        or set(proof) != keys
+        or proof["source"] != (GUARDED_PLANNER if guarded else PLANNER)
+        or (guarded and proof["preserve"] != preserve)
         or not isinstance(proof["request_binding"], str)
         or not re.fullmatch("[0-9a-f]{64}", proof["request_binding"])
         or type(proof["inference_ms"]) not in (int, float)
         or not 0 <= proof["inference_ms"] <= 5000
         or type(proof["steps"]) is not list
-        or len(proof["steps"]) != 2
+        or len(proof["steps"]) != len(expected)
+        or len(expected) + len(preserve) != 2
         or {native.encode(s) for s in expected} != {native.encode(s) for s in proof["steps"]}
     ):
         raise ValueError("incomplete mixed plan")
@@ -288,10 +302,13 @@ def run(host, request, context, policy, message, text, history, initial, goals, 
     completed, sent, claimed = [], False, False
     try:
         (level,) = (name for name, (op, _) in goals.items() if op == "bright")
-        (switch,) = (name for name, (op, _) in goals.items() if op in ("on", "off"))
+        (other,) = (name for name, (op, _) in goals.items() if op in ("on", "off", "preserve"))
         value = goals[level][1]
-        power = goals[switch][0] == "on"
-        (rule,) = (r for r in cfg["pairs"] if (r["brightness"], r["power"]) == (level, switch))
+        role = "preserve" if goals[other][0] == "preserve" else "power"
+        preserve = [other] if role == "preserve" else []
+        if len(goals) != 2 or (preserve and cfg["schema"] != GUARDED_SCHEMA):
+            raise ValueError("unsupported pairing")
+        (rule,) = (r for r in cfg["pairs"] if r["brightness"] == level and r.get(role) == other)
         (literal,) = brightness_mentions(text)
         if (
             type(value) is not int
@@ -302,11 +319,16 @@ def run(host, request, context, policy, message, text, history, initial, goals, 
             or message.startswith("cron:")
         ):
             raise ValueError("unregistered goal")
-        desired = [(level, "brightness_percent", value), (switch, "power", power)]
-        steps = [
-            dict(device=level, operation="brightness", value=value),
-            dict(device=switch, operation=goals[switch][0]),
-        ]
+        desired = [(level, "brightness_percent", value)]
+        steps = [dict(device=level, operation="brightness", value=value)]
+        if preserve:
+            baseline = native.lamps(initial)[other]
+            description = "保持不变"
+        else:
+            power = goals[other][0] == "on"
+            desired.append((other, "power", power))
+            steps.append(dict(device=other, operation=goals[other][0]))
+            description = "打开" if power else "关闭"
         control = getattr(getattr(request, "runtime", None), "control", None)
 
         def check(sample):
@@ -345,7 +367,11 @@ def run(host, request, context, policy, message, text, history, initial, goals, 
                 identity, named = host.absolute_binding(policy, sample, row)
                 if identity != daily["targets"][name]["identity"] or named["power"] is not states[name][0]:
                     raise ValueError("lamp binding changed")
-            native.check_scope(daily, switch, power, daily["targets"][switch]["identity"])
+            if preserve:
+                if states[other] != baseline:
+                    raise ValueError("protected lamp changed")
+            else:
+                native.check_scope(daily, other, power, daily["targets"][other]["identity"])
             return rows
 
         def fresh(previous):
@@ -360,18 +386,19 @@ def run(host, request, context, policy, message, text, history, initial, goals, 
         # The first opinion can take several seconds. Never pin it to a new
         # sample unless the stable hardware identities and states agree.
         before = fresh(initial)
-        proof = room_plan(request.model, context, policy, text, before, cfg, steps)
+        proof = room_plan(request.model, context, policy, text, before, cfg, steps, preserve)
         check(before)
         timings["mixed_plan_ms"] = round(proof["inference_ms"])
         sample = fresh(before)
         rows = check(sample)
         plan = [(n, k, v) for n, k, v in desired if rows[n]["state"][k] != v]
-        summary = f"{level}亮度 {value}%，{switch}" + ("打开" if power else "关闭")
+        summary = f"{level}亮度 {value}%，{other}{description}"
         if cfg["mode"] == "preview" or daily["mode"] != "review":
             return f"组合预览通过，{summary}。没有发送设备指令。"
         root = digest([policy["actor"], policy["thread"], message])[:32]
         with closing(batch.database()) as db:
-            claim = _claim(db, policy, message, steps, sample)
+            record = dict(steps=steps, preserve=preserve, baseline=baseline) if preserve else steps
+            claim = _claim(db, policy, message, record, sample)
             if claim == "duplicate":
                 return "这条组合请求已受理，请查看原回执。没有重复发送。"
             if claim != "accepted":
