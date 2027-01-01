@@ -74,7 +74,7 @@ def planner(tmp_path, value):
 @pytest.fixture(scope="module")
 def candidate(tmp_path_factory):
     data = Path(os.environ["LDM_MIXED_PLUGIN_ZIP"]).read_bytes()
-    if service.sha(data) != "d9fb5159c3b6644188ff725256b46b08d780a737960e2a8d7a0870bb21903195":
+    if service.sha(data) != "24a0dbc9af5ec537a28ff153276d24e6b48bb351ed17ef887526b5073f68c5e7":
         raise ValueError("unexpected_mixed_plugin")
     root = tmp_path_factory.mktemp("release")
     with ZipFile(BytesIO(data)) as bundle:
@@ -144,6 +144,62 @@ def model(name, suffix, letter):
     return NS(model_name=name, openai_api_base=url, root_client=NS(base_url=url, api_key=letter * 48))
 
 
+def archive_first(paired):
+    """Use the unmodified scene and single-device outputs, including the selected subset."""
+    archive = Path(os.environ["LDM_MIXED_REPLAY_ROOT"]) / "homebase1104" / "first2.private.jsonl"
+    data = archive.read_bytes()
+    assert service.sha(data) == "51c3e80f3b1d87dfe374f5cadf52cab2f8cc81dba31a494b9594e240dd73db1f"
+    (row,) = [r for r in map(json.loads, data.splitlines()) if r["paired"] is paired]
+    assert row["words"] == TEXT and row["decision"]["observed_at"] == row["observed"]["observed_at"]
+    return row
+
+
+def room_model(text, paired, value, frames, archived_vote=None):
+    """Stub only the inference transport. Call the released scene/room serializers and parsers."""
+    client = model("home-decision-9b", "/v1", "n")
+    turn = None
+
+    def invoke(messages, config):
+        nonlocal turn
+        assert [m.type for m in messages] == ["system", "human"] and messages[1].content == text
+        prefix, raw = messages[0].content.split("\n", 1)
+        data = json.loads(raw)
+        token = data.pop("office_turn", None)
+        assert bool(token) is paired
+        frames.append(prefix)
+        defaults = dict(mode="advice", executed=False, model="home-decision-9b")
+        if prefix == "residential.scene.catalog.v1":
+            turn = token
+            if archived_vote:
+                assert data == archived_vote["catalog"]
+                vote = archived_vote["vote"]
+            else:
+                vote = dict(
+                    defaults, action="delegate", revision=data["revision"], scene_id=None, inference_ms=11
+                )
+        else:
+            assert prefix == "residential.room.lamp_goals.v1" and token == turn
+            assert data["brightness_request"] == dict(
+                step_pp=10, amounts=[dict(literal=f"{value}%", value=value)]
+            )
+            observed = data["observed_at"]
+            if archived_vote:
+                # The replay takes place on a fresh synthetic read; do not reuse an old timestamp.
+                before = archived_vote["observed"]
+                for item in data["devices"]:
+                    item.pop("demo_lamp", None)
+                assert dict(data, observed_at=before["observed_at"]) == before
+                vote = dict(archived_vote["decision"], observed_at=observed)
+            else:
+                vote = dict(
+                    defaults, action="clarify", target="clarify", inference_ms=55, observed_at=observed
+                )
+        return NS(text=json.dumps(vote))
+
+    client.invoke = invoke
+    return client
+
+
 def review_pipe(monkeypatch, text, opinion, review, posts, field_port, fault):
     """Run native.post including its headers, without opening a model socket."""
     import http.client
@@ -189,8 +245,8 @@ def review_pipe(monkeypatch, text, opinion, review, posts, field_port, fault):
 
     def connect(host, port, *args, **kwargs):
         assert host == "127.0.0.1"
-        assert port in (18769, field_port) and field_port != 18769
-        return FixturePipe() if port == 18769 else FieldClient(host, port, *args, **kwargs)
+        assert port in (18769, 18770) and field_port not in (18769, 18770)
+        return FixturePipe() if port == 18769 else FieldClient(host, field_port, *args, **kwargs)
 
     monkeypatch.setattr(http.client, "HTTPConnection", connect)
 
@@ -204,7 +260,7 @@ def review_pipe(monkeypatch, text, opinion, review, posts, field_port, fault):
 @pytest.mark.parametrize(
     "mode",
     ["review", "preview", "refusal", "lost_first", "lost_second"]
-    + (["archive"] if "LDM_MIXED_REPLAY_ROOT" in os.environ else []),
+    + (["archive", "archive_paired"] if "LDM_MIXED_REPLAY_ROOT" in os.environ else []),
 )
 def test_employee_pair(lamp_group, monkeypatch, tmp_path, mode, candidate):
     gateway, lamps, payload, _, legacy, _ = lamp_group
@@ -218,7 +274,8 @@ def test_employee_pair(lamp_group, monkeypatch, tmp_path, mode, candidate):
     web, native, mix = install(candidate, path, monkeypatch)
     value = 55 if mode == "refusal" else 60
     text = TEXT.replace("60%", f"{value}%")
-    if mode == "archive":
+    paired = mode == "archive_paired"
+    if mode.startswith("archive"):
         kit, pin, review, opinion = archived(_read(gateway, ids))
     else:
         kit, pin, review = planner(tmp_path, value)
@@ -251,14 +308,12 @@ def test_employee_pair(lamp_group, monkeypatch, tmp_path, mode, candidate):
         )
 
     monkeypatch.setattr(web, "read_status", sample)
-    monkeypatch.setattr(web.office_booking, "after_room_score", lambda *a: None)
-    monkeypatch.setattr(web, "_baseline_enabled", lambda *a, **kw: True)
-    monkeypatch.setattr(web, "registered_model", lambda *a: True)
+    monkeypatch.setattr(web, "device_progress", lambda *a: None)
     with _local_service(gateway, legacy, tmp_path / "handler.json") as port:
         context = review_pipe(monkeypatch, text, opinion, review, posts, port, mode)
         policy = dict(
             host="127.0.0.1",
-            port=port,
+            port=18770,
             actor="employee",
             thread="room",
             service_key="fixture-replay-only",
@@ -273,8 +328,28 @@ def test_employee_pair(lamp_group, monkeypatch, tmp_path, mode, candidate):
             room_batch_control=True,
             room_advice=True,
             scene_booking=dict(mentor_model="fixture"),
+            registered_scenes=[
+                dict(
+                    id="after_work",
+                    name="下班离场",
+                    description="关闭灯光并将窗帘调整到离场位置",
+                    steps=[],
+                    revision="a" * 64,
+                )
+            ],
+            lamp_kelvin_choices={label: [2700, 4000] for label in nine_wire.LAMPS.values()},
         )
         path.write_bytes(native.encode(policy))
+        digest = service.sha(json.dumps(policy, sort_keys=True, separators=(",", ":")).encode())
+        for suffix, mode_token in (
+            ("identity", "udp-v1"),
+            ("baseline", "baseline-v1"),
+            ("group-baseline", "group-baseline-v1"),
+        ):
+            path.with_name("office-lamp-" + suffix + ".txt").write_bytes((mode_token + " " + digest).encode())
+        if paired:
+            path.with_name("office-lamp-history-read.txt").write_bytes(("paired-v1 " + digest).encode())
+        assert web._baseline_enabled(policy, group=True) and web._baseline_enabled(policy)
         status = tmp_path / "LocalDecisionModels" / "OfficeGateway" / "status.json"
         status.parent.mkdir(parents=True, exist_ok=True)
         key = tmp_path / "status.key"
@@ -319,34 +394,21 @@ def test_employee_pair(lamp_group, monkeypatch, tmp_path, mode, candidate):
         path.with_name(mix.FILE).write_bytes(native.encode(cfg))
         for function, response in (
             ("current_room_history", ({}, None)),
-            ("room_capability_context", {}),
-            ("_score_options", {}),
             ("_schedule_identity", None),
         ):
             monkeypatch.setattr(web, function, lambda *args, _result=response, **kwargs: _result)
 
+        frames = []
+
         def submit(key="test-user-1"):
-            snap = sample()
-            result = dict(
-                action="clarify",
-                target="clarify",
-                model="home-decision-9b",
-                executed=False,
-                mode="advice",
-                inference_ms=55,
-                observed_at=snap["observed_at"],
-                room_model_format="scenes/lamp_goals",
-                compound_kelvin_supported=True,
-            )
-            monkeypatch.setattr(
-                web, "first_room_read", lambda *a, **kw: (snap, dict(action="delegate", inference_ms=11))
-            )
-            monkeypatch.setattr(web, "score_initial_room", lambda *a, **kw: result)
-            request = NS(model=model("home-decision-9b", "/v1", "n"), runtime=NS(control=None))
-            answer = web._route_room(
+            archived_vote = archive_first(paired) if not frames and mode.startswith("archive") else None
+            client = room_model(text, paired, value, frames, archived_vote)
+            request = NS(model=client, runtime=NS(control=None))
+            result = web._route_room(
                 request, policy, text, key, [], True, {}, {}, time.perf_counter(), context
             )
-            return answer.result[0].content
+            assert frames[-2:] == ["residential.scene.catalog.v1", "residential.room.lamp_goals.v1"]
+            return result.result[0].content
 
         answer = submit()
         assert posts == ["pair", "plan"], answer
