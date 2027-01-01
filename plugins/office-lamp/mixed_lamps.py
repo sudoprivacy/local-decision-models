@@ -23,13 +23,15 @@ SCHEMA = "office.mixed-lamps.v1"
 PLANNER = "home.room.mixed.v1"
 GUARDED_SCHEMA = "office.mixed-lamps.v2"
 GUARDED_PLANNER = "home.room.mixed.v2"
+WHOLE_SCHEMA = "office.mixed-lamps.v3"
+WITH_PRESERVE = (GUARDED_SCHEMA, WHOLE_SCHEMA)
 
 
 def digest(data):
     return hashlib.sha256(native.encode(data)).hexdigest()
 
 
-def compatible_primary(result, snapshot, text, goals):
+def compatible_primary(result, snapshot, text, goals, *, schema=SCHEMA):
     """A partial device vote may only constrain the two complete, independent plans.
 
     Never lift a read, hold, relative command, confirmation or conflicting choice.
@@ -52,7 +54,22 @@ def compatible_primary(result, snapshot, text, goals):
             return False
         extras.difference_update(("room_model_format", "compound_kelvin_supported"))
     if result["action"] == "clarify":
-        return not extras and result["target"] in ("clarify", None)
+        if extras:
+            return False
+        if result["target"] in ("clarify", None):
+            return True
+        # In the explicitly enrolled whole-plan mode the old one-target
+        # classifier may identify a member without deciding on an action.
+        # This only permits asking for the unhinted room plan. Neither a
+        # direction nor a missing member may be inferred from this vote.
+        if (schema != WHOLE_SCHEMA or result.get("room_model_format") != "lamp_goals"
+                or "scene_routing_ms" not in result or len(goals) != 2):
+            return False
+        matches = [d for d in snapshot["devices"] if d["label"] == result["target"]]
+        if len(matches) != 1 or matches[0]["product_type"] != 3 or matches[0].get("online") is not True:
+            return False
+        name = matches[0].get("display_name")
+        return name in goals and name in text and goals[name][0] in ("bright", "on", "off")
     if result.get("room_model_format") != "lamp_goals" or "scene_routing_ms" not in result:
         return False
     rows = [d for d in snapshot["devices"] if d["label"] == result["target"] and d["product_type"] == 3]
@@ -94,19 +111,19 @@ def profile_for(daily):
     if (
         type(cfg) is not dict
         or set(cfg) != {"schema", "daily", "mode", "kit", "catalog", "pairs"}
-        or cfg["schema"] not in (SCHEMA, GUARDED_SCHEMA)
+        or cfg["schema"] not in (SCHEMA, *WITH_PRESERVE)
         or cfg["daily"] != digest(daily)
         or cfg["mode"] not in ("preview", "review")
         or not all(
             isinstance(cfg[k], str) and re.fullmatch("[0-9a-f]{64}", cfg[k]) for k in ("kit", "catalog")
         )
         or type(cfg["pairs"]) is not list
-        or not 1 <= len(cfg["pairs"]) <= (24 if cfg["schema"] == GUARDED_SCHEMA else 12)
+        or not 1 <= len(cfg["pairs"]) <= (24 if cfg["schema"] in WITH_PRESERVE else 12)
     ):
         raise ValueError("invalid mixed profile")
     seen = set()
     for rule in cfg["pairs"]:
-        role = "preserve" if cfg["schema"] == GUARDED_SCHEMA and type(rule) is dict and "preserve" in rule else "power"
+        role = "preserve" if cfg["schema"] in WITH_PRESERVE and type(rule) is dict and "preserve" in rule else "power"
         if (
             type(rule) is not dict
             or set(rule) != {"brightness", role, "values"}
@@ -141,7 +158,7 @@ def room_plan(model, context, policy, text, sample, cfg, expected, preserve):
             },
         ),
     )
-    guarded = cfg["schema"] == GUARDED_SCHEMA
+    guarded = cfg["schema"] in WITH_PRESERVE
     if guarded:
         # The same protocol for both operations. Do not hint at which one is expected.
         query["mixed_plan"]["contract"] = GUARDED_PLANNER
@@ -306,7 +323,7 @@ def run(host, request, context, policy, message, text, history, initial, goals, 
         value = goals[level][1]
         role = "preserve" if goals[other][0] == "preserve" else "power"
         preserve = [other] if role == "preserve" else []
-        if len(goals) != 2 or (preserve and cfg["schema"] != GUARDED_SCHEMA):
+        if len(goals) != 2 or (preserve and cfg["schema"] not in WITH_PRESERVE):
             raise ValueError("unsupported pairing")
         (rule,) = (r for r in cfg["pairs"] if r["brightness"] == level and r.get(role) == other)
         (literal,) = brightness_mentions(text)

@@ -652,7 +652,7 @@ class NativeReviewTests(unittest.TestCase):
                                                    self.expected, mode=mode)
         return run
 
-    def mixed_fixture(self, *, mode="review", daily_mode="review", lost=None, bad=None, keep=False, v2=False):
+    def mixed_fixture(self, *, mode="review", daily_mode="review", lost=None, bad=None, keep=False, v2=False, whole=False):
         from employee_test import mixed_lamps as mix
 
         self.policy.update(
@@ -669,10 +669,10 @@ class NativeReviewTests(unittest.TestCase):
         if keep:
             self.text = "吊灯别动，把壁灯亮度调到40%"
             self.goals["吊灯"] = dict(op="preserve", value=None)
-        guarded = v2 or (keep and bad != "legacy")
+        guarded = whole or v2 or (keep and bad != "legacy")
         self.before["devices"][0]["state"]["power"] = True
         cfg = dict(
-            schema=mix.GUARDED_SCHEMA if guarded else mix.SCHEMA,
+            schema=mix.WHOLE_SCHEMA if whole else mix.GUARDED_SCHEMA if guarded else mix.SCHEMA,
             daily=mix.digest(self.daily),
             mode=mode,
             kit="d" * 64,
@@ -814,6 +814,67 @@ class NativeReviewTests(unittest.TestCase):
             )
             | edits
         )
+
+    def named_abstention(self, target="l0"):
+        return dict(target=target, room_model_format="lamp_goals", scene_routing_ms=4)
+
+    def test_whole_plan_named_brightness_and_protected_lamp(self):
+        run = self.mixed_fixture(whole=True, keep=True)
+        before = deepcopy(self.hardware["devices"][1])
+        self.assertIn("确认 1 项变化", run(**self.named_abstention()))
+        self.assertEqual(self.hardware["devices"][1], before)
+        self.assertEqual(len(self.actions), 1)
+        self.assertEqual(self.post.call_count, 2)
+
+    def test_whole_plan_named_power_still_requires_both_votes(self):
+        run = self.mixed_fixture(whole=True)
+        self.assertIn("确认 2 项变化", run(**self.named_abstention("l1")))
+        self.assertEqual(len(self.actions), 2)
+        self.assertEqual(self.post.call_count, 2)
+
+    def test_prior_profile_does_not_inherit_whole_plan_resolution(self):
+        run = self.mixed_fixture(v2=True)
+        self.assertIn("均未操作", run(**self.named_abstention()))
+        self.assertFalse(self.actions)
+        self.assertEqual(self.post.call_count, 1)
+
+    def test_whole_plan_abstention_never_supplies_a_missing_step(self):
+        run = self.mixed_fixture(whole=True, bad="lost_lamp")
+        self.assertIn("没有发送", run(**self.named_abstention()))
+        self.assertEqual(self.post.call_count, 2)
+        self.assertFalse(self.actions)
+
+    def test_whole_plan_requires_exact_agreement_even_when_target_identified(self):
+        run = self.mixed_fixture(whole=True, bad="conflict")
+        self.assertIn("没有发送", run(**self.named_abstention()))
+        self.assertFalse(self.actions)
+
+    def test_whole_plan_preview_remains_nonexecuting(self):
+        run = self.mixed_fixture(whole=True, mode="preview")
+        self.assertIn("预览", run(**self.named_abstention()))
+        self.assertFalse(self.actions)
+
+    def test_whole_plan_cannot_promote_other_kinds_of_primary_decisions(self):
+        run = self.mixed_fixture(whole=True, keep=True)
+        for patch_fields in (
+            dict(target="l1"),  # Protected, not an action target.
+            dict(target="l3"),
+            dict(action="read"),
+            dict(action="turn_off"),
+            dict(action="dim"),
+            dict(room_brightness={}),
+            dict(room_kelvin={}),
+            dict(power_confirmation_required=True),
+            dict(scene_routing_ms=True),
+            dict(room_model_format="scenes/lamp_goals"),
+            dict(compound_kelvin_supported=False),
+            dict(members=["l0"]),
+        ):
+            with self.subTest(patch_fields=patch_fields):
+                self.assertIn("均未操作", run(**(self.named_abstention() | patch_fields)))
+        self.assertIn("均未操作", run(target="l0", room_model_format="lamp_goals"))
+        self.assertEqual(self.after_reads, 0)
+        self.assertFalse(self.actions)
 
     def test_mixed_guarded_preserve_changes_only_brightness(self):
         run = self.mixed_fixture(keep=True)
