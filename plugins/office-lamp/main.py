@@ -4281,7 +4281,10 @@ def _pair_review(request, context, policy, text, history, snapshot, result, timi
             from . import mixed_lamps
             import sys
             cfg = mixed_lamps.profile_for(profile)
-            if cfg is not None and mixed_lamps.compatible_primary(result, snapshot, text, goals):
+            if cfg is not None:
+                if not mixed_lamps.compatible_primary(result, snapshot, text, goals):
+                    return chat_reply("首轮设备判断和两盏灯的目标未能核对一致。两盏灯均未操作。"
+                                      "请分别说明每盏灯要怎么调。", history_read=True)
                 return chat_reply(mixed_lamps.run(sys.modules[__name__], request, context, policy, supervised_message,
                                                   text, history, snapshot, goals, profile, cfg, timings), history_read=True)
         if (supervised_message and profile["mode"] == "review" and result["action"] == "clarify"
@@ -4703,6 +4706,14 @@ def _route_room(request, policy, text, message, history, with_history, timings, 
         row, = (r for r in snapshot["devices"] if r["label"] == target)
         if action in ("read", "read_lux", "read_motion"):
             return office_booking.carry_time_question(room_read_reply(policy, snapshot, row, result), history)
+        if (any(k in result for k in ("room_brightness", "room_kelvin", "same_lamp_open", "room_backlight",
+                                      "room_contact", "curtain_position"))
+                or action in ("brighten", "dim", "warmer", "cooler", "backlight_on", "backlight_off")):
+            from .room_batch import single_property_scope_issue
+
+            issue = single_property_scope_issue(snapshot, row, text)
+            if issue:
+                return chat_reply(issue, history_read=True)
         if "same_lamp_open" in result:
             if (result.get("compound_kelvin_supported") is not True or result["same_lamp_open"] is not True
                     or row["product_type"] != 3 or row["online"] is not True

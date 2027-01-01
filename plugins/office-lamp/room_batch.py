@@ -203,6 +203,25 @@ def _catalog_mentions(names, raw):
     return found, mentioned, explicit
 
 
+def single_property_scope_issue(snapshot, selected, raw):
+    """Veto a one-device property plan that cannot cover the named devices.
+
+    Validated mixed plans already have their own named, per-step dispatch.
+    Never infer what the other devices should do, even if the text mentions
+    one solely to keep it unchanged.
+    """
+    aliases = {}
+    for row in snapshot["devices"]:
+        for key in ("display_name", "label"):
+            name = row.get(key)
+            if isinstance(name, str) and name.strip():
+                aliases.setdefault(name, set()).add(row["label"])
+    found, mentioned, _ = _catalog_mentions(aliases, raw)
+    if found and {label for name in mentioned for label in aliases[name]} != {selected["label"]}:
+        return "当前方案只覆盖一台设备，未能核实整句提到的设备和要求。本次没有发送设备指令。"
+    return None
+
+
 def scope_issue(decision, snapshot, raw):
     """Report unaccounted names. Never infer an action or complete a partial list."""
     if decision["action"] not in ("turn_on", "turn_off"):

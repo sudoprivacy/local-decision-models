@@ -834,6 +834,30 @@ class NativeReviewTests(unittest.TestCase):
             room_brightness=dict(mode="set", amount=40, goal=40, before=70, literal="40%"),
         )
 
+    def test_mixed_three_mentions_cannot_fall_through_to_a_single_property(self):
+        run = self.mixed_fixture()
+        for words in ("关掉吊灯，壁灯调到40%，台灯不要动", "射灯别动，壁灯调到40%，关吊灯"):
+            self.text = words
+            self.assertIn("没有发送设备指令", run(**self.mixed_level_vote()))
+        self.m.request_property.assert_not_called()
+        self.assertFalse(self.actions)
+        self.post.assert_not_called()
+
+    def test_mixed_single_property_checks_all_registered_names_and_aliases(self):
+        from employee_test.room_batch import single_property_scope_issue as issue
+
+        room = dict(devices=[
+            dict(label="色温灯1", display_name="灯带1"),
+            dict(label="色温灯2", display_name="灯带2"),
+            dict(label="窗帘1", display_name="窗帘"),
+        ])
+        selected = room["devices"][0]
+        for text in ("灯带１调到40%", "色温灯1就是灯带1，亮度调到40%", "调亮一点"):
+            self.assertIsNone(issue(room, selected, text))
+        for text in ("灯带2调到40%", "灯带1调到40%，窗帘合上", "灯带1和色温灯2调亮",
+                     "灯带10调到40%", "把灯带调到40%"):
+            self.assertIn("没有发送", issue(room, selected, text))
+
     def test_mixed_exact_dimmer_vote_also_needs_both_complete_plans(self):
         run = self.mixed_fixture()
         self.assertIn("确认 2 项变化", run(**self.mixed_level_vote()))
@@ -897,10 +921,10 @@ class NativeReviewTests(unittest.TestCase):
     def test_mixed_unrelated_or_opposite_power_cannot_trigger_pair(self):
         run = self.mixed_fixture()
         for label, action in (("l1", "turn_on"), ("l2", "turn_off"), ("l0", "turn_off")):
-            self.assertIn(
-                "均未操作",
-                run(target=label, action=action, room_model_format="lamp_goals", scene_routing_ms=0),
-            )
+            reply = run(target=label, action=action, room_model_format="lamp_goals", scene_routing_ms=0)
+            self.assertIn("未能核对一致", reply)
+            self.assertIn("均未操作", reply)
+            self.assertNotIn("目前不能把调亮度", reply)
         self.assertFalse(self.actions)
 
     def test_mixed_uncertain_cannot_retry(self):
