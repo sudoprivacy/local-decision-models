@@ -78,6 +78,7 @@ def build(
     intent_keep_review=False,
     contrast_keep_review=False,
     effect_keep_review=False,
+    instruction_keep_review=False,
     office_preview=False,
     preview_state_study=False,
     preview_level_study=False,
@@ -101,6 +102,7 @@ def build(
         intent_keep_review,
         contrast_keep_review,
         effect_keep_review,
+        instruction_keep_review,
         office_preview,
         preview_state_study,
         preview_level_study,
@@ -143,7 +145,7 @@ def build(
         if set(changes) != {"PROMPT", "SPEECH", "OTHER_LAMP"}:
             raise ValueError("invalid_study_fields")
     files = {"__main__.py": ENTRY}
-    categorical = intent_keep_review or contrast_keep_review or effect_keep_review
+    categorical = intent_keep_review or contrast_keep_review or effect_keep_review or instruction_keep_review
     if categorical:
         study = "mentor_keep_intent.toml" if intent_keep_review else "mentor_keep_contrast.toml"
         prompts = tomllib.loads(Path(__file__).with_name(study).read_text(encoding="utf8"))
@@ -158,6 +160,10 @@ def build(
         files["mentor/keep_overlap.py"] = (base / "keep_overlap.py").read_text(encoding="utf8").encode()
     if compact_keep_review:
         files["mentor/compact_pair.py"] = (base / "compact_pair.py").read_text(encoding="utf8").encode()
+    if instruction_keep_review:
+        files["mentor/pair_instruction.py"] = (
+            (base / "pair_instruction.py").read_text(encoding="utf8").encode()
+        )
     context_preview = office_context_preview or office_overlap_preview or office_extent_preview
     joint_preview = office_joint_preview or context_preview
     level_preview = preview_level_study or joint_preview
@@ -225,11 +231,13 @@ def build(
         files["mentor/pair_state.py"] = (base / "pair_state.py").read_text(encoding="utf8").encode("utf8")
     for name in FILES:
         src = (base / f"{name}.py").read_text(encoding="utf8")
-        if (state_study or compact_keep_review) and name == "native_power":
+        if (state_study or compact_keep_review or instruction_keep_review) and name == "native_power":
             original = "from .pair_review import evaluate_complete"
             if src.count(original) != 1:
                 raise ValueError("missing_pair_entry")
             reviewer = "compact_pair" if compact_keep_review else "pair_state"
+            if instruction_keep_review:
+                reviewer = "pair_instruction"
             src = src.replace(original, f"from .{reviewer} import evaluate_complete")
         if name == "pair_coverage":
             for field, text in changes.items():
@@ -325,6 +333,11 @@ if __name__ == "__main__":
         "--office-room-preview",
         metavar="ROOM_KIT_SHA256",
         help="Preview complete synthetic room plans through a pinned same-user local worker",
+    )
+    study.add_argument(
+        "--instruction-keep-review",
+        action="store_true",
+        help="Separate the user's timing and scope from the named lamp roles in isolation",
     )
     study.add_argument(
         "--effect-keep-review",
