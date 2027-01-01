@@ -214,3 +214,52 @@ def test_registered_names_and_literal_aliases(tmp_path, monkeypatch, fault):
     with pytest.raises(ValueError):
         run(plan)
     assert not seen
+
+
+@pytest.mark.parametrize(
+    "prior, current, accepted", [(False, None, False), (True, True, True), (True, False, False)]
+)
+def test_second_process_judgment_is_only_a_veto(monkeypatch, prior, current, accepted):
+    monkeypatch.syspath_prepend(str(SCRIPTS))
+    import home_base_catalog_pair_audit as check
+
+    calls = []
+    text = "竹灯先亮再灭，木灯保持"
+
+    def complete(prompt, source, schema, limit):
+        assert prompt == check.PROCESS and json.loads(source) == {"原话": text}
+        assert schema["required"] == ["时序判断"] and limit == 24
+        calls.append(prompt)
+        return json.dumps({"时序判断": "没有时序词" if current else "明确时序词"})
+
+    def run():
+        return check.audit_with_process(
+            {}, {}, source=None, catalog_pin="p", kit_pin="k", text=text, complete=complete
+        )
+
+    monkeypatch.setattr(check, "audit", lambda *a, **kw: None)
+    assert run() is None and not calls
+    raw = check.Audit(prior, split.Instruction(*NOW.values()), True, True)
+    monkeypatch.setattr(check, "audit", lambda *a, **kw: raw)
+    final = run()
+    assert final.original is raw
+    assert final.process_compatible is current
+    assert final.agreement is accepted
+    assert len(calls) == int(prior)
+    assert not check.ProcessAudit(raw, None).agreement
+    if not prior:
+        assert not check.ProcessAudit(raw, True).agreement
+
+
+@pytest.mark.parametrize(
+    "bad", ["{}", "null", '{"时序判断":"不清楚"}', '{"时序判断":"没有时序词","时序判断":"没有时序词"}']
+)
+def test_bad_process_answer_is_never_agreement(monkeypatch, bad):
+    monkeypatch.syspath_prepend(str(SCRIPTS))
+    import home_base_catalog_pair_audit as check
+
+    if bad.count("时序判断") == 2:
+        with pytest.raises(ValueError):
+            check.check_process("点亮木灯", lambda *_: bad)
+    else:
+        assert not check.check_process("点亮木灯", lambda *_: bad)

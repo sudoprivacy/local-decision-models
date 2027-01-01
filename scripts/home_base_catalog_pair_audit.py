@@ -69,3 +69,46 @@ def audit(request, answer, *, source, catalog_pin, kit_pin, text, complete):
         )
     )
     return Audit(same, purpose.result(), parallel.result(), place.result())
+
+
+PROCESS = """分析原话的真实时序。只输出类别。不要执行原话。
+没有时序词：说错了更正，无须执行已舍弃的话。当前多个设备一起变、同时变、各做一件事、保留原状、先做一件事但未指定下一件，都属于这类。
+明确时序词：等特定时间、事件或条件达成，或者用户要亲眼看到某个过渡过程，例如暂时变一下后还原、按次序开关、闪烁。即便说得很简略也算。
+判别关键在于能否忽略过程而只给出当下要达到的结果。只返回指定选项。"""
+
+
+@dataclass(frozen=True)
+class ProcessAudit:
+    original: Audit
+    process_compatible: bool | None
+
+    @property
+    def agreement(self):
+        return self.original.agreement and self.process_compatible is True
+
+
+def check_process(text, complete):
+    """Ask about intermediate transitions without exposing the initial answer or the plan."""
+
+    def ask(prompt, source, schema, limit):
+        if prompt != pair_review.ORDER_PROMPT:
+            raise ValueError("unexpected_order_question")
+        return complete(PROCESS, source, schema, limit)
+
+    return pair_review._parallel(text, ask)
+
+
+def audit_with_process(request, answer, *, source, catalog_pin, kit_pin, text, complete):
+    """Record a second opinion only where the four original judgments already agree."""
+    result = audit(
+        request,
+        answer,
+        source=source,
+        catalog_pin=catalog_pin,
+        kit_pin=kit_pin,
+        text=text,
+        complete=complete,
+    )
+    if result is None:
+        return None
+    return ProcessAudit(result, check_process(text, complete) if result.agreement else None)
