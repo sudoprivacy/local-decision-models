@@ -114,12 +114,28 @@ def test_only_isolated_reviewer_can_use_the_private_readout(monkeypatch):
     assert len(seen) == 2
 
 
-def test_isolated_worker_loads_one_pinned_engine_and_restricts_socket(api, tmp_path, monkeypatch):
+def test_reviewed_listener_binds_all_four_artifacts(api):
+    p = api.protocol
+    pins = [c * 64 for c in "abcd"]
+    key = p.reviewed_key(*pins)
+    assert key != p.key(*pins[:3])
+    for i in range(4):
+        other = pins.copy()
+        other[i] = "f" * 64
+        assert p.reviewed_key(*other) != key
+        other[i] = "not-pinned"
+        with pytest.raises(ValueError):
+            p.reviewed_key(*other)
+
+
+@pytest.mark.parametrize("reviewed", [False, True])
+def test_isolated_worker_loads_one_pinned_engine_and_restricts_socket(api, tmp_path, monkeypatch, reviewed):
     import sys
     from types import SimpleNamespace as NS
 
     import home_base_preview_worker as worker
     import home_base_replay as replay
+    import home_base_reviewed_room as overlay
     import home_base_room_kit as room
     import home_base_room_service as service
     import home_base_set_session as sets
@@ -129,8 +145,15 @@ def test_isolated_worker_loads_one_pinned_engine_and_restricts_socket(api, tmp_p
     head = torch.nn.Identity()
     engine = NS(model=model, template=NS(tokenizer=object()))
     loaded = []
-    kit, cat, digest = "1" * 64, "2" * 64, "3" * 64
+    parent = tmp_path / "room.json"
+    parent.write_bytes(b"synthetic")
+    kit, cat, digest = api.sha(parent.read_bytes()), "2" * 64, "3" * 64
     pin = api.protocol.key(kit, cat, digest)
+    review_pin = "4" * 64
+    directory = tmp_path / "reviews"
+    extra = {}
+    options = dict(registered_names=True, lamp_sets=True)
+    session = service.session_key(kit, cat, **options)
     adapter = tmp_path / "request" / "planner" / "core" / "adapter"
     monkeypatch.setattr(api.os, "environ", api.os.environ.copy())
     monkeypatch.setattr(api.os, "umask", lambda mask: events.append(mask) or 0o022)
@@ -149,7 +172,25 @@ def test_isolated_worker_loads_one_pinned_engine_and_restricts_socket(api, tmp_p
         ),
     )
     monkeypatch.setattr(sets, "build", lambda factory, score: score)
-    monkeypatch.setattr(service, "responder", lambda key, cat, pin, score, **kw: score)
+
+    def responder(key, path, pinned_catalog, score, **kw):
+        assert (key, path, pinned_catalog, kw) == (session, tmp_path, cat, options)
+        return score
+
+    monkeypatch.setattr(service, "responder", responder)
+    if reviewed:
+        extra = dict(reviews=directory, review_pin=review_pin)
+        pin = api.protocol.reviewed_key(kit, cat, digest, review_pin)
+        session = service.session_key(review_pin, cat, room_options=True, **options)
+
+        def prepare(m, root, bundle, digest):
+            assert (m, root, bundle, digest) == ("base", tmp_path, directory, review_pin)
+            return "train", lambda score: score
+
+        monkeypatch.setattr(overlay, "prepare", prepare)
+        monkeypatch.setattr(service, "catalog", lambda path, digest: {})
+        monkeypatch.setattr(service, "_registered_names", lambda data: {})
+        monkeypatch.setattr(room, "_checked", lambda *args: pytest.fail("unexpected legacy planner"))
     monkeypatch.setattr(api.protocol, "handler", lambda plan, judge, key: (plan, judge, key))
 
     def classify(e, h, score, models, bound, text):
@@ -170,7 +211,22 @@ def test_isolated_worker_loads_one_pinned_engine_and_restricts_socket(api, tmp_p
         raise OSError("listener_failed")
 
     monkeypatch.setattr(worker, "listen", listen)
+    args = (tmp_path, "base", tmp_path, kit, tmp_path, cat, tmp_path, digest)
     with pytest.raises(OSError, match="listener_failed"):
-        api.serve(tmp_path, "base", tmp_path, kit, tmp_path, cat, tmp_path, digest, seconds=2, requests=1)
+        api.serve(*args, seconds=2, requests=1, **extra)
+    for partial in (dict(reviews=directory), dict(review_pin=review_pin)):
+        with pytest.raises(ValueError, match="missing_review_bundle"):
+            api.serve(*args, seconds=2, requests=1, **partial)
+    if reviewed:
+
+        def changed(*params):
+            parent.write_bytes(b"changed")
+            return prepare(*params)
+
+        monkeypatch.setattr(overlay, "prepare", changed)
+        with pytest.raises(ValueError, match="digest_mismatch"):
+            api.serve(*args, seconds=2, requests=1, **extra)
+        with pytest.raises(ValueError, match="digest_mismatch"):
+            api.serve(*args, seconds=2, requests=1, **extra)
     assert loaded == [("base", adapter)]
     assert events == [(adapter, "train")] * 2 + [0o077, 0o022]

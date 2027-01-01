@@ -77,7 +77,21 @@ def classify(engine, head, score, models, kit, text):
     return margin > 0
 
 
-def serve(directory: Path, model, root, kit, catalog, catalog_pin, weights, digest, *, seconds, requests):
+def serve(
+    directory: Path,
+    model,
+    root,
+    kit,
+    catalog,
+    catalog_pin,
+    weights,
+    digest,
+    *,
+    seconds,
+    requests,
+    reviews: Path | None = None,
+    review_pin: str | None = None,
+):
     """Share an engine, never an answer. Each review only receives the exact utterance."""
     import home_base_preview_worker as worker
     import home_base_replay as replay
@@ -85,14 +99,41 @@ def serve(directory: Path, model, root, kit, catalog, catalog_pin, weights, dige
     import home_base_room_service as service
     import home_base_set_session as sets
 
-    pin = protocol.key(kit, catalog_pin, digest)
+    if (reviews is None) != (review_pin is None):
+        raise ValueError("missing_review_bundle_or_digest")
+    pin = (
+        protocol.key(kit, catalog_pin, digest)
+        if reviews is None
+        else protocol.reviewed_key(kit, catalog_pin, digest, review_pin)
+    )
     protocol.wire.check_owner(directory, directory=True)
     if not 1 <= seconds <= 3600 or not 1 <= requests <= 4096:
         raise ValueError("bounded_study_required")
     torch.set_num_threads(1)
     os.environ.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", HF_DATASETS_OFFLINE="1")
     models = readouts(weights, digest, kit)
-    _, training, opts, edits, purpose, guard = room._checked(model, root, kit)
+    options = dict(registered_names=True, lamp_sets=True)
+    if reviews is None:
+        _, training, opts, edits, purpose, guard = room._checked(model, root, kit)
+
+        def build(score):
+            def factory(call):
+                return room._reviewer(kit, call, opts, edits, purpose, guard)
+
+            return sets.build(factory, score)
+
+        key = service.session_key(kit, catalog_pin, **options)
+    else:
+        import home_base_reviewed_room as reviewed
+
+        # The speech weights belong to the parent. The room session belongs
+        # to its reviewed descendant. Neither digest can stand in for the other.
+        service._registered_names(service.catalog(catalog, catalog_pin))
+        reviewed._read(root / "room.json", kit, limit=1024 * 1024)
+        training, build = reviewed.prepare(model, root, reviews, review_pin)
+        reviewed._read(root / "room.json", kit, limit=1024 * 1024)
+        key = service.session_key(review_pin, catalog_pin, room_options=True, **options)
+
     from swift.model.decision_head import get_scoring_head, maybe_load_trained_scoring_head
 
     # The planner's runtime is part of its pinned manifest. Use its verified
@@ -116,15 +157,10 @@ def serve(directory: Path, model, root, kit, catalog, catalog_pin, weights, dige
     engine.model.eval()
     head.eval()
 
-    def factory(call):
-        return room._reviewer(kit, call, opts, edits, purpose, guard)
-
     def judge(text):
         return classify(engine, head, score, models, kit, text)
 
-    options = dict(registered_names=True, lamp_sets=True)
-    key = service.session_key(kit, catalog_pin, **options)
-    answer = service.responder(key, catalog, catalog_pin, sets.build(factory, score), **options)
+    answer = service.responder(key, catalog, catalog_pin, build(score), **options)
     # This worker owns its process. Restrict the socket at bind time, even
     # when the launching shell uses a permissive mask.
     previous = os.umask(0o077)

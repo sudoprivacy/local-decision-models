@@ -13,6 +13,12 @@ def key(kit, catalog, readouts):
     return wire.digest([SCHEMA, kit, catalog, readouts])
 
 
+def reviewed_key(kit, catalog, readouts, reviews):
+    """Bind the joint listener to the frozen parent and the room review bundle."""
+    wire.validate(wire.packet("probe", reviews), reviews)
+    return wire.digest([SCHEMA, "reviewed-room", key(kit, catalog, readouts), reviews])
+
+
 def packet(text, pin):
     data = wire.packet(text, pin)
     wire.validate(data, pin)

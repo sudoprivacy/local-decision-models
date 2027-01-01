@@ -518,6 +518,29 @@ def review_pipe(request):
 
 每条请求使用新的编号。未触发第二次规划时，另发一份新编号的相同原话检查稳定性，排除在该条请求的耗时之外。复核不通过时不能把第二次规划变成重试。分别统计错误写入建议、拦截、实际发包、已到位、完整通过和新出现的漏判。用 `home_base_keep_outcome.grade` 核对冻结的预期。保留模拟网关完整的恢复检查。前后两批在不同时段运行时，分列模型服务内耗时和跨机等待，不能把总耗时差都归因于推理。
 
+#### 在完整房间中复测同一用途判断
+
+若整屋规划使用 `home_base_reviewed_room`，保留该包的设备目录、复核组件和原始模型。额外传入已校验的复核目录与摘要。两项必须同时提供。读出文件仍绑定训练时的父包。服务加载复核组件前后都核对父包，任何一项不符都终止试验。
+
+```python
+# 隔离模型进程，n 是已冻结的情境数。
+runtime.serve(
+    directory, model, bundle, kit_pin, catalog, catalog_pin, weights, weights_pin,
+    seconds=450, requests=3 * n, reviews=reviews, review_pin=review_pin,
+)
+
+# 评测进程，沿用上面的 room_pipe 与 review_pipe。
+pin = speech.reviewed_key(kit_pin, catalog_pin, weights_pin, review_pin)
+path = directory / (pin[:24] + ".sock")
+packet = room.packet(
+    review_pin, catalog_pin, text, registered_names=True, lamp_sets=True, room_options=True
+)
+```
+
+这里有三种不同的绑定。整屋请求使用复核包摘要，语气读出使用父包摘要，私有套接字和用途问题共同绑定父包、目录、读出和复核包。语气题只接收这一轮的原话。对外的网页与设备执行程序不加载这个实验入口。
+
+每个情境预留两次规划和一次用途判断。记录本轮是否真的走到复核。若没有触发用途判断，在本轮结束后用新编号单独测一次，并标为诊断。未触发的第二次规划也在计时结束后单独测。两项诊断只统计模型表现，不参与原决定、签名或重试。对照时检查原话、设备初态及首份计划是否相同，并逐条记录新增通过和回退。设备已符合目标时无需签发写入回执。
+
 ### 单独续训双灯开关方向复核模型
 
 一句话里先开后改成关、先否定关再要求开，可能提到完全相同的两盏灯。先检查整屋 9B 提出的设备、方向和保留项，再看哪一项复核意见使计划停下。只有原计划正确、方向复核提出相反意见的情形，才可能单靠这项修改修好。整句选错数量、把说明当命令等问题要分别统计。
