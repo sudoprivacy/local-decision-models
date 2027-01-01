@@ -79,6 +79,7 @@ def build(
     contrast_keep_review=False,
     effect_keep_review=False,
     instruction_keep_review=False,
+    mention_keep_review=False,
     office_preview=False,
     preview_state_study=False,
     preview_level_study=False,
@@ -103,6 +104,7 @@ def build(
         contrast_keep_review,
         effect_keep_review,
         instruction_keep_review,
+        mention_keep_review,
         office_preview,
         preview_state_study,
         preview_level_study,
@@ -118,6 +120,8 @@ def build(
     )
     if sum(variants) > 1:
         raise ValueError("multiple_studies")
+    if mention_keep_review:
+        instruction_keep_review = True
     if office_room_frequency_preview is not None:
         office_room_delay_preview = office_room_frequency_preview
     if office_room_delay_preview is not None:
@@ -161,9 +165,14 @@ def build(
     if compact_keep_review:
         files["mentor/compact_pair.py"] = (base / "compact_pair.py").read_text(encoding="utf8").encode()
     if instruction_keep_review:
-        files["mentor/pair_instruction.py"] = (
-            (base / "pair_instruction.py").read_text(encoding="utf8").encode()
-        )
+        source = (base / "pair_instruction.py").read_text(encoding="utf8")
+        if mention_keep_review:
+            study = Path(__file__).with_name("mentor_keep_mentions.toml")
+            wording = tomllib.loads(study.read_text(encoding="utf8"))
+            if set(wording) != {"ROLES"}:
+                raise ValueError("invalid_mention_study")
+            source = _study_source(source, "ROLES", wording["ROLES"])
+        files["mentor/pair_instruction.py"] = source.encode()
     context_preview = office_context_preview or office_overlap_preview or office_extent_preview
     joint_preview = office_joint_preview or context_preview
     level_preview = preview_level_study or joint_preview
@@ -333,6 +342,11 @@ if __name__ == "__main__":
         "--office-room-preview",
         metavar="ROOM_KIT_SHA256",
         help="Preview complete synthetic room plans through a pinned same-user local worker",
+    )
+    study.add_argument(
+        "--mention-keep-review",
+        action="store_true",
+        help="Compare explicit mention and preservation roles under the same timing checks",
     )
     study.add_argument(
         "--instruction-keep-review",
