@@ -43,6 +43,29 @@ def _study_source(src, field, text):
     return src.replace(original, replacement, 1)
 
 
+def _effect_source(src):
+    """Relabel a single review question, preserving the original downstream categories."""
+    study = tomllib.loads(Path(__file__).with_name("mentor_keep_effect.toml").read_text(encoding="utf8"))
+    labels = study.get("LABELS")
+    if (
+        set(study) != {"PROMPT", "LABELS"}
+        or type(labels) is not list
+        or len(labels) != 4
+        or any(type(item) is not str or not item.strip() for item in labels)
+        or len(set(labels)) != 4
+    ):
+        raise ValueError("invalid_effect_study")
+    entry = "return _category(text, complete, PROMPT, [POWER, KEEP, LEVEL, OTHER])"
+    if src.count(entry) != 1:
+        raise ValueError("missing_coverage_entry")
+    return _study_source(src, "PROMPT", study["PROMPT"]).replace(
+        entry,
+        f"labels = {labels!r}\n"
+        "    answer = _category(text, complete, PROMPT, labels)\n"
+        "    return [POWER, KEEP, LEVEL, OTHER][labels.index(answer)]",
+    )
+
+
 def build(
     destination,
     *,
@@ -54,6 +77,7 @@ def build(
     compact_keep_review=False,
     intent_keep_review=False,
     contrast_keep_review=False,
+    effect_keep_review=False,
     office_preview=False,
     preview_state_study=False,
     preview_level_study=False,
@@ -76,6 +100,7 @@ def build(
         compact_keep_review,
         intent_keep_review,
         contrast_keep_review,
+        effect_keep_review,
         office_preview,
         preview_state_study,
         preview_level_study,
@@ -118,19 +143,14 @@ def build(
         if set(changes) != {"PROMPT", "SPEECH", "OTHER_LAMP"}:
             raise ValueError("invalid_study_fields")
     files = {"__main__.py": ENTRY}
-    if intent_keep_review or contrast_keep_review:
-        study = "mentor_keep_contrast.toml" if contrast_keep_review else "mentor_keep_intent.toml"
+    categorical = intent_keep_review or contrast_keep_review or effect_keep_review
+    if categorical:
+        study = "mentor_keep_intent.toml" if intent_keep_review else "mentor_keep_contrast.toml"
         prompts = tomllib.loads(Path(__file__).with_name(study).read_text(encoding="utf8"))
         if set(prompts) != {"ORDER_PROMPT", "SPEECH"}:
             raise ValueError("invalid_intent_study")
         changes["SPEECH"] = prompts["SPEECH"]
-    if (
-        keep_review
-        or overlap_keep_review
-        or compact_keep_review
-        or intent_keep_review
-        or contrast_keep_review
-    ):
+    if keep_review or overlap_keep_review or compact_keep_review or categorical:
         files["__main__.py"] = ENTRY.replace(b"mentor.native_power", b"mentor.keep_review")
         files["mentor/keep_review.py"] = (base / "keep_review.py").read_text(encoding="utf8").encode()
     if overlap_keep_review:
@@ -214,7 +234,7 @@ def build(
         if name == "pair_coverage":
             for field, text in changes.items():
                 src = _study_source(src, field, text)
-            if intent_keep_review or contrast_keep_review:
+            if categorical:
                 original = '_category(text, complete, SPEECH, ["示例", "请求"]) == "请求"'
                 if src.count(original) != 1:
                     raise ValueError("missing_speech_entry")
@@ -222,7 +242,9 @@ def build(
                     original,
                     '_category(text, complete, SPEECH, ["引用咨询", "取消", "状态陈述", "委托"]) == "委托"',
                 )
-        if (intent_keep_review or contrast_keep_review) and name == "pair_review":
+            if effect_keep_review:
+                src = _effect_source(src)
+        if categorical and name == "pair_review":
             src = _study_source(src, "ORDER_PROMPT", prompts["ORDER_PROMPT"])
         files[f"mentor/{name}.py"] = src.encode("utf8")
     if context_preview:
@@ -303,6 +325,11 @@ if __name__ == "__main__":
         "--office-room-preview",
         metavar="ROOM_KIT_SHA256",
         help="Preview complete synthetic room plans through a pinned same-user local worker",
+    )
+    study.add_argument(
+        "--effect-keep-review",
+        action="store_true",
+        help="Compare final requested effects and corrections in an isolated two-lamp reviewer",
     )
     study.add_argument(
         "--contrast-keep-review",
