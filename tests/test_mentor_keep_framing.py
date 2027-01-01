@@ -2,6 +2,8 @@
 
 import json
 
+import home_base_lamp_place_review as roster
+import home_base_location_review as place
 import pytest
 
 from ldm.mentor import keep_context, keep_review, native_power, nine_wire, pair_coverage, pair_review
@@ -10,7 +12,7 @@ from ldm.mentor.power_review import SCOPE_REVIEW
 
 
 @pytest.mark.parametrize("reverse", [False, True])
-@pytest.mark.parametrize("extra", [None, "clear", "location", "not_immediate"])
+@pytest.mark.parametrize("extra", [None, "clear", "location", "not_immediate", "local", "elsewhere"])
 @pytest.mark.parametrize(
     "veto", ["none", "place", "purpose", "scope", "speech", "order", "effects", "blind", "role", "form"]
 )
@@ -63,6 +65,10 @@ def test_original_form_is_independent_and_cannot_override_another_vote(monkeypat
         seen.append(prompt)
         data = json.loads(raw)
         assert data["原话"] == text
+        if prompt == place.PROMPT:
+            assert data == {"本间": "一号厅", "登记名": list(reversed(nine_wire.LAMPS)), "原话": text}
+            assert limit == 24 and schema["required"] == ["地点"]
+            return json.dumps({"地点": "本间" if extra == "local" else "待核实"})
         if prompt == keep_context.PROMPT:
             assert data == {"原话": text}
             assert limit == 48 and schema["additionalProperties"] is False
@@ -95,16 +101,42 @@ def test_original_form_is_independent_and_cannot_override_another_vote(monkeypat
         )
 
     monkeypatch.setattr(native_power, "_blind", blind)
-    evaluate = study.evaluate if extra is None else study.evaluate_context
-    response = evaluate(request, complete=complete, score=score, roles=alias)
+    kwargs = dict(complete=complete, score=score, roles=alias)
+    scoped = extra in ("local", "elsewhere")
+    if scoped:
+        response = roster.evaluate(
+            request, room_name="一号厅", catalog=tuple(reversed(nine_wire.LAMPS)), **kwargs
+        )
+    else:
+        evaluate = study.evaluate if extra is None else study.evaluate_context
+        response = evaluate(request, **kwargs)
     assert response["executed"] is False
     assert seen.count(study.PROMPT) == seen.count("blind") == 1
-    assert seen.count(keep_context.PROMPT) == int(extra is not None)
+    assert seen.count(keep_context.PROMPT) == int(extra is not None and not scoped)
+    assert seen.count(place.PROMPT) == int(scoped)
     assert len(seen) == 6 + int(extra is not None)
-    allowed = veto == "none" and extra in (None, "clear")
+    allowed = veto == "none" and extra in (None, "clear", "local")
     assert keep_review.checked(request, response) == (("灯带1", True, "筒灯") if allowed else None)
     if veto == "none" and extra in ("location", "not_immediate"):
         assert response["pair"]["evidence"] == {"source": pair_review.SOURCE, "reason": extra}
+    if veto == "none" and extra == "elsewhere":
+        assert response["pair"]["evidence"] == {"source": pair_review.SOURCE, "reason": "location"}
+
+
+@pytest.mark.parametrize(
+    "catalog",
+    [
+        (),
+        None,
+        list(nine_wire.LAMPS),
+        ("筒灯",) * 4,
+        ("筒灯", "射灯", "灯带1", []),
+        ("筒灯", "射灯", "灯带1", "未知"),
+    ],
+)
+def test_roster_is_fixed_before_scoring(catalog):
+    with pytest.raises(ValueError, match="invalid_lab_roster"):
+        roster.evaluate({}, room_name="一号厅", catalog=catalog)
 
 
 @pytest.mark.parametrize(

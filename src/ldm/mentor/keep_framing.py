@@ -1,8 +1,4 @@
-"""Opt-in comparison for the original-language view of a two-lamp request.
-
-Only the independent local model's *question* changes. This study neither
-chooses between answers nor grants access to any device or installed route.
-"""
+"""Isolated two-lamp comparisons. No installed route or device access."""
 
 from concurrent.futures import ThreadPoolExecutor
 
@@ -18,15 +14,15 @@ PROMPT = """你在核对智能家居用户的一句话。输入是登记灯具�
 
 def evaluate(data, *, complete=None, score=None, roles=None):
     """Run one isolated review with the ordinary blind opinion and vetoes."""
-    return _evaluate(data, complete, score, roles, check_context=False)
+    return _evaluate(data, complete, score, roles, veto=None)
 
 
 def evaluate_context(data, *, complete=None, score=None, roles=None):
     """Study an extra veto on the original request. No installed route selects it."""
-    return _evaluate(data, complete, score, roles, check_context=True)
+    return _evaluate(data, complete, score, roles, veto=keep_context.veto)
 
 
-def _evaluate(data, complete, score, roles, *, check_context):
+def _evaluate(data, complete, score, roles, *, veto):
     raw = pair_review.PROMPT + pair_coverage.PAIR_CLARIFICATION
     inference = local_teacher._complete if complete is None else complete
 
@@ -42,12 +38,14 @@ def _evaluate(data, complete, score, roles, *, check_context):
         )
 
     def check(text):
-        if not check_context:
+        if veto is None:
             return ordinary(text)
         with ThreadPoolExecutor(max_workers=1) as pool:
-            context = pool.submit(keep_context.veto, text, inference)
+            context = pool.submit(veto, text, inference)
             result = ordinary(text)
             reason = context.result()
+        if reason is not None and reason not in ("location", "not_immediate"):
+            raise ValueError("invalid_context_veto")
         if reason and "goals" in result:
             return {"source": pair_review.SOURCE, "reason": reason}
         return result
