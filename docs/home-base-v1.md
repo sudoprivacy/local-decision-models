@@ -779,6 +779,30 @@ number_review = names.wrap(propose, classify_text, sequence_pin, aliases=names.N
 
 用同一批已提取的特征比较新旧参数。逐项报告完整草案正确数、两种判断均误给一步建议的次数、补回和丢失的正确判断，以及同一句话换全部名称后都正确的组数。只有“不可一步执行”标注的旧例只统计有没有误给一步建议。测量初次规划时还要分别统计复核前就已停止的请求。离线对照不改变现有房间服务。
 
+#### 用户撤回一部分动作时，分开测保留顺序和方向
+
+`scripts/home_base_lamp_events.py` 用第一次顺序复核已有的九组 9B 特征做离线对照。模型分别判断原话要求保留哪些步骤、单步指令的方向、两次相反操作中先提到的方向。它没有选灯、执行、预约或更改原建议的接口。若用户要求依次执行两步，单步建议必须停止。没有获得可执行计划的请求仍要计入漏答。
+
+训练前按句式分组，调换开关方向、保留第一步、保留第二步、保留全部、撤回全部这些变体要留在同一分区。设备名和标点归一化查重只能排除重复，不能替代人工划分语义组。训练标签 `Reading(role, first)` 的 `first` 记录最先提到的方向。只在两步相反且用户保留后一步时，才用相反方向做比对。单步用 `direct`，其他用途用 `Reading("other", None)`。
+
+```python
+import home_base_lamp_events as events
+
+digest = events.training_pin(room, examples, kit)
+study = events.fit(
+    room, examples, features, kit=kit, training=digest, observed=train_ids, held=test_texts
+)
+readings = study.predict(room, test_texts, test_features, kit=kit, observed=test_ids)
+comparisons = [
+    events.veto(raw, reading)
+    for raw, reading in zip(original_comparisons, readings, strict=True)
+]
+```
+
+`train_ids` 和 `test_ids` 都按特征行的原始顺序取 `sha(encoded(text))`。另行核对完整输入文件、模型、特征、原判断及顺序。运行时单线程、低优先级，并限制资源。复核前保存两份原始意见，避免把否决后的未决状态误报为模型的原始判断。
+
+分别核对最初选项还原的计划、房间规划结果、原有顺序复核后的结果。最后只计算加入新判断可能产生的变化。将错误建议变为停止与把指令做对分开计数。同步报告被误拦的正确计划。当前对照没有接入现场服务。
+
 ### 单独续训双灯开关方向复核模型
 
 一句话里先开后改成关、先否定关再要求开，可能提到完全相同的两盏灯。先检查整屋 9B 提出的设备、方向和保留项，再看哪一项复核意见使计划停下。只有原计划正确、方向复核提出相反意见的情形，才可能单靠这项修改修好。整句选错数量、把说明当命令等问题要分别统计。
