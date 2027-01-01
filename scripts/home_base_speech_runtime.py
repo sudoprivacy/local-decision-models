@@ -103,6 +103,9 @@ def serve(
     reviews: Path | None = None,
     review_pin: str | None = None,
     lighting_training: str | None = None,
+    sequence_weights: Path | None = None,
+    sequence_digest: str | None = None,
+    sequence_training: str | None = None,
 ):
     """Share an engine, never an answer. Each review only receives the exact utterance."""
     import home_base_preview_worker as worker
@@ -113,7 +116,17 @@ def serve(
 
     if (reviews is None) != (review_pin is None):
         raise ValueError("missing_review_bundle_or_digest")
-    if lighting_training is not None:
+    sequence = any(x is not None for x in (sequence_weights, sequence_digest, sequence_training))
+    if sequence:
+        if any(
+            x is None
+            for x in (sequence_weights, sequence_digest, sequence_training, lighting_training, reviews)
+        ):
+            raise ValueError("incomplete_sequence_review")
+        pin = protocol.sequence_key(
+            kit, catalog_pin, digest, review_pin, lighting_training, sequence_digest, sequence_training
+        )
+    elif lighting_training is not None:
         if reviews is None:
             raise ValueError("lighting_requires_reviewed_room")
         pin = protocol.lighting_key(kit, catalog_pin, digest, review_pin, lighting_training)
@@ -132,6 +145,10 @@ def serve(
         lighting = Intent.load(weights, digest=digest, kit=kit, training=lighting_training)
     else:
         models = readouts(weights, digest, kit)
+    if sequence:
+        import home_base_sequence_review as ordered
+
+        study = ordered.load(sequence_weights, digest=sequence_digest, kit=kit, training=sequence_training)
     options = dict(registered_names=True, lamp_sets=True)
     if reviews is None:
         _, training, opts, edits, purpose, guard = room._checked(model, root, kit)
@@ -182,7 +199,14 @@ def serve(
             return lighting.classify(engine, head, score, text)
         return classify(engine, head, score, models, kit, text)
 
-    answer = service.responder(key, catalog, catalog_pin, build(score), **options)
+    propose = build(score)
+    if sequence:
+
+        def compare(catalog_room, text):
+            return ordered.classify(study, engine, head, score, catalog_room, text)
+
+        propose = ordered.wrap(propose, compare, pin)
+    answer = service.responder(key, catalog, catalog_pin, propose, **options)
     # This worker owns its process. Restrict the socket at bind time, even
     # when the launching shell uses a permissive mask.
     previous = os.umask(0o077)

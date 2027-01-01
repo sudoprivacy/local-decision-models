@@ -712,6 +712,40 @@ packet = room.packet(
 
 每个情境预留两次规划和一次用途判断。记录本轮是否真的走到复核。若没有触发用途判断，在本轮结束后用新编号单独测一次，并标为诊断。未触发的第二次规划也在计时结束后单独测。两项诊断只统计模型表现，不参与原决定、签名或重试。对照时检查原话、设备初态及首份计划是否相同，并逐条记录新增通过和回退。设备已符合目标时无需签发写入回执。
 
+#### 把有序草案用作模拟员工请求的否决条件
+
+这个入口默认关闭。它仅在隔离进程中检查原规划已经提出的单灯电源操作，要求同一份计划明确保持另一盏灯不变。原有房间规划、地点复核、用途判断、成组动作和设备执行权限均保留。复核不会补动作、拆解步骤或启动预约。
+
+1. 使用上节包含范围外示例的五类训练集和 `direction_penalty=1.0`。另存模型包、训练集和权重文件的 SHA-256。文件只含五组读出参数，按完整草案、类型、目标、单步方向、两步方向排列。每组有九个视图，每个视图依次是中心、权重和偏置。保存为私有 safetensors 文件，禁止写进项目目录。
+2. 在整屋试验进程同时提供 `lighting_training`、`reviews`、`review_pin`、`sequence_weights`、`sequence_digest` 和 `sequence_training`。缺失某项、摘要不一致、类别数不符、存在多余或无效张量时终止启动。文件摘要由调用方另行核实。
+3. 通过独立的 `sequence_key` 找到套接字。沿用整屋请求格式，仍以复核包摘要和目录摘要生成请求。只在模拟驱动内注册此地址。一般用途题仍可单独调用，它的答复不替代有序草案复核。
+
+```python
+from safetensors.torch import save_file
+import home_base_lamp_sequence as seq
+import home_base_speech_wire as speech
+
+params = {
+    f"{i}_{j}_{k}": tensor.clone().contiguous()
+    for i, block in enumerate(study.models)
+    for j, triple in enumerate(block)
+    for k, tensor in enumerate(triple)
+}
+save_file(params, str(sequence_weights), metadata={
+    "kit": study.kit, "training": study.training,
+    "version": seq.VERSION, "direction_penalty": str(study.direction_penalty),
+})
+pin = speech.sequence_key(
+    kit_pin, catalog_pin, lighting_digest, review_pin, lighting_training,
+    sequence_digest, sequence_training,
+)
+path = directory / (pin[:24] + ".sock")
+```
+
+规划器先按登记名检查目标，随后用同一个 9B 对原话单独计算一次。复核问题看不到首份答案和现场状态。房间目录要能唯一对上两盏灯。只有两种读出都与原计划的目标、开关方向和保留对象完全一致才保留建议。遇到其他登记对象、漏步、撤回、未决或冲突时，这条单灯建议停止。原来就停下的结果仍然停下。调光、多灯同时变化和全屋计划沿用原来的流程。
+
+两次规划都要经过同一复核，绑定中包含该试验版本和原规划摘要。独立复核进程检查读数的时效和请求绑定，负责语言复核的老师看不到首轮计划或设备状态。独立意见不一致时不进入签名。未进入第二次规划时，驱动只为测量稳定性另发一条规划请求，单列为诊断。不能将诊断结果用于执行。按原有 `exercise` 约定核对模拟签名、网关确认、四灯各项读回、重复提交和恢复，按前述 `grade` 区分计划正确和成功改变状态。
+
 ### 单独续训双灯开关方向复核模型
 
 一句话里先开后改成关、先否定关再要求开，可能提到完全相同的两盏灯。先检查整屋 9B 提出的设备、方向和保留项，再看哪一项复核意见使计划停下。只有原计划正确、方向复核提出相反意见的情形，才可能单靠这项修改修好。整句选错数量、把说明当命令等问题要分别统计。

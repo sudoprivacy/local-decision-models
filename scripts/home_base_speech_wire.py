@@ -25,6 +25,14 @@ def lighting_key(kit, catalog, readouts, reviews, training):
     return wire.digest([SCHEMA, "light-intent-v1", reviewed_key(kit, catalog, readouts, reviews), training])
 
 
+def sequence_key(kit, catalog, readouts, reviews, training, sequence_digest, sequence_training):
+    """Give the stricter experimental socket a separate identity."""
+    base = lighting_key(kit, catalog, readouts, reviews, training)
+    for pin in (sequence_digest, sequence_training):
+        wire.validate(wire.packet("probe", pin), pin)
+    return wire.digest([SCHEMA, "sequence-review-v1", base, sequence_digest, sequence_training])
+
+
 def packet(text, pin):
     data = wire.packet(text, pin)
     wire.validate(data, pin)
