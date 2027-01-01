@@ -399,6 +399,27 @@ with after_plan(packet, checked, send_start, finish_and_read) as review:
 
 比较时用同一个受信任的父进程和同一套模型重新测串行组。分别检查同一句原话的计划、复核结果、发包数和最终读数。将任一组未执行的样本计入应操作总数，只在双方都成功的子集报告配对提速。不要把跨机测试的计时直接当作办公室局域网的响应时间。
 
+#### 在 DGX 本机核对第二份读数的有效期
+
+用 `tests/office_keep_deadline.py` 在隔离进程中测量。输入只有一台本地 9B、一个独立复核进程、固定能力目录和合成设备。把 `fd3cab84` 的 `plugins/office-lamp/native_review.py`、`lamp_score_receipt.py` 两份 Git 原始文件放在同一临时目录。加载器先校验各自的 SHA-256。后一个文件也与 `7fa1e7d8` 现场程序中的版本逐字节相同。不要用带有工作区自动换行转换的副本。
+
+在 `tests`、`scripts` 和 `src` 都可导入的隔离进程里按下例逐条运行。每次构造新会话。沿用上文的受信任本地 `planner` 和 `reviewer`，不向任何模型提供预期答案。每次调用 `capture` 都从模拟设备重新取一份完整快照，包含采样时间、全量设备、四灯绑定和绝对开关能力。四灯的单项格式见 `office_keep_web.snapshot`。只可使用合成绑定。
+
+```python
+from home_base_keep_session import Turn
+from office_keep_deadline import load_sources, measure
+
+native, receipt = load_sources(fixture_directory)
+turn = Turn(text, room, catalog, catalog_pin, kit_pin, planner, reviewer, room_options=True)
+result = measure(turn, capture, native, receipt)
+```
+
+- 首次规划只看用户原话和登记目录。其余计划由其他执行路径单独验收，返回 `not_applicable` 不代表那些计划已经通过。模型意见不一致返回 `disagree`。核对目标已满足时返回 `already_at_goal`。
+- 重新采样后，原生稳定性检查先核对灯具绑定、各执行器状态和采样顺序。允许照度变化。重新评分须沿用原话，重新生成请求编号。使用一次性随机测试密钥调用原版签名、绑定和验签函数，结束时销毁测试密钥。结果只包含阶段和计时。没有设备调用入口。
+- `score_ms` 和 `verify_ms` 从第二份快照返回算起，前者截至二次评分返回，后者截至验签结束。两者不能相加。`age_ms` 从快照自带的采样时间算起，包含快照送达前的等待。以校验函数的判定为准，不能将采样时间改到收到决定之后。
+- 分别记录模型计划是否完整、需要改变的灯是否得到有效测试回执、保持和拒绝请求是否误获回执。只把同一用户请求里的二次评分计入签名路径。若另发独立评分检查一致性，不能并入该请求的用时。
+- 此项没有经过员工网页、办公室局域网转发、现场账户或真实网关。验证了回执也不等于执行。发布前仍要通过办公室实际入口复测。
+
 #### 比较双灯复核的输出长度
 
 将下列两个只读复核包放在不同的私有目录。它们只用于以上隔离演练。短格式有漏答，不能用它替换默认复核或员工服务。

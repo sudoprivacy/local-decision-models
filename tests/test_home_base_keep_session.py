@@ -285,3 +285,98 @@ def test_never_pass_a_subset_as_one_power_answer(sample, fault):
         sample[2]["text"] = turn.text
     assert turn.score(turn.text, obs)["action"] == "hold"
     assert not reviews and turn.stage == "closed"
+
+
+def test_deadline_source_pin_rejects_other_code(tmp_path):
+    import office_keep_deadline as probe
+
+    (tmp_path / "native_review.py").write_bytes(b"raise AssertionError('unexpected import')")
+    with pytest.raises(ValueError, match="unexpected_fixture_source"):
+        probe.load_sources(tmp_path)
+
+
+@pytest.mark.parametrize(
+    "fault, expected, count",
+    [
+        ("ok", "verified", 2),
+        ("held", "not_applicable", 1),
+        ("drift", "unstable", 1),
+        ("late", "invalid_initial_age", 1),
+        ("future", "invalid_initial_age", 1),
+        ("post", "expired", 2),
+        ("rejected", "unconfirmed", 2),
+        ("wrong_key", "bad_key", 2),
+    ],
+)
+def test_deadline_probe_stops_before_reuse_and_never_exports_receipts(
+    sample, fault, expected, count, monkeypatch
+):
+    from dataclasses import asdict
+    from types import SimpleNamespace
+
+    import office_keep_deadline as probe
+
+    turn, obs, _, calls = full_room(sample)
+    measured = []
+    reads = []
+    keys = []
+    obs["lamp_bindings"] = {"灯带1": {"bound": True}}
+
+    def capture():
+        snap = deepcopy(obs)
+        snap["observed_at"] = datetime.now(UTC).isoformat()
+        reads.append(snap)
+        if len(reads) == 2 and fault == "drift":
+            snap["lamp_bindings"]["灯带1"]["bound"] = False
+        return snap
+
+    def age(snap):
+        measured.append(snap)
+        return {"late": 2001, "future": -1}.get(fault, 2001 if fault == "post" and len(measured) > 1 else 5)
+
+    native_fixture = SimpleNamespace(
+        SCHEMA=native.SCHEMA,
+        lamps=lambda s: sample[2]["lamps"],
+        stable=lambda x, y: x["lamp_bindings"] == y["lamp_bindings"],
+    )
+
+    def sign(key, fields, context, domain):
+        assert key.is_file() and len(key.read_bytes()) == 64
+        assert fields["lamp_name"] == "灯带1" and fields["model_action"] == "turn_on"
+        keys.append(key)
+        return fields
+
+    def bind(key, snap, advice):
+        assert key == keys[0] and snap is reads[1]
+        if fault == "post":
+            raise ValueError("Invalid lamp observation time")
+        if fault == "wrong_key":
+            raise ValueError("bad_key")
+        return dict(observed_at=snap["observed_at"])
+
+    receipts = SimpleNamespace(
+        lamp_context=lambda *a: a,
+        NAMED_LAMP=b"test",
+        sign=sign,
+        bind_observation=bind,
+        verify_lamp_baseline=lambda key, context, advice, body: body,
+    )
+    original = turn.planner
+
+    def plan(q):
+        if fault == "held" or (fault == "rejected" and calls):
+            sample[3].update(route="stop", steps=[], preserve=[])
+        return original(q)
+
+    turn.planner = plan
+    monkeypatch.setattr(probe, "_age", age)
+    if fault == "wrong_key":
+        with pytest.raises(ValueError, match="bad_key"):
+            probe.measure(turn, capture, native_fixture, receipts)
+    else:
+        result = probe.measure(turn, capture, native_fixture, receipts)
+        assert result.stage == expected
+        assert set(asdict(result)) == {"stage", "score_ms", "verify_ms", "age_ms"}
+    assert len(calls) == count
+    assert len(keys) == int(fault in {"ok", "post", "wrong_key"})
+    assert not any(p.exists() for p in keys)
