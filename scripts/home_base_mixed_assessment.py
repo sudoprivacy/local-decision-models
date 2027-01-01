@@ -108,8 +108,14 @@ def measure(text, *, paired, score, pair, ask, source, kit, catalog):
         pair_only=True,
     )
     native_power._validate({k: v for k, v in query.items() if k != "pair_only"})
-    opinion = timed("pair", pair, deepcopy(query))
-    _bound(query, opinion)
+    # The deployed pair reviewer has an exact arity of two. For wider
+    # requests still measure the full planner, without inventing a pair
+    # vote or dropping a device. Never swallow faults for in-scope pairs.
+    within_pair = sum(name in text for name in nine_wire.LAMPS) == 2
+    opinion = None
+    if within_pair:
+        opinion = timed("pair", pair, deepcopy(query))
+        _bound(query, opinion)
     fresh = nine_wire.synthetic_room(text)
     if _lamps(fresh) != query["lamps"] or datetime.fromisoformat(
         fresh["observed_at"]
@@ -127,7 +133,7 @@ def measure(text, *, paired, score, pair, ask, source, kit, catalog):
     _bound(complete, proposal)
     timings["total"] = (perf_counter_ns() - started) // 1_000_000
     return dict(
-        schema="home.synthetic.mixed-assessment.v1",
+        schema="home.synthetic.mixed-assessment.v1" if within_pair else "home.synthetic.outside-pair.v1",
         created_at=datetime.now(UTC).isoformat(),
         paired=paired,
         words=text,
@@ -135,7 +141,7 @@ def measure(text, *, paired, score, pair, ask, source, kit, catalog):
         vote=vote,
         observed=sample,
         decision=decision,
-        pair_request=query,
+        pair_request=query if within_pair else None,
         pair_reply=opinion,
         plan_request=complete,
         plan_reply=proposal,

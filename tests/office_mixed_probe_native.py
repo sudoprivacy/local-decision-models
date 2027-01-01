@@ -46,9 +46,21 @@ def synthetic_context(source, pin):
 
 
 class Measurement:
-    def __init__(self, index, exchange, kit, catalog, source):
-        self.text, self.paired = CASES[index]
-        self.allow_changes = index < 4
+    def __init__(self, index, exchange, kit, catalog, source, *, synthetic=None):
+        self.matrix = synthetic is not None
+        if self.matrix:
+            self.text, self.expected = synthetic
+            assert type(self.text) is str and 0 < len(self.text) <= 300
+            self.paired = True
+            self.allow_changes = self.expected is not None
+            if self.allow_changes:
+                level, value, switch, power = self.expected
+                assert level in ("筒灯", "射灯") and switch in nine_wire.LAMPS and switch != level
+                assert type(value) is int and 1 <= value <= 100 and value != 85
+                assert type(power) is bool and power == (switch in ("灯带1", "灯带2"))
+        else:
+            self.text, self.paired = CASES[index]
+            self.allow_changes = index < 4
         self.kit, self.catalog = kit, catalog
         self.exchange = exchange
         self.traces = []
@@ -109,15 +121,27 @@ class Measurement:
         return self._call(name, query)
 
 
-def measure(index, exchange, kit, catalog, lamp_group, monkeypatch, tmp_path, candidate, *, source=None):
+def measure(
+    index,
+    exchange,
+    kit,
+    catalog,
+    lamp_group,
+    monkeypatch,
+    tmp_path,
+    candidate,
+    *,
+    source=None,
+    synthetic=None,
+):
     """A diagnostic stop remains a miss for a supported request."""
-    probe = Measurement(index, exchange, kit, catalog, source)
+    probe = Measurement(index, exchange, kit, catalog, source, synthetic=synthetic)
     result = exercise(lamp_group, monkeypatch, tmp_path, "measured", candidate, measured=probe)
     channels = [row[0] for row in probe.traces]
     assert channels[:2] == ["scene.catalog", "room.lamp_goals"]
     assert channels[2:] == result["posts"]
     if result["booking_handoff"]:
-        assert index == 6 and not result["commands"] and not result["answer"]
+        assert (probe.matrix or index == 6) and not result["commands"] and not result["answer"]
     if result["commands"]:
         assert channels == ["scene.catalog", "room.lamp_goals", "pair", "plan"]
         assert result["commands"] == result["restore_commands"] == 2

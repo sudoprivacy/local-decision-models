@@ -71,6 +71,7 @@ def build(
     *,
     pair_study=False,
     stability_study=False,
+    level_coverage_study=False,
     state_study=False,
     keep_review=False,
     overlap_keep_review=False,
@@ -99,6 +100,7 @@ def build(
     variants = (
         pair_study,
         stability_study,
+        level_coverage_study,
         state_study,
         keep_review,
         overlap_keep_review,
@@ -162,6 +164,8 @@ def build(
         if set(changes) != {"PROMPT", "SPEECH", "OTHER_LAMP"}:
             raise ValueError("invalid_study_fields")
     files = {"__main__.py": ENTRY}
+    if level_coverage_study:
+        files["mentor/level_coverage.py"] = (base / "level_coverage.py").read_text(encoding="utf8").encode()
     categorical = intent_keep_review or contrast_keep_review or effect_keep_review or instruction_keep_review
     if categorical:
         study = "mentor_keep_intent.toml" if intent_keep_review else "mentor_keep_contrast.toml"
@@ -266,6 +270,14 @@ def build(
         files["mentor/pair_state.py"] = (base / "pair_state.py").read_text(encoding="utf8").encode("utf8")
     for name in FILES:
         src = (base / f"{name}.py").read_text(encoding="utf8")
+        if level_coverage_study and name == "pair_review":
+            anchor = "pool.submit(pair_coverage.classify, text, complete)"
+            imports = "from .power_review import place_check"
+            if src.count(anchor) != 1 or src.count(imports) != 1:
+                raise ValueError("missing_level_coverage_entry")
+            src = src.replace(imports, "from . import level_coverage\n" + imports).replace(
+                anchor, "pool.submit(level_coverage.classify, text, complete)"
+            )
         if (state_study or compact_keep_review or instruction_keep_review) and name == "native_power":
             original = "from .pair_review import evaluate_complete"
             if src.count(original) != 1:
@@ -473,6 +485,11 @@ if __name__ == "__main__":
         "--pair-study",
         action="store_true",
         help="Use the experimental two-lamp prompt for offline comparisons",
+    )
+    study.add_argument(
+        "--level-coverage-study",
+        action="store_true",
+        help="Isolate the absolute brightness coverage question in the read-only pair reviewer",
     )
     study.add_argument(
         "--stability-study",

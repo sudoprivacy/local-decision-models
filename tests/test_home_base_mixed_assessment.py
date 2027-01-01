@@ -44,7 +44,8 @@ assert 'ldm.home_setup' not in sys.modules and 'pydantic' not in sys.modules
 
 
 @pytest.mark.parametrize(
-    "fault", [None, "not_a_scene", "other_turn", "wrong_room", "changed", "stale", "mismatch", "authorized"]
+    "fault",
+    [None, "not_a_scene", "other_turn", "wrong_room", "changed", "stale", "mismatch", "authorized", "third"],
 )
 def test_fresh_separate_calls_and_disagreement(monkeypatch, tmp_path, fault):
     monkeypatch.syspath_prepend(str(ROOT / "scripts"))
@@ -54,6 +55,8 @@ def test_fresh_separate_calls_and_disagreement(monkeypatch, tmp_path, fault):
     source.write_bytes(room_client.catalog_bytes())
     cat, kit = service.sha(source.read_bytes()), "d" * 64
     text = "把射灯调到60%，顺便关筒灯"
+    if fault == "third":
+        text += "，灯带2保持不变"
     initial = datetime.now(UTC) - timedelta(seconds=2)
     original = nine_wire.synthetic_room
     count = 0
@@ -139,6 +142,15 @@ def test_fresh_separate_calls_and_disagreement(monkeypatch, tmp_path, fault):
             text, paired=True, score=score, pair=pair, ask=ask, source=source, kit=kit, catalog=cat
         )
 
+    if fault == "third":
+        record = run()
+        assert calls == ["scene.catalog", "room.lamp_goals", "plan"]
+        assert record["schema"] == "home.synthetic.outside-pair.v1"
+        assert record["pair_request"] is record["pair_reply"] is None
+        assert "pair" not in record["timings_ms"]
+        assert record["plan_reply"]["evidence"]["reason"] == "ineligible"
+        assert record["worker"]["packet"]["text"] == text
+        return
     if fault:
         with pytest.raises(ValueError):
             run()

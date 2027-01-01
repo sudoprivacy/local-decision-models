@@ -24,7 +24,7 @@ pytest_plugins = ["test_absolute_lamp_field"]
 TEXT = "把射灯亮度改成60%，顺便关掉筒灯"
 
 
-def planner(tmp_path, value):
+def planner(tmp_path, value, *, utterance=None, level="射灯", switch="筒灯", operation="off"):
     source = tmp_path / "catalog.json"
     catalog = dict(
         room="办公室",
@@ -41,7 +41,7 @@ def planner(tmp_path, value):
     kit = "1" * 64
 
     def ask(text):
-        assert text == TEXT.replace("60%", f"{value}%")
+        assert text == (utterance or TEXT.replace("60%", f"{value}%"))
         q = service.packet(kit, pin, text, **provider.FLAGS)
         plan = dict(
             schema="home.turn.experiment.v1",
@@ -52,8 +52,8 @@ def planner(tmp_path, value):
             request_binding="1" * 64,
             preserve=[],
             steps=[
-                dict(device="射灯", operation="brightness", value=value),
-                dict(device="筒灯", operation="off"),
+                dict(device=level, operation="brightness", value=value),
+                dict(device=switch, operation=operation),
             ],
         )
         a = dict(
@@ -74,7 +74,7 @@ def planner(tmp_path, value):
 @pytest.fixture(scope="module")
 def candidate(tmp_path_factory):
     data = Path(os.environ["LDM_MIXED_PLUGIN_ZIP"]).read_bytes()
-    if service.sha(data) != "24a0dbc9af5ec537a28ff153276d24e6b48bb351ed17ef887526b5073f68c5e7":
+    if service.sha(data) != "3bec89281012bc5a447c085d6c86f2c68250cdb7b2d0bc941d0639308a05a1fc":
         raise ValueError("unexpected_mixed_plugin")
     root = tmp_path_factory.mktemp("release")
     with ZipFile(BytesIO(data)) as bundle:
@@ -181,9 +181,9 @@ def room_model(text, paired, value, frames, archived_vote=None, *, measured=None
                 )
         else:
             assert prefix == "residential.room.lamp_goals.v1" and token == turn
-            assert data["brightness_request"] == dict(
-                step_pp=10, amounts=[dict(literal=f"{value}%", value=value)]
-            )
+            assert data["brightness_request"] == nine_wire.synthetic_room(text)["brightness_request"]
+            if not getattr(measured, "matrix", False):
+                assert data["brightness_request"]["amounts"] == [dict(literal=f"{value}%", value=value)]
             observed = data["observed_at"]
             if measured is not None:
                 vote = measured.score("room.lamp_goals", json.loads(raw), text)
@@ -274,6 +274,59 @@ def test_employee_pair(lamp_group, monkeypatch, tmp_path, mode, candidate):
     exercise(lamp_group, monkeypatch, tmp_path, mode, candidate)
 
 
+@pytest.mark.parametrize("third", [False, True])
+def test_matrix_requires_the_whole_request(lamp_group, monkeypatch, tmp_path, candidate, third):
+    """Same partial room vote in both cases. No partial dimming on a wider request."""
+    from office_mixed_probe_native import measure
+
+    text = "打开灯带1，筒灯亮度调到43%" + ("，射灯保持原样" if third else "")
+    kit, pin, review = planner(tmp_path, 43, utterance=text, level="筒灯", switch="灯带1", operation="on")
+
+    def exchange(name, body):
+        header = dict(mode="advice", model=nine_wire.MODEL, executed=False, inference_ms=31)
+        if name == "scene.catalog":
+            return dict(header, action="delegate", scene_id=None, revision=body[0]["revision"])
+        if name == "room.lamp_goals":
+            return dict(
+                header,
+                target=nine_wire.LAMPS["筒灯"],
+                action="dim",
+                observed_at=body[0]["observed_at"],
+                room_brightness=dict(mode="set", before=85, literal="43%", amount=43, goal=43),
+            )
+        assert not third and body["text"] == text
+        if name == "plan":
+            return review(body)
+        assert name == "pair"
+        return native_power._pair_opinion(
+            body,
+            lambda _: dict(
+                source="independent_pair",
+                goals={"筒灯": dict(op="bright", value=43), "灯带1": dict(op="on", value=None)},
+            ),
+        )
+
+    outcome = measure(
+        0,
+        exchange,
+        kit,
+        pin,
+        lamp_group,
+        monkeypatch,
+        tmp_path,
+        candidate,
+        synthetic=(text, None if third else ("筒灯", 43, "灯带1", True)),
+    )
+    assert outcome["commands"] == outcome["restore_commands"] == (0 if third else 2)
+    assert outcome["posts"] == ([] if third else ["pair", "plan"])
+    if third:
+        assert "当前方案只覆盖一台设备" in outcome["answer"]
+        assert outcome["before"] == outcome["after"]
+    else:
+        assert outcome["after"]["灯带1"] == [True, 85, 4000]
+        assert outcome["after"]["筒灯"] == [True, 43, 4000]
+
+
 def exercise(lamp_group, monkeypatch, tmp_path, mode, candidate, *, measured=None):
     """Use the same isolated field fixture for replay and the separately supplied model probe."""
     assert (measured is not None) == (mode == "measured")
@@ -283,7 +336,13 @@ def exercise(lamp_group, monkeypatch, tmp_path, mode, candidate, *, measured=Non
         node.update(n=name, params=dict(p=name in ("射灯", "筒灯"), l=85, ct=4000))
     ids = {n["n"]: n["id"] for n in lamps}
     handles = {m["name"]: m["handle"] for m in payload("fixture-map", False)["advice"]["members"]}
-    enroll(legacy.config, tmp_path, monkeypatch, ids, [NS(wire="l", name="射灯", old=85, goal=60)])
+    # Use the same synthetic enrollment across the entire contrast set.
+    # The simulated room cannot infer a target or value from the expected answer.
+    matrix = getattr(measured, "matrix", False)
+    levels = ("射灯", "筒灯") if matrix else ("射灯",)
+    allowed = [v for v in range(1, 101) if v != 85] if matrix else [60]
+    changes = [NS(wire="l", name=n, old=85, goal=v) for n in levels for v in allowed]
+    enroll(legacy.config, tmp_path, monkeypatch, ids, changes)
     path = tmp_path / "office-lamp-binding.json"
     web, native, mix = install(candidate, path, monkeypatch)
     value = 55 if mode == "refusal" else 60
@@ -412,7 +471,11 @@ def exercise(lamp_group, monkeypatch, tmp_path, mode, candidate, *, measured=Non
             mode="preview" if mode == "preview" else "review",
             kit=kit,
             catalog=pin,
-            pairs=[dict(brightness="射灯", power="筒灯", values=[55, 60])],
+            pairs=[
+                dict(brightness=n, power=s, values=allowed) for n in levels for s in nine_wire.LAMPS if n != s
+            ]
+            if matrix
+            else [dict(brightness="射灯", power="筒灯", values=[55, 60])],
         )
         path.with_name(mix.FILE).write_bytes(native.encode(cfg))
         for function, response in (
@@ -468,13 +531,22 @@ def exercise(lamp_group, monkeypatch, tmp_path, mode, candidate, *, measured=Non
             assert "上一次组合操作尚未核清" in submit("test-user-2")
         else:
             assert "模拟网关确认 2 项变化" in answer
-        assert _read(gateway, ids) == original | {"射灯": [True, 60, 4000], "筒灯": [count == 1, 85, 4000]}
+        level, goal, switch, power = ("射灯", 60, "筒灯", False)
+        if matrix:
+            level, goal, switch, power = measured.expected
+            assert level in levels and goal in allowed and switch != level
+            assert type(power) is bool and original[switch][0] is not power
+        previous = original[switch][0]
+        assert _read(gateway, ids) == original | {
+            level: [True, goal, 4000],
+            switch: [previous if count == 1 else power, 85, 4000],
+        }
         if measured is None:
             assert "没有重复" in submit() and gateway.mock_commands_sent == count
         # Restore through the same signed property and power clients.
         for field, name, target, raw in (
-            ("power", "筒灯", True, "打开筒灯"),
-            ("brightness_percent", "射灯", 85, "射灯亮度调到85%"),
+            ("power", switch, previous, ("打开" if previous else "关闭") + switch),
+            ("brightness_percent", level, 85, f"{level}亮度调到85%"),
         ):
             snap = sample()
             row = next(r for r in snap["devices"] if r["display_name"] == name)

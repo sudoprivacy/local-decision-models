@@ -64,24 +64,34 @@ def enroll(config, tmp_path, monkeypatch, ids, changes):
     assert config["environment"] == "fixture"
     monkeypatch.setenv("PROGRAMDATA", str(tmp_path))
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
-    change = next(c for c in changes if c.wire == "l")
-    item = dict(
-        label=LAMPS[change.name],
-        name=change.name,
-        room_id=201,
-        node_id=ids[change.name],
-        product_type=3,
-        property="brightness_percent",
-        values=[change.old, change.goal],
-        physical_target_confirmed=True,
-        manual_control="app",
-    )
+    levels = {}
+    for change in changes:
+        if change.wire == "l":
+            allowed = levels.setdefault(change.name, [])
+            for value in (change.old, change.goal):
+                if value not in allowed:
+                    allowed.append(value)
+    assert levels
+    properties = [
+        dict(
+            label=LAMPS[name],
+            name=name,
+            room_id=201,
+            node_id=ids[name],
+            product_type=3,
+            property="brightness_percent",
+            values=values,
+            physical_target_confirmed=True,
+            manual_control="app",
+        )
+        for name, values in levels.items()
+    ]
     registration = dict(
         actor=config["actor"],
         thread=config["thread"],
         expires_at=config["expires_at"],
         gateway_identity="synthetic",
-        properties=[item],
+        properties=properties,
     )
     for name, key, prefix in (
         ("web_key", b"fixture-service-key" * 3, "web_key"),
