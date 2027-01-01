@@ -113,6 +113,18 @@ def _split_names(source):
     )
 
 
+def _mention_source(src, choice):
+    """Compare mention wording with the same scope, role and timing validators."""
+    if choice not in ("roles", "inventory", "unclear"):
+        raise ValueError("invalid_mention_study")
+    experiments = tomllib.loads(Path(__file__).with_name("mentor_mentions.toml").read_text(encoding="utf8"))
+    fields = experiments["inventory" if choice == "roles" else choice]
+    if set(fields) != {"ROLES", "SCOPE"}:
+        raise ValueError("invalid_mention_fields")
+    src = _study_source(src, "ROLES", fields["ROLES"])
+    return src if choice == "roles" else _study_source(src, "SCOPE", fields["SCOPE"])
+
+
 def build(
     destination,
     *,
@@ -123,6 +135,7 @@ def build(
     level_first_study=False,
     overlap_names_study=False,
     split_names_study=False,
+    mention_study=None,
     state_study=False,
     keep_review=False,
     overlap_keep_review=False,
@@ -156,6 +169,7 @@ def build(
         level_first_study,
         overlap_names_study,
         split_names_study,
+        mention_study is not None,
         state_study,
         keep_review,
         overlap_keep_review,
@@ -219,8 +233,13 @@ def build(
         if set(changes) != {"PROMPT", "SPEECH", "OTHER_LAMP"}:
             raise ValueError("invalid_study_fields")
     files = {"__main__.py": ENTRY}
+    if mention_study is not None:
+        split_names_study = True
     if split_names_study:
-        files["mentor/split_level.py"] = (base / "split_level.py").read_text(encoding="utf8").encode()
+        split = (base / "split_level.py").read_text(encoding="utf8")
+        if mention_study is not None:
+            split = _mention_source(split, mention_study)
+        files["mentor/split_level.py"] = split.encode()
         overlap_names_study = True
     if overlap_names_study:
         files["mentor/parallel_level.py"] = (base / "parallel_level.py").read_text(encoding="utf8").encode()
@@ -568,6 +587,11 @@ if __name__ == "__main__":
         "--level-coverage-study",
         action="store_true",
         help="Isolate the absolute brightness coverage question in the read-only pair reviewer",
+    )
+    study.add_argument(
+        "--mention-study",
+        choices=("roles", "inventory", "unclear"),
+        help="Offline only: compare absent names, ambiguous goals and explicit preservation.",
     )
     study.add_argument(
         "--split-names-study",
