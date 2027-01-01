@@ -1,0 +1,390 @@
+"""Explicit MossWork plus pinned field integration. No model or real device is contacted."""
+
+import importlib
+import json
+import os
+import time
+from datetime import UTC, datetime
+from io import BytesIO
+from pathlib import Path
+from types import SimpleNamespace as NS
+from zipfile import ZipFile
+
+import pytest
+from office_mixed_native import enroll
+from office_power_native import _local_service, _read
+
+# The pinned field harness must extend ldm.__path__ before loading decision modules.
+from ldm.mentor import native_power, nine_wire
+
+provider = importlib.import_module("home_base_mixed_provider")
+service = provider.service
+
+pytest_plugins = ["test_absolute_lamp_field"]
+TEXT = "把射灯亮度改成60%，顺便关掉筒灯"
+
+
+def planner(tmp_path, value):
+    source = tmp_path / "catalog.json"
+    catalog = dict(
+        room="办公室",
+        registered_rooms=["办公室", "茶室"],
+        registered_scenes=[],
+        snapshot=dict(
+            devices=[
+                dict(product_type=3, display_name=n, label=k, state={}) for n, k in nine_wire.LAMPS.items()
+            ]
+        ),
+    )
+    source.write_bytes(json.dumps(catalog, ensure_ascii=False).encode())
+    pin = service.sha(source.read_bytes())
+    kit = "1" * 64
+
+    def ask(text):
+        assert text == TEXT.replace("60%", f"{value}%")
+        q = service.packet(kit, pin, text, **provider.FLAGS)
+        plan = dict(
+            schema="home.turn.experiment.v1",
+            mode="advice",
+            route="write",
+            executed=False,
+            inference_ms=20,
+            request_binding="1" * 64,
+            preserve=[],
+            steps=[
+                dict(device="射灯", operation="brightness", value=value),
+                dict(device="筒灯", operation="off"),
+            ],
+        )
+        a = dict(
+            schema=q["schema"],
+            plan=plan,
+            cloud=False,
+            scheduled=False,
+            planner_ms=25,
+            batches=1,
+            scope_batches=0,
+            binding=service.wire.digest([q, plan, 25, 1, 0]),
+        )
+        return q, a
+
+    return kit, pin, provider.reviewer(source=source, kit_pin=kit, catalog_pin=pin, ask=ask)
+
+
+@pytest.fixture(scope="module")
+def candidate(tmp_path_factory):
+    data = Path(os.environ["LDM_MIXED_PLUGIN_ZIP"]).read_bytes()
+    if service.sha(data) != "d9fb5159c3b6644188ff725256b46b08d780a737960e2a8d7a0870bb21903195":
+        raise ValueError("unexpected_mixed_plugin")
+    root = tmp_path_factory.mktemp("release")
+    with ZipFile(BytesIO(data)) as bundle:
+        assert bundle.testzip() is None and "mixed_lamps.py" in bundle.namelist()
+        bundle.extractall(root / "plugins" / "office-lamp")
+    return root
+
+
+def install(root, path, monkeypatch):
+    monkeypatch.setenv("MOSSWORK_LAMP_BINDING", str(path))
+    monkeypatch.syspath_prepend(str(root / "plugins"))
+    web = importlib.import_module("office-lamp.main")
+    assert Path(web.__file__).resolve() == (root / "plugins/office-lamp/main.py").resolve()
+    return (
+        web,
+        importlib.import_module("office-lamp.native_review"),
+        importlib.import_module("office-lamp.mixed_lamps"),
+    )
+
+
+def archived(initial):
+    """Opt-in, immutable prior evaluations. Reuse only the second model's judgment, never old authority."""
+    base = Path(os.environ["LDM_MIXED_REPLAY_ROOT"])
+
+    def read(relative, pin):
+        source = base / relative
+        assert not source.is_symlink() and source.is_file() and source.stat().st_size < 2_000_000
+        raw = source.read_bytes()
+        assert service.sha(raw) == pin
+        return raw
+
+    kit = "5948a890427734e44c157ce08f5e554a924d758407edf05da0c83ff7fccf13ab"
+    pin = "dbf5e5510c0a2f644936cbbe730bb6b0ee53be1372bad13c701ce6c0ebb20e10"
+    raw = read(
+        "homebase982/receipts.private.jsonl",
+        "46859f60ec2d42ac272a496006a9d6313e133e8b7eb0cbf331c6de8a9f4c2f06",
+    )
+    ((_, packet, advice, _),) = [r for r in map(json.loads, raw.splitlines()) if r[1]["text"] == TEXT]
+    assert packet["kit"] == service.session_key(kit, pin, **provider.FLAGS)
+    assert service.unpack(packet, advice)["plan"]["executed"] is False
+    prior = read(
+        "homebase232/bracket-old.private.jsonl",
+        "42ace98746a0a980f4ae7abe595f5cf86c620d98e488f7beb4bfa1bbc976bf89",
+    )
+    (record,) = [r for r in map(json.loads, prior.splitlines()) if r["request"]["text"] == TEXT]
+    q, a = record["request"], record["reply"]
+    assert q["lamps"] == initial
+    assert q["pair_only"] is True and a["executed"] is False and a["review"] is None
+    assert a["binding"] == native_power._binding(q)
+    assert all(a[k] == q[k] for k in ("request_id", "observed_at", "schema"))
+    assert a["evidence"]["source"] == "independent_pair"
+
+    def ask(text):
+        assert text == packet["text"]
+        return packet, advice
+
+    return (
+        kit,
+        pin,
+        provider.reviewer(source=base / "homebase971/site.json", kit_pin=kit, catalog_pin=pin, ask=ask),
+        a["evidence"],
+    )
+
+
+def model(name, suffix, letter):
+    url = "http://127.0.0.1:18769" + suffix
+    return NS(model_name=name, openai_api_base=url, root_client=NS(base_url=url, api_key=letter * 48))
+
+
+def review_pipe(monkeypatch, text, opinion, review, posts, field_port, fault):
+    """Run native.post including its headers, without opening a model socket."""
+    import http.client
+
+    from ldm.mentor import pair_review
+
+    def evaluate(raw):
+        assert raw == text
+        return opinion
+
+    monkeypatch.setattr(pair_review, "evaluate_complete", evaluate)
+    connection = http.client.HTTPConnection
+
+    class FixturePipe:
+        def request(self, method, path, body, headers):
+            assert (method, path) == ("POST", "/booking/v1/review-power")
+            assert headers["Authorization"] == "Bearer " + "t" * 48
+            assert headers["X-Decision-Authorization"] == "Bearer " + "n" * 48
+            q = json.loads(body)
+            assert q["text"] == text
+            posts.append("pair" if q.get("pair_only") is True else "plan")
+            out = BytesIO()
+            provider.office_preview.serve(BytesIO(body + b"\n"), out, mixed=review)
+            self.data = out.getvalue()
+
+        def getresponse(self):
+            return NS(status=200, read=lambda n: self.data[:n])
+
+        def close(self):
+            pass
+
+    replies = []
+
+    class FieldClient(connection):
+        def getresponse(self):
+            response = super().getresponse()
+            replies.append(response.status)
+            if (fault, len(replies)) in (("lost_first", 1), ("lost_second", 2)):
+                # The field already acted. Close before the client can see its receipt.
+                response.close()
+                raise TimeoutError("simulated lost response")
+            return response
+
+    def connect(host, port, *args, **kwargs):
+        assert host == "127.0.0.1"
+        assert port in (18769, field_port) and field_port != 18769
+        return FixturePipe() if port == 18769 else FieldClient(host, port, *args, **kwargs)
+
+    monkeypatch.setattr(http.client, "HTTPConnection", connect)
+
+    def get_model(name, max_retries):
+        assert name == "fixture" and max_retries == 0
+        return model("scene-mentor", "/booking/v1", "t")
+
+    return NS(model_factory=NS(get_chat_model=get_model))
+
+
+@pytest.mark.parametrize(
+    "mode",
+    ["review", "preview", "refusal", "lost_first", "lost_second"]
+    + (["archive"] if "LDM_MIXED_REPLAY_ROOT" in os.environ else []),
+)
+def test_employee_pair(lamp_group, monkeypatch, tmp_path, mode, candidate):
+    gateway, lamps, payload, _, legacy, _ = lamp_group
+    assert gateway.address[0] == "127.0.0.1" and legacy.config["environment"] == "fixture"
+    for node, name in zip(lamps, nine_wire.LAMPS, strict=True):
+        node.update(n=name, params=dict(p=name in ("射灯", "筒灯"), l=85, ct=4000))
+    ids = {n["n"]: n["id"] for n in lamps}
+    handles = {m["name"]: m["handle"] for m in payload("fixture-map", False)["advice"]["members"]}
+    enroll(legacy.config, tmp_path, monkeypatch, ids, [NS(wire="l", name="射灯", old=85, goal=60)])
+    path = tmp_path / "office-lamp-binding.json"
+    web, native, mix = install(candidate, path, monkeypatch)
+    value = 55 if mode == "refusal" else 60
+    text = TEXT.replace("60%", f"{value}%")
+    if mode == "archive":
+        kit, pin, review, opinion = archived(_read(gateway, ids))
+    else:
+        kit, pin, review = planner(tmp_path, value)
+        opinion = dict(
+            source="independent_pair",
+            goals={"射灯": dict(op="bright", value=value), "筒灯": dict(op="off", value=None)},
+        )
+    posts = []
+
+    def sample(*args, **kwargs):
+        observed = _read(gateway, ids)
+        bindings = {
+            n: dict(bound=True, **({"target_handle": h} if h is not None else {})) for n, h in handles.items()
+        }
+        return dict(
+            absolute_lamp_power=True,
+            observed_at=datetime.now(UTC).isoformat(),
+            lamp_bindings=bindings,
+            devices=[
+                dict(
+                    label=nine_wire.LAMPS[n],
+                    display_name=n,
+                    demo_lamp=handles[n] is None,
+                    online=True,
+                    product_type=3,
+                    state=dict(power=p, brightness_percent=b, color_temperature_kelvin=k),
+                )
+                for n, (p, b, k) in observed.items()
+            ],
+        )
+
+    monkeypatch.setattr(web, "read_status", sample)
+    monkeypatch.setattr(web.office_booking, "after_room_score", lambda *a: None)
+    monkeypatch.setattr(web, "_baseline_enabled", lambda *a, **kw: True)
+    monkeypatch.setattr(web, "registered_model", lambda *a: True)
+    with _local_service(gateway, legacy, tmp_path / "handler.json") as port:
+        context = review_pipe(monkeypatch, text, opinion, review, posts, port, mode)
+        policy = dict(
+            host="127.0.0.1",
+            port=port,
+            actor="employee",
+            thread="room",
+            service_key="fixture-replay-only",
+            status=dict(host="127.0.0.1", port=18774, service_key="fixture-status"),
+            web_score_key_file=str(legacy.config["web_score_key_file"]),
+            property_web_score_key_file=str(legacy.config["property_web_score_key_file"]),
+            property_policy_sha256=legacy.config["property_policy_sha256"],
+            room_property_receipts=True,
+            room_lamp_control=True,
+            room_named_lamp_control=True,
+            property_control=True,
+            room_batch_control=True,
+            room_advice=True,
+            scene_booking=dict(mentor_model="fixture"),
+        )
+        path.write_bytes(native.encode(policy))
+        status = tmp_path / "LocalDecisionModels" / "OfficeGateway" / "status.json"
+        status.parent.mkdir(parents=True, exist_ok=True)
+        key = tmp_path / "status.key"
+        key.write_text("fixture-status")
+        status.write_text(
+            json.dumps(
+                dict(
+                    actor=policy["actor"],
+                    thread=policy["thread"],
+                    port=18774,
+                    product_type=3,
+                    status_key_file=str(key),
+                    gateway_identity="synthetic",
+                    room_id=201,
+                    node_id=ids["灯带1"],
+                )
+            )
+        )
+        original = _read(gateway, ids)
+        base = sample()
+        daily = dict(
+            schema=native.DAILY_SCHEMA,
+            binding=mix.digest(policy),
+            mode="review",
+            nonce="b" * 32,
+            targets={
+                r["display_name"]: dict(
+                    identity=web.absolute_binding(policy, base, r)[0], powers=[True, False]
+                )
+                for r in base["devices"]
+            },
+        )
+        path.with_name(native.DAILY_FILE).write_bytes(native.encode(daily))
+        cfg = dict(
+            schema=mix.SCHEMA,
+            daily=mix.digest(daily),
+            mode="preview" if mode == "preview" else "review",
+            kit=kit,
+            catalog=pin,
+            pairs=[dict(brightness="射灯", power="筒灯", values=[55, 60])],
+        )
+        path.with_name(mix.FILE).write_bytes(native.encode(cfg))
+        for function, response in (
+            ("current_room_history", ({}, None)),
+            ("room_capability_context", {}),
+            ("_score_options", {}),
+            ("_schedule_identity", None),
+        ):
+            monkeypatch.setattr(web, function, lambda *args, _result=response, **kwargs: _result)
+
+        def submit(key="test-user-1"):
+            snap = sample()
+            result = dict(
+                action="clarify",
+                target="clarify",
+                model="home-decision-9b",
+                executed=False,
+                mode="advice",
+                inference_ms=55,
+                observed_at=snap["observed_at"],
+                room_model_format="scenes/lamp_goals",
+                compound_kelvin_supported=True,
+            )
+            monkeypatch.setattr(
+                web, "first_room_read", lambda *a, **kw: (snap, dict(action="delegate", inference_ms=11))
+            )
+            monkeypatch.setattr(web, "score_initial_room", lambda *a, **kw: result)
+            request = NS(model=model("home-decision-9b", "/v1", "n"), runtime=NS(control=None))
+            answer = web._route_room(
+                request, policy, text, key, [], True, {}, {}, time.perf_counter(), context
+            )
+            return answer.result[0].content
+
+        answer = submit()
+        assert posts == ["pair", "plan"], answer
+        if mode in ("preview", "refusal"):
+            assert ("组合预览通过" if mode == "preview" else "尚未全部核实") in answer
+            assert _read(gateway, ids) == original and gateway.mock_commands_sent == 0
+            return
+        count = 1 if mode == "lost_first" else 2
+        if mode.startswith("lost"):
+            assert "尚未全部核实" in answer and ("射灯已确认并读回" in answer) == (count == 2)
+            assert "上一次组合操作尚未核清" in submit("test-user-2")
+        else:
+            assert "模拟网关确认 2 项变化" in answer
+        assert _read(gateway, ids) == original | {"射灯": [True, 60, 4000], "筒灯": [count == 1, 85, 4000]}
+        assert "没有重复" in submit() and gateway.mock_commands_sent == count
+        # Restore through the same signed property and power clients.
+        for field, name, target, raw in (
+            ("power", "筒灯", True, "打开筒灯"),
+            ("brightness_percent", "射灯", 85, "射灯亮度调到85%"),
+        ):
+            snap = sample()
+            row = next(r for r in snap["devices"] if r["display_name"] == name)
+            if row["state"][field] == target:
+                continue
+            env = mix._emit(
+                web,
+                NS(),
+                policy,
+                [],
+                "restore-" + field,
+                raw,
+                snap,
+                row,
+                field,
+                target,
+                daily["targets"][name]["identity"],
+                13,
+                {},
+            )
+            assert env == "fixture"
+        assert gateway.mock_commands_sent == 2 * count and _read(gateway, ids) == original

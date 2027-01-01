@@ -168,7 +168,7 @@ def _response(request, message):
     }
 
 
-def serve(source, sink, *, pair_planner=None, room_preview=None):
+def serve(source, sink, *, pair_planner=None, room_preview=None, mixed=None):
     """Leave every existing device-review packet on its original implementation."""
     for raw in iter(lambda: source.readline(16385), b""):
         if len(raw) > 16384 or not raw.endswith(b"\n"):
@@ -178,7 +178,10 @@ def serve(source, sink, *, pair_planner=None, room_preview=None):
             if type(data) is dict and "synthetic_preview" in data:
                 answer = synthetic_response(data, pair_planner=pair_planner, room_preview=room_preview)
             else:
-                native_power.serve(io.BytesIO(raw), sink)
+                if mixed is None:
+                    native_power.serve(io.BytesIO(raw), sink)
+                else:
+                    native_power.serve(io.BytesIO(raw), sink, mixed=mixed)
                 continue
         except Exception:
             answer = {"error": "unavailable"}

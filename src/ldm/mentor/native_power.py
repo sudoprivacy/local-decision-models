@@ -245,14 +245,18 @@ def _pair_opinion(data, evaluate_complete):
     }
 
 
-def serve(source, sink):
+def serve(source, sink, *, mixed=None):
     """One trusted, size-bounded stream. No listener, logs, retry or persistent state."""
     for raw in iter(lambda: source.readline(16385), b""):
         if len(raw) > 16384 or not raw.endswith(b"\n"):
             return
         try:
             data = json.loads(raw.decode("utf8"), object_pairs_hook=local_teacher.unique)
-            if "pair_only" in data:
+            if "mixed_plan" in data:
+                if mixed is None:
+                    raise ValueError("mixed_not_configured")
+                response = mixed(data)
+            elif "pair_only" in data:
                 response = pair_opinion(data)
             else:
                 response = review_only(data) if "review_only" in data else propose(data)
