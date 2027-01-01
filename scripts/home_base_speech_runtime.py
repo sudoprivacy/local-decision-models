@@ -21,6 +21,10 @@ MAX_BYTES = 2 * 1024 * 1024
 
 def readouts(source, digest, kit):
     """Load the private safetensors pack only after verifying the full pinned bytes."""
+    return _readouts(source, digest, kit, {"kit": kit, "version": layers.VERSION})
+
+
+def _readouts(source, digest, kit, expected_metadata):
     from safetensors.torch import load
 
     if source.is_symlink() or not source.is_file() or not 8 < source.stat().st_size <= MAX_BYTES:
@@ -33,7 +37,7 @@ def readouts(source, digest, kit):
     if not 0 < size <= min(len(data) - 8, 16384):
         raise ValueError("invalid_speech_header")
     header = json.loads(data[8 : 8 + size], object_pairs_hook=protocol.wire._unique)
-    if type(header) is not dict or header.get("__metadata__") != {"kit": kit, "version": layers.VERSION}:
+    if type(header) is not dict or header.get("__metadata__") != expected_metadata:
         raise ValueError("wrong_speech_metadata")
     tensors = load(data)
     models = []
@@ -91,6 +95,7 @@ def serve(
     requests,
     reviews: Path | None = None,
     review_pin: str | None = None,
+    lighting_training: str | None = None,
 ):
     """Share an engine, never an answer. Each review only receives the exact utterance."""
     import home_base_preview_worker as worker
@@ -101,17 +106,25 @@ def serve(
 
     if (reviews is None) != (review_pin is None):
         raise ValueError("missing_review_bundle_or_digest")
-    pin = (
-        protocol.key(kit, catalog_pin, digest)
-        if reviews is None
-        else protocol.reviewed_key(kit, catalog_pin, digest, review_pin)
-    )
+    if lighting_training is not None:
+        if reviews is None:
+            raise ValueError("lighting_requires_reviewed_room")
+        pin = protocol.lighting_key(kit, catalog_pin, digest, review_pin, lighting_training)
+    elif reviews is not None:
+        pin = protocol.reviewed_key(kit, catalog_pin, digest, review_pin)
+    else:
+        pin = protocol.key(kit, catalog_pin, digest)
     protocol.wire.check_owner(directory, directory=True)
     if not 1 <= seconds <= 3600 or not 1 <= requests <= 4096:
         raise ValueError("bounded_study_required")
     torch.set_num_threads(1)
     os.environ.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", HF_DATASETS_OFFLINE="1")
-    models = readouts(weights, digest, kit)
+    if lighting_training is not None:
+        from home_base_light_intent import Intent
+
+        lighting = Intent.load(weights, digest=digest, kit=kit, training=lighting_training)
+    else:
+        models = readouts(weights, digest, kit)
     options = dict(registered_names=True, lamp_sets=True)
     if reviews is None:
         _, training, opts, edits, purpose, guard = room._checked(model, root, kit)
@@ -158,6 +171,8 @@ def serve(
     head.eval()
 
     def judge(text):
+        if lighting_training is not None:
+            return lighting.classify(engine, head, score, text)
         return classify(engine, head, score, models, kit, text)
 
     answer = service.responder(key, catalog, catalog_pin, build(score), **options)

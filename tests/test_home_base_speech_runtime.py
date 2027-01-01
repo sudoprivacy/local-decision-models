@@ -128,8 +128,10 @@ def test_reviewed_listener_binds_all_four_artifacts(api):
             p.reviewed_key(*other)
 
 
-@pytest.mark.parametrize("reviewed", [False, True])
-def test_isolated_worker_loads_one_pinned_engine_and_restricts_socket(api, tmp_path, monkeypatch, reviewed):
+@pytest.mark.parametrize("reviewed,lighting", [(False, False), (True, False), (True, True)])
+def test_isolated_worker_loads_one_pinned_engine_and_restricts_socket(
+    api, tmp_path, monkeypatch, reviewed, lighting
+):
     import sys
     from types import SimpleNamespace as NS
 
@@ -181,6 +183,27 @@ def test_isolated_worker_loads_one_pinned_engine_and_restricts_socket(api, tmp_p
     if reviewed:
         extra = dict(reviews=directory, review_pin=review_pin)
         pin = api.protocol.reviewed_key(kit, cat, digest, review_pin)
+        if lighting:
+            import home_base_light_intent as intent
+
+            training = "5" * 64
+            extra["lighting_training"] = training
+            expected = intent.metadata(kit, training)
+            keys = [kit, cat, digest, review_pin, training]
+            next_pin = api.protocol.lighting_key(*keys)
+            assert pin != next_pin
+            pin = next_pin
+            for i in range(len(keys)):
+                other = keys.copy()
+                other[i] = "a" * 64
+                assert api.protocol.lighting_key(*other) != pin
+
+            def only_lighting(path, digest_pin, kit_pin, spec):
+                assert (path, digest_pin, kit_pin, spec) == (tmp_path, digest, kit, expected)
+                return ("readout",)
+
+            monkeypatch.setattr(api, "_readouts", only_lighting)
+            monkeypatch.setattr(api, "readouts", lambda *args: pytest.fail("wrong purpose"))
         session = service.session_key(review_pin, cat, room_options=True, **options)
 
         def prepare(m, root, bundle, digest):
@@ -212,6 +235,8 @@ def test_isolated_worker_loads_one_pinned_engine_and_restricts_socket(api, tmp_p
 
     monkeypatch.setattr(worker, "listen", listen)
     args = (tmp_path, "base", tmp_path, kit, tmp_path, cat, tmp_path, digest)
+    with pytest.raises(ValueError, match="lighting_requires_reviewed_room"):
+        api.serve(*args, seconds=2, requests=1, lighting_training="5" * 64)
     with pytest.raises(OSError, match="listener_failed"):
         api.serve(*args, seconds=2, requests=1, **extra)
     for partial in (dict(reviews=directory), dict(review_pin=review_pin)):

@@ -19,6 +19,12 @@ def reviewed_key(kit, catalog, readouts, reviews):
     return wire.digest([SCHEMA, "reviewed-room", key(kit, catalog, readouts), reviews])
 
 
+def lighting_key(kit, catalog, readouts, reviews, training):
+    """Isolate immediate-lighting votes from general-purpose speech decisions."""
+    wire.validate(wire.packet("probe", training), training)
+    return wire.digest([SCHEMA, "light-intent-v1", reviewed_key(kit, catalog, readouts, reviews), training])
+
+
 def packet(text, pin):
     data = wire.packet(text, pin)
     wire.validate(data, pin)
