@@ -6,7 +6,7 @@ from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 FILES = (
     "booking_dates.py", "booking_plan.py", "lamp_review.py", "lamp_score_receipt.py",
-    "main.py", "native_review.py", "office_booking.py", "office_scene_plan.py",
+    "main.py", "mixed_lamps.py", "native_review.py", "office_booking.py", "office_scene_plan.py",
     "plugin.yaml", "power_delivery.py", "requirements.txt", "room_batch.py", "room_power_history.py",
     "room_scene.py",
 )

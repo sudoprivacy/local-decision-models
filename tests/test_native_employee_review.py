@@ -652,6 +652,236 @@ class NativeReviewTests(unittest.TestCase):
                                                    self.expected, mode=mode)
         return run
 
+    def mixed_fixture(self, *, mode="review", daily_mode="review", lost=None, bad=None):
+        from employee_test import mixed_lamps as mix
+
+        self.policy.update(
+            property_control=True,
+            room_property_receipts=True,
+            property_web_score_key_file=self.policy["web_score_key_file"],
+            property_policy_sha256="9" * 64,
+        )
+        run = self.supervised_fixture()
+        self.daily["mode"] = daily_mode
+        self.profile.write_bytes(self.native.encode(self.daily))
+        self.text = "吊灯关闭，把壁灯亮度调到40%"
+        self.goals["壁灯"] = dict(op="bright", value=40)
+        self.before["devices"][0]["state"]["power"] = True
+        cfg = dict(
+            schema=mix.SCHEMA,
+            daily=mix.digest(self.daily),
+            mode=mode,
+            kit="d" * 64,
+            catalog="e" * 64,
+            pairs=[dict(brightness="壁灯", power="吊灯", values=[40])],
+        )
+        self.config = self.file.with_name(mix.FILE)
+        self.config.write_bytes(self.native.encode(cfg))
+        advice = self.post.side_effect
+        self.hardware = deepcopy(self.before)
+        self.actions = []
+        self.after_reads = 0
+
+        def read(*args, **kwargs):
+            self.after_reads += 1
+            snapshot = deepcopy(self.hardware)
+            snapshot["observed_at"] = datetime.now(timezone.utc).isoformat()
+            if bad == "noise" and self.actions:
+                snapshot["devices"][2]["state"]["power"] = True
+            if bad == "stale":
+                snapshot["observed_at"] = self.before["observed_at"]
+            if bad == "revoked" and self.actions:
+                self.config.unlink(missing_ok=True)
+            return snapshot
+
+        self.m.read_status.side_effect = read
+
+        def post(model, ctx, policy, body):
+            query = json.loads(body)
+            if "mixed_plan" not in query:
+                return advice(model, ctx, policy, body)
+            self.assertEqual(query["text"], self.text)
+            self.assertEqual(
+                set(query), {"schema", "text", "request_id", "observed_at", "lamps", "mixed_plan"}
+            )
+            self.assertEqual(query["mixed_plan"]["labels"]["壁灯"], "l0")
+            steps = [
+                dict(device="吊灯", operation="off"),
+                dict(device="壁灯", operation="brightness", value=40),
+            ]
+            if bad == "conflict":
+                steps[1]["value"] = 41
+            if bad == "lost_lamp":
+                steps.pop()
+            proof = dict(source=mix.PLANNER, steps=steps, request_binding="c" * 64, inference_ms=500)
+            return {k: query[k] for k in ("schema", "request_id", "observed_at")} | dict(
+                binding=mix.digest(query) if bad != "binding" else "1" * 64,
+                executed=False,
+                elapsed_ms=520,
+                evidence=proof,
+                review=None,
+            )
+
+        self.post.side_effect = post
+
+        def record(name, child, receipt):
+            self.actions.append((name, child))
+            if lost == len(self.actions):
+                raise TimeoutError("missing ack")
+            receipt.update(environment="fixture", executed=True, gateway_ack=True, message=child)
+
+        def level(policy, child, raw, rows, row, decision, *, receipt_out):
+            self.assertEqual(raw, self.text)
+            self.assertEqual(decision["room_brightness"]["goal"], 40)
+            self.assertEqual(row["label"], "l0")
+            self.hardware["devices"][0]["state"]["brightness_percent"] = 40
+            record("壁灯", child, receipt_out)
+            receipt_out.update(
+                status="property_observed",
+                property_before=70,
+                property_after=40,
+                label="l0",
+                requested_value=40,
+                other_properties_unchanged=True,
+                property="brightness_percent",
+                model_action="dim",
+            )
+            if bad == "wrong_child":
+                receipt_out["message"] = "other"
+
+        def power(
+            request,
+            policy,
+            child,
+            raw,
+            history,
+            sample,
+            row,
+            decision,
+            goal,
+            timings,
+            *,
+            receipt_out,
+            reviewed_identity,
+        ):
+            self.assertEqual(raw, self.text)
+            self.assertEqual(row["label"], "l1")
+            self.assertIs(goal, False)
+            self.hardware["devices"][1]["state"]["power"] = False
+            record("吊灯", child, receipt_out)
+            receipt_out.update(
+                status="power_observed",
+                requested_power=False,
+                power_after=False,
+                target_handle=reviewed_identity,
+                lamp_name="吊灯",
+                model_action="turn_off",
+            )
+
+        self.enterContext(patch.object(self.m, "request_property", side_effect=level))
+        self.dispatch.side_effect = power
+        return lambda **edits: run(
+            dict(
+                action="clarify",
+                target="clarify",
+                room_model_format="scenes/lamp_goals",
+                compound_kelvin_supported=True,
+            )
+            | edits
+        )
+
+    def test_mixed_employee_dispatch_is_complete_and_not_repeated(self):
+        run = self.mixed_fixture()
+        self.assertIn("确认 2 项变化", run())
+        self.assertEqual([n for n, _ in self.actions], ["壁灯", "吊灯"])
+        self.assertEqual(len({child for _, child in self.actions}), 2)
+        self.assertEqual(self.after_reads, 4)
+        self.before["devices"] = deepcopy(self.hardware["devices"])
+        self.assertIn("没有重复", run())
+        self.assertEqual(len(self.actions), 2)
+
+    def test_mixed_noop_and_only_remaining(self):
+        run = self.mixed_fixture()
+        for sample in (self.before, self.hardware):
+            sample["devices"][0]["state"]["brightness_percent"] = 40
+        self.assertIn("确认 1 项", run())
+        self.assertEqual([n for n, _ in self.actions], ["吊灯"])
+
+    def test_mixed_unpowered_level_stays_off(self):
+        run = self.mixed_fixture()
+        self.before["devices"][0]["state"]["power"] = False
+        self.assertIn("当前关闭", run())
+        self.assertFalse(self.actions)
+
+    def test_mixed_rejects_partial_room_decisions(self):
+        run = self.mixed_fixture()
+        for proposal in (
+            dict(action="turn_on", target="l0"),
+            dict(room_brightness={}),
+            dict(power_confirmation_required=True),
+            dict(members=["l0"]),
+        ):
+            self.assertIn("均未操作", run(**proposal))
+        self.assertEqual(self.after_reads, 0)
+        self.assertFalse(self.actions)
+
+    def test_mixed_uncertain_cannot_retry(self):
+        run = self.mixed_fixture(lost=1)
+        self.assertIn("尚未全部核实", run())
+        self.before["devices"] = deepcopy(self.hardware["devices"])
+        self.assertIn("没有重复", run())
+        self.assertEqual([n for n, _ in self.actions], ["壁灯"])
+
+    def test_mixed_second_lost_reports_only_confirmed_member(self):
+        run = self.mixed_fixture(lost=2)
+        self.assertIn("壁灯已确认并读回", run())
+        self.assertEqual(len(self.actions), 2)
+
+    def test_mixed_preview_holds(self):
+        run = self.mixed_fixture(mode="preview")
+        self.assertIn("预览", run())
+        self.assertEqual(len(self.actions), 0)
+
+    def test_mixed_daily_preview_holds(self):
+        run = self.mixed_fixture(daily_mode="preview")
+        self.assertIn("预览", run())
+        self.assertEqual(len(self.actions), 0)
+
+    def test_mixed_conflict_holds(self):
+        run = self.mixed_fixture(bad="conflict")
+        self.assertIn("没有发送", run())
+        self.assertEqual(len(self.actions), 0)
+
+    def test_mixed_unbound_holds(self):
+        run = self.mixed_fixture(bad="binding")
+        self.assertIn("没有发送", run())
+        self.assertEqual(len(self.actions), 0)
+
+    def test_mixed_partial_holds(self):
+        run = self.mixed_fixture(bad="lost_lamp")
+        self.assertIn("没有发送", run())
+        self.assertEqual(len(self.actions), 0)
+
+    def test_mixed_stale_holds(self):
+        run = self.mixed_fixture(bad="stale")
+        self.assertIn("没有发送", run())
+        self.assertEqual(len(self.actions), 0)
+
+    def test_mixed_drift_holds(self):
+        run = self.mixed_fixture(bad="noise")
+        self.assertIn("尚未全部核实", run())
+        self.assertEqual(len(self.actions), 1)
+
+    def test_mixed_revoked_holds(self):
+        run = self.mixed_fixture(bad="revoked")
+        self.assertIn("尚未全部核实", run())
+        self.assertEqual(len(self.actions), 1)
+
+    def test_mixed_wrong_child_holds(self):
+        run = self.mixed_fixture(bad="wrong_child")
+        self.assertIn("尚未全部核实", run())
+        self.assertEqual(len(self.actions), 1)
+
     def test_pair_approval_allows_only_two_independent_member_votes_and_one_packet(self):
         self.supervised_fixture()
         with self.arm_pair("preview"):

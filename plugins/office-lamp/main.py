@@ -967,7 +967,8 @@ BATCH_STOP_REASONS = {
 }
 
 
-def request_property(policy, message, text, rows, row, decision, *, prepare_kelvin=False, prepared_advice=None):
+def request_property(policy, message, text, rows, row, decision, *, prepare_kelvin=False, prepared_advice=None,
+                     receipt_out=None):
     from .lamp_score_receipt import (
         PROPERTY,
         ROOM_BACKLIGHT,
@@ -1068,7 +1069,8 @@ def request_property(policy, message, text, rows, row, decision, *, prepare_kelv
         raw = reply.read(4097)
         if reply.status != 200 or len(raw) > 4096:
             raise ValueError("No field receipt")
-        result = json.loads(raw)
+        from .native_review import unique
+        result = json.loads(raw, object_pairs_hook=unique)
         expected = {"message": message, "label": row["label"], "property": prop,
                     "requested_value": goal, "model_action": decision["action"]}
         if (result.get("environment") not in ("office", "fixture") or
@@ -1091,6 +1093,8 @@ def request_property(policy, message, text, rows, row, decision, *, prepare_kelv
                     or any(type(result.get(k)) is not type(v) or result[k] != v for k, v in
                            (("property_before", before), ("property_after", goal)))):
                 raise ValueError("No confirmed and isolated change")
+            if receipt_out is not None:
+                receipt_out.update(result)
             summary = "网关已确认，属性读回目标值，同一设备其余核对项保持原值。"
         elif result["status"] == "already_at_state" and result.get("executed") is False:
             if (decision["action"] != "keep" or
@@ -4272,6 +4276,17 @@ def _pair_review(request, context, policy, text, history, snapshot, result, timi
         abstained = result["target"] == "clarify" or (
             result["target"] is None and set(result) == {
                 "mode", "model", "executed", "target", "action", "observed_at", "inference_ms"})
+        if (supervised_message and result["action"] == "clarify" and result["target"] in ("clarify", None)
+                and set(result) - {"room_model_format", "compound_kelvin_supported"}
+                    == {"mode", "model", "executed", "target", "action", "observed_at", "inference_ms"}
+                and type(result["inference_ms"]) is int and result["inference_ms"] >= 0
+                and {op for op, _ in goals.values()} in ({"bright", "on"}, {"bright", "off"})):
+            from . import mixed_lamps
+            import sys
+            cfg = mixed_lamps.profile_for(profile)
+            if cfg is not None:
+                return chat_reply(mixed_lamps.run(sys.modules[__name__], request, context, policy, supervised_message,
+                                                  text, history, snapshot, goals, profile, cfg, timings), history_read=True)
         if (supervised_message and profile["mode"] == "review" and result["action"] == "clarify"
                 and abstained and {op for op, _ in goals.values()} == {"on", "off"}
                 and not any(k in result for k in ("room_brightness", "room_kelvin", "same_lamp_open", "members",
