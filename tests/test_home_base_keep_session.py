@@ -145,6 +145,132 @@ def full_room(sample):
     return turn, obs, request, calls
 
 
+def review_stream(turn, frames, planner=None, transform=None):
+    import home_base_review_channel as channel
+
+    def exchange(finish):
+        frames.append(finish)
+        result = keep.evaluate(finish["query"]) if finish["query"] is not None else None
+        if transform and result is not None:
+            transform(result)
+        return dict(
+            schema=channel.keep_overlap.SCHEMA,
+            binding=native._binding([frames[0], finish, result]),
+            review=result,
+        )
+
+    return channel.coordinate(
+        turn.text,
+        turn.kit_pin,
+        turn.catalog_pin,
+        planner=planner or turn.planner,
+        post=frames.append,
+        exchange=exchange,
+    )
+
+
+def test_coordinate_original_turn_starts_after_planning_and_before_sampling(sample):
+    turn, obs, request, calls = full_room(sample)
+    frames = []
+    with review_stream(turn, frames) as (plan, review):
+        turn.planner, turn.reviewer = plan, review
+        assert not frames
+        turn.prepare_intent()
+        assert len(calls) == len(frames) == 1
+        assert set(frames[0]) == {"schema", "id", "text"}
+        assert frames[0]["id"] == calls[0]["id"] and frames[0]["text"] == turn.text
+        request["observed_at"] = obs["observed_at"] = datetime.now(UTC).isoformat()
+        first = turn.score(turn.text, obs)
+        assert first["executed"] is False and len(calls) == 1
+        turn.pair(request)
+        assert turn.agreement(turn.text, obs) == ("灯带1", True, "筒灯")
+        fresh = dict(obs, observed_at=datetime.now(UTC).isoformat())
+        assert turn.score(turn.text, fresh, confirmation=True)["executed"] is False
+    assert len(calls) == len(frames) == 2 and calls[0]["id"] != calls[1]["id"]
+    assert frames[1]["query"] == dict(packet(), observed_at=obs["observed_at"])
+    with pytest.raises(ValueError, match="unexpected_planning_phase"):
+        plan(calls[-1])
+    with pytest.raises(ValueError, match="unexpected_review_phase"):
+        review(frames[1]["query"])
+
+
+@pytest.mark.parametrize("fault", ["text", "kit", "mutated", "unbound", "stop", "early_review"])
+def test_channel_does_not_start_with_invalid_or_declined_first_plan(sample, fault):
+    turn, _, _, calls = full_room(sample)
+    frames = []
+
+    def planner(req):
+        response = turn.planner(req)
+        if fault == "mutated":
+            req["text"] += "?"
+        if fault == "unbound":
+            response["binding"] = "0" * 64
+        return response
+
+    req = channel_packet(turn)
+    with review_stream(turn, frames, planner) as (plan, review):
+        if fault == "stop":
+            sample[3].update(route="stop", steps=[], preserve=[])
+            assert plan(req)["plan"]["route"] == "stop"
+        else:
+            if fault == "text":
+                req["text"] += "?"
+            if fault == "kit":
+                req["kit"] = "0" * 64
+            with pytest.raises(ValueError):
+                review(packet()) if fault == "early_review" else plan(req)
+        with pytest.raises(ValueError, match="unexpected_planning_phase"):
+            plan(channel_packet(turn))
+    assert not frames and len(calls) == int(fault in ("stop", "mutated", "unbound"))
+
+
+def channel_packet(turn):
+    from home_base_room_service import packet as room_packet
+
+    return room_packet(
+        turn.kit_pin, turn.catalog_pin, turn.text, registered_names=True, lamp_sets=True, room_options=True
+    )
+
+
+@pytest.mark.parametrize(
+    "fault", ["abandon", "wrong_text", "same_id", "binding", "disagree", "late", "replay"]
+)
+def test_channel_discards_or_consumes_one_review_and_never_retries(sample, fault):
+    turn, _, _, calls = full_room(sample)
+    frames = []
+
+    def transform(reply):
+        if fault == "binding":
+            reply["binding"] = "0" * 64
+        if fault == "disagree":
+            reply["blind"] = None
+
+    with review_stream(turn, frames, transform=transform) as (plan, review):
+        req = channel_packet(turn)
+        plan(req)
+        query = packet()
+        if fault == "wrong_text":
+            query["text"] += "?"
+        if fault == "same_id":
+            query["request_id"] = req["id"]
+        if fault in ("binding", "wrong_text", "same_id"):
+            with pytest.raises(ValueError):
+                review(query)
+        elif fault != "abandon":
+            review(query)
+        with pytest.raises(ValueError):
+            if fault == "late":
+                review(query)
+            elif fault == "replay":
+                plan(dict(req, id=query["request_id"]))
+            else:
+                plan(channel_packet(turn))
+        with pytest.raises(ValueError, match="unexpected_planning_phase"):
+            plan(channel_packet(turn))
+    assert len(calls) == 1 and len(frames) == 2 and frames[0]["id"] == frames[1]["id"]
+    assert (frames[1]["query"] is None) == (fault in ("abandon", "wrong_text", "same_id"))
+
+
 def test_prepared_intent_is_not_a_confirmation_or_a_stateful_score(sample):
     turn, obs, request, calls = full_room(sample)
     assert turn.prepare_intent() is None

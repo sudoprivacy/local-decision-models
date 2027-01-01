@@ -528,6 +528,30 @@ python -B scripts/build_mentor_native.py --correction-keep-review "$PRIVATE/corr
 3. 等员工插件取得本次读数后，第二帧把原编号和完整请求送回同一进程。核对两帧、原话和读数，再返回有绑定的意见。没有匹配的第二帧就没有可用的结论。放弃请求会结束并清理这一轮的工作，下一轮不能取用。
 4. 计时分开记录从第一帧开始的总复核耗时、插件发出第二帧后还要等待多久，以及第二次取数到验签结束的时间。前两项有重叠，不能相加。初次采样有效期和写入前的复查要求保持不变。
 
+#### 在同一台机器比较串行与并行复核
+
+`scripts/home_base_review_channel.py` 为一次完整房间请求提供两个回调。每轮单独进入上下文，传入同一份模型版本摘要、目录摘要和用户原话。调用方管理本地进程、通信时限和身份校验。
+
+```python
+from home_base_review_channel import coordinate
+
+with coordinate(
+    text, kit_pin, catalog_pin,
+    planner=room_exchange, post=send_start, exchange=finish_and_read,
+) as (plan, review):
+    result = exercise(
+        **fixture, text=text, kit_pin=kit_pin, catalog_pin=catalog_pin,
+        planner=plan, reviewer=review, room_options=True, intent_first=True,
+    )
+```
+
+这里的 `exercise` 来自 `tests/office_keep_resident_native.py`。测试中只连接模拟网关。串行对照使用相同的 `exercise`，直接传入原规划回调和单帧复核回调。交替安排每条指令的先后次序，记录同一进程内的耗时。两组都要记录从调用员工插件到返回结果的时间，恢复和额外的独立评分另计。
+
+- 首次规划只看原话和已固定的目录。校验请求、版本和回复绑定后，符合条件的计划才会启动复核。插件读取模拟房间，复核意见必须绑定这次读数。
+- 复核不一致时不开放第二次规划。流程在中途停止时丢弃这轮待处理的请求。任何一次请求编号都不能复用，关闭后的回调也不能再用。
+- 复核一致时仍须重新读取状态，按原流程检查两份计划、时间、权限和回执。若流程已停止，仅为比较模型稳定性而另做的评分不能计为执行前的复核。
+- 完成一次操作必须看到模拟网关确认、目标灯读回正确、其余灯无变化，并在恢复后逐项对照初态。没有操作的请求必须没有写入且前后状态一致。单机耗时不含浏览器、办公室局域网和真实硬件。
+
 ### 从一次 9B 前向计算分辨现在动手与保持现状
 
 这里只诊断语气和时序。正例是明确委托现在改变设备，反例包括状态汇报、引用、询问、取消、待满足条件和延后执行。分数不能生成设备动作、授予执行权或创建预约。
