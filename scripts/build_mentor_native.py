@@ -72,6 +72,7 @@ def build(
     pair_study=False,
     stability_study=False,
     level_coverage_study=False,
+    named_level_study=False,
     state_study=False,
     keep_review=False,
     overlap_keep_review=False,
@@ -101,6 +102,7 @@ def build(
         pair_study,
         stability_study,
         level_coverage_study,
+        named_level_study,
         state_study,
         keep_review,
         overlap_keep_review,
@@ -164,6 +166,9 @@ def build(
         if set(changes) != {"PROMPT", "SPEECH", "OTHER_LAMP"}:
             raise ValueError("invalid_study_fields")
     files = {"__main__.py": ENTRY}
+    if named_level_study:
+        level_coverage_study = True
+        files["mentor/named_level.py"] = (base / "named_level.py").read_text(encoding="utf8").encode()
     if level_coverage_study:
         files["mentor/level_coverage.py"] = (base / "level_coverage.py").read_text(encoding="utf8").encode()
     categorical = intent_keep_review or contrast_keep_review or effect_keep_review or instruction_keep_review
@@ -278,6 +283,13 @@ def build(
             src = src.replace(imports, "from . import level_coverage\n" + imports).replace(
                 anchor, "pool.submit(level_coverage.classify, text, complete)"
             )
+            if named_level_study:
+                check = "pair_coverage.level_companion(text, (op for op, _ in actions.values()), complete)"
+                if src.count(check) != 1:
+                    raise ValueError("missing_companion_entry")
+                src = src.replace(imports, "from . import named_level\n" + imports).replace(
+                    check, "named_level.agrees(text, goals, complete)"
+                )
         if (state_study or compact_keep_review or instruction_keep_review) and name == "native_power":
             original = "from .pair_review import evaluate_complete"
             if src.count(original) != 1:
@@ -490,6 +502,11 @@ if __name__ == "__main__":
         "--level-coverage-study",
         action="store_true",
         help="Isolate the absolute brightness coverage question in the read-only pair reviewer",
+    )
+    study.add_argument(
+        "--named-level-study",
+        action="store_true",
+        help="Compare the independent two-lamp decision by name and direction after the coverage check",
     )
     study.add_argument(
         "--stability-study",

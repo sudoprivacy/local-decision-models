@@ -1,0 +1,201 @@
+"""Audit simulated whole-room writes independently of the review model."""
+
+import importlib
+import json
+import sys
+from copy import deepcopy
+from hashlib import sha256
+from pathlib import Path
+
+import pytest
+
+from ldm.mentor import native_power, nine_wire
+
+TEXT = "射灯调到32%，把筒灯关上"
+KEY = "record-0.private.json"
+
+
+@pytest.fixture
+def joined(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    report = importlib.import_module("home_base_mixed_report")
+    cases = [[TEXT, "射灯", 32, "筒灯", "off"], ["请讲解这个用法", "no_now"]]
+    scene = report.scene_catalog() | dict(office_turn="test-turn")
+    room = nine_wire.synthetic_room(TEXT)
+    room.update(office_turn="test-turn", observed_at="2027-01-01T00:00:00+00:00")
+    room["devices"].extend(dict(product_type=i) for i in [6, 7, 7, 13, 13, 13, 13, 138, 138])
+    lamps = report._lamps(nine_wire.synthetic_room(TEXT))
+    after = deepcopy(lamps)
+    after["射灯"][1] = 32
+    after["筒灯"][0] = False
+    base = dict(mode="advice", model=nine_wire.MODEL, executed=False, inference_ms=4)
+    traces = [
+        [
+            "scene.catalog",
+            9,
+            [scene, TEXT],
+            base | dict(revision=scene["revision"], action="delegate", scene_id=None),
+        ],
+        ["room.lamp_goals", 52, [room, TEXT], base | dict(observed_at=room["observed_at"], action="clarify")],
+    ]
+    for stage in ("pair", "plan"):
+        q = dict(request_id=stage, schema=native_power.SCHEMA, text=TEXT, lamps=deepcopy(lamps))
+        if stage == "pair":
+            q.update(pair_only=True, observed_at=room["observed_at"])
+            evidence = dict(
+                source="independent_pair",
+                goals={"筒灯": dict(op="off", value=None), "射灯": dict(op="bright", value=32)},
+            )
+        else:
+            q.update(
+                mixed_plan=dict(kit="b" * 64, catalog="c" * 64, labels=nine_wire.LAMPS),
+                observed_at="2027-01-01T00:00:01+00:00",
+            )
+            evidence = dict(
+                source=report.SOURCE,
+                steps=[
+                    dict(device="筒灯", operation="off"),
+                    dict(device="射灯", operation="brightness", value=32),
+                ],
+                inference_ms=2,
+                request_binding="f" * 64,
+            )
+        a = {k: q[k] for k in ("request_id", "schema", "observed_at")}
+        a.update(review=None, executed=False, evidence=evidence, binding=native_power._binding(q))
+        traces.append([stage, 23, q, a])
+    record = dict(
+        index=0,
+        frames=["residential.scene.catalog.v1", "residential.room.lamp_goals.v1"],
+        posts=["pair", "plan"],
+        traces=traces,
+        devices=13,
+        commands=2,
+        restore_commands=2,
+        restored=True,
+        before=lamps,
+        after=after,
+        answer="模拟网关确认 2 项变化",
+        booking_handoff=False,
+        elapsed_ms=110,
+    )
+    return report, cases, record
+
+
+def test_missing_is_not_a_confirmed_stop_and_summary_is_aggregate(joined):
+    report, cases, record = joined
+    result = report.summarize(cases, {KEY: record})
+    assert result["groups"] == {
+        "brightness_and_switch": {"total": 1, "completed": 1},
+        "control": {"total": 1, "missing": 1},
+    }
+    assert result["simulated_changes"] == result["simulated_restores"] == 2
+    assert result["successful_ms"]["plugin"] == {"median": 110, "p90": 110}
+    assert "射灯" not in json.dumps(result, ensure_ascii=False)
+    assert "test-turn" not in json.dumps(result)
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "bad_scope",
+        "stale",
+        "bad_pair",
+        "bad_plan",
+        "bad_link",
+        "foreign",
+        "restored",
+        "restore_count",
+        "missing_switch",
+        "unrelated",
+        "declined",
+        "changed_clock",
+        "turn",
+        "words",
+        "unchecked",
+        "control",
+        "number",
+        "timing",
+    ],
+)
+def test_no_success_for_unverified_turn(joined, fault):
+    report, cases, r = joined
+    t = r["traces"]
+    if fault == "bad_scope":
+        t[3][2]["mixed_plan"]["steps"] = []
+        t[3][3]["binding"] = native_power._binding(t[3][2])
+    elif fault == "stale":
+        t[3][2]["observed_at"] = t[3][3]["observed_at"] = t[2][2]["observed_at"]
+        t[3][3]["binding"] = native_power._binding(t[3][2])
+    elif fault == "bad_pair":
+        t[2][3]["evidence"]["goals"]["筒灯"]["op"] = "on"
+    elif fault == "bad_plan":
+        t[3][3]["evidence"]["steps"][0]["device"] = "灯带1"
+    elif fault == "bad_link":
+        t[2][3]["binding"] = "not-the-request"
+    elif fault == "foreign":
+        t[0][3]["executed"] = True
+    elif fault == "restored":
+        r["restored"] = False
+    elif fault == "restore_count":
+        r["restore_commands"] = 1
+    elif fault == "missing_switch":
+        r["after"]["筒灯"][0] = True
+    elif fault == "unrelated":
+        r["after"]["灯带1"][2] = 2700
+    elif fault == "declined":
+        r.update(commands=0, restore_commands=0)
+    elif fault == "changed_clock":
+        t[1][3]["observed_at"] = "different"
+    elif fault == "turn":
+        t[1][2][0]["office_turn"] = "unrelated"
+    elif fault == "words":
+        t[0][2][1] = "其他原话"
+    elif fault == "unchecked":
+        r["posts"].pop()
+    elif fault == "control":
+        cases[0] = [TEXT, "no_now"]
+    elif fault == "number":
+        r["after"]["筒灯"][0] = 0
+    else:
+        r["elapsed_ms"] = 5
+    with pytest.raises(ValueError):
+        report.summarize(cases, {KEY: r})
+
+
+@pytest.mark.parametrize(
+    "stage", ["before_review", "handed_off", "after_pair", "pair_declined", "after_planner"]
+)
+def test_handoff_and_no_command_are_distinct_from_completion(joined, stage):
+    report, cases, r = joined
+    n = {"before_review": 0, "handed_off": 0, "after_pair": 1, "pair_declined": 1, "after_planner": 2}[stage]
+    if stage == "pair_declined":
+        r["traces"][2][3]["evidence"] = dict(source="independent_pair", reason="incomplete")
+    r.update(
+        booking_handoff=stage == "handed_off",
+        answer="" if stage == "handed_off" else "澄清",
+        commands=0,
+        restore_commands=0,
+        posts=r["posts"][:n],
+        traces=r["traces"][: n + 2],
+        after=r["before"],
+    )
+    result = report.summarize(cases, {KEY: r})
+    assert result["groups"]["brightness_and_switch"] == {"total": 1, stage: 1}
+    assert not result["successful_ms"]
+
+
+def test_cli_accepts_pinned_aggregates_only(joined, tmp_path, monkeypatch, capsys):
+    report, cases, r = joined
+    args = ["report"]
+    for name, data in (("cases", cases), ("records", {KEY: r})):
+        path = tmp_path / (name + ".json")
+        path.write_text(json.dumps(data), encoding="utf8")
+        args.extend(["--" + name, str(path), "--" + name + "-sha256", sha256(path.read_bytes()).hexdigest()])
+    monkeypatch.setattr(sys, "argv", args)
+    report.main()
+    assert json.loads(capsys.readouterr().out)["simulated_changes"] == 2
+    args[-1] = "0" * 64
+    with pytest.raises(SystemExit):
+        report.main()
+    err = capsys.readouterr()
+    assert err.out == "" and TEXT not in err.err and "test-turn" not in err.err
