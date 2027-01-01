@@ -81,6 +81,7 @@ def build(
     instruction_keep_review=False,
     mention_keep_review=False,
     correction_keep_review=False,
+    overlap_correction_keep_review=False,
     office_preview=False,
     preview_state_study=False,
     preview_level_study=False,
@@ -107,6 +108,7 @@ def build(
         instruction_keep_review,
         mention_keep_review,
         correction_keep_review,
+        overlap_correction_keep_review,
         office_preview,
         preview_state_study,
         preview_level_study,
@@ -122,6 +124,9 @@ def build(
     )
     if sum(variants) > 1:
         raise ValueError("multiple_studies")
+    if overlap_correction_keep_review:
+        correction_keep_review = True
+        overlap_keep_review = True
     if correction_keep_review:
         mention_keep_review = True
     if mention_keep_review:
@@ -170,6 +175,10 @@ def build(
         files["__main__.py"] = ENTRY.replace(b"mentor.native_power", b"mentor.keep_correction")
         for module in ("keep_correction", "pair_correction"):
             files[f"mentor/{module}.py"] = (base / f"{module}.py").read_text(encoding="utf8").encode()
+        if overlap_correction_keep_review:
+            files["__main__.py"] = ENTRY.replace(b"mentor.native_power", b"mentor.keep_correction_overlap")
+            module = base / "keep_correction_overlap.py"
+            files["mentor/keep_correction_overlap.py"] = module.read_text(encoding="utf8").encode()
         for module in ("__init__", "home_base"):
             files[f"ldm/{module}.py"] = (base.parent / f"{module}.py").read_text(encoding="utf8").encode()
     if compact_keep_review:
@@ -352,6 +361,11 @@ if __name__ == "__main__":
         "--office-room-preview",
         metavar="ROOM_KIT_SHA256",
         help="Preview complete synthetic room plans through a pinned same-user local worker",
+    )
+    study.add_argument(
+        "--overlap-correction-keep-review",
+        action="store_true",
+        help="Compare concurrent language checks for spoken corrections on the private two-frame stream",
     )
     study.add_argument(
         "--correction-keep-review",

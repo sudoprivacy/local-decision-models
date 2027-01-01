@@ -7,7 +7,9 @@ import subprocess
 import sys
 import zipfile
 from copy import deepcopy
+from functools import partial
 from pathlib import Path
+from threading import Event
 
 import pytest
 
@@ -15,6 +17,8 @@ from ldm.mentor import (
     keep_correction as worker,
 )
 from ldm.mentor import (
+    keep_correction_overlap,
+    keep_overlap,
     keep_review,
     native_power,
     nine_wire,
@@ -129,11 +133,15 @@ def test_corrected_request_keeps_original_binding(monkeypatch):
         {"roles": {"筒灯": dict(op="on", value=None)}},
     ],
 )
-def test_no_reconsideration_after_any_veto(monkeypatch, changes):
+@pytest.mark.parametrize("overlap", [False, True])
+def test_no_reconsideration_after_any_veto(monkeypatch, changes, overlap):
     answer, log = fake(monkeypatch, changes=changes)
     monkeypatch.setattr(native_power, "pair_opinion", lambda *_: pytest.fail("retried"))
     query = packet()
-    reply = worker.evaluate(query, complete=answer)
+    if overlap:
+        reply = two_frames(query, answer)["review"]
+    else:
+        reply = worker.evaluate(query, complete=answer)
     assert keep_review.checked(query, reply) is None
     assert log.count("pair") == 1 and log.count("blind") <= 1
 
@@ -191,5 +199,78 @@ def test_independent_build_and_entry(tmp_path):
         assert all(new.read(n) == original.read(n) for n in original.namelist() if n != "__main__.py")
     run = subprocess.run(
         [sys.executable, "-I", "-B", str(one)], input=b"{}\n", capture_output=True, check=True, timeout=12
+    )
+    assert json.loads(run.stdout) == {"error": "unavailable"}
+
+
+def two_frames(query, answer, *, end_id="a" * 32, text=TEXT):
+    start = dict(schema=keep_overlap.SCHEMA, text=text, id="a" * 32)
+    finish = dict(schema=keep_overlap.SCHEMA, id=end_id, query=query)
+    source = io.BytesIO(b"".join(json.dumps(frame).encode() + b"\n" for frame in (start, finish)))
+    sink = io.BytesIO()
+    keep_overlap.serve(source, sink, begin=partial(keep_correction_overlap.begin, complete=answer))
+    reply = json.loads(sink.getvalue())
+    if "review" in reply:
+        assert reply["binding"] == native_power._binding([start, finish, reply["review"]])
+    return reply
+
+
+def test_overlap_starts_roles_before_edit_completes(monkeypatch):
+    answer, log = fake(monkeypatch)
+    started = Event()
+    paired = pair_instruction.evaluate_complete
+
+    def roles(text, **kwargs):
+        started.set()
+        return paired(text, **kwargs)
+
+    def wait_for_roles(prompt, *args):
+        if prompt == check._EDIT:
+            assert started.wait(timeout=2)
+        return answer(prompt, *args)
+
+    monkeypatch.setattr(pair_instruction, "evaluate_complete", roles)
+    query = packet()
+    reply = two_frames(query, wait_for_roles)["review"]
+    assert keep_review.checked(query, reply) == ("灯带1", False, "筒灯")
+    assert sorted(log) == sorted(["edit", "inventory", "timing", "pair", "place", "scope", "blind"])
+    assert reply["executed"] is reply["pair"]["executed"] is False
+
+
+def test_overlap_needs_the_original_turn_and_sample(monkeypatch):
+    answer, _ = fake(monkeypatch)
+    assert two_frames(None, answer)["review"] is None
+    invalid = {"error": "unavailable"}
+    assert two_frames(packet(), answer, end_id="c" * 32) == invalid
+    assert two_frames(dict(packet(), text=TEXT + "。"), answer) == invalid
+    assert two_frames(dict(packet(), observed_at="2001-01-01T00:00:00Z"), answer) == invalid
+    assert two_frames(packet(), lambda *_: "{}") == invalid
+
+
+def test_overlap_ordinary_checks_have_no_contrast_or_extra_questions(monkeypatch):
+    answer, log = fake(monkeypatch, changes={"edit": {"性质": "普通或不明", "依据": ""}})
+
+    def ordinary(prompt, *args):
+        assert worker._POWER not in prompt and worker._SCOPE not in prompt
+        if prompt == pair_coverage.PROMPT:
+            return '{"类别":"其他"}'
+        if prompt.startswith(power_review.POWER_REVIEW):
+            return '{"涉及设备":[],"请求类型":"其他请求","决定":"不执行"}'
+        return answer(prompt, *args)
+
+    query = packet()
+    assert keep_review.checked(query, two_frames(query, ordinary)["review"]) is None
+    assert sorted(log) == ["edit", "pair", "place"]
+
+
+def test_overlap_build_is_independent(tmp_path):
+    build = runpy.run_path(str(SCRIPTS / "build_mentor_native.py"))["build"]
+    bundle = tmp_path / "concurrent.pyz"
+    pin = build(bundle, overlap_correction_keep_review=True)
+    assert pin == build(tmp_path / "repeat.pyz", overlap_correction_keep_review=True)
+    with pytest.raises(ValueError, match="multiple_studies"):
+        build(tmp_path / "bad.pyz", correction_keep_review=True, overlap_correction_keep_review=True)
+    run = subprocess.run(
+        [sys.executable, "-I", "-B", str(bundle)], input=b"{}\n", capture_output=True, check=True, timeout=12
     )
     assert json.loads(run.stdout) == {"error": "unavailable"}

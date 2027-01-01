@@ -65,18 +65,21 @@ def _read(stream):
     return data
 
 
-def _turn(start, source, pool):
+def _start_reviews(text, pool):
+    return pool.submit(pair_review.evaluate_complete, text), pool.submit(native_power._blind, text)
+
+
+def _turn(start, source, pool, begin=_start_reviews):
     text = _start(start)
     began = monotonic()
     # Neither task receives a frame, an identity, a direction, or the other vote.
-    roles = pool.submit(pair_review.evaluate_complete, text)
-    blind = pool.submit(native_power._blind, text)
+    roles, blind, *dependencies = begin(text, pool)
     finish = _read(source)
     request = _bound(start, finish)
     result = None
     if request is None:
         # Bound queue depth even when the planner declines every request.
-        for job in (roles, blind):
+        for job in (roles, blind, *dependencies):
             if not job.cancel():
                 job.exception()
     else:
@@ -97,7 +100,7 @@ def _turn(start, source, pool):
     return dict(schema=SCHEMA, binding=native_power._binding([start, finish, result]), review=result)
 
 
-def serve(source, sink):
+def serve(source, sink, *, begin=_start_reviews):
     """Bounded two-frame protocol. Terminate on any ambiguity about stream alignment."""
     with ThreadPoolExecutor(max_workers=2) as pool:
         while True:
@@ -105,7 +108,7 @@ def serve(source, sink):
                 start = _read(source)
                 if start is None:
                     return
-                out = _turn(start, source, pool)
+                out = _turn(start, source, pool, begin)
             except Exception:
                 sink.write(b'{"error":"unavailable"}\n')
                 sink.flush()
