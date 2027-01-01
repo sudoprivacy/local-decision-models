@@ -6,7 +6,6 @@ and decisions about writes remain at the existing site authority.
 
 from .home_base import VERSION, Decision, Device, Room, digest, infer
 from .home_base_scope import target_conflict
-from .home_setup import room_setup
 
 _PRODUCT = {3: "lamp", 6: "curtain", 7: "relay", 13: "panel", 138: "sensor"}
 
@@ -36,6 +35,10 @@ def _catalog(name, devices, registered_scenes):
 
 def from_profile(profile, topology, room_id, *, registered_scenes=()):
     """Use the exact private discovery output. Never infer membership or scene effects from names."""
+    # Only profile discovery needs the full site setup dependencies. A sealed
+    # snapshot client also runs in the standard-library-only model host.
+    from .home_setup import room_setup
+
     if (
         type(room_id) is not int
         or room_id <= 0

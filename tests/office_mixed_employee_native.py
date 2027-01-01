@@ -154,7 +154,7 @@ def archive_first(paired):
     return row
 
 
-def room_model(text, paired, value, frames, archived_vote=None):
+def room_model(text, paired, value, frames, archived_vote=None, *, measured=None):
     """Stub only the inference transport. Call the released scene/room serializers and parsers."""
     client = model("home-decision-9b", "/v1", "n")
     turn = None
@@ -170,7 +170,9 @@ def room_model(text, paired, value, frames, archived_vote=None):
         defaults = dict(mode="advice", executed=False, model="home-decision-9b")
         if prefix == "residential.scene.catalog.v1":
             turn = token
-            if archived_vote:
+            if measured is not None:
+                vote = measured.score("scene.catalog", json.loads(raw), text)
+            elif archived_vote:
                 assert data == archived_vote["catalog"]
                 vote = archived_vote["vote"]
             else:
@@ -183,7 +185,9 @@ def room_model(text, paired, value, frames, archived_vote=None):
                 step_pp=10, amounts=[dict(literal=f"{value}%", value=value)]
             )
             observed = data["observed_at"]
-            if archived_vote:
+            if measured is not None:
+                vote = measured.score("room.lamp_goals", json.loads(raw), text)
+            elif archived_vote:
                 # The replay takes place on a fresh synthetic read; do not reuse an old timestamp.
                 before = archived_vote["observed"]
                 for item in data["devices"]:
@@ -200,7 +204,7 @@ def room_model(text, paired, value, frames, archived_vote=None):
     return client
 
 
-def review_pipe(monkeypatch, text, opinion, review, posts, field_port, fault):
+def review_pipe(monkeypatch, text, opinion, review, posts, field_port, fault, *, measured=None):
     """Run native.post including its headers, without opening a model socket."""
     import http.client
 
@@ -210,7 +214,8 @@ def review_pipe(monkeypatch, text, opinion, review, posts, field_port, fault):
         assert raw == text
         return opinion
 
-    monkeypatch.setattr(pair_review, "evaluate_complete", evaluate)
+    if measured is None:
+        monkeypatch.setattr(pair_review, "evaluate_complete", evaluate)
     connection = http.client.HTTPConnection
 
     class FixturePipe:
@@ -221,6 +226,9 @@ def review_pipe(monkeypatch, text, opinion, review, posts, field_port, fault):
             q = json.loads(body)
             assert q["text"] == text
             posts.append("pair" if q.get("pair_only") is True else "plan")
+            if measured is not None:
+                self.data = json.dumps(measured.review(q)).encode()
+                return
             out = BytesIO()
             provider.office_preview.serve(BytesIO(body + b"\n"), out, mixed=review)
             self.data = out.getvalue()
@@ -263,6 +271,12 @@ def review_pipe(monkeypatch, text, opinion, review, posts, field_port, fault):
     + (["archive", "archive_paired"] if "LDM_MIXED_REPLAY_ROOT" in os.environ else []),
 )
 def test_employee_pair(lamp_group, monkeypatch, tmp_path, mode, candidate):
+    exercise(lamp_group, monkeypatch, tmp_path, mode, candidate)
+
+
+def exercise(lamp_group, monkeypatch, tmp_path, mode, candidate, *, measured=None):
+    """Use the same isolated field fixture for replay and the separately supplied model probe."""
+    assert (measured is not None) == (mode == "measured")
     gateway, lamps, payload, _, legacy, _ = lamp_group
     assert gateway.address[0] == "127.0.0.1" and legacy.config["environment"] == "fixture"
     for node, name in zip(lamps, nine_wire.LAMPS, strict=True):
@@ -275,7 +289,10 @@ def test_employee_pair(lamp_group, monkeypatch, tmp_path, mode, candidate):
     value = 55 if mode == "refusal" else 60
     text = TEXT.replace("60%", f"{value}%")
     paired = mode == "archive_paired"
-    if mode.startswith("archive"):
+    if measured is not None:
+        text, paired = measured.text, measured.paired
+        kit, pin, review, opinion = measured.kit, measured.catalog, None, None
+    elif mode.startswith("archive"):
         kit, pin, review, opinion = archived(_read(gateway, ids))
     else:
         kit, pin, review = planner(tmp_path, value)
@@ -290,7 +307,7 @@ def test_employee_pair(lamp_group, monkeypatch, tmp_path, mode, candidate):
         bindings = {
             n: dict(bound=True, **({"target_handle": h} if h is not None else {})) for n, h in handles.items()
         }
-        return dict(
+        snapshot = dict(
             absolute_lamp_power=True,
             observed_at=datetime.now(UTC).isoformat(),
             lamp_bindings=bindings,
@@ -298,7 +315,7 @@ def test_employee_pair(lamp_group, monkeypatch, tmp_path, mode, candidate):
                 dict(
                     label=nine_wire.LAMPS[n],
                     display_name=n,
-                    demo_lamp=handles[n] is None,
+                    **({"demo_lamp": True} if handles[n] is None else {}),
                     online=True,
                     product_type=3,
                     state=dict(power=p, brightness_percent=b, color_temperature_kelvin=k),
@@ -307,10 +324,14 @@ def test_employee_pair(lamp_group, monkeypatch, tmp_path, mode, candidate):
             ],
         )
 
+        if measured is not None:
+            snapshot["devices"] = measured.with_context(snapshot["devices"])
+        return snapshot
+
     monkeypatch.setattr(web, "read_status", sample)
     monkeypatch.setattr(web, "device_progress", lambda *a: None)
     with _local_service(gateway, legacy, tmp_path / "handler.json") as port:
-        context = review_pipe(monkeypatch, text, opinion, review, posts, port, mode)
+        context = review_pipe(monkeypatch, text, opinion, review, posts, port, mode, measured=measured)
         policy = dict(
             host="127.0.0.1",
             port=18770,
@@ -380,8 +401,10 @@ def test_employee_pair(lamp_group, monkeypatch, tmp_path, mode, candidate):
                     identity=web.absolute_binding(policy, base, r)[0], powers=[True, False]
                 )
                 for r in base["devices"]
+                if r["product_type"] == 3
             },
         )
+        assert set(daily["targets"]) == set(nine_wire.LAMPS)
         path.with_name(native.DAILY_FILE).write_bytes(native.encode(daily))
         cfg = dict(
             schema=mix.SCHEMA,
@@ -402,15 +425,38 @@ def test_employee_pair(lamp_group, monkeypatch, tmp_path, mode, candidate):
 
         def submit(key="test-user-1"):
             archived_vote = archive_first(paired) if not frames and mode.startswith("archive") else None
-            client = room_model(text, paired, value, frames, archived_vote)
+            client = room_model(text, paired, value, frames, archived_vote, measured=measured)
             request = NS(model=client, runtime=NS(control=None))
             result = web._route_room(
                 request, policy, text, key, [], True, {}, {}, time.perf_counter(), context
             )
-            assert frames[-2:] == ["residential.scene.catalog.v1", "residential.room.lamp_goals.v1"]
+            if measured is not None and isinstance(result, web.office_booking.BookingTurn):
+                assert result.raw == text and result.message_id == key and result.delegated_revision
+                # Stop at the real handoff. Do not emulate the scheduler or claim a booking.
+                measured.booking_handoff = True
+                return ""
+            if measured is None:
+                assert frames[-2:] == ["residential.scene.catalog.v1", "residential.room.lamp_goals.v1"]
             return result.result[0].content
 
+        started = time.monotonic_ns()
         answer = submit()
+        if measured is not None:
+            elapsed = (time.monotonic_ns() - started) // 1_000_000
+            outcome = dict(
+                elapsed_ms=elapsed,
+                frames=frames,
+                posts=posts,
+                answer=answer,
+                booking_handoff=measured.booking_handoff,
+                commands=gateway.mock_commands_sent,
+                before=original,
+                after=_read(gateway, ids),
+            )
+            if not gateway.mock_commands_sent:
+                assert outcome["after"] == original and "模拟网关确认" not in answer
+                return outcome | dict(restored=True, restore_commands=0)
+            assert measured.allow_changes and gateway.mock_commands_sent == 2
         assert posts == ["pair", "plan"], answer
         if mode in ("preview", "refusal"):
             assert ("组合预览通过" if mode == "preview" else "尚未全部核实") in answer
@@ -423,7 +469,8 @@ def test_employee_pair(lamp_group, monkeypatch, tmp_path, mode, candidate):
         else:
             assert "模拟网关确认 2 项变化" in answer
         assert _read(gateway, ids) == original | {"射灯": [True, 60, 4000], "筒灯": [count == 1, 85, 4000]}
-        assert "没有重复" in submit() and gateway.mock_commands_sent == count
+        if measured is None:
+            assert "没有重复" in submit() and gateway.mock_commands_sent == count
         # Restore through the same signed property and power clients.
         for field, name, target, raw in (
             ("power", "筒灯", True, "打开筒灯"),
@@ -450,3 +497,5 @@ def test_employee_pair(lamp_group, monkeypatch, tmp_path, mode, candidate):
             )
             assert env == "fixture"
         assert gateway.mock_commands_sent == 2 * count and _read(gateway, ids) == original
+        if measured is not None:
+            return outcome | dict(restored=True, restore_commands=count)
