@@ -20,6 +20,37 @@ SOURCE = "home.room.mixed.v1"
 GUARDED_SOURCE = "home.room.mixed.v2"
 
 
+def project(doc, text, plan, scope_batches, *, guarded):
+    """Re-derive the eligible shape after session validation, including for private audits."""
+    source_name = GUARDED_SOURCE if guarded else SOURCE
+    evidence = dict(source=source_name, reason="ineligible")
+    steps, keep = plan["steps"], plan["preserve"]
+    power = (
+        not keep
+        and len(steps) == 2
+        and {s["operation"] for s in steps} in ({"brightness", "off"}, {"brightness", "on"})
+    )
+    protect = guarded and len(keep) == len(steps) == 1 and steps[0]["operation"] == "brightness"
+    mentioned = {n for n in nine_wire.LAMPS if n in text}
+    if (
+        plan["route"] == "write"
+        and not scope_batches
+        and (power or protect)
+        and len(mentioned) == 2
+        and lamps._grounded(doc, text, plan, True)
+        and {s["device"] for s in steps} | set(keep) == mentioned
+    ):
+        evidence = dict(
+            source=source_name,
+            steps=steps,
+            inference_ms=plan["inference_ms"],
+            request_binding=plan["request_binding"],
+        )
+        if guarded:
+            evidence["preserve"] = keep
+    return evidence
+
+
 def reviewer(*, source, kit_pin, catalog_pin, ask):
     """Use one private, pinned local catalog. The caller cannot select a file or a model."""
     service.session_key(kit_pin, catalog_pin, **FLAGS)
@@ -45,32 +76,7 @@ def reviewer(*, source, kit_pin, catalog_pin, ask):
         doc, plan = office.session_advice(packet, answer, text, source, catalog_pin, kit_pin, **FLAGS)
         if not 0 <= (datetime.now(UTC) - observed).total_seconds() <= 5:
             raise ValueError("stale_observation")
-        source_name = GUARDED_SOURCE if guarded else SOURCE
-        evidence = dict(source=source_name, reason="ineligible")
-        steps, keep = plan["steps"], plan["preserve"]
-        power = (
-            not keep
-            and len(steps) == 2
-            and {s["operation"] for s in steps} in ({"brightness", "off"}, {"brightness", "on"})
-        )
-        protect = guarded and len(keep) == len(steps) == 1 and steps[0]["operation"] == "brightness"
-        mentioned = {n for n in nine_wire.LAMPS if n in text}
-        if (
-            plan["route"] == "write"
-            and not answer["scope_batches"]
-            and (power or protect)
-            and len(mentioned) == 2
-            and lamps._grounded(doc, text, plan, True)
-            and {s["device"] for s in steps} | set(keep) == mentioned
-        ):
-            evidence = dict(
-                source=source_name,
-                steps=steps,
-                inference_ms=plan["inference_ms"],
-                request_binding=plan["request_binding"],
-            )
-            if guarded:
-                evidence["preserve"] = keep
+        evidence = project(doc, text, plan, answer["scope_batches"], guarded=guarded)
         native_power._validate(request)
         return dict(
             schema=native_power.SCHEMA,
