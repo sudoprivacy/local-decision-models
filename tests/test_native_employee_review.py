@@ -825,6 +825,84 @@ class NativeReviewTests(unittest.TestCase):
         self.assertEqual(self.after_reads, 0)
         self.assertFalse(self.actions)
 
+    def mixed_level_vote(self):
+        return dict(
+            target="l0",
+            action="dim",
+            room_model_format="lamp_goals",
+            scene_routing_ms=4,
+            room_brightness=dict(mode="set", amount=40, goal=40, before=70, literal="40%"),
+        )
+
+    def test_mixed_exact_dimmer_vote_also_needs_both_complete_plans(self):
+        run = self.mixed_fixture()
+        self.assertIn("确认 2 项变化", run(**self.mixed_level_vote()))
+        self.assertEqual([n for n, _ in self.actions], ["壁灯", "吊灯"])
+
+    def test_mixed_matching_power_vote_also_needs_complete_plans(self):
+        run = self.mixed_fixture()
+        self.assertIn(
+            "确认 2 项变化",
+            run(target="l1", action="turn_off", room_model_format="lamp_goals", scene_routing_ms=0),
+        )
+        self.assertEqual([n for n, _ in self.actions], ["壁灯", "吊灯"])
+
+    def test_mixed_routed_abstention_needs_both_complete_plans(self):
+        run = self.mixed_fixture()
+        self.assertIn("确认 2 项变化", run(scene_routing_ms=4, room_model_format="lamp_goals"))
+
+    def test_mixed_exact_dimmer_vote_cannot_fill_missing_member(self):
+        run = self.mixed_fixture(bad="lost_lamp")
+        self.assertIn("没有发送", run(**self.mixed_level_vote()))
+        self.assertFalse(self.actions)
+
+    def test_mixed_partial_vote_cannot_override_disagreement(self):
+        run = self.mixed_fixture()
+        base = self.mixed_level_vote()
+        level = base["room_brightness"]
+        bad = [
+            dict(target="l1"),
+            dict(action="brighten"),
+            dict(action="keep"),
+            dict(action="read"),
+            dict(action="turn_on", target="l1"),
+            dict(power_confirmation_required=True),
+            dict(confirmation=False),
+            dict(members=["l0", "l1"]),
+            dict(room_model_format="v5"),
+            dict(scene_routing_ms=True),
+            dict(scene_routing_ms=12),
+            dict(scene_routing_ms=-1),
+            dict(compound_kelvin_supported=1),
+            dict(room_brightness={}),
+        ]
+        bad.extend(
+            dict(room_brightness=level | {key: value})
+            for key, value in (
+                ("before", 69),
+                ("goal", 30),
+                ("goal", 40.0),
+                ("literal", "30%"),
+                ("mode", "delta"),
+                ("amount", 39),
+                ("extra", False),
+            )
+        )
+        for patch_fields in bad:
+            with self.subTest(fields=patch_fields):
+                self.assertIn("均未操作", run(**(base | patch_fields)))
+        self.assertEqual(self.after_reads, 0)
+        self.assertFalse(self.actions)
+
+    def test_mixed_unrelated_or_opposite_power_cannot_trigger_pair(self):
+        run = self.mixed_fixture()
+        for label, action in (("l1", "turn_on"), ("l2", "turn_off"), ("l0", "turn_off")):
+            self.assertIn(
+                "均未操作",
+                run(target=label, action=action, room_model_format="lamp_goals", scene_routing_ms=0),
+            )
+        self.assertFalse(self.actions)
+
     def test_mixed_uncertain_cannot_retry(self):
         run = self.mixed_fixture(lost=1)
         self.assertIn("尚未全部核实", run())

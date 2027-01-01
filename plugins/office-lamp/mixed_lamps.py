@@ -27,6 +27,53 @@ def digest(data):
     return hashlib.sha256(native.encode(data)).hexdigest()
 
 
+def compatible_primary(result, snapshot, text, goals):
+    """A partial device vote may only constrain the two complete, independent plans.
+
+    Never lift a read, hold, relative command, confirmation or conflicting choice.
+    The scene vote has already been checked against this turn's catalog.
+    """
+    base = {"mode", "model", "executed", "target", "action", "observed_at", "inference_ms"}
+    if not base <= set(result) or type(result["inference_ms"]) is not int or result["inference_ms"] < 0:
+        return False
+    extras = set(result) - base
+    if "scene_routing_ms" in result:
+        elapsed = result["scene_routing_ms"]
+        if type(elapsed) is not int or not 0 <= elapsed <= result["inference_ms"]:
+            return False
+        extras.remove("scene_routing_ms")
+    if {"room_model_format", "compound_kelvin_supported"} <= extras:
+        if (
+            result["room_model_format"] not in ("lamp_goals", "scenes/lamp_goals")
+            or result["compound_kelvin_supported"] is not True
+        ):
+            return False
+        extras.difference_update(("room_model_format", "compound_kelvin_supported"))
+    if result["action"] == "clarify":
+        return not extras and result["target"] in ("clarify", None)
+    if result.get("room_model_format") != "lamp_goals" or "scene_routing_ms" not in result:
+        return False
+    rows = [d for d in snapshot["devices"] if d["label"] == result["target"] and d["product_type"] == 3]
+    if len(rows) != 1 or rows[0]["online"] is not True or rows[0].get("display_name") not in goals:
+        return False
+    row = rows[0]
+    op, value = goals[row["display_name"]]
+    if op in ("on", "off"):
+        return not extras and result["action"] == "turn_" + op
+    # The primary must have selected exactly the same absolute level on the
+    # same lamp, from this precise observation, with no hidden third effect.
+    if op != "bright" or extras != {"room_brightness"} or row["state"]["power"] is not True:
+        return False
+    mentions = brightness_mentions(text)
+    if len(mentions) != 1 or type(value) is not int or mentions[0]["value"] != value:
+        return False
+    before = row["state"]["brightness_percent"]
+    if before == value or result["action"] != property_action("brightness_percent", before, value):
+        return False
+    expected = dict(mode="set", amount=value, before=before, goal=value, literal=mentions[0]["literal"])
+    return native.encode(result["room_brightness"]) == native.encode(expected)
+
+
 def profile_for(daily):
     binding = Path(
         os.environ.get("MOSSWORK_LAMP_BINDING", str(Path.home() / ".mosswork/office-lamp-binding.json"))

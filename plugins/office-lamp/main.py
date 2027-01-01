@@ -4276,15 +4276,12 @@ def _pair_review(request, context, policy, text, history, snapshot, result, timi
         abstained = result["target"] == "clarify" or (
             result["target"] is None and set(result) == {
                 "mode", "model", "executed", "target", "action", "observed_at", "inference_ms"})
-        if (supervised_message and result["action"] == "clarify" and result["target"] in ("clarify", None)
-                and set(result) - {"room_model_format", "compound_kelvin_supported"}
-                    == {"mode", "model", "executed", "target", "action", "observed_at", "inference_ms"}
-                and type(result["inference_ms"]) is int and result["inference_ms"] >= 0
+        if (supervised_message
                 and {op for op, _ in goals.values()} in ({"bright", "on"}, {"bright", "off"})):
             from . import mixed_lamps
             import sys
             cfg = mixed_lamps.profile_for(profile)
-            if cfg is not None:
+            if cfg is not None and mixed_lamps.compatible_primary(result, snapshot, text, goals):
                 return chat_reply(mixed_lamps.run(sys.modules[__name__], request, context, policy, supervised_message,
                                                   text, history, snapshot, goals, profile, cfg, timings), history_read=True)
         if (supervised_message and profile["mode"] == "review" and result["action"] == "clarify"
