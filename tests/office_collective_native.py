@@ -386,18 +386,20 @@ def test_site_rejects_changed_scope(site, suite, fault):
     assert site.gw.mock_commands_sent == 0
 
 
-def test_numbered_family_native_members_with_synthetic_score(suite, tmp_path):
+@pytest.mark.parametrize("explicit", [False, True])
+def test_numbered_family_native_members_with_synthetic_score(suite, tmp_path, explicit):
     """Test native selection and simulated effects, not the quality of the model."""
     review = importlib.import_module("home_base_site_review")
     doc, opts = deepcopy(suite[:2])
-    family = ["书架灯1", "书架灯2"]
+    family = ["左书架灯", "右书架灯"] if explicit else ["书架灯1", "书架灯2"]
+    path = "selected_power" if explicit else "numbered_power"
     devices = [d for d in doc["snapshot"]["devices"] if d["product_type"] == 3]
     for i, name in zip((0, 2), family, strict=True):
         devices[i]["display_name"] = name
     src = tmp_path / "synthetic.json"
     src.write_bytes(service.encoded(doc))
     pin = sha(src.read_bytes())
-    opts.update(source=src, catalog_pin=pin)
+    opts.update(source=src, catalog_pin=pin, selected_families=explicit)
     text = "关闭所有书架灯"
     request = service.packet(opts["kit_pin"], pin, text, **FLAGS)
     plan = dict(
@@ -441,13 +443,23 @@ def test_numbered_family_native_members_with_synthetic_score(suite, tmp_path):
             snap = data.read()
             start = data.gw.mock_commands_sent
             selected = data.select(0, snap)
-            assert selected["group"] == "全部书架灯" and selected["action"] == "turn_off"
+            assert selected["action"] == "turn_off"
+            if explicit:
+                assert selected["group"].startswith("选定灯具/")
+                changed = deepcopy(snap)
+                next(row for row in changed["devices"] if row["product_type"] == 3)["display_name"] = "已改名"
+                with pytest.raises(ValueError, match="inventory"):
+                    batch.members(selected, changed, data.policy)
+                with pytest.raises(ValueError, match="membership"):
+                    batch.members(dict(selected, members=selected["members"][:1]), snap, data.policy)
+            else:
+                assert selected["group"] == "全部书架灯"
             members = batch.members(selected, snap, data.policy)
             assert [m["name"] for m in members] == family[::-1]
             targets = [data.labels[m["label"]] for m in members]
             assert targets == [data.lights[2], data.lights[0]]
             expected = (mask & 5).bit_count()
-            assert count(snap) == review.Review("numbered_power", 2, expected)
+            assert count(snap) == review.Review(path, 2, expected)
             assert data.gw.mock_commands_sent == start
             data.change({n: {"p": False} for n in targets if before[n]["p"]})
             assert data.gw.mock_commands_sent == start + int(bool(expected))
@@ -455,6 +467,6 @@ def test_numbered_family_native_members_with_synthetic_score(suite, tmp_path):
             for n in targets:
                 after[n]["p"] = False
             assert data.snapshot() == after
-            assert count(data.read()) == review.Review("numbered_power", 2, 0)
+            assert count(data.read()) == review.Review(path, 2, 0)
             data.restore(before)
             assert data.snapshot() == before

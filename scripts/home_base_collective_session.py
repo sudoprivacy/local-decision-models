@@ -49,21 +49,32 @@ def _scene_id(doc, name, directory, revision):
     return by_name[name]
 
 
-def _numbered_group(layout, doc, text, steps):
-    """Confirm an already-scored family against the native numbered-name protocol."""
+def _family_group(layout, doc, text, steps, catalog, selected_families):
+    """Confirm a complete scoped vote. Never add a member to repair a proposal."""
     try:
         family = sets._find(layout, text, doc["registered_rooms"], shared_endings=True)
     except ValueError:
         return None
     if family is None or family.alias in ("灯具", "开关面板", "双路继电器"):
         return None
-    # The native reader strips a numeric suffix. Shared endings and groups
-    # inferred using alternate names cannot be sent through that interface.
     names = {step["device"] for step in steps}
-    expected = {family.alias + str(i + 1) for i in range(len(family.members))}
-    if expected != names or names != set(family.members):
+    if names != set(family.members):
         return None
-    return "全部" + family.alias
+    expected = {family.alias + str(i + 1) for i in range(len(family.members))}
+    if expected == names:
+        return "全部" + family.alias
+    # A common ending is not a native numbered family. The plugin has a
+    # separate explicit-subset format tied to the entire lamp inventory.
+    if not selected_families or not all(name.endswith(family.alias) for name in names):
+        return None
+    inventory = sorted((label, name) for name, (label, pt, _) in catalog.items() if pt == 3)
+    if not 2 <= len(names) < len(inventory) <= 13:
+        return None
+    bits = sum(1 << index for index, (_, name) in enumerate(inventory) if name in names)
+    if bits.bit_count() != len(names):
+        return None
+    digest = service.sha(service.encoded(inventory))[:24]
+    return f"选定灯具/{digest}/{bits:x}"
 
 
 def project(
@@ -82,12 +93,15 @@ def project(
     room_options=False,
     scene_directory=None,
     scene_revision=None,
+    selected_families=False,
 ):
     """Return a native nomination for review or None. Do not dispatch this data.
 
     Verify the site's scope vetoes, registration, identity and independent
     member checks again at the consumer. The wire digest is not authentication.
     """
+    if type(selected_families) is not bool:
+        raise ValueError("invalid_family_mode")
     doc, plan = office.session_advice(
         request,
         answer,
@@ -138,7 +152,7 @@ def project(
     lamps = _lighting(observation)
     group = "全部灯具"
     if scoped:
-        group = _numbered_group(layout, doc, text, steps)
+        group = _family_group(layout, doc, text, steps, catalog, selected_families)
         if not group or not {s["device"] for s in steps} <= lamps.keys():
             return None
     else:

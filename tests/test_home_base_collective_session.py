@@ -251,3 +251,50 @@ def test_missing_scope_vote_cannot_widen_a_numbered_request(numbered, trial):
         for scope in (0, 1):
             assert project(text, everything, scoped=scope) is None
     assert project("关掉全部灯", everything)["group"] == "全部灯具"
+
+
+@pytest.mark.parametrize("action", ["on", "off"])
+def test_shared_ending_uses_explicit_inventory_subset_only_when_enabled(trial, action):
+    project, _, obs = trial
+    text = ("打开" if action == "on" else "关闭") + "所有壁灯"
+    steps = [dict(device=name, operation=action) for name in ("右壁灯", "左壁灯")]
+    assert project(text, steps, scoped=1) is None
+    assert project(text, steps, selected_families=True) is None
+    value = project(text, steps, scoped=1, selected_families=True)
+    assert value["action"] == "turn_" + action
+    assert value["members"] == ["灯3", "灯2"]
+    key, fingerprint, mask = value["group"].split("/")
+    assert key == "选定灯具" and len(fingerprint) == 24 and mask == "6"
+    obs["devices"].reverse()
+    assert project(text, steps, scoped=1, selected_families=True) == value
+    with pytest.raises(ValueError, match="invalid_family_mode"):
+        project(text, steps, scoped=1, selected_families=1)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "关闭所有灯",
+        "关闭所有壁灯和台灯",
+        "关闭所有壁灯和灯4",
+        "关闭所有壁灯，除了右壁灯",
+        "关闭所有壁灯，运行电影时间",
+        "关闭茶室的所有壁灯",
+        "关闭三盏壁灯",
+        "等10秒再关闭所有壁灯",
+        "关闭所有壁灯并调至40%",
+    ],
+)
+def test_ambiguous_family_cannot_be_projected_as_a_selected_set(trial, text):
+    assert trial[0](text, ALL[1:3], selected_families=True, scoped=1) is None
+
+
+def test_explicit_subset_requires_the_exact_proposed_family(trial):
+    project, _, obs = trial
+    a, b = ALL[1:3]
+    for steps in ([a], [a, ALL[0]], [a, b, ALL[0]], ALL, [a, dict(b, operation="on")]):
+        assert project("关闭所有壁灯", steps, selected_families=True, scoped=1) is None
+    assert project("关闭所有壁灯", [a, b], selected_families=True, scoped=1, preserve=["阅读灯"]) is None
+    next(row for row in obs["devices"] if row["label"] == "灯4")["display_name"] = "旁边的壁灯"
+    with pytest.raises(ValueError, match="different_catalog"):
+        project("关闭所有壁灯", [a, b], selected_families=True, scoped=1)

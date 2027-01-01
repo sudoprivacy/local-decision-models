@@ -60,14 +60,14 @@ class Bench(MockGateway):
 
 
 @contextmanager
-def room(suite):
+def room(suite, *, scene_count=2):
     with TemporaryDirectory() as local, patch.dict(os.environ, {"LOCALAPPDATA": local}):
-        with _isolated(suite, Path(local)) as bench:
+        with _isolated(suite, Path(local), scene_count=scene_count) as bench:
             yield bench
 
 
 @contextmanager
-def _isolated(suite, tmp_path):
+def _isolated(suite, tmp_path, *, scene_count=2):
     doc, opts, pairs = suite
     key = tmp_path / "test.key"
     key.write_text("loopback-test-only")
@@ -105,7 +105,7 @@ def _isolated(suite, tmp_path):
                 assert pt == 138
                 params = dict(mv=False, luminance=37)
             gateway.nodes.append(
-                dict(id=i, pt=pt, n=row["display_name"], nt=2, o=True, params=params, roomid=201)
+                dict(id=i, pt=pt, n=row.get("display_name", label), nt=2, o=True, params=params, roomid=201)
             )
         assert (len(labels), len(lights), len(channels)) == (13, 4, 10)
         gateway.nodes.reverse()
@@ -160,7 +160,7 @@ def _isolated(suite, tmp_path):
             assert snapshot() == before
 
         initial = read()
-        assert len(doc["registered_scenes"]) == 2
+        assert scene_count in (1, 2) and len(doc["registered_scenes"]) == scene_count
         # Author two test recipes independently of anything the model chose.
         for i, name in enumerate(doc["registered_scenes"]):
             recipe = dict(

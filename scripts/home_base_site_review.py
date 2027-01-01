@@ -54,6 +54,7 @@ def review(
     kit_pin,
     room,
     now,
+    selected_families=False,
 ):
     """Replay only. Never sign, call a model, open a ledger, submit or retry.
 
@@ -77,7 +78,13 @@ def review(
     ):
         raise ValueError("different_scene_directory")
     args = request, answer, text, observation
-    nomination = collective.project(*args, scene_directory=directory, scene_revision=scene_revision, **opts)
+    nomination = collective.project(
+        *args,
+        scene_directory=directory,
+        scene_revision=scene_revision,
+        selected_families=selected_families,
+        **opts,
+    )
     if nomination is None:
         proposal = lamps.project(*args, **opts)
         if not proposal.goals or any(g.field != "power" for g in proposal.goals):
@@ -112,4 +119,6 @@ def review(
     rows = {row["label"]: row for row in observation["devices"]}
     arrived = batch.at_goal_count(dict(nomination, members=members), rows)
     path = "all_power" if nomination["group"] == "全部灯具" else "numbered_power"
+    if nomination["group"].startswith("选定灯具/"):
+        path = "selected_power"
     return Review(path, len(members), len(members) - arrived)
