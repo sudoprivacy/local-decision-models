@@ -66,6 +66,23 @@ def _effect_source(src):
     )
 
 
+def _level_first(source):
+    """Schedule the existing coverage vote alone for explicit percentages."""
+    launch = "            effects = pool.submit(level_coverage.classify, text, complete) if check_coverage else None"
+    pool = "        with ThreadPoolExecutor(max_workers=6 if check_coverage else 4) as pool:"
+    if source.count(launch) != 1 or source.count(pool) != 1 or source.index(pool) >= source.index(launch):
+        raise ValueError("missing_level_schedule_entry")
+    first = (
+        pool + "\n"
+        '            level_first = check_coverage and ("%" in text or "％" in text)\n'
+        "            if level_first:\n"
+        "                effects = pool.submit(level_coverage.classify, text, complete)\n"
+        "                effects.result()"
+    )
+    fallback = "            if not level_first:\n    " + launch
+    return source.replace(launch, fallback).replace(pool, first)
+
+
 def build(
     destination,
     *,
@@ -73,6 +90,7 @@ def build(
     stability_study=False,
     level_coverage_study=False,
     named_level_study=False,
+    level_first_study=False,
     state_study=False,
     keep_review=False,
     overlap_keep_review=False,
@@ -103,6 +121,7 @@ def build(
         stability_study,
         level_coverage_study,
         named_level_study,
+        level_first_study,
         state_study,
         keep_review,
         overlap_keep_review,
@@ -166,6 +185,8 @@ def build(
         if set(changes) != {"PROMPT", "SPEECH", "OTHER_LAMP"}:
             raise ValueError("invalid_study_fields")
     files = {"__main__.py": ENTRY}
+    if level_first_study:
+        named_level_study = True
     if named_level_study:
         level_coverage_study = True
         files["mentor/named_level.py"] = (base / "named_level.py").read_text(encoding="utf8").encode()
@@ -290,6 +311,8 @@ def build(
                 src = src.replace(imports, "from . import named_level\n" + imports).replace(
                     check, "named_level.agrees(text, goals, complete)"
                 )
+                if level_first_study:
+                    src = _level_first(src)
         if (state_study or compact_keep_review or instruction_keep_review) and name == "native_power":
             original = "from .pair_review import evaluate_complete"
             if src.count(original) != 1:
@@ -502,6 +525,11 @@ if __name__ == "__main__":
         "--level-coverage-study",
         action="store_true",
         help="Isolate the absolute brightness coverage question in the read-only pair reviewer",
+    )
+    study.add_argument(
+        "--level-first-study",
+        action="store_true",
+        help="Finish explicit percentage coverage before the other independent named-lamp checks",
     )
     study.add_argument(
         "--named-level-study",
