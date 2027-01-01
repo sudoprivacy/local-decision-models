@@ -26,6 +26,37 @@ def _check(families, labels):
     return keys
 
 
+def _framing(framing, width, reserved):
+    """Same literal action, locally scoped action, quotation, and foreign room.
+
+    Keep every family intact with the same four variants in reversed order.
+    These are training labels only. No family or variant index goes to predict.
+    """
+    if type(framing) is not tuple or len(framing) != 3:
+        raise ValueError("invalid_framing_batch")
+    values, targets, groups = framing
+    rows = _mean(values)
+    if rows.shape[1] != width:
+        raise ValueError("incompatible_turn_features")
+    if (
+        not isinstance(targets, torch.Tensor)
+        or targets.shape != (len(rows),)
+        or targets.device.type != "cpu"
+        or targets.layout != torch.strided
+        or targets.dtype != torch.long
+    ):
+        raise ValueError("invalid_framing_labels")
+    keys = _validated_keys(groups, len(rows))
+    if keys & reserved:
+        raise ValueError("family_overlap")
+    assigned = {key: [] for key in keys}
+    for key, label in zip(groups, targets.tolist(), strict=True):
+        assigned[key].append(label)
+    if any(arm != [0, 0, 2, 3] * 2 for arm in assigned.values()):
+        raise ValueError("incomplete_framing_family")
+    return rows, targets
+
+
 def fit(
     original,
     original_labels,
@@ -37,6 +68,7 @@ def fit(
     families,
     older_groups,
     test_groups,
+    framing=None,
 ):
     """Class order is stable. Both clause orders of each family stay together."""
     if torch.get_num_threads() != 1:
@@ -59,9 +91,15 @@ def fit(
     labels = torch.cat([original_labels, extra_labels])
     keys = _check(families, labels)
     old = _validated_keys(older_groups, len(z))
-    if keys & old or (keys | old) & _validated_keys(test_groups):
+    held = _validated_keys(test_groups)
+    if keys & old or (keys | old) & held:
         raise ValueError("family_overlap")
+    design = torch.cat([x, y])
+    if framing is not None:
+        rows, more = _framing(framing, x.shape[1], keys | old | held)
+        design = torch.cat([design, rows])
+        labels = torch.cat([labels, more])
     return Turn(
-        _fit(torch.cat([x, y]), labels, len(CONTEXTS)),
-        _fit(torch.cat([x, y, z]), torch.cat([(labels == 0).long(), previous_now]), 2),
+        _fit(design, labels, len(CONTEXTS)),
+        _fit(torch.cat([design, z]), torch.cat([(labels == 0).long(), previous_now]), 2),
     )
