@@ -81,6 +81,77 @@ def joined(monkeypatch):
     return report, cases, record
 
 
+def guarded(joined, *, keep):
+    report, cases, record = joined
+    scene, room, pair, plan = record["traces"]
+    plan[2]["mixed_plan"]["contract"] = report.GUARDED_SOURCE
+    proof = plan[3]["evidence"]
+    proof.update(source=report.GUARDED_SOURCE, preserve=[])
+    if keep:
+        text = "射灯调到32%，筒灯别动"
+        cases[0][0], cases[0][4] = text, "preserve"
+        scene[2][1] = room[2][1] = pair[2]["text"] = plan[2]["text"] = text
+        pair[3]["evidence"]["goals"]["筒灯"]["op"] = "preserve"
+        proof["steps"].pop(0)
+        proof["preserve"] = ["筒灯"]
+        record["after"]["筒灯"] = list(record["before"]["筒灯"])
+        record.update(answer="筒灯保持不变。模拟网关确认 1 项变化", commands=1, restore_commands=1)
+    for trace in (plan, pair):
+        trace[3]["binding"] = native_power._binding(trace[2])
+    return report, cases, record, proof
+
+
+@pytest.mark.parametrize("keep", [False, True])
+def test_count_changes_not_constraints(joined, keep):
+    report, cases, record, _ = guarded(joined, keep=keep)
+    result = report.summarize(cases, {KEY: record})
+    kind = "brightness_and_keep" if keep else "brightness_and_switch"
+    assert result["groups"][kind]["completed"] == 1
+    assert result["simulated_changes"] == result["simulated_restores"] == (1 if keep else 2)
+
+
+@pytest.mark.parametrize(
+    "fault",
+    ["extra", "unprotected", "other", "kelvin", "power", "brightness", "v1", "count", "message", "source"],
+)
+def test_protection_cannot_count_as_a_power_command(joined, fault):
+    report, cases, record, proof = guarded(joined, keep=True)
+    if fault == "extra":
+        proof["steps"].append(dict(device="筒灯", operation="on"))
+    elif fault == "unprotected":
+        proof["preserve"] = []
+    elif fault == "other":
+        proof["preserve"] = ["灯带2"]
+    elif fault in ("power", "brightness", "kelvin"):
+        index = ("power", "brightness", "kelvin").index(fault)
+        record["after"]["筒灯"][index] = [False, 84, 4100][index]
+    elif fault == "v1":
+        _, _, q, a = record["traces"][3]
+        q["mixed_plan"].pop("contract")
+        a["binding"] = native_power._binding(q)
+        proof["source"] = report.SOURCE
+        proof.pop("preserve")
+    elif fault == "count":
+        record.update(commands=2, restore_commands=2)
+    elif fault == "message":
+        record["answer"] = "模拟网关确认 1 项变化"
+    else:
+        proof["source"] = report.SOURCE
+    with pytest.raises(ValueError):
+        report.summarize(cases, {KEY: record})
+
+
+def test_v2_switch_cannot_skip_second_step_or_silently_preserve(joined):
+    report, cases, record, proof = guarded(joined, keep=False)
+    proof["preserve"] = ["筒灯"]
+    with pytest.raises(ValueError):
+        report.summarize(cases, {KEY: record})
+    proof["preserve"] = []
+    record.update(commands=1, restore_commands=1)
+    with pytest.raises(ValueError):
+        report.summarize(cases, {KEY: record})
+
+
 def test_missing_is_not_a_confirmed_stop_and_summary_is_aggregate(joined):
     report, cases, record = joined
     result = report.summarize(cases, {KEY: record})

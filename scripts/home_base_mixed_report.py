@@ -14,7 +14,7 @@ from pathlib import Path
 from statistics import median
 
 from home_base_mixed_assessment import _advice, _bound, _lamps, scene_catalog
-from home_base_mixed_provider import SOURCE
+from home_base_mixed_provider import GUARDED_SOURCE, SOURCE
 
 from ldm.mentor import local_teacher, native_power, nine_wire
 
@@ -66,7 +66,7 @@ def _review(row, record, seen):
     _require(type(record["elapsed_ms"]) is int and record["elapsed_ms"] >= 0)
     _require(record["restored"] is True and type(record["booking_handoff"]) is bool)
     _require(type(record["commands"]) is int and type(record["restore_commands"]) is int)
-    _require(record["commands"] == record["restore_commands"] in (0, 2))
+    _require(record["commands"] == record["restore_commands"] in (0, 1, 2))
     scene, room = traces[0][2][0], traces[1][2][0]
     turn = room["office_turn"]
     _require(_same(scene, scene_catalog() | {"office_turn": turn}))
@@ -80,6 +80,7 @@ def _review(row, record, seen):
     lights = [d for d in devices if d["product_type"] == 3]
     _require({d["display_name"]: d["label"] for d in lights} == nine_wire.LAMPS)
     _require(all(d["online"] is True for d in lights) and _same(_lamps({"devices": lights}), initial))
+    guarded = False
     for stage, ms, query, reply in traces:
         _require(type(ms) is int and ms >= 0)
         if stage in ("scene.catalog", "room.lamp_goals"):
@@ -97,12 +98,14 @@ def _review(row, record, seen):
             _require(reply["evidence"]["source"] == "independent_pair")
         else:
             _require(set(query) == {"schema", "request_id", "text", "observed_at", "lamps", "mixed_plan"})
-            _require(set(query["mixed_plan"]) == {"kit", "catalog", "labels"})
-            _require(query["mixed_plan"]["labels"] == nine_wire.LAMPS)
+            pins = query["mixed_plan"]
+            guarded = pins.get("contract") == GUARDED_SOURCE
+            _require(set(pins) == {"kit", "catalog", "labels"} | ({"contract"} if guarded else set()))
+            _require(pins["labels"] == nine_wire.LAMPS)
             _require(
                 datetime.fromisoformat(query["observed_at"]) > datetime.fromisoformat(room["observed_at"])
             )
-            _require(reply["evidence"]["source"] == SOURCE)
+            _require(reply["evidence"]["source"] == (GUARDED_SOURCE if guarded else SOURCE))
     _require(sum(t[1] for t in traces) <= record["elapsed_ms"])
     if not record["commands"]:
         _require(_same(record["after"], initial) and "模拟网关确认" not in record["answer"])
@@ -115,22 +118,34 @@ def _review(row, record, seen):
         if len(traces) == 3:
             return "after_pair" if "goals" in traces[2][3]["evidence"] else "pair_declined"
         return "after_planner"
-    _require(_kind(row) == "brightness_and_switch" and len(traces) == 4 and not record["booking_handoff"])
+    _require(_kind(row) != "control" and len(traces) == 4 and not record["booking_handoff"])
     _, level, value, other, goal = row
+    keep = goal == "preserve"
+    _require(not keep or guarded)
+    _require(record["commands"] == (1 if keep else 2))
     _require(set(traces[2][3]["evidence"]) == {"source", "goals"})
-    _require(set(traces[3][3]["evidence"]) == {"source", "steps", "request_binding", "inference_ms"})
+    proof = traces[3][3]["evidence"]
+    keys = {"source", "steps", "request_binding", "inference_ms"}
+    if guarded:
+        keys.add("preserve")
+        _require(proof.get("preserve") == ([other] if keep else []))
+    _require(set(proof) == keys)
     _require(
         _same(
             traces[2][3]["evidence"]["goals"],
             {level: dict(op="bright", value=value), other: dict(op=goal, value=None)},
         )
     )
-    steps = traces[3][3]["evidence"]["steps"]
-    expected = [dict(device=level, operation="brightness", value=value), dict(device=other, operation=goal)]
-    _require(_same(steps, expected) or _same(steps, expected[::-1]))
+    steps = proof["steps"]
+    expected = [dict(device=level, operation="brightness", value=value)]
     initial[level][1] = value
-    initial[other][0] = goal == "on"
-    _require(_same(record["after"], initial) and "模拟网关确认 2 项变化" in record["answer"])
+    if keep:
+        _require(f"{other}保持不变" in record["answer"])
+    else:
+        initial[other][0] = goal == "on"
+        expected.append(dict(device=other, operation=goal))
+    _require(_same(steps, expected) or _same(steps, expected[::-1]))
+    _require(_same(record["after"], initial) and f"模拟网关确认 {len(expected)} 项变化" in record["answer"])
     return "completed"
 
 
@@ -163,8 +178,8 @@ def summarize(cases, records):
     return dict(
         schema="home.synthetic.employee-summary.v1",
         groups=groups,
-        simulated_changes=2 * len(costs),
-        simulated_restores=2 * len(costs),
+        simulated_changes=sum(r["commands"] for r in records.values()),
+        simulated_restores=sum(r["restore_commands"] for r in records.values()),
         successful_ms=timing,
     )
 

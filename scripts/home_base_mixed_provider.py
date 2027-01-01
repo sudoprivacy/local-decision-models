@@ -17,6 +17,7 @@ from ldm.mentor import native_power, nine_wire, office_preview, room_client
 
 FLAGS = dict(registered_names=True, lamp_sets=True, room_options=True)
 SOURCE = "home.room.mixed.v1"
+GUARDED_SOURCE = "home.room.mixed.v2"
 
 
 def reviewer(*, source, kit_pin, catalog_pin, ask):
@@ -30,9 +31,9 @@ def reviewer(*, source, kit_pin, catalog_pin, ask):
 
     def review(data):
         start = monotonic()
-        if type(data) is not dict or data.get("mixed_plan") != dict(
-            kit=kit_pin, catalog=catalog_pin, labels=nine_wire.LAMPS
-        ):
+        pins = dict(kit=kit_pin, catalog=catalog_pin, labels=nine_wire.LAMPS)
+        guarded = type(data) is dict and data.get("mixed_plan") == dict(pins, contract=GUARDED_SOURCE)
+        if type(data) is not dict or (not guarded and data.get("mixed_plan") != pins):
             raise ValueError("unbound_mixed_request")
         request = {k: v for k, v in data.items() if k != "mixed_plan"}
         frame = native_power._validate(request)
@@ -44,22 +45,32 @@ def reviewer(*, source, kit_pin, catalog_pin, ask):
         doc, plan = office.session_advice(packet, answer, text, source, catalog_pin, kit_pin, **FLAGS)
         if not 0 <= (datetime.now(UTC) - observed).total_seconds() <= 5:
             raise ValueError("stale_observation")
-        evidence = dict(source=SOURCE, reason="ineligible")
+        source_name = GUARDED_SOURCE if guarded else SOURCE
+        evidence = dict(source=source_name, reason="ineligible")
+        steps, keep = plan["steps"], plan["preserve"]
+        power = (
+            not keep
+            and len(steps) == 2
+            and {s["operation"] for s in steps} in ({"brightness", "off"}, {"brightness", "on"})
+        )
+        protect = guarded and len(keep) == len(steps) == 1 and steps[0]["operation"] == "brightness"
+        mentioned = {n for n in nine_wire.LAMPS if n in text}
         if (
             plan["route"] == "write"
-            and not plan["preserve"]
             and not answer["scope_batches"]
-            and len(plan["steps"]) == 2
-            and {s["operation"] for s in plan["steps"]} in ({"brightness", "off"}, {"brightness", "on"})
+            and (power or protect)
+            and len(mentioned) == 2
             and lamps._grounded(doc, text, plan, True)
-            and {s["device"] for s in plan["steps"]} == {n for n in nine_wire.LAMPS if n in text}
+            and {s["device"] for s in steps} | set(keep) == mentioned
         ):
             evidence = dict(
-                source=SOURCE,
-                steps=plan["steps"],
+                source=source_name,
+                steps=steps,
                 inference_ms=plan["inference_ms"],
                 request_binding=plan["request_binding"],
             )
+            if guarded:
+                evidence["preserve"] = keep
         native_power._validate(request)
         return dict(
             schema=native_power.SCHEMA,

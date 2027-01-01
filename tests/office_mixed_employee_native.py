@@ -50,12 +50,11 @@ def planner(tmp_path, value, *, utterance=None, level="射灯", switch="筒灯",
             executed=False,
             inference_ms=20,
             request_binding="1" * 64,
-            preserve=[],
-            steps=[
-                dict(device=level, operation="brightness", value=value),
-                dict(device=switch, operation=operation),
-            ],
+            preserve=[switch] if operation == "preserve" else [],
+            steps=[dict(device=level, operation="brightness", value=value)],
         )
+        if operation != "preserve":
+            plan["steps"].append(dict(device=switch, operation=operation))
         a = dict(
             schema=q["schema"],
             plan=plan,
@@ -74,7 +73,7 @@ def planner(tmp_path, value, *, utterance=None, level="射灯", switch="筒灯",
 @pytest.fixture(scope="module")
 def candidate(tmp_path_factory):
     data = Path(os.environ["LDM_MIXED_PLUGIN_ZIP"]).read_bytes()
-    if service.sha(data) != "3bec89281012bc5a447c085d6c86f2c68250cdb7b2d0bc941d0639308a05a1fc":
+    if service.sha(data) != "ad9c30c485da7654664fbb798df8326f96f4e23f913d7e1305633e25317335bb":
         raise ValueError("unexpected_mixed_plugin")
     root = tmp_path_factory.mktemp("release")
     with ZipFile(BytesIO(data)) as bundle:
@@ -274,13 +273,28 @@ def test_employee_pair(lamp_group, monkeypatch, tmp_path, mode, candidate):
     exercise(lamp_group, monkeypatch, tmp_path, mode, candidate)
 
 
-@pytest.mark.parametrize("third", [False, True])
-def test_matrix_requires_the_whole_request(lamp_group, monkeypatch, tmp_path, candidate, third):
+@pytest.mark.parametrize(
+    "other,operation,third",
+    [
+        ("灯带1", "on", False),
+        ("灯带1", "on", True),
+        ("灯带1", "preserve", False),
+        ("射灯", "preserve", False),
+    ],
+)
+def test_matrix_requires_the_whole_request(
+    lamp_group, monkeypatch, tmp_path, candidate, other, operation, third
+):
     """Same partial room vote in both cases. No partial dimming on a wider request."""
     from office_mixed_probe_native import measure
 
-    text = "打开灯带1，筒灯亮度调到43%" + ("，射灯保持原样" if third else "")
-    kit, pin, review = planner(tmp_path, 43, utterance=text, level="筒灯", switch="灯带1", operation="on")
+    keep = operation == "preserve"
+    text = (
+        (other + "保持原样" if keep else "打开灯带1")
+        + "，筒灯亮度调到43%"
+        + ("，射灯保持原样" if third else "")
+    )
+    kit, pin, review = planner(tmp_path, 43, utterance=text, level="筒灯", switch=other, operation=operation)
 
     def exchange(name, body):
         header = dict(mode="advice", model=nine_wire.MODEL, executed=False, inference_ms=31)
@@ -302,7 +316,7 @@ def test_matrix_requires_the_whole_request(lamp_group, monkeypatch, tmp_path, ca
             body,
             lambda _: dict(
                 source="independent_pair",
-                goals={"筒灯": dict(op="bright", value=43), "灯带1": dict(op="on", value=None)},
+                goals={"筒灯": dict(op="bright", value=43), other: dict(op=operation, value=None)},
             ),
         )
 
@@ -315,15 +329,15 @@ def test_matrix_requires_the_whole_request(lamp_group, monkeypatch, tmp_path, ca
         monkeypatch,
         tmp_path,
         candidate,
-        synthetic=(text, None if third else ("筒灯", 43, "灯带1", True)),
+        synthetic=(text, None if third else ("筒灯", 43, other, "preserve" if keep else True)),
     )
-    assert outcome["commands"] == outcome["restore_commands"] == (0 if third else 2)
+    assert outcome["commands"] == outcome["restore_commands"] == (0 if third else 1 if keep else 2)
     assert outcome["posts"] == ([] if third else ["pair", "plan"])
     if third:
         assert "当前方案只覆盖一台设备" in outcome["answer"]
         assert outcome["before"] == outcome["after"]
     else:
-        assert outcome["after"]["灯带1"] == [True, 85, 4000]
+        assert outcome["after"][other] == (outcome["before"][other] if keep else [True, 85, 4000])
         assert outcome["after"]["筒灯"] == [True, 43, 4000]
 
 
@@ -466,13 +480,17 @@ def exercise(lamp_group, monkeypatch, tmp_path, mode, candidate, *, measured=Non
         assert set(daily["targets"]) == set(nine_wire.LAMPS)
         path.with_name(native.DAILY_FILE).write_bytes(native.encode(daily))
         cfg = dict(
-            schema=mix.SCHEMA,
+            schema=mix.GUARDED_SCHEMA if matrix else mix.SCHEMA,
             daily=mix.digest(daily),
             mode="preview" if mode == "preview" else "review",
             kit=kit,
             catalog=pin,
             pairs=[
-                dict(brightness=n, power=s, values=allowed) for n in levels for s in nine_wire.LAMPS if n != s
+                dict(brightness=n, values=allowed, **{role: s})
+                for n in levels
+                for s in nine_wire.LAMPS
+                if n != s
+                for role in ("power", "preserve")
             ]
             if matrix
             else [dict(brightness="射灯", power="筒灯", values=[55, 60])],
@@ -519,23 +537,28 @@ def exercise(lamp_group, monkeypatch, tmp_path, mode, candidate, *, measured=Non
             if not gateway.mock_commands_sent:
                 assert outcome["after"] == original and "模拟网关确认" not in answer
                 return outcome | dict(restored=True, restore_commands=0)
-            assert measured.allow_changes and gateway.mock_commands_sent == 2
+            assert measured.allow_changes
+            assert gateway.mock_commands_sent == (1 if matrix and measured.expected[3] == "preserve" else 2)
         assert posts == ["pair", "plan"], answer
         if mode in ("preview", "refusal"):
             assert ("组合预览通过" if mode == "preview" else "尚未全部核实") in answer
             assert _read(gateway, ids) == original and gateway.mock_commands_sent == 0
             return
-        count = 1 if mode == "lost_first" else 2
+        keep = matrix and measured.expected[3] == "preserve"
+        count = 1 if mode == "lost_first" or keep else 2
         if mode.startswith("lost"):
             assert "尚未全部核实" in answer and ("射灯已确认并读回" in answer) == (count == 2)
             assert "上一次组合操作尚未核清" in submit("test-user-2")
         else:
-            assert "模拟网关确认 2 项变化" in answer
+            assert f"模拟网关确认 {count} 项变化" in answer
         level, goal, switch, power = ("射灯", 60, "筒灯", False)
         if matrix:
             level, goal, switch, power = measured.expected
             assert level in levels and goal in allowed and switch != level
-            assert type(power) is bool and original[switch][0] is not power
+            if keep:
+                assert f"{switch}保持不变" in answer
+            else:
+                assert type(power) is bool and original[switch][0] is not power
         previous = original[switch][0]
         assert _read(gateway, ids) == original | {
             level: [True, goal, 4000],

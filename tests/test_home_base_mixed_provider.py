@@ -15,6 +15,10 @@ TEXT = "把射灯亮度改成60%，顺便关掉筒灯"
 
 @pytest.fixture
 def case(tmp_path, monkeypatch):
+    return make_case(tmp_path, monkeypatch)
+
+
+def make_case(tmp_path, monkeypatch, text=TEXT):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
     provider = importlib.import_module("home_base_mixed_provider")
     svc = provider.service
@@ -24,7 +28,7 @@ def case(tmp_path, monkeypatch):
     snap = datetime.now(UTC).isoformat()
     raw = dict(
         schema=native_power.SCHEMA,
-        text=TEXT,
+        text=text,
         observed_at=snap,
         request_id="d" * 32,
         lamps={name: [True, 70, 3000] for name in provider.nine_wire.LAMPS},
@@ -42,7 +46,7 @@ def case(tmp_path, monkeypatch):
         steps=steps,
     )
     calls = []
-    q = svc.packet(kit, pin, TEXT, **provider.FLAGS)
+    q = svc.packet(kit, pin, text, **provider.FLAGS)
 
     def ask(text):
         calls.append(text)
@@ -74,6 +78,36 @@ def test_full_decision_preserves_both_roles_and_raw_text(case):
     assert answer["request_id"] == raw["request_id"] and answer["observed_at"] == raw["observed_at"]
     assert answer["evidence"]["steps"] == plan["steps"]
     assert answer["executed"] is False and answer["review"] is None
+
+
+def test_v2_both_actions_still_need_explicit_empty_preservation(case):
+    raw, review, plan, calls, _, _ = case
+    raw["mixed_plan"]["contract"] = "home.room.mixed.v2"
+    evidence = pipe(raw, review)["evidence"]
+    assert calls == [TEXT] and evidence["source"] == "home.room.mixed.v2"
+    assert evidence["preserve"] == [] and evidence["steps"] == plan["steps"]
+
+
+@pytest.mark.parametrize("fault", [None, "v1", "missing", "same", "extra", "other", "unknown"])
+def test_v2_protection_is_a_constraint_not_a_second_operation(tmp_path, monkeypatch, fault):
+    text = "把射灯亮度改成60%，筒灯保持不变"
+    raw, review, plan, calls, _, _ = make_case(tmp_path, monkeypatch, text)
+    if fault != "v1":
+        raw["mixed_plan"]["contract"] = "unknown" if fault == "unknown" else "home.room.mixed.v2"
+    plan["steps"].pop(0)
+    plan["preserve"] = {"missing": [], "same": ["射灯"], "extra": ["筒灯", "灯带1"], "other": ["灯带1"]}.get(
+        fault, ["筒灯"]
+    )
+    result = pipe(raw, review)
+    assert calls == ([] if fault == "unknown" else [text])
+    if fault:
+        assert "steps" not in result.get("evidence", {})
+        assert result.get("error") == "unavailable" or result["evidence"]["reason"] == "ineligible"
+    else:
+        assert result["binding"] == native_power._binding(raw) and not result["executed"]
+        assert result["evidence"]["source"] == "home.room.mixed.v2"
+        assert result["evidence"]["preserve"] == ["筒灯"]
+        assert result["evidence"]["steps"] == plan["steps"]
 
 
 @pytest.mark.parametrize(

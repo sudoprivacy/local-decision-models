@@ -57,7 +57,9 @@ class Measurement:
                 level, value, switch, power = self.expected
                 assert level in ("筒灯", "射灯") and switch in nine_wire.LAMPS and switch != level
                 assert type(value) is int and 1 <= value <= 100 and value != 85
-                assert type(power) is bool and power == (switch in ("灯带1", "灯带2"))
+                assert power == "preserve" or (
+                    type(power) is bool and power == (switch in ("灯带1", "灯带2"))
+                )
         else:
             self.text, self.paired = CASES[index]
             self.allow_changes = index < 4
@@ -117,7 +119,10 @@ class Measurement:
         keys = {"schema", "text", "request_id", "observed_at", "lamps"}
         assert set(query) == keys | {"pair_only" if name == "pair" else "mixed_plan"}
         if name == "plan":
-            assert query["mixed_plan"] == dict(kit=self.kit, catalog=self.catalog, labels=nine_wire.LAMPS)
+            pins = dict(kit=self.kit, catalog=self.catalog, labels=nine_wire.LAMPS)
+            if self.matrix:
+                pins["contract"] = "home.room.mixed.v2"
+            assert query["mixed_plan"] == pins
         return self._call(name, query)
 
 
@@ -144,5 +149,6 @@ def measure(
         assert (probe.matrix or index == 6) and not result["commands"] and not result["answer"]
     if result["commands"]:
         assert channels == ["scene.catalog", "room.lamp_goals", "pair", "plan"]
-        assert result["commands"] == result["restore_commands"] == 2
+        count = 1 if probe.matrix and probe.expected[3] == "preserve" else 2
+        assert result["commands"] == result["restore_commands"] == count
     return dict(result, index=index, traces=probe.traces)
