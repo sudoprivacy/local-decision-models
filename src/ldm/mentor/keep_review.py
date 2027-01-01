@@ -126,12 +126,12 @@ def study_speech(data, *, speech_check):
     return _evaluate(data, lambda req: native_power._pair_opinion(req, check))
 
 
-def _evaluate(data, pair_check):
-    start = perf_counter()
+def _evaluate(data, pair_check, *, blind_check=None, started=None):
+    start = perf_counter() if started is None else started
     request = _request(data)
     binding = native_power._binding(data)
     with ThreadPoolExecutor(max_workers=1) as pool:
-        blind = pool.submit(native_power._blind, request["text"])
+        blind = pool.submit(native_power._blind if blind_check is None else blind_check, request["text"])
         pair = pair_check(request)
         vote = blind.result()
     reply = dict(
@@ -146,14 +146,14 @@ def _evaluate(data, pair_check):
     return reply
 
 
-def serve(source, sink):
+def serve(source, sink, *, review=None):
     """One authenticated parent stream, separate from all installed review routes."""
     for raw in iter(lambda: source.readline(16385), b""):
         if len(raw) > 16384 or not raw.endswith(b"\n"):
             return
         try:
             data = json.loads(raw.decode("utf8"), object_pairs_hook=local_teacher.unique)
-            reply = evaluate(data)
+            reply = (evaluate if review is None else review)(data)
         except Exception:
             reply = {"error": "unavailable"}
         sink.write(json.dumps(reply).encode("ascii") + b"\n")

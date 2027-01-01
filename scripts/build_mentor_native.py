@@ -80,6 +80,7 @@ def build(
     effect_keep_review=False,
     instruction_keep_review=False,
     mention_keep_review=False,
+    correction_keep_review=False,
     office_preview=False,
     preview_state_study=False,
     preview_level_study=False,
@@ -105,6 +106,7 @@ def build(
         effect_keep_review,
         instruction_keep_review,
         mention_keep_review,
+        correction_keep_review,
         office_preview,
         preview_state_study,
         preview_level_study,
@@ -120,6 +122,8 @@ def build(
     )
     if sum(variants) > 1:
         raise ValueError("multiple_studies")
+    if correction_keep_review:
+        mention_keep_review = True
     if mention_keep_review:
         instruction_keep_review = True
     if office_room_frequency_preview is not None:
@@ -162,6 +166,12 @@ def build(
     if overlap_keep_review:
         files["__main__.py"] = ENTRY.replace(b"mentor.native_power", b"mentor.keep_overlap")
         files["mentor/keep_overlap.py"] = (base / "keep_overlap.py").read_text(encoding="utf8").encode()
+    if correction_keep_review:
+        files["__main__.py"] = ENTRY.replace(b"mentor.native_power", b"mentor.keep_correction")
+        for module in ("keep_correction", "pair_correction"):
+            files[f"mentor/{module}.py"] = (base / f"{module}.py").read_text(encoding="utf8").encode()
+        for module in ("__init__", "home_base"):
+            files[f"ldm/{module}.py"] = (base.parent / f"{module}.py").read_text(encoding="utf8").encode()
     if compact_keep_review:
         files["mentor/compact_pair.py"] = (base / "compact_pair.py").read_text(encoding="utf8").encode()
     if instruction_keep_review:
@@ -342,6 +352,11 @@ if __name__ == "__main__":
         "--office-room-preview",
         metavar="ROOM_KIT_SHA256",
         help="Preview complete synthetic room plans through a pinned same-user local worker",
+    )
+    study.add_argument(
+        "--correction-keep-review",
+        action="store_true",
+        help="Study spoken corrections with independent checks for omitted devices and constraints",
     )
     study.add_argument(
         "--mention-keep-review",
