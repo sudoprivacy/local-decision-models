@@ -119,12 +119,13 @@ def fit(features, rows, labels, *, kit, training, held, names, observed):
 class Intent:
     kit: str
     models: tuple
+    training: str
 
     @classmethod
     def load(cls, path, *, digest, kit, training):
         """Only accept a lighting head trained on the specified contrasts and model."""
         spec = metadata(kit, training)
-        return cls(kit, runtime._readouts(path, digest, kit, spec))
+        return cls(kit, runtime._readouts(path, digest, kit, spec), training)
 
     def classify(self, engine, head, score, text):
         """One unmodified utterance per call. No prediction on an invalid forward."""
@@ -132,3 +133,57 @@ class Intent:
 
     def margins(self, features):
         return layers.margins(self.models, features, kit=self.kit)
+
+
+def compare_order(engine, head, score, text, *, general, order):
+    """Private diagnostic only. Compare the general and sequence votes on one pass."""
+    if (
+        not isinstance(general, Intent)
+        or not isinstance(order, Intent)
+        or general.kit != order.kit
+        or general.training == order.training
+        or general.models is order.models
+    ):
+        raise ValueError("expected_distinct_compatible_readouts")
+    features = runtime.observation(engine, head, score, text)
+    (general_margin,) = general.margins(features)
+    (order_margin,) = order.margins(features)
+    return general_margin > 0, order_margin > 0
+
+
+def shadow_counts(turns):
+    """Compare vetoes against validated synthetic room advice, never produce actions.
+
+    Each row supplies the original text, unpacked advice and both language votes.
+    The caller separately grades exact goals against the frozen fixture.
+    """
+    import home_base_room_service as service
+
+    from ldm.mentor.keep_overlap import _candidate
+
+    names = ("original", "general", "unrestricted_order", "scoped_order")
+    counts = dict.fromkeys(names, 0)
+    seen = set()
+    for text, checked, general, order in turns:
+        speech.question(text)
+        if text in seen or type(general) is not bool or type(order) is not bool:
+            raise ValueError("invalid_order_observation")
+        seen.add(text)
+        if (
+            type(checked) is not dict
+            or checked.get("cloud") is not False
+            or checked.get("scheduled") is not False
+            or type(checked.get("scope_batches")) is not int
+            or checked["scope_batches"] not in (0, 1)
+        ):
+            raise ValueError("invalid_order_advice")
+        plan = checked.get("plan")
+        service._advice(plan)
+        if plan["route"] != "write":
+            continue
+        applicable = _candidate({"text": text}, checked)
+        counts["original"] += 1
+        counts["general"] += general
+        counts["unrestricted_order"] += general and order
+        counts["scoped_order"] += general and (not applicable or order)
+    return counts

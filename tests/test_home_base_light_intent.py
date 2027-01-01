@@ -100,5 +100,89 @@ def test_full_turn_received_without_text_substitution(intent, monkeypatch):
 
     monkeypatch.setattr(intent.runtime, "classify", check)
     text = "灯带１开到３５％，角灯先不要碰"
-    assert not intent.Intent("b" * 64, models).classify(None, None, None, text)
+    assert not intent.Intent("b" * 64, models, "c" * 64).classify(None, None, None, text)
     assert seen == [text]
+
+
+def test_order_comparison_shares_one_observation(intent, monkeypatch):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    text = "灯带1先开再关，刚才说反了，先关再开，筒灯不动"
+    a = intent.Intent("a" * 64, (1,), "b" * 64)
+    b = intent.Intent("a" * 64, (2,), "c" * 64)
+    calls = []
+    sample = object()
+    engine = SimpleNamespace(model=object(), template=SimpleNamespace(tokenizer=object()))
+
+    @contextmanager
+    def observe(model, head, tokenizer, rows):
+        assert rows == [intent.speech.question(text)]
+        calls.append("observe")
+        yield [sample]
+
+    def score(rows):
+        assert rows == [intent.speech.question(text)]
+        calls.append("score")
+        return [[0.1, 0.9]], 1
+
+    def margins(self, features):
+        assert features is sample
+        calls.append(self.training)
+        return [0.01 if self is a else 0]
+
+    monkeypatch.setattr(intent.layers, "observe", observe)
+    monkeypatch.setattr(intent.Intent, "margins", margins)
+    assert intent.compare_order(engine, None, score, text, general=a, order=b) == (True, False)
+    assert calls == ["observe", "score", a.training, b.training]
+    for wrong in (
+        a,
+        intent.Intent(b.kit, b.models, a.training),
+        intent.Intent("d" * 64, b.models, b.training),
+    ):
+        with pytest.raises(ValueError, match="compatible"):
+            intent.compare_order(engine, None, score, text, general=a, order=wrong)
+    assert len(calls) == 4
+    with pytest.raises(ValueError, match="invalid_speech_forward"):
+        intent.compare_order(engine, None, lambda rows: ([[0.1, 0.3]], 1), text, general=a, order=b)
+    assert calls[-1] == "observe"
+
+
+def test_order_review_only_counts_the_trained_plan_shape(intent):
+    def turn(text, steps, preserve, general=True, order=False):
+        advice = dict(
+            schema="home.turn.experiment.v1",
+            mode="advice",
+            executed=False,
+            inference_ms=3,
+            request_binding="a" * 64,
+            steps=steps,
+            preserve=preserve,
+            route="write" if steps else "stop",
+        )
+        return text, dict(plan=advice, scheduled=False, cloud=False, scope_batches=0), general, order
+
+    on = dict(device="射灯", operation="on")
+    off = dict(device="筒灯", operation="off")
+    level = dict(device="射灯", operation="brightness", value=35)
+    rows = [
+        turn("射灯开起来，筒灯别动", [on], ["筒灯"], order=True),
+        turn("射灯先关再开，筒灯别动", [on], ["筒灯"]),
+        turn("射灯开筒灯关", [on, off], []),
+        turn("射灯调到35%，筒灯不变", [level], ["筒灯"]),
+        turn("开射灯，筒灯别动，等一下，取消", [on], ["筒灯"], general=False, order=True),
+        turn("先等等", [], [], order=True),
+    ]
+    assert intent.shadow_counts(iter(rows)) == dict(
+        original=5, general=4, unrestricted_order=1, scoped_order=3
+    )
+    with pytest.raises(ValueError, match="observation"):
+        intent.shadow_counts(rows * 2)
+    with pytest.raises(ValueError, match="observation"):
+        intent.shadow_counts([(*rows[0][:3], 1)])
+    for invalid in ({"scheduled": True}, {"cloud": True}, {"scope_batches": False}):
+        with pytest.raises(ValueError, match="order_advice"):
+            intent.shadow_counts([("开灯", rows[0][1] | invalid, True, True)])
+    rows[0][1]["plan"]["executed"] = True
+    with pytest.raises(ValueError, match="invalid_advice"):
+        intent.shadow_counts(rows)

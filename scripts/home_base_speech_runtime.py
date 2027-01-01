@@ -66,8 +66,8 @@ def _readouts(source, digest, kit, expected_metadata):
     return tuple(models)
 
 
-def classify(engine, head, score, models, kit, text):
-    """One real forward pass per requested opinion. Never fall back to label matching."""
+def observation(engine, head, score, text):
+    """Observe one turn once. No model answer, plan or matching label is reused."""
     rows = [speech.question(text)]
     with layers.observe(engine.model, head, engine.template.tokenizer, rows) as captured:
         (votes,), _ = score(rows)
@@ -77,7 +77,14 @@ def classify(engine, head, score, models, kit, text):
         or not math.isclose(sum(votes), 1.0, abs_tol=1e-3)
     ):
         raise ValueError("invalid_speech_forward")
-    (margin,) = layers.margins(models, captured[0], kit=kit)
+    (features,) = captured
+    return features
+
+
+def classify(engine, head, score, models, kit, text):
+    """One real forward pass per requested opinion. Never fall back to label matching."""
+    features = observation(engine, head, score, text)
+    (margin,) = layers.margins(models, features, kit=kit)
     return margin > 0
 
 
