@@ -357,6 +357,48 @@ result = exercise(
 
 只有模拟变更才经过插件签名、回环 HTTP 和执行程序。测试逐项读回四灯的开关、亮度和色温，恢复初态，核对重复提交没有增加写包。每条变更连同恢复应有两个写包，其他情况为零。另按预期核对首份计划、实际目标和回复。测试进程成功只说明这些协议检查通过。将陈述误判为查询、原本要执行却没有动作、正确拒绝误操作，要分别计数。计时从驱动提交到收到插件结果，包含跨机传输和重复提交检查，不含恢复、浏览器或真实网关等待。
 
+#### 独立复核能否与首轮规划并行
+
+在同一个隔离的 R963 进程中交替测试两种顺序，四灯状态和其余设备上下文保持一致。用同一提交构建两个只读复核程序。串行包使用 `--keep-review`，并行包使用 `--overlap-keep-review`。解包后核对除入口和新增的 `mentor/keep_overlap.py` 外，每个模块都相同。不得同时指定其他复核实验选项。
+
+串行组使用前一节的 `intent_first=True`。并行组同样先做意图规划，改变的是复核何时开始。在已认证的隔离父进程中，为一个调用者使用一条独占的私有复核管道。每次请求单独建立以下上下文。给 `send_start` 传入字典时只写一行 JSON 并立即刷新，不等答复。给 `finish_and_read` 传入字典时写入第二行并读一行答复。父进程负责传输超时、大小限制和错误关闭。任何错误都要结束这条管道，不能重发员工指令。
+
+```python
+from ldm.mentor.keep_overlap import overlap
+
+with overlap(room_pipe, send_start, finish_and_read) as (plan, review):
+    result = exercise(
+        send, lamp_group, request, tmp_path, monkeypatch,
+        text=text, room=room, catalog=catalog, catalog_pin=catalog_pin, kit_pin=kit_pin,
+        planner=plan, reviewer=review, initial=initial, room_options=True,
+        context_devices=non_lamps, intent_first=True,
+    )
+```
+
+仅当原话点到两盏登记灯时，预先启动两项独立语言判断。第一行只有协议版本、首轮请求编号和原话，两个判断函数只接收原话。第二行绑定同一编号及插件实际生成的复核请求。核对原话、不同的复核编号、真实采样时间和四灯读数后，仍按原协议校验两份意见。没有复核请求就显式丢弃，不能将结果带入下一轮。两次 9B 规划、现场签名及回读条件不变。是否需要改变灯态仍由模型与新读数共同确定。
+
+计时按实际需要改变、已经到位、未进入单灯复核分别统计。逐条交换两组的测试顺序。单列插件返回时间、等待复核的时间和丢弃未使用结果的时间。退出上下文前可能还要等未使用的复核任务结束。提前启动会占用计算资源，不能只看成功操作的时间就决定在员工网页中启用。
+
+另一个实验在 DGX 收到首份 9B 计划、完成会话与答复校验之后，立刻启动必要的语言复核。规划与复核进程各自独立。这样可以利用把计划传回网页、读取状态和发回复核请求的时间。下例在规划侧受信任的父进程运行，调用者负责检查已登记的模型和目录摘要，使用与 `exercise` 对应的独占管道。
+
+```python
+from ldm.mentor.keep_overlap import after_plan
+
+service._validate(packet, pinned_session_key, lamp_sets=True)
+checked = service.unpack(packet, planner(packet))
+with after_plan(packet, checked, send_start, finish_and_read) as review:
+    send_plan_to_plugin(checked)
+    query = receive_review_or_end()
+    if query is not None:
+        if review is None:
+            raise ValueError("unexpected_review")
+        send_review_to_plugin(review(query))
+```
+
+`service` 指 `home_base_room_service`。上面三个与插件通信的函数由隔离驱动提供。适配器只在首份计划完整指定一盏灯开关、另一盏保持时启动独立复核。无论是否启动，原计划都原样交给插件。复核进程只收到原话与编号，稍后才用当前请求和采样绑定结果。退出上下文后，确认请求重新走原 9B，不能再触发预先复核。保留 5 秒样本时限和 2 秒签名时限。
+
+比较时用同一个受信任的父进程和同一套模型重新测串行组。分别检查同一句原话的计划、复核结果、发包数和最终读数。将任一组未执行的样本计入应操作总数，只在双方都成功的子集报告配对提速。不要把跨机测试的计时直接当作办公室局域网的响应时间。
+
 #### 比较双灯复核的输出长度
 
 将下列两个只读复核包放在不同的私有目录。它们只用于以上隔离演练。短格式有漏答，不能用它替换默认复核或员工服务。

@@ -50,6 +50,7 @@ def build(
     stability_study=False,
     state_study=False,
     keep_review=False,
+    overlap_keep_review=False,
     compact_keep_review=False,
     intent_keep_review=False,
     contrast_keep_review=False,
@@ -71,6 +72,7 @@ def build(
         stability_study,
         state_study,
         keep_review,
+        overlap_keep_review,
         compact_keep_review,
         intent_keep_review,
         contrast_keep_review,
@@ -122,9 +124,18 @@ def build(
         if set(prompts) != {"ORDER_PROMPT", "SPEECH"}:
             raise ValueError("invalid_intent_study")
         changes["SPEECH"] = prompts["SPEECH"]
-    if keep_review or compact_keep_review or intent_keep_review or contrast_keep_review:
+    if (
+        keep_review
+        or overlap_keep_review
+        or compact_keep_review
+        or intent_keep_review
+        or contrast_keep_review
+    ):
         files["__main__.py"] = ENTRY.replace(b"mentor.native_power", b"mentor.keep_review")
         files["mentor/keep_review.py"] = (base / "keep_review.py").read_text(encoding="utf8").encode()
+    if overlap_keep_review:
+        files["__main__.py"] = ENTRY.replace(b"mentor.native_power", b"mentor.keep_overlap")
+        files["mentor/keep_overlap.py"] = (base / "keep_overlap.py").read_text(encoding="utf8").encode()
     if compact_keep_review:
         files["mentor/compact_pair.py"] = (base / "compact_pair.py").read_text(encoding="utf8").encode()
     context_preview = office_context_preview or office_overlap_preview or office_extent_preview
@@ -307,6 +318,11 @@ if __name__ == "__main__":
         "--compact-keep-review",
         action="store_true",
         help="Compare explicit short per-lamp labels in the isolated power-and-preservation worker",
+    )
+    study.add_argument(
+        "--overlap-keep-review",
+        action="store_true",
+        help="Overlap text-only local pair checks with the initial room planner in an isolated trial",
     )
     study.add_argument(
         "--keep-review",
