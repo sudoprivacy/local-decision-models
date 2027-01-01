@@ -34,6 +34,8 @@ def _field(pt, channel):
 class Bench(MockGateway):
     """Use the released lamp mock. Add only a calibrated position and bounded dry contacts."""
 
+    positions = (25, 50)
+
     def respond(self, request):
         if request.get("method") != "gateway_set.prop":
             return super().respond(request)
@@ -44,12 +46,22 @@ class Bench(MockGateway):
         (node,) = (n for n in self.nodes if n["id"] == item["id"])
         if node["pt"] == 3:
             return super().respond(request)
+        if node["pt"] == 6 and "action" in item:
+            assert set(item) == {"id", "nt", "action"} and item["nt"] == 2
+            assert item["action"] == {"motorAdjust": {"type": "pause"}}
+            with self.lock:
+                assert self.online and node["o"] and node["params"]["rs"] == 1
+                # A synthetic drive stops where it is. Real firmware feedback
+                # still requires separate validation on a physical device.
+                node["params"]["tp"] = node["params"]["cp"]
+                self.mock_commands_sent += 1
+            return {"id": request["id"], "result": "ok"}
         (key,) = item["set"]
         value = item["set"][key]
         with self.lock:
             assert self.online and node["o"] and item["nt"] == 2 and key in node["params"]
             if node["pt"] == 6:
-                assert key == "tp" and type(value) is int and value in (25, 50)
+                assert key == "tp" and type(value) is int and value in self.positions
                 node["params"]["cp"] = value
             else:
                 assert node["pt"] in (7, 13) and type(value) is bool
@@ -60,20 +72,23 @@ class Bench(MockGateway):
 
 
 @contextmanager
-def room(suite, *, scene_count=2):
+def room(suite, *, scene_count=2, positions=(25, 50)):
     with TemporaryDirectory() as local, patch.dict(os.environ, {"LOCALAPPDATA": local}):
-        with _isolated(suite, Path(local), scene_count=scene_count) as bench:
+        with _isolated(suite, Path(local), scene_count=scene_count, positions=positions) as bench:
             yield bench
 
 
 @contextmanager
-def _isolated(suite, tmp_path, *, scene_count=2):
+def _isolated(suite, tmp_path, *, scene_count=2, positions=(25, 50)):
     doc, opts, pairs = suite
     key = tmp_path / "test.key"
     key.write_text("loopback-test-only")
     actor = dict(actor="test-user", thread="test-thread")
     with ExitStack() as stack:
         gateway = stack.enter_context(Bench())
+        assert isinstance(positions, tuple) and all(type(p) is int and 0 <= p <= 100 for p in positions)
+        assert {25, 50} <= set(positions) and len(set(positions)) == len(positions)
+        gateway.positions = positions
         connect = socket.socket.connect
 
         def local_only(sock, address):
@@ -132,7 +147,7 @@ def _isolated(suite, tmp_path, *, scene_count=2):
             channel_control=True,
             curtain_control=True,
             room_batch_contacts=channels,
-            curtain_positions=[25, 50],
+            curtain_positions=list(positions),
             status=dict(host=gateway.address[0], port=gateway.address[1], service_key=key.read_text()),
             registered_scenes=[],
         )
@@ -144,6 +159,11 @@ def _isolated(suite, tmp_path, *, scene_count=2):
 
         def snapshot():
             return {n["id"]: n["params"] for n in gateway.reader().query("gateway_get.node")}
+
+        def pause(label, request_id):
+            item = dict(id=labels[label], nt=2, action={"motorAdjust": {"type": "pause"}})
+            sent = dict(id=request_id, method="gateway_set.prop", nodes=[item])
+            return sent, exchange(*gateway.address, sent)
 
         def change(changes):
             if changes:
@@ -190,6 +210,7 @@ def _isolated(suite, tmp_path, *, scene_count=2):
 
         yield SimpleNamespace(
             gw=gateway,
+            registration=registration,
             read=read,
             select=select,
             policy=policy,
@@ -197,6 +218,7 @@ def _isolated(suite, tmp_path, *, scene_count=2):
             labels=labels,
             lights=lights,
             change=change,
+            pause=pause,
             restore=restore,
         )
 

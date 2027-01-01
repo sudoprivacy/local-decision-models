@@ -44,7 +44,7 @@ class Projection:
         return tuple(g for g in self.goals if g.before != g.value)
 
 
-def _grounded(source, text, plan, registered_names):
+def _grounded(source, text, plan, registered_names, *, kinds=("lamp",)):
     """An unlisted name must never make a named goal cover the rest of a group."""
     registry = service._registered_names(source) if registered_names else None
     record, reverse = service._view(source, text, registry)
@@ -55,7 +55,7 @@ def _grounded(source, text, plan, registered_names):
     specified = {g["device"] for g in plan["steps"]} | set(plan["preserve"])
     if not (
         1 <= len(refs) <= 2
-        and all(d.kind == "lamp" for d in refs)
+        and all(d.kind in kinds for d in refs)
         and {reverse.get(d.name, d.name) for d in refs} == specified
     ):
         return False

@@ -470,3 +470,213 @@ def test_numbered_family_native_members_with_synthetic_score(suite, tmp_path, ex
             assert count(data.read()) == review.Review(path, 2, 0)
             data.restore(before)
             assert data.snapshot() == before
+
+
+def _pair_advice(opts, text, steps):
+    request = service.packet(opts["kit_pin"], opts["catalog_pin"], text, **FLAGS)
+    plan = dict(
+        schema="home.turn.experiment.v1",
+        mode="advice",
+        route="write",
+        executed=False,
+        request_binding="c" * 64,
+        inference_ms=5,
+        preserve=[],
+        steps=steps,
+    )
+    answer = dict(
+        schema=request["schema"],
+        plan=plan,
+        cloud=False,
+        scheduled=False,
+        planner_ms=7,
+        batches=1,
+        scope_batches=0,
+        binding=service.wire.digest([request, plan, 7, 1, 0]),
+    )
+    return request, answer, text
+
+
+@pytest.mark.parametrize(
+    "fault",
+    ["normal", "thread", "duplicate", "position", "lamp", "moving", "pause", "scene", "second_curtain"],
+)
+def test_native_curtain_review_is_all_or_none(site, suite, fault):
+    import home_base_site_review as review
+
+    _, opts, _ = suite
+    steps = [dict(device="台灯", operation="off"), dict(device="遮光帘", operation="position", value=50)]
+    text = "关闭台灯，把遮光帘调到50%"
+    sample = site.read()
+    original = site.snapshot()
+    registry = deepcopy(site.registration)
+    policy = deepcopy(site.policy)
+    if fault == "thread":
+        registry["thread"] = "different"
+    if fault == "duplicate":
+        registry["read_nodes"][-1]["node_id"] = registry["read_nodes"][0]["node_id"]
+    if fault == "position":
+        policy["curtain_positions"] = [25]
+    if fault == "lamp":
+        policy["room_named_lamp_control"] = False
+    if fault == "moving":
+        next(d for d in sample["devices"] if d["product_type"] == 6)["state"]["target_position_percent"] = 75
+    if fault == "pause":
+        text = "遮光帘停一下"
+        steps = [dict(device="遮光帘", operation="halt")]
+    if fault == "scene":
+        text = policy["registered_scenes"][0]["name"] + "，" + text
+    if fault == "second_curtain":
+        row = next(d for d in sample["devices"] if d["product_type"] == 6)
+        sample["devices"].append(dict(row, label="窗帘2", display_name="新帘"))
+    pair = _pair_advice(opts, text, steps)
+
+    def check(reg):
+        return review.review(
+            *pair,
+            sample,
+            native=scene,
+            policy=policy,
+            scene_revision=planner.catalog(policy)["revision"],
+            pro_curtain_registration=reg,
+            now=datetime.now(UTC),
+            **{k: v for k, v in opts.items() if k not in FLAGS},
+        )
+
+    if fault == "normal":
+        assert check(None) == review.Review("unsupported")
+        assert check(registry) == review.Review("lamp_curtain", 2, 2)
+    elif fault in ("pause", "moving"):
+        assert check(registry) == review.Review("unsupported_pause" if fault == "pause" else "unsupported")
+    else:
+        with pytest.raises(ValueError):
+            check(registry)
+    assert site.gw.mock_commands_sent == 0 and site.snapshot() == original
+
+
+@pytest.mark.parametrize(
+    "fault,writes,outcome",
+    [
+        ("none", 2, "verified"),
+        ("first_ack", 1, "requires_review"),
+        ("second_ack", 2, "requires_review"),
+        ("vote", 0, "held"),
+        ("different_device", 2, "readback_mismatch"),
+    ],
+)
+def test_independent_registered_pair_runner(site, suite, fault, writes, outcome):
+    # This is a separate registered recipe. A free-form pair never grants it approval.
+    initial = site.snapshot()
+    existing = site.policy["registered_scenes"][0]
+    recipe = dict(
+        id=existing["id"],
+        name=existing["name"],
+        steps=[dict(targets="named_lamps", goals={"色温灯2": False}), dict(targets="room_curtains", goal=50)],
+    )
+    rev = planner.prepare(recipe, site.registration, site.policy, site.read())["revision"]
+    existing.update(recipe, revision=rev)
+    raw = existing["name"]
+    sample = site.read()
+    # An archived turn bound to the old directory must not invoke the new recipe.
+    with pytest.raises(ValueError, match="different_scene_directory"):
+        site.select(13, sample)
+    nomination = dict(
+        target="scene",
+        action="run_scene",
+        scene_id=existing["id"],
+        revision=planner.catalog(site.policy)["revision"],
+    )
+    offer, selection = scene.offer_and_frame(site.policy, sample, nomination)
+    assert offer["targets"] == 2 and len(selection.frame["steps"]) == 2
+
+    def vote(frame):
+        advice = _synthetic_votes(frame)
+        if fault == "vote":
+            advice["steps"][1]["goal"] = 25
+        return advice
+
+    def write(child, snapshot, member, decision):
+        assert decision["target"] == member["label"]
+        receipt = bench._mock_write(site, child, member)
+        if (fault, site.gw.mock_commands_sent) in (("first_ack", 1), ("second_ack", 2)):
+            receipt["gateway_ack"] = None
+        if fault == "different_device" and site.gw.mock_commands_sent == 2:
+            site.change({site.labels["色温灯4"]: {"l": 46}})
+        return receipt
+
+    def fresh(snap):
+        age = datetime.now(UTC) - datetime.fromisoformat(snap["observed_at"])
+        return 0 <= age.total_seconds() <= 5
+
+    def replay():
+        return scene.run(
+            site.policy,
+            "synthetic-pair",
+            offer,
+            raw=raw,
+            read=site.read,
+            fresh=fresh,
+            score=vote,
+            write=write,
+            selection=selection,
+        )
+
+    result = replay()
+    assert result["status"] == outcome and result["complete"] is (outcome == "verified")
+    assert result["verified_writes"] == writes - int(fault in ("first_ack", "second_ack"))
+    sent = site.gw.mock_commands_sent
+    assert sent == writes + int(fault == "different_device")
+    assert replay() == result and site.gw.mock_commands_sent == sent
+    expected = deepcopy(initial)
+    if writes:
+        expected[site.labels["色温灯2"]]["p"] = False
+    if writes == 2:
+        expected[site.labels["窗帘1"]].update(cp=50, tp=50)
+    if fault == "different_device":
+        expected[site.labels["色温灯4"]]["l"] = 46
+    assert site.snapshot() == expected
+    site.restore(initial)
+
+
+@pytest.mark.parametrize("start,goal", [(25, 50), (50, 25)])
+def test_synthetic_pause_wire_separate_from_position_interface(site, suite, start, goal):
+    import time
+
+    import home_base_curtain_session as curtains
+
+    opts = suite[1]
+    raw = "遮光帘停一下"
+    pair = _pair_advice(opts, raw, [dict(device="遮光帘", operation="halt")])
+    original = site.snapshot()
+    with site.gw.lock:
+        (drive,) = (node for node in site.gw.nodes if node["pt"] == 6)
+        drive["params"].update(cp=start, tp=goal)
+    before = site.read()
+    p = curtains.project(*pair, before, now=datetime.now(UTC), pro_lan=True, **opts)
+    assert not p.goals and p.pause.label == "窗帘1"
+    with pytest.raises(ValueError, match="no_position_proposal"):
+        curtains.prepare(
+            p, planner=planner, registration=site.registration, policy=site.policy, observation=before
+        )
+    assert site.gw.mock_commands_sent == 0
+    time.sleep(0.01)
+    sent, ack = site.pause(p.pause.label, 61)
+    first = site.read()
+    time.sleep(0.26)
+    second = site.read()
+    assert (
+        curtains.audit_pause(
+            p.pause,
+            registration=site.registration,
+            expected_id=61,
+            sent=sent,
+            ack=ack,
+            before=before,
+            first=first,
+            second=second,
+            now=datetime.now(UTC),
+        )
+        == "stationary_before_target"
+    )
+    assert site.gw.mock_commands_sent == 1
+    site.restore(original)

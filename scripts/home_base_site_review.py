@@ -8,6 +8,7 @@ The result is deliberately incapable of carrying commands, handles or a grant.
 from dataclasses import dataclass
 
 import home_base_collective_session as collective
+import home_base_curtain_session as curtains
 import home_base_lamp_session as lamps
 import home_base_office_room as office
 
@@ -55,6 +56,7 @@ def review(
     room,
     now,
     selected_families=False,
+    pro_curtain_registration=None,
 ):
     """Replay only. Never sign, call a model, open a ledger, submit or retry.
 
@@ -86,6 +88,27 @@ def review(
         **opts,
     )
     if nomination is None:
+        if pro_curtain_registration is not None and any(
+            step["operation"] in ("position", "fully_open", "fully_closed", "halt") for step in plan["steps"]
+        ):
+            if planner.device_scope_issue(directory, text, dict(action="position")):
+                raise ValueError("unrepresented_scene")
+            proposal = curtains.project(*args, **opts, pro_lan=True)
+            if proposal.pause is not None:
+                return Review("unsupported_pause")
+            if not proposal.goals:
+                return Review("unsupported")
+            if len(proposal.goals) == 2:
+                _power_inventory(batch, policy, observation)
+            curtains.prepare(
+                proposal,
+                planner=planner,
+                registration=pro_curtain_registration,
+                policy=policy,
+                observation=observation,
+            )
+            path = "lamp_curtain" if len(proposal.goals) == 2 else "curtain"
+            return Review(path, len(proposal.goals), len(proposal.changes))
         proposal = lamps.project(*args, **opts)
         if not proposal.goals or any(g.field != "power" for g in proposal.goals):
             return Review("unsupported")

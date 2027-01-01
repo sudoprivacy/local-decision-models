@@ -280,9 +280,17 @@ answer = home_base_read_session.select_fresh(
 
 1. 请求前独立固定经过核验的模型包摘要、能力目录摘要和场景目录版本。使用启用了登记名、灯组和房间选项的会话。保留每条原始请求的随机编号，并将输入和答复逐条配对。
 2. 在现场加载原生 `room_scene` 模块及当前员工绑定。独立读取同一房间，使用现场当前 UTC 时间检查样本，最长允许 5 秒。调用 `review(request, answer, text, observation, native=room_scene, policy=binding, scene_revision=revision, source=private_catalog_path, catalog_pin=catalog_digest, kit_pin=kit_digest, room=room_name, now=now)`。任何异常都要停止这次复核。
-3. 只有 `named_power`、`numbered_power`、`all_power` 和 `scene` 有目标数。场景逐项比较登记配方和读数，尚需独立完成成员评分。其他写入返回 `unsupported`，不能解释成已经到位。`mentor` 只表示建议转交。现场复核不签名、不创建预约、不发送设备指令，也不证明员工网页已经部署该模型。
+3. 默认只有 `named_power`、`numbered_power`、`all_power` 和 `scene` 有目标数。显式启用灯组或窗帘复核后，还会出现 `selected_power`、`curtain` 和 `lamp_curtain`。场景逐项比较登记配方和读数，尚需独立完成成员评分。`unsupported` 和 `unsupported_pause` 均不能解释成已经到位。`mentor` 只表示建议转交。现场复核不签名、不创建预约、不发送设备指令，也不证明员工网页已经部署该模型。
 
 完整计划是否正确、现场复核是否匹配、网页是否实际执行并复读，分别计数。一次诊断结束后另取新样本核对设备状态，不能拿同一份缓存作为独立结果。
+
+#### 易来 Pro 窗帘与单灯组合
+
+仅在离线复核已确认使用易来 Pro 局域网协议的目录时，向上面的 `review` 传入 `pro_curtain_registration`。使用独立核对过的本地登记，其中包括员工、对话、网关、房间、主灯与读取节点。模型答复和浏览器不能提供这份登记。回放结束后不保存设备标识。此选项默认关闭。
+
+- `home_base_curtain_session.project` 接受点名一幅窗帘的位置请求，也可同时指定一盏灯的开关。保留已到位的成员，单独统计需要改变的成员。目标位置必须由模型给出并与原话一致。全开和全合仅在显式选择该协议时按 [易来官方实现](https://github.com/Yeelight/ha_yeelight_pro/blob/002f8839b49bba8807c4215fc6a142ce5098d1b1/custom_components/yeelight_pro/cover.py#L198-L204) 换算为 100% 和 0%。[当前与目标位置](https://github.com/Yeelight/ha_yeelight_pro/blob/002f8839b49bba8807c4215fc6a142ce5098d1b1/custom_components/yeelight_pro/projector/cover.py#L155-L187) 分别对应 `cp` 和 `tp`。协议约定不能证明现场安装方向，读数与约定相反时停止复核。
+- `prepare` 只借用原插件检查成员。原插件按整屋选择窗帘，所以房间里必须恰好有一幅，且设备在线、已校准、读数静止、目标位置已登记。核对插件返回的每个目标及初态。任一项不符，整组停下。不会把自由指令登记成场景，也不会调用已有场景替它执行。
+- 暂停在[官方局域网接口](https://github.com/Yeelight/ha_yeelight_pro/blob/002f8839b49bba8807c4215fc6a142ce5098d1b1/custom_components/yeelight_pro/core/lan_control.py#L58-L75) 是独立动作。原位置接口没有这个动作。`audit_pause` 只核对已采集的模拟报文和读数，要求指令与回执编号一致、原位置和原目标不同、两次新读数停在到达旧目标之前、其余状态一致。两次复读至少相隔 250 毫秒，全部读数在 5 秒内。这是保守的离线判据，固件若仍保留原目标就不能据此确认。到达旧目标、单次静止、缺少确认或重用一份快照也不能算暂停通过。
 
 单独运行 `tests/office_collective_native.py` 需要原版现场程序和员工插件的干净检出，版本分别为 `7fa1e7d8` 和 `fd3cab84`。使用装有插件依赖和 pytest 的 Python。设置 `LDM_FIELD_ROOT`、`LDM_PLUGIN_ROOT`、`LDM_ROOM_KIT_SHA256` 和下列三个仓库外文件的路径，每个文件另设同名加 `_SHA256` 的摘要。只使用 R966 的合成房间和冻结顺序。
 
