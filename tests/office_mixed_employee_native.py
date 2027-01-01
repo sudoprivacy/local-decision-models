@@ -73,7 +73,7 @@ def planner(tmp_path, value, *, utterance=None, level="射灯", switch="筒灯",
 @pytest.fixture(scope="module")
 def candidate(tmp_path_factory):
     data = Path(os.environ["LDM_MIXED_PLUGIN_ZIP"]).read_bytes()
-    if service.sha(data) != "ad9c30c485da7654664fbb798df8326f96f4e23f913d7e1305633e25317335bb":
+    if service.sha(data) != "3bb28df56571b9d9ab90e4c29eab518a57b4776f57e8fb1de478f5017cb778a9":
         raise ValueError("unexpected_mixed_plugin")
     root = tmp_path_factory.mktemp("release")
     with ZipFile(BytesIO(data)) as bundle:
@@ -282,8 +282,9 @@ def test_employee_pair(lamp_group, monkeypatch, tmp_path, mode, candidate):
         ("射灯", "preserve", False),
     ],
 )
+@pytest.mark.parametrize("action", ["dim", "clarify"])
 def test_matrix_requires_the_whole_request(
-    lamp_group, monkeypatch, tmp_path, candidate, other, operation, third
+    lamp_group, monkeypatch, tmp_path, candidate, other, operation, third, action
 ):
     """Same partial room vote in both cases. No partial dimming on a wider request."""
     from office_mixed_probe_native import measure
@@ -301,6 +302,10 @@ def test_matrix_requires_the_whole_request(
         if name == "scene.catalog":
             return dict(header, action="delegate", scene_id=None, revision=body[0]["revision"])
         if name == "room.lamp_goals":
+            if action == "clarify":
+                return dict(
+                    header, target=nine_wire.LAMPS["筒灯"], action=action, observed_at=body[0]["observed_at"]
+                )
             return dict(
                 header,
                 target=nine_wire.LAMPS["筒灯"],
@@ -334,7 +339,9 @@ def test_matrix_requires_the_whole_request(
     assert outcome["commands"] == outcome["restore_commands"] == (0 if third else 1 if keep else 2)
     assert outcome["posts"] == ([] if third else ["pair", "plan"])
     if third:
-        assert "当前方案只覆盖一台设备" in outcome["answer"]
+        if action == "dim":
+            assert "当前方案只覆盖一台设备" in outcome["answer"]
+        assert outcome["answer"].strip() and not outcome["booking_handoff"]
         assert outcome["before"] == outcome["after"]
     else:
         assert outcome["after"][other] == (outcome["before"][other] if keep else [True, 85, 4000])
@@ -480,7 +487,7 @@ def exercise(lamp_group, monkeypatch, tmp_path, mode, candidate, *, measured=Non
         assert set(daily["targets"]) == set(nine_wire.LAMPS)
         path.with_name(native.DAILY_FILE).write_bytes(native.encode(daily))
         cfg = dict(
-            schema=mix.GUARDED_SCHEMA if matrix else mix.SCHEMA,
+            schema=mix.WHOLE_SCHEMA if matrix else mix.SCHEMA,
             daily=mix.digest(daily),
             mode="preview" if mode == "preview" else "review",
             kit=kit,

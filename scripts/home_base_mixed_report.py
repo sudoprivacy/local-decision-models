@@ -184,6 +184,100 @@ def summarize(cases, records):
     )
 
 
+def _named_vote(receipt):
+    """An unadorned single-target clarification, never permission to send."""
+    raw = receipt["traces"][1][3]
+    if raw.get("action") != "clarify" or raw.get("target") in (None, "clarify"):
+        return None
+    _require(set(raw) == {"mode", "model", "executed", "target", "action", "inference_ms", "observed_at"})
+    return raw["target"]
+
+
+def _prefix_match(old, new):
+    """Compare the actual observations and decisions, ignoring transport metadata."""
+    prior, current = old["traces"], new["traces"]
+    if len(prior) < 3 or len(current) < 3:
+        return False
+    return (
+        _same(prior[1][2][0]["devices"], current[1][2][0]["devices"])
+        and _same(prior[2][3]["evidence"], current[2][3]["evidence"])
+        and _named_vote(old) == _named_vote(new)
+    )
+
+
+def compare_replay(cases, records, earlier_cases, earlier):
+    """Separate the replayed prefix from new inputs, rejecting duplicate or incomplete trials."""
+    split = len(earlier_cases)
+    _require(0 < split <= len(cases) and _same(earlier_cases, cases[:split]))
+    _require(len(earlier) == split and len(records) == len(cases))
+    previous = summarize(earlier_cases, earlier)
+    overall = summarize(cases, records)
+    seen = set()
+    pins = set()
+    for archive in (earlier, records):
+        for r in archive.values():
+            for stage, _, req, _ in r["traces"]:
+                if stage == "scene.catalog":
+                    continue
+                if stage == "room.lamp_goals":
+                    token = req[0]["office_turn"]
+                else:
+                    token = req["request_id"]
+                _require(token not in seen)
+                seen.add(token)
+                if stage == "plan":
+                    binding = req["mixed_plan"]
+                    _require(binding["contract"] == GUARDED_SOURCE)
+                    pins.add((binding["kit"], binding["catalog"]))
+    _require(len(pins) <= 1)
+    shifts = Counter()
+    named = Counter()
+    for i, row in enumerate(cases):
+        key = f"record-{i}.private.json"
+        new = records[key]
+        completed = new["commands"] > 0
+        selection = _named_vote(new) if completed else None
+        kind = _kind(row)
+        if selection is not None:
+            _require(
+                selection
+                in [nine_wire.LAMPS[step["device"]] for step in new["traces"][3][3]["evidence"]["steps"]]
+            )
+            named["replayed" if i < split else "new"] += 1
+        if i >= split:
+            continue
+        old = earlier[key]
+        if kind == "control":
+            shifts["no_write_controls"] += 1
+        elif old["commands"]:
+            shifts["retained" if completed else "lost"] += 1
+        elif not completed:
+            shifts["still_stopped"] += 1
+        elif selection is not None and len(old["traces"]) == 3 and _prefix_match(old, new):
+            shifts["same_named_vote_and_pair"] += 1
+        else:
+            shifts["other_gain"] += 1
+
+    def subset(start, end):
+        if start == end:
+            return None
+        rows = {
+            f"record-{i - start}.private.json": records[f"record-{i}.private.json"] | dict(index=i - start)
+            for i in range(start, end)
+        }
+        return summarize(cases[start:end], rows)
+
+    return dict(
+        schema="home.synthetic.employee-replay.v1",
+        previous=previous,
+        replayed=subset(0, split),
+        new=subset(split, len(cases)),
+        overall=overall,
+        transitions=shifts,
+        completed_after_named_clarification=named,
+    )
+
+
 def _pinned(path, pin):
     raw = path.read_bytes()
     _require(sha256(raw).hexdigest() == pin)
@@ -195,12 +289,22 @@ def main():
     for name in ("cases", "records"):
         parser.add_argument("--" + name, type=Path, required=True)
         parser.add_argument("--" + name + "-sha256", required=True)
+    parser.add_argument("--earlier-cases", type=Path)
+    parser.add_argument("--earlier-cases-sha256")
+    parser.add_argument("--earlier-records", type=Path)
+    parser.add_argument("--earlier-records-sha256")
     args = parser.parse_args()
+    prior = (args.earlier_cases, args.earlier_cases_sha256, args.earlier_records, args.earlier_records_sha256)
+    if any(v is not None for v in prior) and not all(prior):
+        parser.error("Supply both earlier files and both digests together")
     try:
-        metrics = summarize(
-            _pinned(args.cases, args.cases_sha256), _pinned(args.records, args.records_sha256)
-        )
-    except (ValueError, KeyError, TypeError, IndexError, OSError, OverflowError):
+        cases = _pinned(args.cases, args.cases_sha256)
+        records = _pinned(args.records, args.records_sha256)
+        if args.earlier_cases:
+            metrics = compare_replay(cases, records, _pinned(*prior[:2]), _pinned(*prior[2:]))
+        else:
+            metrics = summarize(cases, records)
+    except (ValueError, KeyError, TypeError, IndexError, OSError, OverflowError, AttributeError):
         parser.error("Invalid private synthetic assessment files or receipt mismatch")
     print(json.dumps(metrics, sort_keys=True, allow_nan=False))
 

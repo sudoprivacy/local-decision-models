@@ -270,3 +270,82 @@ def test_cli_accepts_pinned_aggregates_only(joined, tmp_path, monkeypatch, capsy
         report.main()
     err = capsys.readouterr()
     assert err.out == "" and TEXT not in err.err and "test-turn" not in err.err
+
+
+@pytest.fixture
+def transition(joined):
+    report, cases, candidate, _ = guarded(joined, keep=True)
+    candidate["traces"][1][3]["target"] = nine_wire.LAMPS["射灯"]
+    baseline = deepcopy(candidate)
+    baseline.update(
+        commands=0, restore_commands=0, after=deepcopy(baseline["before"]), posts=["pair"], answer="停止"
+    )
+    baseline["traces"].pop()
+    for leg in baseline["traces"][:2]:
+        leg[2][0]["office_turn"] = "earlier"
+    _, _, q, a = baseline["traces"][2]
+    q["request_id"] = a["request_id"] = "old-pair"
+    a["binding"] = native_power._binding(q)
+    ctrl = deepcopy(baseline)
+    ctrl.update(index=1, posts=[], traces=ctrl["traces"][:2])
+    for leg in ctrl["traces"]:
+        leg[2][0]["office_turn"] = "control"
+        leg[2][1] = cases[1][0]
+    return report, cases, {KEY: candidate, "record-1.private.json": ctrl}, {KEY: baseline}
+
+
+def test_replay_separates_new_inputs_from_matching_primary_and_pair(transition):
+    report, cases, records, earlier = transition
+    out = report.compare_replay(cases, records, cases[:1], earlier)
+    assert out["transitions"] == {"same_named_vote_and_pair": 1}
+    assert out["completed_after_named_clarification"] == {"replayed": 1}
+    assert out["previous"]["simulated_changes"] == out["new"]["simulated_changes"] == 0
+    assert out["replayed"]["simulated_changes"] == out["overall"]["simulated_restores"] == 1
+    assert "射灯" not in json.dumps(out, ensure_ascii=False)
+
+
+@pytest.mark.parametrize("fault", ["target", "opinion", "observation", "planned"])
+def test_replay_does_not_credit_a_changed_decision_to_the_plugin(transition, fault):
+    report, cases, records, earlier = transition
+    traces = earlier[KEY]["traces"]
+    if fault == "target":
+        traces[1][3]["target"] = "clarify"
+    elif fault == "opinion":
+        traces[2][3]["evidence"] = dict(source="independent_pair", reason="incomplete")
+    elif fault == "observation":
+        traces[1][2][0]["devices"][-1]["online"] = False
+    else:
+        traces.append(deepcopy(records[KEY]["traces"][-1]))
+        q, a = traces[-1][2:]
+        q["request_id"] = a["request_id"] = "earlier-plan"
+        a["binding"] = native_power._binding(q)
+        earlier[KEY]["posts"].append("plan")
+    result = report.compare_replay(cases, records, cases[:1], earlier)
+    assert result["transitions"] == {"other_gain": 1}
+
+
+@pytest.mark.parametrize("fault", ["missing", "changed", "reused", "wrong_lamp", "metadata", "mixed_kits"])
+def test_replay_rejects_inconsistent_trials(transition, fault):
+    report, cases, records, earlier = transition
+    prior = deepcopy(cases[:1])
+    if fault == "missing":
+        del records["record-1.private.json"]
+    elif fault == "changed":
+        prior[0][2] += 1
+    elif fault == "reused":
+        for leg in earlier[KEY]["traces"][:2]:
+            leg[2][0]["office_turn"] = "test-turn"
+    elif fault == "wrong_lamp":
+        records[KEY]["traces"][1][3]["target"] = nine_wire.LAMPS["筒灯"]
+    elif fault == "metadata":
+        records[KEY]["traces"][1][3]["power_confirmation_required"] = True
+    else:
+        plan = deepcopy(records[KEY]["traces"][-1])
+        q, a = plan[2:]
+        q["request_id"] = a["request_id"] = "earlier-plan"
+        q["mixed_plan"]["kit"] = "9" * 64
+        a["binding"] = native_power._binding(q)
+        earlier[KEY]["posts"].append("plan")
+        earlier[KEY]["traces"].append(plan)
+    with pytest.raises(ValueError):
+        report.compare_replay(cases, records, prior, earlier)
