@@ -15,7 +15,7 @@ from . import (
 )
 
 
-def begin(text, pool, *, complete=local_teacher._complete):
+def begin(text, pool, *, complete=local_teacher._complete, ordinary=None):
     """Start the shared prerequisite first. No model can see another answer or the plan."""
     names = tuple(nine_wire.LAMPS)
     first, inventory, timing = pair_correction.questions(text, names)
@@ -25,17 +25,19 @@ def begin(text, pool, *, complete=local_teacher._complete):
         answer = complete(*first)
         proposal = pair_correction.parse(text, names, answer)
         category = json.loads(answer, object_pairs_hook=local_teacher.unique)["性质"]
-        return category == "明确更正", answer, proposal
+        return category, answer, proposal
 
     def ask(prompt, source, schema, limit):
-        # Only the scope question depends on the edit classification.
-        if prompt == pair_coverage.PROMPT and classification.result()[0]:
+        # The ordinary wording is optional and must never influence the edit vote.
+        if prompt == pair_coverage.PROMPT and classification.result()[0] == "明确更正":
             return contrast(prompt, source, schema, limit)
+        if ordinary and prompt in ordinary and classification.result()[0] == "普通或不明":
+            prompt += ordinary[prompt]
         return complete(prompt, source, schema, limit)
 
     def blind():
-        corrected, original, proposal = classification.result()
-        if not corrected:
+        category, original, proposal = classification.result()
+        if category != "明确更正":
             return power_review.power_check(text, names, complete)
         with ThreadPoolExecutor(max_workers=1) as checks:
             devices = checks.submit(complete, *inventory)

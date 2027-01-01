@@ -82,6 +82,7 @@ def build(
     mention_keep_review=False,
     correction_keep_review=False,
     overlap_correction_keep_review=False,
+    ordinary_keep_review=False,
     office_preview=False,
     preview_state_study=False,
     preview_level_study=False,
@@ -109,6 +110,7 @@ def build(
         mention_keep_review,
         correction_keep_review,
         overlap_correction_keep_review,
+        ordinary_keep_review,
         office_preview,
         preview_state_study,
         preview_level_study,
@@ -124,6 +126,8 @@ def build(
     )
     if sum(variants) > 1:
         raise ValueError("multiple_studies")
+    if ordinary_keep_review:
+        overlap_correction_keep_review = True
     if overlap_correction_keep_review:
         correction_keep_review = True
         overlap_keep_review = True
@@ -179,6 +183,9 @@ def build(
             files["__main__.py"] = ENTRY.replace(b"mentor.native_power", b"mentor.keep_correction_overlap")
             module = base / "keep_correction_overlap.py"
             files["mentor/keep_correction_overlap.py"] = module.read_text(encoding="utf8").encode()
+        if ordinary_keep_review:
+            files["__main__.py"] = ENTRY.replace(b"mentor.native_power", b"mentor.keep_ordinary")
+            files["mentor/keep_ordinary.py"] = (base / "keep_ordinary.py").read_text(encoding="utf8").encode()
         for module in ("__init__", "home_base"):
             files[f"ldm/{module}.py"] = (base.parent / f"{module}.py").read_text(encoding="utf8").encode()
     if compact_keep_review:
@@ -361,6 +368,11 @@ if __name__ == "__main__":
         "--office-room-preview",
         metavar="ROOM_KIT_SHA256",
         help="Preview complete synthetic room plans through a pinned same-user local worker",
+    )
+    study.add_argument(
+        "--ordinary-keep-review",
+        action="store_true",
+        help="Compare preservation and purpose wording for ordinary two-lamp requests",
     )
     study.add_argument(
         "--overlap-correction-keep-review",
