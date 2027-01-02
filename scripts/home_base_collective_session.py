@@ -67,7 +67,14 @@ def _family_group(layout, doc, text, steps, catalog, selected_families):
     # separate explicit-subset format tied to the entire lamp inventory.
     if not selected_families or not all(name.endswith(family.alias) for name in names):
         return None
-    inventory = sorted((label, name) for name, (label, pt, _) in catalog.items() if pt == 3)
+    return selected_group(names, [(label, name) for name, (label, pt, _) in catalog.items() if pt == 3])
+
+
+def selected_group(names, inventory):
+    """Encode an explicit subset in the native plugin's inventory-bound format."""
+    inventory = sorted(inventory)
+    if any(len(set(column)) != len(inventory) for column in zip(*inventory, strict=True)):
+        return None
     if not 2 <= len(names) < len(inventory) <= 13:
         return None
     bits = sum(1 << index for index, (_, name) in enumerate(inventory) if name in names)

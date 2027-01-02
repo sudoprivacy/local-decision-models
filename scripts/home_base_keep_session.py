@@ -1,4 +1,4 @@
-"""Join two room scores with independent opinions for a single named power change.
+"""Join two room scores with independent opinions for named lamp power changes.
 
 This experiment only produces advice. The caller owns the authenticated
 transports, fresh room observations, staff identity and execution policy.
@@ -27,12 +27,29 @@ def _exchange(call, request):
 
 
 class Turn:
-    def __init__(self, text, room, source, catalog_pin, kit_pin, planner, reviewer, *, room_options=False):
-        if type(room_options) is not bool:
+    def __init__(
+        self,
+        text,
+        room,
+        source,
+        catalog_pin,
+        kit_pin,
+        planner,
+        reviewer,
+        *,
+        room_options=False,
+        named_groups=False,
+    ):
+        if (
+            type(room_options) is not bool
+            or type(named_groups) is not bool
+            or (named_groups and not room_options)
+        ):
             raise ValueError("invalid_session_options")
         self.text, self.room = text, room
         self.source, self.catalog_pin, self.kit_pin = source, catalog_pin, kit_pin
         self._room_options = room_options
+        self._named_groups = named_groups
         self.planner, self.reviewer = planner, reviewer
         self.stage = "initial"
         self.opinion = None
@@ -111,23 +128,39 @@ class Turn:
             target=None,
             action="hold",
         )
-        if (
-            projection.status not in ("proposed", "already_at_goal")
-            or len(projection.goals) != 1
-            or len(projection.preserve) != 1
-        ):
+        if projection.status not in ("proposed", "already_at_goal"):
             return result
-        (change,) = projection.goals
-        (keep,) = projection.preserve
         names = {n for n in nine_wire.LAMPS if n in text}
+        goals = projection.goals
         if (
-            change.field != "power"
-            or type(change.value) is not bool
-            or names != {change.name, keep}
+            len(names) != 2
+            or names != {g.name for g in goals} | set(projection.preserve)
             or {n for n, *_ in projection.initial} != set(nine_wire.LAMPS)
             or {d["display_name"]: d["label"] for d in snap["devices"] if d["product_type"] == 3}
             != nine_wire.LAMPS
+            or any(g.field != "power" or type(g.value) is not bool for g in goals)
         ):
+            return result
+        if len(goals) == 1 and len(projection.preserve) == 1:
+            selection = dict(target=goals[0].label)
+        elif (
+            self._named_groups
+            and len(goals) == 2
+            and not projection.preserve
+            and goals[0].value is goals[1].value
+        ):
+            from home_base_collective_session import selected_group
+
+            group = selected_group(names, [(label, n) for n, label in nine_wire.LAMPS.items()])
+            if not group:
+                return result
+            selection = dict(
+                target="group",
+                group=group,
+                members=[g.label for g in goals],
+                room_model_format="scenes/lamp_goals",
+            )
+        else:
             return result
         if confirmation:
             if (
@@ -145,7 +178,7 @@ class Turn:
             if self._room_options:
                 self._sample_digest = service.sha(encoded(snap))
             self.stage = "pair"
-        return dict(result, target=change.label, action="turn_on" if change.value else "turn_off")
+        return dict(result, **selection, action="turn_on" if goals[0].value else "turn_off")
 
     def pair(self, request):
         """Return the original bound pair verdict. Keep the separate blind opinion private."""
@@ -165,6 +198,16 @@ class Turn:
         keep_review._request(query)
         reply = _exchange(self.reviewer, query)
         opinion = keep_review.checked(query, reply)
+        if len(self.projection.goals) == 2:
+            expected_goals = {
+                g.name: dict(op="on" if g.value else "off", value=None) for g in self.projection.goals
+            }
+            if reply["pair"]["evidence"].get("goals") == expected_goals:
+                # The plugin still compares both labels and requires its own
+                # group approval, new observation and a fresh full score.
+                self.review_id = request["request_id"]
+                self.stage = "confirm"
+            return reply["pair"]
         (change,) = self.projection.goals
         if opinion == keep_review.Opinion(change.name, change.value, self.projection.preserve[0]):
             self.opinion = opinion

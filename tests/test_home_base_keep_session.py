@@ -413,6 +413,81 @@ def test_never_pass_a_subset_as_one_power_answer(sample, fault):
     assert not reviews and turn.stage == "closed"
 
 
+@pytest.mark.parametrize("power", ["on", "off"])
+@pytest.mark.parametrize("fault", ["none", "opt_out", "mixed", "changed", "refuse", "wrong", "missing"])
+def test_named_group_never_falls_back_to_a_single(sample, monkeypatch, power, fault):
+    from home_base_keep_session import Turn
+    from test_mentor_keep_review import roles
+
+    old, obs, request, calls = full_room(sample)
+    plan = sample[3]
+    plan.update(steps=[dict(device=n, operation=power) for n in ("灯带1", "筒灯")], preserve=[])
+    if fault == "mixed":
+        plan["steps"][1]["operation"] = "off" if power == "on" else "on"
+    request["text"] = "灯带1和筒灯都" + ("打开" if power == "on" else "关闭")
+
+    original = native.pair_opinion
+
+    def pair(data):
+        reply = original(data)
+        if fault == "refuse":
+            reply["evidence"] = dict(source="independent_pair", reason="order")
+        elif fault == "wrong":
+            reply["evidence"] = roles(power, "preserve")
+        else:
+            reply["evidence"] = roles(power, power)
+        return reply
+
+    monkeypatch.setattr(native, "pair_opinion", pair)
+    turn = Turn(
+        request["text"],
+        old.room,
+        old.source,
+        old.catalog_pin,
+        old.kit_pin,
+        old.planner,
+        old.reviewer,
+        room_options=True,
+        named_groups=fault != "opt_out",
+    )
+    result = turn.score(turn.text, obs)
+    if fault in ("mixed", "opt_out"):
+        assert result["action"] == "hold" and result["target"] is None and turn.stage == "closed"
+        return
+    assert result["target"] == "group" and result["members"] == ["色温灯1", "色温灯2"]
+    assert result["action"] == "turn_" + power and result["executed"] is False
+    assert result["group"].startswith("选定灯具/") and result["group"].endswith("/3")
+    if fault != "missing":
+        turn.pair(request)
+    second = dict(obs, observed_at=datetime.now(UTC).isoformat())
+    if fault in ("refuse", "wrong", "missing"):
+        with pytest.raises(ValueError, match="invalid_review_order"):
+            turn.score(turn.text, second, confirmation=True)
+        assert len(calls) == 1
+    elif fault == "changed":
+        second = deepcopy(second)
+        state = second["devices"][0]["state"]
+        state["power"] = not state["power"]
+        with pytest.raises(ValueError, match="changed_confirmation"):
+            turn.score(turn.text, second, confirmation=True)
+    else:
+        assert turn.score(turn.text, second, confirmation=True) == dict(
+            result, observed_at=second["observed_at"]
+        )
+    assert turn.stage == "closed"
+
+
+def test_selected_group_needs_unique_inventory_and_full_coverage(sample):
+    from home_base_collective_session import selected_group
+
+    names = {"A", "B"}
+    lamps = [("1", "A"), ("2", "B"), ("3", "C")]
+    first = selected_group(names, lamps)
+    assert first and selected_group(names, lamps[::-1]) == first
+    for invalid in (lamps[:2], lamps[1:], lamps + [("1", "D")], lamps + [("4", "C")]):
+        assert selected_group(names, invalid) is None
+
+
 def test_deadline_source_pin_rejects_other_code(tmp_path):
     import office_keep_deadline as probe
 

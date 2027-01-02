@@ -192,7 +192,7 @@ def review_targets(payload, *, decide=None):
     return json.dumps(plan, ensure_ascii=False)
 
 
-def _decide_roles(payload, *, time_prompt=_TIME_PROMPT):
+def _decide_roles(payload, *, time_prompt=_TIME_PROMPT, complete=None):
     """Constrain the model to give each named device exactly one role."""
     targets, values = payload["targets"], payload["values"]
     text = payload["instruction"]
@@ -214,7 +214,8 @@ def _decide_roles(payload, *, time_prompt=_TIME_PROMPT):
         schema["required"] = [*timing_fields, *targets]
         schema["properties"] = {**timing_fields, **schema["properties"]}
     prompt = ROLE_PROMPT + time_prompt if timed else ROLE_PROMPT
-    answer = json.loads(_complete(prompt, text, schema, 100), object_pairs_hook=unique)
+    infer = _complete if complete is None else complete
+    answer = json.loads(infer(prompt, text, schema, 100), object_pairs_hook=unique)
     if type(answer) is not dict or set(answer) != set(schema["required"]):
         raise ValueError("unverified_timing" if timed else "invalid_roles")
     roles = {k: ROLES[answer[k]] for k in targets}

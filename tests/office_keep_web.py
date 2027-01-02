@@ -39,7 +39,7 @@ def snapshot(observed, handles):
     )
 
 
-def register(web, native, root, initial):
+def register(web, native, root, initial, *, groups=False):
     key = root / "fixture.key"
     key.write_bytes(b"test-only-scoring-key" * 3)
     reader = root / "reader.key"
@@ -64,6 +64,8 @@ def register(web, native, root, initial):
             dict(id="sample", name="下班离场", description="fixture", revision="a" * 64, steps=[])
         ],
     )
+    if groups:
+        policy["room_batch_control"] = True
     os.environ.update(
         LOCALAPPDATA=str(root), MOSSWORK_HOME=str(root), MOSSWORK_LAMP_BINDING=str(root / "binding.json")
     )
@@ -101,7 +103,7 @@ def register(web, native, root, initial):
     return policy
 
 
-def run(web, native, row, root, *, resident=None):
+def run(web, native, row, root, *, resident=None, group_review=None):
     text, message, handles = row["text"], row["message"], row["handles"]
     calls = []
     original_plan = native.plan
@@ -119,9 +121,12 @@ def run(web, native, row, root, *, resident=None):
             resident.prepare_intent()
         print('{"sample":true}', flush=True)
         current = json.loads(sys.stdin.buffer.readline())
-        assert current == row["before"]
+        if group_review is None:
+            assert current == row["before"]
         calls.append("sample")
         result = snapshot(current, handles)
+        if group_review is not None:
+            result["group_lamp_power"] = True
         if resident is not None:
             # Only four lamps are backed by the fixture gateway. Keep the
             # independently supplied non-lamp context in both observations.
@@ -129,7 +134,7 @@ def run(web, native, row, root, *, resident=None):
             result["devices"].extend(deepcopy(row.get("context_devices", [])))
         return result
 
-    policy = register(web, native, root, snapshot(row["before"], handles))
+    policy = register(web, native, root, snapshot(row["before"], handles), groups=group_review is not None)
 
     def score(stage, snap, raw):
         # Rehydrate the pinned model outputs only on the exact synthetic room.
@@ -235,8 +240,20 @@ def run(web, native, row, root, *, resident=None):
             replace(native, "plan", agreement)
         else:
             replace(native, "plan", released_plan)
+        if group_review is not None:
+            review_module = importlib.import_module("fixture_web_plugin.lamp_review")
+            replace(review_module, "get_config", lambda: {"configurable": {"__pregel_checkpointer": True}})
+            replace(review_module, "interrupt", group_review)
         middleware = web.LampTurn()
-        answer = middleware.wrap_model_call(request, unexpected).result[0].content
+        reply = middleware.wrap_model_call(request, unexpected).result[0]
+        answer = reply.content
+        if group_review is not None:
+            previous = list(calls)
+            second = middleware.wrap_model_call(request, unexpected).result[0]
+            assert previous == calls
+            return dict(
+                calls=calls, summary=answer, duplicate=second.content, metadata=reply.response_metadata
+            )
         receipt = json.loads(answer.rsplit("\n\n", 1)[1]) if "\n\n{" in answer else None
         if receipt:
             previous = list(calls)
