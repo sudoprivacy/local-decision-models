@@ -1,0 +1,54 @@
+from dataclasses import replace
+
+import home_base_content_review as audit
+import home_base_delegation_readout as intent
+import pytest
+
+from ldm import home_base as home
+
+ROOM = home.Room("起居室", (home.Device("甲灯", "lamp"), home.Device("乙灯", "lamp")))
+TEXT = "开甲灯，关乙灯"
+FRAME = audit.content.frames.identify(ROOM, TEXT)
+KEY = FRAME.binding
+PRED = audit.content.Prediction(KEY, "a" * 64, "pair", ("on", "off"))
+READ = audit.speech.edits.Reading(
+    KEY, "b" * 64, FRAME.names, "now", ("on", "off"), "both", None, ("on", "off")
+)
+
+
+def run(pred=PRED, *, text=TEXT, reading=READ, do=1.0, speech=1.0, opposed=1.0):
+    return audit.disposition(
+        ROOM,
+        text,
+        pred,
+        contract=PRED.contract,
+        reading=reading,
+        design=READ.design,
+        opinion=intent.Opinion(KEY, "c" * 64, do),
+        expected="c" * 64,
+        vote=audit.speech.Vote(KEY, "d" * 64, speech),
+        language="d" * 64,
+        specialist=audit.speech.Vote(KEY, "e" * 64, opposed),
+        specialist_contract="e" * 64,
+    )
+
+
+def test_report_only_the_first_objection():
+    assert run() == "agreed"
+    assert run(reading=replace(READ, task="report"), do=-1.0, speech=-1.0) == "task"
+    assert run(reading=replace(READ, powers=("off", "on")), do=0.0) == "members"
+    assert run(do=0.0, speech=-1.0) == "intent"
+    assert run(speech=0.0, opposed=-1.0) == "speech"
+    assert run(opposed=0.0) == "opposed"
+    assert run(replace(PRED, route="one", roles=("on", "preserve"))) == "members"
+
+
+def test_never_fill_a_missing_plan_or_process_unrelated_actions():
+    assert run(replace(PRED, route="stop")) == "no_plan"
+    assert run(replace(PRED, roles=(None, "off"))) == "no_plan"
+    with pytest.raises(ValueError, match="not_a_power_replay"):
+        run(replace(PRED, route="read", roles=("status", "status")))
+    with pytest.raises(ValueError):
+        run(text=TEXT + "。")
+    with pytest.raises(ValueError):
+        run(reading=replace(READ, binding="f" * 64))
