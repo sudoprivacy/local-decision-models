@@ -59,6 +59,23 @@ def data(study, tmp_path):
     return dict(**m, split=study.freeze(**m), features=features, output=tmp_path / "private")
 
 
+def test_conditional_readout_requires_the_exact_request_and_three_faces(data, study):
+    import home_base_conditional_role as role
+
+    digest = study.train(**data)
+    sets = study.restore(data["output"], digest, data["split"])
+    for i, (item, vector) in enumerate(zip(data["examples"], data["features"], strict=True)):
+        opinion = role.analyze(sets, item, vector)
+        expected = (i % 2, "on" if i < 2 else "off") if i < 4 else None
+        assert role._agreement(opinion, item.binding) == expected
+    with pytest.raises(ValueError, match="wrong_exclusion_capture"):
+        role.analyze(sets, item, data["features"][0])
+    with pytest.raises(ValueError, match="mixed_role_models"):
+        role.analyze(dict(sets, review=sets["intent"]), item, vector)
+    with pytest.raises(ValueError, match="missing_role_models"):
+        role.analyze({}, item, vector)
+
+
 def test_bound_roles_do_not_contain_a_dispatch(data, study):
     digest = study.train(**data)
     models = study.restore(data["output"], digest, data["split"])
