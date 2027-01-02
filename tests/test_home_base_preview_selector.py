@@ -5,9 +5,9 @@ import json
 import os
 import subprocess
 import sys
+from pathlib import Path
 from zipfile import ZipFile
 
-import home_base_preview_selector as selector
 import pytest
 
 TURN = dict(
@@ -51,7 +51,15 @@ def worker(tmp_path, prefix, source):
 
 
 @pytest.fixture
-def pair(tmp_path):
+def selector(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    import home_base_preview_selector
+
+    return home_base_preview_selector
+
+
+@pytest.fixture
+def pair(tmp_path, selector):
     tmp_path.chmod(0o700)
     old, first = worker(tmp_path, "power", ORIGINAL)
     new, second = worker(tmp_path, "preview", PREVIEW)
@@ -133,7 +141,7 @@ def test_missing_original_does_not_affect_preview(pair):
         b"\xff\n",
     ],
 )
-def test_invalid_request_never_enters_a_worker(tmp_path, raw, monkeypatch):
+def test_invalid_request_never_enters_a_worker(tmp_path, raw, monkeypatch, selector):
     monkeypatch.setattr(selector, "_worker", lambda *a: pytest.fail("unexpected worker"))
     with pytest.raises(ValueError):
         selector.route(raw, tmp_path, "0" * 64, "1" * 64)
@@ -153,7 +161,7 @@ def test_invalid_request_never_enters_a_worker(tmp_path, raw, monkeypatch):
         dict(extra=True),
     ],
 )
-def test_preview_must_be_bound_and_inert(bad):
+def test_preview_must_be_bound_and_inert(bad, selector):
     from ldm.mentor.office_preview import synthetic_response
 
     reply = synthetic_response(TURN, room_preview=lambda _: "ok")
@@ -162,7 +170,7 @@ def test_preview_must_be_bound_and_inert(bad):
         selector._check_answer(TURN, {**reply, **bad})
 
 
-def test_validate_after_call(pair, monkeypatch):
+def test_validate_after_call(pair, monkeypatch, selector):
     app, orig, trial = pair
 
     def replaced(*args, **kwargs):
@@ -176,7 +184,7 @@ def test_validate_after_call(pair, monkeypatch):
 
 
 @pytest.mark.parametrize("other", ["f" * 63, "f" * 64, "A" * 64, "0" * 63 + "!", None])
-def test_distinct_digests_required(other):
+def test_distinct_digests_required(other, selector):
     with pytest.raises(ValueError):
         selector._validate_pins("f" * 64, other)
 
