@@ -76,3 +76,29 @@ def select(panel, room, text, raw, readout, dual):
     if not support.original_support or len(support.selected) != 1:
         return False
     return opinions(panel, room, text) == (edits.KEEP_ONE,) * 3
+
+
+def would_withhold(plan, opinions):
+    """Offline veto study on a validated recording. Never modify or issue a device plan.
+
+    Count independent RETRACT_ONE findings for a two-lamp power plan only.
+    A split vote, two abstentions, or a different kind of objection is not
+    evidence that the user withdrew a request. False does not grant permission.
+    """
+    from home_base_room_service import _advice
+
+    _advice(plan)
+    if (
+        plan["route"] != "write"
+        or plan["preserve"]
+        or len(plan["steps"]) != 2
+        or any(s["operation"] not in ("on", "off") for s in plan["steps"])
+    ):
+        return False
+    if (
+        type(opinions) not in (list, tuple)
+        or len(opinions) != 3
+        or any(x is not None and (type(x) is not int or x not in range(4)) for x in opinions)
+    ):
+        raise ValueError("invalid_edit_opinions")
+    return opinions.count(edits.RETRACT_ONE) >= 2

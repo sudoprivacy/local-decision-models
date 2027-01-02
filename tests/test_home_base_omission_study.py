@@ -102,3 +102,57 @@ def test_default_panel_and_independent_intent(study, monkeypatch):
         trial._checks(dict(data, power_omission=(extra[0],) * 3))
     with pytest.raises(ValueError, match="expected_withdrawal"):
         trial._checks(dict(data, power_omission=()))
+
+
+def two_power_plan():
+    return dict(
+        schema="home.turn.experiment.v1",
+        mode="advice",
+        executed=False,
+        inference_ms=400,
+        preserve=[],
+        request_binding="9" * 64,
+        route="write",
+        steps=[dict(device="甲灯", operation="on"), dict(device="乙灯", operation="off")],
+    )
+
+
+@pytest.mark.parametrize(
+    "votes,expected",
+    [
+        ((2, 2, None), True),
+        ((1, 2, 2), True),
+        ((2, 2, 2), True),
+        ((2, None, 2), True),
+        ((0, 1, 2), False),
+        ((None, None, None), False),
+        ((3, 3, 3), False),
+        ((2, 3, 3), False),
+    ],
+)
+def test_two_power_retraction_opinions_only_measure_risk(study, votes, expected):
+    plan = two_power_plan()
+    before = deepcopy(plan)
+    assert study.would_withhold(plan, votes) is expected
+    assert plan == before
+
+
+@pytest.mark.parametrize("votes", [(2,), [False, 2, 2], [2, 2, 2.0], (2, 4, 2), (None, -1, 2), None])
+def test_two_power_retraction_requires_all_three_opinions(study, votes):
+    with pytest.raises(ValueError, match="invalid_edit_opinions"):
+        study.would_withhold(two_power_plan(), votes)
+
+
+def test_two_power_retraction_never_changes_other_routes(study):
+    original = two_power_plan()
+    for change in [
+        dict(preserve=["丙灯"]),
+        dict(steps=original["steps"][:1]),
+        dict(steps=[original["steps"][0], dict(device="乙灯", operation="brightness", value=30)]),
+        dict(steps=[], route="mentor"),
+        dict(steps=[], route="stop"),
+        dict(steps=[dict(device="甲灯", operation="status")], route="read"),
+    ]:
+        assert not study.would_withhold(original | change, (2, 2, 2))
+    with pytest.raises(ValueError):
+        study.would_withhold(dict(original, executed=True), (2, 2, 2))

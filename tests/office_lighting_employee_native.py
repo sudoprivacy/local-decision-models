@@ -65,8 +65,29 @@ def _client(text, goals, frames, *, disagree=False):
     return client
 
 
-def _recorded_client(text, scores, frames):
-    """Only replay a response against the same model input, except for the test clock."""
+def _recorded_client(text, scores, frames, *, contrast=None):
+    """Replay actual responses. Optional offline member comparison uses distinct, bound recordings."""
+    from home_base_member_review import compare
+
+    decision = None
+
+    def opinion(name):
+        nonlocal decision
+        if contrast is None:
+            return scores[name]
+        # Nominate members from the independent review, never from the answer key.
+        # This branch runs only if the plugin requests a vote after checking the two plans.
+        if decision is None:
+            readings, quoted, trace = contrast
+            members = tuple(scores["pair"]["evidence"]["goals"])
+
+            def recorded(n, state, words):
+                trace.append(("whole" if words == text else "excerpt", n))
+                return scores[n] if words == text else quoted[(words, n, state)]
+
+            decision = compare(text, readings, members, recorded)
+            trace.append(("source", decision.source))
+        return decision.opinion(name)
 
     def primary(name, data, raw):
         assert raw == text
@@ -91,7 +112,7 @@ def _recorded_client(text, scores, frames):
         assert len(messages) == 2 and messages[1].content == text
         item = json.loads(raw)
         name = item["lamp_name"]
-        vote = scores[name]
+        vote = opinion(name)
         assert item == dict(lamp_name=vote["lamp_name"], power=vote["power_before"], online=True)
         assert name == vote["lamp_name"] and vote["executed"] is False
         frames.append(name)
@@ -114,6 +135,8 @@ def exercise(
     review,
     fault=None,
     recorded=None,
+    quote_replay=None,
+    purpose_veto=None,
 ):
     """Recordings use a fixed room and all six allowed pairs, regardless of expected outcome."""
     from itertools import combinations
@@ -121,7 +144,10 @@ def exercise(
     from configure_opposed_power import configure_pairs
 
     assert len(goals) == 2 and set(goals.values()) == {False, True}
+    contrast = None
     if recorded is None:
+        assert quote_replay is None
+        assert purpose_veto is None
         initial = {n: [not goals.get(n, False), 85, 4000] for n in nine_wire.LAMPS}
         if fault in ("initial_on", "initial_off"):
             for n in goals:
@@ -139,7 +165,21 @@ def exercise(
         assert all(row["executed"] is False for row in scores.values())
         initial = query["lamps"]
         assert initial == {n: [i % 2 == 0, 85, 4000] for i, n in enumerate(nine_wire.LAMPS, 1)}
+        if quote_replay is not None:
+            # Offline only. Never register the comparison protocol or modify a live plugin.
+            quoted, trace = quote_replay
+            assert not trace
+            contrast = ({n: state[0] for n, state in initial.items()}, quoted, trace)
         opinion, allowed = pair["evidence"], list(combinations(nine_wire.LAMPS, 2))
+        if purpose_veto is not None:
+            # Preserve the original recording. The study may only withhold a nominated pair.
+            import hashlib
+
+            digest, veto = purpose_veto
+            assert digest == hashlib.sha256(text.encode()).hexdigest() and type(veto) is bool
+            if veto:
+                assert set(opinion) == {"source", "goals"} and opinion["source"] == "independent_pair"
+                opinion = dict(source="independent_pair", reason="not_immediate")
     gateway, legacy, ids, handles, packets, before, server = fixture_site(
         lamp_group, request, monkeypatch, initial, fault=fault
     )
@@ -177,7 +217,7 @@ def exercise(
         client = (
             _client(text, goals, frames, disagree=fault == "member")
             if recorded is None
-            else _recorded_client(text, scores, frames)
+            else _recorded_client(text, scores, frames, contrast=contrast)
         )
         req = NS(model=client, runtime=NS(control=None))
         result = web._route_room(req, policy, text, message, [], True, {}, {}, time.perf_counter(), context)
@@ -197,7 +237,8 @@ def exercise(
             if "两盏灯已到位" in result.content:
                 assert all(after[n][0] is goal for n, goal in goals.items())
                 return "already", len(frames) - 2
-            return ("member" if len(frames) > 2 else ("room", "pair", "plan")[len(posts)]), len(frames) - 2
+            voted = len(frames) > 2 or (contrast is not None and bool(contrast[2]))
+            return ("member" if voted else ("room", "pair", "plan")[len(posts)]), len(frames) - 2
         assert len(packets) == 1 and len(frames) == 4 and posts == ["pair", "plan"]
         assert after == before | {n: [goal, 85, 4000] for n, goal in goals.items()}
         changed = {n for n in goals if before[n][0] is not goals[n]}
