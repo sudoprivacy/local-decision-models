@@ -98,6 +98,8 @@ def trial(tmp_path):
             dict(label="元件1", display_name="花灯", product_type=3, state={}),
             dict(label="乙灯", product_type=3, state={}),
             dict(label="甲灯", product_type=3, state={}),
+            dict(label="墙控", product_type=13, state={"channel_power": {"1": None}}),
+            dict(label="继电器", product_type=7, state={"channel_power": {"1": None, "2": None}}),
         ]
     )
     path.write_bytes(encoded(dict(room="测试区", snapshot=snapshot, registered_rooms=["测试区", "外间"])))
@@ -163,8 +165,19 @@ def test_bound_request_preserves_registered_alias_and_stops_without_retry(trial)
     assert calls == ["named"] * 3
 
 
-@pytest.mark.parametrize("text", ["所有灯都开", "开花灯，然后把花灯关上", "打开花灯、乙灯和甲灯"])
-def test_existing_planner_handles_room_repeated_or_large_requests(trial, text):
+@pytest.mark.parametrize(
+    "text",
+    [
+        "所有灯都开",
+        "开花灯，然后把花灯关上",
+        "打开花灯、乙灯和甲灯",
+        "打开墙控背光",
+        "把继电器背光关了",
+        "开花灯，闭合墙控第一路",
+        "继电器第二路和花灯先别动",
+    ],
+)
+def test_existing_planner_handles_contacts_room_repeated_or_large_requests(trial, text):
     _, handle, request, calls, _ = trial
     assert handle(request(text))["plan"]["route"] == "stop"
     assert calls == ["general"]
@@ -193,6 +206,26 @@ def test_never_retry_on_omission_error(trial):
     with pytest.raises(ValueError, match="invalid_review_spans"):
         handle(request("关花灯"))
     assert calls == ["named"]
+
+
+def test_wrong_handoff_parent_fails_before_loading_any_model(tmp_path):
+    raw = encoded({"parent": "b" * 64})
+    (tmp_path / "handoff.json").write_bytes(raw)
+    with pytest.raises(ValueError, match="wrong_handoff_parent"):
+        app.prepare(
+            None,
+            None,
+            base=None,
+            base_pin="a" * 64,
+            handoff=tmp_path,
+            handoff_pin=sha(raw),
+            shadow=None,
+            shadow_pin=None,
+            original=None,
+            original_pin=None,
+            update=None,
+            update_pin=None,
+        )
 
 
 def test_package_pins_before_loading_model():

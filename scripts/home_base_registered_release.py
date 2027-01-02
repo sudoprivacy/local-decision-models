@@ -12,6 +12,7 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
+import home_base_handoff_release as prior
 import home_base_mixed_release as mixed
 import home_base_omission_update as omission
 import home_base_registered_lamp as registered
@@ -73,9 +74,13 @@ def _planner(named, general, review, digest):
         text = record["text"]
         mentions = home._reference_spans(room.devices, text)
         names = [d.name for _, _, d in mentions]
-        if not 1 <= len(names) <= 2 or len(set(names)) != len(names):
-            # Keep whole-room, repeated and larger requests on the original
-            # planner. Never ask it for a second opinion after a refusal.
+        if (
+            not 1 <= len(names) <= 2
+            or len(set(names)) != len(names)
+            or any(device.kind in ("panel", "relay") for _, _, device in mentions)
+        ):
+            # Keep contacts, whole-room, repeated and larger requests on the
+            # original planner. Never ask for a second opinion after a refusal.
             plan, batches, scopes = general(source, record)
             service._advice(plan)
             binding = sha(encoded([digest, "general", plan["request_binding"]]))
@@ -135,16 +140,35 @@ class Package:
         named = registered.bind_room(
             self.candidate, base_digest=self.candidate.keys.base, head=head, score=score
         )
-        return _planner(named, self.factory(score), self.review, digest)
+        propose = _planner(named, self.factory(score, head), self.review, digest)
+        return prior._local_handoffs(propose, digest)
 
 
 def prepare(
-    model, release, *, base, base_pin, shadow, shadow_pin, original, original_pin, update, update_pin
+    model,
+    release,
+    *,
+    base,
+    base_pin,
+    handoff,
+    handoff_pin,
+    shadow,
+    shadow_pin,
+    original,
+    original_pin,
+    update,
+    update_pin,
 ):
-    training, factory = mixed.prepare(model, release, base, base_pin)
+    raw = mixed._read(handoff / "handoff.json", mixed._pin(handoff_pin), limit=16384)
+    doc = json.loads(raw, object_pairs_hook=service.wire._unique)
+    if type(doc) is not dict or doc.get("parent") != mixed._pin(base_pin):
+        raise ValueError("wrong_handoff_parent")
+    training, factory = prior.prepare(model, release, base, handoff, handoff_pin)
     candidate = registered.shadow.load(shadow, digest=shadow_pin, base_digest=base_pin)
     review = omission.load(original, original_pin, update, update_pin)
-    digest = sha(encoded([VERSION, _sources(), FLAGS, base_pin, candidate.digest, review.binding]))
+    digest = sha(
+        encoded([VERSION, _sources(), FLAGS, base_pin, handoff_pin, candidate.digest, review.binding])
+    )
     adapter = release / "room" / "request" / "planner" / "core" / "adapter"
     return Package(model, adapter, training, factory, candidate, review, digest)
 
@@ -173,7 +197,7 @@ def main():
     parser.add_argument("mode", choices=("verify", "serve"))
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--release", type=Path, required=True)
-    keys = ("base", "shadow", "original", "update")
+    keys = ("base", "handoff", "shadow", "original", "update")
     for name in keys:
         parser.add_argument("--" + name, type=Path, required=True)
         parser.add_argument("--" + name + "-pin", required=True)

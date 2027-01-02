@@ -10,6 +10,8 @@
 
 要检查当前房间有哪些功能已被基模覆盖，可从[带转交复核的服务](docs/home-base-v1.md#handoff-worker)启动，并按[设备目录生成验收题](docs/home-base-v1.md#room-capability-checks)。此套检查只评价模型给出的计划，现场操作和读回另验。
 
+另有[登记灯名与遗漏目标的离线试用版](docs/home-base-v1.md#registered-preview)，支持在同一台机器上对照口语指令、背光和混合设备计划。需要配套私有权重和目录，未接入员工网页。
+
 ## 本地运行
 
 Python 3.13；当前锁定的是 CPU 环境，无需 API Key、远程模型调用或下载模型权重。
