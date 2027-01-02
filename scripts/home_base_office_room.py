@@ -114,6 +114,92 @@ def session_advice(
     return catalog, plan
 
 
+def _single_scope(doc, plan, text):
+    """Veto conflicting addresses and quantities. Never pick a replacement."""
+    from unicodedata import normalize
+
+    import home_base_room_service as service
+    from home_base_lamp_session import _DURATION
+    from home_base_values import covered
+
+    from ldm import home_base as home
+    from ldm.home_base_scope import target_conflict
+    from ldm.home_base_yeelight import from_snapshot
+
+    if plan["preserve"] or len(plan["steps"]) != 1 or _DURATION.search(normalize("NFKC", text)):
+        return False
+    (step,) = plan["steps"]
+    spellings, aliases = service._registered_names(doc)
+    refs = home._reference_spans(spellings, text)
+    if len(refs) != 1 or aliases[refs[0][2].name] != step["device"]:
+        return False
+    # Use the spelling the employee saw. A registered alias can include digits
+    # that the channel and quantity checks must not mistake for arguments.
+    view, _ = service._view(doc, text, (spellings, aliases))
+    layout = from_snapshot(doc["room"], view["snapshot"])
+    op = step["operation"]
+    if "channel" in step:
+        op += ":" + str(step["channel"])
+    if "value" in step:
+        op += ":" + str(step["value"])
+    decision = home.Decision("write", ((refs[0][2].name, op),))
+    return not target_conflict(layout, text, decision, tuple(doc["registered_rooms"])) and covered(
+        layout, text, decision
+    )
+
+
+def employee_advice(request, answer, text, observation, *, source, catalog_pin, kit_pin, room, now):
+    """Translate a registered planner response for a synthetic v6 employee turn.
+
+    Only the plugin supplies the observation. A read uses that same observation,
+    never model-supplied values. No authority, device client or signing here.
+    """
+    import home_base_read_session as reads
+
+    doc, plan = session_advice(request, answer, text, source, catalog_pin, kit_pin, **reads._FLAGS)
+    if doc["room"] != room:
+        raise ValueError("different_request")
+    if answer["scope_batches"] or "abstained" in plan:
+        return None
+    if plan["route"] == "write":
+        if not _single_scope(doc, plan, text):
+            return None
+        return project(dict(record=dict(doc, text=text), plan=plan), text, observation, room=room, now=now)
+    if reads._selected(doc, plan, text, room, answer["scope_batches"]) is None:
+        return None
+
+    catalog = observed_catalog(doc, observation, now)
+    if plan["route"] == "inventory" and not plan["steps"]:
+        target, action = "room", "list_devices"
+    elif plan["route"] == "read" and len(plan["steps"]) == 1:
+        (step,) = plan["steps"]
+        if set(step) != {"device", "operation"} or step["device"] not in catalog:
+            return None
+        target, pt, _ = catalog[step["device"]]
+        (row,) = (r for r in observation["devices"] if r["label"] == target)
+        op = step["operation"]
+        if row.get("online") is not True or op not in ("status", "lux", "motion"):
+            return None
+        if (pt == 138) != (op in ("lux", "motion")):
+            return None
+        if not reads._fields(row, op):
+            return None
+        if pt in (7, 13) and any(type(v) is not bool for v in row["state"]["channel_power"].values()):
+            return None
+        action = "read" if op == "status" else "read_" + op
+    else:
+        return None
+    return dict(
+        model="home-decision-9b",
+        mode="advice",
+        executed=False,
+        inference_ms=round(plan["inference_ms"]),
+        observed_at=observation["observed_at"],
+        target=target,
+        action=action,
+    )
+
+
 def _catalog(devices):
     if type(devices) is not list or not devices:
         raise ValueError("missing_catalog")

@@ -84,7 +84,12 @@ def _scope(request, answer, text, room, source, catalog_pin, kit_pin):
     doc, plan = office.session_advice(request, answer, text, source, catalog_pin, kit_pin, **_FLAGS)
     if doc["room"] != room:
         raise ValueError("different_request")
-    if plan["route"] not in ("read", "inventory") or plan["preserve"] or answer["scope_batches"]:
+    return _selected(doc, plan, text, room, answer["scope_batches"])
+
+
+def _selected(doc, plan, text, room, scope_batches):
+    """Select from the same verified session snapshot, without reloading the catalog."""
+    if plan["route"] not in ("read", "inventory") or plan["preserve"] or scope_batches:
         return None
     layout = from_snapshot(room, doc["snapshot"], registered_scenes=tuple(doc.get("registered_scenes", ())))
     if target_conflict(layout, text, home.Decision(plan["route"]), tuple(doc["registered_rooms"])):

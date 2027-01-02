@@ -8,9 +8,10 @@ import socket
 import subprocess
 import threading
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from copy import deepcopy
 from datetime import UTC, datetime
+from functools import cache
 from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -33,9 +34,6 @@ if git("rev-parse", "HEAD") != REVISION or git("status", "--porcelain"):
     raise RuntimeError("expected_clean_field_checkout")
 
 adapter = importlib.import_module("home_base_office_room")
-cases = adapter.load_fixture(os.environ["LDM_ROOM_FIXTURE"], os.environ["LDM_ROOM_FIXTURE_SHA256"])
-if [case["record"] for case in cases] != list(records()):
-    raise RuntimeError("unexpected_fixture_inputs")
 web = importlib.import_module("office-lamp.main")
 status = importlib.import_module("site_lamp_status")
 turn = importlib.import_module("site_lamp_turn")
@@ -61,7 +59,15 @@ ROUNDS = [
 ]
 
 
-def _enroll(tmp, base, nodes):
+@cache
+def _cases():
+    cases = adapter.load_fixture(os.environ["LDM_ROOM_FIXTURE"], os.environ["LDM_ROOM_FIXTURE_SHA256"])
+    if [case["record"] for case in cases] != list(records()):
+        raise RuntimeError("unexpected_fixture_inputs")
+    return cases
+
+
+def _enroll(tmp, base, nodes, names, channel_map, *, full):
     # Temporary keys, policy and SQLite state exist only in the isolated fixture.
     config = dict(base, environment="fixture", ledger=str(tmp / "test.sqlite"))
     read = dict(base, **nodes[0], gateway_identity="synthetic", read_nodes=nodes)
@@ -77,23 +83,32 @@ def _enroll(tmp, base, nodes):
     make_key("web_score_key")
     approved = dict(physical_target_confirmed=True, manual_control="app")
     contacts, properties = [], []
-    for node in nodes[1:3]:
-        channels = dict(node, **approved, node_channels=[1, 2])
-        contacts.append(dict(channels, channel=2, load="Synthetic bench lamp"))
-        properties.append(dict(channels, name=node["label"], property="backlight_on", values=[False, True]))
-    for prop, values in (("brightness_percent", [40, 50]), ("color_temperature_kelvin", [4000, 4200])):
-        properties.append(dict(nodes[0], **approved, name="阅读灯", property=prop, values=values))
+    for node in nodes:
+        name = names.get(node["node_id"], node["label"])
+        if node["product_type"] in (7, 13):
+            available = channel_map[node["node_id"]]
+            channels = dict(node, **approved, node_channels=list(available))
+            for channel in available if full else (2,):
+                contacts.append(dict(channels, channel=channel, load="Synthetic bench lamp"))
+            properties.append(dict(channels, name=name, property="backlight_on", values=[False, True]))
+        elif node["product_type"] == 3:
+            for prop, values in (
+                ("brightness_percent", [40, 50]),
+                ("color_temperature_kelvin", [4000, 4200]),
+            ):
+                properties.append(dict(node, **approved, name=name, property=prop, values=values))
+    (motor,) = (node for node in nodes if node["product_type"] == 6)
     curtain = dict(
         approved,
         product_type=6,
         property="tp",
         positions=[0, 25],
         room_id=201,
-        node_id=104,
+        node_id=motor["node_id"],
         model_key_sha256=make_key("model_key"),
         owner_token_sha256=make_key("owner_token"),
     )
-    config["curtain_room_label"] = nodes[3]["label"]
+    config["curtain_room_label"] = motor["label"]
     for name, folder, body in [
         ("channel", "channels", dict(contacts=contacts)),
         ("property", "properties", dict(properties=properties)),
@@ -115,6 +130,21 @@ def _enroll(tmp, base, nodes):
 
 @pytest.fixture
 def site(monkeypatch, tmp_path):
+    with loopback(monkeypatch, tmp_path) as bench:
+        yield bench
+
+
+@contextmanager
+def loopback(monkeypatch, tmp_path, *, full=False):
+    if full:
+        from office_registered_cases import equipment
+
+        devices = list(equipment())
+        nodes = [(n.label, n.kind, n.params) for n in devices]
+        names = {i: n.name for i, n in enumerate(devices, 101)}
+        channel_map = {i: n.channels() for i, n in enumerate(devices, 101) if n.channels()}
+    else:
+        nodes, names, channel_map = NODES, {101: "阅读灯"}, {102: (1, 2), 103: (1, 2)}
     original_connect = socket.socket.connect
     allowed = set()
 
@@ -128,12 +158,34 @@ def site(monkeypatch, tmp_path):
     base = dict(actor="fixture-employee", thread="fixture-room", expires_at=time.time() + 600)
     bindings = [
         dict(label=name, room_id=201, product_type=pt, node_id=i)
-        for i, (name, pt, _) in enumerate(NODES, start=101)
+        for i, (name, pt, _) in enumerate(nodes, start=101)
     ]
-    cfg, read = _enroll(tmp_path, base, bindings)
+    cfg, read = _enroll(tmp_path, base, bindings, names, channel_map, full=full)
     profile = tmp_path / "turn.json"
     profile.write_text(json.dumps(cfg))
-    packets, frames = [], []
+    packets, frames, marks = [], [], []
+
+    def mark(name):
+        marks.append((name, time.perf_counter_ns()))
+
+    if full:
+        signing = importlib.import_module("office-lamp.lamp_score_receipt")
+        sign = signing.sign
+        receive = turn.Handler.do_POST
+
+        def timed_sign(*args, **kwargs):
+            mark("sign")
+            result = sign(*args, **kwargs)
+            mark("signed")
+            return result
+
+        def timed_post(handler):
+            mark("field")
+            return receive(handler)
+
+        monkeypatch.setattr(signing, "sign", timed_sign)
+        monkeypatch.setattr(turn.Handler, "do_POST", timed_post)
+
     with ExitStack() as stack:
         gw = stack.enter_context(MockGateway())
         allowed.add(gw.address)
@@ -144,16 +196,18 @@ def site(monkeypatch, tmp_path):
                 pt=pt,
                 o=True,
                 roomid=201,
-                n="阅读灯" if i == 101 else name,
+                n=names.get(i, name),
                 params=deepcopy(params),
             )
-            for i, (name, pt, params) in enumerate(NODES, start=101)
+            for i, (name, pt, params) in enumerate(nodes, start=101)
         ]
         normal = gw.respond
 
         def respond(frame):
             if frame["method"] != "gateway_set.prop":
+                mark("query")
                 return normal(frame)
+            mark("set")
             packets.append(deepcopy(frame["nodes"]))
             (target,) = frame["nodes"]
             (node,) = (n for n in gw.nodes if n["id"] == target["id"])
@@ -162,6 +216,7 @@ def site(monkeypatch, tmp_path):
             node["params"].update(target["set"])
             if field == "tp":
                 node["params"]["cp"] = target["set"][field]
+            mark("reply")
             return {"id": frame["id"], "result": "ok"}
 
         monkeypatch.setattr(gw, "respond", respond)
@@ -196,6 +251,7 @@ def site(monkeypatch, tmp_path):
 
         def capture(conn, method, url, body=None, headers=None, **kw):
             if conn.port == turns.server_port:
+                mark("submit")
                 frames.append((url, body))
             return original_request(conn, method, url, body, headers or {}, **kw)
 
@@ -221,12 +277,13 @@ def site(monkeypatch, tmp_path):
             query=lambda: gw.reader().query("gateway_get.node"),
             packets=packets,
             frames=frames,
+            marks=marks,
             post=post,
         )
 
 
 def _employee(site, index):
-    case = cases[index]
+    case = _cases()[index]
     text = case["record"]["text"]
     called = []
 
@@ -251,6 +308,7 @@ def _employee(site, index):
 
 @pytest.mark.parametrize("number", range(14))
 def test_native_round_trip(site, number):
+    cases = _cases()
     node, field, goal = ROUNDS[number % 7]
     original = site.query()
     expected = deepcopy(original)
