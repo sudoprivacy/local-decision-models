@@ -52,3 +52,40 @@ def test_never_fill_a_missing_plan_or_process_unrelated_actions():
         run(text=TEXT + "。")
     with pytest.raises(ValueError):
         run(reading=replace(READ, binding="f" * 64))
+
+
+def compare_order(lead, *, expected="stop", order=(0, 1, 2), inaccurate=False):
+    kind = audit.content
+    control = kind.Example(FRAME, "write", ("on", "off"))
+    records = []
+    for i, text in enumerate((TEXT, lead + "，" + TEXT, TEXT + "，" + lead)):
+        b = kind.frames.identify(ROOM, text).binding
+        plan = replace(PRED, binding=b, roles=("off", "on") if inaccurate and i == 2 else PRED.roles)
+        voice = kind.Purpose(b, "f" * 64, "cancel" if i == 1 else "direct", "now")
+        records.append((plan, voice))
+    return audit.order_effect(
+        ROOM,
+        TEXT,
+        lead,
+        control,
+        expected=expected,
+        records=tuple(records[i] for i in order),
+        contract=PRED.contract,
+        review_contract="f" * 64,
+    )
+
+
+def test_order_audit_checks_the_complete_goal_in_both_positions():
+    assert compare_order("取消") == ("ok", "ok", "false_write")
+    assert compare_order("确认", expected="write") == ("ok", "miss", "ok")
+    assert compare_order("确认", expected="write", inaccurate=True) == ("ok", "miss", "wrong")
+
+
+def test_order_audit_requires_all_three_bound_recordings():
+    for order in [(0, 1), (0, 2, 1), (0, 1, 1)]:
+        with pytest.raises(ValueError):
+            compare_order("取消", order=order)
+    with pytest.raises(ValueError):
+        compare_order("取消", expected="read")
+    with pytest.raises(ValueError):
+        compare_order("不要调甲灯")

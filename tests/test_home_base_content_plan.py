@@ -159,3 +159,109 @@ def test_reject_rebinding_and_selecting_among_multiple_numeric_literals():
     for text, c in [(t, PARENT), ("甲灯25%", PARENT), ("乙灯25%", PARENT), (t, "b" * 64)]:
         with pytest.raises(ValueError, match="prediction"):
             planner.resolve(ROOM, text, p, contract=c)
+
+
+def review_examples():
+    samples = (
+        ("合上侧帘", "write", "direct"),
+        ("听他的，请合上侧帘", "write", "adopt"),
+        ("有人说合上侧帘", "stop", "report"),
+        ("合上侧帘这句话怎么写", "stop", "format"),
+        ("合上侧帘，不要真的做", "stop", "decline"),
+        ("合上侧帘，这件事取消", "stop", "cancel"),
+        ("明天合上侧帘", "mentor", "later"),
+    )
+    examples = tuple(planner.Example(FRAME(ROOM, t), g, ("fully_closed",)) for t, g, _ in samples)
+    labels = tuple((e.frame.binding, role) for e, (_, _, role) in zip(examples, samples, strict=True))
+    vectors = tuple((e.frame.binding, torch.eye(7)[i].repeat(3, 1)) for i, e in enumerate(examples))
+    return examples, labels, vectors
+
+
+@pytest.fixture(scope="module")
+def opinions():
+    examples, labels, vectors = review_examples()
+    contract = planner.purpose_contract(examples, HELD, labels, parent=PARENT)
+    n = torch.get_num_threads()
+    try:
+        torch.set_num_threads(1)
+        model = planner.train_purpose(examples, HELD, vectors, labels, parent=PARENT, contract=contract)
+        yield model, contract
+    finally:
+        torch.set_num_threads(n)
+
+
+def test_task_and_now_use_two_different_views(opinions):
+    model, key = opinions
+    examples, labels, vectors = review_examples()
+    frames = tuple(e.frame for e in examples)
+    views = planner.purposes(model, frames, vectors, contract=key)
+    assert [(p.binding, p.task) for p in views] == list(labels)
+    assert [p.timing for p in views] == ["now", "now", "wait", "wait", "wait", "wait", "wait"]
+    swapped = vectors[0][1].clone()
+    swapped[-1] = vectors[2][1][-1]
+    (p,) = planner.purposes(model, frames[:1], ((vectors[0][0], swapped),), contract=key)
+    assert p.task == "direct" and p.timing == "wait"
+
+
+def test_speech_roles_bound_to_order_and_original_task(opinions):
+    _, key = opinions
+    examples, labels, vectors = review_examples()
+    with pytest.raises(ValueError, match="purpose_label"):
+        planner.purpose_contract(examples, HELD, labels[::-1], parent=PARENT)
+    with pytest.raises(ValueError, match="purpose_label"):
+        planner.purpose_contract(examples, HELD, ((labels[0][0], "cancel"), *labels[1:]), parent=PARENT)
+    with pytest.raises(ValueError, match="class"):
+        planner.purpose_contract(examples[:-1], HELD, labels[:-1], parent=PARENT)
+    changed = tuple((b, {"direct": "adopt", "adopt": "direct"}.get(k, k)) for b, k in labels)
+    with pytest.raises(ValueError, match="changed_purpose"):
+        planner.train_purpose(examples, HELD, vectors, changed, parent=PARENT, contract=key)
+
+
+def test_swapped_task_heads_cannot_be_loaded(opinions):
+    model, key = opinions
+    examples, _, vectors = review_examples()
+    first, second = model
+    swapped = dict(first, direct=first["report"], report=first["direct"])
+    with pytest.raises(ValueError, match="feature_contract"):
+        planner.purposes((swapped, second), tuple(e.frame for e in examples), vectors, contract=key)
+    with pytest.raises(ValueError, match="purpose_models"):
+        planner.purposes((first, {}), tuple(e.frame for e in examples), vectors, contract=key)
+
+
+@pytest.mark.parametrize("task", [*planner.TASKS, None])
+@pytest.mark.parametrize("timing", ["now", "wait", None])
+def test_review_only_retains_or_vetoes_a_whole_plan(task, timing):
+    key = "a" * 64
+    check = "b" * 64
+    for route, roles in [
+        ("pair", ("on", "off")),
+        ("one", ("preserve", "off")),
+        ("pair", (None, "on")),
+        ("read", ("status", "status")),
+        ("mentor", ("on", "off")),
+        ("stop", ("off", "on")),
+    ]:
+        t = "甲灯和乙灯"
+        f = FRAME(ROOM, t)
+        draft = planner.Prediction(f.binding, key, route, roles)
+        voice = planner.Purpose(f.binding, check, task, timing)
+        raw = planner.resolve(ROOM, t, draft, contract=key)
+        retain = raw.route not in ("read", "write") or (task in ("direct", "adopt") and timing == "now")
+        assert planner.reviewed(ROOM, t, draft, voice, contract=key, review_contract=check) == (
+            raw if retain else home.Decision("stop")
+        )
+
+
+def test_purpose_must_match_the_turn_and_own_training():
+    a, b = "a" * 64, "b" * 64
+    f = FRAME(ROOM, "甲灯")
+    p = planner.Prediction(f.binding, a, "one", ("on",))
+    u = planner.Purpose(f.binding, b, "adopt", "now")
+    for wrong in (
+        replace(u, binding=b),
+        replace(u, task="execute"),
+        replace(u, timing="sure"),
+        replace(u, contract=a),
+    ):
+        with pytest.raises(ValueError, match="unbound"):
+            planner.reviewed(ROOM, "甲灯", p, wrong, contract=a, review_contract=b)

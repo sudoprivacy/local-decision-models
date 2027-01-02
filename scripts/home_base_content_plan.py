@@ -226,3 +226,104 @@ def resolve(room, text, prediction, *, contract):
     ):
         raise ValueError("wrong_content_prediction")
     return home.resolve(room, text, (prediction.route, *prediction.roles))
+
+
+# A task is a statement about the current speaker, separate from the actions
+# mentioned in the utterance. These heads can veto but cannot supply a plan.
+TASKS = ("direct", "adopt", "report", "format", "decline", "cancel", "later")
+
+
+@dataclass(frozen=True, repr=False)
+class Purpose:
+    binding: str
+    contract: str
+    task: str | None
+    timing: str | None
+
+
+def purpose_contract(training, reserved, labels, *, parent):
+    design = freeze(training, reserved, parent=parent, arm="described")
+    if type(labels) is not tuple or len(labels) != len(training):
+        raise ValueError("incomplete_purpose_labels")
+    for row, annotation in zip(training, labels, strict=True):
+        if (
+            type(annotation) is not tuple
+            or len(annotation) != 2
+            or annotation[0] != row.frame.binding
+            or annotation[1] not in TASKS
+            or (annotation[1] in ("direct", "adopt")) != (row.goal in ("read", "write"))
+            or (annotation[1] == "later") != (row.goal == "mentor")
+        ):
+            raise ValueError("invalid_purpose_label")
+    if {label for _, label in labels} != set(TASKS):
+        raise ValueError("missing_purpose_class")
+    return sha(encoded(["home.plan.purpose.v1", design, TASKS, labels]))
+
+
+def _view(contract, index, name):
+    return sha(encoded([contract, index, name]))
+
+
+def train_purpose(training, reserved, vectors, labels, *, parent, contract):
+    """Use the first question to learn speech acts and the last to check immediacy."""
+    if purpose_contract(training, reserved, labels, parent=parent) != contract:
+        raise ValueError("changed_purpose_training")
+    rows, _ = _matrices(tuple(e.frame for e in training), vectors)
+    first, last = rows.chunk(2, dim=1)
+    tasks = tuple(role for _, role in labels)
+    timing = tuple("now" if name in ("direct", "adopt") else "wait" for name in tasks)
+    return tuple(
+        {
+            name: ridge.fit(x, [int(y == name) for y in target], contract=_view(contract, index, name))
+            for name in sorted(set(target))
+        }
+        for index, (x, target) in enumerate(((first, tasks), (last, timing)))
+    )
+
+
+def purposes(models, cases, vectors, *, contract):
+    if (
+        not _pin(contract)
+        or type(models) is not tuple
+        or len(models) != 2
+        or not all(type(bank) is dict for bank in models)
+        or set(models[0]) != set(TASKS)
+        or set(models[1]) != {"now", "wait"}
+        or type(cases) is not tuple
+        or not 1 <= len(cases) <= ridge.MAX_ROWS // 2
+    ):
+        raise ValueError("invalid_purpose_models")
+    rows, _ = _matrices(cases, vectors)
+    winners = []
+    for i, (bank, x) in enumerate(zip(models, rows.chunk(2, dim=1), strict=True)):
+        scores = [head.margins(x, _view(contract, i, name)) for name, head in bank.items()]
+        names = tuple(bank)
+        winners.append(
+            [
+                names[vals.index(max(vals))] if vals.count(max(vals)) == 1 else None
+                for vals in zip(*scores, strict=True)
+            ]
+        )
+    return tuple(
+        Purpose(f.binding, contract, task, timing) for f, task, timing in zip(cases, *winners, strict=True)
+    )
+
+
+def reviewed(room, text, prediction, purpose, *, contract, review_contract):
+    """Keep the whole proposal or withhold it. A review cannot promote a non-action."""
+    decision = resolve(room, text, prediction, contract=contract)
+    if (
+        type(purpose) is not Purpose
+        or purpose.binding != prediction.binding
+        or not _pin(review_contract)
+        or purpose.contract != review_contract
+        or review_contract == contract
+        or purpose.task not in (*TASKS, None)
+        or purpose.timing not in ("now", "wait", None)
+    ):
+        raise ValueError("unbound_purpose")
+    if decision.route in ("write", "read") and (
+        purpose.task not in ("direct", "adopt") or purpose.timing != "now"
+    ):
+        return home.Decision("stop")
+    return decision
