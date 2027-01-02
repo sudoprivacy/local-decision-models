@@ -18,8 +18,8 @@ from home_base_office_power import frame  # isort: skip
 from ldm.mentor import keep_review, native_power  # isort: skip
 
 
-def web_process():
-    return _runtime("office_pair_resident_web.py")
+def web_process(*, hold_note=False):
+    return _runtime("office_pair_note_web.py" if hold_note else "office_pair_resident_web.py")
 
 
 def _review(packet, frozen):
@@ -64,18 +64,12 @@ def _operator(card, before, targets, power, cancel):
     return dict(decisions=[dict(type="respond", message=question["header"] + ": " + label)])
 
 
-def exercise(
-    send, lamp_group, request, monkeypatch, tmp_path, *, planners, review, targets, power, context, fault=None
-):
-    """Exercise two real changes and a separate fixture restoration, or an explicit fault."""
+def fixture_site(lamp_group, request, monkeypatch, observed, *, fault=None):
+    """Start the pinned process against this test's four loopback lamps."""
     from site_lamp_status import named_lamps
     from site_lamp_turn import device
 
-    assert __debug__ and fault in (None, "cancel", "partial", "disagree")
-    assert type(power) is bool and len(set(targets)) == len(targets) == 2
-    assert len(planners) == 2 and planners[0][0]["id"] != planners[1][0]["id"]
-    text, observed = review[0]["text"], review[0]["lamps"]
-    assert all(n in text and observed[n][0] is not power for n in targets)
+    assert __debug__
     gateway, nodes, payload, _, legacy, _ = lamp_group
     assert legacy.config["environment"] == "fixture" and gateway.address[0] == "127.0.0.1"
     for node, (name, power_before, level, kelvin) in zip(nodes, frame(observed), strict=True):
@@ -101,21 +95,40 @@ def exercise(
     assert cfg["environment"] == "office" and server.field_worker is not None
     server.call_device = partial(device, run_command=server.field_worker.run_command)
     server.read_named_lamps = lambda c: named_lamps(c, reader=gateway.reader())
+    return gateway, legacy, ids, handles, packets, before, server
+
+
+def employee_message(text, before, handles, server, context):
     message = uuid4().hex
     assert set(context) == {"room", "catalog", "catalog_pin", "kit_pin", "context_devices"}
-    output = send(
-        dict(
-            arm="candidate",
-            text=text,
-            message=message,
-            before=before,
-            port=server.server_port,
-            handles=handles,
-            room_options=True,
-            intent_first=True,
-            **context,
-        )
+    return dict(
+        arm="candidate",
+        text=text,
+        message=message,
+        before=before,
+        port=server.server_port,
+        handles=handles,
+        room_options=True,
+        intent_first=True,
+        **context,
     )
+
+
+def exercise(
+    send, lamp_group, request, monkeypatch, tmp_path, *, planners, review, targets, power, context, fault=None
+):
+    """Exercise two real changes and a separate fixture restoration, or an explicit fault."""
+    assert __debug__ and fault in (None, "cancel", "partial", "disagree")
+    assert type(power) is bool and len(set(targets)) == len(targets) == 2
+    assert len(planners) == 2 and planners[0][0]["id"] != planners[1][0]["id"]
+    text, observed = review[0]["text"], review[0]["lamps"]
+    assert all(n in text and observed[n][0] is not power for n in targets)
+    gateway, legacy, ids, handles, packets, before, server = fixture_site(
+        lamp_group, request, monkeypatch, observed, fault=fault
+    )
+    row = employee_message(text, before, handles, server, context)
+    message = row["message"]
+    output = send(row)
     events = []
     nonces = set()
     for _ in range(8):

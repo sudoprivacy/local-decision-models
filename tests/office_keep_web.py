@@ -262,7 +262,7 @@ def run(web, native, row, root, *, resident=None, group_review=None):
         return dict(calls=calls, receipt=receipt, summary=answer.split("\n\n", 1)[0])
 
 
-def main(runner=run):
+def main(runner=run, *, hold_note=False):
     allowed = None
 
     def local(event, args):
@@ -270,7 +270,7 @@ def main(runner=run):
             raise AssertionError("non_fixture_transport")
 
     sys.addaudithook(local)
-    web = load_web(Path(sys.argv[1]))
+    web = load_web(Path(sys.argv[1]), hold_note=hold_note)
     native = importlib.import_module("fixture_web_plugin.native_review")
     for line in sys.stdin.buffer:
         row = json.loads(line)

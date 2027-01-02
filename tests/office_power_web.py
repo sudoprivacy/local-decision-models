@@ -8,11 +8,14 @@ import tempfile
 from pathlib import Path
 
 
-def load_web(checkout):
+def load_web(checkout, *, hold_note=False):
     def git(*args):
         return subprocess.check_output(["git", "-C", checkout, *args], text=True).strip()
 
-    if git("rev-parse", "HEAD") != "fd3cab8479cde8bc5d1d2cff953201d9fe2b9876" or git("status", "--porcelain"):
+    revision = "fd3cab8479cde8bc5d1d2cff953201d9fe2b9876"
+    if hold_note is True:
+        revision = "5db6a226babac51663c5843744df5e3c9eff940e"
+    if git("rev-parse", "HEAD") != revision or git("status", "--porcelain"):
         raise RuntimeError("expected_clean_plugin_checkout")
     source = checkout / "plugins" / "office-lamp" / "main.py"
     spec = importlib.util.spec_from_file_location(
