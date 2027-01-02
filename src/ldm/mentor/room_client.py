@@ -98,7 +98,11 @@ def _body(plan):
     if route == "stop":
         if plan.get("abstained") == "single_delay_unconfirmed":
             return "暂未确认是否只需延时执行一次。请说明要执行一次还是重复执行。"
-        return "没有得到完整、明确的操作计划。请说明要改哪些设备、哪些保持原样。"
+        # A stop can also be a withdrawal. Explain the scope without inventing a reason.
+        room = fixture()["room"]
+        return (
+            f"本次未生成操作计划。当前只预览「{room}」里的设备。如需操作，请说明要改哪些设备、哪些保持原样。"
+        )
     if route == "mentor":
         return "建议交给规划助手进一步处理。本次只显示建议，未转交。"
     if route == "inventory":

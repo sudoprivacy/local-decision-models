@@ -64,6 +64,27 @@ def test_read_plan_not_prose(packet):
     assert verified(*packet) == ([Trial("a" * 32, "筒灯", False, 4, ("射灯",))], 1)
 
 
+@pytest.mark.parametrize(
+    "body",
+    [
+        "没有得到完整、明确的操作计划。请说明要改哪些设备、哪些保持原样。",
+        "本次未生成操作计划。当前只预览「办公室」里的设备。如需操作，请说明要改哪些设备、哪些保持原样。",
+    ],
+)
+def test_scope_notice_stays_a_stop_even_with_a_matching_receipt(packet, body):
+    captures, _, messages = packet
+    original = messages[2][0]
+    for suffix in ("", "已经提交。"):
+        revised = original.replace("未能核实完整方案，请补充或拆分要求。", body + suffix)
+        messages[2][0] = revised
+        captures[2]["ui_sha256"] = hashlib.sha256(revised.rpartition("\n\n")[0].encode()).hexdigest()
+        if suffix:
+            with pytest.raises(ValueError):
+                verified(*packet)
+        else:
+            assert verified(*packet) == ([Trial("a" * 32, "筒灯", False, 4, ("射灯",))], 1)
+
+
 def test_expanded_timer_batch_stays_bounded(packet):
     trial = verified(*packet)[0][0]
     pin = "4" * 64

@@ -98,6 +98,7 @@ def verified(captures, expectations, messages):
                 in (
                     "未能核实完整方案，请补充或拆分要求。",
                     "没有得到完整、明确的操作计划。请说明要改哪些设备、哪些保持原样。",
+                    "本次未生成操作计划。当前只预览「办公室」里的设备。如需操作，请说明要改哪些设备、哪些保持原样。",
                 )
             )
             if expect is not None:

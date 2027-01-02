@@ -26,14 +26,16 @@ def _exchange(process, packet):
     return json.loads(line)
 
 
-def rehearse(web_python, worker, texts):
+def rehearse(web_python, worker, texts, *, timings=None):
     """Return private UI replies, in order. Never turn partial or invalid replies into a pass."""
     if not __debug__:
         raise RuntimeError("assertions_required")
     if not texts or any(type(t) is not str or not t.strip() or not t.isprintable() for t in texts):
         raise ValueError("invalid_rehearsal_inputs")
     client = Path(__file__).with_name("office_counted_preview_client.py")
-    replies, seen = [], set()
+    if timings is not None and (type(timings) is not list or timings):
+        raise ValueError("expected_empty_timing_list")
+    replies, seen, measurements = [], set(), []
     with subprocess.Popen(
         [web_python, "-I", "-B", str(client)], stdin=subprocess.PIPE, stdout=subprocess.PIPE
     ) as web:
@@ -48,16 +50,21 @@ def rehearse(web_python, worker, texts):
                 assert packet["text"] == text and packet["synthetic_preview"] is True
                 assert packet["request_id"] not in seen
                 seen.add(packet["request_id"])
+                sent = monotonic_ns()
                 response = _exchange(worker, packet)
+                received = monotonic_ns()
                 assert response["request_id"] == packet["request_id"]
                 assert response["synthetic_preview"] is True
                 assert all(response[k] is False for k in ("executed", "scheduled", "cloud"))
                 result = _exchange(web, response)["text"]
-                elapsed_ms = round((monotonic_ns() - start) / 1e6)
+                done = monotonic_ns()
+                elapsed_ms = round((done - start) / 1e6)
                 assert result.startswith("**合成房间 · 仅预览**\n\n")
                 assert result.startswith(response["message"] + "\n\n")
                 assert "未操作设备，未创建预约。" in result and result.count("办公室设备助手") == 1
                 replies.append((result, elapsed_ms))
+                # This span includes transport and worker processing, not just inference.
+                measurements.append((sent - start, received - sent, done - received))
         finally:
             web.stdin.close()
             try:
@@ -67,4 +74,6 @@ def rehearse(web_python, worker, texts):
                 web.kill()
                 web.wait()
                 raise
+    if timings is not None:
+        timings.extend(measurements)
     return replies

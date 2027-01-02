@@ -203,7 +203,7 @@ def test_never_show_partial_plan(service, monkeypatch, invalid):
     [
         ("inventory", None, "13 台设备"),
         ("mentor", None, "未转交"),
-        ("stop", None, "没有得到完整"),
+        ("stop", None, "本次未生成操作计划。当前只预览「办公室」里的设备。如需操作"),
         ("read", dict(device="移动照度传感器1", operation="lux"), "查询移动照度传感器1的照度"),
         ("read", dict(device="移动照度传感器2", operation="motion"), "移动检测结果"),
         ("read", dict(device="筒灯", operation="status"), "查询筒灯的状态"),
