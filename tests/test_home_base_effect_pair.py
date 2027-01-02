@@ -164,3 +164,23 @@ def test_validate_input_and_output(pair, fault):
     with pytest.raises(ValueError):
         mod.wrap(propose, (checkpoint(1, "other"), checkpoint(2, "other")))(r)
     assert r["text"] == "关吊灯"
+
+
+def test_mixed_direction_review_uses_both_verified_checkpoints(pair):
+    import home_base_mixed_review as mixed
+
+    mod, checkpoint, case = pair
+    record, _ = case("闭合门控第2路，台灯保持不变", [("门控", "close:2")], keep=["台灯"])
+    room = mod.guard.audit.preview._input(record)
+    first = checkpoint(1, "close")
+    second = checkpoint(2, "other")
+    pin, vote = mixed.bind("3" * 64, (first, second))
+    assert vote(room, record["text"]) == ("close", "other")
+    swapped, other = mixed.bind("3" * 64, (second, first))
+    assert other(room, record["text"]) == ("other", "close")
+    assert len({pin, swapped, mixed.bind("4" * 64, (first, second))[0]}) == 3
+    for faulty in [(first,), (first, first), (first, replace(second, digest="0" * 64))]:
+        with pytest.raises(ValueError):
+            mixed.bind("3" * 64, faulty)
+    with pytest.raises(ValueError):
+        mixed.bind("not-a-kit", (first, second))
