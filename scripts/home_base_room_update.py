@@ -45,6 +45,7 @@ _SOURCES = (
     "scope_specialist",
     "set_session",
     "lamp_sets",
+    "lamp_family",
     "preview_wire",
     "preview_worker",
 )
