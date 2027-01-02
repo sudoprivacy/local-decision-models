@@ -90,8 +90,8 @@ def test_keep_whole_mixed_spans_and_all_new_detections():
     assert update._retain((), ((1, 2),), {4}) == ((1, 2),)
 
 
-@pytest.fixture
-def trial(tmp_path):
+@pytest.fixture(params=(False, True), ids=("original", "lamp-update"))
+def trial(tmp_path, request):
     path = tmp_path / "catalog"
     snapshot = dict(
         devices=[
@@ -139,15 +139,21 @@ def trial(tmp_path):
         )
         return plan, 1, 0
 
-    key = app.service.session_key(package, pin, **app.FLAGS)
-    handler = app.service.responder(
-        key, path, pin, app._planner(named, general, review, package), registered_names=True, lamp_sets=True
-    )
+    def unexpected(*args):
+        pytest.fail("a lamp-only request reached the original readouts")
 
-    def request(text):
+    bound = (
+        app._planner(unexpected, general, review, package, lamp_only=named)
+        if request.param
+        else app._planner(named, general, review, package)
+    )
+    key = app.service.session_key(package, pin, **app.FLAGS)
+    handler = app.service.responder(key, path, pin, bound, registered_names=True, lamp_sets=True)
+
+    def packet(text):
         return app.service.packet(package, pin, text, **app.FLAGS)
 
-    return path, handler, request, calls, review
+    return path, handler, packet, calls, review
 
 
 def test_bound_request_preserves_registered_alias_and_stops_without_retry(trial):
@@ -206,6 +212,74 @@ def test_never_retry_on_omission_error(trial):
     with pytest.raises(ValueError, match="invalid_review_spans"):
         handle(request("关花灯"))
     assert calls == ["named"]
+
+
+@pytest.mark.parametrize(
+    "text,selected",
+    [
+        ("打开花灯", "lamps"),
+        ("把乙灯关闭，再把花灯调到75%", "lamps"),
+        ("把遮光帘完全合上", "named"),
+        ("把遮光帘合上，乙灯别动", "named"),
+        ("打开花灯，遮光帘保持不变", "named"),
+        ("开花灯再关花灯", "general"),
+        ("关闭所有灯", "general"),
+        ("打开甲灯、乙灯和花灯", "general"),
+        ("打开花灯和墙控背光", "general"),
+    ],
+)
+def test_scope_before_one_call_even_when_refused(text, selected):
+    record = dict(
+        text=text,
+        room="测试区",
+        registered_rooms=["测试区"],
+        snapshot=dict(
+            devices=[
+                dict(label=name, product_type=kind, state=state)
+                for name, kind, state in [
+                    ("花灯", 3, {}),
+                    ("甲灯", 3, {}),
+                    ("乙灯", 3, {}),
+                    ("遮光帘", 6, {}),
+                    ("墙控", 13, {"channel_power": {"1": None}}),
+                ]
+            ]
+        ),
+    )
+    calls = []
+
+    def pick(which):
+        def stop(*args):
+            calls.append(which)
+            common = dict(mode="advice", executed=False, route="stop", inference_ms=1)
+            if which == "general":
+                return (
+                    dict(
+                        common,
+                        schema=app.turn.VERSION,
+                        steps=[],
+                        preserve=[],
+                        request_binding=sha(encoded(text)),
+                    ),
+                    1,
+                    0,
+                )
+            return dict(
+                common,
+                schema=app.registered.VERSION,
+                scheduled=False,
+                cloud=False,
+                steps=(),
+                preserve=(),
+                binding=sha(encoded(text)),
+            )
+
+        return stop
+
+    run = app._planner(pick("named"), pick("general"), None, "a" * 64, lamp_only=pick("lamps"))
+    plan, batches, scopes = run("demo", record)
+    assert calls == [selected] and (batches, scopes) == (1, 0)
+    assert plan["route"] == "stop" and plan["executed"] is False
 
 
 def test_wrong_handoff_parent_fails_before_loading_any_model(tmp_path):

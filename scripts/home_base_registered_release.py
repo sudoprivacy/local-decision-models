@@ -65,7 +65,7 @@ def _sources():
     return [sha(Path(__file__).read_bytes()), *[sha(Path(m.__file__).read_bytes()) for m in modules]]
 
 
-def _planner(named, general, review, digest):
+def _planner(named, general, review, digest, *, lamp_only=None):
     def propose(source, record):
         room = site.from_snapshot(
             record["room"], record["snapshot"], registered_scenes=tuple(record.get("registered_scenes", ()))
@@ -86,7 +86,12 @@ def _planner(named, general, review, digest):
             binding = sha(encoded([digest, "general", plan["request_binding"]]))
             return dict(plan, request_binding=binding), batches, scopes
 
-        answer = named(room, text)
+        # Select the readouts before inference. The lamp fit uses shared
+        # features but has no examples of curtains or mixed-device requests.
+        scorer = named
+        if lamp_only is not None and all(d.kind == "lamp" for _, _, d in mentions):
+            scorer = lamp_only
+        answer = scorer(room, text)
         if (
             answer["mode"] != "advice"
             or any(answer[k] is not False for k in ("executed", "scheduled", "cloud"))
@@ -114,6 +119,7 @@ class Package:
     candidate: registered.shadow.Candidate
     review: omission.Review
     digest: str
+    lamp_candidate: registered.shadow.Candidate | None = None
 
     def start(self, digest):
         if self.digest != digest:
@@ -140,8 +146,34 @@ class Package:
         named = registered.bind_room(
             self.candidate, base_digest=self.candidate.keys.base, head=head, score=score
         )
-        propose = _planner(named, self.factory(score, head), self.review, digest)
+        lamp_only = None
+        if self.lamp_candidate is not None:
+            lamp_only = registered.bind_room(
+                self.lamp_candidate, base_digest=self.candidate.keys.base, head=head, score=score
+            )
+        propose = _planner(named, self.factory(score, head), self.review, digest, lamp_only=lamp_only)
         return prior._local_handoffs(propose, digest)
+
+
+def _lamp_candidate(parent, directory, pin):
+    if directory is None and pin is None:
+        return None
+    if directory is None or pin is None:
+        raise ValueError("incomplete_lamp_update")
+    child = registered.shadow.load(directory, digest=pin, base_digest=parent.keys.base)
+    if child.keys.lamps != parent.keys.lamps or any(
+        getattr(child.keys, k) == getattr(parent.keys, k) for k in ("plan", "purpose", "scope", "speech")
+    ):
+        raise ValueError("wrong_lamp_update_keys")
+    for i, role, _, _ in registered.shadow._schema(child.keys):
+        old, new = parent.banks[i][role], child.banks[i][role]
+        if (
+            not torch.equal(old.center, new.center)
+            or old.intercept != new.intercept
+            or (i in (0, 5) and not torch.equal(old.weight, new.weight))
+        ):
+            raise ValueError("wrong_lamp_update_parent")
+    return child
 
 
 def prepare(
@@ -158,6 +190,8 @@ def prepare(
     original_pin,
     update,
     update_pin,
+    lamp_update=None,
+    lamp_update_pin=None,
 ):
     raw = mixed._read(handoff / "handoff.json", mixed._pin(handoff_pin), limit=16384)
     doc = json.loads(raw, object_pairs_hook=service.wire._unique)
@@ -165,12 +199,15 @@ def prepare(
         raise ValueError("wrong_handoff_parent")
     training, factory = prior.prepare(model, release, base, handoff, handoff_pin)
     candidate = registered.shadow.load(shadow, digest=shadow_pin, base_digest=base_pin)
+    lamps = _lamp_candidate(candidate, lamp_update, lamp_update_pin)
     review = omission.load(original, original_pin, update, update_pin)
     digest = sha(
         encoded([VERSION, _sources(), FLAGS, base_pin, handoff_pin, candidate.digest, review.binding])
     )
+    if lamps is not None:
+        digest = sha(encoded([digest, "lamp-only", lamps.digest]))
     adapter = release / "room" / "request" / "planner" / "core" / "adapter"
-    return Package(model, adapter, training, factory, candidate, review, digest)
+    return Package(model, adapter, training, factory, candidate, review, digest, lamps)
 
 
 def serve(package, digest, directory, catalog, catalog_pin, *, seconds, requests):
@@ -201,6 +238,8 @@ def main():
     for name in keys:
         parser.add_argument("--" + name, type=Path, required=True)
         parser.add_argument("--" + name + "-pin", required=True)
+    parser.add_argument("--lamp-update", type=Path)
+    parser.add_argument("--lamp-update-pin")
     parser.add_argument("--digest")
     parser.add_argument("--directory", type=Path)
     parser.add_argument("--catalog", type=Path)
@@ -212,7 +251,13 @@ def main():
     torch.set_num_threads(1)
     try:
         settings = {k: getattr(args, k) for name in keys for k in (name, name + "_pin")}
-        package = prepare(args.model, args.release, **settings)
+        package = prepare(
+            args.model,
+            args.release,
+            **settings,
+            lamp_update=args.lamp_update,
+            lamp_update_pin=args.lamp_update_pin,
+        )
         if args.mode == "verify":
             if args.digest is not None and args.digest != package.digest:
                 raise ValueError("wrong_registered_room_digest")
