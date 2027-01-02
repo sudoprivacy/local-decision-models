@@ -114,16 +114,44 @@ def load_votes(root, parent):
     return vote
 
 
-def variant(kit, parent, *, typed):
+def capability_role(room, text, rows):
+    """Present the channel evidence to the model without selecting an action.
+
+    Preserve repeated and invalid selectors. The address checker must still
+    reject an impossible choice. Auxiliary timing batches are left alone.
+    """
+    from home_base_mixed_scope import eligible
+    from home_base_turn import questions
+
+    from ldm.home_base_scope import _channels, _norm
+
+    if len(rows) != 4 or not eligible(room, text):
+        return rows
+    expected = questions(room, text)
+    if rows != [(item["state"], item["question"]) for item in expected]:
+        raise ValueError("different_mixed_batch")
+    (index,) = [i for i, item in enumerate(expected) if "backlight_on" in item["codes"]]
+    result = deepcopy(rows)
+    state = result[index][0]
+    state["可用功能"] = ["打开自身背光", "关闭自身背光", "按路号闭合或断开触点"]
+    state["用户指定路号"] = _channels(_norm(text), room)
+    return result
+
+
+def variant(kit, parent, *, typed, capabilities=False):
     if type(typed) is not bool:
         raise ValueError("invalid_contact_view")
+    if type(capabilities) is not bool or (typed and capabilities):
+        raise ValueError("incompatible_contact_views")
     service.session_key(kit, parent)
+    if capabilities:
+        return sha(encoded([VERSION, kit, parent, "endpoint.capabilities.v2"]))
     return sha(encoded([VERSION, kit, parent, typed]))
 
 
-def wrap(build, score, vote, *, kit, parent, typed=False):
+def wrap(build, score, vote, *, kit, parent, typed=False, capabilities=False):
     """Use only with the verified, serial reviewed-room builder and its matching model."""
-    key = variant(kit, parent, typed=typed)
+    key = variant(kit, parent, typed=typed, capabilities=capabilities)
 
     def propose(source, record):
         room = from_snapshot(
@@ -133,7 +161,10 @@ def wrap(build, score, vote, *, kit, parent, typed=False):
         batches = []
 
         def ask(rows):
-            actual = typed_role(room, text, rows) if typed else rows
+            if capabilities and not batches:
+                actual = capability_role(room, text, rows)
+            else:
+                actual = typed_role(room, text, rows) if typed else rows
             pin = sha(encoded(actual))
             result = score(actual)
             if sha(encoded(actual)) != pin:

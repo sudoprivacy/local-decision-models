@@ -1,9 +1,11 @@
 """Scope evidence may veto a proposal. It must never manufacture another action."""
 
+from itertools import product
+
 import pytest
 
 from ldm import home_base as h
-from ldm.home_base_scope import target_conflict
+from ldm.home_base_scope import _channels, _norm, _paired_channels, target_conflict
 from ldm.home_base_yeelight import advise, advise_profile
 from ldm.home_profile import build_home_profile
 
@@ -16,6 +18,70 @@ CH2 = h.Decision("write", (("面板2", "close:2"),))
 )
 def test_explicit_target(selector):
     assert target_conflict(ROOM, "面板2的" + selector + "接通", CH2, ()) is None
+
+
+@pytest.mark.parametrize(
+    "count", ["一个触点", "一 个 接点", "两个触点", "２ 个通道", "2个回路", "几个触点", "触点2个", "两路"]
+)
+def test_quantity_is_neither_an_address_nor_permission_for_the_other_action(count):
+    text = f"合上面板2的{count}，也开长灯"
+    assert _channels(_norm(text), ROOM) == []
+    for op in ("close:1", "close:2", "backlight_on"):
+        plan = h.Decision("write", (("面板2", op), ("长灯", "on")))
+        assert target_conflict(ROOM, text, plan, ()) == "channel_conflict"
+    for keep in ((), ("面板2",)):
+        plan = h.Decision("write", (("长灯", "on"),), keep)
+        assert target_conflict(ROOM, text, plan, ()) == "channel_conflict"
+    assert target_conflict(ROOM, text, h.Decision("read"), ()) is None
+
+
+@pytest.mark.parametrize("selector", ["第一个触点", "第 １ 个 接点", "第一路", "触点1", "１号通道"])
+def test_ordinal_and_explicit_address_still_identify_one_channel(selector):
+    text = f"合上面板2的{selector}，也开长灯"
+    plan = h.Decision("write", (("面板2", "close:1"), ("长灯", "on")))
+    assert _channels(_norm(text), ROOM) == ["1"]
+    assert target_conflict(ROOM, text, plan, ()) is None
+    assert target_conflict(ROOM, text, CH2, ()) == "channel_conflict"
+
+
+def test_count_cannot_be_rescued_by_a_selector_elsewhere_or_another_device():
+    room = h.Room("测试", (*ROOM.devices, h.Device("继电器", "relay", (1, 2))))
+    plan = h.Decision("write", (("面板2", "close:2"), ("继电器", "open:1")))
+    text = "面板2的两个触点闭合，继电器第一路断开"
+    assert _channels(_norm(text), room) == ["1"]
+    assert not _paired_channels(room, text, plan)
+    assert target_conflict(room, text, plan, (), paired_channels=True) == "channel_conflict"
+    assert target_conflict(ROOM, "接通面板2第二路，另外闭合一个触点", CH2, ()) == "channel_conflict"
+
+
+def test_registered_device_label_is_not_a_count():
+    room = h.Room("测试", (h.Device("两路开关", "panel", (1, 2)),))
+    plan = h.Decision("write", (("两路开关", "close:2"),))
+    assert target_conflict(room, "两路开关第 ２ 个触点闭合", plan, ()) is None
+
+
+@pytest.mark.parametrize("kind,name,limit", [("panel", "按键2", 6), ("relay", "两路盒3", 2)])
+def test_quantity_and_ordinal_across_supported_catalogs(kind, name, limit):
+    for count in range(1, limit + 1):
+        device = h.Device(name, kind, tuple(range(1, count + 1)))
+        room = h.Room("体验间", (device, h.Device("阅读灯", "lamp")))
+        for ch, term, (verb, op), first in product(
+            device.channels,
+            ("触点", "接点", "回路", "通道"),
+            (("闭合", "close"), ("断开", "open")),
+            (True, False),
+        ):
+            prefix = ("" if first else "打开阅读灯，") + verb + name + "的"
+            suffix = "，打开阅读灯" if first else ""
+            for word in (str(ch), "一二三四五六"[ch - 1], "１２３４５６"[ch - 1]):
+                quantity = prefix + word + "个" + term + suffix
+                assert not _channels(_norm(quantity), room)
+                for number in device.channels:
+                    plan = h.Decision("write", ((name, f"{op}:{number}"), ("阅读灯", "on")))
+                    assert target_conflict(room, quantity, plan, ()) == "channel_conflict"
+                    for address in (f"第{word}个{term}", f"{word}号{term}", term + word):
+                        text = prefix + address + suffix
+                        assert (target_conflict(room, text, plan, ()) is None) == (number == ch)
 
 
 @pytest.mark.parametrize(

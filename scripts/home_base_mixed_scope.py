@@ -52,7 +52,7 @@ def select(ordinary, specialised):
     return factory
 
 
-def prepare(model, root, directory, pin, weights):
+def prepare(model, root, directory, pin, weights, *, window=None):
     """Pin the extra weights to an intact, already verified full-room release."""
     doc = reviewed._read_manifest(directory, pin)
     update, head = reviewed.named._restore(
@@ -61,12 +61,23 @@ def prepare(model, root, directory, pin, weights):
     prepared = reviewed.named.update._prepare(model, root, update, directory / "update.safetensors")
     parent, training, choose, opts, edits, purpose, guard = prepared
     mixed = options(opts, weights)
+    if window is not None:
+        import home_base_mixed_window as local
+
+        if type(window) is not tuple or len(window) != 2:
+            raise ValueError("expected_mixed_window_checkpoint")
+        models = mixed["models"]
+        heads = models["heads"]
+        detector = local.restore(heads["omission"], *window)
+        mixed = dict(mixed, models=dict(models, heads=dict(heads, omission=detector)))
     _, ordinary = reviewed._individual(directory, doc, head, prepared)
     _, specialised = reviewed._individual(
         directory, doc, head, (parent, training, choose, mixed, edits, purpose, guard)
     )
     individual = select(ordinary, specialised)
     bound = sha(encoded([VERSION, pin, parent, [digest for _, digest in weights]]))
+    if window is not None:
+        bound = sha(encoded([local.VERSION, bound, window[1]]))
 
     def group(call):
         return reviewed.named.update.kit._reviewer(parent, call, opts, edits, purpose, guard)

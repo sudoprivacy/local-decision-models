@@ -168,3 +168,83 @@ def test_wrapper_binds_actual_model_input_and_both_votes(sample):
     assert [item["route"] for item in plans] == ["write", "stop", "stop"] * 2
     assert len({item["request_binding"] for item in plans}) == 6
     assert p["request_binding"] == "e" * 64
+
+
+@pytest.mark.parametrize(
+    "text,selectors",
+    [
+        ("关掉双键背光和照明", []),
+        ("麻烦合上双键一个触点，也开照明", []),
+        ("麻烦合上双键第一个触点，也开照明", ["1"]),
+        ("麻烦合上侧柜模块两个接点，也开照明", []),
+        ("关照明，侧柜模块第2路断开", ["2"]),
+        ("闭合双键第六路，照明保持原样", ["6"]),
+        ("我要一会儿打开照明和双键第2路第2路", ["2", "2"]),
+        ("打开照明，顺便解释双键第一路和第2路", ["1", "2"]),
+    ],
+)
+def test_capability_adds_only_channel_facts(sample, text, selectors):
+    m, room, _, _, batch, _ = sample
+    data = batch(text)
+    result = m.capability_role(room, text, data)
+    for j, (before, after) in enumerate(zip(data, result, strict=True)):
+        state, q = after
+        assert state["用户原话"] == text and q == before[1]
+        if state.get("指定对象") in ("双键", "侧柜模块"):
+            assert state == {
+                **before[0],
+                "用户指定路号": selectors,
+                "可用功能": ["打开自身背光", "关闭自身背光", "按路号闭合或断开触点"],
+            }
+        else:
+            assert data[j] == after
+    assert data == batch(text)
+
+
+def test_capability_has_distinct_identity_and_checks_batch(sample):
+    m, room, t, _, batch, _ = sample
+    data = batch(t)
+    data[1][1]["options"].reverse()
+    with pytest.raises(ValueError, match="different_mixed"):
+        m.capability_role(room, t, data)
+    for text in ["照明开一下", "关双键背光，侧柜模块不动", "照明和双键打开，照明还是别动了"]:
+        assert m.capability_role(room, text, batch(text)) == batch(text)
+    args = ("a" * 64, "b" * 64)
+    assert (
+        len(
+            {
+                m.variant(*args, typed=x, capabilities=y)
+                for x, y in [(False, False), (False, True), (True, False)]
+            }
+        )
+        == 3
+    )
+    with pytest.raises(ValueError, match="incompatible"):
+        m.variant(*args, typed=True, capabilities=True)
+
+
+def test_enrichment_never_retries_or_changes_delay_check(sample):
+    m, _, t, p, batch, doc = sample
+    calls = []
+    timing = [({"time": "later"}, {"kind": "delay"})]
+
+    def make(score):
+        def propose(source, record):
+            score(batch(t))
+            score(timing)
+            return dict(p, route="stop", steps=[], preserve=[]), 1, 1
+
+        return propose
+
+    callback = m.wrap(
+        make,
+        calls.append,
+        lambda *_: pytest.fail("write review"),
+        kit="a" * 64,
+        parent="b" * 64,
+        capabilities=True,
+    )
+    out, n, k = callback(doc, dict(doc, text=t))
+    assert (n, k, out["route"]) == (1, 1, "stop")
+    assert len(calls) == 2 and calls[1] == timing
+    assert calls[0][2][0]["用户指定路号"] == ["2"]

@@ -12,7 +12,7 @@ from collections import Counter
 import home_base_mixed_intent as intent
 
 from ldm import home_base as h
-from ldm.home_base_scope import _CHANNEL, _NUMBER, _ONE_TO_SIX, _norm, target_conflict
+from ldm.home_base_scope import _CHANNEL, _NUMBER, _ONE_TO_SIX, _channel_evidence, _norm, target_conflict
 
 
 def _attribution(room, text, decision, rooms):
@@ -20,6 +20,7 @@ def _attribution(room, text, decision, rooms):
         decision.route != "write"
         or len(decision.steps) != 1
         or len(decision.preserve) != 1
+        or _channel_evidence(_norm(text), room)[1]
         or target_conflict(room, text, decision, rooms, paired_channels=True) != "channel_conflict"
         or not intent.covered(room, text, decision)
     ):

@@ -10,9 +10,16 @@ from .home_base import Decision, Room, _reference_spans, _references
 # A numeric reference is evidence of the requested channel, not of the
 # operation. Capture out-of-range values too so 12 can never turn into 2.
 _NUMBER = r"[-+−]?(?:\d+(?:\.\d+)?|[零〇一二两三四五六七八九十百]+)"
+_CONTACT = r"(?:通道|接点|触点|回路)"
 _CHANNEL = re.compile(
-    rf"(?<![\d.零〇一二两三四五六七八九十百+−-])(?:第\s*)?({_NUMBER})\s*(?:路|号\s*(?:通道|接点|触点|回路)|个\s*(?:接点|触点))"
-    rf"|(?:通道|接点|触点|回路)\s*(?:第\s*)?({_NUMBER})"
+    rf"(?<![\d.零〇一二两三四五六七八九十百+−-])(?:第\s*)?({_NUMBER})\s*(?:路|[号个]\s*{_CONTACT})"
+    rf"|{_CONTACT}\s*(?:第\s*)?({_NUMBER})"
+)
+# A count does not identify any channel. Consume a possible ordinal prefix
+# together with the number so that 第 2 个 cannot be read as a bare count.
+_COUNT = re.compile(
+    rf"(?P<ordinal>第\s*)?(?:{_NUMBER}|几)\s*个\s*{_CONTACT}"
+    rf"|{_CONTACT}\s*{_NUMBER}\s*个|两\s*路"
 )
 _ONE_TO_SIX = {s: str(i) for i, s in enumerate("一二三四五六", 1)} | {"两": "2"}
 
@@ -21,11 +28,27 @@ def _norm(s):
     return unicodedata.normalize("NFKC", s).casefold()
 
 
-def _channels(text, room):
+def _channel_evidence(text, room):
     # The trailing 2 in a device label is never a channel argument.
     for name in sorted((_norm(d.name) for d in room.devices), key=len, reverse=True):
         text = text.replace(name, " ")
-    return [_ONE_TO_SIX.get(a or b, a or b) for a, b in _CHANNEL.findall(text)]
+    # Do not let a number bind across a removed quantity. Keep any independent
+    # selectors for diagnostics, but abstain on the entire ambiguous request.
+    counted = False
+
+    def mask(match):
+        nonlocal counted
+        if match["ordinal"]:
+            return match[0]
+        counted = True
+        return "\0"
+
+    addressed = _COUNT.sub(mask, text)
+    return [_ONE_TO_SIX.get(a or b, a or b) for a, b in _CHANNEL.findall(addressed)], counted
+
+
+def _channels(text, room):
+    return _channel_evidence(text, room)[0]
 
 
 def _paired_channels(room, text, plan):
@@ -34,6 +57,8 @@ def _paired_channels(room, text, plan):
     This checks address consistency only, with no inference of action verbs or
     cancellation. A preserved endpoint still needs its own unambiguous mention.
     """
+    if _channel_evidence(_norm(text), room)[1]:
+        return False
     mentions = _reference_spans(room.devices, text)
     if len(mentions) != 2 or any(d.kind not in ("panel", "relay") for _, _, d in mentions):
         return False
@@ -111,7 +136,9 @@ def target_conflict(
         return "room_conflict"
     if plan.route != "write":
         return None
-    selectors = _channels(raw, room)
+    selectors, counted = _channel_evidence(raw, room)
+    if counted:
+        return "channel_conflict"
     contacts = [(name, op.split(":")[1]) for name, op in plan.steps if op.startswith(("open:", "close:"))]
     if selectors or contacts:
         endpoints = [d for d in _references(room, text) if d.kind in ("panel", "relay")]
