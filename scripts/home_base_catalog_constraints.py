@@ -14,8 +14,10 @@ from safetensors.torch import save
 
 VERSION = "home.catalog.constraints.v1"
 NONACTION = "home.catalog.nonaction.v1"
+PAIR = "home.catalog.pair-extent.v1"
 LABELS = ("neutral", "elsewhere", "lasting")
 PURPOSES = ("neutral", "hold", "discussion")
+EXTENTS = ("both", "keep_first", "keep_second")
 
 
 def _labels(version):
@@ -23,6 +25,8 @@ def _labels(version):
         return LABELS
     if version == NONACTION:
         return PURPOSES
+    if version == PAIR:
+        return EXTENTS
     raise ValueError("invalid_constraint_version")
 
 
