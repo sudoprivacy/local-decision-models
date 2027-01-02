@@ -65,7 +65,7 @@ def _client(text, goals, frames, *, disagree=False):
     return client
 
 
-def _recorded_client(text, scores, frames, *, contrast=None):
+def _recorded_client(text, scores, frames, *, contrast=None, cell=None):
     """Replay actual responses. Optional offline member comparison uses distinct, bound recordings."""
     from home_base_member_review import compare
 
@@ -96,6 +96,10 @@ def _recorded_client(text, scores, frames, *, contrast=None):
             return scores["scene"]
         assert name == "room.lamp_goals"
         reference = nine_wire.synthetic_room(text)
+        if cell is not None:
+            from home_base_power_matrix import synthetic_room
+
+            reference = synthetic_room(text, cell)
         devices = [dict(row) for row in data["devices"]]
         for device in devices:
             device.pop("demo_lamp", None)
@@ -137,8 +141,9 @@ def exercise(
     recorded=None,
     quote_replay=None,
     purpose_veto=None,
+    cell=None,
 ):
-    """Recordings use a fixed room and all six allowed pairs, regardless of expected outcome."""
+    """Use a fixed inventory and a predetermined initial state independent of the answer."""
     from itertools import combinations
 
     from configure_opposed_power import configure_pairs
@@ -146,6 +151,7 @@ def exercise(
     assert len(goals) == 2 and set(goals.values()) == {False, True}
     contrast = None
     if recorded is None:
+        assert cell is None
         assert quote_replay is None
         assert purpose_veto is None
         initial = {n: [not goals.get(n, False), 85, 4000] for n in nine_wire.LAMPS}
@@ -164,7 +170,14 @@ def exercise(
         assert query["observed_at"] == scores["room"]["observed_at"]
         assert all(row["executed"] is False for row in scores.values())
         initial = query["lamps"]
-        assert initial == {n: [i % 2 == 0, 85, 4000] for i, n in enumerate(nine_wire.LAMPS, 1)}
+        if cell is None:
+            assert initial == {n: [i % 2 == 0, 85, 4000] for i, n in enumerate(nine_wire.LAMPS, 1)}
+        else:
+            from home_base_power_matrix import check_cell
+
+            scores, recorded_quotes = check_cell(text, cell, query, scores)
+            if quote_replay is not None:
+                assert quote_replay[0] == recorded_quotes
         if quote_replay is not None:
             # Offline only. Never register the comparison protocol or modify a live plugin.
             quoted, trace = quote_replay
@@ -217,7 +230,7 @@ def exercise(
         client = (
             _client(text, goals, frames, disagree=fault == "member")
             if recorded is None
-            else _recorded_client(text, scores, frames, contrast=contrast)
+            else _recorded_client(text, scores, frames, contrast=contrast, cell=cell)
         )
         req = NS(model=client, runtime=NS(control=None))
         result = web._route_room(req, policy, text, message, [], True, {}, {}, time.perf_counter(), context)
