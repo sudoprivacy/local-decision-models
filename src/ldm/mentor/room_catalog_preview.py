@@ -13,15 +13,14 @@ from . import office_preview, room_client
 _FLAGS = dict(registered_names=True, lamp_sets=True, room_options=True)
 
 
-def planner(directory, kit, path, pin):
-    """Only the local launcher selects this simulation, never the chat message."""
+def catalog_room(path, pin):
+    """Validate the immutable, capability-only catalog before formatting advice."""
     import home_base_room_service as service
 
     from ldm.home_base_yeelight import from_snapshot
 
-    if not directory.is_absolute() or not path.is_absolute():
+    if not path.is_absolute():
         raise ValueError("absolute_preview_paths_required")
-    service.session_key(kit, pin, **_FLAGS)
     source = service.catalog(path, pin)
     service._registered_names(source)
     room = from_snapshot(
@@ -31,23 +30,41 @@ def planner(directory, kit, path, pin):
     # a display name that could then be confused with another endpoint.
     if any(re.search(r"[<>*_\x60\\\[\]~|]", s) for s in (room.name, *(d.name for d in room.devices))):
         raise ValueError("unsupported_preview_spelling")
+    return room
+
+
+def render(room, reply, *, clarification=None, extra_ms=None):
+    """Only the trusted local planner may supply additional display text."""
+    plan = reply["plan"]
     devices = {d.name: d for d in room.devices}
+    for step in plan["steps"]:
+        device = devices[step["device"]]
+        if device.kind == "scene" and step["operation"] != "run":
+            raise ValueError("invalid_preview_scene")
+    body = room_client._body(plan, catalog_room=room)
+    if clarification is not None:
+        body = clarification
+    who = "本地 9B 基模" if reply["batches"] else "本地目录核对"
+    timing = f"{who} · 规划用时 {reply['planner_ms']} 毫秒"
+    if extra_ms is not None:
+        timing += f" · 补充核对 {extra_ms} 毫秒"
+    return f"**合成房间 · 仅预览**\n\n{body}\n\n{timing} · 未操作设备，未创建预约。"
+
+
+def planner(directory, kit, path, pin):
+    """Only the local launcher selects this simulation, never the chat message."""
+    import home_base_room_service as service
+
+    if not directory.is_absolute():
+        raise ValueError("absolute_preview_paths_required")
+    service.session_key(kit, pin, **_FLAGS)
+    room = catalog_room(path, pin)
 
     def preview(text):
         service._current(path, pin)
         _, reply = service.ask_with_packet(directory, kit, pin, text, **_FLAGS)
         service._current(path, pin)
-        plan = reply["plan"]
-        for step in plan["steps"]:
-            device = devices[step["device"]]
-            if device.kind == "scene" and step["operation"] != "run":
-                raise ValueError("invalid_preview_scene")
-        body = room_client._body(plan, catalog_room=room)
-        who = "本地 9B 基模" if reply["batches"] else "本地目录核对"
-        return (
-            f"**合成房间 · 仅预览**\n\n{body}\n\n"
-            f"{who} · 规划用时 {reply['planner_ms']} 毫秒 · 未操作设备，未创建预约。"
-        )
+        return render(room, reply)
 
     return preview
 

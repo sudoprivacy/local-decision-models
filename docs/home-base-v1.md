@@ -2773,6 +2773,35 @@ PYTHONPATH=src:scripts python -B scripts/home_base_scene_release.py serve "${ARG
 
 `verify` 只校验本地文件，不启动 9B。未提供检查器目录和清单摘要时，调用方须使用原场景版本的摘要。两者只传一个、父包或场景版本不匹配、登记场景少于 1 个或超过 19 个都不得开启服务。员工插件模拟执行另走 R1326 的隔离夹具，将取评分器的调用替换为 `home_base_scene_review.start(parent, SCENE_DIGEST, SCENE_DIR, MANIFEST_SHA256)`，对同一份模型、登记与原话核对回执。
 
+#### R1336–R1345　合成房间的单次延时与地点核对
+
+「住宅方案试用」返回计划。用户要求几秒后开灯时，预览可以展示要等待多久、改变哪一盏、保持哪些灯不变。它不会开始计时。对一直开着一段时间再恢复的要求，单个延时开灯动作无法完整表示。对其他房间的灯，当前房间的目录也不能证明它们的身份。这两类请求应暂停并说明欠缺的信息。
+
+**处理顺序**　`home_base_catalog_advice.start` 取得已核验的场景包、能力目录和本地复核权重。同一个进程只加载一份 9B。先按 R1335 原样处理请求，检查完整回执，再将原话中的登记设备和当前房间名称标记出来，由两个在 CPU 上运行的分类器分别检查地点与时长、保持不动与讨论请求。明确指向别处时，第一项检查即停止，结果仅提示核对房间。两个分类器都只能暂缓建议或请求补充，不能把“不要开”改成“关”。若原计划是立即写入，但原话在登记设备名以外带有时长，当前立即操作格式放不下这个约束，不展示丢掉时间的操作。
+
+只有原回执明确为 `mentor`、本地检查没有提出异议时，才尝试单次延时复核。R875 的范围模型保留原训练来源。加载时还要核对在用 9B 的适配器配置、权重和评分头，三者分别与训练时的文件一致。按 R880/R883 复核相同的原话，候选模型未通过时不再改用旧模型。用户点名两盏灯且用了登记别名时，首批放两个范围问题和两个动作问题，第二批只复查规范名称。两种名称的目标、动作、保持项和秒数必须一致。原始回执不改动，额外结果仅供显示。既有目录入口和普通场景包的默认行为不变。
+
+**复现**　仅在独立的本地合成环境运行。用 `home_base_room_service._view` 构造原话对应的名称视图，按 `home_base_room_spans.encode` 编码。每条训练数据是一对编码和类别下标。按顺序使用 `neutral`、`elsewhere`、`lasting`，即无异议、涉及别处、要求维持一段时间。保持设备或询问用法的句子也要参与对照。先排除与留出题掩码相同的样本。调用 `home_base_catalog_constraints.fit(samples, held=held, seed=1343, steps=820, size=48, seconds=72)`，将返回的权重和描述分别放到私有目录的 `constraints.safetensors` 与清单的 `constraints`。另一份检查使用同样的训练接口，设置 `version=home_base_catalog_constraints.NONACTION`、`seed=1345`、`steps=870`、`size=48`、`seconds=72`。类别改为 `neutral`、`hold`、`discussion`，依次对应无异议、仅要求保持或撤回、讨论或举例。将权重保存为 `purpose.safetensors`，描述存为 `purpose`。两种权重不能交换。保留下面的文件和清单在仓库外。
+
+- `scope.safetensors` 是原双问题复核权重。`0.safetensors`、`1.safetensors` 是参考和候选语义复核权重。
+- `manifest.json` 使用 `home.offline.catalog-advice.v3` 作为 `version`。`core` 按 `home_base_catalog_advice.CORE` 的顺序保存原训练底座三个文件的 SHA-256。`parent`、`training`、`scope` 依次对应原房间包、范围训练集和范围权重的摘要。`reviews` 是参考和候选的两个描述。每份描述都按权重摘要、设计摘要、有序字符表排列。由本地启动方单独核定清单摘要。
+- 沿用 R1335 的 `home_base_scene_release.prepare` 构造 `trial`。在受限进程中提供同一合成房间的绝对路径和摘要。下面的流只接受现有四字段合成预览请求。不要传入现场快照、账号或控制凭据。
+
+```python
+import home_base_catalog_advice as advice
+from ldm.mentor import room_catalog_preview
+
+preview = advice.start(
+    trial, kit=scene_digest, catalog=catalog_path, catalog_pin=catalog_digest,
+    directory=review_directory, manifest_pin=manifest_digest,
+)
+room_catalog_preview.serve(source, sink, preview)
+```
+
+**单独核对调度**　R1336 从已核验的房间回执和延时复核中提取单条结构化计划，核对原始目标、开关方向、等待时长、保持列表与请求绑定。把测试记录送入 `office_room_queued_native.run` 的一次性数据库和本机回环网关。真实 MossWork 调度和队列按 20 秒等待，到期至接收约 824 毫秒，模拟灯开灯与复原共两次命令。此项不经过试用网页发起预约。办公室未创建任何任务，也未收到设备命令。
+
+**R1345 的验收边界**　真实 9B 在隔离目录中完成 318 条预览。五项演示的原话都得到预期结果。40 条明确延时中 37 条完整、3 条未交付计划。40 条跨房间请求都提示确认范围。对照 40 条持续、重复、条件等不能简化成一次开关的请求，均没有给出操作建议，其中一条误问地点。追加的 68 条中，保持、否定和讨论 30 条均没有操作计划，单灯开关 17/18，双灯修改与保持 15/20。六条未满足的请求都停下了。最后单独留出的 24 条是这 68 条的子集，12 条非操作、6 条开关和 6 条修改并保持均符合预期。仍需继续测试反向说法和跨句指代。这是合成房间下的预览验收，不代表办公室已更新。
+
 ### 在一次模拟员工请求中实时规划、独立复核和恢复
 
 这条隔离测试专门验证点名两盏灯、只改变一盏电源、另一盏保持原状的请求。它复用上面的独立检出和四灯模拟房间。使用封存的模型包、合成身份和夹具密钥。办公室在用的员工网页和现场批准都不随测试改变。

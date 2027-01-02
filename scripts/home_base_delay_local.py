@@ -114,7 +114,7 @@ def _bundle(groups, score, *, full_turn=False):
     return results
 
 
-def _collect(original, canonical, face, head, score, read=None):
+def _collect(original, canonical, face, head, score, read=None, *, split_projection=False):
     questions = scope.questions(original.room, original.text)
     chosen = [questions[i] for i in learn.FACES[face]]
 
@@ -128,6 +128,15 @@ def _collect(original, canonical, face, head, score, read=None):
     groups = [chosen + [questions[2]] if full else chosen, raw_batch]
     if original.text != canonical.text:
         groups.append(member_rows(canonical))
+    # The registered room engine can fit four rows per forward. Only the
+    # two scope questions need hidden states. Score a second spelling of
+    # two targets separately and still require agreement on every target.
+    projection = None
+    if split_projection:
+        if face != "dual" or full:
+            raise ValueError("invalid_delay_projection")
+        if len(groups) == 3 and len(groups[-1]) == 2:
+            projection = groups.pop()
     sizes = tuple(len(q["codes"]) for group in groups for q in group)
     capture = []
 
@@ -143,6 +152,10 @@ def _collect(original, canonical, face, head, score, read=None):
         handle.remove()
     if len(capture) != 1:
         raise ValueError("missing_delay_batch")
+    ms = results[0]["ms"]
+    if projection is not None:
+        results.append(score_batch(projection, score))
+        ms += results[-1]["ms"]
     raw = tuple(a for a, _ in results[1]["votes"])
     extras = ()
     if full:
@@ -152,7 +165,7 @@ def _collect(original, canonical, face, head, score, read=None):
         extras = read(capture[0][first - 1 : first], capture[0][[first, last]].unsqueeze(0))
     projected = tuple(a for a, _ in results[2]["votes"]) if len(groups) == 3 else raw
     vector = capture[0][: len(chosen)].reshape(1, -1)
-    return vector, raw, projected, [r["h"] for r in results], results[0]["ms"], extras
+    return vector, raw, projected, [r["h"] for r in results], ms, extras
 
 
 def _plan(original, canonical, registered_rooms, actions):
@@ -179,7 +192,21 @@ def _plan(original, canonical, registered_rooms, actions):
     )
 
 
-def build(path, catalog_pin, *, weights, digest, parent, training, face, contrast, head, score, screens=None):
+def build(
+    path,
+    catalog_pin,
+    *,
+    weights,
+    digest,
+    parent,
+    training,
+    face,
+    contrast,
+    head,
+    score,
+    screens=None,
+    split_projection=False,
+):
     """Load one pinned readout and bind each comparison to both spellings."""
     contract = learn.contract(parent, training, face, contrast)
     model = pack.restore(weights, digest, contract)
@@ -193,7 +220,9 @@ def build(path, catalog_pin, *, weights, digest, parent, training, face, contras
     def compare(text):
         rooms._current(path, catalog_pin)
         original, canonical = spellings(source, registry, text)
-        vector, raw, projected, checks, ms, extras = _collect(original, canonical, face, head, score, read)
+        vector, raw, projected, checks, ms, extras = _collect(
+            original, canonical, face, head, score, read, split_projection=split_projection
+        )
         (margin,) = model.margins(vector, contract=contract)
         eligible = margin > 0 and all(extras)
 

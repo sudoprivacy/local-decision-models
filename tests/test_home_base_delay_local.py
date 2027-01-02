@@ -239,6 +239,29 @@ def test_frequency_requires_matching_room_update(api, tmp_path, source):
         setup_replay(api, tmp_path, source, screens=(True, True), error="wrong_update")
 
 
+def test_four_row_engine_keeps_both_spellings(api, tmp_path, source):
+    def split(*args, score, **kwargs):
+        def limited(rows):
+            assert len(rows) <= 4
+            values, ms = score(rows)
+            if len(rows) == 2:
+                for row, which in zip(values, (1, 3), strict=True):
+                    row[:] = [float(i == which) for i in range(len(row))]
+            return values, ms
+
+        return api.build(*args, score=limited, split_projection=True, **kwargs)
+
+    compare, calls, head = setup_replay(api, tmp_path, source, builder=split)
+    text = "等十秒打开甲号灯1，甲号灯10保持"
+    canonical = "等十秒打开窗灯，圆灯保持"
+    original = compare(text)
+    assert list(map(len, calls)) == [4, 2] and not head._forward_pre_hooks
+    assert calls[-1] == [canonical, canonical]
+    assert original["proposals"]["agree"]["route"] == "delay"
+    assert original["proposals"] == compare(canonical)["proposals"]
+    assert original["inference_ms"] == 24 and len(calls) == 3
+
+
 def test_raw_and_canonical_share_one_actual_batch(api, tmp_path, source):
     compare, calls, head = setup_replay(api, tmp_path, source)
     t = "等十秒打开甲号灯1，甲号灯10保持"
