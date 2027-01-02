@@ -1243,7 +1243,7 @@ class NativeReviewTests(unittest.TestCase):
         from configure_opposed_power import configure_pairs
         from employee_test import mixed_lamps
 
-        self.supervised_fixture()
+        self.planned_turn = self.supervised_fixture()
         self.registration = self.file.with_name(self.native.PAIR_DAILY_FILE)
         self.planner = dict(kit="b"*64, catalog="d"*64)
         self.configure_plan = lambda mode, digest, pins: configure_pairs(
@@ -1278,6 +1278,21 @@ class NativeReviewTests(unittest.TestCase):
                                     elapsed_ms=55,evidence=self.plan_proof,review=None))
 
         self.post.side_effect = answer
+
+    def test_planned_pair_accepts_only_valid_primary_metadata_for_null_or_clarify(self):
+        self.planned_fixture(direct=False)
+        base = dict(action="clarify", target=None, room_model_format="lamp_goals",
+                    compound_kelvin_supported=True, scene_routing_ms=3)
+        for target in (None, "clarify"):
+            for change in (dict(target_power=True), dict(target="l0"), dict(scene_routing_ms=12),
+                           dict(scene_routing_ms=True), dict(room_model_format="v4"),
+                           dict(compound_kelvin_supported=False), dict(unexpected="effect")):
+                self.planned_turn(dict(base, target=target) | change)
+        self.assertEqual(self.receipts, [])
+        self.voter.assert_not_called()
+        self.assertIn("双灯彩排通过", self.planned_turn(base))
+        self.assertEqual(len(self.receipts), 1)
+        self.send_packet.assert_not_called()
 
     def test_planned_pair_rechecks_both_members_and_replays_receipt(self):
         self.planned_fixture()

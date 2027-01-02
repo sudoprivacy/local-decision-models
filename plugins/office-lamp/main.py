@@ -4312,12 +4312,17 @@ def _pair_review(request, context, policy, text, history, snapshot, result, timi
                 return chat_reply(mixed_lamps.run(sys.modules[__name__], request, context, policy, supervised_message,
                                                   text, history, snapshot, goals, profile, cfg, timings), history_read=True)
         if (supervised_message and profile["mode"] == "review" and result["action"] == "clarify"
-                and abstained and {op for op, _ in goals.values()} == {"on", "off"}
+                and result["target"] in (None, "clarify") and roles == {"on", "off"}
                 and not any(k in result for k in ("room_brightness", "room_kelvin", "same_lamp_open", "members",
                                                  "room_backlight", "room_contact", "curtain_position"))):
             before = {name: state[0] for name, state in native.lamps(snapshot).items()}
             trial = native.pair_access(profile, text, {n: op == "on" for n, (op, _) in goals.items()}, before)
-            if trial:
+            if trial and trial["schema"] == native.PAIR_PLANNED_SCHEMA:
+                # score_initial_room decorates a null target with timing and protocol
+                # fields. Validate those fields without admitting any extra model intent.
+                from . import mixed_lamps
+                abstained = mixed_lamps.compatible_primary(result, snapshot, text, goals)
+            if trial and abstained:
                 return _approved_pair(request, policy, supervised_message, text, snapshot,
                                         goals, profile, trial, timings, context=context)
         if note is None and profile["mode"] == "review":
