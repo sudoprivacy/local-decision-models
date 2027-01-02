@@ -92,14 +92,14 @@ def _step(step, devices):
     raise ValueError("unsupported_preview_step")
 
 
-def _body(plan):
-    devices = _endpoints()
+def _body(plan, *, catalog_room=None):
+    devices = _endpoints() if catalog_room is None else {d.name: d for d in catalog_room.devices}
     route = plan["route"]
     if route == "stop":
         if plan.get("abstained") == "single_delay_unconfirmed":
             return "暂未确认是否只需延时执行一次。请说明要执行一次还是重复执行。"
         # A stop can also be a withdrawal. Explain the scope without inventing a reason.
-        room = fixture()["room"]
+        room = fixture()["room"] if catalog_room is None else catalog_room.name
         return (
             f"本次未生成操作计划。当前只预览「{room}」里的设备。如需操作，请说明要改哪些设备、哪些保持原样。"
         )
@@ -108,7 +108,9 @@ def _body(plan):
     if route == "inventory":
         listed = "、".join(n for n, d in devices.items() if d.kind != "scene")
         scenes = "、".join(n for n, d in devices.items() if d.kind == "scene")
-        return f"模拟房间有 {len(fixture()['snapshot']['devices'])} 台设备，包括{listed}。\n可用场景有「{scenes}」。"
+        count = sum(d.kind != "scene" for d in devices.values())
+        summary = f"模拟房间有 {count} 台设备，包括{listed}。"
+        return summary + (f"\n可用场景有「{scenes}」。" if scenes else "")
     parts = [_step(s, devices) for s in plan["steps"]]
     if route == "read":
         if plan["preserve"]:
@@ -119,6 +121,10 @@ def _body(plan):
             raise ValueError("unsupported_preserve_target")
         parts.append(f"{name}保持不变")
     body = "计划" + "，".join(parts) + "。"
+    if catalog_room is not None:
+        # A capability-only catalog supplies no power state, even when an
+        # endpoint happens to have the same name as a demo lamp.
+        return body
     dark = {d["display_name"] for d in nine_wire.synthetic_room("")["devices"] if not d["state"]["power"]}
     for step in plan["steps"]:
         if step["operation"] in ("brightness", "kelvin") and step["device"] in dark:

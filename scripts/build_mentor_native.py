@@ -160,6 +160,7 @@ def build(
     office_room_preview=None,
     office_room_delay_preview=None,
     office_room_frequency_preview=None,
+    office_catalog_preview=None,
 ):
     variants = (
         pair_study,
@@ -194,6 +195,7 @@ def build(
         office_room_preview is not None,
         office_room_delay_preview is not None,
         office_room_frequency_preview is not None,
+        office_catalog_preview is not None,
     )
     if sum(variants) > 1:
         raise ValueError("multiple_studies")
@@ -206,6 +208,14 @@ def build(
         mention_keep_review = True
     if mention_keep_review:
         instruction_keep_review = True
+    if office_catalog_preview is not None:
+        if (
+            type(office_catalog_preview) not in (tuple, list)
+            or len(office_catalog_preview) != 2
+            or any(type(p) is not str or not re.fullmatch("[0-9a-f]{64}", p) for p in office_catalog_preview)
+        ):
+            raise ValueError("invalid_catalog_preview_pins")
+        office_room_preview, catalog_pin = office_catalog_preview
     if office_room_frequency_preview is not None:
         office_room_delay_preview = office_room_frequency_preview
     if office_room_delay_preview is not None:
@@ -437,6 +447,13 @@ def build(
         files["__main__.py"] = (
             f"from mentor.room_client import main\nmain({office_room_preview!r}{options})\n"
         ).encode()
+        if office_catalog_preview is not None:
+            files["ldm/home_base_yeelight.py"] = (base.parent / "home_base_yeelight.py").read_bytes()
+            files["mentor/room_catalog_preview.py"] = (base / "room_catalog_preview.py").read_bytes()
+            files["__main__.py"] = (
+                "from mentor.room_catalog_preview import main\n"
+                f"main({office_room_preview!r}, {catalog_pin!r})\n"
+            ).encode()
     if office_counted_preview is not None:
         files["mentor/counted_client.py"] = (base / "counted_client.py").read_text(encoding="utf8").encode()
         options = ""
@@ -463,6 +480,12 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("destination", type=Path)
     study = parser.add_mutually_exclusive_group()
+    study.add_argument(
+        "--office-catalog-preview",
+        nargs=2,
+        metavar=("ROOM_KIT_SHA256", "SYNTHETIC_CATALOG_SHA256"),
+        help="Preview only the specified synthetic capability catalog. No live or teacher requests.",
+    )
     study.add_argument(
         "--office-room-frequency-preview",
         metavar="FREQUENCY_RELEASE_SHA256",
