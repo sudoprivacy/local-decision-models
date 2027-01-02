@@ -23,6 +23,7 @@ SCHEMA = "office.mixed-lamps.v1"
 PLANNER = "home.room.mixed.v1"
 GUARDED_SCHEMA = "office.mixed-lamps.v2"
 GUARDED_PLANNER = "home.room.mixed.v2"
+LIGHTING_PLANNER = "home.room.mixed.v3"
 WHOLE_SCHEMA = "office.mixed-lamps.v3"
 WITH_PRESERVE = (GUARDED_SCHEMA, WHOLE_SCHEMA)
 
@@ -158,10 +159,12 @@ def room_plan(model, context, policy, text, sample, cfg, expected, preserve):
             },
         ),
     )
-    guarded = cfg["schema"] in WITH_PRESERVE
+    lighting = cfg["schema"] == native.PAIR_PLANNED_SCHEMA
+    guarded = lighting or cfg["schema"] in WITH_PRESERVE
+    contract = LIGHTING_PLANNER if lighting else GUARDED_PLANNER
     if guarded:
         # The same protocol for both operations. Do not hint at which one is expected.
-        query["mixed_plan"]["contract"] = GUARDED_PLANNER
+        query["mixed_plan"]["contract"] = contract
     elif preserve:
         raise ValueError("preservation requires explicit enrollment")
     answer = native.post(model, context, policy, native.encode(query))
@@ -184,7 +187,7 @@ def room_plan(model, context, policy, text, sample, cfg, expected, preserve):
     if (
         type(proof) is not dict
         or set(proof) != keys
-        or proof["source"] != (GUARDED_PLANNER if guarded else PLANNER)
+        or proof["source"] != (contract if guarded else PLANNER)
         or (guarded and proof["preserve"] != preserve)
         or not isinstance(proof["request_binding"], str)
         or not re.fullmatch("[0-9a-f]{64}", proof["request_binding"])

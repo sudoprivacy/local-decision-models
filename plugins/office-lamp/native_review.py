@@ -304,6 +304,14 @@ PAIR_FILE = "office-pair-trial.json"
 PAIR_SCHEMA = "office.opposed-power-trial.v1"
 PAIR_DAILY_FILE = "office-opposed-power.json"
 PAIR_DAILY_SCHEMA = "office.opposed-power.v1"
+PAIR_PLANNED_SCHEMA = "office.opposed-power.v2"
+
+
+def validate_planner(planner):
+    if (type(planner) is not dict or set(planner) != {"kit", "catalog"}
+            or any(type(pin) is not str or not re.fullmatch("[0-9a-f]{64}", pin)
+                   for pin in planner.values())):
+        raise ValueError("invalid room planner pins")
 
 
 def _pair_scope(profile, powers, before):
@@ -360,8 +368,12 @@ def standing_pair(profile):
     record = _pair_file(PAIR_DAILY_FILE)
     if record is None:
         return None
-    if (type(record) is not dict or set(record) != {"schema", "profile", "pairs", "mode", "nonce"}
-            or record["schema"] != PAIR_DAILY_SCHEMA or record["mode"] not in ("preview", "direct")
+    fields = {"schema", "profile", "pairs", "mode", "nonce"}
+    if record.get("schema") == PAIR_PLANNED_SCHEMA:
+        fields.add("planner")
+        validate_planner(record.get("planner"))
+    if (set(record) != fields or record["schema"] not in (PAIR_DAILY_SCHEMA, PAIR_PLANNED_SCHEMA)
+            or record["mode"] not in ("preview", "direct")
             or not isinstance(record["nonce"], str) or not re.fullmatch("[0-9a-f]{32}", record["nonce"])
             or profile["mode"] != "review" or record["profile"] != hashlib.sha256(encode(profile)).hexdigest()
             or _pair_file(PAIR_FILE) is not None):
@@ -395,7 +407,7 @@ def claim_pair(db, registration, policy, message, code, sample):
     """Run under the journal's write lock. An uncertain dispatch freezes later pairs."""
     db.execute("CREATE TABLE IF NOT EXISTS pair_claims(nonce TEXT PRIMARY KEY, code TEXT UNIQUE)")
     nonce = registration["nonce"]
-    if registration["schema"] == PAIR_DAILY_SCHEMA:
+    if registration["schema"] in (PAIR_DAILY_SCHEMA, PAIR_PLANNED_SCHEMA):
         nonce = hashlib.sha256(encode([nonce, message])).hexdigest()
     # Serialize distinct messages as well as duplicate submissions. A room sample
     # taken while another write was in flight cannot start a second packet.

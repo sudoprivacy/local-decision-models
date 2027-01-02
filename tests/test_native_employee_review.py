@@ -1239,6 +1239,108 @@ class NativeReviewTests(unittest.TestCase):
         if direct:
             self.direct_hash = self.configure("direct", self.preview_hash)
 
+    def planned_fixture(self, *, direct=True):
+        from configure_opposed_power import configure_pairs
+        from employee_test import mixed_lamps
+
+        self.supervised_fixture()
+        self.registration = self.file.with_name(self.native.PAIR_DAILY_FILE)
+        self.planner = dict(kit="b"*64, catalog="d"*64)
+        self.configure_plan = lambda mode, digest, pins: configure_pairs(
+            self.folder, self.native, self.m, self.policy, self.before, [["壁灯","吊灯"]], mode,
+            expected=digest, apply=True, planner=pins)
+        self.preview_hash = self.configure_plan("preview", None, self.planner)
+        if direct:
+            self.direct_hash = self.configure_plan("direct", self.preview_hash, self.planner)
+        vote = self.post.side_effect
+        self.receipts = []
+        self.before["observed_at"] = (datetime.now(timezone.utc)-timedelta(milliseconds=100)).isoformat()
+        self.result["observed_at"] = self.before["observed_at"]
+        self.after["observed_at"] = datetime.now(timezone.utc).isoformat()
+        self.final["observed_at"] = (datetime.now(timezone.utc)+timedelta(milliseconds=50)).isoformat()
+        self.plan_proof = dict(source=mixed_lamps.LIGHTING_PLANNER, inference_ms=45,
+                          steps=[dict(device="吊灯",operation="off"),dict(device="壁灯",operation="on")],
+                          preserve=[], request_binding="3"*64)
+        self.mutate = lambda data: data
+
+        def answer(model, ctx, policy, body):
+            q = json.loads(body)
+            if "mixed_plan" not in q:
+                return vote(model, ctx, policy, body)
+            self.receipts.append(q)
+            self.assertEqual(q["text"], self.text)
+            self.assertEqual(set(q), {"schema","text","request_id","observed_at","lamps","mixed_plan"})
+            self.assertEqual(q["mixed_plan"], dict(self.planner, contract=mixed_lamps.LIGHTING_PLANNER,
+                labels={row["display_name"]:row["label"] for row in self.before["devices"]
+                        if row["product_type"]==3}))
+            result = {k:q[k] for k in ("schema","request_id","observed_at")}
+            return self.mutate(dict(result,binding=hashlib.sha256(body).hexdigest(),executed=False,
+                                    elapsed_ms=55,evidence=self.plan_proof,review=None))
+
+        self.post.side_effect = answer
+
+    def test_planned_pair_rechecks_both_members_and_replays_receipt(self):
+        self.planned_fixture()
+        self.m.read_status.side_effect = [self.after,self.final,self.after]
+        self.assertIn("确认 2 项变化",self.run_pair())
+        self.assertIn("已受理",self.run_pair())
+        self.assertEqual(len(self.receipts),2)
+        self.assertNotEqual(self.receipts[0]["request_id"], self.receipts[1]["request_id"])
+        self.send_packet.assert_called_once()
+
+    def test_planned_pair_refreshes_a_slow_first_opinion_before_planning(self):
+        self.planned_fixture()
+        fresh = deepcopy(self.before)
+        self.before["observed_at"] = (datetime.now(timezone.utc)-timedelta(seconds=4)).isoformat()
+        self.result["observed_at"] = self.before["observed_at"]
+        changed = deepcopy(fresh)
+        changed["devices"][2]["state"]["power"] = True
+        self.m.read_status.side_effect = [changed, fresh, self.after, self.final]
+        self.assertIn("没有发送", self.run_pair())
+        self.assertEqual(self.receipts, [])
+        self.voter.assert_not_called()
+        self.send_packet.assert_not_called()
+        self.assertIn("确认 2 项变化", self.run_pair())
+        self.assertEqual(self.receipts[0]["observed_at"], fresh["observed_at"])
+        self.send_packet.assert_called_once()
+
+    def test_planned_preview_cannot_change_planner_or_downgrade_on_promotion(self):
+        self.planned_fixture(direct=False)
+        self.assertIn("双灯彩排通过",self.run_pair())
+        for pins in (None, {}, dict(self.planner,kit="a"*64),dict(self.planner,catalog="x"*64)):
+            with self.assertRaises(ValueError):
+                self.configure_plan("direct", self.preview_hash, pins)
+        self.assertEqual(self.native.standing_pair(self.daily)["mode"], "preview")
+        self.send_packet.assert_not_called()
+
+    def test_planned_pair_disagreement_cannot_fall_back_to_original_pair(self):
+        self.planned_fixture()
+        original = self.plan_proof
+        for patch_data in (dict(steps=original["steps"][:1]),dict(steps=original["steps"][:1]*2),
+                           dict(steps=[dict(device="射灯", operation="on"),original["steps"][0]]),
+                           dict(source="home.room.mixed.v2"),dict(preserve=["台灯"]),
+                           dict(steps=[dict(device="吊灯",operation="on"),original["steps"][1]])):
+            self.plan_proof = original | patch_data
+            self.assertIn("没有发送",self.run_pair())
+        self.plan_proof = original
+        for extra in (dict(binding="e"*64),dict(executed=True),dict(observed_at="stale"),dict(error="unavailable")):
+            self.mutate = lambda data: data | extra
+            self.assertIn("没有发送",self.run_pair())
+        self.assertEqual(len(self.receipts),10)
+        self.voter.assert_not_called()
+        self.send_packet.assert_not_called()
+
+    def test_planned_pair_revocation_during_planning_stops_before_votes(self):
+        self.planned_fixture()
+        def revoke(data):
+            self.configure_plan("disable", self.direct_hash, None)
+            return data
+        self.mutate = revoke
+        self.assertIn("没有发送",self.run_pair())
+        self.assertEqual(len(self.receipts),1)
+        self.voter.assert_not_called()
+        self.send_packet.assert_not_called()
+
     def test_standing_profile_cannot_skip_preview_or_add_lamps(self):
         self.standing_fixture(direct=False)
         self.assertIn("双灯彩排通过", self.run_pair())

@@ -4127,7 +4127,7 @@ def native_review_turn(request, context, policy, text, message, history, snapsho
                            direct=True, reviewed_identity=identity)
 
 
-def _approved_pair(request, policy, message, text, snapshot, goals, profile, trial, timings):
+def _approved_pair(request, policy, message, text, snapshot, goals, profile, trial, timings, *, context=None):
     """An approved pair uses two independent member scores, one signed packet and one journal."""
     from contextlib import closing
     from . import native_review as native, room_batch as batch
@@ -4158,6 +4158,30 @@ def _approved_pair(request, policy, message, text, snapshot, goals, profile, tri
             return rows
 
         check(snapshot)
+        if trial["schema"] == native.PAIR_PLANNED_SCHEMA:
+            from . import mixed_lamps
+
+            # The complete plan sees the original text and observed room only.
+            # It must agree exactly with the independently scored pair.
+            expected = [dict(device=name, operation=op) for name, (op, _) in goals.items()]
+            cfg = dict(trial["planner"], schema=trial["schema"])
+            # The independent opinion may outlast the planner's observation window.
+            age = time.time() - native.current(snapshot).timestamp()
+            if age > 2:
+                renewed = timed_call(timings, "pair_refresh_ms", read_status, policy,
+                                     room=True, room_properties=True)
+                if not native.stable(snapshot, renewed):
+                    raise ValueError("changed room during independent review")
+                check(renewed)
+                snapshot = renewed
+            proof = timed_call(timings, "pair_plan_ms", mixed_lamps.room_plan,
+                               request.model, context, policy, text, snapshot, cfg, expected, [])
+            if timings is not None:
+                timings["pair_plan_model_ms"] = round(proof["inference_ms"])
+            powers = {s["device"]: s["operation"] == "on" for s in proof["steps"]}
+            # Keep member ordering independent of the planner's serialization.
+            powers = {name: powers[name] for name in goals}
+            check(snapshot)
         votes = {}
         for index, name in enumerate(powers):
             observation = dict(lamp_name=name, power=before[name], online=True)
@@ -4295,7 +4319,7 @@ def _pair_review(request, context, policy, text, history, snapshot, result, timi
             trial = native.pair_access(profile, text, {n: op == "on" for n, (op, _) in goals.items()}, before)
             if trial:
                 return _approved_pair(request, policy, supervised_message, text, snapshot,
-                                        goals, profile, trial, timings)
+                                        goals, profile, trial, timings, context=context)
         if note is None and profile["mode"] == "review":
             return None
         return chat_reply(note or "两盏灯的目标一致。当前只供预览，没有发送设备指令。", history_read=True)

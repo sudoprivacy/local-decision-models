@@ -11,7 +11,8 @@ from pathlib import Path
 from uuid import uuid4
 
 
-def configure_pairs(home, native, site, policy, observation, pairs, mode, *, expected=None, apply=False):
+def configure_pairs(home, native, site, policy, observation, pairs, mode, *, expected=None, apply=False,
+                    planner=None):
     binding = Path(home) / ".mosswork/office-lamp-binding.json"
     marker = binding.with_name(native.PAIR_DAILY_FILE)
     if (mode not in ("preview", "direct", "disable") or type(apply) is not bool
@@ -65,6 +66,9 @@ def configure_pairs(home, native, site, policy, observation, pairs, mode, *, exp
         return profile
 
     profile = checked()
+    if planner is not None:
+        native.validate_planner(planner)
+        planner = dict(planner)
     if not isinstance(pairs, (list, tuple)) or not all(isinstance(pair, (list, tuple)) for pair in pairs):
         raise ValueError("expected explicit pairs")
     keys = sorted(sorted(pair) for pair in pairs)
@@ -74,10 +78,13 @@ def configure_pairs(home, native, site, policy, observation, pairs, mode, *, exp
             raise ValueError("require preview first")
     else:
         active = native.standing_pair(profile)
-        if not active or active["pairs"] != keys or active["mode"] != "preview" or mode != "direct":
+        if (not active or active["pairs"] != keys or active.get("planner") != planner
+                or active["mode"] != "preview" or mode != "direct"):
             raise ValueError("promotion requires the original pair scope")
     entry = dict(schema=native.PAIR_DAILY_SCHEMA, profile=hashlib.sha256(native.encode(profile)).hexdigest(),
                  pairs=keys, nonce=uuid4().hex, mode=mode)
+    if planner is not None:
+        entry.update(schema=native.PAIR_PLANNED_SCHEMA, planner=planner)
     if not apply:
         return digest
     data = native.encode(entry)
