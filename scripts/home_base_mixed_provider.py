@@ -18,11 +18,14 @@ from ldm.mentor import native_power, nine_wire, office_preview, room_client
 FLAGS = dict(registered_names=True, lamp_sets=True, room_options=True)
 SOURCE = "home.room.mixed.v1"
 GUARDED_SOURCE = "home.room.mixed.v2"
+LIGHTING_SOURCE = "home.room.mixed.v3"
 
 
-def project(doc, text, plan, scope_batches, *, guarded):
+def project(doc, text, plan, scope_batches, *, guarded, lighting=False):
     """Re-derive the eligible shape after session validation, including for private audits."""
-    source_name = GUARDED_SOURCE if guarded else SOURCE
+    if type(lighting) is not bool or (lighting and not guarded):
+        raise ValueError("invalid_lighting_contract")
+    source_name = LIGHTING_SOURCE if lighting else GUARDED_SOURCE if guarded else SOURCE
     evidence = dict(source=source_name, reason="ineligible")
     steps, keep = plan["steps"], plan["preserve"]
     power = (
@@ -31,11 +34,17 @@ def project(doc, text, plan, scope_batches, *, guarded):
         and {s["operation"] for s in steps} in ({"brightness", "off"}, {"brightness", "on"})
     )
     protect = guarded and len(keep) == len(steps) == 1 and steps[0]["operation"] == "brightness"
+    switches = (
+        lighting
+        and not keep
+        and len(steps) == 2
+        and all(set(s) == {"device", "operation"} and s["operation"] in ("on", "off") for s in steps)
+    )
     mentioned = {n for n in nine_wire.LAMPS if n in text}
     if (
         plan["route"] == "write"
         and not scope_batches
-        and (power or protect)
+        and (power or protect or switches)
         and len(mentioned) == 2
         and lamps._grounded(doc, text, plan, True)
         and {s["device"] for s in steps} | set(keep) == mentioned
@@ -63,7 +72,10 @@ def reviewer(*, source, kit_pin, catalog_pin, ask):
     def review(data):
         start = monotonic()
         pins = dict(kit=kit_pin, catalog=catalog_pin, labels=nine_wire.LAMPS)
-        guarded = type(data) is dict and data.get("mixed_plan") == dict(pins, contract=GUARDED_SOURCE)
+        lighting = type(data) is dict and data.get("mixed_plan") == dict(pins, contract=LIGHTING_SOURCE)
+        guarded = lighting or (
+            type(data) is dict and data.get("mixed_plan") == dict(pins, contract=GUARDED_SOURCE)
+        )
         if type(data) is not dict or (not guarded and data.get("mixed_plan") != pins):
             raise ValueError("unbound_mixed_request")
         request = {k: v for k, v in data.items() if k != "mixed_plan"}
@@ -76,7 +88,7 @@ def reviewer(*, source, kit_pin, catalog_pin, ask):
         doc, plan = office.session_advice(packet, answer, text, source, catalog_pin, kit_pin, **FLAGS)
         if not 0 <= (datetime.now(UTC) - observed).total_seconds() <= 5:
             raise ValueError("stale_observation")
-        evidence = project(doc, text, plan, answer["scope_batches"], guarded=guarded)
+        evidence = project(doc, text, plan, answer["scope_batches"], guarded=guarded, lighting=lighting)
         native_power._validate(request)
         return dict(
             schema=native_power.SCHEMA,

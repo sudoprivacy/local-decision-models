@@ -72,14 +72,25 @@ def planner(tmp_path, value, *, utterance=None, level="射灯", switch="筒灯",
 
 @pytest.fixture(scope="module")
 def candidate(tmp_path_factory):
+    import sys
+
+    def plugin_modules():
+        return [key for key in sys.modules if key == "office-lamp" or key.startswith("office-lamp.")]
+
+    assert not plugin_modules(), "expected a clean process without a loaded employee plugin"
     data = Path(os.environ["LDM_MIXED_PLUGIN_ZIP"]).read_bytes()
-    if service.sha(data) != "3bb28df56571b9d9ab90e4c29eab518a57b4776f57e8fb1de478f5017cb778a9":
+    if service.sha(data) != "5f5c18aeb8fadf6f1668032445d630e0acf82bb1e23eda0ea188c6070ce6b620":
         raise ValueError("unexpected_mixed_plugin")
     root = tmp_path_factory.mktemp("release")
     with ZipFile(BytesIO(data)) as bundle:
         assert bundle.testzip() is None and "mixed_lamps.py" in bundle.namelist()
         bundle.extractall(root / "plugins" / "office-lamp")
-    return root
+    try:
+        yield root
+    finally:
+        # Each suite expands its own pinned release. Do not retain the previous package or namespace.
+        for key in plugin_modules():
+            del sys.modules[key]
 
 
 def install(root, path, monkeypatch):
@@ -348,6 +359,134 @@ def test_matrix_requires_the_whole_request(
         assert outcome["after"]["筒灯"] == [True, 43, 4000]
 
 
+def employee_fixture(
+    monkeypatch,
+    tmp_path,
+    web,
+    native,
+    mix,
+    path,
+    gateway,
+    ids,
+    handles,
+    legacy,
+    *,
+    paired=False,
+    measured=None,
+    opposed=False,
+):
+    """Install temporary employee bindings and read four loopback lamps, never a physical room."""
+    assert gateway.address[0] == "127.0.0.1" and legacy.config["environment"] == "fixture"
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.setenv("PROGRAMDATA", str(tmp_path))
+
+    def sample(*args, **kwargs):
+        observed = _read(gateway, ids)
+        bindings = {
+            n: dict(bound=True, **({"target_handle": h} if h is not None else {})) for n, h in handles.items()
+        }
+        snapshot = dict(
+            absolute_lamp_power=True,
+            observed_at=datetime.now(UTC).isoformat(),
+            lamp_bindings=bindings,
+            devices=[
+                dict(
+                    label=nine_wire.LAMPS[n],
+                    display_name=n,
+                    **({"demo_lamp": True} if handles[n] is None else {}),
+                    online=True,
+                    product_type=3,
+                    state=dict(power=p, brightness_percent=b, color_temperature_kelvin=k),
+                )
+                for n, (p, b, k) in observed.items()
+            ],
+        )
+
+        if opposed:
+            snapshot.update(group_lamp_power=True, group_lamp_member_goals=True)
+        if measured is not None:
+            snapshot["devices"] = measured.with_context(snapshot["devices"])
+        return snapshot
+
+    monkeypatch.setattr(web, "read_status", sample)
+    monkeypatch.setattr(web, "device_progress", lambda *a: None)
+    policy = dict(
+        host="127.0.0.1",
+        port=18770,
+        actor="employee",
+        thread="room",
+        service_key="test-service" if opposed else "fixture-replay-only",
+        status=dict(host="127.0.0.1", port=18774, service_key="fixture-status"),
+        web_score_key_file=str(legacy.config["web_score_key_file"]),
+        room_lamp_control=True,
+        room_named_lamp_control=True,
+        room_batch_control=True,
+        room_advice=True,
+        scene_booking=dict(mentor_model="fixture"),
+        registered_scenes=[
+            dict(
+                id="after_work",
+                name="下班离场",
+                description="关闭灯光并将窗帘调整到离场位置",
+                steps=[],
+                revision="a" * 64,
+            )
+        ],
+        lamp_kelvin_choices={label: [2700, 4000] for label in nine_wire.LAMPS.values()},
+    )
+    policy.update(
+        property_web_score_key_file=str(legacy.config["property_web_score_key_file"]),
+        property_policy_sha256=legacy.config["property_policy_sha256"],
+        room_property_receipts=True,
+        property_control=True,
+    )
+    path.write_bytes(native.encode(policy))
+    digest = service.sha(json.dumps(policy, sort_keys=True, separators=(",", ":")).encode())
+    for suffix, mode_token in (
+        ("identity", "udp-v1"),
+        ("baseline", "baseline-v1"),
+        ("group-baseline", "group-baseline-v1"),
+    ):
+        path.with_name("office-lamp-" + suffix + ".txt").write_bytes((mode_token + " " + digest).encode())
+    if paired:
+        path.with_name("office-lamp-history-read.txt").write_bytes(("paired-v1 " + digest).encode())
+    assert web._baseline_enabled(policy, group=True) and web._baseline_enabled(policy)
+    status = tmp_path / "LocalDecisionModels" / "OfficeGateway" / "status.json"
+    status.parent.mkdir(parents=True, exist_ok=True)
+    key = tmp_path / "status.key"
+    key.write_text("fixture-status")
+    status.write_text(
+        json.dumps(
+            dict(
+                actor=policy["actor"],
+                thread=policy["thread"],
+                port=18774,
+                product_type=3,
+                status_key_file=str(key),
+                gateway_identity="synthetic",
+                room_id=201,
+                node_id=ids["灯带1"],
+            )
+        )
+    )
+    original = _read(gateway, ids)
+    base = sample()
+    daily = dict(
+        schema=native.DAILY_SCHEMA,
+        binding=mix.digest(policy),
+        mode="review",
+        nonce="b" * 32,
+        targets={
+            r["display_name"]: dict(identity=web.absolute_binding(policy, base, r)[0], powers=[True, False])
+            for r in base["devices"]
+            if r["product_type"] == 3
+        },
+    )
+    assert set(daily["targets"]) == set(nine_wire.LAMPS)
+    path.with_name(native.DAILY_FILE).write_bytes(native.encode(daily))
+    return policy, daily, original, sample
+
+
 def exercise(lamp_group, monkeypatch, tmp_path, mode, candidate, *, measured=None):
     """Use the same isolated field fixture for replay and the separately supplied model probe."""
     assert (measured is not None) == (mode == "measured")
@@ -382,110 +521,22 @@ def exercise(lamp_group, monkeypatch, tmp_path, mode, candidate, *, measured=Non
         )
     posts = []
 
-    def sample(*args, **kwargs):
-        observed = _read(gateway, ids)
-        bindings = {
-            n: dict(bound=True, **({"target_handle": h} if h is not None else {})) for n, h in handles.items()
-        }
-        snapshot = dict(
-            absolute_lamp_power=True,
-            observed_at=datetime.now(UTC).isoformat(),
-            lamp_bindings=bindings,
-            devices=[
-                dict(
-                    label=nine_wire.LAMPS[n],
-                    display_name=n,
-                    **({"demo_lamp": True} if handles[n] is None else {}),
-                    online=True,
-                    product_type=3,
-                    state=dict(power=p, brightness_percent=b, color_temperature_kelvin=k),
-                )
-                for n, (p, b, k) in observed.items()
-            ],
-        )
-
-        if measured is not None:
-            snapshot["devices"] = measured.with_context(snapshot["devices"])
-        return snapshot
-
-    monkeypatch.setattr(web, "read_status", sample)
-    monkeypatch.setattr(web, "device_progress", lambda *a: None)
+    policy, daily, original, sample = employee_fixture(
+        monkeypatch,
+        tmp_path,
+        web,
+        native,
+        mix,
+        path,
+        gateway,
+        ids,
+        handles,
+        legacy,
+        paired=paired,
+        measured=measured,
+    )
     with _local_service(gateway, legacy, tmp_path / "handler.json") as port:
         context = review_pipe(monkeypatch, text, opinion, review, posts, port, mode, measured=measured)
-        policy = dict(
-            host="127.0.0.1",
-            port=18770,
-            actor="employee",
-            thread="room",
-            service_key="fixture-replay-only",
-            status=dict(host="127.0.0.1", port=18774, service_key="fixture-status"),
-            web_score_key_file=str(legacy.config["web_score_key_file"]),
-            property_web_score_key_file=str(legacy.config["property_web_score_key_file"]),
-            property_policy_sha256=legacy.config["property_policy_sha256"],
-            room_property_receipts=True,
-            room_lamp_control=True,
-            room_named_lamp_control=True,
-            property_control=True,
-            room_batch_control=True,
-            room_advice=True,
-            scene_booking=dict(mentor_model="fixture"),
-            registered_scenes=[
-                dict(
-                    id="after_work",
-                    name="下班离场",
-                    description="关闭灯光并将窗帘调整到离场位置",
-                    steps=[],
-                    revision="a" * 64,
-                )
-            ],
-            lamp_kelvin_choices={label: [2700, 4000] for label in nine_wire.LAMPS.values()},
-        )
-        path.write_bytes(native.encode(policy))
-        digest = service.sha(json.dumps(policy, sort_keys=True, separators=(",", ":")).encode())
-        for suffix, mode_token in (
-            ("identity", "udp-v1"),
-            ("baseline", "baseline-v1"),
-            ("group-baseline", "group-baseline-v1"),
-        ):
-            path.with_name("office-lamp-" + suffix + ".txt").write_bytes((mode_token + " " + digest).encode())
-        if paired:
-            path.with_name("office-lamp-history-read.txt").write_bytes(("paired-v1 " + digest).encode())
-        assert web._baseline_enabled(policy, group=True) and web._baseline_enabled(policy)
-        status = tmp_path / "LocalDecisionModels" / "OfficeGateway" / "status.json"
-        status.parent.mkdir(parents=True, exist_ok=True)
-        key = tmp_path / "status.key"
-        key.write_text("fixture-status")
-        status.write_text(
-            json.dumps(
-                dict(
-                    actor=policy["actor"],
-                    thread=policy["thread"],
-                    port=18774,
-                    product_type=3,
-                    status_key_file=str(key),
-                    gateway_identity="synthetic",
-                    room_id=201,
-                    node_id=ids["灯带1"],
-                )
-            )
-        )
-        original = _read(gateway, ids)
-        base = sample()
-        daily = dict(
-            schema=native.DAILY_SCHEMA,
-            binding=mix.digest(policy),
-            mode="review",
-            nonce="b" * 32,
-            targets={
-                r["display_name"]: dict(
-                    identity=web.absolute_binding(policy, base, r)[0], powers=[True, False]
-                )
-                for r in base["devices"]
-                if r["product_type"] == 3
-            },
-        )
-        assert set(daily["targets"]) == set(nine_wire.LAMPS)
-        path.with_name(native.DAILY_FILE).write_bytes(native.encode(daily))
         cfg = dict(
             schema=mix.WHOLE_SCHEMA if matrix else mix.SCHEMA,
             daily=mix.digest(daily),

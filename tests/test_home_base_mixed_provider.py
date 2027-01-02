@@ -71,6 +71,39 @@ def pipe(raw, review, preview=None):
     return json.loads(sink.getvalue())
 
 
+@pytest.mark.parametrize("action", ["on", "off"])
+@pytest.mark.parametrize("contract", [None, "home.room.mixed.v2", "home.room.mixed.v3"])
+def test_only_new_lighting_contract_emits_two_powers(tmp_path, monkeypatch, action, contract):
+    text = "关闭筒灯，" + ("打开" if action == "on" else "关闭") + "射灯"
+    raw, review, plan, calls, _, _ = make_case(tmp_path, monkeypatch, text)
+    if contract:
+        raw["mixed_plan"]["contract"] = contract
+    plan["steps"][1] = dict(device="射灯", operation=action)
+    answer = pipe(raw, review)
+    assert calls == [text]
+    assert answer["executed"] is False and answer["binding"] == native_power._binding(raw)
+    proof = answer["evidence"]
+    if contract == "home.room.mixed.v3":
+        assert proof["source"] == contract and proof["steps"] == plan["steps"] and not proof["preserve"]
+    else:
+        assert proof["reason"] == "ineligible" and "steps" not in proof
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["明天打开射灯，关闭筒灯", "等十秒打开射灯，关闭筒灯", "打开射灯，关闭筒灯和灯带1", "打开射灯"],
+)
+def test_lighting_never_offers_an_unbound_subset(tmp_path, monkeypatch, text):
+    raw, review, plan, _, _, _ = make_case(tmp_path, monkeypatch, text)
+    raw["mixed_plan"]["contract"] = "home.room.mixed.v3"
+    plan["steps"][1] = dict(device="射灯", operation="on")
+    if text.startswith("明天"):
+        plan.update(route="mentor", steps=[])
+    reply = pipe(raw, review)
+    assert "steps" not in reply.get("evidence", {})
+    assert reply.get("error") == "unavailable" or reply["evidence"]["reason"] == "ineligible"
+
+
 def test_full_decision_preserves_both_roles_and_raw_text(case):
     raw, review, plan, calls, _, _ = case
     answer = pipe(raw, review)
