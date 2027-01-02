@@ -52,7 +52,7 @@ def select(ordinary, specialised):
     return factory
 
 
-def prepare(model, root, directory, pin, weights, *, window=None):
+def prepare(model, root, directory, pin, weights, *, window=None, omission_panel=None):
     """Pin the extra weights to an intact, already verified full-room release."""
     doc = reviewed._read_manifest(directory, pin)
     update, head = reviewed.named._restore(
@@ -70,7 +70,18 @@ def prepare(model, root, directory, pin, weights, *, window=None):
         heads = models["heads"]
         detector = local.restore(heads["omission"], *window)
         mixed = dict(mixed, models=dict(models, heads=dict(heads, omission=detector)))
-    _, ordinary = reviewed._individual(directory, doc, head, prepared)
+    ordinary_config = prepared
+    if omission_panel is not None:
+        ordinary_config = (
+            parent,
+            training,
+            choose,
+            opts,
+            dict(edits, power_omission=omission_panel),
+            purpose,
+            guard,
+        )
+    _, ordinary = reviewed._individual(directory, doc, head, ordinary_config)
     _, specialised = reviewed._individual(
         directory, doc, head, (parent, training, choose, mixed, edits, purpose, guard)
     )
@@ -78,6 +89,8 @@ def prepare(model, root, directory, pin, weights, *, window=None):
     bound = sha(encoded([VERSION, pin, parent, [digest for _, digest in weights]]))
     if window is not None:
         bound = sha(encoded([local.VERSION, bound, window[1]]))
+    if omission_panel is not None:
+        bound = sha(encoded([bound, "omission", [m.withdrawal_design for m in omission_panel]]))
 
     def group(call):
         return reviewed.named.update.kit._reviewer(parent, call, opts, edits, purpose, guard)

@@ -34,7 +34,15 @@ def _checks(edits):
     def panel(key):
         return tuple(edits.get(f"intent_{key}{i}", edits[f"{key}{i}"]) for i in range(3))
 
-    veto = omission.build(tuple(edits[f"kind{i}"] for i in range(3)))
+    original = tuple(edits[f"kind{i}"] for i in range(3))
+    veto = omission.build(original)
+    # An offline role experiment may supply a separately trained omission
+    # panel. The withdrawal check and intent annotation keep their own heads.
+    if "power_omission" in edits:
+        alternative = edits["power_omission"]
+        veto = omission.build(alternative)
+        if {m.withdrawal_design for m in alternative} & {m.withdrawal_design for m in original}:
+            raise ValueError("reused_omission_reviewer")
     annotate = intent.annotate(panel("kind"), panel("order"))
     return veto, annotate
 
