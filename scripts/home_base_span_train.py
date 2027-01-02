@@ -7,6 +7,7 @@ import time
 
 import torch
 from home_base_target_spans import (
+    _KINDS,
     CONTEXT,
     EXTRA,
     FIRST,
@@ -15,29 +16,48 @@ from home_base_target_spans import (
     PLAIN,
     UNKNOWN,
     Tagger,
+    _known,
     batch,
     labels,
     vocabulary,
 )
 
 
-def prepare(records):
+def prepare(records, *, scene_scope=False):
+    """Optionally supervise the single scene token with the whole-request scope.
+
+    An additional operation takes precedence over background mentions. The
+    character targets and the default non-scene training task are unchanged.
+    """
+    if type(scene_scope) is not bool:
+        raise ValueError("invalid_scene_scope_mode")
     if not 1 <= len(records) <= MAX_ROWS:
         raise ValueError("invalid_training_size")
     rows = []
     targets = []
     seen = set()
+    scope_labels = set()
     for row, spans in records:
         row_labels = labels(row, spans)
+        if scene_scope:
+            positions = [i for i, token in enumerate(row.symbols) if _known(token)]
+            if len(positions) != 1 or row.symbols[positions[0]] != 5 + _KINDS.index("scene"):
+                raise ValueError("single_scene_required")
+            at = positions[0]
+            scope = EXTRA if EXTRA in row_labels else CONTEXT if CONTEXT in row_labels else PLAIN
+            scope_labels.add(scope)
+            row_labels = (*row_labels[:at], scope, *row_labels[at + 1 :])
         rows.append(row)
         targets.append(row_labels)
         seen.update(row_labels)
     if seen != {PLAIN, EXTRA, CONTEXT}:
         raise ValueError("missing_span_class")
+    if scene_scope and scope_labels != {PLAIN, EXTRA, CONTEXT}:
+        raise ValueError("missing_scene_scope_class")
     return rows, targets
 
 
-def fit(records, *, seed, steps, size, seconds):
+def fit(records, *, seed, steps, size, seconds, scene_scope=False):
     if torch.get_num_threads() != 1:
         raise ValueError("single_cpu_thread_required")
     if (
@@ -52,7 +72,7 @@ def fit(records, *, seed, steps, size, seconds):
     ):
         raise ValueError("invalid_limits")
     limit = time.monotonic() + seconds
-    rows, targets = prepare(records)
+    rows, targets = prepare(records, scene_scope=scene_scope)
     vocab = vocabulary(rows)
     choose = random.Random(seed)
     with torch.random.fork_rng(devices=[]):
