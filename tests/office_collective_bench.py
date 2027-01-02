@@ -19,6 +19,7 @@ from unittest.mock import patch
 
 import home_base_collective_session as collective
 import site_lamp_status as status
+from office_registered_scoring import member_advice as member_advice
 
 from ldm.home_mock import MockGateway
 from ldm.yeelight import exchange
@@ -334,36 +335,3 @@ def exercise(doc, opts, text, *, ask, assess, changes):
             restored=True,
             physical_commands=0,
         )
-
-
-def member_advice(protocol, score, raw, frame):
-    """Use the original scene questions with the already verified local 9B engine."""
-    protocol.validate_scene_steps(frame)
-    specs = protocol.scene_step_options(raw, frame)
-    rows = [
-        (state, {"question": question, "options": list(options.values())})
-        for state, question, options in specs
-    ]
-    probs, ms = score(rows)
-    votes = []
-    for step, (_, _, options), values in zip(frame["steps"], specs, probs, strict=True):
-        if (
-            len(values) != len(options)
-            or not all(type(v) in (int, float) and 0 <= v <= 1 for v in values)
-            or abs(sum(values) - 1) > 1e-4
-        ):
-            raise ValueError("invalid_member_probabilities")
-        best = max(values)
-        if values.count(best) != 1:
-            raise ValueError("tied_member_vote")
-        votes.append(dict(step, action=list(options)[values.index(best)]))
-    return dict(
-        mode="advice",
-        model="home-decision-9b",
-        executed=False,
-        revision=frame["revision"],
-        scene_id=frame["scene"]["id"],
-        observed_at=frame["observed_at"],
-        inference_ms=ms,
-        steps=votes,
-    )

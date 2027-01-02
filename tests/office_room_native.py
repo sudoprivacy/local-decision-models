@@ -67,7 +67,7 @@ def _cases():
     return cases
 
 
-def _enroll(tmp, base, nodes, names, channel_map, *, full):
+def _enroll(tmp, base, nodes, names, channel_map, *, full, fixture_owner=None):
     # Temporary keys, policy and SQLite state exist only in the isolated fixture.
     config = dict(base, environment="fixture", ledger=str(tmp / "test.sqlite"))
     read = dict(base, **nodes[0], gateway_identity="synthetic", read_nodes=nodes)
@@ -106,7 +106,7 @@ def _enroll(tmp, base, nodes, names, channel_map, *, full):
         room_id=201,
         node_id=motor["node_id"],
         model_key_sha256=make_key("model_key"),
-        owner_token_sha256=make_key("owner_token"),
+        owner_token_sha256=make_key("owner_token") if fixture_owner is None else fixture_owner,
     )
     config["curtain_room_label"] = motor["label"]
     for name, folder, body in [

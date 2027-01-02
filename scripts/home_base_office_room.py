@@ -200,6 +200,109 @@ def employee_advice(request, answer, text, observation, *, source, catalog_pin, 
     )
 
 
+def registered_turn(
+    request,
+    answer,
+    text,
+    observation,
+    *,
+    source,
+    catalog_pin,
+    kit_pin,
+    room,
+    now,
+    scene_directory,
+    scene_revision,
+):
+    """Map one plan onto a native employee turn, without granting or signing anything.
+
+    The scene registry and authority stay on the employee side. Only the local
+    plugin may expand a nomination, verify the member votes and decide whether
+    to submit it. Never translate an unsupported multiple goal into a partial act.
+    """
+    import home_base_collective_session as collective
+    import home_base_lamp_session as lamps
+
+    opts = dict(source=source, catalog_pin=catalog_pin, kit_pin=kit_pin, room=room, now=now)
+    flags = dict(registered_names=True, lamp_sets=True, room_options=True)
+    doc, plan = session_advice(request, answer, text, source, catalog_pin, kit_pin, **flags)
+    if doc["room"] != room:
+        raise ValueError("different_request")
+    if answer["scope_batches"] or plan["preserve"] or "abstained" in plan:
+        return None
+    if plan["route"] != "write":
+        return employee_advice(request, answer, text, observation, **opts)
+    if len(plan["steps"]) != 1:
+        return None
+    op = plan["steps"][0]["operation"]
+    if op == "run":
+        if scene_directory is None or scene_revision is None:
+            return None
+        selection = collective.project(
+            request,
+            answer,
+            text,
+            observation,
+            **opts,
+            **flags,
+            scene_directory=scene_directory,
+            scene_revision=scene_revision,
+        )
+        if selection is None or selection["target"] != "scene":
+            return None
+    elif op in ("on", "off"):
+        if not _single_scope(doc, plan, text):
+            return None
+        proposal = lamps.project(request, answer, text, observation, **opts, **flags)
+        if len(proposal.goals) != 1 or proposal.goals[0].field != "power":
+            return None
+        # Preserve even an already satisfied goal. The plugin reports the
+        # no-op using the current read and never receives a fabricated ACK.
+        selection = dict(target=proposal.goals[0].label, action="turn_" + op)
+    else:
+        return employee_advice(request, answer, text, observation, **opts)
+    return dict(
+        model="home-decision-9b",
+        mode="advice",
+        executed=False,
+        inference_ms=round(plan["inference_ms"]),
+        observed_at=observation["observed_at"],
+        **selection,
+    )
+
+
+def registered_reply(request, answer, text, observation, *, source, catalog_pin, kit_pin, room, now, **scene):
+    """Tell the plugin when a valid plan entails no submission on this route.
+
+    A refusal, local handoff or unsupported compound plan is not a failed RPC.
+    Keep the original route in the planner receipt. The legacy hold response
+    only says there was no device command or booking. Integrity errors propagate.
+    """
+    config = dict(source=source, catalog_pin=catalog_pin, kit_pin=kit_pin, room=room, now=now)
+    result = registered_turn(request, answer, text, observation, **config, **scene)
+    if result is not None:
+        return result
+    # registered_turn has verified the request, plan and catalog. Never turn
+    # an invalid or missing single-device selection into an apparent success.
+    plan = answer["plan"]
+    if plan["route"] not in ("stop", "mentor") and not (
+        plan["route"] == "write" and (len(plan["steps"]) > 1 or plan["preserve"])
+    ):
+        return None
+    from home_base_room_service import catalog
+
+    observed_catalog(catalog(source, catalog_pin), observation, now)
+    return dict(
+        model="home-decision-9b",
+        mode="advice",
+        executed=False,
+        inference_ms=round(plan["inference_ms"]),
+        observed_at=observation["observed_at"],
+        target=None,
+        action="hold",
+    )
+
+
 def _catalog(devices):
     if type(devices) is not list or not devices:
         raise ValueError("missing_catalog")

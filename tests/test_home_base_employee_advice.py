@@ -22,7 +22,7 @@ def site(monkeypatch, tmp_path):
     import home_base_office_room as office
     import home_base_room_service as svc
 
-    doc = catalog()
+    doc = dict(catalog(), registered_scenes=["下班离场", "上班到岗"])
     source = tmp_path / "room.json"
     raw = svc.encoded(doc)
     source.write_bytes(raw)
@@ -41,7 +41,17 @@ def site(monkeypatch, tmp_path):
             state.update(backlight_on=False)
             state["channel_power"] = dict.fromkeys(state["channel_power"], False)
 
-    def trial(text, *steps, route="write", preserve=(), scoped=0, tamper=False, **overrides):
+    def trial(
+        text,
+        *steps,
+        route="write",
+        preserve=(),
+        scoped=0,
+        tamper=False,
+        registered=False,
+        reply=False,
+        **overrides,
+    ):
         packet = svc.packet(KIT, pin, text, **FLAGS)
         plan = dict(
             schema="home.turn.experiment.v1",
@@ -66,14 +76,77 @@ def site(monkeypatch, tmp_path):
         if tamper:
             plan["inference_ms"] += 1
         args = dict(room=doc["room"], source=source, catalog_pin=pin, kit_pin=KIT, now=NOW)
+        if registered:
+            args.update(
+                scene_directory=dict(
+                    revision="e" * 64,
+                    scenes=[
+                        dict(name="下班离场", id="away", description="离场设置"),
+                        dict(name="上班到岗", id="arrive", description="上班设置"),
+                    ],
+                ),
+                scene_revision="e" * 64,
+            )
+            translate = office.registered_reply if reply else office.registered_turn
+            return translate(packet, answer, text, obs, **(args | overrides))
         return office.employee_advice(packet, answer, text, obs, **(args | overrides))
 
     return trial, obs["devices"]
 
 
+@pytest.fixture
+def session(site):
+    trial, _ = site
+    return lambda *args, **kw: trial(*args, registered=True, **kw)
+
+
+SCENE = dict(device="下班离场", operation="run")
+POWER = dict(device="筒灯", operation="off")
+
+
+def test_registered_identity_and_revisions(session):
+    a = session("执行下班离场", SCENE)
+    assert a["target"] == "scene" and a["scene_id"] == "away"
+    assert a["action"] == "run_scene" and a["revision"] == "e" * 64 and not a["executed"]
+    assert session("执行上班到岗", SCENE) is None
+    assert session("打开射灯并执行下班离场", SCENE) is None
+    assert session("执行下班离场", SCENE, scene_directory=None) is None
+    assert session("过20秒执行下班离场", SCENE) is None
+    with pytest.raises(ValueError, match="different_scene_directory"):
+        session("下班离场", SCENE, scene_revision="a" * 64)
+    with pytest.raises(ValueError, match="different_scene_names"):
+        session("下班离场", SCENE, scene_directory=dict(revision="e" * 64, scenes=[]))
+
+
+def test_registered_power_goals(session):
+    assert session("关掉筒灯", POWER)["target"] == "色温灯2"
+    assert session("关掉色温灯2", POWER)["action"] == "turn_off"
+    assert session("打开筒灯", dict(POWER, operation="on"))["action"] == "turn_on"
+    assert session("关掉灯带2", POWER) is None
+    assert session("把筒灯和射灯都关闭", POWER) is None
+    assert session("关掉筒灯，射灯不要动", POWER, preserve=["射灯"]) is None
+    assert session("关掉筒灯，灯带1调亮度", POWER, dict(BRIGHT, device="灯带1")) is None
+    assert session("把筒灯调到50%", POWER) is None
+    assert session("关掉筒灯", POWER, scoped=1) is None
+    assert session("关掉筒灯", POWER, scene_directory=None)["action"] == "turn_off"
+    assert session("把筒灯调到50%", BRIGHT)["action"] == "brighten"
+    assert session("查看筒灯状态", dict(POWER, operation="status"), route="read")["action"] == "read"
+
+
 def test_catalog_and_utterances():
     assert len(list(turns())) == len(set(turns())) == 76
     assert len(catalog()["snapshot"]["devices"]) == 13
+
+
+def test_holds_are_distinct_from_integrity_failures(session):
+    for route, steps in (("stop", ()), ("mentor", ()), ("write", (POWER, dict(BRIGHT, device="射灯")))):
+        result = session("关闭筒灯，射灯调到50%", *steps, route=route, reply=True)
+        assert result["action"] == "hold" and result["target"] is None and result["executed"] is False
+    with pytest.raises(ValueError):
+        session("别执行下班离场", route="stop", reply=True, tamper=True)
+    with pytest.raises(ValueError):
+        session("别执行下班离场", route="stop", reply=True, now=NOW + timedelta(seconds=6))
+    assert session("关闭射灯", POWER, reply=True) is None
 
 
 @pytest.mark.parametrize(
