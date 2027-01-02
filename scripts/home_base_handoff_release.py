@@ -104,9 +104,37 @@ def prepare(model, release, directory, handoff, digest):
             (opinions,) = fit.margins(heads, x, parent=parent, training=training)
             return opinions
 
-        return fit.wrap(build, score, head, read, release=digest)
+        return _local_handoffs(fit.wrap(build, score, head, read, release=digest), digest)
 
     return receipt, factory
+
+
+def _local_handoffs(propose, release):
+    """The local teacher shares the same one-room boundary as reads and writes."""
+    from ldm import home_base as home
+    from ldm.home_base_scope import target_conflict
+
+    def request(source, record):
+        plan, batches, scopes = propose(source, record)
+        _api._advice(plan)
+        if plan["route"] == "mentor":
+            room = fit.from_snapshot(
+                record["room"],
+                record["snapshot"],
+                registered_scenes=tuple(record.get("registered_scenes", ())),
+            )
+            # Run only the existing room-name check. No device or channel is
+            # inferred. The inventory sentinel never becomes a proposed action.
+            reason = target_conflict(
+                room, record["text"], home.Decision("inventory"), tuple(source["registered_rooms"])
+            )
+            if reason:
+                bound = sha(encoded([VERSION, release, source, record, plan, reason]))
+                plan = dict(plan, route="stop", abstained=reason, request_binding=bound)
+                _api._advice(plan)
+        return plan, batches, scopes
+
+    return request
 
 
 def load(model, release, directory, handoff, digest):

@@ -8,6 +8,8 @@
 
 [智能家居基模 1.0 开发版](docs/home-base-v1.md) 支持从易来发现结果导出房间目录、9B 离线续训、版本对照和计划回放。也可在 Linux 上[启动本机规划服务](docs/home-base-v1.md#用一份房间目录连续试用)，每次只提交一句话，查看完整计划。它不下发设备指令。
 
+要检查当前房间有哪些功能已被基模覆盖，可从[带转交复核的服务](docs/home-base-v1.md#handoff-worker)启动，并按[设备目录生成验收题](docs/home-base-v1.md#room-capability-checks)。此套检查只评价模型给出的计划，现场操作和读回另验。
+
 ## 本地运行
 
 Python 3.13；当前锁定的是 CPU 环境，无需 API Key、远程模型调用或下载模型权重。

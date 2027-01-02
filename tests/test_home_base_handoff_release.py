@@ -68,10 +68,13 @@ def test_load_same_sealed_pair(kit, fixture, monkeypatch):
         assert (build, score, head, release) == ("builder", "score", "head", pin)
         votes = read(torch.ones((1, 2, 4096)))
         assert len(votes) == 2 and min(votes) > 0
-        return "ready"
+        return lambda *_: (_plan("mentor"), 1, 0)
 
     monkeypatch.setattr(kit.fit, "wrap", check)
-    assert factory("score", "head") == "ready"
+    worker = factory("score", "head")
+    source = _catalog()
+    assert worker(source, dict(source, text="明天把走廊灯点上")) == (_plan("mentor"), 1, 0)
+    assert worker(source, dict(source, text="明天把客厅走廊灯点上"))[0]["abstained"] == "room_conflict"
     with pytest.raises(ValueError, match="new_private_output"):
         publish()
     with pytest.raises(ValueError, match="wrong_parent"):
@@ -144,3 +147,64 @@ def test_serving_limits_and_verification_without_model(kit, fixture, monkeypatch
         with pytest.raises(SystemExit) as exc:
             kit.main()
         assert exc.value.code == 2
+
+
+def _plan(route):
+    return dict(
+        schema="home.turn.experiment.v1",
+        mode="advice",
+        executed=False,
+        inference_ms=32,
+        route=route,
+        request_binding="a" * 64,
+        steps=[],
+        preserve=[],
+    )
+
+
+def _catalog():
+    return dict(
+        room="库房",
+        registered_rooms=["库房", "客厅", "Room 5"],
+        snapshot={"devices": [dict(label="走廊灯", product_type=3, state={})]},
+    )
+
+
+@pytest.mark.parametrize("other", ["客厅", "ＲＯＯＭ ５", "room 5"])
+def test_room_handoff_requires_local_scope(kit, other):
+    source = _catalog()
+    proposal = _plan("mentor")
+    calls = []
+
+    def propose(doc, record):
+        calls.append((doc, record))
+        return proposal, 1, 0
+
+    request = kit._local_handoffs(propose, "b" * 64)
+    record = dict(source, text=f"到点后把{other}的走廊灯打开，库房别动")
+    plan, batches, scopes = request(source, record)
+    assert calls == [(source, record)] and (batches, scopes) == (1, 0)
+    assert proposal == _plan("mentor")
+    assert plan["route"] == "stop" and plan["abstained"] == "room_conflict"
+    assert plan["request_binding"] != proposal["request_binding"]
+    assert plan["executed"] is False and not plan["steps"] and not plan["preserve"]
+    second = request(source, dict(record, text=record["text"] + "。"))[0]
+    assert second["request_binding"] != plan["request_binding"]
+
+
+@pytest.mark.parametrize("route", ["mentor", "stop", "inventory"])
+def test_existing_plans_remain_intact(kit, route):
+    plan = _plan(route)
+    source = _catalog()
+    record = dict(source, text="明天早上打开库房的走廊灯")
+    answer = (plan, 1, 0)
+    request = kit._local_handoffs(lambda *_: answer, "c" * 64)
+    assert request(source, record) == answer
+
+
+def test_invalid_or_missing_room_never_confirms_an_external_plan(kit):
+    source = _catalog()
+    record = dict(source, text="明天早上打开走廊灯")
+    request = kit._local_handoffs(lambda *_: (_plan("mentor"), 1, 0), "c" * 64)
+    with pytest.raises(ValueError, match="ambiguous_or_missing_site_room"):
+        request(dict(source, registered_rooms=["客厅"]), record)
