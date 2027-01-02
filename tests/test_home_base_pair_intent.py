@@ -56,7 +56,7 @@ def test_reload_and_bind_the_five_heads(lab, data, tmp_path, view):
         lab.evaluate({"act": stored["act"]}, rows, keys, **cfg)
 
 
-@pytest.mark.parametrize("left,right", product(("on", "off", "preserve"), repeat=2))
+@pytest.mark.parametrize("left,right", tuple(product(("on", "off", "preserve"), repeat=2)))
 def test_conditional_supervision(lab, left, right):
     if left == right == "preserve":
         with pytest.raises(ValueError):
